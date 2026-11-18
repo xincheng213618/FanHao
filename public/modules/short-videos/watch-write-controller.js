@@ -7,6 +7,7 @@ export function createShortVideoWatchWriteController({
   write,
   onUpdate = () => {},
   onError = () => {},
+  seekCheckpoints,
   now = Date.now,
   entries = new Map(),
   maxEntries = 128,
@@ -61,9 +62,10 @@ export function createShortVideoWatchWriteController({
     };
   }
 
-  function submit(videoId, value, { force = false, watch = {} } = {}) {
+  function submit(videoId, value, { force = false, exact = false, watch = {} } = {}) {
     const id = String(videoId || "").trim();
     if (!id) return false;
+    if (exact) seekCheckpoints?.save(id, value.progressMs);
     let entry = entries.get(id);
     if (!entry) {
       if (!trim("", 1)) {
@@ -91,7 +93,7 @@ export function createShortVideoWatchWriteController({
     const timestamp = now();
     const sameAsSent = entry.inFlight && payload.progressMs === entry.inFlight.payload.progressMs
       && payload.completed === entry.inFlight.payload.completed;
-    const recentlyAcknowledged = entry.lastSavedAt !== null && timestamp - entry.lastSavedAt < forceDedupeMs
+    const recentlyAcknowledged = !exact && entry.lastSavedAt !== null && timestamp - entry.lastSavedAt < forceDedupeMs
       && entry.lastPayload?.completed === payload.completed
       && Math.abs(entry.lastPayload.progressMs - payload.progressMs) < 1000;
     entry.dirty = Boolean(entry.inFlight) || !entry.lastPayload
@@ -122,7 +124,8 @@ export function createShortVideoWatchWriteController({
   }
 
   function dispatch(entry) {
-    const request = { payload: { ...entry.desired }, version: entry.version, startedAt: now() };
+    const request = { payload: { ...entry.desired }, version: entry.version,
+      startedAt: now(), seekCheckpoint: seekCheckpoints?.read(entry.id) };
     entry.inFlight = request;
     entry.lastAttemptAt = request.startedAt;
     entry.ready = false;
@@ -148,6 +151,7 @@ export function createShortVideoWatchWriteController({
       if (entry.watch.completed) entry.desired = { ...entry.desired, completed: true };
       entry.dirty = !current;
       if (current) entry.ready = false;
+      if (request.seekCheckpoint) seekCheckpoints.acknowledge(request.seekCheckpoint);
       publish(entry, false);
     }).catch((error) => {
       if (entries.get(entry.id) !== entry || entry.inFlight !== request) return;

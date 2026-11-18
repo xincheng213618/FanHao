@@ -155,6 +155,7 @@ for (const invalidModule of [{}, { createShortVideoTranscodeStatusView() { throw
 function pageBridge(f) {
   let current = null;
   const env = vm.createContext({ state: f.state, els: { workGrid: f.root }, document: f.document, transcodeManagementPage: f.wrapper,
+    collectionsController: { dismissPlayerPicker() {} },
     shortVideoHomePresentation: null, ensureState() {}, invalidateShortVideoListWork() {}, syncShortVideoNativePlaybackModes() {}, cancelShortVideoPanelLoading() {},
     stopShortVideoSoundPreview() {}, cancelShortVideoAutoNext() {}, cancelShortVideoBrowseGestures() {}, resetShortVideoWindow() {}, clearPendingPlayerClick() {},
     releaseUnusedShortVideoPreloads() {}, releaseAuthorIndex() {}, disposeShortVideoMedia, setBodyClass() {}, renderHome() {}, renderStats() {}, shortVideoOpeningId: "",

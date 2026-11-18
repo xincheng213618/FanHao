@@ -44,9 +44,13 @@ async function fixture({ mobile = false, lazy = false, live = false } = {}) {
   window.matchMedia = () => ({ matches: mobile });
   const env = {
     window, document, state: f.state,
+    captureWebAccount: () => ({ owner: "fixture", revision: "1" }), galleryImageEntries: video => video.images,
+    galleryCheckpointStore: { read: () => null, save() {} },
     els: { workGrid: { querySelector: () => f.root } },
     activeGalleryPlayer: () => currentGallery,
     activePlayer: () => null,
+    isGalleryPost: () => true,
+    shortVideoAutoNextController: null,
     shortVideoWheelController: { cancel() {} },
     cancelShortVideoAutoNext() {}, cancelShortVideoBrowseGestures() {}, cancelShortVideoPanelLoading() {},
     bindShortVideoModalFocusLoop() {}, closeAuthorPanel() {},
@@ -86,6 +90,58 @@ async function fixture({ mobile = false, lazy = false, live = false } = {}) {
   };
   return { ...f, hooks, overlay, close, release,
     current: () => currentGallery, setCurrent: gallery => { currentGallery = gallery; } };
+}
+
+function ordinaryFixture({ alreadyEnded = false, pendingNext = false } = {}) {
+  const browser = new Element("section"), player = new Element("video"), trigger = new Element("button");
+  browser.connected = true;
+  browser.className = "short-video-browser";
+  player.className = "short-video-player";
+  player.ended = alreadyEnded;
+  browser.append(player, trigger);
+  const calls = [];
+  const state = { activeView: "shortVideos", shortVideo: { current: { id: "A" }, autoNext: true } };
+  const document = { activeElement: trigger };
+  let activePlayer = player, activeBrowser = browser;
+  const stillHasOverlay = () => activeBrowser.children.some(node => node.classList.contains("short-video-more-overlay"));
+  const hooks = vm.runInNewContext(`${modalSource}\n({ isolateShortVideoTransientModal, restoreShortVideoTransientModalIsolation });`, {
+    document, state, queueMicrotask,
+    els: { workGrid: { querySelector: () => activeBrowser } },
+    activeGalleryPlayer: () => null,
+    activePlayer: () => activePlayer,
+    isGalleryPost: () => false,
+    hasShortVideoBrowseOverlay: stillHasOverlay,
+    shortVideoWheelController: null,
+    shortVideoAutoNextController: { isPending: () => pendingNext },
+    cancelShortVideoAutoNext() { pendingNext = false; },
+    cancelShortVideoBrowseGestures() {}, cancelShortVideoPanelLoading() {},
+    captureShortVideoPlaybackOwner: player => ({ player, id: state.shortVideo.current.id,
+      intent: player.dataset.shortVideoPlaybackIntentGeneration, src: player.src }),
+    ownsShortVideoPlaybackOwner: owner => Boolean(owner?.player === activePlayer && owner.player.isConnected
+      && owner.id === state.shortVideo.current.id && owner.src === owner.player.src
+      && owner.intent === owner.player.dataset.shortVideoPlaybackIntentGeneration
+      && owner.player.dataset.shortVideoExplicitPlaybackIntent !== "pause"),
+    resumeShortVideoAutoNextAfterOverlay() {
+      if (state.shortVideo.autoNext && activePlayer.ended && !stillHasOverlay()) calls.push(document.activeElement);
+    }
+  });
+  const overlay = () => {
+    const node = new Element("section"); node.className = "short-video-more-overlay";
+    activeBrowser.append(node);
+    hooks.isolateShortVideoTransientModal(node);
+    document.activeElement = node;
+    return node;
+  };
+  const close = (node, options = { resumeAutoNext: true }) => {
+    hooks.restoreShortVideoTransientModalIsolation(node, options);
+    node.remove();
+    document.activeElement = trigger;
+  };
+  return {
+    browser, player, trigger, state, calls, overlay, close,
+    replacePlayer(newPlayer) { activePlayer = newPlayer; },
+    replaceBrowser(newBrowser) { activeBrowser = newBrowser; }
+  };
 }
 
 {
@@ -200,6 +256,7 @@ for (const outOfOrder of [false, true]) {
   const actual = await f.release();
   assert.notEqual(actual, placeholder);
   assert.equal(placeholder.isConnected, false);
+  await f.ready(actual.querySelector(".short-video-gallery-image"));
   assert.equal(actual.classList.contains("is-gallery-timing-paused"), true);
   const audio = actual.querySelector("audio");
   assert.equal(audio.playCalls, 0);
@@ -219,6 +276,7 @@ for (const outOfOrder of [false, true]) {
   f.state.shortVideo.current = nextVideo;
   const nextGallery = f.render(nextVideo, { ghost: false, stage: f.stage });
   f.stage.append(nextGallery); f.setCurrent(nextGallery);
+  await f.ready(nextGallery.querySelector(".short-video-gallery-image"));
   const before = [...f.timers.keys()];
   f.close(modal);
   assert.equal(nextGallery.classList.contains("is-gallery-timing-paused"), false);
@@ -269,6 +327,7 @@ for (const outOfOrder of [false, true]) {
   assert.equal(placeholder.classList.contains("is-gallery-timing-paused"), true);
   const actual = await f.release();
   assert.notEqual(actual, placeholder);
+  await f.ready(actual.querySelector(".short-video-gallery-image"));
   assert.equal(actual.classList.contains("is-gallery-timing-paused"), true);
   const audio = actual.querySelector("audio");
   assert.equal(audio.playCalls, 0, "actual lazy mounting retains replacement pause owners before its sound frame");
@@ -284,6 +343,60 @@ for (const outOfOrder of [false, true]) {
   await f.dispose();
 }
 
+{
+  const f = ordinaryFixture();
+  const overlay = f.overlay();
+  f.player.ended = true;
+  f.close(overlay);
+  assert.deepEqual(f.calls, [], "closing must not start navigation on the focus restoration stack");
+  await settle();
+  assert.deepEqual(f.calls, [f.trigger], "a normal dismissal rechecks the same ended player after focus returns");
+  f.close(overlay);
+  await settle();
+  assert.equal(f.calls.length, 1, "the same modal cannot resume an ended video again after its lease was consumed");
+}
+
+for (const pendingNext of [false, true]) {
+  const f = ordinaryFixture({ alreadyEnded: true, pendingNext });
+  f.close(f.overlay());
+  await settle();
+  assert.equal(f.calls.length, Number(pendingNext), pendingNext
+    ? "a modal preserves an ended request that was pending before the overlay canceled it"
+    : "opening a modal on an already completed boundary does not submit another ended request");
+}
+
+for (const closeOlderFirst of [true, false]) {
+  const f = ordinaryFixture();
+  const first = f.overlay();
+  f.player.ended = true;
+  const second = f.overlay();
+  f.close(closeOlderFirst ? first : second);
+  await settle();
+  assert.deepEqual(f.calls, [], "either close order must honor the remaining modal");
+  f.close(closeOlderFirst ? second : first);
+  await settle();
+  assert.deepEqual(f.calls, [f.trigger], "the last overlay can continue the ended video, even if its own mount was after end");
+}
+
+for (const reason of ["still-playing", "action-close", "disabled", "paused", "source-changed", "replacement-player", "replacement-browser", "new-overlay"]) {
+  const f = ordinaryFixture();
+  const overlay = f.overlay();
+  f.player.ended = reason !== "still-playing";
+  f.close(overlay, reason === "action-close" ? {} : { resumeAutoNext: true });
+  if (reason === "disabled") f.state.shortVideo.autoNext = false;
+  if (reason === "paused") f.player.dataset.shortVideoExplicitPlaybackIntent = "pause";
+  if (reason === "source-changed") f.player.src = "/fixture/replaced";
+  if (reason === "replacement-player") {
+    const replacement = new Element("video"); replacement.ended = true; f.browser.append(replacement); f.replacePlayer(replacement);
+  }
+  if (reason === "replacement-browser") {
+    const replacement = new Element("section"); replacement.connected = true; f.replaceBrowser(replacement);
+  }
+  if (reason === "new-overlay") f.overlay();
+  await settle();
+  assert.deepEqual(f.calls, [], `${reason} must not start a second or unrelated playback`);
+}
+
 delete globalThis.window;
 delete globalThis.document;
-console.log("short-video-modal-playback: independent owners, close ordering, inert leases, lazy/direct replacement, user intent and handoff passed");
+console.log("short-video-modal-playback: gallery leases, focus ordering, lazy/direct replacement, and ordinary ended ownership passed");

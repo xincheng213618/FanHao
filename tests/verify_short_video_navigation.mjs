@@ -20,6 +20,7 @@ function sourceFunction(text, name) {
 }
 const implementation = [source.slice(ownerStart, ownerEnd), ...[
   "promoteAdjacentMedia", "hydratePromotedShortVideo", "loadAdjacentVideos",
+  "hasShortVideoBrowseOverlay", "isShortVideoAuthorPanelConcealed",
   "syncCurrentNavigationDom", "renderBrowserNav", "showHome", "resetShortVideoViewerForHome"
 ].map((name) => sourceFunction(source, name))].join("\n");
 
@@ -38,8 +39,10 @@ function observe(promise) {
 function fixture() {
   const videos = new Map(["a", "b", "c", "d"].map((id) => [id, { id, title: `${id} cached` }]));
   const details = [], adjacent = [], animations = [], collections = [], calls = [], notices = [], errors = [];
+  const drawerCloses = [], openings = [], renders = [];
+  const controlsRevealed = [];
   const cachedNavigation = new Map(), collectionNavigation = new Map();
-  let pendingCollection = false, modal = "";
+  let pendingCollection = false, modal = "", clearScreen = false;
   const playback = { paused: false, playCalls: 0 };
   const state = { activeView: "shortVideos", shortVideo: {
     mode: "feed", collectionId: "", query: "", source: "liked", deleted: "all", authorAccountStatus: "all",
@@ -48,6 +51,10 @@ function fixture() {
   } };
   const buttons = [{ disabled: false, setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; } },
     { disabled: false, setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; } }];
+  const drawer = {
+    isConnected: false, getAttribute: name => name === "aria-modal" ? "false" : null,
+    parentElement: { matches: selector => selector === ".short-video-browser.is-clear-screen" && clearScreen }
+  };
   const panel = (video) => video ? {
     isConnected: true, dataset: { videoId: video.id }, querySelector: () => null
   } : null;
@@ -74,7 +81,11 @@ function fixture() {
     window: { clearTimeout() {}, setTimeout: () => 1, requestAnimationFrame: (callback) => callback() },
     document: { createElement: () => ({ children: [], append(...children) { this.children.push(...children); } }) },
     els: { workGrid: {
-      querySelector: (selector) => modal && selector.split(",").some((part) => part.trim() === modal) ? {} : null,
+      querySelector(selector) {
+        if (selector === ".short-video-browser") return { shortVideoRevealControls: () => controlsRevealed.push(state.shortVideo.current.id) };
+        if (modal && selector.split(",").some(part => part.trim() === modal)) return modal === ".short-video-author-panel" ? drawer : {};
+        return null;
+      },
       querySelectorAll: () => buttons
     } },
     activeReelStack: () => stack, adjacentPlayer: () => null, activeGalleryPlayer: () => null,
@@ -104,13 +115,25 @@ function fixture() {
     flushActiveShortVideoWatch: () => calls.push("flush-watch"),
     markShortVideoPerformance() {}, markShortVideoCacheState() {},
     pulseBoundaryStack: (direction) => calls.push(`boundary:${direction}`),
+    snapStackBack: () => calls.push("snap-back"),
     animateActiveStack: (direction) => { const pending = { ...deferred(), direction }; animations.push(pending); return pending.promise; },
     warmAdjacentVideoPlayer: async () => false,
+    closeAuthorPanel: (panel, options) => {
+      assert.equal(panel, drawer);
+      drawerCloses.push({ ...options });
+      calls.push("close-drawer");
+      panel.isConnected = false;
+      modal = "";
+    },
     promoteAdjacentPanelDom: (direction, video) => { calls.push(`promote:${video.id}`); return Promise.resolve(); },
-    openVideo: async (id) => { calls.push(`open:${id}`); state.shortVideo.current = videos.get(id) || { id }; },
+    openVideo: async (id, options) => {
+      openings.push({ id, ...options });
+      calls.push(`open:${id}`); state.shortVideo.current = videos.get(id) || { id };
+      return true;
+    },
     replaceRoute: (route) => calls.push(`route:${route.shortVideoId}`),
     pushRoute: (route) => calls.push(`push-route:${route.shortVideoId}`),
-    syncActiveControlBar() {}, renderStats() {}, renderView: refresh,
+    syncActiveControlBar() {}, renderStats() {}, renderView: options => { renders.push({ ...options }); refresh(); },
     stopShortVideoSoundPreview() {},
     syncShortVideoModalPlayback() {},
     refreshAdjacentPanelsDom: refresh, resumeActiveSound: () => {
@@ -125,9 +148,9 @@ function fixture() {
   vm.runInContext(`${implementation}\nglobalThis.navigationApi = { beginShortVideoNavigation, cancelShortVideoNavigation, isCurrentShortVideoNavigation, shortVideoNavigationUnknown, hydratePromotedShortVideo, promoteAdjacentMedia, loadAdjacentVideos, openAdjacent, flushQueuedAdjacent, syncCurrentNavigationDom, renderBrowserNav, showHome };`, context);
   return {
     context, state, videos, details, adjacent, animations, collections, calls, notices, errors, playback,
-    cachedNavigation, collectionNavigation, buttons, stack, api: context.navigationApi,
+    cachedNavigation, collectionNavigation, buttons, stack, drawer, drawerCloses, openings, renders, controlsRevealed, api: context.navigationApi,
     setPendingCollection(value) { pendingCollection = value; },
-    setModal(value) { modal = value; },
+    setModal(value, clear = false) { modal = value; clearScreen = clear; drawer.isConnected = value === ".short-video-author-panel"; },
     currentOwner: () => context.shortVideoNavigationState,
     promote: (id, direction = 1) => context.navigationApi.promoteAdjacentMedia(videos.get(id), direction),
     navigate: (direction) => observe(context.navigationApi.openAdjacent(direction)),
@@ -141,6 +164,7 @@ function fixture() {
 {
   const f = fixture();
   f.promote("b"); await flush();
+  assert.deepEqual(f.controlsRevealed, ["b"], "a warm promotion reveals controls for the incoming work without waiting for a native play event");
   assert.equal(f.details.length, 1);
   assert.equal(f.state.shortVideo.prevId, "a", "promotion retains a known reverse neighbor while forward detail is pending");
   assert.equal(f.state.shortVideo.nextId, "");
@@ -155,11 +179,40 @@ function fixture() {
   assert.equal(f.details.length, 1, "repeated gestures share the current pending navigation request");
   assert.equal(f.notices.length, 1, "repeated pending gestures do not repeat the loading notice");
   f.detail(0, { prevId: "a", prevVideo: f.videos.get("a"), nextId: "c", nextVideo: f.videos.get("c") }); await flush();
-  assert.equal(f.animations.length, 1, "the retained direction advances automatically when its neighbor arrives");
-  assert.equal(f.animations[0].direction, 1);
-  f.animations[0].resolve(); await flush();
+  assert.equal(f.animations.length, 0, "a queued destination with metadata but no mounted panel skips the snap");
+  assert(f.calls.includes("route:c"), "the retained direction advances automatically when its neighbor arrives");
   assert.equal(f.state.shortVideo.current.id, "c");
   assert.equal(f.context.queuedAdjacentDirection, 0);
+}
+
+for (const focusInsideToolbar of [true, false]) {
+  const f = fixture();
+  const focusedControl = {};
+  const nextBar = {};
+  const sequence = [];
+  const stage = { focus({ preventScroll }) {
+    assert.equal(preventScroll, true);
+    f.context.document.activeElement = stage;
+    sequence.push("focus");
+  } };
+  const toolbar = {
+    contains: node => focusInsideToolbar && node === focusedControl,
+    shortVideoDispose: () => sequence.push("dispose"),
+    replaceWith(bar) { assert.equal(bar, nextBar); sequence.push("replace"); }
+  };
+  const queryViewer = f.context.els.workGrid.querySelector;
+  f.context.els.workGrid.querySelector = selector => {
+    if (selector === ".short-video-control-bar") return toolbar;
+    if (selector === ".short-video-reel-panel.is-current > .short-video-stage") return stage;
+    return queryViewer(selector);
+  };
+  f.context.document.activeElement = focusedControl;
+  f.context.renderGalleryControlBar = () => nextBar;
+  f.videos.get("b").gallery = true;
+  f.promote("b");
+  assert.deepEqual(sequence, focusInsideToolbar ? ["focus", "dispose", "replace"] : ["dispose", "replace"]);
+  assert.equal(f.context.document.activeElement, focusInsideToolbar ? stage : focusedControl,
+    "a mixed-work promotion recovers focus only when it removes the focused control");
 }
 
 {
@@ -168,13 +221,10 @@ function fixture() {
   f.navigate(1); await flush();
   f.videos.delete("c");
   f.detail(0, { prevId: "a", prevVideo: f.videos.get("a"), nextId: "c" }); await flush();
-  assert.equal(f.adjacent.length, 1, "the cold neighbor thumbnail/detail can still be pending after ids arrive");
-  assert.equal(f.animations.length, 1, "knowing the requested id is sufficient to release its retained gesture");
-  f.animations[0].resolve(); await flush();
+  assert.equal(f.animations.length, 0, "a cold id must not move the reel before the destination exists");
+  assert.equal(f.openings[0]?.id, "c", "knowing the requested id is sufficient to start the retained gesture's detail read");
   assert.equal(f.state.shortVideo.current.id, "c");
-  f.adjacent[0].resolve({ video: { id: "c", title: "old neighbor completion" } }); await flush();
-  assert.equal(f.state.shortVideo.current.id, "c");
-  assert(!f.calls.includes("remember:c"), "the obsolete b hydration cannot commit a neighbor payload after navigation has moved on");
+  assert.equal(f.adjacent.length, 0, "the obsolete b hydration must not start a separate fetch for the new current work");
 }
 
 {
@@ -247,6 +297,66 @@ for (const modal of [".short-video-more-overlay", ".short-video-search-overlay",
   f.setModal("");
   f.api.flushQueuedAdjacent(); await flush();
   assert.equal(f.animations.length, 0, "closing the modal must not replay a cancelled gesture");
+}
+
+for (const gallery of [false, true]) {
+  const f = fixture();
+  f.state.shortVideo.current.gallery = gallery;
+  f.setModal(".short-video-author-panel", true);
+  f.context.queuedAdjacentDirection = 1;
+  f.api.flushQueuedAdjacent();
+  assert.equal(f.animations.length, 1, "a concealed drawer allows a queued gesture to start navigation");
+  assert.equal(f.drawer.isConnected, true, "the drawer remains intact while navigation is still uncommitted");
+
+  f.animations[0].resolve(); await flush();
+  assert.equal(f.state.shortVideo.current.id, "b");
+  assert.deepEqual(f.drawerCloses, [{ animate: false, restorePlayback: false, restoreFocus: false, restoreFeed: false }]);
+  assert.equal(f.drawer.isConnected, false);
+  assert.deepEqual(f.calls.filter(call => call === "close-drawer" || call.startsWith("promote:")), ["close-drawer", "promote:b"],
+    "the old drawer closes before an adjacent panel is promoted in place");
+}
+
+for (const outcome of ["boundary", "superseded"]) {
+  const f = fixture();
+  f.state.shortVideo.current.gallery = true;
+  f.setModal(".short-video-author-panel", true);
+  if (outcome === "boundary") {
+    f.state.shortVideo.nextId = "";
+    f.state.shortVideo.nextVideo = null;
+  }
+  const navigation = f.navigate(1);
+  if (outcome === "superseded") {
+    f.state.activeView = "home";
+    f.animations[0].resolve();
+  } else {
+    assert(f.calls.includes("boundary:1"));
+  }
+  await flush();
+  assert.equal(navigation.state, "fulfilled");
+  assert.equal(f.state.shortVideo.current.id, "a");
+  assert.equal(f.drawer.isConnected, true, `${outcome}: an unaccepted navigation cannot dismiss a concealed drawer`);
+  assert.deepEqual(f.drawerCloses, []);
+}
+
+for (const cached of [false, true]) {
+  const f = fixture();
+  f.state.shortVideo.current.gallery = true;
+  f.setModal(".short-video-author-panel", true);
+  f.stack.next = null;
+  if (!cached) {
+    f.videos.delete("b");
+    f.state.shortVideo.nextVideo = null;
+  }
+  const navigation = f.navigate(1);
+  await flush();
+  assert.equal(f.animations.length, 0, "a full replacement never snaps toward an absent panel");
+  assert.equal(navigation.state, "fulfilled");
+  assert.equal(f.state.shortVideo.current.id, "b");
+  assert.deepEqual(f.drawerCloses, [], "only in-place promotion explicitly closes a drawer before the destination replaces the viewer");
+  assert.equal(cached ? f.renders[0]?.preserveClearScreen : f.openings[0]?.preserveClearScreen, true,
+    "a cached full render and a cold open both carry clear screen forward");
+  assert.equal(cached ? f.renders[0]?.preservePlayerFocus : f.openings[0]?.preservePlayerFocus, true,
+    "a full replacement restores focus when the outgoing viewer owned it");
 }
 
 {
@@ -340,7 +450,7 @@ for (const payload of [{ video: { id: "b" } }, { video: { id: "wrong-video" }, p
   f.state.shortVideo.collectionData.hasMore = false;
   f.state.shortVideo.nextId = "c"; f.state.shortVideo.nextVideo = f.videos.get("c");
   f.collections[0].resolve(f.collectionNavigation.get("b")); await flush();
-  assert.equal(f.animations.length, 1, "a retained collection gesture continues when the next page supplies its neighbor");
+  assert.equal(f.animations.length, 1, "a retained collection gesture continues when the next page mounts its neighbor");
   f.animations[0].resolve(); await flush();
   assert.equal(f.state.shortVideo.current.id, "c");
 }

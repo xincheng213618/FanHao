@@ -1,6 +1,6 @@
-// Own one ended request until navigation is known. No polling timer is needed:
-// detail completion and explicit navigation updates both flush the same request.
-export function createShortVideoAutoNextController({ capture, owns, getNavigation, loadNavigation,
+// Own one ended request while its navigation and destination are prepared.
+// Detail completion and explicit navigation updates flush the same request.
+export function createShortVideoAutoNextController({ capture, owns, getNavigation, loadNavigation, prepareNext,
   advance, boundary, waiting = () => {}, failed = () => {}, onStateChange = () => {} }) {
   let pending = null, completed = null, submitting = false, disposed = false;
   const notify = () => onStateChange({
@@ -8,8 +8,15 @@ export function createShortVideoAutoNextController({ capture, owns, getNavigatio
     owner: pending?.owner || completed?.owner || null
   });
   const current = (entry) => !disposed && pending === entry && owns(entry.owner);
+  const cancelPreparation = (entry) => {
+    const preparation = entry?.preparation;
+    if (!preparation) return;
+    entry.preparation = null;
+    preparation.controller.abort();
+  };
   function cancel() {
     const changed = Boolean(pending || (!submitting && completed));
+    cancelPreparation(pending);
     pending = null;
     // A synchronous navigation/boundary callback can itself cancel playback
     // work. Retain this completion during that call to deduplicate repeated
@@ -19,33 +26,74 @@ export function createShortVideoAutoNextController({ capture, owns, getNavigatio
   }
   const fail = (entry, error) => {
     if (!current(entry)) { if (pending === entry) cancel(); return; }
+    cancelPreparation(entry);
     pending = null;
     entry.phase = "failed";
     completed = entry;
     failed(error, entry.owner);
     notify();
   };
+  function beginWaiting(entry) {
+    if (entry.phase !== "waiting") {
+      entry.phase = "waiting";
+      waiting(entry.owner);
+      if (!current(entry)) return false;
+      notify();
+    }
+    return current(entry);
+  }
+  function submit(entry, nextId, video) {
+    pending = null;
+    completed = entry;
+    entry.phase = "advanced";
+    const isCurrent = () => completed === entry && owns(entry.owner);
+    const reportFailure = (error) => {
+      if (!isCurrent()) return;
+      entry.phase = "failed";
+      failed(error, entry.owner);
+      notify();
+    };
+    notify();
+    if (!isCurrent()) return;
+    submitting = true;
+    try {
+      Promise.resolve(advance(entry.owner, nextId, { video, isCurrent })).catch(reportFailure);
+    } catch (error) { reportFailure(error); }
+    finally { submitting = false; }
+  }
+  function prepare(entry, nextId) {
+    if (!beginWaiting(entry)) return;
+    const preparation = { id: nextId, controller: new AbortController() };
+    entry.preparation = preparation;
+    const isCurrent = () => current(entry) && entry.preparation === preparation;
+    const settle = (result) => {
+      if (!isCurrent()) {
+        if (pending === entry && entry.preparation === preparation) cancel();
+        return;
+      }
+      entry.preparation = null;
+      entry.prepared = { id: nextId, ...result };
+      drive(entry);
+    };
+    let request;
+    try { request = prepareNext(entry.owner, nextId, { signal: preparation.controller.signal, isCurrent }); }
+    catch (error) { settle({ error }); return; }
+    Promise.resolve(request).then(video => settle({ video }), error => settle({ error }));
+  }
   function drive(entry, settled = false) {
     if (!current(entry)) { if (pending === entry) cancel(); return; }
     let navigation;
     try { navigation = getNavigation(entry.owner); } catch (error) { fail(entry, error); return; }
-    if (navigation?.nextId) {
-      if (String(navigation.nextId) === String(entry.owner.id)) { fail(entry, new Error("相邻作品信息无效，请重试")); return; }
-      pending = null;
-      completed = entry;
-      entry.phase = "advanced";
-      notify();
-      if (completed !== entry || !owns(entry.owner)) return;
-      submitting = true;
-      try {
-        Promise.resolve(advance(entry.owner, navigation.nextId)).catch((error) => {
-          if (completed === entry && owns(entry.owner)) {
-            entry.phase = "failed"; failed(error, entry.owner); notify();
-          }
-        });
-      } catch (error) {
-        if (completed === entry && owns(entry.owner)) { entry.phase = "failed"; failed(error, entry.owner); notify(); }
-      } finally { submitting = false; }
+    const nextId = String(navigation?.nextId || "");
+    if (entry.preparation?.id === nextId) return;
+    cancelPreparation(entry);
+    if (entry.prepared?.id !== nextId) entry.prepared = null;
+    if (nextId) {
+      if (nextId === String(entry.owner.id)) { fail(entry, new Error("相邻作品信息无效，请重试")); return; }
+      if (entry.prepared && "error" in entry.prepared) fail(entry, entry.prepared.error);
+      else if (entry.prepared) submit(entry, nextId, entry.prepared.video);
+      else if (navigation.needsPreparation) prepare(entry, nextId);
+      else submit(entry, nextId);
       return;
     }
     if (navigation?.known) {
@@ -58,13 +106,7 @@ export function createShortVideoAutoNextController({ capture, owns, getNavigatio
       return;
     }
     if (navigation?.error || settled) { fail(entry, new Error("相邻作品读取失败，请再次切换重试")); return; }
-    if (entry.phase !== "waiting") {
-      entry.phase = "waiting";
-      waiting(entry.owner);
-      if (!current(entry)) return;
-      notify();
-      if (!current(entry)) return;
-    }
+    if (!beginWaiting(entry)) return;
     if (entry.loading) return;
     entry.loading = true;
     let request;
@@ -73,7 +115,10 @@ export function createShortVideoAutoNextController({ capture, owns, getNavigatio
       if (!current(entry)) { if (pending === entry) cancel(); return; }
       entry.loading = false;
       drive(entry, true);
-    }, (error) => fail(entry, error));
+    }, (error) => {
+      entry.loading = false;
+      if (!entry.preparation) fail(entry, error);
+    });
   }
   function ended(kind, target) {
     if (disposed) return false;

@@ -19,6 +19,7 @@ export function createShortVideoCollectionsController(dependencies) {
     ensureListCards,
     getListCards,
     interactionState,
+    mountPlayerPicker,
     onNavigationChange,
     onScopeChange,
     onOpenVideo,
@@ -45,13 +46,13 @@ export function createShortVideoCollectionsController(dependencies) {
   let collectionFeedReturnWindow = null;
   let collectionsReadController = null;
   let collectionVideoRequest = null;
-  let dismissPicker = null;
+  let activePicker = null;
   const collectionApi = (path, options = {}) => options.method && options.method.toUpperCase() !== "GET"
     ? retryShortVideoCollectionRequest(() => api(path, options))
     : runShortVideoRead(signal => retryShortVideoCollectionRequest(() => api(path, { ...options, signal }), { signal }), { signal: options.signal });
 
   function cancelReads() {
-    dismissPicker?.({ restoreFocus: false });
+    activePicker?.close({ restoreFocus: false, restorePlayback: false });
     collectionRequestId += 1;
     collectionVideoRequestId += 1;
     collectionPageRequest?.controller.abort();
@@ -63,6 +64,10 @@ export function createShortVideoCollectionsController(dependencies) {
     collectionsRequest = null;
     state.shortVideo.collectionLoading = false;
     state.shortVideo.collectionsLoading = false;
+  }
+
+  function dismissPlayerPicker() {
+    if (activePicker?.player) activePicker.close({ restoreFocus: false, restorePlayback: false });
   }
 
   function captureViewOwner({ video = false } = {}) {
@@ -265,11 +270,14 @@ export function createShortVideoCollectionsController(dependencies) {
   }
 
   async function showPicker(video = null, options = {}) {
+    const { trigger, playerBrowser, isPlayerCurrent } = options;
     const owner = captureViewOwner({ video: true });
+    const ownsPlayer = () => !playerBrowser || (playerBrowser.isConnected && isPlayerCurrent?.());
+    if (!ownsPlayer()) return;
+    const host = playerBrowser || document.body;
     const existing = document.querySelector(".short-video-collection-picker");
-    if (existing?._closeCollectionPicker) existing._closeCollectionPicker();
-    else existing?.remove();
-    const returnFocus = document.activeElement;
+    const previousPicker = activePicker;
+    const returnFocus = trigger || document.activeElement;
     const overlay = document.createElement("div");
     overlay.className = "short-video-collection-picker";
     const dialog = document.createElement("section");
@@ -278,17 +286,25 @@ export function createShortVideoCollectionsController(dependencies) {
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("aria-label", video ? "加入清单" : "新建清单");
     dialog.tabIndex = -1;
-    const closePicker = ({ restoreFocus = true } = {}) => {
-      if (dismissPicker === closePicker) dismissPicker = null;
-      if (!overlay.isConnected) return;
+    let closed = false;
+    let releasePlayerPicker;
+    const ownsPicker = () => !closed && overlay.isConnected && overlay.parentElement === host
+      && ownsView(owner) && ownsPlayer();
+    const closePicker = ({ restoreFocus = true, restorePlayback = true } = {}) => {
+      if (closed) return;
+      const current = ownsPicker();
+      closed = true;
+      if (activePicker?.close === closePicker) activePicker = null;
       overlay.remove();
-      if (!restoreFocus || !ownsView(owner)) return;
-      const fallback = document.querySelector(".short-video-rail-button.is-collection")
-        || document.querySelector(".short-video-collection-create");
-      (returnFocus?.isConnected ? returnFocus : fallback)?.focus?.({ preventScroll: true });
+      releasePlayerPicker?.({ restorePlayback: restorePlayback && current });
+      if (!restoreFocus || !current) return;
+      const reel = playerBrowser?.querySelector(".short-video-reel-panel.is-current");
+      const fallback = playerBrowser ? reel?.querySelector(".short-video-rail-button.is-collection")
+        : document.querySelector(".short-video-rail-button.is-collection") || document.querySelector(".short-video-collection-create");
+      const validFocus = returnFocus?.isConnected && (!playerBrowser || reel?.contains(returnFocus));
+      (validFocus ? returnFocus : fallback)?.focus?.({ preventScroll: true });
     };
     overlay._closeCollectionPicker = closePicker;
-    dismissPicker = closePicker;
     overlay.addEventListener("click", (event) => {
       if (event.target === overlay) closePicker();
     });
@@ -296,6 +312,7 @@ export function createShortVideoCollectionsController(dependencies) {
       if (event.isComposing || event.keyCode === 229 || composing) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         closePicker();
         return;
       }
@@ -325,7 +342,7 @@ export function createShortVideoCollectionsController(dependencies) {
     close.className = "short-video-collection-picker-close";
     close.setAttribute("aria-label", "关闭");
     close.append(createIcon("close"));
-    close.addEventListener("click", closePicker);
+    close.addEventListener("click", () => closePicker());
     header.append(title, close);
 
     const form = document.createElement("form");
@@ -388,8 +405,13 @@ export function createShortVideoCollectionsController(dependencies) {
     const completed = new Set();
     const rows = new Map();
     overlay.append(dialog);
-    document.body.append(overlay);
-    const ownsPicker = () => ownsView(owner) && overlay.isConnected;
+    host.append(overlay);
+    if (playerBrowser) releasePlayerPicker = mountPlayerPicker?.(overlay);
+    // The next playback picker acquires its lease before the previous one releases.
+    activePicker = { close: closePicker, player: Boolean(playerBrowser) };
+    const closePrevious = previousPicker?.close || existing?._closeCollectionPicker;
+    if (closePrevious) closePrevious({ restoreFocus: false, restorePlayback: false });
+    else existing?.remove();
 
     function syncChoices() {
       controls.hidden = rows.size === 0;
@@ -427,6 +449,9 @@ export function createShortVideoCollectionsController(dependencies) {
       dialog.setAttribute("aria-busy", "true");
       status.textContent = "";
       syncChoices();
+      if (!dialog.contains(document.activeElement) || document.activeElement?.disabled) {
+        dialog.focus({ preventScroll: true });
+      }
       let failed = false;
       try {
         await run();
@@ -457,7 +482,7 @@ export function createShortVideoCollectionsController(dependencies) {
     function finishPicker(message) {
       if (!ownsPicker()) return false;
       closePicker();
-      render();
+      if (!playerBrowser) render();
       if (message) showToast(message);
       return true;
     }
@@ -1146,6 +1171,7 @@ export function createShortVideoCollectionsController(dependencies) {
 
   return Object.freeze({
     cancelReads,
+    dismissPlayerPicker,
     collectionNavigation,
     forgetVideos,
     loadCollection,

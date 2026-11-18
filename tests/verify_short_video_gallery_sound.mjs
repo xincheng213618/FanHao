@@ -15,8 +15,9 @@ const settle = async () => { for (let index = 0; index < 16; index++) await Prom
 const localSound = { localAvailable: true, previewUrl: "/fixture/background" };
 const denied = () => new DOMException("autoplay denied", "NotAllowedError");
 
-async function fixture({ paused = false, live = false, factory = galleryFixture } = {}) {
-  const f = factory({ live }); await f.readyAll();
+async function fixture({ paused = false, live = false, posters = false, cold = false, factory = galleryFixture } = {}) {
+  const f = factory({ live, posters });
+  if (!cold) await f.readyAll();
   if (paused) f.gallery.shortVideoGalleryPause("user");
   f.gallery.shortVideoGalleryUpdateMetadata({ id: f.video.id, sound: localSound });
   const audio = f.gallery.querySelector("audio"), requests = [];
@@ -38,6 +39,66 @@ async function fixture({ paused = false, live = false, factory = galleryFixture 
     galleryPaused: f.gallery.shortVideoGalleryIsPaused(), index: f.gallery.dataset.galleryIndex
   });
   return { ...f, audio, requests, snapshot };
+}
+
+for (const live of [false, true]) {
+  const f = await fixture({ live, posters: live, cold: true });
+  const artworkAt = index => f.elements.find(node => node.src === `/fixture/${live ? "poster" : "item"}/${index}`);
+  await f.flushFrames();
+  assert.equal(f.audio.playCalls, 0, "local music remains dormant while the first artwork loads");
+  const play = f.gallery.shortVideoGalleryPlaySound();
+  assert.equal(f.audio.playCalls, 0, "an explicit start also waits for the first artwork");
+  assert.equal(await play, false);
+  const restore = f.gallery.shortVideoGalleryRestoreSound();
+  assert.equal(f.audio.playCalls, 0, "restoring sound does not advance the soundtrack under a loading canvas");
+  assert.equal(await restore, "waiting");
+  await f.ready(artworkAt(0));
+  if (live) assert.equal(f.gallery.querySelector("video").readyState, 0, "the first live clip is still loading");
+  assert.equal(f.gallery.getAttribute("aria-busy"), "false");
+  assert.equal(f.audio.playCalls, 1, "the first visible artwork starts the pending soundtrack once");
+  f.requests[0].resolve(); await settle();
+
+  f.audio.currentTime = 1.25;
+  await f.ready(artworkAt(1));
+  f.gallery.shortVideoGalleryMove(1); await settle();
+  assert.equal(f.gallery.dataset.galleryIndex, "1");
+  assert.equal(f.gallery.querySelector("audio"), f.audio);
+  assert.equal(f.audio.playCalls, 1, "subsequent pictures reuse the already-playing soundtrack");
+  assert.equal(f.audio.currentTime, 1.25);
+  await f.dispose();
+}
+
+{
+  const f = await fixture({ cold: true });
+  await f.ready(f.gallery.querySelector(".short-video-gallery-image"));
+  await f.flushFrames();
+  assert.equal(f.audio.playCalls, 1, "an already-decoded first image and the attachment frame cannot start two requests");
+  f.requests[0].resolve(); await settle();
+  await f.dispose();
+}
+
+{
+  const f = await fixture({ paused: true, cold: true });
+  await f.flushFrames();
+  await f.ready(f.gallery.querySelector(".short-video-gallery-image"));
+  assert.equal(f.audio.playCalls, 0, "the first artwork cannot override the user's pause");
+  f.gallery.shortVideoGalleryResume("user");
+  assert.equal(f.audio.playCalls, 1);
+  f.requests[0].resolve(); await settle();
+  await f.dispose();
+}
+
+{
+  const f = await fixture({ cold: true });
+  const artwork = f.gallery.querySelector(".short-video-gallery-image");
+  await f.flushFrames();
+  f.gallery.shortVideoGallerySetActive(false);
+  await f.ready(artwork);
+  assert.equal(f.audio.playCalls, 0, "an artwork ready in a stale role leaves its soundtrack silent");
+  f.gallery.shortVideoGallerySetActive(true);
+  assert.equal(f.audio.playCalls, 1, "promotion may start the still-owned visible gallery");
+  f.requests[0].resolve(); await settle();
+  await f.dispose();
 }
 
 async function newerPlaySurvives(factory = galleryFixture) {
@@ -110,6 +171,94 @@ for (const name of ["AbortError", "NotSupportedError", "NetworkError"]) {
   await f.dispose();
 }
 
+function installSoundReadFailure(f, time = 0) {
+  let loads = 0;
+  f.audio.networkState = 3;
+  f.audio.currentTime = time;
+  f.audio.paused = true;
+  f.audio.error = { code: 2, message: "media read failed" };
+  f.audio.load = () => {
+    loads++;
+    f.audio.networkState = 2;
+    f.audio.error = null;
+    f.audio.currentTime = 0;
+  };
+  f.audio.dispatchEvent(new Event("error"));
+  return () => loads;
+}
+
+{
+  const f = await fixture();
+  await f.flushFrames();
+  f.requests[0].resolve(); await settle();
+  const loads = installSoundReadFailure(f, 2.5);
+  assert.equal(f.snapshot().soundState, "error");
+  assert.equal(await f.gallery.shortVideoGalleryPlaySound(), false);
+  assert.equal(loads(), 0, "automatic playback never reloads failed media");
+  const retry = f.gallery.shortVideoGalleryRestoreSound();
+  assert.equal(loads(), 1, "one explicit retry reloads the failed source");
+  assert.equal(f.gallery.querySelector("audio"), f.audio);
+  assert.equal(f.audio.currentTime, 2.5, "a reload retains the prior audio position when available");
+  f.audio.dispatchEvent(new Event("emptied"));
+  f.audio.dispatchEvent(new Event("seeking"));
+  f.requests[1].resolve(); assert.equal(await retry, "playing", "reload's native reset and resume seek keep the play request owned");
+  assert.equal(f.snapshot().soundState, "playing");
+  await f.dispose();
+}
+
+for (const [failure, expected] of [
+  ["network", "failed"],
+  ["autoplay", "blocked"],
+  ["native-with-policy-rejection", "failed"]
+]) {
+  const f = await fixture();
+  await f.flushFrames();
+  f.requests[0].resolve(); await settle();
+  const loads = installSoundReadFailure(f);
+  const retry = f.gallery.shortVideoGalleryRestoreSound();
+  f.audio.dispatchEvent(new Event("emptied"));
+  f.audio.paused = true;
+  if (failure === "native-with-policy-rejection") {
+    f.audio.error = { code: 2, message: "media read failed again" };
+    f.audio.dispatchEvent(new Event("error"));
+  }
+  f.requests[1].reject(failure === "network" ? new DOMException("read failed again", "NetworkError") : denied());
+  await settle();
+  if (failure === "autoplay") f.requests[2].resolve();
+  assert.equal(await retry, expected, "only a policy failure reports autoplay blocking");
+  assert.equal(loads(), 1);
+  await f.dispose();
+}
+
+for (const paused of [false, true]) {
+  const f = await fixture({ paused, cold: !paused });
+  await f.flushFrames();
+  const loads = installSoundReadFailure(f);
+  assert.equal(await f.gallery.shortVideoGalleryRestoreSound(), paused ? "paused" : "waiting");
+  assert.equal(loads(), 1);
+  assert.equal(f.audio.playCalls, 0, "reloading must respect pause and first-artwork gates");
+  f.audio.dispatchEvent(new Event("emptied"));
+  if (paused) f.gallery.shortVideoGalleryResume("user");
+  else await f.ready(f.gallery.querySelector(".short-video-gallery-image"));
+  assert.equal(f.audio.playCalls, 1);
+  f.requests[0].resolve(); await settle();
+  await f.dispose();
+}
+
+{
+  const f = await fixture();
+  await f.flushFrames();
+  f.requests[0].resolve(); await settle();
+  installSoundReadFailure(f);
+  const retry = f.gallery.shortVideoGalleryRestoreSound();
+  f.audio.dataset.shortVideoSourceGeneration = "1";
+  f.audio.dispatchEvent(new Event("emptied"));
+  f.requests[1].reject(denied());
+  assert.equal(await retry, "missing", "the retry cannot ignore an emptied event from a new source generation");
+  assert.equal(f.snapshot().blocked, false);
+  await f.dispose();
+}
+
 {
   const f = await fixture(); f.state.shortVideo.muted = true; f.audio.muted = true;
   await f.flushFrames(); f.audio.paused = true; f.requests[0].reject(denied()); await settle();
@@ -165,6 +314,62 @@ for (const completion of ["resolve", "reject"]) {
   await f.dispose();
 }
 
+for (const pickerClosesFirst of [true, false]) {
+  const f = await fixture({ live: true });
+  await f.flushFrames();
+  f.requests[0].resolve();
+  await settle();
+  const clip = f.gallery.querySelector("video");
+  const picker = {}, other = {};
+  clip.currentTime = 2.75;
+  let audioTime = 5.25, audioSeeks = 0;
+  Object.defineProperty(f.audio, "currentTime", {
+    get: () => audioTime,
+    set(value) { audioTime = value; audioSeeks += 1; }
+  });
+  const { source, muted, volume } = f.snapshot();
+  f.gallery.shortVideoGalleryPause(picker, { pauseSound: true });
+  f.gallery.shortVideoGalleryPause(other);
+  assert.equal(f.audio.paused, true, "the picker freezes an established soundtrack");
+  assert.equal(clip.paused, true);
+  assert.equal(f.gallery.shortVideoGalleryIsPaused(), false, "the picker does not set a user pause");
+  f.gallery.shortVideoGalleryResume(pickerClosesFirst ? picker : other);
+  assert.equal(f.audio.playCalls, 1, "neither close order can bypass a remaining timing lease");
+  assert.equal(f.audio.currentTime, 5.25);
+  assert.equal(clip.currentTime, 2.75);
+  f.gallery.shortVideoGalleryResume(pickerClosesFirst ? other : picker);
+  assert.equal(f.audio.playCalls, 2);
+  f.requests[1].resolve();
+  await settle();
+  assert.equal(f.gallery.querySelector("audio"), f.audio);
+  assert.equal(f.audio.currentTime, 5.25, "the original soundtrack resumes without a seek");
+  assert.equal(audioSeeks, 0);
+  assert.equal(clip.currentTime, 2.75);
+  assert.deepEqual([f.audio.src, f.audio.muted, f.audio.volume], [source, muted, volume]);
+  await f.dispose();
+}
+
+{
+  const f = await fixture();
+  await f.flushFrames();
+  const picker = {};
+  f.gallery.shortVideoGalleryPause(picker, { pauseSound: true });
+  const held = f.snapshot();
+  f.requests[0].reject(new DOMException("interrupted by the picker", "AbortError"));
+  await settle();
+  assert.deepEqual(f.snapshot(), held, "an aborted native play request cannot take over the picker pause");
+  f.gallery.shortVideoGalleryPause("user");
+  f.gallery.shortVideoGalleryResume(picker);
+  assert.equal(f.audio.paused, true);
+  assert.equal(f.audio.playCalls, 1, "closing the picker cannot revoke a user pause");
+  f.gallery.shortVideoGalleryResume("user");
+  assert.equal(f.audio.playCalls, 2);
+  f.requests[1].resolve();
+  await settle();
+  assert.equal(f.audio.paused, false);
+  await f.dispose();
+}
+
 {
   const f = await fixture({ paused: true }); await f.flushFrames(); assert.equal(f.audio.playCalls, 0);
   f.gallery.shortVideoGalleryResume("user"); f.requests[0].resolve(); await settle();
@@ -208,4 +413,4 @@ const unguardedFixture = await loadFixture(helpers.replace(galleryFile.href, ung
 await assert.rejects(newerPlaySurvives(unguardedFixture), /old permission failure cannot mute or retry/);
 
 delete globalThis.window; delete globalThis.document;
-console.log("short-video-gallery-sound: passed actual request/source/role/intent ownership, permission fallback, deferred music and stale completion negative control");
+console.log("short-video-gallery-sound: passed first-artwork timing, explicit media retry, request/source/role/intent ownership, permission fallback and stale completion negative control");

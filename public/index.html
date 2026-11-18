@@ -97,7 +97,7 @@
         };
         document.addEventListener("DOMContentLoaded", renderStartupNotice, { once: true });
         const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(window.location.pathname);
-        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-00e4933b0819";
+        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-332d700f3761";
         const preloadEntryModule = (href) => {
           const modulePreload = document.createElement("link");
           modulePreload.rel = "modulepreload";
@@ -113,14 +113,14 @@
           "/css/foundation.css?v=20260710-web-css-modules-01",
           "/css/shell.css?v=20260713-search-index-02",
           "/modules/short-videos/styles/list.css?v=20261116-author-collector-status-01",
-          "/modules/short-videos/styles/viewer.css?v=20261027-caption-01",
-          "/modules/short-videos/styles/gallery-navigation.css?v=20260711-player-modal-focus-75",
-          "/modules/short-videos/styles/panels.css?v=20261027-speed-picker-01",
-          "/modules/short-videos/styles/responsive.css?v=20261027-caption-01"
+          "/modules/short-videos/styles/viewer.css?v=20261119-gallery-swipe-timeline-01",
+          "/modules/short-videos/styles/gallery-navigation.css?v=20261118-gallery-idle-controls-02",
+          "/modules/short-videos/styles/panels.css?v=20261119-gallery-seek-preview-01",
+          "/modules/short-videos/styles/responsive.css?v=20261119-player-timeline-01"
         ];
         const shortVideoViewerStyleUrls = [
-          "/modules/short-videos/styles/viewer.css?v=20261027-caption-01",
-          "/modules/short-videos/styles/gallery-navigation.css?v=20260711-player-modal-focus-75"
+          "/modules/short-videos/styles/viewer.css?v=20261119-gallery-swipe-timeline-01",
+          "/modules/short-videos/styles/gallery-navigation.css?v=20261118-gallery-idle-controls-02"
         ];
         const fanhaoStyleUrls = [
           "/css/foundation.css?v=20260710-web-css-modules-01",
@@ -358,7 +358,7 @@
       const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(pathname);
       const standaloneEntry = /^\/(?:gallery|photo|photos|photo-sets|manga|media|video|videos|movie|movies|tv|novel|novels|music|musics|songs)(?:\/|$)/.test(pathname) || /^\/western\/.+/.test(pathname);
       if (shortVideoEntry) {
-        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-00e4933b0819");
+        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-332d700f3761");
         shortVideoModulePromise.catch(() => window.__fanhaoReportStartupFailure?.());
         await window.__fanhaoStylesReady;
         try {

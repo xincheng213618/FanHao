@@ -35,9 +35,10 @@ function media(document, id = "A") {
   return node;
 }
 
-function integration({ browser, window, document, state }) {
+function integration({ browser, window, document, state }, mobile) {
   const root = new Element(); root.connected = true; browser.connected = false; root.append(browser);
   const reel = new Element(); reel.className = "short-video-reel-panel is-current";
+  reel.dataset.videoId = state.shortVideo.current.id;
   const trigger = new Element("button"); trigger.className = "short-video-caption-author";
   const main = media(document); reel.append(main, trigger); browser.append(reel); document.activeElement = trigger;
   Object.defineProperty(root, "innerHTML", { set() { root.replaceChildren(); } });
@@ -46,21 +47,29 @@ function integration({ browser, window, document, state }) {
     const entry = { type, callback }; listeners.add(entry);
     options.signal?.addEventListener("abort", () => listeners.delete(entry), { once: true });
   };
-  window.matchMedia = query => ({ matches: query.includes("max-width") });
+  window.matchMedia = query => ({ matches: mobile && query.includes("max-width") });
   const env = vm.createContext({
     window, document, AbortController, Date, state, els: { workGrid: root }, disposeShortVideoMedia,
     authorPanelVideoRequestId: 0, authorPanelReturnFeed: { original: true }, authorPanelVideoCache: null, authorPanelTileMap: null,
-    shortVideoOpeningId: "", shortVideoHomePresentation: null, shortVideoWheelController: null,
+    shortVideoOpeningId: "", shortVideoHomePresentation: null, shortVideoWheelController: null, shortVideoAutoNextController: null,
+    wheelLocked: false, queuedAdjacentDirection: 0,
     activePlayer: () => main, activeGalleryPlayer: () => null,
+    captureShortVideoPlaybackOwner: player => ({ player }),
     cancelShortVideoPanelLoading() {}, cancelShortVideoAutoNext() {}, cancelShortVideoBrowseGestures() {}, clearPendingPlayerClick() {}, stopShortVideoSoundPreview() {},
     syncShortVideoNativePlaybackModes() {}, resetShortVideoWindow() {}, ensureState() {}, setBodyClass() {},
     releaseUnusedShortVideoPreloads() {}, releaseAuthorIndex() {},
+    collectionsController: { dismissPlayerPicker() {} },
     transcodeManagementPage: { stop() {} }, renderHome() {}, renderBrowser() { contexts.push("new-browser"); },
     bindShortVideoModalFocusLoop() {},
-    restoreAuthorPanelFeed: async () => { calls.push("restore-feed"); }, showError: error => { throw error; }
+    restoreAuthorPanelFeed: async () => { calls.push("restore-feed"); },
+    resumeShortVideoAutoNextAfterOverlay: () => {
+      assert.equal(browser.querySelector(".short-video-author-panel"), null, "auto-next must wait for the drawer to be removed");
+      calls.push("resume-auto-next");
+    },
+    showError: error => { throw error; }
   });
   vm.runInContext(`${names.map(take).join("\n")}\nglobalThis.api = { ${names.join(", ")} };`, env);
-  return { root, browser, main, trigger, env, api: env.api, calls, contexts, listeners, deps: {
+  return { root, browser, reel, main, trigger, env, api: env.api, calls, contexts, listeners, deps: {
     els: { workGrid: root }, closeAuthorPanel: env.api.closeAuthorPanel,
     bindAuthorPanelDragToClose: env.api.bindAuthorPanelDragToClose,
     isolateAuthorPanelAsMobileModal: env.api.isolateAuthorPanelAsMobileModal,
@@ -69,8 +78,9 @@ function integration({ browser, window, document, state }) {
     currentAuthorPanelVideoRequestId: () => env.authorPanelVideoRequestId
   } };
 }
-async function fixture(options = {}) {
-  const f = await authorFixture({ initialTab: "comments", switchAuthorFeed: false, setup: integration, ...options });
+async function fixture({ mobile = true, ...options } = {}) {
+  const f = await authorFixture({ initialTab: "comments", switchAuthorFeed: false,
+    setup: (context) => integration(context, mobile), ...options });
   return { ...f, ...f.integration };
 }
 const oldGlobals = { window: globalThis.window, document: globalThis.document, ResizeObserver: globalThis.ResizeObserver };
@@ -114,7 +124,20 @@ try {
   }
 
   {
-    const f = await fixture(); f.api.closeAuthorPanel(f.panel);
+    const f = await fixture({ mobile: false });
+    assert.equal(f.panel.getAttribute("aria-modal"), "false");
+    f.api.closeAuthorPanel(f.panel);
+    assert.equal(f.panel.isConnected, true);
+    assert.deepEqual(f.calls, [], "the closing animation still owns the desktop drawer");
+    const finish = f.timers.get(f.panel._shortVideoCloseTimer).callback;
+    finish(); finish();
+    assert.equal(f.panel.isConnected, false);
+    assert.deepEqual(f.calls, ["restore-feed", "resume-auto-next"],
+      "start navigation restoration before rechecking auto-next once after the desktop drawer is removed");
+  }
+
+  {
+    const f = await fixture({ mobile: false }); f.api.closeAuthorPanel(f.panel);
     const finish = f.timers.get(f.panel._shortVideoCloseTimer).callback;
     f.api.closeAuthorPanel(f.panel, { animate: false, restoreFeed: false, restoreFocus: false });
     assert.equal(f.panel.isConnected, false, "a forced close overrides an in-progress closing animation immediately");
@@ -127,7 +150,40 @@ try {
   }
 
   {
-    const f = await fixture(); f.api.closeAuthorPanel(f.panel);
+    const f = await fixture({ mobile: false });
+    f.api.closeAuthorPanel(f.panel, { animate: false, restorePlayback: false });
+    assert.equal(f.panel.isConnected, false);
+    assert.deepEqual(f.calls, ["restore-feed"], "suppressed playback restoration excludes an auto-next retry");
+  }
+
+  for (const replacementType of ["author drawer", "current reel"]) {
+    const f = await fixture({ mobile: false }); f.api.closeAuthorPanel(f.panel);
+    const finish = f.timers.get(f.panel._shortVideoCloseTimer).callback;
+    const replacement = new Element("section");
+    if (replacementType === "author drawer") {
+      replacement.className = "short-video-author-panel";
+    } else {
+      f.reel.classList.remove("is-current");
+      replacement.className = "short-video-reel-panel is-current";
+      replacement.dataset.videoId = "B";
+      f.state.shortVideo.current = { id: "B" };
+    }
+    f.browser.append(replacement);
+    finish();
+    assert.equal(f.panel.isConnected, false);
+    assert.equal(replacement.isConnected, true);
+    assert(!f.calls.includes("resume-auto-next"), `a replacement ${replacementType} cannot inherit an older drawer's retry`);
+  }
+
+  for (const [key, value] of [["wheelLocked", true], ["queuedAdjacentDirection", -1]]) {
+    const f = await fixture({ mobile: false }); f.api.closeAuthorPanel(f.panel);
+    f.env[key] = value;
+    f.timers.get(f.panel._shortVideoCloseTimer).callback();
+    assert.deepEqual(f.calls, ["restore-feed"], "auto-next cannot take over manual work navigation");
+  }
+
+  {
+    const f = await fixture({ mobile: false }); f.api.closeAuthorPanel(f.panel);
     const finish = f.timers.get(f.panel._shortVideoCloseTimer).callback;
     f.panel.remove(); finish();
     assert.equal(f.calls.length, 0, "detaching during a closing animation cannot restore the old feed");
@@ -148,6 +204,9 @@ try {
   const audio = g.gallery.querySelector("audio"), plays = audio.playCalls;
   const browser = g.root; browser.className = "short-video-browser";
   const panel = new GalleryElement("section"); panel.className = "short-video-author-panel"; browser.append(panel);
+  const picker = new GalleryElement("section");
+  picker.className = "short-video-collection-picker";
+  browser.append(picker);
   const root = new GalleryElement("div"); root.connected = true; browser.connected = false; root.append(browser);
   Object.defineProperty(root, "innerHTML", { set() { root.replaceChildren(); } });
   g.state.activeView = "shortVideos";
@@ -156,18 +215,24 @@ try {
     activePlayer: () => audio, activeGalleryPlayer: () => g.gallery, shortVideoWheelController: null,
     cancelShortVideoPanelLoading() {}, cancelShortVideoAutoNext() {}, cancelShortVideoBrowseGestures() {}, clearPendingPlayerClick() {}, stopShortVideoSoundPreview() {},
     syncShortVideoNativePlaybackModes() {}, resetShortVideoWindow() {}, ensureState() {}, setBodyClass() {},
+    collectionsController: { dismissPlayerPicker() {
+      assert.equal(picker.isConnected, false, "destructive render detaches the player before releasing the picker");
+      env.api.restoreShortVideoTransientModalIsolation(picker);
+    } },
     transcodeManagementPage: { stop() {} }, renderHome() {}, shortVideoOpeningId: "", authorPanelVideoRequestId: 0, authorPanelReturnFeed: {},
     authorPanelVideoCache: null, authorPanelTileMap: null
   });
-  vm.runInContext(`${names.filter(name => !["bindAuthorPanelDragToClose", "closeAuthorPanel", "isolateAuthorPanelAsMobileModal", "resolveAuthorPanelReturnFocus"].includes(name)).map(take).join("\n")}\nglobalThis.api = { isolateShortVideoTransientModal, renderView };`, env);
+  vm.runInContext(`${names.filter(name => !["bindAuthorPanelDragToClose", "closeAuthorPanel", "isolateAuthorPanelAsMobileModal", "resolveAuthorPanelReturnFocus"].includes(name)).map(take).join("\n")}\nglobalThis.api = { isolateShortVideoTransientModal, restoreShortVideoTransientModalIsolation, renderView };`, env);
   env.api.isolateShortVideoTransientModal(panel);
+  env.api.isolateShortVideoTransientModal(picker, { pauseGallerySound: true });
   assert.equal(g.gallery.classList.contains("is-gallery-timing-paused"), true);
   g.state.shortVideo.current = null; env.api.renderView();
   assert.equal(audio.paused, true); assert.equal(audio.playCalls, plays, "forced root cleanup cannot briefly replay gallery music while releasing the old modal");
   assert.equal(panel._shortVideoModalIsolationActive, false); assert.equal(panel.isConnected, false);
+  assert.equal(picker._shortVideoModalIsolationActive, false);
   await g.dispose();
 
-  console.log("short-video-author-disposal: passed actual factory/page route disposal, drag/observer/timer release, forced animated close, cache references and gallery modal teardown");
+  console.log("short-video-author-disposal: passed route disposal, desktop auto-next ownership, forced close, and gallery modal teardown");
 } finally {
   Object.assign(globalThis, oldGlobals);
 }

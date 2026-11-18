@@ -132,19 +132,21 @@
   text-shadow: 0 1px 2px rgba(0, 0, 0, .96), 0 3px 10px rgba(0, 0, 0, .72);
 }
 
-.short-video-gallery-progress {
-  opacity: .86;
-  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .86)) drop-shadow(0 3px 8px rgba(0, 0, 0, .46));
-}
+@media (max-width: 680px) {
+  .short-video-gallery-progress {
+    opacity: .86;
+    filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .86)) drop-shadow(0 3px 8px rgba(0, 0, 0, .46));
+  }
 
-.short-video-gallery-progress button::before,
-.short-video-gallery-progress button::after {
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, .34), 0 2px 7px rgba(0, 0, 0, .4);
-}
+  .short-video-gallery-progress button::before,
+  .short-video-gallery-progress button::after {
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, .34), 0 2px 7px rgba(0, 0, 0, .4);
+  }
 
-.short-video-gallery-progress button.active::before,
-.short-video-gallery-progress button.active::after {
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), 0 2px 9px rgba(0, 0, 0, .5);
+  .short-video-gallery-progress button.active::before,
+  .short-video-gallery-progress button.active::after {
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), 0 2px 9px rgba(0, 0, 0, .5);
+  }
 }
 
 .short-video-gallery-pager {
@@ -284,6 +286,12 @@
   filter: blur(12px);
   opacity: .9;
   pointer-events: none;
+}
+
+@media (min-width: 681px) {
+  .short-video-reel-panel.is-gallery-post > .short-video-caption::before {
+    clip-path: inset(-36px -36px 0 -36px);
+  }
 }
 
 .short-video-stage.is-video-loading:not(.is-gallery-stage)::before {

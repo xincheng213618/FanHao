@@ -16,7 +16,7 @@ const page = (id, ids = [], extra = {}) => ({ collection: { id, name: id, itemCo
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); promise.catch(() => {}); return { promise, resolve, reject }; }
 
 function fixture({ mode = "collection", collectionId = "A", ids = ["a", "b", "c"], hasMore = false } = {}) {
-  const requests = [], opens = [], renders = [], toasts = [], notifications = [], scopes = [], frames = new Map(), scrolls = [];
+  const requests = [], opens = [], renders = [], toasts = [], notifications = [], scopes = [], frames = new Map(), scrolls = [], pickerEvents = [];
   let frameSequence = 0, mounted = false;
   const collectionData = page(collectionId, ids, { hasMore, nextCursor: hasMore ? "cursor-1" : null });
   const state = { activeView: "shortVideos", shortVideo: { mode, collectionId: mode === "collection" ? collectionId : "", current: null,
@@ -45,14 +45,35 @@ function fixture({ mode = "collection", collectionId = "A", ids = ["a", "b", "c"
     api(path, options) { const request = { path, options, ...deferred() }; requests.push(request); return request.promise; },
     onOpenVideo(item) { state.shortVideo.current = item; opens.push({ id: item.id, collectionId: state.shortVideo.collectionId, view: state.activeView }); return true; },
     onNavigationChange: () => notifications.push({ prev: state.shortVideo.prevId, next: state.shortVideo.nextId }),
+    mountPlayerPicker(overlay) {
+      pickerEvents.push({ type: "mount", overlay, parent: overlay.parentElement, focus: document.activeElement });
+      return ({ restorePlayback }) => pickerEvents.push({ type: "release", overlay, connected: overlay.isConnected, restorePlayback });
+    },
     onScopeChange: () => scopes.push(true), loadFeed: () => {}, pushRoute() {}, replaceRoute() {}, setMainHeader() {}, showToast: value => toasts.push(value)
   });
-  return { state, controller, body, requests, opens, renders, toasts, notifications, scopes, frames, scrolls,
+  return { state, controller, body, requests, opens, renders, toasts, notifications, scopes, frames, scrolls, pickerEvents,
     mount() { mounted = true; render(); },
     removeButton(id) { return body.querySelectorAll(".short-video-collection-remove").find(button => button.dataset.videoId === id); },
     flushFrames() { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback()); },
     close() { body.replaceChildren(); for (let i = 0; i < 3; i++) { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback()); } }
   };
+}
+
+function playerPicker(f) {
+  const current = video("a");
+  f.state.shortVideo.current = current;
+  const browser = new Element("section"), reel = new Element("section"), trigger = new Element("button");
+  browser.className = "short-video-browser";
+  reel.className = "short-video-reel-panel is-current";
+  trigger.className = "short-video-rail-button is-collection";
+  reel.append(trigger); browser.append(reel); f.body.append(browser);
+  trigger.focus();
+  const open = async () => {
+    await f.controller.showPicker(current, { trigger, playerBrowser: browser,
+      isPlayerCurrent: () => browser.querySelector(".short-video-reel-panel.is-current") === reel });
+    return browser.querySelector(".short-video-collection-picker");
+  };
+  return { browser, reel, trigger, open };
 }
 
 try {
@@ -214,6 +235,9 @@ try {
     const index = f.controller.loadCollections({ force: true });
     const picker = f.controller.showPicker(null, { createOnly: true }); await picker;
     const overlay = f.body.querySelector(".short-video-collection-picker"), input = overlay.querySelector("input"); input.value = "Created";
+    f.controller.dismissPlayerPicker();
+    assert.equal(overlay.parentElement, f.body, "player teardown leaves the list create dialog in place");
+    assert.deepEqual(f.pickerEvents, []);
     overlay.querySelector("form").dispatchEvent(new Event("submit", { cancelable: true }));
     overlay._closeCollectionPicker(); const renders = f.renders.length;
     f.requests[1].resolve({ collection: { id: "Created", name: "Created", itemCount: 0 } }); await settle();
@@ -221,6 +245,74 @@ try {
     assert.equal(f.state.shortVideo.collections.some(item => item.id === "Created"), true, "an old index snapshot cannot erase a completed create");
     assert.equal(f.state.shortVideo.collections.some(item => item.id === "old"), false);
     assert.equal(f.renders.length, renders); assert.equal(f.opens.length, 0); assert.equal(f.toasts.length, 0); f.close();
+  }
+
+  {
+    const f = fixture({ mode: "feed" });
+    const { browser, reel, trigger, open } = playerPicker(f);
+    const overlay = await open();
+    assert.deepEqual(f.pickerEvents, [{ type: "mount", overlay, parent: browser, focus: trigger }]);
+    assert.equal(overlay.contains(document.activeElement), true, "the player lease is acquired before focus enters the picker");
+    const choice = overlay.querySelector(".short-video-collection-picker-item");
+    choice.focus();
+    choice.click();
+    assert.equal(document.activeElement, overlay.querySelector(".short-video-collection-picker-dialog"),
+      "disabling the selected control keeps focus inside the picker");
+    assert.match(f.requests[0].path, /collections\/A\/videos\/a$/);
+    f.requests[0].resolve({ added: true }); await settle();
+    assert.equal(overlay.isConnected, false);
+    assert.equal(document.activeElement, trigger);
+    assert.equal(reel.isConnected, true);
+    assert.deepEqual(f.renders, [], "membership success updates counts without rebuilding the player");
+    assert.equal(f.state.shortVideo.collections[0].itemCount, 4);
+    assert.deepEqual(f.pickerEvents.at(-1), { type: "release", overlay, connected: false, restorePlayback: true });
+    overlay._closeCollectionPicker();
+    assert.equal(f.pickerEvents.length, 2, "repeated close is idempotent");
+    f.close();
+  }
+
+  {
+    const f = fixture({ mode: "feed" });
+    const { reel, trigger, open } = playerPicker(f);
+    const first = await open();
+    const second = await open();
+    assert.deepEqual(f.pickerEvents.map(event => event.type), ["mount", "mount", "release"]);
+    assert.deepEqual(f.pickerEvents.at(-1), { type: "release", overlay: first, connected: false, restorePlayback: false },
+      "replacing a player picker acquires the new lease before releasing the old one");
+    assert.equal(second.contains(document.activeElement), true);
+    const fallback = new Element("button"); fallback.className = trigger.className;
+    trigger.replaceWith(fallback);
+    const escape = new Event("keydown", { cancelable: true, bubbles: true });
+    Object.defineProperty(escape, "key", { value: "Escape" });
+    second.dispatchEvent(escape);
+    assert.equal(escape.defaultPrevented, true);
+    assert.equal(escape.cancelBubble, true, "the picker consumes Escape before global playback shortcuts can see it");
+    assert.equal(document.activeElement, fallback);
+    assert.equal(fallback.parentElement, reel);
+    f.close();
+  }
+
+  for (const invalidate of ["teardown", "route", "detached"]) {
+    const f = fixture({ mode: "feed" });
+    const { browser, reel, open } = playerPicker(f);
+    const overlay = await open();
+    overlay.querySelector(".short-video-collection-picker-item").click();
+    const outside = new Element("button"); f.body.append(outside); outside.focus();
+    if (invalidate === "detached") browser.remove();
+    else if (invalidate === "route") {
+      reel.classList.remove("is-current");
+      f.controller.cancelReads();
+    }
+    f.controller.dismissPlayerPicker();
+    f.requests[0].resolve({ added: true }); await settle();
+    assert.equal(overlay.isConnected, false);
+    assert.equal(document.activeElement, outside);
+    assert.equal(f.pickerEvents.length, 2);
+    assert.deepEqual(f.pickerEvents.at(-1), { type: "release", overlay, connected: false, restorePlayback: false });
+    assert.deepEqual(f.renders, []);
+    assert.deepEqual(f.toasts, []);
+    assert.equal(f.state.shortVideo.collections[0].itemCount, 4, "an already accepted membership can still update the summary");
+    f.close();
   }
 
   console.log("short-video-collection-lifecycle: passed actual force refresh ordering, view/ABA ownership, page single flight, membership/delete acknowledgements, neighbor continuity, deleted-video fences and restoration ownership");

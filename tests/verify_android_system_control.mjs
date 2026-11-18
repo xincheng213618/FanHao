@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createVisionHarness, deferred, settle } from "./fixtures/android-vision-recovery-harness.mjs";
+import { createToolsHarness, deferred, settle } from "./fixtures/android-tools-harness.mjs";
 import { createComputerControlService } from "../src/modules/system/server/computer-control/service.js";
 
 const source = fs.readFileSync(new URL("../android-client/www/modules/tools/tool-views.js", import.meta.url), "utf8");
@@ -12,7 +12,7 @@ const requests = [];
 const approved = createComputerControlService({ platform: "win32" }).status();
 let confirmed = true;
 let nextResult = { ok: true, action: "sleep", message: "休眠指令已排队" };
-const harness = createVisionHarness(source, {
+const harness = createToolsHarness(source, {
   getActiveUrl: () => "http://192.168.1.20:29998",
   getComputerControlStatus: async () => approved,
   async confirmAction(options) {
@@ -35,6 +35,7 @@ assert.equal(section.querySelectorAll("button").length, 1, "mobile computer cont
 assert(harness.button(/^休眠电脑/, section), "mobile computer control must expose sleep");
 assert.doesNotMatch(section.textContent, /关机|重启|锁屏|静音/, "mobile computer control must not expose extra system actions");
 assert.doesNotMatch(harness.els.viewContent.textContent, /小游戏|2048 AI|华容道/, "mobile tools must not show game launchers");
+assert.doesNotMatch(harness.els.viewContent.textContent, /本机工具与实验|证卡扫描|人脸.*验证/, "mobile tools must not show the retired camera features");
 
 const sleepButton = harness.button(/^休眠电脑/, section);
 harness.click(sleepButton);
@@ -81,7 +82,7 @@ for (const result of [
   { ok: false, actions: [{ id: "sleep" }] }
 ]) {
   let dispatches = 0, prompts = 0;
-  const h = createVisionHarness(source, {
+  const h = createToolsHarness(source, {
     getActiveUrl: () => remote,
     getComputerControlStatus: async () => { if (result instanceof Error) throw result; return result; },
     confirmAction: async () => { prompts++; return true; }, sleepComputer: async () => { dispatches++; }
@@ -95,7 +96,7 @@ for (const result of [
 {
   let current = lan;
   const oldStatus = deferred();
-  const h = createVisionHarness(source, { getActiveUrl: () => current,
+  const h = createToolsHarness(source, { getActiveUrl: () => current,
     getComputerControlStatus: async url => { if (url === lan) return oldStatus.promise; throw Error("403"); } });
   await h.render();
   const group = h.els.viewContent.querySelector(".computer-control-section");
@@ -107,7 +108,7 @@ for (const result of [
 for (const roundTrip of [false, true]) {
   let current = lan, posts = 0;
   const approval = deferred();
-  const h = createVisionHarness(source, { getActiveUrl: () => current,
+  const h = createToolsHarness(source, { getActiveUrl: () => current,
     getComputerControlStatus: async url => { if (url !== lan) throw Error("403"); return approved; },
     confirmAction: () => approval.promise, sleepComputer: async () => { posts++; } });
   await h.render(); h.click(h.button(/^休眠电脑/)); await settle();
@@ -122,7 +123,7 @@ for (const roundTrip of [false, true]) {
 }
 {
   const reads = [deferred(), deferred()]; let index = 0;
-  const h = createVisionHarness(source, { getActiveUrl: () => lan, getComputerControlStatus: () => reads[index++].promise });
+  const h = createToolsHarness(source, { getActiveUrl: () => lan, getComputerControlStatus: () => reads[index++].promise });
   await h.render();
   const fresh = h.api.refreshComputerControlAccess();
   reads[1].reject(Error("403")); await fresh;

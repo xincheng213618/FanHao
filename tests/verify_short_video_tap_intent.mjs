@@ -58,6 +58,86 @@ function fixture(playing = false) {
   return { stage, player, center, state, context, requests, likes, timers, doubleTap, clear: context.api.clearPendingPlayerClick };
 }
 
+function retryingFixture() {
+  const f = fixture(true);
+  const { player, context, stage, timers } = f;
+  const source = player.currentSrc;
+  player.dataset.streamUrl = source;
+  player.duration = 40;
+  Object.defineProperty(player, "src", {
+    get: () => player.currentSrc,
+    set: value => { player.currentSrc = value; }
+  });
+  player.load = () => {
+    // Native load() resets paused and time without issuing a pause event.
+    player.paused = true;
+    player.readyState = 0;
+    player.currentTime = 0;
+    player.error = null;
+    player.emit("emptied");
+    player.emit("loadstart");
+  };
+  context.ensureShortVideoPlayerSource = createShortVideoPlayerSourceLifecycle({
+    markPerformance() {}, playbackUrl: () => source, waitForFirstFrame: async () => true
+  }).ensureShortVideoPlayerSource;
+  const status = stage.children.find(child => child.className === "short-video-playback-status");
+  player.error = { code: 2 };
+  player.emit("error");
+  status.children[2].emit("click");
+  assert.equal(status.dataset.state, "retrying");
+  assert.equal(player.paused, true);
+  return { ...f, status,
+    ready() {
+      player.readyState = 1; player.emit("loadedmetadata");
+      player.readyState = 2; player.emit("canplay");
+    },
+    runTapDeadline() {
+      const timer = [...timers].find(([, value]) => value.delay === 520);
+      assert.ok(timer, "an unpaired click keeps its original deadline");
+      timers.delete(timer[0]);
+      timer[1].callback();
+    }
+  };
+}
+
+{
+  const f = retryingFixture();
+  f.player.emit("click");
+  assert.equal(f.requests.length, 0, "a recovery tap waits for a possible double-like");
+  f.player.emit("click");
+  f.stage.emit("dblclick");
+  assert.equal(f.likes.length, 1);
+  assert.equal(f.requests.length, 0, "double-like leaves the existing recovery in charge");
+  assert.equal(f.status.dataset.state, "retrying");
+  f.ready();
+  assert.equal(f.player.currentTime, 7, "double-like keeps the saved metadata seek");
+  assert.equal(f.requests.length, 1, "the original pending play continues after ready data");
+}
+{
+  const f = retryingFixture();
+  const syncedIntents = [];
+  f.context.syncActiveControlBar = () => syncedIntents.push(f.player.shortVideoRecoveryPlaybackIntent());
+  f.player.emit("click");
+  f.player.emit("click"); // Two clicks can fail the browser's native double-click distance test.
+  f.runTapDeadline();
+  assert.equal(f.player.dataset.shortVideoExplicitPlaybackIntent, "pause");
+  assert.equal(f.status.dataset.state, "retrying", "pausing leaves the ongoing reload with its deadline");
+  assert.equal(syncedIntents.at(-1), false, "the footer gets the new intent even if native pause emits no event");
+  f.ready();
+  assert.equal(f.player.currentTime, 7, "pending pause preserves recovery's saved position");
+  assert.equal(f.player.paused, true);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.likes.length, 0);
+}
+{
+  const f = retryingFixture();
+  f.player.emit("click");
+  f.state.shortVideo.current = { id: "b" };
+  f.runTapDeadline();
+  assert.notEqual(f.player.dataset.shortVideoExplicitPlaybackIntent, "pause", "the queued tap cannot change a retired player owner");
+  assert.equal(f.requests.length, 0);
+}
+
 {
   const f = fixture(true);
   f.player.emit("click");

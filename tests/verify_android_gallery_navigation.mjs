@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import vm from "node:vm";
 import { createGalleryHarness, appFunction } from "./fixtures/android-gallery-navigation-harness.mjs";
 
 // Read-only source + deterministic VM DOM/events. Actual shell functions,
@@ -89,24 +88,9 @@ test("inactive click restores its category; repeated root taps preserve filters 
   assert.equal(h.observations.unrelated.length, 0);
 });
 
-test("visible gallery selector lists every category and routes explicit choices only on root pages", input => {
-  const h = harness(input);
-  h.context.els.moduleModeSwitch = h.document.createElement("div");
-  const select = h.context.els.moduleModeSelect = h.document.createElement("select");
-  vm.runInContext(appFunction(input.app, "syncModuleModeSwitch"), h.context);
-  const start = input.app.indexOf('els.moduleModeSelect?.addEventListener("change"');
-  const end = input.app.indexOf('els.profileSettingsButton?.addEventListener', start);
-  assert(start >= 0 && end > start);
-  vm.runInContext(input.app.slice(start, end), h.context);
-  h.context.navigateToGalleryMode("photo");
-  for (const mode of MODES) {
-    assert.equal(h.context.els.moduleModeSwitch.hidden, false);
-    assert.deepEqual(select.children.map(option => option.value), MODES);
-    select.value = mode; h.fire(select, "change"); routed(h, mode);
-    assert.equal(select.children.find(option => option.selected).value, mode);
-  }
-  h.context.showView("mediaDetail", { id: "synthetic", mode: "anime" });
-  assert.equal(h.context.els.moduleModeSwitch.hidden, true, "The selector must leave detail space to the content");
+test("category switching uses the bottom navigation without a duplicate top selector", input => {
+  assert.doesNotMatch(input.index, /module-mode-switch|moduleModeSelect|浏览分类/);
+  assert.doesNotMatch(input.app, /syncModuleModeSwitch|moduleModeSelect/);
 });
 
 for (const mode of MODES) {
@@ -433,7 +417,7 @@ const controls = [
   { name: "media registry still selects FanHao", target: "movie direct and registry", mutate: input => ({ ...input, app: replaceFunction(input.app, "bottomNavKeyFor", text => text.replace('if (resolvedKey === "media") return "photo";', 'if (resolvedKey === "media") return "fanhao";')) }) },
   { name: "repeated root tap rerenders and loses filters", target: "inactive click", mutate: input => ({ ...input, app: input.app.replace('button.classList.contains("active") && isRootNavigationView()', 'button.classList.contains("active") && false') }) },
   { name: "outside dismissal lets the underlying click through", target: "outside pointer", mutate: input => ({ ...input, app: input.app.replace('if (!dismissModePickerClick) return;', 'if (true) return;') }) },
-  { name: "long-press suppression leaks into next physical gesture", target: "a long press without", mutate: input => ({ ...input, app: input.app.replace('  suppressedBottomNavButton = null;\n  dismissModePickerClick = false;', '  dismissModePickerClick = false;') }) },
+  { name: "long-press suppression leaks into next physical gesture", target: "a long press without", mutate: input => ({ ...input, app: input.app.replace(/  suppressedBottomNavButton = null;\r?\n(?=  dismissModePickerClick = false;)/, '') }) },
   { name: "gallery choice listener disconnected", target: "long press chooses tv", mutate: input => ({ ...input, app: input.app.replace('navigateToGalleryMode(button.dataset.galleryModeChoice);', 'void button.dataset.galleryModeChoice;') }) },
   { name: "showView forgets gallery memory", target: "media detail tv", mutate: input => ({ ...input, app: replaceFunction(input.app, "showView", text => text.replace('rememberGalleryMode(currentView, currentViewParams);', 'void currentViewParams;')) }) },
   { name: "document Escape menu branch disconnected", target: "real document Escape", mutate: input => ({ ...input,

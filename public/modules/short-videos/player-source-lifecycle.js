@@ -16,6 +16,7 @@ export function createShortVideoPlayerSourceLifecycle({ markPerformance, playbac
       || player.dataset.shortVideoDecoderReleased === "1" || !boundSource);
     if (!shouldReload) return false;
     player.shortVideoCancelTapGuard?.();
+    player.shortVideoClearWatchStart?.();
     player.shortVideoCancelPictureInPicture?.();
     player.shortVideoCancelWatchResume?.({ settle: false });
     player.shortVideoCancelHoldSpeed?.();
@@ -24,6 +25,7 @@ export function createShortVideoPlayerSourceLifecycle({ markPerformance, playbac
     if (!options.preservePlaybackStatus) player.shortVideoCancelPlaybackStatus?.();
     player.dataset.shortVideoSourceGeneration = String(Number(player.dataset.shortVideoSourceGeneration || 0) + 1);
     delete player.dataset.shortVideoFrameReady;
+    delete player.shortVideoPresentedTime;
     delete player.dataset.shortVideoFrameReadyAt;
     delete player.dataset.shortVideoDecoderReleased;
     player.src = source;
@@ -99,6 +101,7 @@ export function disposeShortVideoMedia(root, options = {}) {
     try {
       player.shortVideoCancelWarmup?.();
       player.shortVideoCancelTapGuard?.();
+      player.shortVideoClearWatchStart?.();
       player.shortVideoCancelPictureInPicture?.();
       player.shortVideoDisposeSoundPreview?.({ restorePlayback: false });
       player.shortVideoFlushWatch?.({ force: true });

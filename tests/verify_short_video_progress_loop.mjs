@@ -9,7 +9,7 @@ function fixture({ native = true, intervalMs = 30, create = createShortVideoProg
   let sequence = 0, connected = true, current;
   let progressHandler = () => {};
   const work = { playerReads: 0, identityReads: 0 };
-  const frames = new Map(), history = new Map(), cancelled = [], progress = [];
+  const frames = new Map(), history = new Map(), cancelled = [], progress = [], videoFrames = [];
   const register = (kind, player, callback) => {
     const handle = sequence++;
     const frame = { handle, kind, player, callback };
@@ -41,16 +41,17 @@ function fixture({ native = true, intervalMs = 30, create = createShortVideoProg
   };
   const a = player("A"), b = player("B"); current = a;
   const options = { getPlayer: () => { work.playerReads++; return current; }, isConnected: () => connected, intervalMs, requestFrame, cancelFrame,
-    onProgress: (element, timestamp) => { progress.push({ player: element, timestamp }); progressHandler(element, timestamp); } };
+    onProgress: (element, timestamp) => { progress.push({ player: element, timestamp }); progressHandler(element, timestamp); },
+    onVideoFrame: (player, mediaTime) => videoFrames.push({ player, mediaTime }) };
   const controller = create(options);
   const pending = () => [...frames.keys()];
   const first = () => pending()[0];
-  const fire = (handle = first(), timestamp = 0) => {
+  const fire = (handle = first(), timestamp = 0, metadata) => {
     assert(frames.has(handle), `no pending frame ${handle}`);
-    const frame = frames.get(handle); frames.delete(handle); frame.callback(timestamp);
+    const frame = frames.get(handle); frames.delete(handle); frame.callback(timestamp, metadata);
   };
-  const late = (handle, timestamp = 0) => { assert(history.has(handle)); history.get(handle).callback(timestamp); };
-  return { controller, options, a, b, frames, history, cancelled, progress, work, requestFrame, cancelFrame,
+  const late = (handle, timestamp = 0, metadata) => { assert(history.has(handle)); history.get(handle).callback(timestamp, metadata); };
+  return { controller, options, a, b, frames, history, cancelled, progress, videoFrames, work, requestFrame, cancelFrame,
     register, pending, first, fire, late, current: () => current,
     setCurrent: element => { current = element; }, setConnected: value => { connected = value; },
     onProgress: handler => { progressHandler = handler; } };
@@ -62,7 +63,7 @@ function measureSteadyState(create = createShortVideoProgressLoop) {
     const f = fixture({ native, create });
     f.controller.sync();
     const before = { ...f.work };
-    for (let i = 0; i < frames; i++) f.fire(f.first(), i * (1000 / 60));
+    for (let i = 0; i < frames; i++) f.fire(f.first(), i * (1000 / 60), { mediaTime: i / 60 });
     const frameWork = { playerReads: f.work.playerReads - before.playerReads, identityReads: f.work.identityReads - before.identityReads };
     const settled = { ...f.work };
     for (let i = 0; i < syncs; i++) f.controller.sync();
@@ -85,6 +86,21 @@ function assertSteadyStateBudget(measurements) {
 const steadyState = measureSteadyState();
 console.log(`SHORT_VIDEO_PROGRESS_WORK ${JSON.stringify(steadyState)}`);
 assertSteadyStateBudget(steadyState);
+
+for (const native of [true, false]) {
+  const f = fixture({ native });
+  f.controller.sync();
+  f.fire(f.first(), 0, { mediaTime: 0 });
+  f.fire(f.first(), 5, { mediaTime: .033 });
+  for (const mediaTime of [-1, Infinity, NaN, "1", undefined]) {
+    f.fire(f.first(), 20, { mediaTime });
+  }
+  assert.equal(f.progress.length, 1, "UI progress remains throttled");
+  assert.deepEqual(f.videoFrames, native ? [
+    { player: f.a, mediaTime: 0 }, { player: f.a, mediaTime: .033 }
+  ] : [], "only finite native frame timestamps are observed, including between UI updates");
+  f.controller.dispose();
+}
 
 for (const native of [true, false]) {
   const f = fixture({ native });
@@ -130,11 +146,13 @@ function verifyLatePreviousPlayer(create = createShortVideoProgressLoop) {
   const f = fixture({ create }); f.controller.sync(); const old = f.first();
   f.setCurrent(f.b); f.controller.sync(); const next = f.pending();
   assert.equal(f.frames.get(f.first()).player, f.b);
-  f.late(old, 100);
+  f.late(old, 100, { mediaTime: 2 });
   assert.deepEqual(f.pending(), next, "a queued old callback must not clear, cancel or replace the new media's pending handle");
   assert.equal(f.progress.length, 0);
-  f.fire(f.first(), 101);
+  assert.deepEqual(f.videoFrames, [], "an old owner cannot report a painted frame");
+  f.fire(f.first(), 101, { mediaTime: 3 });
   assert.equal(f.progress.length, 1); assert.equal(f.progress[0].player, f.b);
+  assert.deepEqual(f.videoFrames, [{ player: f.b, mediaTime: 3 }]);
   f.controller.dispose();
 }
 verifyLatePreviousPlayer();

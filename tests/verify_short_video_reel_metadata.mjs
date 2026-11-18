@@ -112,8 +112,10 @@ function fixture({ canonical = null } = {}) {
   const state = { activeView: "shortVideos", shortVideo: { current: canonical ? { ...cached, ...canonical } : cached, muted: false, playbackRate: 1 } };
   const context = vm.createContext({
     state, Date, Promise, document: doc, window: win, createShortVideoCaptionController, captionTitleWithTags,
+    wheelLocked: false, shortVideoOpeningId: "",
     appendCaptionText: createShortVideoCaptionText({ normalizeTopic: value => String(value || ""), openTopic: (video, topic) => calls.push({ kind: "topic", video, topic }) }),
     setReelPanelInteractionState() {}, isGalleryPost: () => false, takePrewarmedShortVideoPlayer: () => null,
+    shortVideoWatchWrites: new Map(), holdShortVideoWatchPresentation: () => false,
     shortVideoPictureInPictureController: null, playbackRenditionPolicy: { preparePlayer() {} },
     shortVideoPlaybackUrl: video => video.streamUrl,
     ensureShortVideoPlayerSource(media, video, options) { media.src = options.source; media.dataset.streamUrl = options.source; media.load(); },
@@ -138,11 +140,14 @@ function fixture({ canonical = null } = {}) {
     showPlaybackSettings: video => calls.push({ kind: "settings", video }),
     openDouyinLink: video => calls.push({ kind: "external", video }),
     openShortVideoAuthorPage: (author, video) => calls.push({ kind: "author-page", author, video }),
-    collectionsController: { showPicker: async video => { calls.push({ kind: "collection", video }); } },
+    collectionsController: { showPicker: async (video, options) => { calls.push({ kind: "collection", video, options }); } },
     showBrowserToast() {}, showError(error) { throw error; }
   });
   vm.runInContext(`${implementation}\nglobalThis.render = renderReelPanel;`, context);
-  const rendered = context.render(cached), root = create("root"); root.connected = true; root.append(rendered.panel);
+  const rendered = context.render(cached), root = create("root");
+  root.className = "short-video-browser";
+  root.connected = true;
+  root.append(rendered.panel);
   return {
     ...rendered, root, player, cached, cachedSnapshot, state, calls, frames,
     flushFrames() { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(0)); },
@@ -192,6 +197,13 @@ try {
     assert.equal(panel.querySelector(".is-collect").querySelector(":scope > span").textContent, "77");
     assert.equal(panel.querySelector(".is-share").querySelector(":scope > span").textContent, "66");
     assert.equal(panel.querySelector(".is-listen").querySelector(":scope > span").textContent, "原声");
+    const soundButton = panel.querySelector(".is-listen");
+    const brokenCover = soundButton.querySelector(".short-video-sound-rail-cover");
+    assert.equal(brokenCover.src, "/fixture/sound-cover");
+    brokenCover.dispatchEvent(new Event("error"));
+    assert.equal(soundButton.querySelector(".short-video-sound-rail-cover"), null);
+    assert.equal(soundButton.querySelector("strong").firstElementChild.tagName, "SPAN", "a failed sound cover restores the audio icon");
+    assert.equal(soundButton.getAttribute("aria-label"), "原声：Hydrated sound");
     assert.equal(panel.querySelector(".short-video-backdrop-video").src, "/fixture/new-cover");
     assert.equal(panel.querySelector(".short-video-author-avatar").querySelector("img").src, "/fixture/avatar");
     panel.querySelector(".is-share").click(); panel.querySelector(".is-more").click(); panel.querySelector(".is-listen").click();
@@ -202,6 +214,10 @@ try {
       assert.equal(call.video, record, `${kind}: handlers keep one updated panel-local metadata record`);
       assert.equal(call.video.title, rich.title);
     }
+    const picker = f.calls.find(value => value.kind === "collection");
+    assert.equal(picker.options.playerBrowser, f.root);
+    assert.equal(picker.options.trigger, panel.querySelector(".is-collection"));
+    assert.equal(picker.options.isPlayerCurrent(), true);
     assert.equal(f.calls.findLast(call => call.kind === "author").options.initialTab, "sound");
     assert.equal(f.calls.findLast(call => call.kind === "author-page").author.name, "Hydrated author");
     assert.equal(f.calls.findLast(call => call.kind === "topic").topic, "new-topic");

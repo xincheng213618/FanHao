@@ -3,29 +3,28 @@
   top: 50%;
   z-index: 4;
   display: grid;
-  width: 46px;
-  height: 64px;
+  width: 40px;
+  height: 44px;
   place-items: center;
   border: 1px solid rgba(255, 255, 255, .18);
   border-radius: 999px;
   outline: none;
-  background: rgba(10, 10, 14, .48);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, .28);
+  background: rgba(10, 12, 16, .52);
   color: #fff;
   cursor: pointer;
-  opacity: .24;
-  pointer-events: auto;
+  opacity: 0;
+  pointer-events: none;
   transform: translateY(-50%) scale(.92);
   transition: opacity .18s ease, transform .18s cubic-bezier(.18, .82, .28, 1), background-color .18s ease, border-color .18s ease;
   backdrop-filter: blur(12px) saturate(1.08);
 }
 
 .short-video-gallery-edge-nav.is-previous {
-  left: max(64px, calc(50% - 31vh));
+  left: clamp(76px, 7vw, 104px);
 }
 
 .short-video-gallery-edge-nav.is-next {
-  right: max(64px, calc(50% - 31vh));
+  right: clamp(76px, 7vw, 104px);
 }
 
 .short-video-gallery-edge-nav.is-next .short-video-icon {
@@ -33,23 +32,29 @@
 }
 
 .short-video-gallery-edge-nav .short-video-icon {
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
 }
 
-.short-video-gallery-player:hover .short-video-gallery-edge-nav,
-.short-video-gallery-edge-nav:focus-visible {
-  opacity: .88;
-  pointer-events: auto;
-  transform: translateY(-50%) scale(1);
+@media (hover: hover) and (pointer: fine) {
+  .short-video-browser:where(:not(.is-controls-idle, .is-clear-screen)) .short-video-gallery-player:hover .short-video-gallery-edge-nav:not(:focus-visible) {
+    opacity: .68;
+    pointer-events: auto;
+    transform: translateY(-50%) scale(1);
+  }
 }
 
-.short-video-gallery-edge-nav:hover,
+.short-video-browser:where(:not(.is-controls-idle, .is-clear-screen)) .short-video-gallery-player .short-video-gallery-edge-nav:hover:not(:focus-visible),
 .short-video-gallery-edge-nav:focus-visible {
   border-color: rgba(255, 255, 255, .34);
   background: rgba(22, 23, 30, .78);
   box-shadow: 0 14px 38px rgba(0, 0, 0, .34), 0 0 0 3px rgba(254, 44, 85, .14);
   opacity: 1;
+}
+
+.short-video-gallery-edge-nav:focus-visible {
+  pointer-events: auto;
+  transform: translateY(-50%) scale(1);
 }
 
 .short-video-gallery-edge-nav:active {
@@ -58,4 +63,9 @@
 
 .short-video-gallery-edge-nav:disabled {
   display: none;
+}
+
+.short-video-browser.is-clear-screen .short-video-gallery-edge-nav {
+  opacity: 0;
+  pointer-events: none;
 }

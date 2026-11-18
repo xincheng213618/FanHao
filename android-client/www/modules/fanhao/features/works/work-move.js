@@ -1,5 +1,5 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-78764ed05056";
-import { clearCachedJsonByPrefix } from "../../../../js/cache.js?v=assets-78764ed05056";
+import { fetchJson } from "../../../../js/api.js?v=assets-840c3df8b9e4";
+import { clearCachedJsonByPrefix } from "../../../../js/cache.js?v=assets-840c3df8b9e4";
 
 const ACTIVE_STATUSES = new Set(["queued", "running", "cleanup_pending", "rollback_pending"]);
 

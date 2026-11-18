@@ -4,6 +4,7 @@ export function createShortVideoProgressLoop({
   getPlayer,
   isConnected,
   onProgress,
+  onVideoFrame,
   intervalMs = 30,
   requestFrame = callback => window.requestAnimationFrame(callback),
   cancelFrame = handle => window.cancelAnimationFrame(handle)
@@ -47,7 +48,7 @@ export function createShortVideoProgressLoop({
       cancel: native ? handle => player.cancelVideoFrameCallback?.(handle) : cancelFrame
     };
     owner.frame = frame;
-    const paint = now => {
+    const paint = (now, metadata) => {
       if (disposed || current !== owner || owner.frame !== frame) return;
       if (!owns(owner)) {
         stop();
@@ -68,6 +69,11 @@ export function createShortVideoProgressLoop({
         stop();
         sync();
         return;
+      }
+      const mediaTime = metadata?.mediaTime;
+      if (native && onVideoFrame && Number.isFinite(mediaTime) && mediaTime >= 0) {
+        onVideoFrame(player, mediaTime);
+        if (current !== owner || disposed) return;
       }
       schedule(owner);
     };

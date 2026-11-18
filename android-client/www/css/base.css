@@ -799,33 +799,4 @@ body.search-expanded .search-history {
   font-weight: 900;
 }
 
-.module-mode-switch {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: var(--fanhao-safe-area-inset-top, env(safe-area-inset-top)) 0 12px;
-}
-
-.module-mode-switch[hidden] { display: none; }
-
-body.search-expanded .module-mode-switch,
 body.search-expanded .module-chrome { display: none; }
-
-.module-mode-switch select {
-  min-width: 128px;
-  min-height: 44px;
-  max-width: 70%;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 0 12px;
-  background: var(--surface);
-  color: var(--ink);
-  font: inherit;
-  font-weight: 800;
-}
-
-.module-mode-switch select:focus-visible {
-  outline: 2px solid var(--blue);
-  outline-offset: 2px;
-}

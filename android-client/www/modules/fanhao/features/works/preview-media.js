@@ -1,5 +1,5 @@
-import { putJson } from "../../../../js/api.js?v=assets-78764ed05056";
-import { captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../../../js/cache.js?v=assets-78764ed05056";
+import { putJson } from "../../../../js/api.js?v=assets-840c3df8b9e4";
+import { captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../../../js/cache.js?v=assets-840c3df8b9e4";
 import { createDetailSectionTitle } from "../../../../js/detail-ui.js";
 import { formatNumber } from "../../../../js/format.js";
 import { absoluteUrl } from "../../../../js/image.js";

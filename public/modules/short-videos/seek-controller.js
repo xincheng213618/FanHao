@@ -1,5 +1,6 @@
 export function createShortVideoSeekController({
-  progress, progressWrap, time, seekPreview, getPlayer, formatSeconds, onChange = () => {},
+  progress, progressWrap, time, seekPreview, getPlayer, formatSeconds, onChange = () => {}, onCommit = () => {},
+  canStartPointerSeek = () => true, focusForPointerSeek,
   requestFrame = (callback) => window.requestAnimationFrame(callback),
   cancelFrame = (handle) => window.cancelAnimationFrame(handle)
 }) {
@@ -76,8 +77,10 @@ export function createShortVideoSeekController({
       if (!exact && typeof owner.player.fastSeek === "function") owner.player.fastSeek(value);
       else owner.player.currentTime = value;
     } catch {
-      try { if (owns(owner)) owner.player.currentTime = value; } catch {}
+      if (!owns(owner)) return;
+      try { owner.player.currentTime = value; } catch { return; }
     }
+    if (exact && owns(owner)) onCommit(owner.player, value);
   };
   const pointerX = (event) => event?.clientX == null ? NaN : Number(event.clientX);
   const consumePointer = (owner, geometry) => {
@@ -176,16 +179,17 @@ export function createShortVideoSeekController({
   listen("pointerdown", (event) => {
     if (session) { event.preventDefault(); return; }
     if (disposed || disposing || event.isPrimary === false || (event.button != null && event.button !== 0) || !Number.isFinite(event.pointerId)) return;
+    if (!canStartPointerSeek()) { event.preventDefault(); return; }
     const player = getPlayer(), geometry = measure(), x = pointerX(event), target = targetAt(x, player, geometry);
     if (!player?.isConnected || target == null || player.classList?.contains("is-ghost")) return;
     event.preventDefault();
-    const wasPlaying = !player.paused && !player.ended;
+    const wasPlaying = player.shortVideoRecoveryPlaybackIntent?.() ?? (!player.paused && !player.ended);
     player.shortVideoSetPlaybackIntent?.(false);
     clearFrame(); hoverState = null;
     session = { ...identityOf(player), pointerId: event.pointerId, wasPlaying, target, latestX: x, geometry, sampleDuration: durationOf(player) };
     player.pause?.();
     progressWrap.classList.add("is-scrubbing");
-    progress.focus?.({ preventScroll: true });
+    if (owns(session) && progress.ownerDocument?.activeElement !== progress) focusForPointerSeek?.(player);
     try { progress.setPointerCapture?.(event.pointerId); } catch { finish({ commit: false }); return; }
     render(target, durationOf(player));
     scheduleFrame();

@@ -58,7 +58,7 @@ class Element extends EventTarget {
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
 }
 
-function fixture({ rate = 1.5, gallery = false, speedOnlyDeps = false } = {}) {
+function fixture({ rate = 1.5, gallery = false, speedOnlyDeps = false, requestShare } = {}) {
   globalThis.document = {
     activeElement: null,
     createElement: (tag) => new Element(tag),
@@ -71,7 +71,7 @@ function fixture({ rate = 1.5, gallery = false, speedOnlyDeps = false } = {}) {
   browser.append(trigger);
   const video = { id: "settings-fixture", gallery, actions: {} };
   const state = { shortVideo: { current: video, playbackRate: rate, autoNext: false } };
-  const calls = { closed: [], rates: [], isolation: [], focusLoops: [], fullPlayerReads: 0 };
+  const calls = { closed: [], cleared: [], rates: [], isolation: [], focusLoops: [], fullPlayerReads: 0 };
   const deps = {
     state, playbackRates: [0.5, 0.75, 1, 1.25, 1.5, 2], normalizePlaybackRate, formatPlaybackRate,
     getBrowser: () => browser,
@@ -82,7 +82,8 @@ function fixture({ rate = 1.5, gallery = false, speedOnlyDeps = false } = {}) {
     bindShortVideoModalFocusLoop: (overlay, sheet, close) => calls.focusLoops.push({ overlay, sheet, close }),
     focusShortVideoTransientModal: (_sheet, target) => target.focus(),
     closePlaybackSettings: (overlay, options) => {
-      calls.closed.push({ overlay, options });
+      const isolated = calls.isolation.at(-1);
+      calls.closed.push({ overlay, options, connectedIsolation: isolated?.isConnected ? isolated : null });
       overlay.remove();
       if (options?.restoreFocus !== false) overlay._shortVideoReturnFocus?.focus();
     },
@@ -98,13 +99,15 @@ function fixture({ rate = 1.5, gallery = false, speedOnlyDeps = false } = {}) {
     },
     syncShortVideoFullscreenControl() {},
     syncActivePlaybackMode() {}, writeAutoNextPreference() {},
-    showBrowserToast() {}, toggleClearScreen() {}, toggleShortVideoFullscreen() {},
+    showBrowserToast() {},
+    toggleClearScreen: options => calls.cleared.push({ options, overlay: browser.querySelector(".short-video-more-overlay") }),
+    toggleShortVideoFullscreen() {},
     isCurrentShortVideo: () => true,
     deleteShortVideo: async () => { throw new Error("unexpected delete"); },
     runShortVideoLocalAction: () => { throw new Error("unexpected local-file action"); },
     openAdjacent: async () => { throw new Error("unexpected navigation"); },
     openDouyinLink: () => { throw new Error("unexpected external navigation"); },
-    shareShortVideo: () => { throw new Error("unexpected sharing"); },
+    shareShortVideo: requestShare || (() => { throw new Error("unexpected sharing"); }),
     toggleShortVideoDislike: async () => { throw new Error("unexpected dislike"); },
     loadVideos: async () => { throw new Error("unexpected loading"); },
     showError: (error) => { throw error; }
@@ -168,6 +171,7 @@ try {
     f.show(f.video, { trigger: secondTrigger, speedOnly: true });
     assert.equal(f.calls.closed[0].overlay, firstOverlay);
     assert.deepEqual(f.calls.closed[0].options, { restoreFocus: false });
+    assert.equal(f.calls.closed[0].connectedIsolation, f.overlay(), "replacement settings acquires isolation before dismissal of the old sheet");
     assert.equal(firstOverlay.isConnected, false);
     assert.equal(f.browser.querySelectorAll(".short-video-more-overlay").length, 1);
     assert.equal(f.overlay()._shortVideoReturnFocus, secondTrigger);
@@ -190,6 +194,34 @@ try {
     assert.equal(rates[2].getAttribute("aria-pressed"), "true");
     assert.equal(rates[4].getAttribute("aria-pressed"), "false");
     assert.equal(overlay.querySelector(".short-video-speed-section").textContent.includes("当前 1x"), true);
+  }
+
+  {
+    const requests = [];
+    const f = fixture({ requestShare: (...args) => requests.push(args) });
+    f.show(f.video, { trigger: f.trigger });
+    const settings = f.overlay();
+    const share = settings.querySelectorAll(".short-video-more-action").find(button => button.querySelector("b")?.textContent === "分享作品");
+    assert(share);
+    share.focus();
+    share.click();
+    assert.deepEqual(requests, [[f.video, { trigger: f.trigger }]], "Share uses the original settings trigger for final focus return");
+    assert.equal(f.overlay(), settings, "requesting share leaves the old settings mounted while the module loads");
+    assert.deepEqual(f.calls.closed, []);
+    assert.equal(document.activeElement, share);
+  }
+
+  for (const gallery of [false, true]) {
+    const f = fixture({ gallery });
+    f.show(f.video, { trigger: f.trigger });
+    const overlay = f.overlay();
+    const clear = overlay.querySelectorAll(".short-video-more-action").find(button => button.querySelector("b")?.textContent === "清屏播放");
+    assert(clear);
+    clear.focus();
+    clear.click();
+    assert.deepEqual(f.calls.closed, [{ overlay, options: { restoreFocus: false }, connectedIsolation: overlay }]);
+    assert.deepEqual(f.calls.cleared, [{ options: { returnFocus: f.trigger }, overlay: null }],
+      "clear screen closes settings first and carries forward the original settings trigger");
   }
 
   {

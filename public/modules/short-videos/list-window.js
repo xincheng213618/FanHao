@@ -249,7 +249,13 @@ export function createShortVideoListWindow(dependencies) {
     const index = videos.findIndex(video => String(video.id) === position.videoId);
     const gridTop = grid.getBoundingClientRect().top + window.scrollY;
     const sameWidth = grid.clientWidth === position.gridWidth;
-    const top = sameWidth || index < 0 ? position.scrollY : gridTop + Math.floor(index / columns) * rowHeight - position.cardTop;
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
+    // Rotation or a shorter window can put the old offset outside the viewport.
+    const cardOutsideViewport = position.cardTop >= viewportHeight || position.cardTop + cardHeight <= 0;
+    const cardTop = cardOutsideViewport ? Math.max(0, (viewportHeight - cardHeight) / 2) : position.cardTop;
+    const top = index < 0 || (sameWidth && !cardOutsideViewport)
+      ? position.scrollY
+      : gridTop + Math.floor(index / columns) * rowHeight - cardTop;
     window.scrollTo({ top, left: 0, behavior: "instant" });
     render();
     const selector = `[data-video-id="${CSS.escape(position.videoId)}"]`;
@@ -258,7 +264,7 @@ export function createShortVideoListWindow(dependencies) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const card = innerElement.querySelector(selector);
       if (!card) break;
-      const offset = card.getBoundingClientRect().top - position.cardTop;
+      const offset = card.getBoundingClientRect().top - cardTop;
       if (Math.abs(offset) <= 1) break;
       const before = window.scrollY;
       window.scrollBy({ top: offset, left: 0, behavior: "instant" });

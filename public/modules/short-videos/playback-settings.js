@@ -35,12 +35,12 @@ export function createShortVideoPlaybackSettings(deps) {
   } = deps;
 
   function showPlaybackSettings(video = state.shortVideo?.current, options = {}) {
+    if (options.isCurrent?.() === false) return;
     const browser = getBrowser();
     if (!browser) return;
     const galleryMode = isGalleryPost(video);
     const speedOnly = Boolean(options.speedOnly && !galleryMode);
     const existingOverlay = browser.querySelector(".short-video-more-overlay");
-    if (existingOverlay) closePlaybackSettings(existingOverlay, { restoreFocus: false });
 
     const overlay = document.createElement("div");
     overlay.className = `short-video-more-overlay${speedOnly ? " is-speed-picker" : ""}`;
@@ -111,6 +111,7 @@ export function createShortVideoPlaybackSettings(deps) {
       overlay.append(sheet);
       browser.append(overlay);
       isolateShortVideoTransientModal(overlay);
+      if (existingOverlay) closePlaybackSettings(existingOverlay, { restoreFocus: false });
       syncPictureInPicture();
       bindShortVideoModalFocusLoop(overlay, sheet, () => closePlaybackSettings(overlay));
       focusShortVideoTransientModal(sheet, initialFocus);
@@ -138,7 +139,7 @@ export function createShortVideoPlaybackSettings(deps) {
     );
     pip.dataset.shortVideoPictureInPictureControl = "settings";
     pip.shortVideoSyncPictureInPicture = () => {
-      const contextCurrent = Boolean(overlay.isConnected && options.isCurrent?.() !== false && isCurrentShortVideo(video));
+      const contextCurrent = Boolean(overlay.isConnected && getBrowser() === browser && isCurrentShortVideo(video));
       const current = Boolean(player && contextCurrent && activePlayer() === player);
       const status = shortVideoPictureInPictureState?.() || {};
       const active = Boolean(current && status.active);
@@ -186,12 +187,10 @@ export function createShortVideoPlaybackSettings(deps) {
       : "快捷键 J，再按恢复";
     const clearScreen = playbackSettingsAction("清屏播放", clearScreenHint, "clearScreen", () => {
       closePlaybackSettings(overlay, { restoreFocus: false });
-      toggleClearScreen();
+      toggleClearScreen({ returnFocus: overlay._shortVideoReturnFocus });
     });
     const copyLink = playbackSettingsAction("分享作品", "复制链接或打开系统分享", "link", () => {
-      const returnFocus = overlay._shortVideoReturnFocus;
-      closePlaybackSettings(overlay, { restoreFocus: false });
-      shareShortVideo(video, { trigger: returnFocus });
+      shareShortVideo(video, { trigger: overlay._shortVideoReturnFocus });
     });
     const originalUrl = originalDouyinUrl(video);
     const original = playbackSettingsAction("抖音原视频", originalUrl ? "在新窗口打开" : "当前作品没有原始链接", "external", () => {

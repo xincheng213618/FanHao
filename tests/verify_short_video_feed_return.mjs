@@ -20,16 +20,20 @@ const feedReads = [];
 const unexpected = [];
 
 function video(index) {
+  const galleryItems = Array.from({ length: index === 0 ? 6 : 1 }, (_, item) => ({
+    type: "image", url: index === 0 ? `${coverUrl}?frame=${item}` : coverUrl
+  }));
   return {
     id: `fixture-${index}`, title: `Synthetic post ${index}`,
     author: { name: "Synthetic author", secUid: "fixture-author" }, coverUrl,
-    mediaType: "gallery", galleryItems: [{ type: "image", url: coverUrl }],
+    mediaType: "gallery", galleryItems,
     stats: {}, actions: {}
   };
 }
 
 function api(url, method) {
-  if (method === "PUT" && /^\/api\/short-videos\/fixture-\d+\/watch$/.test(url.pathname)) return { ok: true };
+  const watch = url.pathname.match(/^\/api\/short-videos\/(fixture-\d+)\/watch$/);
+  if (method === "PUT" && watch) return { videoId: watch[1], watch: { progressMs: 0, completed: true } };
   assert.equal(method, "GET");
   if (url.pathname === "/api/modules") return { modules: [] };
   if (url.pathname === "/api/short-videos/collections") return { collections: [] };
@@ -88,7 +92,7 @@ function cardSelector(id) {
   return `.short-video-card[data-video-id="${id}"]`;
 }
 
-async function openDeepCard(page) {
+async function openDeepCard(page, minimumTop = 0) {
   await page.locator(".short-video-home .short-video-card").first().waitFor();
   await page.waitForFunction(last => {
     const end = document.documentElement.scrollHeight - innerHeight;
@@ -96,12 +100,12 @@ async function openDeepCard(page) {
     return document.querySelector(`.short-video-home [data-video-id="fixture-${last}"]`);
   }, count - 1, { timeout: 8000 });
   await page.evaluate(() => window.scrollTo({ top: Math.round(scrollY * 0.68), behavior: "instant" }));
-  const selected = await page.waitForFunction(first => {
+  const selected = await page.waitForFunction(({ first, minimumTop }) => {
     return [...document.querySelectorAll(".short-video-home .short-video-card")].find(item => {
       const rect = item.getBoundingClientRect();
-      return Number(item.dataset.videoId.replace("fixture-", "")) >= first && rect.top > 0 && rect.top < innerHeight - 40;
+      return Number(item.dataset.videoId.replace("fixture-", "")) >= first && rect.top > minimumTop && rect.top < innerHeight - 40;
     })?.dataset.videoId;
-  }, pageSize, { timeout: 4000 });
+  }, { first: pageSize, minimumTop }, { timeout: 4000 });
   const id = await selected.jsonValue();
   assert(id, "opened a visible card past the first loaded page");
   const button = page.locator(`${cardSelector(id)} .short-video-thumb-open`);
@@ -117,13 +121,18 @@ async function openDeepCard(page) {
   return position;
 }
 
-async function checkPosition(page, position) {
+async function checkPosition(page, position, { requireVisible = false } = {}) {
   const button = page.locator(`${cardSelector(position.id)} .short-video-thumb-open`);
-  const target = { selector: cardSelector(position.id), top: position.top };
-  await page.waitForFunction(({ selector, top }) => {
+  const target = { selector: cardSelector(position.id), top: position.top, requireVisible };
+  await page.waitForFunction(({ selector, top, requireVisible }) => {
     const card = document.querySelector(selector);
-    return card && Math.abs(card.getBoundingClientRect().top - top) < 3
-      && document.activeElement === card.querySelector(".short-video-thumb-open");
+    const button = card?.querySelector(".short-video-thumb-open");
+    if (document.activeElement !== button) return false;
+    if (requireVisible) {
+      const bounds = button.getBoundingClientRect();
+      return Math.min(bounds.bottom, innerHeight) - Math.max(bounds.top, 0) >= 40;
+    }
+    return Math.abs(card.getBoundingClientRect().top - top) < 3;
   }, target, { timeout: 4000 }).catch(async error => {
     const found = await page.evaluate(selector => ({
       url: location.href, scrollY, state: history.state,
@@ -139,10 +148,11 @@ let browser;
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 try {
   const origin = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ executablePath, headless: true });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-features=BackForwardCache"] });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
   page.on("pageerror", error => unexpected.push(error.message));
-  await page.route("**/*", route => route.request().url().startsWith(`${origin}/`) ? route.continue() : route.abort());
+  await context.route("**/*", route => route.request().url().startsWith(`${origin}/`) ? route.continue() : route.abort());
   await page.goto(`${origin}/short-videos?q=fixture`);
   const position = await openDeepCard(page);
   const viewerHistoryLength = await page.evaluate(() => history.length);
@@ -164,6 +174,16 @@ try {
   await checkPosition(page, position);
   assert.equal(listReads(), firstPageReads, "browser Back retains loaded pages at the new viewport width");
 
+  for (const viewport of [{ width: 1600, height: 360 }, { width: 390, height: 360 }]) {
+    await page.setViewportSize({ width: 1600, height: 900 });
+    const lowerCard = await openDeepCard(page, 420);
+    await page.setViewportSize(viewport);
+    await page.goBack();
+    await checkPosition(page, lowerCard, { requireVisible: true });
+  }
+  assert.equal(listReads(), firstPageReads, "shorter viewports keep the original card visible in retained pages");
+
+  await page.setViewportSize({ width: 1600, height: 900 });
   await page.goto(`${origin}/short-videos/authors/fixture-author?source=all`);
   const authorPosition = await openDeepCard(page);
   const authorReads = listReads();
@@ -173,8 +193,41 @@ try {
   await page.getByRole("button", { name: "返回短视频列表" }).click();
   await checkPosition(page, authorPosition);
   assert.equal(listReads(), authorReads, "author feed survives Back and Forward without a first-page reload");
+
+  const galleryUrl = `${origin}/short-videos/fixture-0`;
+  const gallerySelector = '.short-video-reel-panel.is-current .short-video-gallery-player[data-gallery-count="6"]';
+  const gallery = page.locator(gallerySelector);
+  await page.addInitScript(() => { globalThis.galleryFixtureDocument = crypto.randomUUID(); });
+  await page.goto(galleryUrl);
+  await gallery.waitFor();
+  await page.getByRole("button", { name: "暂停图集", exact: true }).click();
+  await gallery.getByRole("tab", { name: "查看第 6 项，共 6 项，图片" }).click();
+  const verifyGalleryReturn = async () => {
+    const restored = page.locator(`${gallerySelector}[data-gallery-index="5"][aria-busy="false"]`);
+    await restored.waitFor();
+    assert.equal(await restored.getAttribute("data-gallery-playback-paused"), "1");
+    assert.equal(await restored.locator(".short-video-gallery-track > img").getAttribute("src"), `${coverUrl}?frame=5`);
+  };
+  await verifyGalleryReturn();
+  const initialDocument = await page.evaluate(() => globalThis.galleryFixtureDocument);
+  await page.reload();
+  await verifyGalleryReturn();
+  const refreshedDocument = await page.evaluate(() => globalThis.galleryFixtureDocument);
+  assert.notEqual(refreshedDocument, initialDocument);
+  await page.goto(`${origin}/short-videos/fixture-1`);
+  await page.goBack();
+  await verifyGalleryReturn();
+  assert.notEqual(await page.evaluate(() => globalThis.galleryFixtureDocument), refreshedDocument,
+    "browser Back must reconstruct and restore the gallery rather than reuse a cached document");
+  await page.getByRole("button", { name: "返回短视频列表" }).click();
+  await page.locator('.short-video-card[data-video-id="fixture-0"] .short-video-thumb-open').click();
+  await verifyGalleryReturn();
+  const freshTab = await context.newPage();
+  await freshTab.goto(galleryUrl);
+  await freshTab.locator(`${gallerySelector}[data-gallery-index="0"][aria-busy="false"]`).waitFor();
+  await freshTab.close();
   assert.deepEqual(unexpected, []);
-  console.log("Short video feed return restores paged search and author lists, keyboard focus, and position after a viewport change.");
+  console.log("Short-video feed return passed focus and viewport changes; gallery restored its item and pause on reload, browser Back and same-tab list reopen.");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

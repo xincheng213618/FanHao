@@ -22,7 +22,6 @@ sources:
   - tests/verify_android_short_video_list_lifecycle.mjs
   - tests/verify_android_short_video_back.mjs
   - tests/verify_android_short_video_suggestions.mjs
-  - tests/verify_vision_lifecycle.mjs
   - tests/verify_android_storage_metrics.mjs
   - tests/verify_android_photo_categories.mjs
   - tests/verify_android_mobile_action_sheet.mjs
@@ -69,7 +68,6 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 - 短视频任务会话验证另读取 Gradle 缓存中的 SavedStateRegistry、Lifecycle、Arch Core 和 Kotlin 运行库，在两个独立 JVM 中执行真实注册表及保存/恢复接线；Android Bundle、生命周期投递与窗口仍是受控边界，不能据此声称真机系统回收已通过。
 - 短视频音频验证读取项目所用 Media3 的 Gradle 缓存 `media3-common` AAR，可用 `FANHAO_TEST_MEDIA3_COMMON_AAR` 显式指定；在隔离目录运行实际耳机断开事件处理实现。缺失依赖时报告错误，不自动下载或安装 APK。
 - 短视频缓存启动和错误恢复验证还需要 Gradle 缓存中的 `media3-datasource` AAR，以核对 SDK 的初始化锁边界和实际 HTTP 错误类型；缓存对象和文件扫描由受控 fixture 替代，不读取真实媒体缓存。
-- 视觉生命周期的 Google Tasks 验证需要 Android SDK 与本地 Gradle 依赖缓存。优先使用转换后的 runtime JAR；只有原始 AAR 时，仅把其中的 `classes.jar` 提取到验证临时目录，不需要先构建 APK，也不自动下载依赖。
 
 ## 短视频受控验证的覆盖边界
 

@@ -350,7 +350,7 @@ export function createShortVideoActionsController(dependencies) {
 
   function ensureShortVideoSharePanel() {
     if (sharePanelPromise) return sharePanelPromise;
-    const moduleUrl = "/modules/short-videos/share-panel.js?v=20261027-share-lifecycle-01";
+    const moduleUrl = "/modules/short-videos/share-panel.js?v=20261118-modal-playback-01";
     sharePanelPromise = import(moduleUrl).then((module) => {
       if (typeof module.createShortVideoSharePanel !== "function") throw new Error("分享模块加载失败");
       return module.createShortVideoSharePanel({

@@ -47,7 +47,7 @@ class Element extends EventTarget {
 }
 const settle = async () => { for (let index = 0; index < 10; index++) await Promise.resolve(); };
 const localSound = { localAvailable: true, previewUrl: "/fixture/sound" };
-function fixture({ ghost = false, live = false, count = 3, autoNext = false } = {}) {
+function fixture({ ghost = false, live = false, posters = false, count = 3, autoNext = false } = {}) {
   let sequence = 0;
   const timers = new Map(), frames = new Map(), elements = [], watches = [], intents = [], advances = [];
   globalThis.window = {
@@ -59,13 +59,18 @@ function fixture({ ghost = false, live = false, count = 3, autoNext = false } = 
   globalThis.document = { createElement: tag => { const node = new Element(tag); elements.push(node); return node; } };
   const root = new Element("div"), stage = new Element("div"); root.connected = true; root.append(stage);
   const video = { id: "gallery", title: "Fixture", images: Array.from({ length: count }, (_, index) => ({
-    type: live ? "video" : "image", url: `/fixture/item/${index}`
+    type: live ? "video" : "image", url: `/fixture/item/${index}`,
+    ...(live && posters ? { posterUrl: `/fixture/poster/${index}` } : {})
   })), ...(live ? { galleryPresentation: "live-photo" } : {}) };
   const state = { shortVideo: { current: video, muted: false } };
   const render = createShortVideoGalleryPlayer({
     api: async () => { throw new Error("unexpected network request"); }, applyVideoOrientation() {}, clearPlayerSoundBlocked() {},
     createIcon: () => new Element("span"), currentShortVideoVolume: () => .5, els: { workGrid: root },
-    galleryImageEntries: current => current.images, handleGalleryAutoNext: current => { advances.push(current); return autoNext; },
+    galleryImageEntries: current => current.images,
+    handleGalleryAutoNext: current => {
+      advances.push(current);
+      return typeof autoNext === "function" ? autoNext(current) : autoNext;
+    },
     isShortVideoGestureClickBlocked: () => false, isShortVideoKeyboardControl: () => false,
     markPlayerSoundBlocked() {}, onGalleryUserPlaybackIntent: current => intents.push(current),
     persistShortVideoWatch: (...args) => watches.push(args), revealShortVideoClearScreen: () => false, setIconButton() {},
@@ -83,7 +88,7 @@ function fixture({ ghost = false, live = false, count = 3, autoNext = false } = 
   };
   const readyAll = async () => {
     await ready(gallery.querySelector(".short-video-gallery-image"));
-    for (const node of [...elements].filter(node => ["IMG", "VIDEO"].includes(node.tagName))) await ready(node);
+    for (const node of [...elements].filter(node => node.src && ["IMG", "VIDEO"].includes(node.tagName))) await ready(node);
   };
   const dispose = async () => { disposeShortVideoMedia(root); await flushFrames(); };
   return { root, stage, video, state, gallery, timers, frames, elements, watches, intents, advances, ready, readyAll, flushFrames, dispose };

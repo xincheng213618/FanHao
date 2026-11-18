@@ -1,4 +1,4 @@
-import { createMusicViews } from "./music-views.js?v=assets-78764ed05056";
+import { createMusicViews } from "./music-views.js?v=assets-840c3df8b9e4";
 
 export function createAndroidModule({ host }) {
   const musicViews = createMusicViews({

@@ -7,8 +7,9 @@ export function createShortVideoPlaybackRenditionPolicy({ api }) {
     || player?.currentSrc || player?.dataset?.streamUrl || "").trim();
   const playerIsCurrent = (player, id) => Boolean(player?.isConnected
     && !player.classList?.contains("is-ghost") && String(player.dataset?.videoId || "") === id);
+  const playbackIntentGeneration = player => String(player.dataset?.shortVideoPlaybackIntentGeneration || "0");
   const recoveryIdentity = player => ["shortVideoSourceGeneration", "shortVideoSlot", "shortVideoPromotedAt",
-    "shortVideoWarmScheduleToken", "shortVideoPlaybackIntentGeneration"].map(key => String(player.dataset?.[key] || "0"));
+    "shortVideoWarmScheduleToken"].map(key => String(player.dataset?.[key] || "0"));
 
   function cancelPlayerRecovery(player) {
     const recovery = playerRecoveries.get(player);
@@ -24,9 +25,26 @@ export function createShortVideoPlaybackRenditionPolicy({ api }) {
     const owned = playerRecoveries.get(player) === recovery
       && playerIsCurrent(player, recovery.id) && playerSource(player) === recovery.source
       && recovery.options.isCurrent?.() !== false
+      && recovery.intentGeneration === playbackIntentGeneration(player)
       && recoveryIdentity(player).every((value, index) => (recovery.reloading && index === 0) || value === recovery.identity[index]);
     if (!owned && playerRecoveries.get(player) === recovery) cancelPlayerRecovery(player);
     return owned;
+  }
+
+  function retainRecoveryForPlaybackIntent(player, nextIntentGeneration, { shouldPlay, preserveScheduledRecovery } = {}) {
+    const recovery = playerRecoveries.get(player);
+    if (!recovery || !ownsRecovery(player, recovery)) return false;
+    if (recovery.phase === "waiting") {
+      if (!recovery.scheduleReload || !(shouldPlay || preserveScheduledRecovery)) return false;
+      if (shouldPlay) {
+        if (!recovery.timer) recovery.scheduleReload(0);
+      } else {
+        window.clearTimeout(recovery.timer);
+        recovery.timer = 0;
+      }
+    }
+    recovery.intentGeneration = nextIntentGeneration;
+    return recovery.phase;
   }
 
   function beginRecovery(player, video, options, phase) {
@@ -34,6 +52,7 @@ export function createShortVideoPlaybackRenditionPolicy({ api }) {
     const recovery = {
       id: String(video?.id || player.dataset.videoId || ""), source: playerSource(player),
       phase, timer: 0, listeners: [], options, identity: recoveryIdentity(player), reloading: false,
+      intentGeneration: playbackIntentGeneration(player),
       preservedTime: Number.isFinite(Number(options.resumeTime)) ? Math.max(0, Number(options.resumeTime))
         : Math.max(0, Number(options.lastGoodTime || 0), Number(player.currentTime || 0)),
       wantsToPlay: Boolean(options.wantsToPlay || (!player.paused && !player.ended))
@@ -47,7 +66,8 @@ export function createShortVideoPlaybackRenditionPolicy({ api }) {
     player.shortVideoCancelPlaybackRecovery = recovery.cancel;
     // A reload owns exactly one source and player role. Native load/pause
     // events are not user pause intent; callers supply the latest intent when
-    // restoring metadata and cancel explicitly on user controls or demotion.
+    // restoring metadata. A play/pause toggle can retain the seek for an
+    // already-bound source; a seek, replacement source or demotion retires it.
     listen("loadedmetadata", () => {
       if (recovery.phase !== "reloading" || !ownsRecovery(player, recovery)) return;
       const duration = Math.max(0, Number(player.duration || 0));
@@ -77,8 +97,9 @@ export function createShortVideoPlaybackRenditionPolicy({ api }) {
     recovery.reloading = true;
     let restored = false;
     try {
+      player.autoplay = false;
       restored = options.ensureSource?.(player, video, {
-        source, forceReload: true, preservePlaybackRecovery: true, reason
+        source, forceReload: true, preservePlaybackRecovery: true, preservePlaybackStatus: true, reason
       }) === true;
     } finally {
       recovery.identity[0] = recoveryIdentity(player)[0];
@@ -155,16 +176,21 @@ export function createShortVideoPlaybackRenditionPolicy({ api }) {
     if (attempt > retryLimit) return false;
     player.dataset.shortVideoSmoothRetryCount = String(attempt);
     const recovery = beginRecovery(player, video, options, "waiting");
-    recovery.timer = window.setTimeout(() => {
-      recovery.timer = 0;
-      if (!ownsRecovery(player, recovery)) return;
-      const smoothSource = smoothPlaybackUrl(video);
-      const retrySource = `${smoothSource}${smoothSource.includes("?") ? "&" : "?"}retry=${attempt}`;
-      reloadRecovery(player, video, recovery, retrySource, options, `smooth-rendition-retry-${attempt}`);
-    }, 1200);
+    recovery.scheduleReload = delay => {
+      const timer = window.setTimeout(() => {
+        if (recovery.timer !== timer) return;
+        recovery.timer = 0;
+        if (!ownsRecovery(player, recovery)) return;
+        const smoothSource = smoothPlaybackUrl(video);
+        const retrySource = `${smoothSource}${smoothSource.includes("?") ? "&" : "?"}retry=${attempt}`;
+        reloadRecovery(player, video, recovery, retrySource, options, `smooth-rendition-retry-${attempt}`);
+      }, delay);
+      recovery.timer = timer;
+    };
+    recovery.scheduleReload(1200);
     options.onScheduled?.(attempt, retryLimit);
     return true;
   }
 
-  return Object.freeze({ cancelPlayerRecovery, playbackUrl, preparePlayer, retrySmoothFallback, smoothPlaybackUrl, switchToSmoothFallback });
+  return Object.freeze({ cancelPlayerRecovery, playbackUrl, preparePlayer, retainRecoveryForPlaybackIntent, retrySmoothFallback, smoothPlaybackUrl, switchToSmoothFallback });
 }

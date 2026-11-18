@@ -19,24 +19,39 @@ class Media extends EventTarget {
     super(); this.dataset = { videoId: "A", shortVideoSlot: "current", shortVideoSourceGeneration: "1" };
     this.isConnected = true; this.src = "/fixture/A.mp4"; this.readyState = 2; this.duration = 60;
     this.time = 0; this.paused = false; this.ended = false; this.error = null; this.ghost = false;
+    this.muted = false; this.seeking = false;
     this.frameId = 0; this.frames = new Map(); this.listeners = new Map();
     this.classList = { contains: name => name === "is-ghost" && this.ghost };
   }
   addEventListener(name, callback, options) { super.addEventListener(name, callback, options); this.listeners.set(callback, name); }
   removeEventListener(name, callback, options) { super.removeEventListener(name, callback, options); this.listeners.delete(callback); }
   getAttribute(name) { return name === "src" ? this.src : null; }
+  pause() { this.paused = true; this.emit("pause"); }
   get currentSrc() { return this.src; }
   get currentTime() { return this.time; }
-  set currentTime(value) { this.time = value; if (this.dropReadinessOnSeek) this.readyState = 1; this.emit("seeking"); }
-  emit(name) { this.dispatchEvent(new Event(name)); }
+  set currentTime(value) {
+    if (this.rejectSeek) throw new Error("fixture cannot seek");
+    this.time = value;
+    this.seeking = true;
+    if (this.dropReadinessOnSeek) this.readyState = 1;
+    if (!this.delaySeekingEvent) this.emit("seeking");
+  }
+  emit(name) {
+    if (name === "seeked") this.seeking = false;
+    this.dispatchEvent(new Event(name));
+  }
   requestVideoFrameCallback(callback) { const id = ++this.frameId; this.frames.set(id, callback); return id; }
   cancelVideoFrameCallback(id) { this.frames.delete(id); }
-  paint() { const callbacks = [...this.frames.values()]; this.frames.clear(); callbacks.forEach(callback => callback()); }
-  load() { this.readyState = 0; this.time = 0; this.error = null; this.emit("emptied"); this.emit("loadstart"); }
+  paint(mediaTime = this.currentTime) {
+    const callbacks = [...this.frames.values()];
+    this.frames.clear();
+    callbacks.forEach(callback => callback(0, { mediaTime }));
+  }
+  load() { this.readyState = 0; this.time = 0; this.error = null; this.seeking = false; this.emit("emptied"); this.emit("loadstart"); }
 }
-function fixture({ watch = { progressMs: 12000 }, resume = true, queue = null } = {}) {
+function fixture({ watch = { progressMs: 12000 }, resume = true, queue = null, pendingSeek = null, gated = false } = {}) {
   let now = 1000, sequence = 0, active, scope = "scope-a";
-  const frames = new Map(), cancelledFrames = new Map(), timers = new Map(), writes = [], toasts = [];
+  const frames = new Map(), cancelledFrames = new Map(), timers = new Map(), writes = [], toasts = [], soundResumes = [], playbackStarts = [];
   const clock = {
     requestAnimationFrame(callback) { const id = ++sequence; frames.set(id, callback); return id; },
     cancelAnimationFrame(id) { if (frames.has(id)) cancelledFrames.set(id, frames.get(id)); frames.delete(id); },
@@ -46,18 +61,33 @@ function fixture({ watch = { progressMs: 12000 }, resume = true, queue = null } 
   globalThis.window = clock;
   const player = new Media(), stage = { isConnected: true }, surfaceAbort = new AbortController();
   const video = { id: "A", ...(watch === undefined ? {} : { watch }) };
-  const state = { activeView: "shortVideos", shortVideo: { current: video } };
+  const state = { activeView: "shortVideos", shortVideo: { current: video, muted: false } };
   active = player;
   const env = { window: clock, Event, AbortController, state, createShortVideoWatchResumeController,
     activePlayer: () => active, shortVideoWatchWriteController: queue,
+    shortVideoSeekCheckpoints: { read: () => pendingSeek === null ? null : { checkpoint: { progressMs: pendingSeek } } },
     shortVideoOpenRequestId: 1, shortVideoNavigationState: {}, shortVideoNavigationScope: () => scope,
     persistShortVideoWatch: (item, media, options) => writes.push({ video: item, time: media.currentTime, options }),
+    stopShortVideoSoundPreview() {}, cancelShortVideoAutoNext() {}, syncActiveControlBar() {}, showKeyboardSeekFeedback() {},
+    resumeActiveSound({ startPlayer, showRestoredFrame } = {}) {
+      soundResumes.push({ time: player.currentTime, held: player.dataset.shortVideoWatchGated === "1" });
+      player.muted = state.shortVideo.muted;
+      if (startPlayer === player) {
+        playbackStarts.push({ time: player.currentTime, wasPaused: player.paused, showRestoredFrame });
+        player.paused = false;
+      }
+    },
     showBrowserToast: message => toasts.push(message), formatSeconds: seconds => String(seconds), markShortVideoPerformance() {} };
-  const handlers = vm.runInNewContext(`${takeFunction("bindShortVideoWatchTracking", "persistShortVideoWatch")}\n${takeFunction("waitForVideoFirstFrame", "resumeActiveSound")}\n({ bind: bindShortVideoWatchTracking, wait: waitForVideoFirstFrame, replaceWait(fn) { waitForVideoFirstFrame = fn; } });`, env);
+  player.closest = () => stage;
+  const handlers = vm.runInNewContext(`${takeFunction("shortVideoPlaybackWatch", "persistShortVideoWatch")}\n${takeFunction("waitForVideoFirstFrame", "resumeActiveSound")}\n${takeFunction("seekActiveVideo", "showKeyboardSeekFeedback")}\n({ bind: bindShortVideoWatchTracking, hold: holdShortVideoWatchPresentation, wait: waitForVideoFirstFrame, seek: seekActiveVideo, replaceWait(fn) { waitForVideoFirstFrame = fn; } });`, env);
+  if (gated) {
+    assert.equal(handlers.hold(player, video), true);
+    player.dropReadinessOnSeek = true;
+  }
   handlers.bind(stage, player, video, { resume });
   const lifecycle = createShortVideoPlayerSourceLifecycle({ markPerformance() {}, playbackUrl: () => player.src, waitForFirstFrame: handlers.wait });
   const raf = async () => { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); await settle(); };
-  const paint = async () => { player.paint(); await settle(); };
+  const paint = async mediaTime => { player.paint(mediaTime); await settle(); };
   const tick = async delay => {
     const end = now + delay;
     for (;;) {
@@ -73,12 +103,130 @@ function fixture({ watch = { progressMs: 12000 }, resume = true, queue = null } 
     void handlers.wait(player, 1800, { signal: surfaceAbort.signal });
   };
   const restore = async () => { metadata(); await paint(); await raf(); player.emit("seeked"); };
-  return { player, stage, state, env, handlers, lifecycle, writes, toasts, frames, cancelledFrames, timers,
+  return { player, stage, state, env, handlers, lifecycle, writes, toasts, soundResumes, playbackStarts, frames, cancelledFrames, timers,
     raf, paint, tick, metadata, restore, setActive: value => { active = value; }, setScope: value => { scope = value; },
+    loadMetadata() { player.readyState = 1; player.emit("loadedmetadata"); },
+    targetReady() { player.readyState = 2; player.emit("seeked"); player.emit("canplay"); },
     hydrate(next) { state.shortVideo.current = next; handlers.bind(stage, player, next, { resume }); },
     dispose: () => { player.shortVideoDisposeWatchResume(); surfaceAbort.abort(); } };
 }
 
+for (const paintBeforeSeeked of [false, true]) {
+  const f = fixture({ gated: true });
+  assert.equal(f.player.dataset.shortVideoWatchGated, "1");
+  assert.equal(f.player.muted, true, "a saved point holds sound before any source metadata or play event");
+  f.loadMetadata();
+  assert.equal(f.player.currentTime, 12, "gated playback seeks on metadata before any paint");
+  assert.equal(f.player.paused, true, "the native clock does not advance before showing the saved frame");
+  f.player.paused = false;
+  f.player.emit("play");
+  assert.equal(f.player.paused, true, "a stale startup play cannot move the clock during the saved seek");
+  f.player.dataset.shortVideoFrameReady = "1";
+  f.player.emit("shortvideoframeready");
+  await f.paint(0);
+  if (paintBeforeSeeked) await f.paint(12.04);
+  else f.targetReady();
+  assert.equal(f.player.dataset.shortVideoWatchGated, "1", "neither a matching paint nor seeked alone releases the gate");
+  assert.equal(f.player.muted, true);
+  assert.deepEqual(f.soundResumes, []);
+  assert.deepEqual(f.writes, [], "initial frame readiness must not overwrite the saved time");
+  assert.deepEqual(f.toasts, []);
+  if (paintBeforeSeeked) f.targetReady();
+  else {
+    await f.paint(0);
+    assert.equal(f.player.dataset.shortVideoWatchGated, "1", "a stale zero frame after seeked cannot release presentation");
+    await f.paint(12.04);
+  }
+  assert.equal(f.player.dataset.shortVideoWatchGated, undefined);
+  assert.equal(f.player.muted, false);
+  assert.deepEqual(f.soundResumes, [{ time: 12, held: false }], "normal sound resumes only after the gate releases at the target");
+  assert.deepEqual(f.playbackStarts, [{ time: 12, wasPaused: true, showRestoredFrame: true }]);
+  assert.deepEqual(f.toasts, ["已续播至 12"]);
+  assert.equal(f.writes.at(-1).time, 12);
+  f.dispose();
+}
+
+for (const hasFrameCallback of [false, true]) {
+  const f = fixture({ gated: true });
+  if (!hasFrameCallback) f.player.requestVideoFrameCallback = undefined;
+  f.state.shortVideo.muted = true;
+  f.loadMetadata(); f.targetReady();
+  if (hasFrameCallback) {
+    await f.tick(100);
+    assert.equal(f.player.dataset.shortVideoWatchGated, "1", "give a native target frame time to arrive first");
+    await f.tick(150);
+  }
+  assert.equal(f.player.dataset.shortVideoWatchGated, undefined);
+  assert.equal(f.player.muted, true, "temporary hold honors the latest selected mute state when released");
+  assert.equal(f.player.paused, false, "muted viewing still starts at the equal saved point");
+  assert.deepEqual(f.toasts, ["已续播至 12"]);
+  assert.equal(f.writes.at(-1).time, 12);
+  f.dispose();
+}
+
+{
+  const f = fixture({ gated: true });
+  f.loadMetadata();
+  f.player.shortVideoRecoveryPlaybackIntent = () => true;
+  assert.equal(f.handlers.seek(5), true);
+  assert.deepEqual(f.writes.map(write => write.time), [17]);
+  assert.deepEqual(f.playbackStarts, [{ time: 17, wasPaused: true, showRestoredFrame: undefined }]);
+  f.dispose();
+}
+
+for (const failure of ["deadline", "seek rejected"]) {
+  const f = fixture({ gated: true });
+  f.player.rejectSeek = failure === "seek rejected";
+  f.loadMetadata();
+  if (failure === "deadline") {
+    await f.tick(2900);
+    assert.equal(f.player.dataset.shortVideoWatchGated, "1");
+    f.player.time = 0;
+    await f.tick(200);
+  }
+  assert.equal(f.player.dataset.shortVideoWatchGated, undefined, "a failed resume cannot trap the viewer behind the poster");
+  assert.deepEqual(f.soundResumes, [{ time: 0, held: false }]);
+  f.player.rejectSeek = false;
+  f.targetReady(); f.player.emit("playing"); f.player.emit("timeupdate");
+  assert.equal(f.player.shortVideoFlushWatch(), false);
+  assert.deepEqual(f.writes, [], "a failed resume keeps the earlier saved viewing position");
+  assert.deepEqual(f.toasts, []);
+  f.dispose();
+}
+
+for (const action of ["pause", "seek", "source replacement", "dispose"]) {
+  const f = fixture({ gated: true });
+  f.loadMetadata();
+  const staleFrames = [...f.player.frames.values()];
+  if (action === "pause") {
+    f.player.paused = true;
+    f.player.shortVideoCancelWatchResume();
+  }
+  if (action === "seek") assert.equal(f.handlers.seek(5), true);
+  if (action === "source replacement") f.lifecycle.ensureShortVideoPlayerSource(f.player, f.state.shortVideo.current, { source: "/fixture/replacement.mp4", forceReload: true });
+  if (action === "dispose") { f.setActive(new Media()); f.dispose(); }
+  const time = f.player.currentTime;
+  const muted = f.player.muted;
+  staleFrames.forEach(callback => callback(0, { mediaTime: 12 }));
+  await settle();
+  assert.equal(f.player.currentTime, time, `${action}: a stale presentation cannot seek`);
+  assert.equal(f.player.muted, muted, `${action}: a stale presentation cannot change audio`);
+  assert.deepEqual(f.soundResumes, [], `${action}: a canceled owner cannot restart sound`);
+  assert.deepEqual(f.writes.map(write => write.time), action === "seek" ? [17] : []);
+  assert.deepEqual(f.toasts, []);
+  if (action === "pause" || action === "seek") {
+    assert.equal(f.player.dataset.shortVideoWatchGated, undefined);
+    assert.equal(f.player.muted, false, "canceling the temporary hold restores the chosen mute state without restarting");
+  }
+  f.dispose();
+}
+
+{
+  const f = fixture({ watch: { progressMs: 200 }, pendingSeek: 32000 });
+  await f.restore();
+  assert.equal(f.player.currentTime, 32, "opening another document can restore the pending seek ahead of older server progress");
+  f.dispose();
+}
 {
   const f = fixture({ watch: { progressMs: 12000, completed: true, completedCount: 1 } });
   f.metadata();
@@ -155,7 +303,7 @@ for (const change of [
   // Chrome may drop to HAVE_METADATA when a paused range/keyboard seek is
   // assigned, with timeupdate preceding the final seeked/HAVE_CURRENT_DATA.
   f.player.readyState = 1; f.player.currentTime = 20;
-  f.player.shortVideoCancelWatchResume(); // The page control-bar onChange.
+  f.player.shortVideoCancelWatchResume(); // Simulate playback controls settling the initial resume decision.
   assert.equal(f.player.shortVideoFlushWatch({ force: true }), false);
   f.player.emit("timeupdate");
   assert.equal(f.writes.length, before);
@@ -171,6 +319,53 @@ for (const change of [
   assert.equal(f.player.currentTime, 12); assert.equal(f.player.readyState, 1); assert.equal(f.writes.length, 0);
   f.player.readyState = 2; f.player.emit("seeked");
   assert.deepEqual(f.writes.map(write => write.time), [12], "the initial automatic restore also saves after its seek becomes readable");
+  f.dispose();
+}
+for (const leave of ["dispose", "demote"]) {
+  const f = fixture(); await f.restore();
+  f.player.paused = true;
+  f.player.dropReadinessOnSeek = true;
+  f.player.delaySeekingEvent = true;
+  const before = f.writes.length;
+  assert.equal(f.handlers.seek(5), true);
+  assert.equal(f.player.readyState, 1);
+  assert.equal(f.player.paused, true);
+  assert.deepEqual(f.writes.slice(before).map(write => write.time), [17], "a committed seek saves before the browser can emit seeking or seeked");
+  assert.equal(f.writes.at(-1).options.force, true);
+  assert.equal(f.writes.at(-1).options.seekTarget, 17);
+  if (leave === "dispose") f.dispose();
+  else { f.player.ghost = true; f.player.dataset.shortVideoSlot = "prev"; f.state.shortVideo.current = { id: "B" }; }
+  f.player.readyState = 2;
+  f.player.emit("seeking"); f.player.emit("seeked");
+  assert.deepEqual(f.writes.slice(before).map(write => write.time), [17], `${leave}: a late native event cannot change the committed position`);
+  f.dispose();
+}
+{
+  const f = fixture(); f.metadata();
+  f.player.paused = true;
+  f.player.time = 5;
+  f.player.dropReadinessOnSeek = f.player.delaySeekingEvent = true;
+  assert.equal(f.handlers.seek(-5), true);
+  assert.deepEqual(f.writes.map(write => write.time), [0], "requesting zero before the first painted frame is valid user intent");
+  await f.paint(); await f.raf();
+  assert.equal(f.player.currentTime, 0, "the old restore cannot undo the explicit zero");
+  assert.equal(f.toasts.length, 0);
+  f.dispose();
+}
+for (const [name, invalidate, target] of [
+  ["disposed", f => f.dispose(), 20],
+  ["ghost", f => { f.player.ghost = true; }, 20],
+  ["replaced", f => f.setActive(new Media()), 20],
+  ["unavailable metadata", f => f.player.load(), 20],
+  ["unknown duration", f => { f.player.duration = NaN; }, 20],
+  ["invalid position", () => {}, Infinity]
+]) {
+  const f = fixture(); await f.restore();
+  const before = f.writes.length;
+  const commit = f.player.shortVideoCommitWatchSeek;
+  invalidate(f);
+  assert.equal(commit(target), false, `${name}: a rejected seek must not write progress`);
+  assert.equal(f.writes.length, before);
   f.dispose();
 }
 for (const change of [

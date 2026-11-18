@@ -113,7 +113,9 @@ await renderDoesNotIssueGhostMedia();
 {
   const gate = adjacentFixture(), f = renderFixture();
   gate.context.navigator = { connection: { saveData: true, effectiveType: "2g" } };
-  Object.assign(gate.context, { adjacentPlayer: () => f.player, currentShortVideoVolume: () => .5, normalizePlaybackRate: Number, SHORT_VIDEO_SWITCH_PRIME_TIMEOUT_MS: 300 });
+  Object.assign(gate.context, { adjacentPlayer: () => f.player, currentShortVideoVolume: () => .5,
+    normalizePlaybackRate: Number, SHORT_VIDEO_SWITCH_PRIME_TIMEOUT_MS: 300,
+    shortVideoWatchWrites: new Map(), holdShortVideoWatchPresentation: () => false });
   gate.state.shortVideo.playbackRate = 1;
   vm.runInContext(`${pageFunction("primeAdjacentSound")}\nglobalThis.prime=primeAdjacentSound;`, gate.context);
   const prime = gate.context.prime(1, f.cached); f.player.readyState = 3; f.player.dispatchEvent(new Event("canplay")); await settle();
@@ -215,7 +217,9 @@ for (const buffering of [false, true]) {
 }
 {
   const f = adjacentFixture(); f.context.navigator = { connection: { saveData: true, effectiveType: "2g" } };
-  Object.assign(f.context, { adjacentPlayer: () => f.next, currentShortVideoVolume: () => .5, normalizePlaybackRate: Number, SHORT_VIDEO_SWITCH_PRIME_TIMEOUT_MS: 300 });
+  Object.assign(f.context, { adjacentPlayer: () => f.next, currentShortVideoVolume: () => .5,
+    normalizePlaybackRate: Number, SHORT_VIDEO_SWITCH_PRIME_TIMEOUT_MS: 300,
+    shortVideoWatchWrites: new Map(), holdShortVideoWatchPresentation: () => false });
   f.state.shortVideo.playbackRate = 1;
   vm.runInContext(`${pageFunction("primeAdjacentSound")}\nglobalThis.prime = primeAdjacentSound;`, f.context);
   const prime = f.context.prime(1, { id: "next" }); f.next.ready(); f.next.paint();

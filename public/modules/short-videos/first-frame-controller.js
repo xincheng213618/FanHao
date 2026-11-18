@@ -29,8 +29,9 @@ export function createShortVideoFirstFrameController({ player, stage, waitForFir
   const check = () => {
     if (!player.isConnected || suspended || player.error) return;
     if (!(player.getAttribute("src") || player.currentSrc)) return;
-    if (pending) return;
-    if (player.readyState >= 2 && player.dataset.shortVideoFrameReady === "1") {
+    // Native readiness events restart this check when there is a frame to observe.
+    if (pending || player.readyState < 2) return;
+    if (player.dataset.shortVideoFrameReady === "1") {
       if (!stage.classList.contains("is-video-ready")) reveal();
       return;
     }

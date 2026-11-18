@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { createShortVideoWatchWriteController } from "../public/modules/short-videos/watch-write-controller.js";
+import { createShortVideoWatchSeekCheckpoint } from "../public/modules/short-videos/watch-seek-checkpoint.js";
 import { mergeShortVideoWatchPayload } from "../public/modules/short-videos/watch-write-payload.js";
 
 // Controlled acknowledgements exercise the production queue and page adapters.
@@ -30,6 +31,40 @@ for (const progressMs of [NaN, Infinity, -Infinity, -5]) {
 }
 assert.deepEqual(mergeShortVideoWatchPayload({ completed: true }, { progressMs: 0, completed: false }),
   { progressMs: 0, completed: true }, "a backward seek to zero retains completion");
+
+{
+  let now = 1000, raw = "";
+  let account = { owner: "first-account", revision: "1" };
+  const storage = { getItem: () => raw, setItem: (_, value) => { raw = value; } };
+  const options = { getAccount: () => account, getStorage: () => storage, now: () => now };
+  const seekCheckpoints = createShortVideoWatchSeekCheckpoint(options);
+  const f = fixture({ seekCheckpoints });
+  f.submit(1000, { force: true });
+  f.submit(1700, { force: true, exact: true });
+  const readFromReload = () => createShortVideoWatchSeekCheckpoint(options).read("A")?.checkpoint.progressMs;
+  assert.equal(f.requests.length, 1, "a seek still waits behind the previous write");
+  assert.equal(readFromReload(), 1700, "a new document can see a committed seek before its request is dispatched");
+  f.requests[0].resolve(receipt("A", 1000));
+  await settle();
+  assert.equal(readFromReload(), 1700, "a previous request's receipt cannot clear a later seek");
+  assert.equal(f.requests[1].payload.progressMs, 1700);
+  f.submit(2100, { force: true, exact: true });
+  f.requests[1].resolve(receipt("A", 1700));
+  await settle();
+  assert.equal(readFromReload(), 2100, "an earlier seek receipt cannot clear a newer seek");
+  f.requests[2].resolve(receipt("A", 2100));
+  await settle();
+  assert.equal(readFromReload(), undefined, "a saved seek clears its session checkpoint");
+  f.submit(2250, { force: true, exact: true });
+  assert.equal(f.requests[3].payload.progressMs, 2250, "even a small deliberate seek bypasses force deduplication");
+  account = { owner: "first-account", revision: "2" };
+  assert.equal(readFromReload(), undefined, "another account revision cannot load the pending seek");
+  account = { owner: "second-account", revision: "1" };
+  assert.equal(readFromReload(), undefined, "another account cannot load the pending seek");
+  account = { owner: "first-account", revision: "1" };
+  now += 6 * 60_000;
+  assert.equal(readFromReload(), undefined, "stale pending seeks expire");
+}
 
 {
   const f = fixture();
@@ -226,6 +261,7 @@ function pageFixture() {
   const context = vm.createContext({
     Date: { now: () => time }, createShortVideoWatchWriteController,
     shortVideoWatchWrites: new Map(), shortVideoWatchWriteController: null, shortVideoWatchWriteNoticeAt: null,
+    shortVideoSeekCheckpoints: undefined,
     SHORT_VIDEO_WATCH_WRITE_CACHE_LIMIT: 128, SHORT_VIDEO_WATCH_SAVE_INTERVAL: 4000,
     state: { activeView: "shortVideos", shortVideo: { current: video, prevVideo: copies[0], data: { videos: [copies[1]] } } },
     document: { hidden: false }, console: { warn: (...args) => warnings.push(args) },

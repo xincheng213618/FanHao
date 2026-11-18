@@ -5,12 +5,11 @@ import {
   normalizeAuthorAccountStatus,
   normalizeFollowingAuthorFilter,
   normalizeFollowingAuthorSort,
-  normalizeShortVideoMedia,
   normalizeShortVideoSearchTab,
   normalizeShortVideoSort,
   normalizeShortVideoSortForSource,
   normalizeShortVideoSource
-} from "../../js/short-video-route-contract.js?v=assets-78764ed05056";
+} from "../../js/short-video-route-contract.js?v=assets-840c3df8b9e4";
 
 export const DEFAULT_LIMIT = 12;
 export const AUTHOR_INITIAL_COUNT = 24;
@@ -61,16 +60,8 @@ export {
   canonicalShortVideoViewParams,
   normalizeAuthorAccountStatus,
   normalizeFollowingAuthorFilter,
-  normalizeFollowingAuthorSort,
-  normalizeShortVideoMedia
+  normalizeFollowingAuthorSort
 };
-
-export function selectOption(value, label) {
-  const option = document.createElement("option");
-  option.value = value;
-  option.textContent = label;
-  return option;
-}
 
 export function formatDuration(ms) {
   const seconds = Math.round(Number(ms || 0) / 1000);

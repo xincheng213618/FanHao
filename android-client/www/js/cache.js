@@ -1,4 +1,4 @@
-import { CLIENT_VERSION } from "./config.js?v=assets-78764ed05056";
+import { CLIENT_VERSION } from "./config.js?v=assets-840c3df8b9e4";
 import { accountPayloadOwner, captureAccountOwner, confirmAccountOwner, isAccountOwnerCurrent, prepareAccountOwner, rememberAccountPayload } from "./account-owner.js";
 
 const DB_NAME = "fanhao-android-cache";

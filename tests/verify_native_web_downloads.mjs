@@ -484,7 +484,7 @@ const doubles = {
       public boolean moveTaskToBack(boolean value) { return true; }
     }`,
 };
-for (const name of ["FanHaoPlayerPlugin", "FanHaoSystemPlugin", "FanHaoUpdaterPlugin", "FanHaoVisionExplorationPlugin"]) {
+for (const name of ["FanHaoPlayerPlugin", "FanHaoSystemPlugin", "FanHaoUpdaterPlugin"]) {
   doubles[`local/fanhao/library/${name}.java`] = `package local.fanhao.library; public class ${name} {}`;
 }
 doubles["local/fanhao/library/FanHaoAuthPlugin.java"] = `package local.fanhao.library;

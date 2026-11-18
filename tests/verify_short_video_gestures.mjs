@@ -17,7 +17,8 @@ const ownerStart = source.indexOf("  function hasShortVideoBrowseOverlay(");
 const ownerEnd = source.indexOf("  function installBrowseEvents(", ownerStart);
 assert(ownerStart >= 0 && ownerEnd > ownerStart, "the page must expose its current browse-gesture ownership helpers");
 const gestureImplementation = [source.slice(ownerStart, ownerEnd), ...[
-  "installBrowseEvents", "handleShortVideoVisibilityChange", "isHorizontalSwipe", "scheduleReelDragDelta", "flushReelDragDelta", "cancelReelDragDelta"
+  "installBrowseEvents", "handleShortVideoVisibilityChange", "isHorizontalSwipe", "scheduleReelDragDelta", "flushReelDragDelta", "cancelReelDragDelta",
+  "handleShortVideoClearScreenCanvasEvent", "revealShortVideoClearScreen", "wasClearScreenJustRevealed", "isShortVideoGestureClickBlocked"
 ].map(sourceFunction)].join("\n");
 
 function fixture() {
@@ -43,10 +44,17 @@ function fixture() {
     };
   }
   const browser = makeNode("browser");
+  const drawer = { parentElement: browser, getAttribute: name => name === "aria-modal" ? "false" : null };
+  browser.matches = selector => selector === ".short-video-browser.is-clear-screen" && browser.classes.has("is-clear-screen");
   function replaceStack(id = state.shortVideo.current.id) {
     currentStack = makeNode(`stack:${id}:${++handle}`);
     currentPanel = makeNode(`panel:${id}:${handle}`);
     currentPanel.dataset.videoId = id;
+    const panel = currentPanel;
+    panel.contains = (target) => {
+      for (let node = target; node; node = node.parentElement) if (node === panel) return true;
+      return false;
+    };
     currentPlayer = makeNode(`player:${id}:${handle}`);
     currentPlayer.dataset = { videoId: id, shortVideoSourceGeneration: "1", shortVideoPromotedAt: "1", shortVideoSlot: "current" };
     currentPlayer.currentSrc = `/fixture/${id}`;
@@ -56,7 +64,14 @@ function fixture() {
     const capturedGallery = currentGallery;
     currentGallery.shortVideoGalleryDragCancel = () => calls.push({ name: "gallery-cancel", stack: capturedGallery.name, id });
     currentStack.querySelector = selector => selector.includes("is-current") ? currentPanel : null;
-    currentPanel.querySelector = selector => selector.includes("gallery") ? currentGallery : selector.includes("player") ? currentPlayer : null;
+    const stage = { focus: () => calls.push({ name: "stage-focus", id }) };
+    currentPanel.closest = selector => selector === ".short-video-browser" ? browser : null;
+    currentPanel.querySelector = selector => {
+      if (selector === ".short-video-stage") return stage;
+      if (selector.includes("gallery")) return currentGallery;
+      if (selector.includes("player")) return currentPlayer;
+      return null;
+    };
   }
   replaceStack();
   const target = { closest(selector) {
@@ -69,7 +84,7 @@ function fixture() {
   const call = (name, detail = {}) => calls.push({ name, stack: currentStack.name, id: state.shortVideo.current?.id, ...detail });
   const context = vm.createContext({
     state, Math, Number, String, Boolean, Map, Set, Array,
-    Date: { now: () => now }, eventsInstalled: false,
+    Date: { now: () => now }, eventsInstalled: false, SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS: 520,
     touchStartX: 0, touchStartY: 0, touchDeltaX: 0, touchDeltaY: 0, touchHorizontalDragging: false,
     touchLastX: 0, touchLastY: 0, touchLastAt: 0, touchVelocityX: 0, touchVelocityY: 0, touchControlInteraction: false,
     pointerStartX: 0, pointerStartY: 0, pointerDeltaX: 0, pointerDeltaY: 0, pointerHorizontalDragging: false,
@@ -91,14 +106,16 @@ function fixture() {
     },
     document: {
       addEventListener(name, listener) { const list = documentHandlers.get(name) || []; list.push(listener); documentHandlers.set(name, list); },
-      querySelector: selector => modal && selector.includes(modal) ? {} : null,
+      querySelector: selector => modal === "short-video-collection-picker" && selector === ".short-video-collection-picker" ? {} : null,
       hidden: false
     },
     els: { workGrid: { querySelector(selector) {
       if (selector === ".short-video-browser") return browser;
       if (selector.includes("short-video-reel-stack")) return currentStack;
       if (selector.includes("is-current")) return currentPanel;
-      if (modal && selector.includes(modal)) return {};
+      if (modal && modal !== "short-video-collection-picker" && selector.split(",").some(part => part.trim() === `.${modal}`)) {
+        return modal === "short-video-author-panel" ? drawer : {};
+      }
       return null;
     }, querySelectorAll: () => [] } },
     activeReelStack: () => currentStack, activePlayer: () => currentPlayer, activeGalleryPlayer: () => currentGallery,
@@ -114,7 +131,7 @@ function fixture() {
     finishDrag: (delta, velocity) => { state.shortVideo.dragging = false; call("finish", { delta, velocity }); },
     handleHorizontalSwipe: delta => call("horizontal", { delta }),
     markShortVideoGestureClickBlocked: () => call("block-click"),
-    syncActiveControlBar() {}, warmVisibleAdjacentVideoPlayers() {}, releaseOffscreenVideoDecoder() {}, releaseUnusedShortVideoPreloads() {},
+    syncActiveControlBar() {}, showBrowserToast() {}, warmVisibleAdjacentVideoPlayers() {}, releaseOffscreenVideoDecoder() {}, releaseUnusedShortVideoPreloads() {},
     syncShortVideoFullscreenControls() {}, flushActiveShortVideoWatch() {},
     handleShortVideoFullscreenChange() {}, handleShortVideoPictureInPictureChange() {},
     shortVideoFullscreenController: null, cancelShortVideoFullscreen() {},
@@ -132,16 +149,69 @@ function fixture() {
   }
   const point = (identifier, x = 180, y = 500) => ({ identifier, clientX: x, clientY: y });
   return { context, state, calls, mutations, frames, browser, target, event, point,
+    canvasEvent(type, overrides = {}) {
+      return context.handleShortVideoClearScreenCanvasEvent(currentPanel, {
+        type, target: currentPanel, detail: type === "dblclick" ? 2 : 1, timeStamp: now, clientX: 180, clientY: 500,
+        ...overrides
+      });
+    },
     advance: milliseconds => { now += milliseconds; },
     setModal: value => { modal = value; },
     dispatchDocument(name) { for (const listener of documentHandlers.get(name) || []) listener(); },
-    get stack() { return currentStack; }, get player() { return currentPlayer; }, get gallery() { return currentGallery; },
+    get stack() { return currentStack; }, get panel() { return currentPanel; },
+    get player() { return currentPlayer; }, get gallery() { return currentGallery; },
     replaceStack,
     clearCalls() { calls.length = 0; mutations.length = 0; }
   };
 }
 
 const navigated = f => f.calls.some(call => (call.name === "finish" && call.delta !== 0) || call.name === "gallery-finish" || call.name === "horizontal");
+
+for (const kind of ["panel", "backdrop", "gallery-placeholder", "control", "drag", "overlay", "outside", "retired", "normal"]) {
+  const f = fixture();
+  f.panel.classList.add("is-current", kind === "gallery-placeholder" ? "is-gallery-post" : "is-portrait-video");
+  if (kind !== "normal") f.browser.classList.add("is-clear-screen");
+  if (kind === "drag") f.browser.dataset.shortVideoGestureBlockUntil = "1420";
+  if (kind === "overlay") f.setModal("short-video-collection-picker");
+  if (kind === "retired") f.panel.classList.remove("is-current");
+  const target = {
+    backdrop: { parentElement: f.panel, className: "short-video-backdrop-video" },
+    "gallery-placeholder": { parentElement: { parentElement: f.panel }, className: "short-video-gallery-load-status" },
+    control: { parentElement: f.panel, control: true }, outside: { parentElement: f.browser }
+  }[kind] || f.panel;
+  const revealed = kind === "panel" || kind === "backdrop" || kind === "gallery-placeholder";
+  assert.equal(f.canvasEvent("click", { target }), revealed, `${kind}: only an eligible canvas click is consumed`);
+  assert.equal(f.browser.classList.contains("is-clear-screen"), !revealed && kind !== "normal", `${kind}: clear-screen visibility`);
+  assert.equal(f.calls.filter(call => call.name === "stage-focus").length, revealed ? 1 : 0, `${kind}: only a canvas reveal focuses the stage`);
+}
+
+{
+  const f = fixture();
+  f.panel.classList.add("is-current");
+  f.browser.classList.add("is-clear-screen");
+  assert.equal(f.canvasEvent("click"), true);
+  f.advance(30);
+  const followUp = { detail: 2, clientX: 184, clientY: 504 };
+  assert.equal(f.canvasEvent("click", followUp), true, "the nearby second click is consumed as part of the reveal pair");
+  assert.equal(f.canvasEvent("dblclick", followUp), true, "the reveal pair cannot reach the like action");
+  assert.equal(f.canvasEvent("click", followUp), false, "the pair is spent after the native dblclick");
+  assert.equal(f.calls.filter(call => call.name === "stage-focus").length, 1);
+}
+
+for (const [reason, change, overrides] of [
+  ["a new first click at the same point", () => {}, { detail: 1 }],
+  ["a distant pointer", () => {}, { detail: 2, clientX: 205 }],
+  ["an expired pair", (f) => f.advance(650), { detail: 2 }],
+  ["a replacement panel", (f) => { f.replaceStack(); f.panel.classList.add("is-current"); }, { detail: 2 }]
+]) {
+  const f = fixture();
+  f.panel.classList.add("is-current");
+  f.browser.classList.add("is-clear-screen");
+  assert.equal(f.canvasEvent("click"), true);
+  f.advance(20);
+  change(f);
+  assert.equal(f.canvasEvent("click", overrides), false, `${reason} stays available after revealing the interface`);
+}
 
 {
   const f = fixture();
@@ -257,13 +327,35 @@ for (const input of ["touch", "pointer"]) for (const change of [
   assert.equal(originalStack.classes.has("is-dragging"), false, `${input}/${change}: old drag visuals are cleared`);
 }
 
-for (const modal of ["short-video-more-overlay", "short-video-search-overlay", "short-video-author-panel", "short-video-collection-picker"]) {
+for (const modal of ["short-video-more-overlay", "short-video-search-overlay", "short-video-author-panel", "short-video-share-panel", "short-video-collection-picker"]) {
   const f = fixture();
   f.event("pointerdown"); f.advance(40); f.event("pointermove", { clientY: 300 });
   f.setModal(modal);
   f.clearCalls();
   f.event("pointerup", { clientY: 300 });
   assert.equal(navigated(f), false, `${modal}: opening an overlay invalidates an in-flight reel gesture`);
+  assert.equal(f.state.shortVideo.dragging, false);
+}
+
+for (const revealDrawer of [false, true]) {
+  const f = fixture();
+  f.panel.classes.add("is-gallery-post");
+  f.browser.classes.add("is-clear-screen");
+  f.setModal("short-video-author-panel");
+  f.event("pointerdown");
+  f.advance(40);
+  const move = f.event("pointermove", { clientX: 20 });
+  assert.equal(move.defaultPrevented, true, "a concealed desktop drawer allows the gallery to capture a pointer drag");
+  assert(f.calls.some(call => call.name === "gallery-start"));
+
+  if (revealDrawer) f.browser.classes.delete("is-clear-screen");
+  f.event("pointerup", { clientX: 20 });
+  if (revealDrawer) {
+    assert.equal(navigated(f), false, "revealing the drawer invalidates its in-flight gallery drag");
+  } else {
+    assert.equal(f.calls.find(call => call.name === "gallery-finish")?.delta, -160,
+      "the gallery finishes a drag while the desktop drawer stays concealed");
+  }
   assert.equal(f.state.shortVideo.dragging, false);
 }
 

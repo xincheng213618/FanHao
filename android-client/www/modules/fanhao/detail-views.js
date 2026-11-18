@@ -1,18 +1,18 @@
-import { createAndroidVideoSection } from "../../js/android-player.js?v=assets-78764ed05056";
-import { cacheAgeText } from "../../js/cache.js?v=assets-78764ed05056";
+import { createAndroidVideoSection } from "../../js/android-player.js?v=assets-840c3df8b9e4";
+import { cacheAgeText } from "../../js/cache.js?v=assets-840c3df8b9e4";
 import { createDetailSectionTitle } from "../../js/detail-ui.js";
 import { extractWorkCode, formatBytes, formatNumber } from "../../js/format.js";
 import { createInfoPreviewSection } from "../../js/info-preview.js";
-import { absoluteUrl, createFallbackCover, imageUrlForWork, loadPreviewImage, portraitUrlForPerson } from "../../js/image.js?v=assets-78764ed05056";
-import { getWorkSource } from "../../js/work-source.js?v=assets-78764ed05056";
-import { personDetailPath } from "./features/people/detail-request.js?v=assets-78764ed05056";
-import { createPersonDetailHero } from "./features/people/detail-hero.js?v=assets-78764ed05056";
-import { createPersonDetailWorkToolbar } from "./features/people/detail-work-toolbar.js?v=assets-78764ed05056";
-import { mergePersonIdentity } from "./features/people/person-portrait.js?v=assets-78764ed05056";
-import { createWorkActions } from "./features/works/actions.js?v=assets-78764ed05056";
-import { createWorkDetailToolbar } from "./features/works/detail-toolbar.js?v=assets-78764ed05056";
-import { createAndroidWorkMoveController } from "./features/works/work-move.js?v=assets-78764ed05056";
-import { createWorkPreviewMedia } from "./features/works/preview-media.js?v=assets-78764ed05056";
+import { absoluteUrl, createFallbackCover, imageUrlForWork, loadPreviewImage, portraitUrlForPerson } from "../../js/image.js?v=assets-840c3df8b9e4";
+import { getWorkSource } from "../../js/work-source.js?v=assets-840c3df8b9e4";
+import { personDetailPath } from "./features/people/detail-request.js?v=assets-840c3df8b9e4";
+import { createPersonDetailHero } from "./features/people/detail-hero.js?v=assets-840c3df8b9e4";
+import { createPersonDetailWorkToolbar } from "./features/people/detail-work-toolbar.js?v=assets-840c3df8b9e4";
+import { mergePersonIdentity } from "./features/people/person-portrait.js?v=assets-840c3df8b9e4";
+import { createWorkActions } from "./features/works/actions.js?v=assets-840c3df8b9e4";
+import { createWorkDetailToolbar } from "./features/works/detail-toolbar.js?v=assets-840c3df8b9e4";
+import { createAndroidWorkMoveController } from "./features/works/work-move.js?v=assets-840c3df8b9e4";
+import { createWorkPreviewMedia } from "./features/works/preview-media.js?v=assets-840c3df8b9e4";
 
 const PLAY_OPEN_COOLDOWN_MS = 1400;
 export function createDetailViews(context) {

@@ -1,4 +1,4 @@
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-78764ed05056";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-840c3df8b9e4";
 import { formatNumber } from "../../../../js/format.js";
 
 export const CATEGORY_OPTIONS = Object.freeze([

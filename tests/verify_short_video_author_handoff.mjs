@@ -20,7 +20,7 @@ function sourceFunction(source, name, required = true) {
 const implementation = [
   pageSource.slice(pageSource.indexOf("  function hasShortVideoBrowseOverlay("), pageSource.indexOf("  function installBrowseEvents(")),
   ...["shortVideoNavigationScope", "cancelShortVideoNavigation", "beginShortVideoNavigation", "isCurrentShortVideoNavigation",
-    "hydratePromotedShortVideo", "resumeActiveSound", "flushActiveShortVideoWatch", "restoreAuthorPanelFeed", "syncActiveControlBar",
+    "hydratePromotedShortVideo", "resumeActiveSound", "flushActiveShortVideoWatch", "shortVideoFeedSnapshot", "restoreAuthorPanelFeed", "syncActiveControlBar",
     "captureShortVideoPlaybackOwner", "ownsShortVideoPlaybackOwner", "stopShortVideoSoundPreview"].map(name => sourceFunction(pageSource, name)),
   sourceFunction(pageSource, "beginShortVideoPanelNavigation"),
   ...["isCurrentPanel", "replaceVideoFromAuthorPanel", "replaceCurrentReelDom", "isCurrentShortVideo", "openRelatedVideo"].map(name => sourceFunction(authorSource, name)),
@@ -152,7 +152,7 @@ function fixture({ reducedMotion = true } = {}) {
     setReelPanelInteractionState() {},
     renderReelPanel(video, options = {}) { calls.push({ name: "render", id: video.id, ghost: Boolean(options.ghost) }); const panel = node(video, options.ghost); if (options.slot) panel.classes.add(`is-${options.slot}`); return { panel, player: panel.player || null, syncPlayToggle: () => calls.push({ name: "sync-play", id: video.id }) }; }
   });
-  vm.runInContext(`${implementation}\nglobalThis.handoff = { replaceVideoFromAuthorPanel, hydratePromotedShortVideo, beginShortVideoNavigation, resumeActiveSound, restoreAuthorPanelFeed, enterShortVideoSoundFeed, enterShortVideoTopicFeed, switchToAuthorWorksFeed };`, env);
+  vm.runInContext(`${implementation}\nglobalThis.handoff = { replaceVideoFromAuthorPanel, hydratePromotedShortVideo, beginShortVideoNavigation, resumeActiveSound, shortVideoFeedSnapshot, restoreAuthorPanelFeed, enterShortVideoSoundFeed, enterShortVideoTopicFeed, switchToAuthorWorksFeed };`, env);
   env.handoff.beginShortVideoNavigation(state.shortVideo.current, { prevKnown: true, nextKnown: true, pending: false });
   return { state, calls, details, adjacent, frames, timers, errors, videos, panel, stack, env, activePlayer, activeGalleryPlayer,
     open: (id, neighbors = {}) => observe(env.handoff.replaceVideoFromAuthorPanel(typeof id === "string" ? videos.get(id) : id, panel, neighbors)),
@@ -282,13 +282,32 @@ for (const kind of ["sound", "topic", "author"]) {
 }
 
 {
+  const f = fixture();
+  const owner = f.owner(), prevVideo = f.videos.get("B"), nextVideo = f.videos.get("C");
+  const data = { videos: [prevVideo, f.state.shortVideo.current, nextVideo] };
+  Object.assign(f.state.shortVideo, { data, prevId: prevVideo.id, prevVideo, nextId: nextVideo.id, nextVideo });
+  f.env.authorPanelReturnFeed = f.env.handoff.shortVideoFeedSnapshot();
+  const restoring = observe(f.env.handoff.restoreAuthorPanelFeed()); await settle();
+  assert.equal(f.details.length, 0, "closing a panel in the same feed must not request the current work again");
+  assert.equal(restoring.status, "fulfilled");
+  assert.equal(f.owner(), owner, "the unchanged feed retains its navigation owner");
+  assert.equal(f.state.shortVideo.data, data);
+  assert.equal(f.state.shortVideo.prevId, prevVideo.id); assert.equal(f.state.shortVideo.prevVideo, prevVideo);
+  assert.equal(f.state.shortVideo.nextId, nextVideo.id); assert.equal(f.state.shortVideo.nextVideo, nextVideo);
+  assert.equal(f.env.authorPanelReturnFeed, null, "the saved return feed is consumed even when no restore is needed");
+}
+
+{
   const f = fixture(); f.pause(); const player = f.activePlayer(), oldOwner = f.owner();
+  f.state.shortVideo.query = "restored feed";
+  f.env.authorPanelReturnFeed = f.env.handoff.shortVideoFeedSnapshot();
+  f.state.shortVideo.query = "panel feed";
   f.state.shortVideo.author = "panel-author";
   f.state.shortVideo.prevId = "old-prev"; f.state.shortVideo.nextId = "old-next";
   f.state.shortVideo.prevVideo = { id: "old-prev" }; f.state.shortVideo.nextVideo = { id: "old-next" };
-  f.env.authorPanelReturnFeed = { author: "all", source: "liked", query: "restored feed", sound: "", topic: "" };
   const restoring = observe(f.env.handoff.restoreAuthorPanelFeed()); await settle();
   assert.notEqual(f.owner(), oldOwner, "restoring the previous feed creates a fresh navigation owner");
+  assert.deepEqual(f.details.map(detail => [detail.kind, detail.id]), [["page", "A"]], "the restored scope hydrates the current work once");
   assert.equal(f.state.shortVideo.author, "all"); assert.equal(f.state.shortVideo.query, "restored feed");
   assert.equal(f.state.shortVideo.prevId, ""); assert.equal(f.state.shortVideo.nextId, "");
   assert.equal(f.state.shortVideo.prevVideo, null); assert.equal(f.state.shortVideo.nextVideo, null, "panel-scope neighbors are not reused in the restored scope");

@@ -16,7 +16,8 @@ function sourceFunction(name) {
 }
 const implementation = [
   "captureShortVideoPlaybackOwner", "ownsShortVideoPlaybackOwner", "shortVideoNavigationScope", "stopShortVideoSoundPreview",
-  "renderBrowser", "restorePlayerSound", "promoteAdjacentPanelDom", "bindShortVideoPlaybackStatus", "toggleActiveMute"
+  "renderBrowser", "restorePlayerSound", "promoteAdjacentPanelDom", "bindShortVideoPlaybackStatus", "toggleActiveMute",
+  "resumeActiveSound", "shortVideoPlaybackWatch", "holdShortVideoWatchPresentation", "toggleActivePlayer"
 ].map(sourceFunction).join("\n");
 
 function deferred() {
@@ -38,6 +39,7 @@ function element() {
       toggle(value, force) { if (force ?? !classes.has(value)) classes.add(value); else classes.delete(value); }
     },
     append(...children) { this.children.push(...children); },
+    contains(node) { return this === node || this.children.some(child => child.contains?.(node)); },
     setAttribute() {}, removeAttribute() {},
     addEventListener(name, callback, options = {}) {
       const entries = listeners.get(name) || [];
@@ -56,17 +58,24 @@ function element() {
 }
 
 function fixture() {
-  const pending = deferred(), frames = [], calls = [], timers = new Map();
+  const pending = deferred(), frames = [], calls = [], playStates = [], timers = new Map();
   let timerId = 0;
-  const stage = element(), incoming = element(), outgoing = element();
+  const stage = element(), incoming = element(), outgoing = element(), outgoingStage = element();
+  outgoing.append(outgoingStage);
   const player = {
     ...element(), paused: true, ended: false, muted: false, volume: 0.5,
     readyState: 2, currentTime: 2, currentSrc: "/fixture/a", playCalls: 0,
     getAttribute(name) { return name === "src" ? this.currentSrc : null; },
     closest: () => stage,
     pause() { this.paused = true; },
-    play() { this.playCalls += 1; this.paused = false; return this.playCalls === 1 ? pending.promise : Promise.resolve(); },
-    shortVideoSetPlaybackIntent(playing) {
+    play() {
+      playStates.push({ muted: this.muted, volume: this.volume, time: this.currentTime });
+      this.playCalls += 1;
+      this.paused = false;
+      return this.playCalls === 1 ? pending.promise : Promise.resolve();
+    },
+    shortVideoSetPlaybackIntent(playing, { preserveWatchResume = false } = {}) {
+      calls.push(["playback-intent", playing, preserveWatchResume]);
       this.dataset.shortVideoExplicitPlaybackIntent = playing ? "play" : "pause";
       this.dataset.shortVideoPlaybackIntentGeneration = String(Number(this.dataset.shortVideoPlaybackIntentGeneration || 0) + 1);
     }
@@ -88,12 +97,13 @@ function fixture() {
   const context = vm.createContext({
     state, Date, Promise,
     shortVideoOpenRequestId: 1, shortVideoNavigationState: { id: "a" }, shortVideoAdjacentWarmScheduleId: 0,
-    shortVideoSoundPreviewAudio: null,
+    shortVideoSoundPreviewAudio: null, shortVideoWatchWrites: new Map(),
+    shortVideoWatchWriteController: null, shortVideoSeekCheckpoints: { read: () => null },
     shortVideoPlaybackLifecycleGeneration: 0, shortVideoPageSuspended: false,
     syncShortVideoModalPlayback() {},
     shortVideoFeedParams: () => `q=${state.shortVideo.query}`,
     shortVideoPlaybackUrl: () => "/fixture/a",
-    document: { createElement: element, createTextNode: text => text },
+    document: { createElement: element, createTextNode: text => text, activeElement: null },
     window: {
       requestAnimationFrame(callback) { frames.push(callback); return frames.length; },
       setTimeout(callback) { const id = ++timerId; timers.set(id, callback); return id; },
@@ -105,14 +115,18 @@ function fixture() {
     renderBrowserTop: element, renderBrowserNav: element, renderControlBar: element,
     isGalleryPost: () => false,
     renderReelPanel: () => ({ panel: incoming, player, syncPlayToggle: () => calls.push("sync-play-toggle") }),
-    bindBrowserControlVisibility() {}, setReelPanelInteractionState() {}, disposeReelPanel() {},
+    bindBrowserControlVisibility() {}, setReelPanelInteractionState(panel, interactive) { panel.inert = !interactive; }, disposeReelPanel() {},
     ensureShortVideoPlayerSource(media, video, options = {}) {
       if (!options.forceReload) return false;
       media.currentSrc = options.source || media.currentSrc;
       media.dataset.shortVideoSourceGeneration = String(Number(media.dataset.shortVideoSourceGeneration || 0) + 1);
       return true;
     },
-    attachPrimaryPlayerControls() {}, markShortVideoPerformance() {}, createIcon: element,
+    attachPrimaryPlayerControls(stage, media, rail, video, options) {
+      calls.push(["attach-controls", video.id, options.resume]);
+    },
+    bindShortVideoWatchTracking(stage, media, video) { calls.push(["bind-watch", video.id]); },
+    markShortVideoPerformance() {}, createIcon: element,
     normalizePlaybackRate: value => value, cancelShortVideoAutoNext() {}, warmVisibleAdjacentVideoPlayers() {},
     playbackRenditionPolicy: {
       cancelPlayerRecovery() {},
@@ -120,30 +134,170 @@ function fixture() {
       retrySmoothFallback: () => false
     },
     writeMutedPreference: value => calls.push(["muted-preference", value]),
-    currentShortVideoVolume: () => 0.5,
+    currentShortVideoVolume: () => state.shortVideo.volume ?? 0.5,
     clearPlayerSoundBlocked: () => calls.push("clear-sound-blocked"), syncActiveControlBar: () => calls.push("sync-control-bar"),
     markPlayerSoundBlocked: () => calls.push("sound-blocked")
   });
-  vm.runInContext(`${implementation}\nglobalThis.playbackApi = { renderBrowser, restorePlayerSound, promoteAdjacentPanelDom, captureShortVideoPlaybackOwner, ownsShortVideoPlaybackOwner, bindShortVideoPlaybackStatus, toggleActiveMute };`, context);
+  stage.focus = ({ preventScroll }) => {
+    calls.push(["focus-stage", preventScroll, Boolean(outgoing.inert), Boolean(incoming.inert)]);
+    context.document.activeElement = stage;
+  };
+  vm.runInContext(`${implementation}\nglobalThis.playbackApi = { renderBrowser, restorePlayerSound, promoteAdjacentPanelDom, captureShortVideoPlaybackOwner, ownsShortVideoPlaybackOwner, bindShortVideoPlaybackStatus, toggleActiveMute, resumeActiveSound, toggleActivePlayer };`, context);
   return {
-    context, state, player, stage, frames, calls, api: context.playbackApi,
+    context, state, player, stage, outgoingStage, outgoing, frames, calls, playStates, api: context.playbackApi,
     setVisiblePlayer(value) { visiblePlayer = value; },
     reject(name = "NotAllowedError") { player.paused = true; pending.reject(Object.assign(new Error(name), { name })); },
     firstFrame() { assert(frames.length, "renderer must queue a frame"); frames.shift()(); },
-    start(kind) {
+    start(kind, { expectPlay = true } = {}) {
       if (kind === "render") { this.api.renderBrowser(); this.firstFrame(); }
       else if (kind === "sound") this.api.restorePlayerSound(player, stage);
       else {
         state.shortVideo.current = { id: "previous" };
         player.classList.add("is-ghost");
         player.dataset.shortVideoSlot = "next";
-        this.api.promoteAdjacentPanelDom(1, { id: "a" });
+        this.api.promoteAdjacentPanelDom(1, { id: "a", watch: { progressMs: 6542 } });
         state.shortVideo.current = { id: "a" };
         context.shortVideoNavigationState = { id: "a", promoted: true };
       }
-      assert.equal(player.playCalls, 1, `${kind}: initial attempt starts once`);
+      assert.equal(player.playCalls, expectPlay ? 1 : 0, `${kind}: the initial attempt respects a pending saved frame`);
     }
   };
+}
+
+for (const focusOwner of ["outgoing-stage", "global-navigation"]) {
+  const f = fixture();
+  const displaced = focusOwner === "outgoing-stage";
+  const initialFocus = displaced ? f.outgoingStage : element();
+  f.context.document.activeElement = initialFocus;
+  f.start("promote");
+  assert.equal(f.context.document.activeElement, displaced ? f.stage : initialFocus,
+    `${focusOwner}: only focus owned by the outgoing reel follows the promoted stage`);
+  assert.deepEqual(f.calls.find(call => call[0] === "focus-stage"), displaced ? ["focus-stage", true, false, false] : undefined,
+    `${focusOwner}: focus moves before the outgoing reel becomes inert without scrolling`);
+  assert.equal(f.outgoing.inert, true);
+}
+
+for (const { seen, retained, expected } of [
+  { seen: false, retained: false, expected: [["attach-controls", "a", false], ["playback-intent", true, false]] },
+  { seen: true, retained: false, expected: [["attach-controls", "a", true], ["playback-intent", true, true]] },
+  { seen: true, retained: true, expected: [["dispose-watch"], ["bind-watch", "a"], ["playback-intent", true, true]] }
+]) {
+  const f = fixture();
+  if (seen) f.context.shortVideoWatchWrites.set("a", { watch: { progressMs: 6542 } });
+  if (retained) {
+    f.player.paused = false;
+    f.player.shortVideoDisposeWatchResume = () => f.calls.push(["dispose-watch"]);
+  } else delete f.player.dataset.primaryControlsBound;
+  f.start("promote", { expectPlay: !seen });
+  assert.deepEqual(f.calls.filter(Array.isArray), expected,
+    `adjacent resume must distinguish ${seen ? "a local revisit" : "a first visit with server history"}${retained ? " on a retained element" : ""}`);
+  assert.equal(f.player.dataset.shortVideoWatchGated, seen ? "1" : undefined);
+  assert.equal(f.player.muted, seen, "promotion holds native audio while a saved frame is pending");
+  assert.equal(f.player.paused, seen, "a pending promoted resume leaves native media paused");
+}
+
+for (const paintedTime of [6.533, .1]) {
+  const f = fixture();
+  const previousPlayer = {
+    ...element(), currentTime: 6.542, duration: 20, paused: false, muted: false, seeking: false,
+    shortVideoPresentedTime: paintedTime, requestVideoFrameCallback() {},
+    pause() { this.paused = true; },
+    shortVideoWatchCanPersist: () => true,
+    shortVideoFlushWatch: () => f.calls.push("flush-last-frame")
+  };
+  previousPlayer.dataset.videoId = "previous";
+  f.outgoing.querySelector = (selector) => selector.includes(".short-video-player") ? previousPlayer : null;
+  f.context.shortVideoWatchWrites.set("previous", { progressMs: 6542 });
+  f.context.shortVideoWatchWriteController = { latestWatch: id => f.context.shortVideoWatchWrites.get(id) };
+  f.start("promote");
+  const retained = paintedTime > 6;
+  assert.equal(previousPlayer.currentTime, retained ? 6.542 : 0, "only a relevant painted frame is retained for an immediate return");
+  assert.equal(previousPlayer.dataset.shortVideoRetainedWatchFrame, retained ? "1" : undefined);
+  assert.equal(previousPlayer.dataset.shortVideoWatchGated, retained ? undefined : "1");
+  assert(previousPlayer.muted && previousPlayer.paused);
+  assert.equal(f.calls.includes("flush-last-frame"), retained);
+}
+
+{
+  const f = fixture();
+  f.player.dataset.shortVideoWatchGated = "1";
+  f.player.muted = true;
+  f.api.resumeActiveSound();
+  f.firstFrame();
+  assert.equal(f.player.muted, true, "the page auto-sound callback cannot unmute a pending watch restore");
+  assert.equal(f.player.playCalls, 0);
+  assert.equal(await f.api.toggleActiveMute(), false);
+  assert.equal(f.state.shortVideo.muted, true, "mute updates the intended preference while the native player stays muted");
+  assert.equal(await f.api.toggleActiveMute(), true);
+  assert.equal(f.state.shortVideo.muted, false);
+  assert.equal(f.player.muted, true);
+}
+
+{
+  const f = fixture();
+  f.player.dataset.shortVideoWatchGated = "1";
+  f.player.muted = true;
+  f.api.renderBrowser();
+  while (f.frames.length) f.firstFrame();
+  assert.equal(f.player.playCalls, 0, "the opening renderer cannot start native playback while restoring the saved frame");
+  assert.equal(f.player.paused, true);
+  assert.equal(f.player.muted, true);
+}
+
+for (const muted of [false, true]) {
+  const f = fixture();
+  f.player.currentTime = 6.542;
+  f.player.muted = true;
+  f.state.shortVideo.muted = !muted;
+  f.api.resumeActiveSound({ startPlayer: f.player });
+  f.state.shortVideo.muted = muted;
+  f.state.shortVideo.volume = .62;
+  f.player.dataset.shortVideoSoundIntentGeneration = "2";
+  f.firstFrame();
+  assert.deepEqual(f.playStates, [{ muted, volume: .62, time: 6.542 }], "saved-position start still plays with the latest mute and volume");
+}
+
+for (const released of [false, true]) {
+  const f = fixture();
+  f.player.dataset.shortVideoWatchGated = "1";
+  f.api.bindShortVideoPlaybackStatus(f.stage, f.player, { id: "a" });
+  f.player.shortVideoCancelWatchResume = () => { delete f.player.dataset.shortVideoWatchGated; };
+  if (released) {
+    delete f.player.dataset.shortVideoWatchGated;
+    f.api.resumeActiveSound({ startPlayer: f.player });
+  }
+  assert.equal(f.player.paused, true);
+  assert.equal(f.player.shortVideoRecoveryPlaybackIntent(), true,
+    "a paused native player still has a play request through the pending resume handoff");
+  f.api.toggleActivePlayer();
+  while (f.frames.length) f.firstFrame();
+  assert.equal(f.player.dataset.shortVideoExplicitPlaybackIntent, "pause");
+  assert.equal(f.player.playCalls, 0, "the shared Space and toolbar action cancels pending playback");
+}
+
+{
+  const f = fixture();
+  f.player.currentTime = 6.542;
+  f.api.resumeActiveSound({ startPlayer: f.player });
+  f.firstFrame();
+  f.reject();
+  await settle();
+  assert.deepEqual(f.playStates, [
+    { muted: false, volume: .5, time: 6.542 },
+    { muted: true, volume: .5, time: 6.542 }
+  ], "autoplay denial retries muted at the saved frame");
+  assert.equal(f.state.shortVideo.muted, false, "browser fallback preserves the user's sound preference");
+  assert.equal(f.calls.filter(value => value === "sound-blocked").length, 1);
+}
+
+{
+  const f = fixture();
+  f.api.bindShortVideoPlaybackStatus(f.stage, f.player, { id: "a" });
+  f.player.shortVideoCancelWatchResume = () => f.calls.push("cancel-watch-resume");
+  f.player.shortVideoSetPlaybackIntent(true, { preserveWatchResume: true });
+  assert(!f.calls.includes("cancel-watch-resume"), "automatic revisit playback keeps the new watch restore");
+  f.player.shortVideoSetPlaybackIntent(false);
+  assert(f.calls.includes("cancel-watch-resume"), "explicit user pause still cancels a pending restore");
 }
 
 const invalidations = [
@@ -160,6 +314,14 @@ const invalidations = [
   ["another open request", f => { f.context.shortVideoOpenRequestId += 1; }],
   ["new sound intent", f => { f.player.dataset.shortVideoSoundIntentGeneration = String(Number(f.player.dataset.shortVideoSoundIntentGeneration || 0) + 1); }]
 ];
+
+for (const [label, invalidate] of invalidations.filter(([label]) => label !== "new sound intent")) {
+  const f = fixture();
+  f.api.resumeActiveSound({ startPlayer: f.player });
+  invalidate(f);
+  while (f.frames.length) f.firstFrame();
+  assert.equal(f.player.playCalls, 0, `${label}: a queued saved-position start cannot play an obsolete owner`);
+}
 
 for (const [label, invalidate] of invalidations) {
   const f = fixture();

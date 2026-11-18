@@ -23,7 +23,7 @@ class Element extends EventTarget {
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   removeAttribute(name) { this.attributes.delete(name); }
   getBoundingClientRect() { return { ...this.rect, right: this.rect.left + this.rect.width }; }
-  focus() { this.focusCalls = Number(this.focusCalls || 0) + 1; }
+  focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   addEventListener(type, callback, options) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
     this.listeners.get(type).add(callback);
@@ -80,26 +80,84 @@ class Media extends Element {
   async play() { this.playCalls += 1; this.paused = false; this.emit("play"); }
 }
 
-function fixture({ paused = false, duration = 100, reentrant = false } = {}) {
+function fixture({ paused = false, duration = 100, reentrant = false, canStartPointerSeek } = {}) {
   const progress = new Element(), progressWrap = new Element(), time = new Element(), seekPreview = new Element();
-  const player = new Media("a", { paused, duration }), frames = new Map();
+  const player = new Media("a", { paused, duration }), frames = new Map(), commits = [];
+  const stage = new Element(), ownerDocument = { activeElement: null }, focusRequests = [];
+  progress.ownerDocument = stage.ownerDocument = ownerDocument;
   let active = player, nextFrame = 0, changes = 0, controller;
   const formatSeconds = (value) => { assert(Number.isFinite(value), "display formatting must receive only finite times"); return `t${Math.floor(value)}`; };
   controller = createShortVideoSeekController({
     progress, progressWrap, time, seekPreview, getPlayer: () => active, formatSeconds,
     onChange: () => { changes += 1; if (reentrant) controller?.sync(); },
+    onCommit: (media, seconds) => commits.push({ media, seconds, currentTime: media.currentTime }),
+    canStartPointerSeek, focusForPointerSeek: player => { focusRequests.push(player); stage.focus(); },
     requestFrame: (callback) => { const id = ++nextFrame; frames.set(id, callback); return id; },
     cancelFrame: (id) => frames.delete(id)
   });
   const event = (type, properties = {}) => progress.emit(type, { pointerId: 1, button: 0, isPrimary: true, clientX: 200, ...properties });
   return {
-    progress, progressWrap, time, seekPreview, player, controller, frames, event,
+    progress, progressWrap, time, seekPreview, player, controller, frames, event, stage, ownerDocument, focusRequests, commits,
     changes: () => changes,
     replacePlayer: (value) => { active = value; },
     flushFrame() { const pending = [...frames.values()]; frames.clear(); pending.forEach((callback) => callback(0)); }
   };
 }
 const flush = async () => { for (let turn = 0; turn < 8; turn++) await Promise.resolve(); };
+
+for (const rangeAlreadyFocused of [false, true]) {
+  const f = fixture();
+  if (rangeAlreadyFocused) f.progress.focus();
+  f.event("pointerdown");
+  assert.equal(f.ownerDocument.activeElement, rangeAlreadyFocused ? f.progress : f.stage,
+    "a pointer seek leaves shortcuts on the stage and preserves pre-existing range focus");
+  assert.deepEqual(f.focusRequests, rangeAlreadyFocused ? [] : [f.player]);
+  assert.equal(f.progress.hasPointerCapture(1), true);
+  f.event("pointerup", { clientX: 340 });
+  assert.equal(f.player.currentTime, 60);
+  assert.equal(f.ownerDocument.activeElement, rangeAlreadyFocused ? f.progress : f.stage);
+  f.controller.dispose();
+}
+
+{
+  let workSwitching = true;
+  const f = fixture({ canStartPointerSeek: () => !workSwitching });
+  f.progress.focus();
+  assert.equal(f.event("pointerdown", { clientX: 400 }).defaultPrevented, true,
+    "prevent the native range default from seeking the outgoing work during a switch");
+  f.event("pointermove", { clientX: 420 });
+  f.event("pointerup", { clientX: 420 });
+  f.flushFrame();
+  assert.equal(f.controller.isScrubbing(), false);
+  assert.equal(f.progress.hasPointerCapture(1), false);
+  assert.equal(f.player.pauseCalls, 0);
+  assert.equal(f.player.currentTime, 12.5);
+  assert.deepEqual(f.focusRequests, []);
+  assert.equal(f.event("keydown", { key: "ArrowRight" }).defaultPrevented, true);
+  assert.equal(f.player.currentTime, 17.5, "deliberately focused keyboard seek still works");
+
+  workSwitching = false;
+  const incoming = new Media("b");
+  f.replacePlayer(incoming);
+  f.event("pointerdown", { clientX: 340 });
+  assert.equal(f.controller.isScrubbing(), true);
+  f.event("pointerup", { clientX: 340 });
+  assert.equal(incoming.currentTime, 60);
+  assert.equal(f.player.currentTime, 17.5);
+  f.controller.dispose();
+}
+
+{
+  const f = fixture(), newFocus = new Element();
+  f.event("pointerdown");
+  f.replacePlayer(new Media("b"));
+  f.ownerDocument.activeElement = newFocus;
+  f.flushFrame();
+  f.event("pointerup");
+  assert.equal(f.ownerDocument.activeElement, newFocus, "finishing an obsolete seek cannot move the newer work's focus");
+  assert.deepEqual(f.focusRequests, [f.player]);
+  f.controller.dispose();
+}
 
 {
   const f = fixture({ reentrant: true });
@@ -130,11 +188,13 @@ const flush = async () => { for (let turn = 0; turn < 8; turn++) await Promise.r
   f.event("pointermove", { clientX: 420 });
   f.flushFrame();
   assert.deepEqual(f.player.fast, [60, 80]);
+  assert.deepEqual(f.commits, [], "drag preview seeks never persist progress");
   f.event("pointermove", { clientX: 440 });
   f.event("pointerup", { clientX: 460 });
   await flush();
   assert.equal(f.player.currentTime, 90, "pointer release uses an exact final seek");
   assert.equal(f.player.exact.at(-1), 90);
+  assert.deepEqual(f.commits, [{ media: f.player, seconds: 90, currentTime: 90 }], "only the accepted final drag target is saved");
   assert.equal(f.frames.size, 0);
   assert.equal(f.progress.captures.size, 0);
   assert.equal(f.controller.isScrubbing(), false);
@@ -283,6 +343,7 @@ for (const options of [undefined, { restorePlayback: false }]) {
   const staleFrame = [...f.frames.values()][0];
   f.controller.dispose(options); await flush();
   assert.equal(f.player.currentTime, 12.5, "page disposal must not commit a pending drag to a media element being torn down");
+  assert.deepEqual(f.commits, []);
   assert.equal(f.player.exact.length + f.player.fast.length, 0);
   assert.equal(f.player.playCalls, 0, "default or explicit no-restore disposal must not restart a destroyed player");
   assert.deepEqual(f.player.intents, [false]);
@@ -372,6 +433,7 @@ for (const invalidate of [
   f.player.rejectFastSeek = true;
   f.event("pointerdown", { clientX: 300 }); f.flushFrame();
   assert.equal(f.player.currentTime, 50, "an unavailable fastSeek falls back to an exact seek");
+  assert.deepEqual(f.commits, [], "a preview fallback assignment is still a preview");
   f.event("pointerup", { clientX: 300 });
   f.controller.dispose();
 }
@@ -387,9 +449,20 @@ for (const paused of [false, true]) {
   }
   f.progress.value = "250"; f.event("input");
   assert.equal(f.player.currentTime, 25);
+  assert.deepEqual(f.commits.map(({ seconds }) => seconds), [55, 50, 60, 50, 0, 100, 25]);
+  assert(f.commits.every(({ media, seconds, currentTime }) => media === f.player && seconds === currentTime),
+    "focused range keys and input commit only the accepted owner and time");
   assert.equal(f.player.paused, paused);
   assert.equal(f.player.pauseCalls, 0);
   assert.equal(f.player.playCalls, 0, "keyboard and input seeks preserve the current playback state");
+  f.controller.dispose();
+}
+
+{
+  const f = fixture({ paused: true });
+  f.player.rejectSeeks = true;
+  f.progress.value = "250"; f.event("input");
+  assert.deepEqual(f.commits, [], "a rejected media seek cannot save its requested position");
   f.controller.dispose();
 }
 

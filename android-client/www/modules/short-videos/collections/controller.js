@@ -1,8 +1,8 @@
 import {
   appendCollectionCursorBoundary,
   removeCollectionCursorBoundaryVideo
-} from "./cursor-boundaries.js?v=assets-78764ed05056";
-import { retryShortVideoCollectionRequest } from "./request.js?v=assets-78764ed05056";
+} from "./cursor-boundaries.js?v=assets-840c3df8b9e4";
+import { retryShortVideoCollectionRequest } from "./request.js?v=assets-840c3df8b9e4";
 
 const COLLECTION_PAGE_LIMIT = 48;
 

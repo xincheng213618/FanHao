@@ -71,21 +71,27 @@ function fixture({ factory = createShortVideoCommentsView, defaultOwner = false,
     localShortVideoUrl: () => "/fixture/local", openDouyinLink: video => external.push(["open", video.id]),
     originalDouyinUrl: () => "/fixture/original", showBrowserToast: value => toasts.push(value)
   });
-  const wrap = defaultOwner ? render({ id: "A" }) : render({ id: "A" }, {
-    isCurrent: () => owner.current && panel.isConnected && panel.dataset.closing !== "1"
-  });
-  panel.append(wrap);
-  const textarea = wrap.querySelector("textarea"), form = wrap.querySelector("form");
+  const mount = (id) => {
+    const wrap = defaultOwner ? render({ id }) : render({ id }, {
+      isCurrent: () => owner.current && panel.isConnected && panel.dataset.closing !== "1"
+    });
+    panel.append(wrap);
+    const textarea = wrap.querySelector("textarea"), form = wrap.querySelector("form");
+    const edit = (value) => { textarea.value = value; textarea.dispatchEvent(new Event("input")); };
+    const unmount = () => { wrap.shortVideoDisposeComments(); wrap.remove(); };
+    return { wrap, textarea, form, submit: form.querySelector("button"), edit, unmount };
+  };
+  const view = mount("A");
+  const { wrap, textarea, form, edit } = view;
   const sync = wrap.querySelector(".short-video-comments-remote-actions").children[0];
-  const submit = form.querySelector("button");
   const localIds = () => wrap.querySelectorAll(".short-video-local-comment").filter(node => !node.classList.contains("is-remote")).map(node => node.dataset.commentId);
   const remoteText = () => wrap.querySelector(".short-video-remote-comment-list").textContent;
   const snapshot = () => ({ created: metrics.created, writes: metrics.writes, focuses: metrics.focuses.length,
     toasts: [...toasts], requests: requests.length, value: textarea.value, localIds: localIds(), remote: remoteText() });
-  const post = (value = "new draft") => { textarea.value = value; textarea.dispatchEvent(new Event("input")); form.requestSubmit(); };
+  const post = (value = "new draft") => { edit(value); form.requestSubmit(); };
   const close = () => { wrap.shortVideoDisposeComments(); panel.remove(); };
   const externalFocus = () => { const node = new Element("input", metrics); root.append(node); node.focus(); return node; };
-  return { root, panel, owner, wrap, textarea, form, sync, submit, metrics, requests, toasts, external, timers,
+  return { ...view, root, panel, owner, mount, sync, metrics, requests, toasts, external, timers,
     localIds, remoteText, snapshot, post, close, externalFocus };
 }
 
@@ -259,6 +265,69 @@ await assertFocusRemainsWithUser();
   f.requests[1].reject(new Error("save failed")); await settle();
   assert.equal(f.textarea.value, "retry draft"); assert.equal(f.submit.disabled, false);
   assert.equal(document.activeElement, f.textarea); assert.match(f.toasts.at(-1), /save failed/); f.close();
+}
+
+{
+  const f = fixture();
+  const original = "还没发送\n🙂";
+  f.edit(original);
+  f.unmount();
+  const other = f.mount("B");
+  assert.equal(other.textarea.value, "", "another work starts with its own draft");
+  other.edit("另一个草稿");
+  other.unmount();
+  const restored = f.mount("A");
+  assert.equal(restored.textarea.value, original, "returning to a work restores the exact unsent text");
+  assert.equal(restored.form.querySelector("small").textContent, "6/500");
+  assert.equal(restored.submit.disabled, false, "a restored nonempty draft can be submitted explicitly");
+  assert.deepEqual(f.requests.map(({ options }) => options.method || "GET"), ["GET", "GET", "GET"],
+    "restoring drafts never generates a mutation");
+  restored.edit("");
+  restored.unmount();
+  const cleared = f.mount("A");
+  assert.equal(cleared.textarea.value, "", "explicitly deleting text removes the saved draft");
+  assert.equal(cleared.submit.disabled, true);
+  cleared.unmount();
+  const otherAgain = f.mount("B");
+  assert.equal(otherAgain.textarea.value, "另一个草稿", "a different work's draft is still present");
+  otherAgain.unmount();
+  f.close();
+}
+
+for (const editAfterSubmit of [false, true]) {
+  const f = fixture();
+  f.post("已提交的内容");
+  if (editAfterSubmit) {
+    f.edit("更改中");
+    f.edit("已提交的内容");
+  }
+  f.requests[1].resolve({ comment: comment("saved") });
+  await settle();
+  f.unmount();
+  const restored = f.mount("A");
+  assert.equal(restored.textarea.value, editAfterSubmit ? "已提交的内容" : "",
+    "a successful response clears only the submitted edit, even when newer text looks identical");
+  restored.unmount();
+  f.close();
+}
+
+for (const stale of [false, true]) {
+  const f = fixture();
+  f.post("没有确认发送");
+  if (stale) {
+    f.unmount();
+    f.edit("已失去所有权的输入");
+    f.requests[1].resolve({ comment: comment("late") });
+  } else {
+    f.requests[1].reject(new Error("missing confirmation"));
+  }
+  await settle();
+  f.unmount();
+  const restored = f.mount("A");
+  assert.equal(restored.textarea.value, "没有确认发送", "an unowned response or failed post leaves the draft available");
+  assert.equal(f.requests.filter(({ options }) => options.method === "POST").length, 1, "reopening never retries a post");
+  restored.unmount();
+  f.close();
 }
 
 for (const action of ["dispose", "rerender", "timeout"]) {

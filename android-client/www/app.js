@@ -1,24 +1,24 @@
-import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-78764ed05056";
-import { fetchJson } from "./js/api.js?v=assets-78764ed05056";
+import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-840c3df8b9e4";
+import { fetchJson } from "./js/api.js?v=assets-840c3df8b9e4";
 import { installServerAuthentication, loginToServer, registerServerAuthentication } from "./js/server-auth.js";
 import { createAccountSettings } from "./js/account-settings.js";
 import { accountLoginMessage, isServerAuthenticationError, requiresUserAccount } from "./js/account-access.js";
-import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-78764ed05056";
-import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-78764ed05056";
-import { getElements } from "./js/dom.js?v=assets-78764ed05056";
-import { installBottomLayout } from "./js/bottom-layout.js?v=assets-78764ed05056";
-import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-78764ed05056";
+import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-840c3df8b9e4";
+import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-840c3df8b9e4";
+import { getElements } from "./js/dom.js?v=assets-840c3df8b9e4";
+import { installBottomLayout } from "./js/bottom-layout.js?v=assets-840c3df8b9e4";
+import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-840c3df8b9e4";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "./js/account-owner.js";
 import { formatBytes, formatCompact, formatNumber, normalizeUrl } from "./js/format.js";
-import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-78764ed05056";
-import { createMediaViewer } from "./js/media-viewer.js?v=assets-78764ed05056";
-import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-78764ed05056";
-import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-78764ed05056";
+import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-840c3df8b9e4";
+import { createMediaViewer } from "./js/media-viewer.js?v=assets-840c3df8b9e4";
+import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-840c3df8b9e4";
+import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-840c3df8b9e4";
 import { createSearchHistory } from "./js/search-history.js";
-import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-78764ed05056";
-import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-78764ed05056";
-import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-78764ed05056";
-import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-78764ed05056";
+import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-840c3df8b9e4";
+import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-840c3df8b9e4";
+import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-840c3df8b9e4";
+import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-840c3df8b9e4";
 
 const els = getElements();
 const bottomLayout = installBottomLayout({ nav: els.bottomNavBar });
@@ -1677,7 +1677,6 @@ function openNativeLibraryRoute(options = {}) {
       author: query.get("author") || "all",
       source: query.get("source") || query.get("origin") || "liked",
       sort: query.get("sort") || "published",
-      media: query.get("media") || query.get("type") || undefined,
       account: query.get("account") || "all"
     }, navigation);
     return true;
@@ -2873,30 +2872,11 @@ function setActiveBottom(name = currentView) {
   syncHomeModeNavigation();
   syncGalleryModeNavigation();
   syncReadingModeNavigation();
-  if (els.moduleModeSwitch) syncModuleModeSwitch(activeKey);
   if (els.profileSettingsButton) {
     const profileActive = currentView === "tools";
     els.profileSettingsButton.hidden = !profileActive;
     els.profileSettingsButton.setAttribute("aria-expanded", profileActive && !els.settingsOverlay?.hidden ? "true" : "false");
   }
-}
-
-function syncModuleModeSwitch(activeKey = bottomNavKeyFor()) {
-  const options = activeKey === "fanhao" ? [{ mode: "fanhao", label: "番号" }, { mode: "western", label: "欧美" }]
-    : activeKey === "photo" ? GALLERY_MODE_OPTIONS
-    : activeKey === "novels" ? [{ mode: "novels", label: "小说" }, { mode: "music", label: "音乐" }] : [];
-  const visible = options.length > 0 && isRootNavigationView();
-  els.moduleModeSwitch.hidden = !visible;
-  if (!visible) return;
-  const selected = activeKey === "fanhao" ? preferredHomeMode() : activeKey === "photo" ? preferredGalleryMode() : preferredReadingMode();
-  els.moduleModeSelect.replaceChildren(...options.map(({ mode, label }) => {
-    const option = document.createElement("option");
-    option.value = mode;
-    option.textContent = label;
-    option.selected = mode === selected;
-    return option;
-  }));
-  els.moduleModeSelect.dataset.group = activeKey;
 }
 
 function homeNavigationButton() {
@@ -3467,12 +3447,6 @@ window.fanhaoHandleNativeBack = () => {
 applyTheme(themePreference);
 replaceCurrentHistory();
 
-els.moduleModeSelect?.addEventListener("change", () => {
-  const { value, dataset } = els.moduleModeSelect;
-  if (dataset.group === "fanhao") navigateToHomeMode(value);
-  else if (dataset.group === "photo") navigateToGalleryMode(value);
-  else if (dataset.group === "novels") navigateToReadingMode(value);
-});
 els.profileSettingsButton?.addEventListener("click", (event) => showSettings({ trigger: event.currentTarget }));
 function refreshAccountSettings() {
   const root = document.getElementById("accountSettingsRoot");

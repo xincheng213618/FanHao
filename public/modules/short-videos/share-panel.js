@@ -25,7 +25,6 @@ export function createShortVideoSharePanel(deps) {
     const browser = getBrowser();
     if (!browser || !video?.id) return;
     const existingOverlay = browser.querySelector(".short-video-more-overlay");
-    if (existingOverlay) closePlaybackSettings(existingOverlay, { restoreFocus: false });
     browser.querySelector(".short-video-share-panel")?.remove();
 
     const localUrl = localShortVideoUrl(video);
@@ -175,6 +174,7 @@ export function createShortVideoSharePanel(deps) {
     overlay.append(sheet);
     browser.append(overlay);
     isolateShortVideoTransientModal(overlay);
+    if (existingOverlay) closePlaybackSettings(existingOverlay, { restoreFocus: false });
     bindShortVideoModalFocusLoop(overlay, sheet, () => closePlaybackSettings(overlay));
     focusShortVideoTransientModal(sheet, copyLocal);
     return overlay;

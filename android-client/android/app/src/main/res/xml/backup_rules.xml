@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Sensitive identity/card/face demo photos stay on this installation only. -->
+    <!-- Keep photos from the retired camera tools out of backups on upgraded installations. -->
     <exclude domain="file" path="vision-exploration/" />
     <exclude domain="sharedpref" path="fanhao.server-auth.v1.xml" />
 </full-backup-content>

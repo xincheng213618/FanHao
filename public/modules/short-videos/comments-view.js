@@ -11,12 +11,14 @@ export function createShortVideoCommentsView(deps) {
     originalDouyinUrl,
     showBrowserToast
   } = deps;
+  const drafts = new Map();
 
   return function shortVideoCommentsView(video, { isCurrent = () => true } = {}) {
     const commentCount = Math.max(0, Number(video?.stats?.comments || 0));
     const originalUrl = originalDouyinUrl(video);
     const videoId = String(video?.id || "").trim();
     const commentsEndpoint = `/api/short-videos/${encodeURIComponent(videoId)}/comments`;
+    let draft = drafts.get(videoId);
     const wrap = document.createElement("div");
     wrap.className = "short-video-comments";
     let disposed = false;
@@ -127,6 +129,7 @@ export function createShortVideoCommentsView(deps) {
     textarea.maxLength = 500;
     textarea.placeholder = "说点什么，只保存在本机…";
     textarea.setAttribute("aria-label", "输入本地评论");
+    textarea.value = draft?.value || "";
     const composerFooter = document.createElement("div");
     composerFooter.className = "short-video-comment-composer-footer";
     const composerHint = document.createElement("span");
@@ -390,7 +393,6 @@ export function createShortVideoCommentsView(deps) {
     });
 
     const syncComposer = () => {
-      if (!ownsView()) return;
       const value = textarea.value || "";
       const length = Array.from(value).length;
       characterCount.textContent = `${length}/500`;
@@ -399,7 +401,16 @@ export function createShortVideoCommentsView(deps) {
       textarea.style.height = "auto";
       textarea.style.height = `${Math.min(104, Math.max(28, textarea.scrollHeight || 28))}px`;
     };
-    textarea.addEventListener("input", syncComposer);
+    textarea.addEventListener("input", () => {
+      if (!ownsView()) return;
+      const value = textarea.value;
+      draft = value ? { value } : undefined;
+      if (videoId) {
+        if (draft) drafts.set(videoId, draft);
+        else drafts.delete(videoId);
+      }
+      syncComposer();
+    });
     textarea.addEventListener("keydown", (event) => {
       if (!ownsView() || event.key !== "Enter" || event.shiftKey || event.isComposing) return;
       event.preventDefault();
@@ -412,6 +423,8 @@ export function createShortVideoCommentsView(deps) {
       if (!body || submit.getAttribute("aria-busy") === "true") return;
       const focusOwner = document.activeElement;
       const submittedValue = textarea.value;
+      // Editing can return to the original text while this request is pending.
+      const submittedDraft = draft;
       // Only in-flight posts need deletion history: a late post snapshot can
       // include comments already deleted by a concurrent successful request.
       const pendingPost = { deletedIds: new Set() };
@@ -431,7 +444,11 @@ export function createShortVideoCommentsView(deps) {
         comments = [...merged.values()];
         loading = false;
         loadError = "";
-        if (textarea.value === submittedValue) textarea.value = "";
+        if (textarea.value === submittedValue && draft === submittedDraft) {
+          textarea.value = "";
+          if (drafts.get(videoId) === submittedDraft) drafts.delete(videoId);
+          draft = undefined;
+        }
         renderLocalComments();
         scroll.scrollTop = 0;
         showBrowserToast("本地评论已保存");
@@ -450,6 +467,11 @@ export function createShortVideoCommentsView(deps) {
     });
 
     wrap.append(heading, scroll, composer);
+    if (draft) {
+      syncComposer();
+      // Restored multiline drafts need one height measurement after mounting.
+      queueMicrotask(() => { if (ownsView()) syncComposer(); });
+    }
     renderRemoteComments();
     renderLocalComments();
     loadLocalComments({ initial: true });

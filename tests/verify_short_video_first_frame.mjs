@@ -120,6 +120,16 @@ function fixture({ smooth = false, bind = true, media = {}, controllerFactory = 
   f.cleanup();
 }
 {
+  const f = fixture({ media: { readyState: 0 } });
+  for (const event of ["waiting", "stalled", "waiting"]) {
+    await f.tick(100);
+    f.player.emit(event);
+  }
+  await f.tick(120);
+  assert.equal(f.status.dataset.state, "loading", "a burst of waiting events must not defer the first loading feedback");
+  f.cleanup();
+}
+{
   const f = fixture({ media: { autoplay: false, paused: true, readyState: 0 } });
   await f.tick(10000);
   assert.equal(f.fallbacks.length, 0, "an intentionally paused cold source must not start automatic recovery");
@@ -154,6 +164,21 @@ function fixture({ smooth = false, bind = true, media = {}, controllerFactory = 
   assert.equal(f.status.dataset.state, "buffering");
   assert.equal(f.stage.classList.contains("is-video-ready"), true, "a stall after first paint must retain the last video frame instead of restoring the poster");
   await f.tick(8000); assert.equal(f.fallbacks[0], "playback-stalled"); f.cleanup();
+}
+{
+  const f = fixture(); f.controller.check(); f.player.paint(); await flush();
+  f.player.readyState = 2;
+  f.player.emit("waiting");
+  await f.tick(420);
+  assert.equal(f.status.dataset.state, "buffering");
+  for (let count = 0; count < 3; count++) {
+    await f.tick(2000);
+    f.player.emit("stalled");
+  }
+  await f.tick(2000);
+  assert.equal(f.status.dataset.state, "error", "repeated stall notifications must not keep the same buffering interval alive forever");
+  assert.deepEqual(f.fallbacks, ["playback-stalled"]);
+  f.cleanup();
 }
 {
   const f = fixture(); f.controller.check(); await f.tick(420);
@@ -292,6 +317,22 @@ function lifecycle(f, implementation = lifecycleSource) {
   Object.assign(f.context, { firstFrameController: f.controller, player: f.player, markMediaEvent() {}, applyVideoOrientation() {}, panel: {}, stage: f.stage });
   vm.runInContext(source.slice(start, end), f.context);
   return vm.runInContext(`${implementation}\n({ hide: handleShortVideoPageHide, show: handleShortVideoPageShow });`, f.context);
+}
+
+{
+  const f = fixture({ media: { readyState: 0 } }); lifecycle(f);
+  f.controller.check(); await f.tick(9000);
+  assert.equal(f.status.dataset.state, "error", "an unresponsive source still offers a bounded retry");
+  f.player.readyState = 2;
+  f.player.emit("loadeddata"); f.player.emit("canplay"); f.player.emit("playing");
+  assert.equal(f.player.frames.size, 1, "late data for the same source must still get a painted-frame observation");
+  assert.equal(f.reveals, 0, "late readiness alone must not reveal a poster before a real frame");
+  f.player.paint(); await flush();
+  assert.equal(f.reveals, 1);
+  assert.equal(f.status.getAttribute("aria-hidden"), "true");
+  assert.equal(f.stage.getAttribute("aria-busy"), "false");
+  assert.equal(f.controller.attempts, 1, "waiting without current data does not spend frame observation attempts");
+  f.cleanup();
 }
 
 async function verifyLifecycleFrameReturn(implementation = lifecycleSource) {

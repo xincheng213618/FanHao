@@ -37,6 +37,21 @@ export function createShortVideoCaptionController({
     setAttribute(button, "aria-expanded", String(expanded));
     setAttribute(button, "aria-label", expanded ? "收起文案" : "展开完整文案");
   };
+  const syncTopics = () => {
+    if (!expanded && paragraph.scrollTop) paragraph.scrollTop = 0;
+    const topics = [...paragraph.querySelectorAll(".short-video-caption-tag")];
+    if (!topics.length) return;
+    const clipBottom = !expanded && canExpand ? paragraph.getBoundingClientRect().bottom : null;
+    const clipped = new Set(clipBottom == null ? []
+      : topics.filter(topic => topic.getBoundingClientRect().bottom > clipBottom + 1));
+    if (clipped.has(document.activeElement) && isInteractable()) {
+      button.focus?.({ preventScroll: true });
+    }
+    for (const topic of topics) {
+      const inert = clipped.has(topic);
+      if (topic.inert !== inert) topic.inert = inert;
+    }
+  };
   const cancelPending = () => {
     const previous = pending;
     pending = null;
@@ -60,6 +75,7 @@ export function createShortVideoCaptionController({
       paragraph.focus?.({ preventScroll: true });
     }
     syncButton();
+    syncTopics();
   };
   const schedule = (initial = false) => {
     if (disposed || !hasCurrentRole() || (!initial && !isCurrent())) {
@@ -88,7 +104,7 @@ export function createShortVideoCaptionController({
       return;
     }
     const replacement = topic
-      ? [...paragraph.querySelectorAll(".short-video-caption-tag")].find(node => node.textContent === topic)
+      ? [...paragraph.querySelectorAll(".short-video-caption-tag")].find(node => node.textContent === topic && !node.inert)
       : null;
     const target = replacement || (!button.hidden ? button : paragraph);
     if (target === paragraph) paragraph.tabIndex = -1;
@@ -111,7 +127,7 @@ export function createShortVideoCaptionController({
     }
     const staging = document.createElement("span");
     appendCaptionText(staging, text, metadata, {
-      isCurrent: tag => isInteractable() && paragraph.contains(tag)
+      isCurrent: tag => isInteractable() && !tag.inert && paragraph.contains(tag)
     });
     const desired = [...staging.childNodes].map(node => isTopic(node)
       ? oldTopics.get(node.textContent)?.shift() || node : node);

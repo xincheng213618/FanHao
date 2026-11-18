@@ -48,7 +48,7 @@ function fixture({ injected = false } = {}) {
   let browser = new Element("div"); browser.className = "short-video-browser"; root.append(browser);
   const trigger = new Element("button"); browser.append(trigger);
   const state = { activeView: "shortVideos", shortVideo: { current: { id: "A", title: "A title" }, source: "all", mode: "feed" } };
-  const modules = [], copies = [], shares = [], toasts = [], mounts = [], timers = new Map();
+  const modules = [], copies = [], shares = [], toasts = [], mounts = [], modalCalls = [], timers = new Map();
   let timerId = 0, fallbackCopies = 0, copyWorks = true;
   const navigator = {
     clipboard: { writeText(value) { const operation = { ...deferred(), value }; copies.push(operation); return operation.promise; } },
@@ -65,9 +65,14 @@ function fixture({ injected = false } = {}) {
     showError: (error, message) => toasts.push(error?.message || message) });
   const deps = {
     state, cardTitle: video => video.title || "Fixture", getBrowser: () => browser, getWorkGrid: () => root,
-    bindModalFocusLoop() {}, closeTransientModal: overlay => overlay.remove(),
+    bindModalFocusLoop() {}, closeTransientModal: (overlay, options) => {
+      modalCalls.push({ action: "close", overlay, options });
+      overlay.remove();
+    },
     focusTransientModal: sheet => mounts.push(sheet), galleryLabel: () => "3 张", isCurrentVideo: video => video.id === state.shortVideo.current?.id,
-    isGalleryPost: () => false, isolateTransientModal() {}, shortVideoAuthorHandle: value => `@${value}`, showToast: message => toasts.push(message),
+    isGalleryPost: () => false, isolateTransientModal: overlay => {
+      modalCalls.push({ action: "isolate", overlay, mounted: browser.querySelectorAll(".short-video-more-overlay") });
+    }, shortVideoAuthorHandle: value => `@${value}`, showToast: message => toasts.push(message),
     ...(injected ? { requestPanel: controller.open } : {})
   };
   const env = vm.createContext({ document, window, navigator, URL, Promise, console, createShortVideoPanelLoadingController, createShortVideoInteractionState,
@@ -75,7 +80,7 @@ function fixture({ injected = false } = {}) {
     loadShareModule() { const operation = deferred(); modules.push(operation); return operation.promise; } });
   vm.runInContext(`${factory}\nglobalThis.factory = createShortVideoActionsController;`, env);
   const actions = env.factory(deps);
-  return { root, state, trigger, actions, modules, copies, shares, toasts, mounts, timers, controller,
+  return { root, state, trigger, actions, modules, copies, shares, toasts, mounts, modalCalls, timers, controller,
     browser: () => browser, overlay: () => browser.querySelector(".short-video-share-overlay"),
     resolveModule: async () => { await settle(); assert(modules.length, "current request starts its module load"); modules.at(-1).resolve({ createShortVideoSharePanel }); },
     navigate(id = "B") { browser.remove(); browser = new Element("div"); browser.className = "short-video-browser"; root.append(browser); state.shortVideo.current = { id, title: `${id} title` }; },
@@ -143,6 +148,41 @@ for (const change of ["trigger", "view", "scope"]) {
   const pendingShare = f.actions.shareShortVideo(target("C")); await f.resolveModule(); await pendingShare;
   settings.resolve(() => {}); await pendingSettings;
   assert.equal(f.mounts.length, 1); assert.deepEqual(f.toasts, []);
+}
+
+for (const outcome of ["success", "cancel", "failure"]) {
+  const f = fixture({ injected: true }), settings = new Element("section");
+  settings.className = "short-video-more-overlay";
+  settings._shortVideoReturnFocus = f.trigger;
+  f.browser().append(settings);
+  const pending = f.actions.shareShortVideo(target("A"), { trigger: f.trigger });
+  await settle();
+  assert.equal(f.modules.length, 1);
+  assert.equal(f.browser().querySelector(".short-video-more-overlay"), settings, "settings stays open during a delayed share load");
+  assert.deepEqual(f.modalCalls, []);
+  if (outcome === "cancel") f.controller.cancel();
+  if (outcome === "failure") f.modules[0].reject(new Error("share import unavailable"));
+  else await f.resolveModule();
+  await pending;
+  assert.equal(f.trigger.getAttribute("aria-busy"), null);
+
+  if (outcome === "success") {
+    const share = f.overlay();
+    assert(share?.isConnected);
+    assert.deepEqual(f.modalCalls.map(call => call.action), ["isolate", "close"]);
+    assert.equal(f.modalCalls[0].overlay, share);
+    assert.deepEqual(f.modalCalls[0].mounted, [settings, share], "share acquires isolation while settings still holds its lease");
+    assert.equal(f.modalCalls[1].overlay, settings);
+    assert.equal(f.modalCalls[1].options.restoreFocus, false);
+    assert.equal(settings.isConnected, false);
+    assert.equal(share._shortVideoReturnFocus, f.trigger);
+    assert.equal(f.mounts.length, 1);
+  } else {
+    assert.equal(f.overlay(), null);
+    assert.equal(settings.isConnected, true, `a share ${outcome} leaves existing settings usable`);
+    assert.deepEqual(f.modalCalls, []);
+    assert.deepEqual(f.toasts, outcome === "failure" ? ["share import unavailable"] : []);
+  }
 }
 
 {

@@ -168,8 +168,13 @@ try {
     f.button.dispatchEvent(new Event("click"));
     assert.deepEqual(f.calls, []);
   }
+  {
+    const f = fixture();
+    f.invalidateOwner();
+    f.sync();
+    assert.equal(f.button.disabled, false, "starting another panel request keeps connected settings usable if that request fails");
+  }
   for (const makeStale of [
-    f => f.invalidateOwner(),
     f => { f.state.shortVideo.current = { id: "B" }; },
     f => f.setPlayer({ requestPictureInPicture() {} }),
     f => f.node.remove()

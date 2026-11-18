@@ -20,7 +20,11 @@ export function shouldHandleShortVideoShortcut(event) {
   if (event.shiftKey && !/^[mMjJfF]$/.test(event.key)) return false;
 
   const target = event.target?.nodeType === 3 ? event.target.parentElement : event.target;
-  if (target?.isContentEditable || target?.closest?.(reservedTargetSelector)) return false;
+  if (target?.isContentEditable) return false;
+  if (target?.closest?.(reservedTargetSelector)) {
+    const galleryProgressTab = target.closest("[role='tab']")?.closest(".short-video-gallery-progress");
+    if (!galleryProgressTab || event.key === "ArrowLeft" || event.key === "ArrowRight") return false;
+  }
   // Native button activation runs on keyup. Handling Space here as well would
   // pause a video and activate the focused navigation/mute button in one press.
   if (event.key === " " && target?.closest?.(activationTargetSelector)) return false;

@@ -67,7 +67,7 @@ function element(videoId = "A") {
 
 function fixture() {
   const gates = { settings: deferred(), author: deferred(), share: deferred() };
-  const rendered = [], notices = [], loads = [], triggers = [];
+  const rendered = [], notices = [], loads = [], triggers = [], modalRestores = [];
   let keyHandler = null;
   const browser = element(), state = { activeView: "shortVideos", shortVideo: {
     current: { id: "A" }, mode: "feed", collectionId: "", query: "", source: "liked"
@@ -85,7 +85,9 @@ function fixture() {
     document: { createElement: element, activeElement: null, fullscreenElement: null },
     window: { addEventListener(name, handler) { if (name === "keydown") keyHandler = handler; }, requestAnimationFrame: () => 1 },
     shortVideoSearch: { renderForm: element, focus() {} }, createIcon: element,
-    isolateShortVideoTransientModal() {}, restoreShortVideoTransientModalIsolation() {}, bindShortVideoModalFocusLoop() {},
+    isolateShortVideoTransientModal() {},
+    restoreShortVideoTransientModalIsolation: (overlay, options) => modalRestores.push({ overlay, options }),
+    bindShortVideoModalFocusLoop() {},
     commitShortVideoSearch() {}, shouldHandleShortVideoShortcut,
     isShortVideoOverlayTarget: () => false, isGalleryPost: () => false, shortVideoWheelController: null,
     closeOrRevealBrowser() {}, closeAuthorPanel() {},
@@ -103,7 +105,7 @@ function fixture() {
   context.requestPanel = options => controller.open(options);
   vm.runInContext(`${implementation}\n${keyHandlerSource}\nglobalThis.panelApi = { settings: showPlaybackSettings, author: showAuthorPanel, share: shareShortVideo, showShortVideoSearchOverlay, closeShortVideoSearchOverlay, closePlaybackSettings };`, context);
   const fixture = {
-    state, browser, context, gates, rendered, notices, loads, controller,
+    state, browser, context, gates, rendered, notices, loads, controller, modalRestores,
     trigger() {
       const trigger = element(state.shortVideo.current.id);
       trigger.closest = selector => selector.includes("short-video-browser") ? browser : panel;
@@ -347,6 +349,47 @@ for (const [className, close] of [
   f.resolve("author");
   await settle();
   assert.equal(f.rendered.length, 0);
+}
+
+for (const [kind, className, close] of [
+  ["settings", "short-video-more-overlay", "closePlaybackSettings"],
+  ["search", "short-video-search-overlay", "closeShortVideoSearchOverlay"],
+  ["share", "short-video-more-overlay short-video-share-overlay", "closePlaybackSettings"]
+]) {
+  for (const action of ["dismiss", "handoff", "detached"]) {
+    const f = fixture(), overlay = element(), trigger = f.trigger();
+    const frames = [], focusCalls = [];
+    f.context.window.requestAnimationFrame = callback => frames.push(callback);
+    trigger.focus = options => {
+      focusCalls.push(options?.preventScroll);
+      f.context.document.activeElement = trigger;
+    };
+    overlay.className = className;
+    overlay._shortVideoReturnFocus = trigger;
+    f.browser.append(overlay);
+    if (action === "detached") overlay.remove();
+    f.context.panelApi[close](overlay, action === "handoff" ? { restoreFocus: false } : undefined);
+    assert.equal(overlay.isConnected, false);
+    assert.equal(f.modalRestores.length, 1);
+    assert.equal(f.modalRestores[0].overlay, overlay);
+    assert.equal(f.modalRestores[0].options?.resumeAutoNext, action === "dismiss",
+      `${kind}: ${action} only permits auto-next for a live overlay dismissed by the viewer`);
+
+    if (action === "dismiss") {
+      assert.equal(f.context.document.activeElement, trigger);
+      assert.deepEqual(focusCalls, [true], `${kind}: dismissal immediately restores focus without scrolling`);
+      if (kind !== "search") {
+        assert.equal(frames.length, 1);
+        f.context.document.activeElement = f.browser;
+        frames[0]();
+        assert.equal(f.context.document.activeElement, trigger);
+        assert.deepEqual(focusCalls, [true, true], `${kind}: the existing next-frame focus retry still works`);
+      }
+    } else if (action === "handoff") {
+      assert.deepEqual(focusCalls, []);
+      assert.deepEqual(frames, [], `${kind}: an incoming overlay retains its own focus`);
+    }
+  }
 }
 
 {

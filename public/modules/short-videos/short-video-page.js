@@ -5,14 +5,15 @@ import { createShortVideoPanelLoadingController } from "./panel-loading-controll
 import { createShortVideoFullscreenController } from "./fullscreen-controller.js?v=20261027-fullscreen-01";
 import { createShortVideoPictureInPictureController } from "./picture-in-picture-controller.js?v=20261027-picture-in-picture-01";
 import { createShortVideoAuthorPages } from "./author-pages.js?v=20260917-author-delete-01";
-import { createShortVideoCollectionsController } from "./collections-controller.js?v=20261027-detail-lifecycle-01";
+import { createShortVideoCollectionsController } from "./collections-controller.js?v=20261118-player-collection-picker-01";
 import { captionTitleWithTags, createShortVideoCaptionText } from "./caption-text.js?v=20261027-caption-01";
-import { createShortVideoCaptionController } from "./caption-controller.js?v=20261027-caption-01";
+import { createShortVideoCaptionController } from "./caption-controller.js?v=20261118-caption-topic-focus-01";
 import { createShortVideoInteractionState } from "./interaction-state.js?v=20261027-interaction-state-01";
 import { createShortVideoFilterControls } from "./filter-controls.js?v=20260810-author-account-status-01";
 import { createIcon, railButton, setIconButton } from "./icons.js?v=20260824-local-file-actions-01";
 import { createShortVideoLocalActions } from "./local-actions.js?v=20260824-local-file-actions-01";
-import { createShortVideoListWindow } from "./list-window.js?v=20261112-feed-position-01";
+import { createShortVideoListWindow } from "./list-window.js?v=20261118-feed-position-02";
+import { createShortVideoGalleryCheckpointStore } from "./gallery-checkpoint-store.js?v=20261119-gallery-checkpoint-02";
 import { captureWebAccount } from "../../platform/accounts/session-context.js";
 import { createShortVideoMediaCache } from "./media-cache.js?v=20261027-detail-lifecycle-01";
 import { allowShortVideoSpeculativePrewarm } from "./prewarm-policy.js?v=20261027-prewarm-budget-01";
@@ -21,11 +22,12 @@ import { readLikeDistributionCache } from "./like-distribution-cache.js?v=202608
 import { createLikeDistributionLoader } from "./like-distribution-loader.js?v=20260825-author-cleanup-02";
 import { renderLikeDistributionPageShell } from "./like-distribution-page-shell.js?v=20260825-author-efficiency-01";
 import { createShortVideoPlaybackRenditionPolicy } from "./playback-rendition-policy.js?v=20261027-retry-intent-01";
-import { shouldHandleShortVideoShortcut } from "./playback-keyboard-policy.js?v=20261027-playback-keyboard-01";
+import { shouldHandleShortVideoShortcut } from "./playback-keyboard-policy.js?v=20261118-gallery-keyboard-01";
 import { createShortVideoSeekController } from "./seek-controller.js?v=20261027-page-lifecycle-02";
 import { createShortVideoProgressLoop } from "./progress-loop-controller.js?v=20261027-progress-loop-01";
 import { createShortVideoHoldSpeedController } from "./hold-speed-controller.js?v=20261027-hold-speed-01";
-import { createShortVideoWheelController } from "./wheel-controller.js?v=20261027-wheel-controller-01";
+import { createShortVideoWheelController } from "./wheel-controller.js?v=20261119-wheel-handoff-01";
+import { createShortVideoTapReveal } from "./tap-reveal-controller.js";
 import { createShortVideoBufferedProgress } from "./buffered-progress.js?v=20261027-buffered-progress-01";
 import { createShortVideoAutoNextController } from "./auto-next-controller.js?v=20261027-auto-next-01";
 import { createShortVideoWatchResumeController } from "./watch-resume-controller.js?v=20261027-watch-resume-01";
@@ -34,6 +36,7 @@ import { createShortVideoPlayerSourceLifecycle, disposeShortVideoMedia } from ".
 import { createShortVideoTranscodeManagementPage } from "./transcode-management-page.js?v=20261027-transcode-lifecycle-01";
 import { createShortVideoTranscodeStatusButton } from "./transcode-status-button.js?v=20260720-transcode-popup-09";
 import { createShortVideoWatchWriteController } from "./watch-write-controller.js?v=20261027-watch-queue-01";
+import { createShortVideoWatchSeekCheckpoint } from "./watch-seek-checkpoint.js";
 import { shortVideoDeleteCompletedMessage, shortVideoDeletePendingMessage } from "./delete-contract.js?v=20260813-delete-recovery-01";
 import { createShortVideoDeleteActions } from "./delete-actions.js?v=20260823-delete-confirm-01";
 import { createShortVideoDeleteRecoveryController } from "./delete-recovery.js?v=20260813-delete-client-state-02";
@@ -99,6 +102,7 @@ export function createShortVideoPage(deps) {
   let shortVideoPlaybackSettingsWarmupScheduled = false;
   let shortVideoAuthorPanelPromise = null;
   let shortVideoGalleryPlayerPromise = null;
+  const galleryCheckpointStore = createShortVideoGalleryCheckpointStore();
   let shortVideoListCardsPromise = null;
   let shortVideoListCards = null;
   let shortVideoHomePresentation = null;
@@ -156,7 +160,7 @@ export function createShortVideoPage(deps) {
   let reelDragToken = 0;
   let reelBoundaryPulseRaf = 0;
   let reelBoundaryPulseTimer = 0;
-  let reelBoundaryResetTimer = 0;
+  let clearReelRebound = null;
   let wheelIgnoreUntil = 0;
   let queuedAdjacentDirection = 0;
   let shortVideoNavigationState = null;
@@ -203,6 +207,7 @@ export function createShortVideoPage(deps) {
   let shortVideoCacheSampleCounter = 0;
   const loadedCoverIds = new Set();
   const shortVideoWatchWrites = new Map();
+  const shortVideoSeekCheckpoints = createShortVideoWatchSeekCheckpoint({ getAccount: captureWebAccount });
   let shortVideoWatchWriteController = null;
   let shortVideoWatchWriteNoticeAt = null;
   const shortVideoAuthorMentionCache = new Map();
@@ -289,6 +294,7 @@ export function createShortVideoPage(deps) {
     ensureListCards: ensureShortVideoListCards,
     getListCards: () => shortVideoListCards,
     loadFeed: () => loadVideos({ skipRoute: true }).catch(showError),
+    mountPlayerPicker: mountShortVideoPlayerCollectionPicker,
     onNavigationChange: () => { syncCurrentNavigationDom(); syncActivePlaybackMode(); },
     onScopeChange: invalidateShortVideoListWork,
     onOpenVideo: (video, options = {}) => openVideo(video.id, {
@@ -1143,7 +1149,7 @@ export function createShortVideoPage(deps) {
       state.shortVideo.status = "";
       shortVideoOpeningId = "";
       renderStats();
-      renderView();
+      renderView({ preserveClearScreen: options.preserveClearScreen, preservePlayerFocus: options.preservePlayerFocus });
       markShortVideoPerformance("video-rendered", {
         videoId: String(openingVideo.id),
         requestId,
@@ -1217,7 +1223,7 @@ export function createShortVideoPage(deps) {
       shortVideoOpeningId = "";
       shortVideoOpenError = "";
       renderStats();
-      renderView();
+      renderView({ preserveClearScreen: options.preserveClearScreen, preservePlayerFocus: options.preservePlayerFocus });
       markShortVideoPerformance("video-rendered", {
         videoId: String(data.video.id),
         requestId,
@@ -1472,6 +1478,10 @@ export function createShortVideoPage(deps) {
   function renderView(options = {}) {
     ensureState();
     if (!els.workGrid) return;
+    const clearScreen = options.preserveClearScreen === true
+      && Boolean(els.workGrid.querySelector?.(".short-video-browser.is-clear-screen"));
+    const focusStage = options.preservePlayerFocus === true
+      && Boolean(els.workGrid.querySelector?.(".short-video-browser")?.contains(document.activeElement));
     syncShortVideoNativePlaybackModes();
     cancelShortVideoPanelLoading();
     stopShortVideoSoundPreview({ restorePlayback: false });
@@ -1493,6 +1503,7 @@ export function createShortVideoPage(deps) {
       authorPanels.forEach((panel) => disposeAuthorPanelResources(panel, { restorePlayback: false }));
     }
     els.workGrid.innerHTML = "";
+    collectionsController.dismissPlayerPicker?.();
     releaseUnusedShortVideoPreloads();
     if (state.shortVideo.mode !== "transcoding") transcodeManagementPage.stop();
     setBodyClass();
@@ -1505,7 +1516,7 @@ export function createShortVideoPage(deps) {
       return;
     }
     if (state.shortVideo.current) {
-      renderBrowser();
+      renderBrowser({ clearScreen, focusStage });
       return;
     }
     if (shortVideoOpeningId) {
@@ -2455,11 +2466,12 @@ export function createShortVideoPage(deps) {
     els.workGrid.append(page);
   }
 
-  function renderBrowser() {
+  function renderBrowser({ clearScreen = false, focusStage = false } = {}) {
     const video = state.shortVideo.current;
     const page = document.createElement("section");
     page.className = "short-video-browser";
     page.classList.toggle("is-smart-fill", Boolean(state.shortVideo.smartFill));
+    page.classList.toggle("is-clear-screen", clearScreen);
     const slideDirection = Number(state.shortVideo.slideDirection || 0);
     if (slideDirection > 0) page.classList.add("is-slide-next");
     else if (slideDirection < 0) page.classList.add("is-slide-prev");
@@ -2482,11 +2494,14 @@ export function createShortVideoPage(deps) {
     if (state.shortVideo.nextVideo) {
       stack.append(renderReelPanel(state.shortVideo.nextVideo, { ghost: true, slot: "next" }).panel);
     }
-    page.append(top, stack, renderBrowserNav(), isGalleryPost(video) ? renderGalleryControlBar(video) : renderControlBar());
+    const bar = isGalleryPost(video) ? renderGalleryControlBar(video) : renderControlBar();
+    page.append(top, stack, renderBrowserNav(), bar);
     els.workGrid.append(page);
+    if (clearScreen || focusStage) current.panel.querySelector(".short-video-stage")?.focus?.({ preventScroll: true });
     syncShortVideoModalPlayback(page);
+    bar.querySelector(".short-video-control-clear")?.shortVideoSync();
     syncPlayToggle();
-    bindBrowserControlVisibility(page, player);
+    bindBrowserControlVisibility(page);
     if (!player) return;
     const playbackOwner = captureShortVideoPlaybackOwner(player);
     const syncOwnedPlayToggle = () => {
@@ -2494,6 +2509,7 @@ export function createShortVideoPage(deps) {
     };
     window.requestAnimationFrame(() => {
       if (!ownsShortVideoPlaybackOwner(playbackOwner)) return;
+      if (player.dataset.shortVideoWatchGated === "1" || player.dataset.shortVideoWatchStarting) return;
       player.play().then(syncOwnedPlayToggle).catch((error) => {
         if (!ownsShortVideoPlaybackOwner(playbackOwner) || error?.name !== "NotAllowedError") return;
         if (!state.shortVideo.muted) markPlayerSoundBlocked(player.closest(".short-video-stage"));
@@ -2595,6 +2611,7 @@ export function createShortVideoPage(deps) {
       player.controls = false;
       player.autoplay = !ghost;
       player.muted = ghost ? true : Boolean(state.shortVideo.muted);
+      if (!ghost || shortVideoWatchWrites.has(String(video?.id || ""))) holdShortVideoWatchPresentation(player, video);
       player.volume = currentShortVideoVolume();
       player.playbackRate = normalizePlaybackRate(state.shortVideo.playbackRate);
       player.playsInline = true;
@@ -2651,6 +2668,7 @@ export function createShortVideoPage(deps) {
         markMediaEvent("loadedmetadata");
         applyVideoOrientation(panel, stage, player.videoWidth, player.videoHeight);
       });
+      player.addEventListener("seeking", () => { delete player.shortVideoPresentedTime; });
       player.addEventListener("loadeddata", () => {
         markMediaEvent("loadeddata");
         markVideoReady();
@@ -2723,7 +2741,14 @@ export function createShortVideoPage(deps) {
     rail.append(railButton("清单", createIcon("plusBadge"), "collection", "加入清单", (event) => {
       event?.preventDefault?.();
       event?.stopPropagation?.();
-      collectionsController.showPicker(video).catch((error) => showBrowserToast(error?.message || "清单读取失败"));
+      const trigger = event?.currentTarget;
+      const playerBrowser = trigger?.closest?.(".short-video-browser");
+      const isPlayerCurrent = () => Boolean(playerBrowser?.isConnected && panel.isConnected
+        && panel.classList.contains("is-current") && panel.closest(".short-video-browser") === playerBrowser
+        && isCurrentShortVideo(video));
+      if (wheelLocked || shortVideoOpeningId || !isPlayerCurrent()) return;
+      collectionsController.showPicker(video, { trigger, playerBrowser, isPlayerCurrent })
+        .catch((error) => showBrowserToast(error?.message || "清单读取失败"));
     }));
     const shareButton = railMetric("share", video.stats?.shares, "share", "分享", (event) => {
       event?.preventDefault?.();
@@ -2731,13 +2756,17 @@ export function createShortVideoPage(deps) {
       shareShortVideo(video, { trigger: event?.currentTarget || null });
     });
     rail.append(shareButton);
-    const soundVisual = video.sound?.coverUrl
-      ? Object.assign(document.createElement("img"), {
-        className: "short-video-sound-rail-cover",
-        src: video.sound.coverUrl,
-        alt: ""
-      })
-      : createIcon("headphones");
+    const renderSoundVisual = (coverUrl) => {
+      if (!coverUrl) return createIcon("headphones");
+      const cover = document.createElement("img");
+      cover.className = "short-video-sound-rail-cover";
+      cover.alt = "";
+      cover.decoding = "async";
+      cover.addEventListener("error", () => cover.replaceWith(createIcon("headphones")), { once: true });
+      cover.src = coverUrl;
+      return cover;
+    };
+    const soundVisual = renderSoundVisual(video.sound?.coverUrl);
     const listenButton = railButton(video.sound ? "原声" : "听抖音", soundVisual, "listen", video.sound ? `原声：${video.sound.title}` : "听抖音", (event) => {
       if (!video.sound) {
         openDouyinLink(video);
@@ -2788,10 +2817,7 @@ export function createShortVideoPage(deps) {
       const nextSoundVisualKey = String(video.sound?.coverUrl || "");
       if (nextSoundVisualKey !== soundVisualKey) {
         soundVisualKey = nextSoundVisualKey;
-        const visual = soundVisualKey ? Object.assign(document.createElement("img"), {
-          className: "short-video-sound-rail-cover", src: soundVisualKey, alt: ""
-        }) : createIcon("headphones");
-        listenButton.querySelector(":scope > strong")?.replaceChildren(visual);
+        listenButton.querySelector(":scope > strong")?.replaceChildren(renderSoundVisual(soundVisualKey));
       }
       const nextBackdropUrl = video.coverUrl || (gallery
         ? galleryImageEntries(video).find((item) => item.type !== "video")?.url || ""
@@ -2823,10 +2849,24 @@ export function createShortVideoPage(deps) {
     else panel.setAttribute("aria-hidden", "true");
   }
 
+  function handleShortVideoClearScreenCanvasEvent(panel, event) {
+    if (!panel?.classList.contains("is-current") || !panel.contains(event.target)) return false;
+    const browser = panel.closest(".short-video-browser");
+    if (wasClearScreenJustRevealed(browser, panel, event)) return true;
+    if (event.type !== "click" || !browser?.classList.contains("is-clear-screen") || isShortVideoKeyboardControl(event.target)
+      || hasShortVideoBrowseOverlay() || isShortVideoGestureClickBlocked(browser)) return false;
+    if (!revealShortVideoClearScreen(browser)) return false;
+    if (event.detail === 1) {
+      browser.shortVideoClearScreenReveal = { panel, timeStamp: event.timeStamp, x: event.clientX, y: event.clientY };
+    }
+    panel.querySelector(".short-video-stage")?.focus({ preventScroll: true });
+    return true;
+  }
+
   function ensureShortVideoGalleryPlayer() {
     if (shortVideoGalleryPlayerPromise) return shortVideoGalleryPlayerPromise;
     markShortVideoPerformance("gallery-player-module-start");
-    const moduleUrl = "/modules/short-videos/gallery-player.js?v=20261027-gallery-sound-01";
+    const moduleUrl = "/modules/short-videos/gallery-player.js?v=20261119-clear-screen-01";
     shortVideoGalleryPlayerPromise = import(moduleUrl).then((module) => {
       if (typeof module.createShortVideoGalleryPlayer !== "function") {
         throw new Error("图文播放器模块加载失败");
@@ -2848,7 +2888,6 @@ export function createShortVideoPage(deps) {
         isShortVideoKeyboardControl,
         markPlayerSoundBlocked,
         persistShortVideoWatch,
-        revealShortVideoClearScreen,
         setIconButton,
         SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS,
         SHORT_VIDEO_GALLERY_ADVANCE_MS,
@@ -2858,7 +2897,6 @@ export function createShortVideoPage(deps) {
         showHeartBurst,
         state,
         toggleShortVideoAction,
-        wasClearScreenJustRevealed,
         writeMutedPreference
       });
       markShortVideoPerformance("gallery-player-module-ready");
@@ -2894,9 +2932,10 @@ export function createShortVideoPage(deps) {
       placeholder.append(status);
       stage?.setAttribute("aria-busy", "true");
     }
-    let mountPromise = null, mountedPlayer = null, mountFrame = 0, disposed = false, userPaused = false;
+    let mountPromise = null, mountedPlayer = null, mountFrame = 0, disposed = false, pauseOverridden = false;
     const timingPauses = new Set();
     let latestVideo = video;
+    let userPaused = !ghost && galleryCheckpointStore.read(video.id, galleryImageEntries(video), captureWebAccount())?.paused === true;
     placeholder.dataset.shortVideoPlaybackIntentGeneration = "0";
     const syncPlaceholderPause = () => {
       placeholder.dataset.galleryPlaybackPaused = userPaused ? "1" : "0";
@@ -2910,17 +2949,17 @@ export function createShortVideoPage(deps) {
     };
     placeholder.shortVideoGalleryResolve = () => mountedPlayer || placeholder;
     placeholder.shortVideoGalleryIsPaused = () => mountedPlayer?.shortVideoGalleryIsPaused?.() ?? userPaused;
-    placeholder.shortVideoGalleryPause = (reason = "visibility") => {
+    placeholder.shortVideoGalleryPause = (reason = "visibility", pauseOptions) => {
       if (disposed) return;
-      if (mountedPlayer) return mountedPlayer.shortVideoGalleryPause?.(reason);
-      if (reason === "user") { userPaused = true; recordPlaceholderIntent(); }
+      if (mountedPlayer) return mountedPlayer.shortVideoGalleryPause?.(reason, pauseOptions);
+      if (reason === "user") { userPaused = true; pauseOverridden = true; recordPlaceholderIntent(); }
       else timingPauses.add(reason);
       syncPlaceholderPause();
     };
     placeholder.shortVideoGalleryResume = (reason = "visibility") => {
       if (disposed) return;
       if (mountedPlayer) return mountedPlayer.shortVideoGalleryResume?.(reason);
-      if (reason === "user") { userPaused = false; recordPlaceholderIntent(); }
+      if (reason === "user") { userPaused = false; pauseOverridden = true; recordPlaceholderIntent(); }
       else timingPauses.delete(reason);
       syncPlaceholderPause();
     };
@@ -2959,8 +2998,25 @@ export function createShortVideoPage(deps) {
       const startedAt = Date.now();
       mountPromise = ensureShortVideoGalleryPlayer().then((render) => {
         if (disposed || !placeholder.isConnected) return null;
-        const player = render(latestVideo, { ...options, ghost });
-        if (userPaused) player.shortVideoGalleryPause?.("user");
+        const account = captureWebAccount();
+        const entries = galleryImageEntries(latestVideo);
+        const checkpoint = galleryCheckpointStore.read(latestVideo.id, entries, account);
+        if (!pauseOverridden) userPaused = checkpoint?.paused === true;
+        const player = render(latestVideo, {
+          ...options, ghost, initialIndex: checkpoint?.index, initialPaused: userPaused,
+          initialMotionTime: checkpoint?.motionTime,
+          onCheckpoint(value) {
+            if (disposed || state.activeView !== "shortVideos" || !isCurrentShortVideo(latestVideo)) return;
+            try {
+              const currentAccount = captureWebAccount();
+              if (currentAccount.owner === account.owner && currentAccount.revision === account.revision) {
+                galleryCheckpointStore.save(latestVideo.id, entries, account, value);
+              }
+            } catch {
+              // The account context handles a concurrent account change.
+            }
+          }
+        });
         for (const reason of timingPauses) player.shortVideoGalleryPause?.(reason);
         player.dataset.shortVideoPlaybackIntentGeneration = placeholder.dataset.shortVideoPlaybackIntentGeneration;
         mountedPlayer = player;
@@ -2974,7 +3030,7 @@ export function createShortVideoPage(deps) {
         });
         if (isCurrentShortVideo(video)) syncActiveControlBar();
         return player;
-      }).catch((error) => {
+      }).catch(() => {
         mountPromise = null;
         if (disposed || !placeholder.isConnected) return null;
         placeholder.classList.remove("is-loading");
@@ -2982,15 +3038,19 @@ export function createShortVideoPage(deps) {
         placeholder.setAttribute("aria-busy", "false");
         stage?.setAttribute("aria-busy", "false");
         status.classList.add("is-error");
-        status.textContent = error?.message || "图文播放器加载失败";
-        if (!ghost) showBrowserToast(status.textContent);
+        status.textContent = "图集播放器载入失败";
+        if (!ghost) {
+          if (isCurrentShortVideo(video)) syncActiveControlBar();
+          showBrowserToast(status.textContent);
+        }
         return null;
       });
       return mountPromise;
     };
     placeholder.shortVideoGalleryPrepare = () => mount().then((player) => player?.shortVideoGalleryPrepare?.());
+    syncPlaceholderPause();
     if (ghost) {
-      // Adjacent galleries prepare only their first item, after the visible
+      // Adjacent galleries prepare only their initial item, after the visible
       // video has painted. Navigation can request the same preparation sooner.
       mountFrame = window.requestAnimationFrame(() => {
         mountFrame = 0;
@@ -3058,7 +3118,7 @@ export function createShortVideoPage(deps) {
     let automaticSourceRecoveryAttempted = false;
     // An incoming reel may already be playing silently from warmup. Its play
     // event can precede status binding and autoplay remains false for ghosts.
-    let wantsToPlay = Boolean(player.autoplay || (!player.paused && !player.ended));
+    let wantsToPlay = Boolean(player.autoplay || player.dataset.shortVideoWatchGated === "1" || (!player.paused && !player.ended));
     let lastGoodTime = Math.max(0, Number(player.currentTime || 0));
     let lastSeekTime = null;
     let manualRestore = null;
@@ -3068,6 +3128,9 @@ export function createShortVideoPage(deps) {
       && player.isConnected && !player.classList.contains("is-ghost")
       && String(player.dataset.videoId || "") === String(video?.id || "");
     const resumeTime = () => lastSeekTime ?? Math.max(lastGoodTime, Math.max(0, Number(player.currentTime || 0)));
+    const ownsManualRestore = restore => Boolean(restore && manualRestore === restore && ownsVisiblePlayer()
+      && restore.generation === String(player.dataset.shortVideoSourceGeneration || "0")
+      && restore.source === (player.getAttribute("src") || player.currentSrc || ""));
     const cancelManualRestore = () => {
       if (!manualRestore) return;
       player.removeEventListener("loadedmetadata", manualRestore.metadata);
@@ -3099,13 +3162,13 @@ export function createShortVideoPage(deps) {
       syncStageState(kind);
       if (kind === "loading" || kind === "buffering" || kind === "retrying") {
         stuckTimer = window.setTimeout(() => {
-          if (!ownsVisiblePlayer() || !wantsToPlay) return;
+          if (!ownsVisiblePlayer() || (!wantsToPlay && kind !== "retrying")) return;
           if (hasFirstFrame() && !stage.classList.contains("is-video-buffering")) return;
           const issueReason = hasFirstFrame() ? "playback-stalled" : "first-frame-timeout";
           if (switchToSmoothFallback(issueReason)) return;
           const boundSource = String(player.currentSrc || player.getAttribute("src") || "").trim();
           if (
-            !automaticSourceRecoveryAttempted
+            wantsToPlay && !automaticSourceRecoveryAttempted
             && (player.dataset.shortVideoDecoderReleased === "1" || !boundSource)
           ) {
             automaticSourceRecoveryAttempted = true;
@@ -3136,6 +3199,7 @@ export function createShortVideoPage(deps) {
         canResume: () => wantsToPlay
       });
       if (!switched) return false;
+      cancelManualRestore();
       retrying = true;
       showStatus("retrying", "正在准备兼容播放", "只为这条实际卡住的视频生成流畅版");
       return true;
@@ -3158,9 +3222,10 @@ export function createShortVideoPage(deps) {
       syncPlayToggle();
     };
     const showDelayed = (kind) => {
-      window.clearTimeout(feedbackTimer);
-      if (!ownsVisiblePlayer() || !wantsToPlay) return;
+      if (!ownsVisiblePlayer() || !wantsToPlay || feedbackTimer) return;
+      if (status.classList.contains("is-visible") && [kind, "retrying"].includes(status.dataset.state)) return;
       feedbackTimer = window.setTimeout(() => {
+        feedbackTimer = 0;
         if (!ownsVisiblePlayer() || !wantsToPlay) return;
         if (kind === "loading" && hasFirstFrame()) return;
         if (kind === "buffering" && (!wantsToPlay || player.readyState >= 3)) return;
@@ -3206,6 +3271,7 @@ export function createShortVideoPage(deps) {
         isCurrent: ownsVisiblePlayer,
         canResume: () => wantsToPlay,
         onScheduled: (attempt, limit) => {
+          cancelManualRestore();
           retrying = true; showStatus("retrying", "兼容版本正在生成", `自动重试 ${attempt}/${limit}`);
         }
       })) return;
@@ -3237,25 +3303,44 @@ export function createShortVideoPage(deps) {
     // Reloads may pause media without cancelling the user's play request.
     // Explicit controls set intent separately so a pending retry cannot undo
     // a user pause or a seek that has already chosen another position.
-    player.shortVideoSetPlaybackIntent = (shouldPlay) => {
+    player.shortVideoRecoveryPlaybackIntent = () => retrying || player.dataset.shortVideoWatchGated === "1"
+      || player.dataset.shortVideoWatchStarting ? wantsToPlay : null;
+    player.shortVideoSetPlaybackIntent = (shouldPlay, {
+      preserveRecoveryPosition = false, preserveScheduledRecovery = false, preserveWatchResume = false
+    } = {}) => {
       player.shortVideoCancelTapGuard?.();
-      player.shortVideoCancelWatchResume?.();
+      if (!preserveWatchResume) {
+        player.shortVideoClearWatchStart?.();
+        player.shortVideoCancelWatchResume?.();
+      }
       player.shortVideoCancelHoldSpeed?.();
       if (ownsVisiblePlayer()) cancelShortVideoAutoNext();
+      const intentGeneration = String(Number(player.dataset.shortVideoPlaybackIntentGeneration || 0) + 1);
+      const keepManualRestore = preserveRecoveryPosition && ownsManualRestore(manualRestore);
+      const keepAutomaticRestore = preserveRecoveryPosition
+        && playbackRenditionPolicy.retainRecoveryForPlaybackIntent?.(player, intentGeneration, { shouldPlay, preserveScheduledRecovery });
+      const waitForRestore = Boolean(keepManualRestore || keepAutomaticRestore);
       player.dataset.shortVideoExplicitPlaybackIntent = shouldPlay ? "play" : "pause";
-      player.dataset.shortVideoPlaybackIntentGeneration = String(Number(player.dataset.shortVideoPlaybackIntentGeneration || 0) + 1);
+      player.dataset.shortVideoPlaybackIntentGeneration = intentGeneration;
       wantsToPlay = Boolean(shouldPlay);
       if (!wantsToPlay) {
         if (ownsVisiblePlayer()) {
           queuedAdjacentDirection = 0;
         }
-        playbackRenditionPolicy.cancelPlayerRecovery(player);
-        player.shortVideoCancelFirstFrame?.();
-        cancelManualRestore();
-        hideStatus();
-      } else if (!hasFirstFrame()) {
+        if (!keepAutomaticRestore) playbackRenditionPolicy.cancelPlayerRecovery(player);
+        if (!keepManualRestore) cancelManualRestore();
+        if (!waitForRestore) player.shortVideoCancelFirstFrame?.();
+        if (!waitForRestore || keepAutomaticRestore === "waiting") hideStatus();
+      }
+      if (waitForRestore) {
+        if (wantsToPlay && !retrying) {
+          retrying = true;
+          showStatus("retrying", "正在重新加载", "恢复播放状态中");
+        } else syncPlayToggle();
+      } else if (wantsToPlay && !hasFirstFrame()) {
         showDelayed("loading");
       }
+      return waitForRestore;
     };
     player.shortVideoCancelPlaybackStatus = () => {
       cancelManualRestore();
@@ -3279,7 +3364,8 @@ export function createShortVideoPage(deps) {
       if (!hasFirstFrame()) showDelayed("loading");
     });
     player.addEventListener("pause", () => {
-      if (!retrying && !player.error && !stage.classList.contains("is-video-error")) wantsToPlay = false;
+      if (!retrying && player.dataset.shortVideoWatchGated !== "1"
+        && !player.error && !stage.classList.contains("is-video-error")) wantsToPlay = false;
     });
     player.addEventListener("timeupdate", rememberProgress);
     player.addEventListener("seeking", rememberSeekIntent);
@@ -3302,20 +3388,20 @@ export function createShortVideoPage(deps) {
       const preservedTime = resumeTime();
       const preservedMuted = Boolean(player.muted);
       const preservedVolume = Math.max(0, Math.min(1, Number(player.volume || 0)));
+      const preservedSoundIntent = String(player.dataset.shortVideoSoundIntentGeneration || "0");
       const preservedRate = normalizePlaybackRate(player.playbackRate);
-      const shouldPlay = wantsToPlay || (!player.paused && !player.ended);
       cancelManualRestore();
       retrying = true;
-      wantsToPlay = shouldPlay;
+      wantsToPlay = wantsToPlay || (!player.paused && !player.ended);
       showStatus("retrying", "正在重新加载", "恢复播放状态中");
 
-      const restore = { metadata: null, resume: null, generation: null };
-      const ownsManualRestore = () => manualRestore === restore && ownsVisiblePlayer()
-        && restore.generation === String(player.dataset.shortVideoSourceGeneration || "0");
+      const restore = { metadata: null, resume: null, generation: null, source: null };
       const restorePlaybackState = () => {
-        if (!ownsManualRestore()) return;
-        player.muted = preservedMuted;
-        player.volume = preservedVolume;
+        if (!ownsManualRestore(restore)) return;
+        if (String(player.dataset.shortVideoSoundIntentGeneration || "0") === preservedSoundIntent) {
+          player.muted = preservedMuted;
+          player.volume = preservedVolume;
+        }
         player.playbackRate = preservedRate;
         const duration = Math.max(0, Number(player.duration || 0));
         if (duration > 0 && preservedTime > 0) {
@@ -3323,11 +3409,12 @@ export function createShortVideoPage(deps) {
             player.currentTime = Math.min(preservedTime, Math.max(0, duration - 0.2));
           } catch {}
         }
-        if (!shouldPlay || !wantsToPlay) { cancelManualRestore(); return; }
+        if (!wantsToPlay) { cancelManualRestore(); return; }
         const resume = () => {
-          if (!ownsManualRestore() || !wantsToPlay) return;
-          const playbackOwner = captureShortVideoPlaybackOwner(player);
+          if (!ownsManualRestore(restore)) return;
           cancelManualRestore();
+          if (!wantsToPlay) return;
+          const playbackOwner = captureShortVideoPlaybackOwner(player);
           player.play().catch(() => {
             if (!ownsShortVideoPlaybackOwner(playbackOwner)) return;
             if (!player.error) {
@@ -3343,6 +3430,8 @@ export function createShortVideoPage(deps) {
       restore.metadata = restorePlaybackState;
       manualRestore = restore;
       player.addEventListener("loadedmetadata", restorePlaybackState, { once: true });
+      // A reload resets the browser's autoplay eligibility. Restore position and intent ourselves.
+      player.autoplay = false;
       ensureShortVideoPlayerSource(player, video, {
         source,
         forceReload: true,
@@ -3350,6 +3439,7 @@ export function createShortVideoPage(deps) {
         reason: "manual-retry"
       });
       restore.generation = String(player.dataset.shortVideoSourceGeneration || "0");
+      restore.source = player.getAttribute("src") || player.currentSrc || "";
     });
 
     if (player.error) handleError();
@@ -3364,8 +3454,9 @@ export function createShortVideoPage(deps) {
     centerPlay.tabIndex = -1;
     centerPlay.setAttribute("aria-hidden", "true");
     setIconButton(centerPlay, "play", "继续播放当前视频");
+    const playbackRequested = () => player.shortVideoRecoveryPlaybackIntent?.() ?? !player.paused;
     const syncPlayToggle = () => {
-      const paused = Boolean(player.paused);
+      const paused = !playbackRequested();
       const centerVisible = paused
         && player.readyState >= 2
         && !stage.classList.contains("is-video-loading")
@@ -3389,10 +3480,10 @@ export function createShortVideoPage(deps) {
     centerPlay.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (!ownsPrimaryPlayer() || !player.paused) return;
+      if (!ownsPrimaryPlayer() || playbackRequested()) return;
       clearPendingPlayerClick();
-      player.shortVideoSetPlaybackIntent?.(true);
-      playWithCurrentIntent(true);
+      const waiting = player.shortVideoSetPlaybackIntent?.(true, { preserveRecoveryPosition: true });
+      if (!waiting) playWithCurrentIntent(true);
     });
     centerPlay.addEventListener("dblclick", (event) => {
       event.preventDefault();
@@ -3403,10 +3494,10 @@ export function createShortVideoPage(deps) {
       showHeartBurst(stage, event);
     });
     if (player.dataset.primaryControlsBound !== "1") {
-      const togglePlay = () => {
-        player.shortVideoSetPlaybackIntent?.(player.paused);
-        if (player.paused) {
-          playWithCurrentIntent();
+      const togglePlay = (shouldPlay = !playbackRequested()) => {
+        const waiting = player.shortVideoSetPlaybackIntent?.(shouldPlay, { preserveRecoveryPosition: true });
+        if (shouldPlay) {
+          if (!waiting) playWithCurrentIntent();
         } else {
           player.pause();
           syncPlayToggle();
@@ -3436,10 +3527,6 @@ export function createShortVideoPage(deps) {
           suppressNextPlayerClick = false;
           return;
         }
-        if (revealShortVideoClearScreen(stage) || wasClearScreenJustRevealed(stage)) {
-          clearPendingPlayerClick();
-          return;
-        }
         if (isShortVideoGestureClickBlocked(stage)) {
           clearPendingPlayerClick();
           return;
@@ -3451,37 +3538,40 @@ export function createShortVideoPage(deps) {
           return;
         }
         if (pendingPlayerTap?.player === player && ownsShortVideoPlaybackOwner(pendingPlayerTap.owner)) {
-          window.clearTimeout(playerClickTimer);
-          playerClickTimer = 0;
           return;
         }
         clearPendingPlayerClick();
         const tapToken = String(Date.now());
+        const recoveryIntent = player.shortVideoRecoveryPlaybackIntent?.();
         const tap = {
           player,
           wasPlaying: Boolean(!player.paused && !player.ended),
+          deferredPlaybackIntent: recoveryIntent == null ? null : !recoveryIntent,
           token: tapToken
         };
         pendingPlayerTap = tap;
         player.dataset.shortVideoTapToken = tapToken;
         player.dataset.shortVideoTapWasPlaying = pendingPlayerTap.wasPlaying ? "1" : "0";
-        togglePlay();
+        // Let a recovery double-tap like the work without interrupting its reload.
+        if (tap.deferredPlaybackIntent === null) togglePlay();
         tap.owner = captureShortVideoPlaybackOwner(player, { allowPaused: true, soundIntent: false });
         playerClickTimer = window.setTimeout(() => {
           if (pendingPlayerTap === tap) {
+            const apply = tap.deferredPlaybackIntent !== null && ownsShortVideoPlaybackOwner(tap.owner);
             clearPendingPlayerClick();
+            if (apply) togglePlay(tap.deferredPlaybackIntent);
           }
         }, SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS);
       });
       stage.addEventListener("dblclick", (event) => {
-        if (wasClearScreenJustRevealed(stage) || isShortVideoGestureClickBlocked(stage)) {
+        if (isShortVideoGestureClickBlocked(stage)) {
           clearPendingPlayerClick();
           event.preventDefault();
           event.stopPropagation();
           return;
         }
         const tap = pendingPlayerTap?.player === player ? pendingPlayerTap : null;
-        const tapWasPlaying = tap && ownsShortVideoPlaybackOwner(tap.owner) ? tap.wasPlaying : null;
+        const tapWasPlaying = tap?.deferredPlaybackIntent === null && ownsShortVideoPlaybackOwner(tap.owner) ? tap.wasPlaying : null;
         clearPendingPlayerClick();
         if (!ownsPrimaryPlayer()) return;
         if (tapWasPlaying === true) {
@@ -3519,7 +3609,10 @@ export function createShortVideoPage(deps) {
     }
     bindShortVideoWatchTracking(stage, player, video, { resume: options.resume !== false });
     stage.append(player, centerPlay);
-    bindShortVideoPlaybackStatus(stage, player, video, syncPlayToggle);
+    bindShortVideoPlaybackStatus(stage, player, video, () => {
+      syncPlayToggle();
+      if (player === activePlayer()) syncActiveControlBar();
+    });
     syncActivePlaybackMode(player);
     syncPlayToggle();
     return syncPlayToggle;
@@ -3538,6 +3631,25 @@ export function createShortVideoPage(deps) {
     }
   }
 
+  function shortVideoPlaybackWatch(video) {
+    const videoId = String(video?.id || "");
+    const local = shortVideoWatchWriteController?.latestWatch(videoId, video?.watch);
+    if (local) return local;
+    // A document can close before a committed seek gets its turn to write.
+    const pendingSeek = shortVideoSeekCheckpoints.read(videoId)?.checkpoint;
+    return pendingSeek ? { ...video?.watch, progressMs: pendingSeek.progressMs } : video?.watch;
+  }
+
+  function holdShortVideoWatchPresentation(player, video) {
+    const progressMs = Number(shortVideoPlaybackWatch(video)?.progressMs);
+    if (!Number.isFinite(progressMs) || progressMs < 1500) return false;
+    player.dataset.shortVideoWatchGated = "1";
+    player.autoplay = false;
+    player.muted = true;
+    if (!player.paused) player.pause?.();
+    return true;
+  }
+
   function bindShortVideoWatchTracking(stage, player, video, options = {}) {
     const videoId = String(video?.id || "").trim();
     if (!videoId) return;
@@ -3551,12 +3663,17 @@ export function createShortVideoPage(deps) {
     const controller = createShortVideoWatchResumeController({
       stage, player, video, resume: options.resume !== false, getActivePlayer: activePlayer,
       getVideo: () => state.activeView === "shortVideos" ? state.shortVideo.current : null,
-      getWatch: (current) => shortVideoWatchWriteController?.latestWatch(videoId, current?.watch) || current?.watch,
+      getWatch: shortVideoPlaybackWatch,
       getContext: () => [shortVideoOpenRequestId, shortVideoNavigationState, shortVideoNavigationScope()],
       waitForFirstFrame: waitForVideoFirstFrame, persist: persistShortVideoWatch,
+      onPresentationRelease: (continuePlayback, targetReady) => {
+        if (continuePlayback) resumeActiveSound({ startPlayer: player, showRestoredFrame: targetReady });
+        else player.muted = Boolean(state.shortVideo.muted);
+      },
       onResume: (seconds) => showBrowserToast(`已续播至 ${formatSeconds(seconds)}`)
     });
     player.shortVideoCancelWatchResume = controller.cancel;
+    player.shortVideoCommitWatchSeek = controller.commitSeek;
     player.shortVideoUpdateWatchMetadata = controller.update;
     player.shortVideoWatchCanPersist = controller.canPersist;
     player.shortVideoFlushWatch = controller.flush;
@@ -3569,12 +3686,12 @@ export function createShortVideoPage(deps) {
   function persistShortVideoWatch(video, player, options = {}) {
     const videoId = String(video?.id || "").trim();
     if (!videoId || isDeletedShortVideo(video)) return false;
-    const currentTime = Number(player?.currentTime);
+    const currentTime = Number(options.seekTarget ?? player?.currentTime);
     const progressMs = Number.isFinite(currentTime) ? Math.max(0, Math.round(currentTime * 1000)) : 0;
     const controller = ensureShortVideoWatchWriteController();
     const accepted = controller.submit(videoId, {
       progressMs, completed: Boolean(options.completed)
-    }, { force: Boolean(options.force), watch: video.watch });
+    }, { force: Boolean(options.force), exact: options.seekTarget != null, watch: video.watch });
     if (accepted) video.watch = { ...(video.watch || {}), ...controller.latestWatch(videoId) };
     return accepted;
   }
@@ -3583,6 +3700,7 @@ export function createShortVideoPage(deps) {
     if (!shortVideoWatchWriteController) {
       shortVideoWatchWriteController = createShortVideoWatchWriteController({
         entries: shortVideoWatchWrites,
+        seekCheckpoints: shortVideoSeekCheckpoints,
         maxEntries: SHORT_VIDEO_WATCH_WRITE_CACHE_LIMIT,
         saveIntervalMs: SHORT_VIDEO_WATCH_SAVE_INTERVAL,
         now: () => Date.now(),
@@ -3609,14 +3727,22 @@ export function createShortVideoPage(deps) {
     });
   }
 
-  function bindBrowserControlVisibility(browser, player) {
+  function bindBrowserControlVisibility(browser) {
     if (!browser || browser.dataset.controlsVisibilityBound === "1") return;
     browser.dataset.controlsVisibilityBound = "1";
     const finePointer = window.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches !== false;
+    const desktopPointer = window.matchMedia?.("(min-width: 681px) and (hover: hover) and (pointer: fine)");
     let idleTimer = 0;
     let readinessTimer = 0;
+    let focusTimer = 0;
     let lastPointerX = -1;
     let lastPointerY = -1;
+    const getCurrentPanel = () => browser.querySelector(".short-video-reel-panel.is-current");
+    const tapReveal = createShortVideoTapReveal({
+      getPanel: getCurrentPanel,
+      isInteractive: isShortVideoKeyboardControl,
+      clickWindowMs: SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS
+    });
 
     const clearIdleTimer = () => {
       window.clearTimeout(idleTimer);
@@ -3627,20 +3753,21 @@ export function createShortVideoPage(deps) {
       readinessTimer = 0;
     };
     const controlsPinned = () => {
-      const currentPanel = browser.querySelector(".short-video-reel-panel.is-current");
-      const currentPlayer = currentPanel?.querySelector(".short-video-gallery-audio, .short-video-player:not(.is-ghost)");
+      const currentPanel = getCurrentPanel();
       const gallery = currentPanel?.querySelector(".short-video-gallery-player");
-      const mediaNotReady = currentPlayer
-        ? currentPlayer.readyState < 2
-        : !gallery || gallery.classList.contains("is-image-loading");
-      const playbackPaused = currentPlayer
-        ? currentPlayer.paused
-        : gallery?.dataset?.galleryPlaybackPaused === "1";
+      const currentPlayer = gallery ? null : currentPanel?.querySelector(".short-video-player:not(.is-ghost)");
+      const mediaNotReady = gallery ? gallery.getAttribute("aria-busy") === "true" : !currentPlayer || currentPlayer.readyState < 2;
+      const playbackPaused = gallery ? gallery.dataset.galleryPlaybackPaused === "1" : currentPlayer?.paused;
       const focused = document.activeElement;
-      const hasInteractiveFocus = focused && browser.contains(focused) && isShortVideoKeyboardControl(focused);
+      const hasInteractiveFocus = focused && browser.contains(focused) && isShortVideoKeyboardControl(focused)
+        && ((!gallery && !desktopPointer?.matches) || focused.matches(":focus-visible"));
+      const hoveredControls = desktopPointer?.matches && browser.querySelector(
+        ".short-video-control-bar:hover, .short-video-reel-panel.is-current .short-video-gallery-progress:hover"
+      );
       return mediaNotReady
         || playbackPaused
         || hasInteractiveFocus
+        || hoveredControls
         || browser.classList.contains("is-volume-open")
         || browser.classList.contains("is-author-panel-open")
         || Boolean(browser.querySelector(".short-video-search-overlay, .short-video-more-overlay, .short-video-share-panel"));
@@ -3650,17 +3777,24 @@ export function createShortVideoPage(deps) {
       if (controlsPinned() || !browser.isConnected) return;
       browser.classList.add("is-controls-idle");
     };
-    const revealControls = (delay = 1500) => {
+    const scheduleIdle = (delay) => {
       clearIdleTimer();
-      browser.classList.remove("is-controls-idle");
-      if (controlsPinned()) return;
       idleTimer = window.setTimeout(hideControls, Math.max(300, Number(delay || 0)));
+    };
+    const revealControls = (delay = 1500) => {
+      browser.classList.remove("is-controls-idle");
+      if (controlsPinned()) clearIdleTimer();
+      else scheduleIdle(delay);
     };
     const pinControls = () => {
       clearIdleTimer();
       browser.classList.remove("is-controls-idle");
     };
     const handlePointerMove = (event) => {
+      if (event.pointerType === "touch") {
+        tapReveal.pointerMove(event);
+        return;
+      }
       const x = Number(event.clientX || 0);
       const y = Number(event.clientY || 0);
       if (lastPointerX >= 0 && Math.hypot(x - lastPointerX, y - lastPointerY) < 3) return;
@@ -3669,26 +3803,51 @@ export function createShortVideoPage(deps) {
       const nearControls = y >= Math.max(0, window.innerHeight - 88);
       revealControls(nearControls ? 2400 : 1500);
     };
-    const handlePointerLeave = () => {
-      if (finePointer) revealControls(520);
+    const controlSurface = (target) => target?.closest?.(".short-video-control-bar, .short-video-gallery-progress");
+    const handlePointerOver = (event) => {
+      if (desktopPointer?.matches && event.pointerType !== "touch"
+        && controlSurface(event.target) && !controlSurface(event.relatedTarget)) pinControls();
+    };
+    const handlePointerOut = (event) => {
+      if (desktopPointer?.matches && event.pointerType !== "touch"
+        && controlSurface(event.target) && !controlSurface(event.relatedTarget)) scheduleIdle(1500);
+    };
+    const handlePointerEnter = (event) => {
+      if (finePointer && event.pointerType !== "touch") revealControls();
+    };
+    const handlePointerLeave = (event) => {
+      if (event.pointerType === "touch") return;
+      lastPointerX = -1;
+      lastPointerY = -1;
+      if (finePointer && !browser.classList.contains("is-controls-idle")) scheduleIdle(520);
     };
     const handlePointerDown = (event) => {
-      if (!finePointer
-        && browser.classList.contains("is-controls-idle")
-        && !isShortVideoKeyboardControl(event.target)) {
-        browser.dataset.shortVideoTapReveal = "1";
-        suppressNextPlayerClick = true;
-        window.setTimeout(() => {
-          if (browser.dataset.shortVideoTapReveal === "1") delete browser.dataset.shortVideoTapReveal;
-          suppressNextPlayerClick = false;
-        }, 520);
-      }
-      revealControls(finePointer ? 1900 : 2400);
+      // Snapshot idle state before the stage's pointerdown can move focus
+      // and reveal controls in the same native tap.
+      tapReveal.pointerDown(event, browser.classList.contains("is-controls-idle") && !browser.classList.contains("is-clear-screen"));
+      revealControls(!finePointer || event.pointerType === "touch" ? 2400 : 1900);
     };
-    const handleFocusIn = () => pinControls();
-    const handleFocusOut = () => window.setTimeout(() => revealControls(1500));
+    const handleClick = (event) => {
+      const consumedTap = event.type === "click" && tapReveal.consumeClick(event);
+      if (!consumedTap && !handleShortVideoClearScreenCanvasEvent(getCurrentPanel(), event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const handleFocusIn = () => {
+      window.clearTimeout(focusTimer);
+      focusTimer = 0;
+      if (controlsPinned()) pinControls();
+      else revealControls(finePointer ? 1900 : 2400);
+    };
+    const handleFocusOut = () => {
+      window.clearTimeout(focusTimer);
+      focusTimer = window.setTimeout(() => {
+        focusTimer = 0;
+        if (browser.isConnected) revealControls(1500);
+      });
+    };
     const isActiveMediaEvent = (event) => event.target === browser.querySelector(
-      ".short-video-reel-panel.is-current .short-video-gallery-audio, .short-video-reel-panel.is-current .short-video-player:not(.is-ghost)"
+      ".short-video-reel-panel.is-current .short-video-player:not(.is-ghost, .short-video-gallery-audio)"
     );
     const handlePlay = (event) => {
       if (isActiveMediaEvent(event)) revealControls(1700);
@@ -3713,8 +3872,15 @@ export function createShortVideoPage(deps) {
     };
 
     browser.addEventListener("pointermove", handlePointerMove, { passive: true });
+    browser.addEventListener("pointerover", handlePointerOver, { passive: true });
+    browser.addEventListener("pointerout", handlePointerOut, { passive: true });
+    browser.addEventListener("pointerenter", handlePointerEnter, { passive: true });
     browser.addEventListener("pointerleave", handlePointerLeave, { passive: true });
-    browser.addEventListener("pointerdown", handlePointerDown, { passive: true });
+    browser.addEventListener("pointerdown", handlePointerDown, { capture: true, passive: true });
+    browser.addEventListener("pointerup", tapReveal.pointerUp, { capture: true, passive: true });
+    browser.addEventListener("pointercancel", tapReveal.pointerCancel, { capture: true, passive: true });
+    browser.addEventListener("click", handleClick, true);
+    browser.addEventListener("dblclick", handleClick, true);
     browser.addEventListener("focusin", handleFocusIn);
     browser.addEventListener("focusout", handleFocusOut);
     browser.addEventListener("play", handlePlay, true);
@@ -3723,12 +3889,26 @@ export function createShortVideoPage(deps) {
     browser.addEventListener("playing", handlePlaying, true);
 
     browser.shortVideoRevealControls = revealControls;
+    browser.shortVideoCancelTapReveal = () => {
+      tapReveal.cancel();
+      delete browser.shortVideoClearScreenReveal;
+    };
     browser.shortVideoControlsDispose = () => {
+      browser.shortVideoCancelTapReveal();
+      delete browser.shortVideoCancelTapReveal;
       clearIdleTimer();
       clearReadinessTimer();
+      window.clearTimeout(focusTimer);
       browser.removeEventListener("pointermove", handlePointerMove);
+      browser.removeEventListener("pointerover", handlePointerOver);
+      browser.removeEventListener("pointerout", handlePointerOut);
+      browser.removeEventListener("pointerenter", handlePointerEnter);
       browser.removeEventListener("pointerleave", handlePointerLeave);
-      browser.removeEventListener("pointerdown", handlePointerDown);
+      browser.removeEventListener("pointerdown", handlePointerDown, true);
+      browser.removeEventListener("pointerup", tapReveal.pointerUp, true);
+      browser.removeEventListener("pointercancel", tapReveal.pointerCancel, true);
+      browser.removeEventListener("click", handleClick, true);
+      browser.removeEventListener("dblclick", handleClick, true);
       browser.removeEventListener("focusin", handleFocusIn);
       browser.removeEventListener("focusout", handleFocusOut);
       browser.removeEventListener("play", handlePlay, true);
@@ -3768,15 +3948,26 @@ export function createShortVideoPage(deps) {
   }
 
   function handleAutoNextEnded(player) {
-    if (player !== activePlayer()) return;
+    if (player !== activePlayer() || wheelLocked || queuedAdjacentDirection) return;
     ensureShortVideoAutoNextController().ended("video", player);
   }
 
   function handleGalleryAutoNext(video) {
     if (!state.shortVideo?.autoNext || !isCurrentShortVideo(video)) return false;
     const gallery = activeGalleryPlayer();
-    if (hasShortVideoBrowseOverlay() || gallery?.shortVideoGalleryIsPaused?.()) return true;
+    if (wheelLocked || queuedAdjacentDirection || hasShortVideoBrowseOverlay() || gallery?.shortVideoGalleryIsPaused?.()) return true;
     return ensureShortVideoAutoNextController().ended("gallery", gallery);
+  }
+
+  function resumeShortVideoAutoNextAfterOverlay() {
+    const video = state.shortVideo?.current;
+    if (!video || state.activeView !== "shortVideos" || !state.shortVideo.autoNext
+      || wheelLocked || queuedAdjacentDirection || hasShortVideoBrowseOverlay()) return;
+    if (isGalleryPost(video)) activeGalleryPlayer()?.shortVideoGalleryAutoNextChanged?.();
+    else {
+      const player = activePlayer();
+      if (player?.ended) handleAutoNextEnded(player);
+    }
   }
 
   function captureShortVideoAutoNextOwner(kind, target) {
@@ -3833,15 +4024,28 @@ export function createShortVideoPage(deps) {
     if (shortVideoAutoNextController) return shortVideoAutoNextController;
     shortVideoAutoNextController = createShortVideoAutoNextController({
       capture: captureShortVideoAutoNextOwner, owns: ownsShortVideoAutoNextOwner,
-      getNavigation: () => ({
-        nextId: state.shortVideo.nextId,
-        known: Boolean(isCurrentShortVideoNavigation(shortVideoNavigationState) && shortVideoNavigationState.nextKnown),
-        error: shortVideoNavigationState?.status === "error"
-      }),
+      getNavigation: () => {
+        const nextId = String(state.shortVideo.nextId || "");
+        const nextVideo = state.shortVideo.nextVideo;
+        return {
+          nextId,
+          needsPreparation: Boolean(nextId && String(nextVideo?.id || "") !== nextId
+            && String(cachedShortVideo(nextId)?.id || "") !== nextId),
+          known: Boolean(isCurrentShortVideoNavigation(shortVideoNavigationState) && shortVideoNavigationState.nextKnown),
+          error: shortVideoNavigationState?.status === "error"
+        };
+      },
       loadNavigation: (owner) => hydratePromotedShortVideo(state.shortVideo.current, owner.navigation),
-      advance: () => openAdjacent(1),
+      prepareNext: async (_, nextId, { signal, isCurrent }) => {
+        const data = await runShortVideoRead(readSignal => contextualShortVideoDetail(nextId, {
+          signal: readSignal, isCurrent, priority: "current"
+        }), { signal });
+        if (String(data?.video?.id || "") !== nextId) throw new Error("相邻作品信息不完整，请点击下一条重试");
+        return data.video;
+      },
+      advance: (_, id, { video, isCurrent }) => openAdjacent(1, { autoNext: { id, video, isCurrent } }),
       boundary: (owner) => {
-        if (owner.kind === "gallery") owner.target.shortVideoGalleryPause?.("user");
+        if (owner.kind === "gallery") owner.target.shortVideoGalleryPause?.("user", { atFeedBoundary: true });
         else owner.target.pause?.();
         showBrowserToast("已经是最后一条");
       },
@@ -4148,7 +4352,8 @@ export function createShortVideoPage(deps) {
       writeAutoNextPreference(state.shortVideo.autoNext);
       syncActivePlaybackMode();
       const player = activePlayer();
-      if (state.shortVideo.autoNext && player?.ended && !isGalleryPost(state.shortVideo.current)) handleAutoNextEnded(player);
+      if (isGalleryPost(state.shortVideo.current)) activeGalleryPlayer()?.shortVideoGalleryAutoNextChanged?.();
+      else if (state.shortVideo.autoNext && player?.ended) handleAutoNextEnded(player);
       showBrowserToast(state.shortVideo.autoNext ? "已开启连播" : "已关闭连播");
       sync();
     });
@@ -4157,23 +4362,44 @@ export function createShortVideoPage(deps) {
     return autoNext;
   }
 
+  function createClearScreenControl({ gallery = false } = {}) {
+    const clearScreen = document.createElement("button");
+    clearScreen.type = "button";
+    clearScreen.className = "short-video-control-toggle short-video-control-clear";
+    if (gallery) clearScreen.classList.add("short-video-gallery-clear");
+    clearScreen.setAttribute("role", "switch");
+    clearScreen.setAttribute("aria-keyshortcuts", "J");
+    const track = document.createElement("span");
+    track.className = "short-video-control-switch-track";
+    track.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = "清屏";
+    clearScreen.append(track, label);
+    clearScreen.shortVideoSync = () => {
+      const active = Boolean(clearScreen.closest(".short-video-browser")?.classList.contains("is-clear-screen"));
+      clearScreen.classList.toggle("active", active);
+      clearScreen.setAttribute("aria-checked", String(active));
+      clearScreen.setAttribute("aria-label", active ? "退出清屏" : "开启清屏");
+      clearScreen.title = active ? "恢复播放器界面（J）" : "隐藏播放器界面（J）";
+    };
+    clearScreen.addEventListener("click", () => toggleClearScreen());
+    clearScreen.shortVideoSync();
+    return clearScreen;
+  }
+
   function renderGalleryControlBar(video) {
     const bar = document.createElement("div");
     bar.className = "short-video-control-bar is-gallery";
-    const hasKnownSound = Boolean(video.sound?.previewUrl);
-    bar.classList.toggle("has-sound-control", hasKnownSound);
     const play = document.createElement("button");
     play.type = "button";
-    play.className = "short-video-control-icon short-video-gallery-play-toggle";
+    play.className = "short-video-control-play short-video-gallery-play-toggle";
     const label = document.createElement("span");
     label.className = "short-video-gallery-control-label";
     const livePhoto = video.galleryPresentation === "live-photo";
-    const galleryKind = livePhoto ? "实况" : "图集";
-    const gallerySummary = livePhoto && Number(video.galleryCount || 0) <= 1 ? "视频" : galleryLabel(video);
-    label.append(createIcon("images"), document.createTextNode(`${galleryKind} · ${gallerySummary}`));
     const spacer = document.createElement("span");
     spacer.className = "short-video-gallery-control-spacer";
     const autoNext = createAutoNextControl();
+    const clearScreen = createClearScreenControl({ gallery: true });
     const original = document.createElement("button");
     original.type = "button";
     original.className = "short-video-control-original";
@@ -4182,102 +4408,147 @@ export function createShortVideoPage(deps) {
     const mute = document.createElement("button");
     mute.type = "button";
     mute.className = "short-video-control-icon short-video-gallery-sound-toggle";
+    let soundControlIntent = 0;
+    const ownsSoundControl = (gallery, intent = soundControlIntent) => Boolean(gallery && bar.isConnected
+      && isCurrentShortVideo(video) && activeGalleryPlayer() === gallery && intent === soundControlIntent);
     const syncSound = () => {
       const gallery = activeGalleryPlayer();
-      const paused = Boolean(gallery?.shortVideoGalleryIsPaused?.());
+      const preview = shortVideoSoundPreviewAudio?.isConnected ? shortVideoSoundPreviewAudio : null;
+      const count = Math.max(1, Number(gallery?.dataset?.galleryCount || video.galleryCount) || 1);
+      const position = Math.min(count, (Number(gallery?.dataset?.galleryIndex) || 0) + 1);
+      const positionLabel = livePhoto && count === 1 ? "实况" : `${position} / ${count}`;
+      if (label.textContent !== positionLabel) label.textContent = positionLabel;
+      const paused = Boolean(preview || gallery?.shortVideoGalleryIsPaused?.());
       setIconButton(play, paused ? "play" : "pause", paused ? "继续播放图集" : "暂停图集");
-      const localReady = Boolean(video.sound?.localAvailable && video.sound?.previewUrl);
-      mute.disabled = false;
-      mute.classList.toggle("is-pending", !localReady);
+      const hasSoundControl = Boolean(preview || video.sound?.previewUrl);
+      const localReady = Boolean(preview || (video.sound?.localAvailable && video.sound?.previewUrl));
+      mute.hidden = !hasSoundControl;
+      bar.classList.toggle("has-sound-control", hasSoundControl);
+      const mounting = Boolean(!preview && gallery && !gallery.shortVideoGalleryRefreshSound);
+      const mountFailed = mounting && gallery.classList.contains("is-error");
+      mute.disabled = mountFailed;
+      mute.classList.toggle("is-pending", !mountFailed && (mounting || !localReady));
+      if (mute.getAttribute("aria-busy") === "true") {
+        if (!preview) return;
+        soundControlIntent += 1;
+        mute.removeAttribute("aria-busy");
+      }
+      if (mounting) {
+        const muted = Boolean(state.shortVideo.muted);
+        if (mountFailed) mute.removeAttribute("aria-pressed");
+        else mute.setAttribute("aria-pressed", String(muted));
+        setIconButton(mute, muted || mountFailed ? "volumeX" : "volume2", mountFailed ? "图集播放器载入失败"
+          : muted ? "图集声音就绪后开启" : "图集声音就绪后静音");
+        return;
+      }
       if (!localReady) {
         mute.removeAttribute("aria-pressed");
         setIconButton(mute, "volumeX", "背景音乐准备中，点击刷新");
         return;
       }
-      const player = activePlayer();
-      const muted = player ? player.muted : Boolean(state.shortVideo.muted);
-      const blocked = Boolean(gallery?.closest?.(".short-video-stage")?.classList.contains("is-sound-blocked"));
-      const soundState = String(gallery?.dataset?.gallerySoundState || "");
-      const soundLabel = blocked
-        ? "开启图集音乐（浏览器已阻止自动播放）"
-        : (muted
-          ? "开启图集音乐"
-          : (paused ? "关闭图集音乐（图集已暂停）" : (soundState === "paused" ? "播放图集音乐" : "关闭图集音乐")));
+      const media = preview || activePlayer();
+      const muted = media ? media.muted : Boolean(state.shortVideo.muted);
+      const blocked = !preview && Boolean(gallery?.closest?.(".short-video-stage")?.classList.contains("is-sound-blocked"));
+      const soundState = preview ? "" : String(gallery?.dataset?.gallerySoundState || "");
+      const failed = soundState === "error";
+      let soundLabel = muted ? "开启图集音乐" : "关闭图集音乐";
+      if (preview) soundLabel = muted ? "取消原声试听静音" : "静音原声试听";
+      else if (failed) soundLabel = "图集音乐载入失败，点击重试";
+      else if (blocked) soundLabel = "开启图集音乐（浏览器已阻止自动播放）";
+      else if (!muted && paused) soundLabel = "关闭图集音乐（图集已暂停）";
+      else if (!muted && soundState === "waiting") soundLabel = "关闭图集音乐（首张图加载中）";
+      else if (!muted && soundState === "paused") soundLabel = "播放图集音乐";
       mute.classList.toggle("is-muted", muted);
       mute.classList.toggle("is-blocked", blocked);
-      mute.setAttribute("aria-pressed", String(muted));
-      setIconButton(mute, muted ? "volumeX" : "volume2", soundLabel);
+      if (failed) mute.removeAttribute("aria-pressed");
+      else mute.setAttribute("aria-pressed", String(muted));
+      setIconButton(mute, muted || failed ? "volumeX" : "volume2", soundLabel);
     };
-    mute.addEventListener("pointerdown", () => {
+    const restoreSound = async (gallery, intent, announce) => {
+      if (shortVideoSoundPreviewAudio?.isConnected) return;
+      const result = await gallery?.shortVideoGalleryRestoreSound?.();
+      if (!ownsSoundControl(gallery, intent) || shortVideoSoundPreviewAudio?.isConnected) return;
+      if (result === "blocked") showBrowserToast("浏览器仍在阻止音乐播放，请再点一次声音按钮");
+      else if (result === "failed") showBrowserToast("图集音乐暂时无法播放，可以再次重试");
+      else if (announce && result === "playing") showBrowserToast("声音已开启");
+      else if (announce && result === "waiting") showBrowserToast("图集声音就绪后开启");
+      else if (announce && result === "paused") showBrowserToast("继续播放图集后开启声音");
+      syncSound();
+    };
+    bar.shortVideoToggleGallerySound = async (announce = false) => {
       const gallery = activeGalleryPlayer();
-      const player = activePlayer();
-      const blocked = Boolean(gallery?.closest?.(".short-video-stage")?.classList.contains("is-sound-blocked"));
-      if (!player || (!player.muted && !blocked)) return;
-      mute.dataset.shortVideoSoundRestoredOnPointerDown = "1";
-      gallery?.shortVideoGalleryRestoreSound?.().then((result) => {
-        if (result === "blocked") showBrowserToast("浏览器仍在阻止音乐播放，请再点一次声音按钮");
-        syncSound();
-      });
-    });
-    mute.addEventListener("click", async () => {
-      if (mute.dataset.shortVideoSoundRestoredOnPointerDown === "1") {
-        delete mute.dataset.shortVideoSoundRestoredOnPointerDown;
+      if (!ownsSoundControl(gallery)) return;
+      const announceMute = (soundOn, intent) => {
+        if (announce && soundOn != null && ownsSoundControl(gallery, intent)) showBrowserToast(soundOn ? "声音已开启" : "已静音");
+      };
+      if (shortVideoSoundPreviewAudio?.isConnected) {
+        const intent = ++soundControlIntent;
+        mute.removeAttribute("aria-busy");
+        announceMute(await toggleActiveMute(), intent);
         return;
       }
-      let gallery = activeGalleryPlayer();
-      let player = activePlayer();
+      if (!video.sound?.previewUrl) {
+        if (announce) showBrowserToast("当前图集没有背景音乐");
+        return;
+      }
+      if (!gallery.shortVideoGalleryRefreshSound) {
+        if (gallery.classList.contains("is-error")) {
+          if (announce) showBrowserToast("图集播放器载入失败");
+          return;
+        }
+        // Even minimal metadata can represent a local track. Set the user's mute
+        // preference now so the audio reads it on attachment.
+        const muted = !state.shortVideo.muted;
+        state.shortVideo.muted = muted;
+        writeMutedPreference(muted);
+        syncSound();
+        showBrowserToast(muted ? "已静音" : "图集声音就绪后开启");
+        return;
+      }
+      if (mute.getAttribute("aria-busy") === "true") return;
+      const intent = ++soundControlIntent;
+      const player = activePlayer();
       if (!player) {
-        if (mute.getAttribute("aria-busy") === "true") return;
         mute.setAttribute("aria-busy", "true");
         setIconButton(mute, "volumeX", "正在检查背景音乐");
-        const ready = await gallery?.shortVideoGalleryRefreshSound?.();
+        const ready = await gallery.shortVideoGalleryRefreshSound();
+        if (!ownsSoundControl(gallery, intent) || shortVideoSoundPreviewAudio?.isConnected) return;
         mute.removeAttribute("aria-busy");
         syncSound();
         if (!ready) {
           showBrowserToast("背景音乐还在下载，稍后再试");
           return;
         }
-        gallery = activeGalleryPlayer();
-        player = activePlayer();
-        const result = await gallery?.shortVideoGalleryRestoreSound?.();
-        if (result === "blocked") showBrowserToast("浏览器仍在阻止音乐播放，请再点一次声音按钮");
-        syncSound();
+        await restoreSound(gallery, intent, announce);
         return;
       }
       const blocked = Boolean(gallery?.closest?.(".short-video-stage")?.classList.contains("is-sound-blocked"));
-      if (player.muted || blocked) {
-        const result = await gallery?.shortVideoGalleryRestoreSound?.();
-        if (result === "blocked") showBrowserToast("浏览器仍在阻止音乐播放，请再点一次声音按钮");
-        syncSound();
+      const soundState = gallery.dataset.gallerySoundState;
+      if (player.muted || blocked || soundState === "error"
+        || (player.paused && soundState !== "waiting" && !gallery.shortVideoGalleryIsPaused?.())) {
+        await restoreSound(gallery, intent, announce);
         return;
       }
-      if (player && player.paused && !player.muted && !gallery?.shortVideoGalleryIsPaused?.()) {
-        gallery?.shortVideoGalleryPlaySound?.();
-        syncSound();
-        return;
-      }
-      await toggleActiveMute();
+      const soundOn = await toggleActiveMute();
+      if (!ownsSoundControl(gallery, intent) || shortVideoSoundPreviewAudio?.isConnected) return;
       const nextPlayer = activePlayer();
       if (nextPlayer && !nextPlayer.muted && !gallery?.shortVideoGalleryIsPaused?.()) {
         gallery?.shortVideoGalleryPlaySound?.();
       }
       syncSound();
-    });
-    play.addEventListener("click", () => {
-      activeGalleryPlayer()?.shortVideoGalleryTogglePlayback?.();
-      syncSound();
-    });
+      announceMute(soundOn, intent);
+    };
+    mute.addEventListener("click", () => bar.shortVideoToggleGallerySound());
+    play.addEventListener("click", toggleActivePlayer);
     bar.shortVideoSync = () => {
       syncSound();
       autoNext.shortVideoSync?.();
+      clearScreen.shortVideoSync();
     };
     bar.shortVideoEnableGallerySound = (sound) => {
       video.sound = sound;
-      mute.hidden = false;
-      bar.classList.add("has-sound-control");
       syncSound();
     };
-    mute.hidden = !hasKnownSound;
     syncSound();
     const full = document.createElement("button");
     full.type = "button";
@@ -4286,9 +4557,7 @@ export function createShortVideoPage(deps) {
     full.dataset.shortVideoFullscreenLabel = "全屏查看图文";
     syncShortVideoFullscreenControl(full);
     full.addEventListener("click", () => toggleShortVideoFullscreen());
-    bar.append(play, label, spacer, autoNext);
-    bar.append(mute);
-    bar.append(original, full);
+    bar.append(play, label, spacer, original, autoNext, clearScreen, mute, full);
     return bar;
   }
 
@@ -4323,17 +4592,7 @@ export function createShortVideoPage(deps) {
     bufferedTrack.setAttribute("aria-hidden", "true");
     progressWrap.append(bufferedTrack, progress, seekPreview);
     const autoNext = createAutoNextControl();
-    const clearScreen = document.createElement("button");
-    clearScreen.type = "button";
-    clearScreen.className = "short-video-control-toggle short-video-control-clear";
-    clearScreen.setAttribute("role", "switch");
-    const clearScreenTrack = document.createElement("span");
-    clearScreenTrack.className = "short-video-control-switch-track";
-    clearScreenTrack.setAttribute("aria-hidden", "true");
-    const clearScreenLabel = document.createElement("span");
-    clearScreenLabel.textContent = "清屏";
-    clearScreen.append(clearScreenTrack, clearScreenLabel);
-    clearScreen.title = "隐藏播放器界面（J）";
+    const clearScreen = createClearScreenControl();
     const quality = document.createElement("button");
     quality.type = "button";
     quality.className = "short-video-control-quality";
@@ -4417,11 +4676,15 @@ export function createShortVideoPage(deps) {
     const bufferedProgress = createShortVideoBufferedProgress({ container: bufferedTrack, getPlayer: activePlayer });
     const seekController = createShortVideoSeekController({
       progress, progressWrap, time, seekPreview, getPlayer: activePlayer, formatSeconds,
+      canStartPointerSeek: () => !wheelLocked,
+      focusForPointerSeek: (player) => player.closest(".short-video-stage")?.focus({ preventScroll: true }),
+      onCommit: (player, seconds) => {
+        const start = player.paused && (player.dataset.shortVideoWatchGated === "1" || player.dataset.shortVideoWatchStarting)
+          && player.shortVideoRecoveryPlaybackIntent?.();
+        if (player.shortVideoCommitWatchSeek?.(seconds) && start) resumeActiveSound({ startPlayer: player });
+      },
       onChange: () => {
         stopShortVideoSoundPreview({ restorePlayback: false });
-        const player = activePlayer();
-        player?.shortVideoCancelWatchResume?.();
-        if (!seekController.isScrubbing()) player?.shortVideoFlushWatch?.({ force: true });
         shortVideoWheelController?.cancel();
         cancelShortVideoAutoNext();
         sync(true);
@@ -4450,23 +4713,24 @@ export function createShortVideoPage(deps) {
     };
 
     const sync = (force = false) => {
+      clearScreen.shortVideoSync();
       const player = activePlayer();
       if (!player) { syncProgress(null); return; }
-      setIconButton(play, player.paused ? "play" : "pause", player.paused ? "播放" : "暂停");
-      play.title = `${player.paused ? "播放" : "暂停"}（空格）`;
-      const volumePercent = player.muted ? 0 : Math.round(currentShortVideoVolume() * 100);
-      setIconButton(mute, player.muted ? "volumeX" : "volume2", player.muted ? "取消静音" : "静音");
-      mute.title = `${player.muted ? "取消静音" : "静音"}（M）`;
+      const playing = player.shortVideoRecoveryPlaybackIntent?.() ?? !player.paused;
+      setIconButton(play, playing ? "pause" : "play", playing ? "暂停" : "播放");
+      play.title = `${playing ? "暂停" : "播放"}（空格）`;
+      const preview = shortVideoSoundPreviewAudio?.isConnected ? shortVideoSoundPreviewAudio : null;
+      const soundPending = player.dataset.shortVideoWatchGated === "1" || (player.paused && player.dataset.shortVideoWatchStarting);
+      const muted = preview ? preview.muted : soundPending ? Boolean(state.shortVideo.muted) : player.muted;
+      const volumePercent = muted ? 0 : Math.round((preview?.volume ?? currentShortVideoVolume()) * 100);
+      const muteLabel = preview ? (muted ? "取消原声试听静音" : "静音原声试听") : (muted ? "取消静音" : "静音");
+      setIconButton(mute, muted ? "volumeX" : "volume2", muteLabel);
+      mute.title = `${muteLabel}（M）`;
       volume.value = String(volumePercent);
       volume.style.setProperty("--short-video-volume", `${volumePercent}%`);
       volume.setAttribute("aria-label", `音量 ${volumePercent}%`);
       volumeReadout.textContent = `${volumePercent}%`;
       autoNext.shortVideoSync?.();
-      const clearScreenActive = Boolean(bar.closest(".short-video-browser")?.classList.contains("is-clear-screen"));
-      clearScreen.classList.toggle("active", clearScreenActive);
-      clearScreen.setAttribute("aria-pressed", String(clearScreenActive));
-      clearScreen.setAttribute("aria-checked", String(clearScreenActive));
-      clearScreen.setAttribute("aria-label", clearScreenActive ? "退出清屏" : "开启清屏");
       rate.textContent = playbackRateControlLabel();
       rate.setAttribute("aria-label", `播放速度 ${formatPlaybackRate(state.shortVideo?.playbackRate)}`);
       rate.title = `播放速度：${formatPlaybackRate(state.shortVideo?.playbackRate)}`;
@@ -4475,13 +4739,14 @@ export function createShortVideoPage(deps) {
       syncShortVideoDisplayModeControl(smartFill);
       pip.shortVideoSyncPictureInPicture();
       syncProgress(player);
-      player.closest(".short-video-stage")?.classList.toggle("is-paused", player.paused);
+      player.closest(".short-video-stage")?.classList.toggle("is-paused", !playing);
       syncActivePlaybackMode(player);
     };
 
     const progressLoop = createShortVideoProgressLoop({
       getPlayer: activePlayer, isConnected: () => bar.isConnected,
-      onProgress: (player) => syncProgress(player), intervalMs: 30
+      onProgress: (player) => syncProgress(player), intervalMs: 30,
+      onVideoFrame: (player, mediaTime) => { player.shortVideoPresentedTime = mediaTime; }
     });
     const stopProgressLoop = () => progressLoop.stop();
     const scheduleProgressLoop = () => progressLoop.sync();
@@ -4569,10 +4834,6 @@ export function createShortVideoPage(deps) {
       if (!volumeControl.contains(event.target)) setVolumePopoverOpen(false);
     };
     window.addEventListener("pointerdown", closeVolumeFromOutside, true);
-    clearScreen.addEventListener("click", () => {
-      toggleClearScreen();
-      sync(true);
-    });
     quality.addEventListener("click", () => {
       showBrowserToast(shortVideoPlaybackQualityDescription(state.shortVideo?.current));
     });
@@ -4587,13 +4848,14 @@ export function createShortVideoPage(deps) {
     full.addEventListener("click", () => toggleShortVideoFullscreen());
     const tools = document.createElement("div");
     tools.className = "short-video-control-tools";
-    tools.append(autoNext, clearScreen, quality, rate, settings, pip, volumeControl, smartFill, full);
+    tools.append(quality, rate, settings, pip, smartFill, autoNext, clearScreen, volumeControl, full);
     bar.append(play, time, progressWrap, controlSpacer, tools);
     bar.shortVideoSync = () => {
       sync();
       scheduleProgressLoop();
     };
     bar.shortVideoCancelSeek = () => seekController.cancel();
+    bar.shortVideoIsScrubbing = seekController.isScrubbing;
     bar.shortVideoDispose = () => {
       setVolumePopoverOpen(false);
       seekController.dispose({ restorePlayback: false });
@@ -4622,7 +4884,7 @@ export function createShortVideoPage(deps) {
     cancelShortVideoAutoNext();
     shortVideoNavigationState = null;
     shortVideoAdjacentRequestId += 1;
-    queuedAdjacentDirection = 0;
+    if (!options.preserveWheelGesture) queuedAdjacentDirection = 0;
   }
 
   function beginShortVideoNavigation(video, options = {}) {
@@ -4692,7 +4954,11 @@ export function createShortVideoPage(deps) {
   }
 
   async function openAdjacent(direction, options = {}) {
-    cancelShortVideoAutoNext();
+    const automatic = options.autoNext;
+    const canContinue = () => !automatic || (automatic.isCurrent() && String(state.shortVideo.nextId || "") === automatic.id);
+    if (automatic) {
+      if (wheelLocked || queuedAdjacentDirection || !canContinue()) return;
+    } else cancelShortVideoAutoNext();
     cancelShortVideoBrowseGestures();
     activePlayer()?.shortVideoCancelHoldSpeed?.();
     // Resolve a queued gesture against the destination's neighbors after the
@@ -4723,42 +4989,55 @@ export function createShortVideoPage(deps) {
     clearPendingPlayerClick();
     closeTransientPlayerControls();
     shortVideoLastNavigationAt = Date.now();
-    const cachedVideo = (direction < 0 ? state.shortVideo.prevVideo : state.shortVideo.nextVideo)
-      || cachedShortVideo(id);
-    const hasCachedAdjacent = cachedVideo?.id === id;
+    const adjacentVideo = automatic?.video || (direction < 0 ? state.shortVideo.prevVideo : state.shortVideo.nextVideo);
+    const cachedVideo = String(adjacentVideo?.id || "") === String(id) ? adjacentVideo : cachedShortVideo(id);
+    const hasCachedAdjacent = String(cachedVideo?.id || "") === String(id);
     const canPromoteVideoPanel = hasCachedAdjacent
       && !isGalleryPost(state.shortVideo.current)
       && !isGalleryPost(cachedVideo);
     const startingVideoId = String(state.shortVideo.current?.id || "");
     const startingStack = activeReelStack();
+    const stillOnStartingReel = () => state.activeView === "shortVideos"
+      && String(state.shortVideo?.current?.id || "") === startingVideoId && activeReelStack() === startingStack;
+    const targetPanel = () => {
+      const panel = startingStack?.querySelector(direction > 0 ? ".short-video-reel-panel.is-next" : ".short-video-reel-panel.is-prev");
+      return panel?.isConnected && String(panel.dataset.videoId || "") === String(id) ? panel : null;
+    };
+    const startingDrawer = els.workGrid?.querySelector?.(".short-video-author-panel");
+    const startedWithConcealedDrawer = startingDrawer && isShortVideoAuthorPanelConcealed(startingDrawer);
     flushActiveShortVideoWatch();
     wheelLocked = true;
     queuedAdjacentDirection = 0;
     wheelIgnoreUntil = Date.now() + 180;
+    let releaseGalleryTap;
+    let animated = false;
+    let completedSwitch = false;
     try {
+      releaseGalleryTap = startingStack?.querySelector(".short-video-reel-panel.is-current")
+        ?.querySelector(".short-video-gallery-player")?.shortVideoGallerySuspendTapForNavigation?.();
       // Preparing media starts with the gesture, but it must not hold the
       // navigation lock after the visible transition has finished. A cold
       // destination keeps its poster/loading state while the next gesture is
       // already available.
-      if (hasCachedAdjacent && isGalleryPost(cachedVideo)) prepareAdjacentGallery(direction).catch(() => {});
-      const animationPromise = animateActiveStack(direction, {
-        ...(options.motion || {}),
-        prewarmed: incomingPlayer?.dataset.shortVideoFrameReady === "1" && incomingPlayer.readyState >= 2
-      });
-      primeAdjacentSound(direction, cachedVideo).catch(() => false);
-      await animationPromise;
-      if (state.activeView !== "shortVideos"
-        || String(state.shortVideo?.current?.id || "") !== startingVideoId
-        || activeReelStack() !== startingStack || isDeletedShortVideo(id)) {
-        queuedAdjacentDirection = 0;
-        return;
+      if (targetPanel()) {
+        if (hasCachedAdjacent && isGalleryPost(cachedVideo)) prepareAdjacentGallery(direction).catch(() => {});
+        animated = true;
+        const animationPromise = animateActiveStack(direction, {
+          ...(options.motion || {}),
+          prewarmed: incomingPlayer?.dataset.shortVideoFrameReady === "1" && incomingPlayer.readyState >= 2
+        });
+        primeAdjacentSound(direction, cachedVideo).catch(() => false);
+        await animationPromise;
+      } else {
+        // Without a destination panel, keep the current work on-screen while detail loads.
+        snapStackBack();
       }
+      if (!stillOnStartingReel() || !canContinue() || isDeletedShortVideo(id)) return;
       // Detail hydration can replace an adjacent panel during the animation.
       // Recheck the target rather than promoting a different item's DOM under
       // the requested video's metadata.
-      const incomingPanel = startingStack?.querySelector(direction > 0 ? ".short-video-reel-panel.is-next" : ".short-video-reel-panel.is-prev");
-      const canPromotePanel = hasCachedAdjacent && incomingPanel?.isConnected
-        && String(incomingPanel.dataset.videoId || "") === String(id)
+      const incomingPanel = targetPanel();
+      const canPromotePanel = hasCachedAdjacent && incomingPanel
         && (!isGalleryPost(cachedVideo)
           || Boolean(incomingPanel.querySelector(".short-video-gallery-player")?.shortVideoGallerySetActive));
       const incomingReady = incomingPlayer?.dataset.shortVideoFrameReady === "1" && incomingPlayer.readyState >= 2;
@@ -4770,6 +5049,10 @@ export function createShortVideoPage(deps) {
           readyState: Number(incomingPlayer.readyState || 0)
         });
       }
+      if (canPromotePanel && startingDrawer?.isConnected
+        && (startedWithConcealedDrawer || isShortVideoAuthorPanelConcealed(startingDrawer))) {
+        closeAuthorPanel(startingDrawer, { animate: false, restorePlayback: false, restoreFocus: false, restoreFeed: false });
+      }
       if (canPromotePanel) {
         const rebasePromise = promoteAdjacentPanelDom(direction, cachedVideo);
         await promoteAdjacentMedia(cachedVideo, direction);
@@ -4777,9 +5060,14 @@ export function createShortVideoPage(deps) {
       } else if (hasCachedAdjacent) {
         await promoteAdjacentMedia(cachedVideo, direction, { renderCurrent: true });
       } else {
-        await openVideo(id, { renderLoading: false, preserveWheelGesture: true,
+        const opened = await openVideo(id, { renderLoading: false, preserveWheelGesture: true,
+          preserveClearScreen: true,
+          preservePlayerFocus: true,
           replaceRoute: Boolean(window.history?.state?.shortVideoFeedOrigin) });
+        if (!opened) return;
       }
+      if (state.activeView !== "shortVideos" || String(state.shortVideo?.current?.id || "") !== String(id)) return;
+      completedSwitch = true;
       markShortVideoPerformance("adjacent-switch-ready", {
         videoId: String(state.shortVideo.current?.id || id),
         direction: Number(direction || 0),
@@ -4789,10 +5077,14 @@ export function createShortVideoPage(deps) {
       });
       markShortVideoCacheState();
     } finally {
+      if (animated && !completedSwitch && stillOnStartingReel()) snapStackBack();
+      const manualTookOver = Boolean(automatic && !completedSwitch && queuedAdjacentDirection && stillOnStartingReel());
       wheelIgnoreUntil = Date.now();
       wheelLocked = false;
+      if (!completedSwitch && !manualTookOver) queuedAdjacentDirection = 0;
+      releaseGalleryTap?.();
       scheduleWheelGestureRelease();
-      flushQueuedAdjacent();
+      if (completedSwitch || manualTookOver) flushQueuedAdjacent();
     }
   }
 
@@ -4807,7 +5099,7 @@ export function createShortVideoPage(deps) {
     const direction = queuedAdjacentDirection;
     if (wheelLocked) return;
     if (!direction || state.activeView !== "shortVideos" || !state.shortVideo?.current) return;
-    if (els.workGrid?.querySelector?.(".short-video-more-overlay, .short-video-search-overlay, .short-video-author-panel, .short-video-share-panel")) {
+    if (hasShortVideoBrowseOverlay()) {
       queuedAdjacentDirection = 0;
       return;
     }
@@ -4831,12 +5123,16 @@ export function createShortVideoPage(deps) {
     player.muted = true;
     player.volume = currentShortVideoVolume();
     player.playbackRate = normalizePlaybackRate(state.shortVideo.playbackRate);
+    if (player.dataset.shortVideoRetainedWatchFrame === "1" && player.readyState >= 2 && !player.seeking) return true;
+    const forceReload = Boolean(player.error || player.dataset.shortVideoDecoderReleased === "1"
+      || !(player.currentSrc || player.getAttribute("src")));
+    if (shortVideoWatchWrites.has(String(video.id)) && holdShortVideoWatchPresentation(player, video)) {
+      player.preload = "auto";
+      ensureShortVideoPlayerSource(player, video, { forceReload, reason: "adjacent-resume" });
+      return player.readyState >= 2;
+    }
     const ready = await warmAdjacentVideoPlayer(player, video, {
-      forceReload: Boolean(
-        player.error
-        || player.dataset.shortVideoDecoderReleased === "1"
-        || !(player.currentSrc || player.getAttribute("src"))
-      ),
+      forceReload,
       pauseAfter: false,
       timeout: SHORT_VIDEO_SWITCH_PRIME_TIMEOUT_MS
     });
@@ -4934,6 +5230,7 @@ export function createShortVideoPage(deps) {
       if (warmStarted) return;
       warmStarted = true;
       cancel();
+      if (player.dataset.shortVideoWatchGated === "1") return;
       if (player.readyState >= 2 && player.dataset.shortVideoFrameReady === "1" && !player.error) return;
       const warmStartedAt = Date.now();
       markShortVideoPerformance("adjacent-warm-start", {
@@ -4981,6 +5278,7 @@ export function createShortVideoPage(deps) {
     // events or a later visible warmup can reuse the same element.
     player.dataset.shortVideoWarmScheduleToken = String(++shortVideoAdjacentWarmScheduleId);
     player.shortVideoCancelPictureInPicture?.();
+    player.shortVideoClearWatchStart?.();
     player.shortVideoCancelWatchResume?.();
     player.shortVideoCancelHoldSpeed?.();
     player.shortVideoCancelPlaybackRecovery?.();
@@ -5012,6 +5310,9 @@ export function createShortVideoPage(deps) {
       return false;
     }
     if (source) player.dataset.streamUrl = source;
+    if (player.dataset.shortVideoRetainedWatchFrame === "1") player.dataset.shortVideoWatchGated = "1";
+    delete player.dataset.shortVideoRetainedWatchFrame;
+    delete player.shortVideoPresentedTime;
     player.muted = true;
     player.pause?.();
     player.preload = "none";
@@ -5038,6 +5339,13 @@ export function createShortVideoPage(deps) {
     const incoming = stack.querySelector(direction > 0 ? ".short-video-reel-panel.is-next" : ".short-video-reel-panel.is-prev");
     const outgoing = stack.querySelector(".short-video-reel-panel.is-current");
     if (!incoming || !outgoing) return;
+    const stage = incoming.querySelector(".short-video-stage");
+    const previousPlayer = outgoing.querySelector(".short-video-player:not(.short-video-gallery-audio)");
+    const retainWatchFrame = previousPlayer?.shortVideoWatchCanPersist?.() && !previousPlayer.seeking
+      && (typeof previousPlayer.requestVideoFrameCallback !== "function"
+        || Math.abs(previousPlayer.shortVideoPresentedTime - previousPlayer.currentTime) < .12)
+      && previousPlayer.currentTime >= 1.5 && previousPlayer.duration - previousPlayer.currentTime >= 1.5;
+    if (retainWatchFrame) previousPlayer.shortVideoFlushWatch?.({ force: true });
 
     stack.classList.add("is-rebasing");
     stack.style.transition = "none";
@@ -5048,6 +5356,8 @@ export function createShortVideoPage(deps) {
     setReelPanelInteractionState(incoming, true);
     outgoing.classList.remove("is-current");
     outgoing.classList.add(direction > 0 ? "is-prev" : "is-next", "is-ghost-panel");
+    // Hand off focus before inert drops it. Viewer controls outside the reel retain focus.
+    if (outgoing.contains(document.activeElement)) stage?.focus({ preventScroll: true });
     setReelPanelInteractionState(outgoing, false);
     stack.querySelectorAll(".short-video-reel-panel.is-ghost-panel").forEach((panel) => {
       if (panel !== outgoing) disposeReelPanel(panel);
@@ -5067,8 +5377,8 @@ export function createShortVideoPage(deps) {
     // The adjacent player may already be running muted for first-frame warmup,
     // so unmuting it first would briefly leave two audible players alive.
     outgoing.querySelector(".short-video-gallery-player")?.shortVideoGallerySetActive?.(false);
-    const previousPlayer = outgoing.querySelector(".short-video-player:not(.short-video-gallery-audio)");
     if (previousPlayer) {
+      previousPlayer.shortVideoClearWatchStart?.();
       previousPlayer.shortVideoCancelWatchResume?.();
       previousPlayer.shortVideoCancelHoldSpeed?.();
       previousPlayer.shortVideoCancelPlaybackRecovery?.();
@@ -5079,12 +5389,16 @@ export function createShortVideoPage(deps) {
       previousPlayer.dataset.shortVideoPlayed = "1";
       previousPlayer.muted = true;
       previousPlayer.pause?.();
-      try {
-        previousPlayer.currentTime = 0;
-      } catch {}
+      if (retainWatchFrame) previousPlayer.dataset.shortVideoRetainedWatchFrame = "1";
+      else {
+        delete previousPlayer.dataset.shortVideoRetainedWatchFrame;
+        if (shortVideoWatchWrites.has(String(previousPlayer.dataset.videoId || ""))) {
+          holdShortVideoWatchPresentation(previousPlayer, state.shortVideo.current);
+        }
+        try { previousPlayer.currentTime = 0; } catch {}
+      }
     }
     const player = incoming.querySelector(".short-video-player:not(.short-video-gallery-audio)");
-    const stage = incoming.querySelector(".short-video-stage");
     if (player && stage) {
       // Promotion invalidates every timer scheduled for the old ghost role.
       // Restore the source before changing slot/play state in case a timer
@@ -5106,14 +5420,21 @@ export function createShortVideoPage(deps) {
         ),
         reason: "adjacent-promotion"
       });
+      // Only a work already watched in this page opts back into resume. A
+      // fresh wheel destination still starts at its prewarmed beginning.
+      const resumeWatch = shortVideoWatchWrites.has(String(video?.id || ""));
+      if (resumeWatch) player.shortVideoDisposeWatchResume?.();
       player.muted = Boolean(state.shortVideo.muted);
+      if (resumeWatch) holdShortVideoWatchPresentation(player, video);
       player.volume = currentShortVideoVolume();
       if (player.dataset.primaryControlsBound !== "1") {
-        attachPrimaryPlayerControls(stage, player, () => incoming.querySelector(".short-video-rail"), video, { resume: false });
+        attachPrimaryPlayerControls(stage, player, () => incoming.querySelector(".short-video-rail"), video, { resume: resumeWatch });
+      } else if (resumeWatch) {
+        bindShortVideoWatchTracking(stage, player, video);
       }
       // A ghost may already be playing muted. Calling play() again does not
       // emit a new play event, so explicitly restore the visible intent.
-      player.shortVideoSetPlaybackIntent?.(true);
+      player.shortVideoSetPlaybackIntent?.(true, { preserveWatchResume: resumeWatch });
       const likeButton = incoming.querySelector(".short-video-rail-button.is-like");
       if (likeButton && !likeButton.dataset.boundPrimaryLike) {
         likeButton.dataset.boundPrimaryLike = "1";
@@ -5122,15 +5443,17 @@ export function createShortVideoPage(deps) {
           showHeartBurst(stage, event);
         });
       }
-      const playbackOwner = captureShortVideoPlaybackOwner(player, { videoId: String(video?.id || ""), navigation: false });
-      player.play?.().catch((error) => {
-        if (!ownsShortVideoPlaybackOwner(playbackOwner) || error?.name !== "NotAllowedError") return;
-        if (!state.shortVideo.muted) {
-          markPlayerSoundBlocked(stage);
-          player.muted = true;
-          player.play?.().catch(() => {});
-        }
-      });
+      if (player.dataset.shortVideoWatchGated !== "1") {
+        const playbackOwner = captureShortVideoPlaybackOwner(player, { videoId: String(video?.id || ""), navigation: false });
+        player.play?.().catch((error) => {
+          if (!ownsShortVideoPlaybackOwner(playbackOwner) || error?.name !== "NotAllowedError") return;
+          if (!state.shortVideo.muted) {
+            markPlayerSoundBlocked(stage);
+            player.muted = true;
+            player.play?.().catch(() => {});
+          }
+        });
+      }
       markShortVideoPerformance("video-player-promoted", {
         videoId: String(video?.id || player.dataset.videoId || ""),
         direction: Number(direction || 0),
@@ -5163,19 +5486,24 @@ export function createShortVideoPage(deps) {
       || (previousCurrent?.id === state.shortVideo.nextId ? previousCurrent : null);
     const owner = beginShortVideoNavigation(video, { prevKnown, nextKnown });
     replaceRoute({ view: "shortVideos", shortVideoId: video.id });
+    if (!options.renderCurrent && !isGalleryPost(video)) activePlayer()?.shortVideoUpdateWatchMetadata?.(video);
     if (!options.renderCurrent && (isGalleryPost(previousCurrent) || isGalleryPost(video))) {
       const previousBar = els.workGrid?.querySelector(".short-video-control-bar");
+      if (previousBar?.contains(document.activeElement)) {
+        els.workGrid.querySelector(".short-video-reel-panel.is-current > .short-video-stage")?.focus({ preventScroll: true });
+      }
       previousBar?.shortVideoDispose?.();
       previousBar?.replaceWith(isGalleryPost(video) ? renderGalleryControlBar(video) : renderControlBar());
     }
     if (!options.renderCurrent) {
       syncShortVideoModalPlayback();
       activeGalleryPlayer()?.shortVideoGallerySetActive?.(true);
+      els.workGrid?.querySelector?.(".short-video-browser")?.shortVideoRevealControls?.();
     }
     syncActiveControlBar();
     if (options.renderCurrent) {
       renderStats();
-      renderView();
+      renderView({ preserveClearScreen: true, preservePlayerFocus: true });
       resumeActiveSound();
     } else {
       refreshAdjacentPanelsDom();
@@ -5447,6 +5775,8 @@ export function createShortVideoPage(deps) {
     cancelShortVideoPanelLoading();
     const browser = panel.closest?.(".short-video-browser");
     const returnFocus = panel._shortVideoReturnFocus;
+    const playbackPanel = panel.getAttribute?.("aria-modal") === "false"
+      ? browser?.querySelector?.(".short-video-reel-panel.is-current") : null;
     const closeOptions = { ...options };
     panel.dataset.closing = "1";
     disposeAuthorPanelResources(panel, { restorePlayback: options.restorePlayback !== false, releaseModal: false });
@@ -5477,7 +5807,14 @@ export function createShortVideoPage(deps) {
       if (fallbackFocus?.isConnected) {
         fallbackFocus.focus?.({ preventScroll: true });
       }
-      if (canRestore && closeOptions.restoreFeed !== false) restoreAuthorPanelFeed().catch(showError);
+      if (canRestore && closeOptions.restoreFeed !== false) {
+        const canResumeAutoNext = closeOptions.restorePlayback !== false && playbackPanel?.isConnected
+          && playbackPanel === browser.querySelector(".short-video-reel-panel.is-current")
+          && !browser.querySelector(".short-video-author-panel") && !wheelLocked && !queuedAdjacentDirection;
+        // Restoration can synchronously rebind the neighbors to the original feed.
+        restoreAuthorPanelFeed().catch(showError);
+        if (canResumeAutoNext) resumeShortVideoAutoNextAfterOverlay();
+      }
     };
     panel._shortVideoCancelAuthorClose = cancelClose;
     panel._shortVideoFinishAuthorClose = finish;
@@ -5661,6 +5998,8 @@ export function createShortVideoPage(deps) {
     const returnFeed = authorPanelReturnFeed;
     authorPanelReturnFeed = null;
     if (!returnFeed) return;
+    const currentFeed = shortVideoFeedSnapshot();
+    if (Object.keys(currentFeed).every(key => currentFeed[key] === returnFeed[key])) return;
     applyShortVideoFeedSnapshot(returnFeed);
     const currentId = state.shortVideo?.current?.id || "";
     if (!currentId) {
@@ -5831,22 +6170,42 @@ export function createShortVideoPage(deps) {
       bar.shortVideoDispose?.();
       bar.replaceWith(galleryPost ? renderGalleryControlBar(state.shortVideo.current) : renderControlBar());
     }
+    const startPlayer = Boolean(player && options.startPlayer === player);
+    let clearWatchStart;
+    if (startPlayer) {
+      player.shortVideoClearWatchStart?.();
+      player.dataset.shortVideoWatchStarting = options.showRestoredFrame ? "frame" : "play";
+      clearWatchStart = () => {
+        if (player.shortVideoClearWatchStart !== clearWatchStart) return;
+        delete player.dataset.shortVideoWatchStarting;
+        delete player.shortVideoClearWatchStart;
+      };
+      player.shortVideoClearWatchStart = clearWatchStart;
+    }
     syncActiveControlBar();
-    if (state.shortVideo.muted) return;
-    if (options.navigationOwner && options.navigationOwner !== shortVideoNavigationState) return;
-    const owner = captureShortVideoPlaybackOwner(gallery ? activePlayer() : player);
-    const ownsPlayback = () => !state.shortVideo.muted && ownsShortVideoPlaybackOwner(owner);
+    if (!startPlayer && state.shortVideo.muted) return;
+    if (options.navigationOwner && options.navigationOwner !== shortVideoNavigationState) {
+      clearWatchStart?.();
+      return;
+    }
+    const owner = captureShortVideoPlaybackOwner(gallery ? activePlayer() : player, { soundIntent: !startPlayer });
+    const ownsPlayback = () => (startPlayer || !state.shortVideo.muted) && ownsShortVideoPlaybackOwner(owner);
     window.requestAnimationFrame(() => {
+      if (clearWatchStart) window.requestAnimationFrame(clearWatchStart);
       if (!ownsPlayback()) return;
       if (gallery) {
         gallery.shortVideoGalleryPlaySound?.();
         return;
       }
-      player.muted = false;
+      if (player.dataset.shortVideoWatchGated === "1") return;
+      if (!startPlayer && player.dataset.shortVideoWatchStarting) return;
+      if (startPlayer && player.shortVideoClearWatchStart !== clearWatchStart) return;
+      const muted = Boolean(state.shortVideo.muted);
+      player.muted = muted;
       player.volume = currentShortVideoVolume();
       player.play?.().catch((error) => {
-        if (!ownsPlayback() || error?.name !== "NotAllowedError") return;
-        markPlayerSoundBlocked(player.closest(".short-video-stage"));
+        if (!ownsPlayback() || muted || error?.name !== "NotAllowedError") return;
+        if (!state.shortVideo.muted) markPlayerSoundBlocked(player.closest(".short-video-stage"));
         player.muted = true;
         player.play?.().catch(() => {});
       });
@@ -5914,13 +6273,13 @@ export function createShortVideoPage(deps) {
     clearPendingPlayerClick();
     const gallery = isGalleryPost(state.shortVideo?.current) ? activeGalleryPlayer() : null;
     const player = activePlayer();
-    const wasPlaying = Boolean(player && !player.paused && !player.ended);
+    const wasPlaying = player?.shortVideoRecoveryPlaybackIntent?.() ?? Boolean(player && !player.paused && !player.ended);
     if (gallery) gallery.shortVideoGalleryPause?.(audio);
-    else player?.shortVideoSetPlaybackIntent?.(false);
+    else player?.shortVideoSetPlaybackIntent?.(false, { preserveRecoveryPosition: true, preserveScheduledRecovery: wasPlaying });
     player?.pause?.();
     audio.volume = currentShortVideoVolume();
-    audio.muted = false;
     const owner = captureShortVideoPlaybackOwner(player, { allowPaused: true, soundIntent: false, galleryOnly: Boolean(gallery) });
+    syncActiveControlBar();
     let released = false;
     return (options = {}) => {
       if (released) return;
@@ -5932,12 +6291,14 @@ export function createShortVideoPage(deps) {
         if (!shouldRestore) currentGallery.shortVideoGalleryPause?.("user");
         currentGallery.shortVideoGalleryResume?.(audio);
       }
+      syncActiveControlBar();
       if (!shouldRestore || !wasPlaying) return;
       if (currentGallery) {
         currentGallery.shortVideoGalleryPlaySound?.();
         return;
       }
-      player.shortVideoSetPlaybackIntent?.(true);
+      const waiting = player.shortVideoSetPlaybackIntent?.(true, { preserveRecoveryPosition: true });
+      if (waiting) return;
       const resumeOwner = captureShortVideoPlaybackOwner(player);
       player.play?.().catch((error) => {
         if (!ownsShortVideoPlaybackOwner(resumeOwner) || error?.name !== "NotAllowedError") return;
@@ -6047,7 +6408,7 @@ export function createShortVideoPage(deps) {
     cancelShortVideoPanelLoading();
     const browser = overlay.closest?.(".short-video-browser");
     const returnFocus = overlay._shortVideoReturnFocus;
-    restoreShortVideoTransientModalIsolation(overlay);
+    restoreShortVideoTransientModalIsolation(overlay, { resumeAutoNext: overlay.isConnected && options.restoreFocus !== false });
     overlay.remove();
     browser?.classList.remove("is-search-open");
     if (options.restoreFocus === false) return;
@@ -6055,9 +6416,15 @@ export function createShortVideoPage(deps) {
   }
 
   function hasShortVideoBrowseOverlay() {
-    return Boolean(els.workGrid?.querySelector?.(
-      ".short-video-search-overlay, .short-video-author-panel, .short-video-more-overlay, .short-video-share-panel"
-    ) || document.querySelector?.(".short-video-collection-picker"));
+    if (els.workGrid?.querySelector?.(".short-video-search-overlay, .short-video-more-overlay, .short-video-share-panel")
+      || document.querySelector?.(".short-video-collection-picker")) return true;
+    const panel = els.workGrid?.querySelector?.(".short-video-author-panel");
+    return Boolean(panel && !isShortVideoAuthorPanelConcealed(panel));
+  }
+
+  function isShortVideoAuthorPanelConcealed(panel) {
+    return panel?.getAttribute?.("aria-modal") === "false"
+      && Boolean(panel.parentElement?.matches?.(".short-video-browser.is-clear-screen"));
   }
 
   function captureShortVideoBrowseGesture() {
@@ -6129,6 +6496,7 @@ export function createShortVideoPage(deps) {
   }
 
   function cancelShortVideoBrowseGestures() {
+    els.workGrid?.querySelector?.(".short-video-browser")?.shortVideoCancelTapReveal?.();
     shortVideoWheelController?.cancelVisual();
     const owners = new Set([touchGestureOwner, pointerGestureOwner, reelDragOwner]);
     endShortVideoTouchSession();
@@ -6426,6 +6794,7 @@ export function createShortVideoPage(deps) {
       if (state.activeView !== "shortVideos" || !state.shortVideo?.current) return;
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229
         || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (document.querySelector?.(".short-video-collection-picker")) return;
       if (event.key === "Escape") {
         cancelShortVideoPanelLoading();
         if (shortVideoFullscreenController?.isPending()) cancelShortVideoFullscreen();
@@ -6479,6 +6848,10 @@ export function createShortVideoPage(deps) {
         toggleActivePlayer();
       } else if (event.key?.toLowerCase?.() === "m") {
         event.preventDefault();
+        if (isGalleryPost(state.shortVideo.current)) {
+          els.workGrid?.querySelector?.(".short-video-control-bar.is-gallery")?.shortVideoToggleGallerySound?.(true).catch(showError);
+          return;
+        }
         toggleActiveMute().then((soundOn) => {
           if (soundOn == null) return;
           showBrowserToast(soundOn ? "声音已开启" : "已静音");
@@ -6652,10 +7025,13 @@ export function createShortVideoPage(deps) {
     const requestedDelta = Number(deltaSeconds || 0);
     const target = Math.max(0, Math.min(duration, current + requestedDelta));
     const actualDelta = target - current;
+    const start = player.paused && (player.dataset.shortVideoWatchGated === "1" || player.dataset.shortVideoWatchStarting)
+      && player.shortVideoRecoveryPlaybackIntent?.();
     player.shortVideoCancelWatchResume?.();
     cancelShortVideoAutoNext();
-    player.currentTime = target;
-    player.shortVideoFlushWatch?.({ force: true });
+    try { player.currentTime = target; } catch { return false; }
+    player.shortVideoCommitWatchSeek?.(target);
+    if (start) resumeActiveSound({ startPlayer: player });
     syncActiveControlBar();
     showKeyboardSeekFeedback(player.closest(".short-video-stage"), requestedDelta, actualDelta, target, duration);
     return true;
@@ -6691,9 +7067,11 @@ export function createShortVideoPage(deps) {
     }
     const player = activePlayer();
     if (!player) return;
-    player.shortVideoSetPlaybackIntent?.(player.paused);
-    if (player.paused) player.play().catch(() => {}).finally(syncActiveControlBar);
-    else {
+    const shouldPlay = !(player.shortVideoRecoveryPlaybackIntent?.() ?? !player.paused);
+    const waiting = player.shortVideoSetPlaybackIntent?.(shouldPlay, { preserveRecoveryPosition: true });
+    if (shouldPlay) {
+      if (!waiting) player.play().catch(() => {}).finally(syncActiveControlBar);
+    } else {
       player.pause();
       syncActiveControlBar();
     }
@@ -6721,7 +7099,7 @@ export function createShortVideoPage(deps) {
       writeVolumePreference(volume);
       writeMutedPreference(false);
       player.volume = volume;
-      player.muted = false;
+      player.muted = player.dataset.shortVideoWatchGated === "1";
       if (wasPlaying) player.play?.().catch(() => {});
     }
     if (shortVideoSoundPreviewAudio?.isConnected) {
@@ -6741,13 +7119,19 @@ export function createShortVideoPage(deps) {
       writeMutedPreference(preview.muted);
       if (player) {
         player.dataset.shortVideoSoundIntentGeneration = String(Number(player.dataset.shortVideoSoundIntentGeneration || 0) + 1);
-        player.muted = preview.muted;
+        player.muted = preview.muted || player.dataset.shortVideoWatchGated === "1";
       }
       syncActiveControlBar();
       return !preview.muted;
     }
     if (!player) return false;
     player.dataset.shortVideoSoundIntentGeneration = String(Number(player.dataset.shortVideoSoundIntentGeneration || 0) + 1);
+    if (player.dataset.shortVideoWatchGated === "1" || (player.paused && player.dataset.shortVideoWatchStarting)) {
+      state.shortVideo.muted = !state.shortVideo.muted;
+      writeMutedPreference(state.shortVideo.muted);
+      syncActiveControlBar();
+      return !state.shortVideo.muted;
+    }
     const stage = player.closest(".short-video-stage");
     const wasPlaying = !player.paused && !player.ended;
     player.muted = !player.muted;
@@ -6783,41 +7167,50 @@ export function createShortVideoPage(deps) {
     return !player.muted;
   }
 
-  function toggleClearScreen() {
+  function toggleClearScreen({ returnFocus = document.activeElement } = {}) {
     const browser = els.workGrid?.querySelector?.(".short-video-browser");
     if (!browser) return;
+    browser.shortVideoCancelTapReveal?.();
+    if (revealShortVideoClearScreen(browser, { restoreFocus: true })) return;
+    browser.shortVideoClearScreenReturnFocus = browser.contains(returnFocus) ? returnFocus : null;
+    stopShortVideoSoundPreview();
     closeTransientPlayerControls();
-    const cleared = browser.classList.toggle("is-clear-screen");
-    delete browser.dataset.shortVideoClearScreenRevealAt;
+    browser.querySelector(".short-video-reel-panel.is-current > .short-video-stage")?.focus?.({ preventScroll: true });
+    browser.classList.add("is-clear-screen");
+    delete browser.shortVideoClearScreenReveal;
     syncActiveControlBar();
-    if (cleared) {
-      const touchPrimary = window.matchMedia?.("(pointer: coarse)")?.matches
-        || window.matchMedia?.("(max-width: 680px)")?.matches;
-      showBrowserToast(touchPrimary ? "轻触画面恢复操作界面" : "按 J 或 Esc 恢复操作界面");
-      return;
+    if (state.shortVideo.autoNext && isShortVideoAuthorPanelConcealed(browser.querySelector(".short-video-author-panel"))) {
+      resumeShortVideoAutoNextAfterOverlay();
     }
-    browser.shortVideoRevealControls?.(1900);
-    showBrowserToast("已恢复操作界面");
+    const touchPrimary = window.matchMedia?.("(pointer: coarse)")?.matches
+      || window.matchMedia?.("(max-width: 680px)")?.matches;
+    showBrowserToast(touchPrimary ? "轻触画面恢复操作界面" : "点击画面或按 J 恢复操作界面");
   }
 
-  function revealShortVideoClearScreen(target) {
+  function revealShortVideoClearScreen(target, { restoreFocus = false } = {}) {
     const browser = target?.closest?.(".short-video-browser");
     if (!browser?.classList.contains("is-clear-screen")) return false;
     browser.classList.remove("is-clear-screen");
-    browser.dataset.shortVideoClearScreenRevealAt = String(Date.now());
+    delete browser.shortVideoClearScreenReveal;
     browser.shortVideoRevealControls?.(1900);
     syncActiveControlBar();
+    const returnFocus = browser.shortVideoClearScreenReturnFocus;
+    delete browser.shortVideoClearScreenReturnFocus;
+    if (restoreFocus && returnFocus?.isConnected && browser.contains(returnFocus) && !returnFocus.closest("[inert]")) {
+      returnFocus.focus?.({ preventScroll: true });
+    }
     showBrowserToast("已恢复操作界面");
     return true;
   }
 
-  function wasClearScreenJustRevealed(target) {
-    const browser = target?.closest?.(".short-video-browser");
-    const revealedAt = Number(browser?.dataset?.shortVideoClearScreenRevealAt || 0);
-    if (!revealedAt) return false;
-    if (Date.now() - revealedAt <= SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS + 120) return true;
-    delete browser.dataset.shortVideoClearScreenRevealAt;
-    return false;
+  function wasClearScreenJustRevealed(browser, panel, event) {
+    const wake = browser?.shortVideoClearScreenReveal;
+    if (!wake) return false;
+    const elapsed = event.timeStamp - wake.timeStamp;
+    const paired = wake.panel === panel && event.detail === 2 && elapsed >= 0 && elapsed <= SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS + 120
+      && Math.hypot(event.clientX - wake.x, event.clientY - wake.y) <= 8;
+    if (!paired || event.type === "dblclick") delete browser.shortVideoClearScreenReveal;
+    return paired;
   }
 
   function closeOrRevealBrowser() {
@@ -6827,22 +7220,17 @@ export function createShortVideoPage(deps) {
       closePlaybackSettings(playbackSettings);
       return;
     }
+    if (revealShortVideoClearScreen(browser, { restoreFocus: true })) return;
     const authorPanel = browser?.querySelector?.(".short-video-author-panel");
     if (authorPanel) {
       closeAuthorPanel(authorPanel);
-      return;
-    }
-    if (browser?.classList.contains("is-clear-screen")) {
-      browser.classList.remove("is-clear-screen");
-      browser.shortVideoRevealControls?.(1900);
-      showBrowserToast("已恢复操作界面");
       return;
     }
     showHome();
   }
 
   function isShortVideoOverlayTarget(target) {
-    return Boolean(target?.closest?.(".short-video-search-overlay, .short-video-author-sheet, .short-video-share-panel, .short-video-more-overlay"));
+    return Boolean(target?.closest?.(".short-video-search-overlay, .short-video-author-sheet, .short-video-share-panel, .short-video-more-overlay, .short-video-collection-picker"));
   }
 
   function showHeartBurst(stage, event) {
@@ -7030,9 +7418,7 @@ export function createShortVideoPage(deps) {
     const stack = activeReelStack();
     if (!stack) return;
     clearBoundaryPulse(stack);
-    window.clearTimeout(reelBoundaryResetTimer);
-    reelBoundaryResetTimer = 0;
-    stack.classList.remove("is-boundary-rebounding");
+    clearReelRebound?.();
     stack.classList.toggle("is-boundary-start", !hasTarget && deltaY > 0);
     stack.classList.toggle("is-boundary-end", !hasTarget && deltaY < 0);
     const distance = Math.abs(deltaY);
@@ -7088,10 +7474,16 @@ export function createShortVideoPage(deps) {
     shortVideoWheelController = createShortVideoWheelController({
       captureOwner: captureShortVideoBrowseGesture, ownsOwner: ownsShortVideoBrowseGesture,
       clearOwner: clearShortVideoBrowseGesture,
-      hasPointerSession: () => Boolean(touchGestureOwner || pointerGestureOwner),
+      hasPointerSession: () => Boolean(touchGestureOwner || pointerGestureOwner
+        || els.workGrid?.querySelector?.(".short-video-control-bar")?.shortVideoIsScrubbing?.()),
       getScope: shortVideoNavigationScope, isLocked: () => wheelLocked, getIgnoreUntil: () => wheelIgnoreUntil,
       pageHeight: () => window.innerHeight || 720,
+      pageWidth: () => window.innerWidth || 1280,
       distance: SHORT_VIDEO_WHEEL_DISTANCE, idleMs: WHEEL_GESTURE_IDLE_MS, newGestureGapMs: WHEEL_NEW_GESTURE_GAP_MS,
+      canStepGallery: (owner, event) => Number(owner.gallery?.dataset?.galleryCount) > 1 && owner.gallery.contains(event.target),
+      onStepGallery: (direction, owner) => {
+        if (ownsShortVideoBrowseGesture(owner)) stepActiveGallery(direction);
+      },
       onDrag: (owner, delta) => {
         if (!ownsShortVideoBrowseGesture(owner)) return;
         owner.stack.classList.add("is-dragging");
@@ -7101,7 +7493,11 @@ export function createShortVideoPage(deps) {
       onFlushDrag: (owner) => { if (ownsShortVideoBrowseGesture(owner)) flushReelDragDelta(); },
       onSnap: (owner) => { if (ownsShortVideoBrowseGesture(owner)) snapStackBack(); },
       onNavigate: (direction, motion) => openAdjacent(direction, { motion }),
-      queueDirection: (direction, owner) => { if (ownsShortVideoBrowseGesture(owner)) queuedAdjacentDirection = direction; },
+      queueDirection: (direction, owner) => {
+        if (!ownsShortVideoBrowseGesture(owner)) return;
+        cancelShortVideoAutoNext();
+        queuedAdjacentDirection = direction;
+      },
       onError: showError
     });
     return shortVideoWheelController;
@@ -7143,19 +7539,31 @@ export function createShortVideoPage(deps) {
     cancelReelDragDelta();
     const stack = activeReelStack();
     if (!stack) return;
+    const displaced = Math.abs(parseFloat(stack.style.getPropertyValue("--short-video-drag-y"))) > 0
+      || stack.classList.contains("is-snap-next") || stack.classList.contains("is-snap-prev");
+    if (!displaced && (stack.classList.contains("is-rebounding") || stack.classList.contains("is-boundary-rebounding"))) return;
     clearBoundaryPulse(stack);
-    window.clearTimeout(reelBoundaryResetTimer);
-    reelBoundaryResetTimer = 0;
+    clearReelRebound?.();
     const boundaryRebound = stack.classList.contains("is-boundary-start") || stack.classList.contains("is-boundary-end");
     stack.classList.remove("is-dragging", "is-snap-next", "is-snap-prev", "is-rebasing", "is-boundary-start", "is-boundary-end");
-    stack.classList.toggle("is-boundary-rebounding", boundaryRebound);
-    stack.style.setProperty("--short-video-drag-y", "0px");
-    if (boundaryRebound) {
-      reelBoundaryResetTimer = window.setTimeout(() => {
-        reelBoundaryResetTimer = 0;
-        stack.classList.remove("is-boundary-rebounding");
-      }, 360);
+    if (displaced && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+      const mode = boundaryRebound ? "is-boundary-rebounding" : "is-rebounding";
+      const finish = () => {
+        if (clearReelRebound !== finish) return;
+        clearReelRebound = null;
+        window.clearTimeout(timeout);
+        stack.removeEventListener("transitionend", handleTransitionEnd);
+        stack.classList.remove(mode);
+      };
+      const handleTransitionEnd = (event) => {
+        if (event.target === stack && event.propertyName === "transform") finish();
+      };
+      const timeout = window.setTimeout(finish, boundaryRebound ? 360 : 260);
+      clearReelRebound = finish;
+      stack.classList.add(mode);
+      stack.addEventListener("transitionend", handleTransitionEnd);
     }
+    stack.style.setProperty("--short-video-drag-y", "0px");
   }
 
   function clearBoundaryPulse(stack = activeReelStack()) {
@@ -7171,11 +7579,11 @@ export function createShortVideoPage(deps) {
     const stack = activeReelStack();
     if (!stack) return;
     clearBoundaryPulse(stack);
-    window.clearTimeout(reelBoundaryResetTimer);
-    reelBoundaryResetTimer = 0;
-    stack.classList.remove("is-dragging", "is-snap-next", "is-snap-prev", "is-rebasing", "is-boundary-start", "is-boundary-end", "is-boundary-rebounding");
+    clearReelRebound?.();
+    stack.classList.remove("is-dragging", "is-snap-next", "is-snap-prev", "is-rebasing", "is-boundary-start", "is-boundary-end");
     stack.style.setProperty("--short-video-drag-y", "0px");
     if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+    focusReelStageFromGalleryTimeline(stack);
     reelBoundaryPulseRaf = window.requestAnimationFrame(() => {
       reelBoundaryPulseRaf = 0;
       const className = direction < 0 ? "is-boundary-pulse-start" : "is-boundary-pulse-end";
@@ -7205,14 +7613,22 @@ export function createShortVideoPage(deps) {
     ));
   }
 
+  function focusReelStageFromGalleryTimeline(stack) {
+    const panel = stack.querySelector(".short-video-reel-panel.is-current");
+    if (panel?.querySelector(".short-video-gallery-progress")?.contains(document.activeElement)) {
+      // The gallery timeline becomes hidden while the reel moves.
+      panel.querySelector(".short-video-stage")?.focus({ preventScroll: true });
+    }
+  }
+
   function animateActiveStack(direction, motion = {}) {
     const stack = activeReelStack();
     if (!stack) return Promise.resolve();
+    focusReelStageFromGalleryTimeline(stack);
     const duration = resolveSwitchAnimationDuration(motion);
     clearBoundaryPulse(stack);
-    window.clearTimeout(reelBoundaryResetTimer);
-    reelBoundaryResetTimer = 0;
-    stack.classList.remove("is-dragging", "is-snap-next", "is-snap-prev", "is-boundary-start", "is-boundary-end", "is-boundary-rebounding");
+    clearReelRebound?.();
+    stack.classList.remove("is-dragging", "is-snap-next", "is-snap-prev", "is-boundary-start", "is-boundary-end");
     if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
       stack.classList.add(direction > 0 ? "is-snap-next" : "is-snap-prev");
       stack.style.setProperty("--short-video-drag-y", "0px");
@@ -7290,20 +7706,42 @@ export function createShortVideoPage(deps) {
     });
   }
 
-  function isolateShortVideoTransientModal(overlay) {
+  function mountShortVideoPlayerCollectionPicker(overlay) {
+    isolateShortVideoTransientModal(overlay, { pauseGallerySound: true });
+    return ({ restorePlayback } = {}) => {
+      restoreShortVideoTransientModalIsolation(overlay, { resumeAutoNext: restorePlayback });
+    };
+  }
+
+  function isolateShortVideoTransientModal(overlay, { pauseGallerySound = false } = {}) {
     const browser = overlay?.parentElement;
     if (!overlay || !browser) return;
     cancelShortVideoPanelLoading();
     if (overlay._shortVideoModalIsolationActive) return;
     overlay._shortVideoModalIsolationActive = true;
+    queuedAdjacentDirection = 0;
+    overlay._shortVideoModalPausesGallerySound = pauseGallerySound;
+    const gallery = activeGalleryPlayer();
+    const player = activePlayer();
+    if (!gallery && player) {
+      // An ended video may still be waiting for the next work, or may have
+      // finished under a lower dialog. A finished feed boundary is neither.
+      const waiting = shortVideoAutoNextController?.isPending();
+      const below = player.ended && !waiting && [...browser.children].some(element => {
+        const owner = element._shortVideoModalVideoOwner?.playback;
+        return owner?.player === player && ownsShortVideoPlaybackOwner(owner);
+      });
+      if (!player.ended || waiting || below) {
+        overlay._shortVideoModalVideoOwner = { browser, playback: captureShortVideoPlaybackOwner(player) };
+      }
+    }
     shortVideoWheelController?.cancel();
     cancelShortVideoAutoNext();
     cancelShortVideoBrowseGestures();
-    activePlayer()?.shortVideoCancelHoldSpeed?.();
-    const gallery = activeGalleryPlayer();
+    player?.shortVideoCancelHoldSpeed?.();
     if (gallery) {
       overlay._shortVideoPausedGallery = gallery;
-      gallery.shortVideoGalleryPause?.(overlay);
+      gallery.shortVideoGalleryPause?.(overlay, { pauseSound: pauseGallerySound });
     }
     overlay._shortVideoModalSiblings = [...browser.children]
       .filter((element) => element !== overlay);
@@ -7312,7 +7750,7 @@ export function createShortVideoPage(deps) {
     }
   }
 
-  function restoreShortVideoTransientModalIsolation(overlay) {
+  function restoreShortVideoTransientModalIsolation(overlay, { resumeAutoNext = false } = {}) {
     if (!overlay?._shortVideoModalIsolationActive) return;
     overlay._shortVideoModalIsolationActive = false;
     for (const element of overlay._shortVideoModalSiblings || []) {
@@ -7321,8 +7759,20 @@ export function createShortVideoPage(deps) {
     const capturedGallery = overlay?._shortVideoPausedGallery;
     const gallery = capturedGallery?.shortVideoGalleryResolve?.() || capturedGallery;
     if (gallery?.isConnected) gallery.shortVideoGalleryResume?.(overlay);
-    if (overlay) overlay._shortVideoPausedGallery = null;
+    overlay._shortVideoPausedGallery = null;
+    delete overlay._shortVideoModalPausesGallerySound;
     overlay._shortVideoModalSiblings = null;
+    const owner = overlay._shortVideoModalVideoOwner;
+    delete overlay._shortVideoModalVideoOwner;
+    if (resumeAutoNext && owner?.playback.player?.ended) {
+      queueMicrotask(() => {
+        if (owner.playback.player.ended && owner.browser.isConnected
+          && owner.browser === els.workGrid?.querySelector?.(".short-video-browser")
+          && ownsShortVideoPlaybackOwner(owner.playback)) {
+          resumeShortVideoAutoNextAfterOverlay();
+        }
+      });
+    }
   }
 
   function acquireShortVideoModalInert(overlay, element) {
@@ -7354,7 +7804,7 @@ export function createShortVideoPage(deps) {
       if (previous !== gallery) {
         // Acquire the incoming gallery before releasing the outgoing one, so
         // a replacement cannot start its music or slideshow between owners.
-        gallery?.shortVideoGalleryPause?.(overlay);
+        gallery?.shortVideoGalleryPause?.(overlay, { pauseSound: overlay._shortVideoModalPausesGallerySound });
         previous?.shortVideoGalleryResume?.(overlay);
       }
       overlay._shortVideoPausedGallery = current || null;
@@ -7385,7 +7835,7 @@ export function createShortVideoPage(deps) {
 
   function ensureShortVideoPlaybackSettings() {
     if (shortVideoPlaybackSettingsPromise) return shortVideoPlaybackSettingsPromise;
-    const moduleUrl = "/modules/short-videos/playback-settings.js?v=20261027-native-modes-01";
+    const moduleUrl = "/modules/short-videos/playback-settings.js?v=20261119-clear-screen-focus-01";
     shortVideoPlaybackSettingsPromise = import(moduleUrl).then((module) => {
       if (typeof module.createShortVideoPlaybackSettings !== "function") {
         throw new Error("播放设置模块加载失败");
@@ -7491,7 +7941,7 @@ export function createShortVideoPage(deps) {
     if (!overlay) return;
     cancelShortVideoPanelLoading();
     const returnFocus = overlay._shortVideoReturnFocus;
-    restoreShortVideoTransientModalIsolation(overlay);
+    restoreShortVideoTransientModalIsolation(overlay, { resumeAutoNext: overlay.isConnected && options.restoreFocus !== false });
     overlay.remove();
     if (options.restoreFocus === false) return;
     if (returnFocus?.isConnected) {
@@ -7731,7 +8181,7 @@ export function createShortVideoPage(deps) {
 
   function ensureShortVideoCommentsView() {
     if (shortVideoCommentsViewPromise) return shortVideoCommentsViewPromise;
-    const moduleUrl = "/modules/short-videos/comments-view.js?v=20261027-comments-lifecycle-02";
+    const moduleUrl = "/modules/short-videos/comments-view.js?v=20261118-comment-drafts-01";
     shortVideoCommentsViewPromise = import(moduleUrl).then((module) => {
       if (typeof module.createShortVideoCommentsView !== "function") {
         throw new Error("评论模块加载失败");

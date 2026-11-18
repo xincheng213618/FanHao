@@ -303,7 +303,6 @@ sources:
   - tests/verify_android_info_preview.mjs
   - tests/verify_android_fanhao_search_suggestions.mjs
   - tests/verify_android_manga_task_requests.mjs
-  - tests/verify_vision_lifecycle.mjs
   - tests/verify_music_playback_lifecycle.mjs
   - tests/verify_music_request_ownership.mjs
   - tests/verify_music_reader_requests.mjs
@@ -390,7 +389,7 @@ npm run verify:changed
 npm run verify:changed -- --files src/modules/novels/server/store.js public/modules/novels/novel-page.js --plan
 ```
 
-计划会列出变更文件、模块入口和去重后的命令数量。选择规则按具体模块优先匹配，Android 小说、音乐、媒体、图片/视觉和短视频各自运行安全核心与相关行为；共享壳、桥接、Gradle 或发布工具变更才回退到全 Android。若计划包含 Android Web/客户端检查，还会明确标出执行前的 `sync:cache` 生成文件写入。无法归类的源码会明确提示，并保守选择完整门禁；不能把 changed 模式的成功描述成已执行所有检查。
+计划会列出变更文件、模块入口和去重后的命令数量。选择规则按具体模块优先匹配，Android 小说、音乐、媒体、图片和短视频各自运行安全核心与相关行为。共享壳、桥接、Gradle 或发布工具变更运行完整 Android 检查。计划包含 Android Web 或客户端检查时，会标出执行前的 `sync:cache` 生成文件写入。无法归类的源码会提示原因，并运行完整门禁。
 
 独立下载管理器的源码与验证工具选择 `verify:douyin-manager` 和导入检查，不连带执行主服务短视频与 Android 门禁。共享媒体响应、文件服务和媒体 Worker 的改动会额外选择图库、视频播放、音乐和封面行为检查。
 

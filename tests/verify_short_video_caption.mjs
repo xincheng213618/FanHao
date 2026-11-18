@@ -9,7 +9,7 @@ class Element extends EventTarget {
   constructor(tag) {
     super(); this.tagName = tag.toUpperCase(); this.nodeType = tag === "#text" ? 3 : 1;
     this.parentNode = null; this.children = []; this.attributes = new Map(); this.dataset = {}; this.className = "";
-    this.ownText = ""; this.scrollTop = 0; this.mutations = 0;
+    this.ownText = ""; this.scrollTop = 0; this.mutations = 0; this.inert = false;
     this.classList = {
       contains: name => this.className.split(/\s+/).includes(name),
       add: (...names) => names.forEach(name => this.classList.toggle(name, true)),
@@ -68,7 +68,8 @@ class Element extends EventTarget {
     return this.children.flatMap(node => [...(matches(node) ? [node] : []), ...node.querySelectorAll(selector)]);
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  focus() { if (this.isConnected) document.activeElement = this; }
+  getBoundingClientRect() { return this.bounds || { top: 0, bottom: 20 }; }
+  focus() { if (this.isConnected && !this.closest("[inert]")) document.activeElement = this; }
   click() { if (!this.disabled && !this.hidden) this.dispatchEvent(new Event("click", { cancelable: true })); }
 }
 class Target extends EventTarget {
@@ -153,6 +154,39 @@ try {
     assert.equal(f.button.textContent, "收起"); assert.equal(f.button.getAttribute("aria-expanded"), "true");
     f.flush(); f.button.click();
     assert.equal(f.container.classList.contains("is-expanded"), false);
+    f.controller.dispose();
+  }
+  {
+    const f = fixture({ video: { title: "标题 #first #second", tags: ["first", "second"] } });
+    const [first, second] = f.paragraph.querySelectorAll(".short-video-caption-tag");
+    second.bounds = { top: 20, bottom: 40 };
+    f.flush();
+    assert.equal(first.inert, false, "visible topics inside a collapsed caption remain interactive");
+    assert.equal(second.inert, true, "a clipped topic is excluded from activation and focus");
+    second.focus(); second.click();
+    assert.equal(f.document.activeElement, f.body);
+    assert.equal(f.calls.length, 0);
+
+    f.button.click(); f.flush();
+    assert.equal(second.inert, false, "expanded captions keep their scrollable topics accessible");
+    second.focus(); second.click();
+    assert.equal(f.document.activeElement, second);
+    assert.equal(f.calls[0].topic, "second");
+    f.paragraph.scrollTop = 20;
+    f.button.click(); f.flush();
+    assert.equal(f.document.activeElement, f.button, "collapsing moves focus to the expand control before hiding a topic");
+    assert.equal(f.paragraph.scrollTop, 0, "collapse restores the first visible line");
+
+    second.bounds = { top: 0, bottom: 20 };
+    f.resize(); f.flush();
+    assert.equal(second.inert, false, "a topic that fits after resize rejoins the tab order");
+    second.focus();
+    f.resize(); f.flush();
+    assert.equal(f.document.activeElement, second, "a focused topic that still fits retains focus");
+    second.bounds = { top: 20, bottom: 40 };
+    f.resize(); f.flush();
+    assert.equal(second.inert, true);
+    assert.equal(f.document.activeElement, f.button, "a focused topic clipped by resize transfers focus to expand");
     f.controller.dispose();
   }
   {

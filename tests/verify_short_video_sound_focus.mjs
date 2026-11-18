@@ -18,7 +18,8 @@ function sourceFunction(name) {
 }
 const names = ["captureShortVideoPlaybackOwner", "ownsShortVideoPlaybackOwner", "shortVideoNavigationScope",
   "stopShortVideoSoundPreview", "acquireShortVideoSoundPreviewPlayback", "toggleActivePlayer", "currentShortVideoVolume",
-  "setActiveShortVideoVolume", "toggleActiveMute", "seekActiveVideo"];
+  "setActiveShortVideoVolume", "toggleActiveMute", "seekActiveVideo", "createClearScreenControl",
+  "renderGalleryControlBar", "renderControlBar"];
 const implementation = names.map(sourceFunction).join("\n");
 const settle = async () => { for (let turn = 0; turn < 20; turn++) await Promise.resolve(); };
 
@@ -49,7 +50,7 @@ async function fixture({ gallery = false, sound = false, paused = false, live = 
     background.dataset.shortVideoSlot = "current";
   }
   const panel = new Element("section"), audio = new Element("audio"), button = new Element("button"), cover = new Element("span");
-  root.append(panel); panel.append(audio, button, cover); audio.src = "/fixture/preview";
+  root.append(panel); panel.append(audio, button, cover); audio.src = "/fixture/preview"; audio.muted = false;
   const calls = [];
   const context = vm.createContext({
     state, shortVideoSoundPreviewAudio: null, shortVideoNavigationState: { id: state.shortVideo.current.id }, shortVideoOpenRequestId: 1,
@@ -69,7 +70,46 @@ async function fixture({ gallery = false, sound = false, paused = false, live = 
     acquirePlayback: () => api.acquireShortVideoSoundPreviewPlayback(audio, panel),
     showError: error => calls.push(["error", error]) });
   const clean = async () => { controller.dispose({ restorePlayback: false }); if (g) await g.dispose(); panel.remove(); };
-  return { g, state, root, stage, main, panel, audio, button, controller, api, context, calls, clean };
+  const mountToolbar = () => {
+    root.classList.add("short-video-browser");
+    Object.assign(context, {
+      document: {
+        createElement(tag) {
+          const node = new Element(tag);
+          node.closest = selector => {
+            for (let ancestor = node; ancestor; ancestor = ancestor.parent) {
+              if (selector === ".short-video-browser" && ancestor === root) return root;
+            }
+            return null;
+          };
+          return node;
+        },
+        createTextNode: () => new Element("span")
+      },
+      window: { addEventListener() {}, removeEventListener() {}, requestAnimationFrame() {}, clearTimeout() {} },
+      setIconButton(control, icon, label) { control.setAttribute("aria-label", label); },
+      createAutoNextControl: () => new Element("button"),
+      toggleClearScreen() {
+        root.classList.toggle("is-clear-screen");
+        context.syncActiveControlBar();
+      },
+      toggleShortVideoSmartFill() {},
+      syncShortVideoFullscreenControl() {}, syncShortVideoDisplayModeControl() {}, syncActivePlaybackMode() {},
+      showBrowserToast() {}, isCurrentShortVideo: video => video.id === state.shortVideo.current.id,
+      shortVideoPlaybackQualityLabel: () => "1080P", shortVideoPlaybackQualityDescription: () => "1080P",
+      playbackRateControlLabel: () => "1x",
+      shortVideoPictureInPictureState: () => ({}), formatSeconds: String, formatPlaybackRate: String,
+      createShortVideoBufferedProgress: () => ({ sync() {}, dispose() {} }),
+      createShortVideoSeekController: () => ({ sync() {}, dispose() {} }),
+      createShortVideoProgressLoop: () => ({ sync() {}, stop() {}, dispose() {} })
+    });
+    const toolbar = g ? api.renderGalleryControlBar(state.shortVideo.current) : api.renderControlBar();
+    root.append(toolbar);
+    context.syncActiveControlBar = () => toolbar.shortVideoSync();
+    toolbar.shortVideoSync();
+    return toolbar;
+  };
+  return { g, state, root, stage, main, panel, audio, button, controller, api, context, calls, clean, mountToolbar };
 }
 
 const failures = [];
@@ -120,6 +160,83 @@ await check("volume and mute update preview without invalidating main resume", a
   f.controller.stop(); await settle();
   assert.equal(f.main().paused, false, "sound preferences are independent of playback intent");
   assert.equal(f.main().muted, true); assert.equal(f.main().volume, .65);
+  await f.clean();
+});
+
+await check("ordinary toolbar shows the audible preview even when the main video is muted", async () => {
+  const f = await fixture();
+  f.main().muted = f.state.shortVideo.muted = true;
+  const toolbar = f.mountToolbar();
+  const mute = toolbar.querySelector(".short-video-control-volume").querySelector("button");
+  const volume = toolbar.querySelector(".short-video-volume-range");
+  assert.equal(mute.getAttribute("aria-label"), "取消静音");
+  assert.equal(volume.value, "0");
+  await f.controller.toggle();
+  assert.equal(mute.getAttribute("aria-label"), "静音原声试听");
+  assert.equal(volume.value, "40");
+  assert.equal(f.main().muted, true, "starting an audition keeps the video's mute choice");
+  mute.dispatchEvent(new Event("click"));
+  assert.equal(f.audio.muted, true);
+  assert.equal(mute.getAttribute("aria-label"), "取消原声试听静音");
+  assert.equal(volume.value, "0");
+  f.controller.stop();
+  assert.equal(mute.getAttribute("aria-label"), "取消静音", "releasing the preview restores the main video's mute label");
+  await f.clean();
+});
+
+await check("Live Photo toolbar mutes the preview and play returns to the current work", async () => {
+  const f = await fixture({ gallery: true, sound: true, live: true });
+  const toolbar = f.mountToolbar();
+  const play = toolbar.querySelector(".short-video-gallery-play-toggle");
+  const mute = toolbar.querySelector(".short-video-gallery-sound-toggle");
+  await f.controller.toggle();
+  assert.equal(play.getAttribute("aria-label"), "继续播放图集");
+  assert.equal(mute.getAttribute("aria-label"), "静音原声试听");
+  const backgroundPlayCalls = f.main().playCalls;
+  mute.dispatchEvent(new Event("click")); await settle();
+  assert.equal(f.audio.muted, true);
+  assert.equal(mute.getAttribute("aria-label"), "取消原声试听静音");
+  assert.equal(f.main().playCalls, backgroundPlayCalls, "muting the preview does not wake the background soundtrack");
+  assert.equal(f.main().paused, true);
+  play.dispatchEvent(new Event("click")); await settle();
+  assert.equal(f.audio.paused, true);
+  assert.equal(f.g.gallery.shortVideoGalleryIsPaused(), false);
+  assert.equal(f.g.gallery.classList.contains("is-gallery-timing-paused"), false);
+  assert.equal(play.getAttribute("aria-label"), "暂停图集");
+  await f.clean();
+});
+
+await check("gallery shortcut reports a paused soundtrack instead of audible playback", async () => {
+  const f = await fixture({ gallery: true, sound: true, paused: true });
+  const toolbar = f.mountToolbar();
+  const notices = [];
+  f.context.showBrowserToast = message => notices.push(message);
+  f.main().muted = f.state.shortVideo.muted = true;
+  await toolbar.shortVideoToggleGallerySound(true);
+  assert.equal(f.main().muted, false);
+  assert.equal(f.main().paused, true);
+  assert.deepEqual(notices, ["继续播放图集后开启声音"]);
+  await f.clean();
+});
+
+await check("taking and releasing preview focus invalidates an older music check", async () => {
+  const f = await fixture({ gallery: true });
+  f.state.shortVideo.current.sound = { previewUrl: "/fixture/background", localAvailable: false };
+  f.state.shortVideo.muted = true;
+  const toolbar = f.mountToolbar();
+  const mute = toolbar.querySelector(".short-video-gallery-sound-toggle");
+  let finishRefresh, restoreCalls = 0;
+  f.g.gallery.shortVideoGalleryRefreshSound = () => new Promise(resolve => { finishRefresh = resolve; });
+  f.g.gallery.shortVideoGalleryRestoreSound = () => { restoreCalls += 1; return Promise.resolve("playing"); };
+  const request = toolbar.shortVideoToggleGallerySound(true);
+  assert.equal(mute.getAttribute("aria-busy"), "true");
+  await f.controller.toggle();
+  assert.equal(mute.getAttribute("aria-busy"), null);
+  f.controller.stop(); await settle();
+  finishRefresh(true);
+  await request;
+  assert.equal(restoreCalls, 0, "a check from before the preview must not enable the gallery sound afterward");
+  assert.equal(f.state.shortVideo.muted, true);
   await f.clean();
 });
 
@@ -198,6 +315,28 @@ await check("gallery main play stops preview and plays current gallery", async (
   await f.controller.toggle(); assert.equal(f.audio.paused, false);
   await f.clean();
 });
+
+for (const kind of ["video", "gallery", "Live Photo"]) {
+  await check(`${kind} toolbar shares the current clear-screen switch state`, async () => {
+    const gallery = kind !== "video";
+    const f = await fixture({ gallery, live: kind === "Live Photo" });
+    const toolbar = f.mountToolbar();
+    const control = toolbar.querySelector(gallery ? ".short-video-gallery-clear" : ".short-video-control-clear");
+    assert(control);
+    assert.equal(control.getAttribute("role"), "switch");
+    assert.equal(control.getAttribute("aria-keyshortcuts"), "J");
+    assert.equal(control.getAttribute("aria-checked"), "false");
+    control.dispatchEvent(new Event("click"));
+    assert.equal(f.root.classList.contains("is-clear-screen"), true);
+    assert.equal(control.getAttribute("aria-checked"), "true");
+    assert.equal(control.classList.contains("active"), true);
+    f.root.classList.remove("is-clear-screen");
+    toolbar.shortVideoSync();
+    assert.equal(control.getAttribute("aria-checked"), "false");
+    assert.equal(control.classList.contains("active"), false);
+    await f.clean();
+  });
+}
 
 assert.equal(failures.length, 0, failures.map(({ name }) => name).join("; "));
 console.log("short-video-sound-focus: passed actual video/gallery playback ownership, preview reuse, independent pause reasons and volume/mute controls");
