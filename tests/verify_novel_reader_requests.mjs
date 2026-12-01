@@ -34,11 +34,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
     const url = new URL(req.url, "http://fixture"), key = `${url.pathname}${url.search}`;
     const requestId = ++requestSequence;
     const apiRequest = url.pathname.startsWith("/api/") ? { id: requestId, method: req.method, url: key } : null;
-    if (apiRequest && /(?:^|; )fixtureNovelLibraryAdmin=1(?:;|$)/.test(req.headers.cookie || "")) {
-      res.setHeader("X-FanHao-Account-Owner", "guest");
-      res.setHeader("X-FanHao-Account-Role", "guest");
-      res.setHeader("X-FanHao-Library-Admin", "1");
-    }
     if (apiRequest) { recentApiRequests.push(apiRequest); if (recentApiRequests.length > 12) recentApiRequests.shift(); }
     requests.set(key, (requests.get(key) || 0) + 1);
     if (url.pathname === "/api/novels") libraryReads.push({ offset: Number(url.searchParams.get("offset") || 0), limit: Number(url.searchParams.get("limit") || 0) });
@@ -51,6 +46,13 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
       let body = null;
       if (progress || reimport || upload || (correction && req.method === "PATCH")) { let input = ""; for await (const chunk of req) input += chunk; body = JSON.parse(input); if (progress) progressWrites.push({ bookId: url.pathname.split("/")[3], ...body }); if (upload) uploadWrites.push(body); }
       const gate = [...held].find(value => !value.used && value.match(url, req));
+      const admin = apiRequest && /(?:^|; )fixtureNovelLibraryAdmin=(1|other)(?:;|$)/.exec(req.headers.cookie || "");
+      if (admin && !gate?.omitAccountHeaders) {
+        const alternate = admin[1] === "other";
+        res.setHeader("X-FanHao-Account-Owner", alternate ? "account:fixture-import-other" : "guest");
+        res.setHeader("X-FanHao-Account-Role", alternate ? "admin" : "guest");
+        res.setHeader("X-FanHao-Library-Admin", "1");
+      }
       if (apiRequest && gate) apiRequest.gate = { id: gate.id, createdCase: gate.createdCase, released: Boolean(gate.released) };
       if (gate) { gate.used = true; gate.url = key; gate.body = body; res.once("close", () => { gate.closed = true; }); gate.requestedResolve(); await gate.promise; if (gate.error) { sendJson(res, { error: gate.error }, 503); return; } if (gate.reply) { sendJson(res, gate.reply); return; } }
       if (url.pathname === "/probe") { sendText(res, harness(), "text/html; charset=utf-8"); return; }
@@ -1332,13 +1334,17 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
       });
       await run(`novel import navigation stops old-account files and permits a new-account import ${transport}`, async () => {
         const pending = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST");
+        // Exercise the upload revision in the same document with a receipt that carries no session transition.
+        pending.omitAccountHeaders = true;
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
         let summary, recovered;
         try {
           await page.locator(".novel-management-side-item").filter({ hasText: "书库上传" }).click();
           const before = uploadWrites.length;
           await page.locator(".novel-upload-input").setInputFiles(["old-first.txt", "old-second.txt"].map(name => ({ name, mimeType: "text/plain", buffer: Buffer.from("第一章 旧账号\n\n合成正文。") })));
-          await requested(pending); await page.evaluate(async () => { const { publishWebAccountChange } = await import("/platform/accounts/session-context.js"); publishWebAccountChange("fixture-import-other"); });
+          await requested(pending);
+          await page.context().addCookies([{ name: "fixtureNovelLibraryAdmin", value: "other", url: base }]);
+          await page.evaluate(async () => { const { publishWebAccountChange } = await import("/platform/accounts/session-context.js"); publishWebAccountChange("account:fixture-import-other"); });
           await settle(page, pending); await tick(page);
           assert.equal(uploadWrites.length, before + 1, "an account switch must stop unsubmitted files from the old selected batch");
           assert.equal(await page.locator(".novel-upload-status").textContent(), "", "the new account must not display the old batch's receipt");
