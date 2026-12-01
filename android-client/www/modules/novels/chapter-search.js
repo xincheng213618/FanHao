@@ -1,3 +1,5 @@
+const MATCH_CHECKPOINT_SIZE = 64;
+
 export function openChapterSearch({ screen, content, trigger, isCurrent, formatNumber, revealMatch, onClose, onSearchBook, focusInput = true }) {
   const highlightName = "novel-reader-search-match";
   const panel = document.createElement("section");
@@ -63,9 +65,17 @@ export function openChapterSearch({ screen, content, trigger, isCurrent, formatN
       for (const paragraph of content.children) {
         const text = paragraph.textContent;
         const first = total;
-        while (pattern.exec(text)) total++;
-        // Keep one entry per paragraph even when a short query matches many times.
-        if (total > first) groups.push({ paragraph, text, first, end: total });
+        let checkpoints = null;
+        let nextCheckpoint = first + MATCH_CHECKPOINT_SIZE;
+        let match;
+        while ((match = pattern.exec(text))) {
+          if (total === nextCheckpoint) {
+            (checkpoints ||= []).push(match.index);
+            nextCheckpoint += MATCH_CHECKPOINT_SIZE;
+          }
+          total++;
+        }
+        if (total > first) groups.push({ paragraph, text, first, end: total, checkpoints });
       }
     }
     updateControls();
@@ -77,11 +87,14 @@ export function openChapterSearch({ screen, content, trigger, isCurrent, formatN
     let group = currentGroup;
     while (target < groups[group].first) group--;
     while (target >= groups[group].end) group++;
-    const { paragraph, text, first } = groups[group];
+    const { paragraph, text, first, checkpoints } = groups[group];
     const consecutive = cursor >= 0 && target === cursor + 1 && currentGroup === group;
-    pattern.lastIndex = consecutive ? matchEnd : 0;
+    const checkpoint = consecutive ? 0 : Math.floor((target - first) / MATCH_CHECKPOINT_SIZE);
+    // A saved offset is the start of a literal match found during counting.
+    pattern.lastIndex = consecutive ? matchEnd : (checkpoints?.[checkpoint - 1] ?? 0);
+    const start = consecutive ? target : first + checkpoint * MATCH_CHECKPOINT_SIZE;
     let match;
-    for (let index = consecutive ? target : first; index <= target; index++) match = pattern.exec(text);
+    for (let index = start; index <= target; index++) match = pattern.exec(text);
     cursor = target;
     currentGroup = group;
     matchEnd = pattern.lastIndex;

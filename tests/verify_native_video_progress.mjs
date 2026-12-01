@@ -179,7 +179,7 @@ try {
     ["HTTP status ignored", "helper", 'if (status < 200 || status >= 300) throw new IOException("Progress commit rejected: HTTP " + status);', "", "HTTP status 400 controls acknowledgement"],
     ["redirect followed", "helper", "connection.setInstanceFollowRedirects(false);", "connection.setInstanceFollowRedirects(true);", "redirect could acknowledge another endpoint"],
     ["successful send has no receipt", "helper", "if (committed != null) committed.onCommitted(snapshot);", "", "HTTP status 200 controls acknowledgement"],
-    ["failed send still acknowledges", "helper", "continue;\n      }\n      try {", "\n      }\n      try {", "HTTP status 400 controls acknowledgement"],
+    ["failed send still acknowledges", "helper", "continue;\n      }", "\n      }", "HTTP status 400 controls acknowledgement"],
     ["old session gate removed", "plugin", " || plugin.activeProgressReceiver != this", "", "new launch invalidates a queued older session receipt"],
     ["receipt retained without listener", "plugin", 'notifyListeners("progressCommitted", receipt, false)', 'notifyListeners("progressCommitted", receipt, true)', "receipts must not be retained"],
     ["Capacitor serialization bypassed", "plugin", "plugin.execute(this::deliver);", "deliver();", "notify must run on Capacitor task handler"],

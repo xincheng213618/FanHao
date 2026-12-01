@@ -212,7 +212,7 @@ try {
     fileName: "完整目录回归.txt",
     text: Array.from(
       { length: 245 },
-      (_, index) => `第 ${index + 1} 章 目录回归 ${index + 1}\n\n这是正文 ${index + 1}。`
+      (_, index) => `第 ${index + 1} 章 目录回归 ${index + 1}\n\n这是正文 ${index + 1}。${(index + 1) % 9 === 0 ? "远山晨光" : ""}`
     ).join("\n\n")
   });
   const completeCatalog = tempStore.catalog(
@@ -224,6 +224,8 @@ try {
   assert.equal(completeCatalog.chapters.length, 245, "complete catalog mode must return every chapter without segmentation");
   assert.equal(completeCatalog.offset, 0);
   await verifyBookTextSearch(tempDbPath, tempStore, catalogBook, longer, uploaded);
+  verifyBookTextSearchMaterialization(tempDbPath, tempStore, catalogBook.book);
+  await verifyChapterCatalogPaging(tempDbPath, tempStore);
   const mine = tempStore.listBooks(new URL("http://127.0.0.1/api/novels?reading=1&sort=progress&limit=10"));
   assert.equal(mine.readingOnly, true);
   assert.equal(mine.total, 1);
@@ -348,6 +350,167 @@ if (process.env.FANHAO_NOVEL_VERIFY_SYNTHETIC_ONLY !== "1" && fs.existsSync(dbPa
 }
 
 console.log(`novel-storage: ok${counts ? ` (${counts.books} books, ${counts.chapters} chapters, no FTS)` : " (synthetic only)"}`);
+
+async function verifyChapterCatalogPaging(dbPath, novelStore) {
+  const writer = new DatabaseSync(dbPath);
+  const prepare = DatabaseSync.prototype.prepare;
+  const bookId = "chapter-page-fixture";
+  const total = 12003;
+  const countSql = "SELECT COUNT(*) AS count FROM novel_chapters WHERE book_id = ?";
+  let visits = 0, oldPath = false, createShadow = false, afterCount = null;
+  try {
+    writer.prepare(`INSERT INTO novel_books(id,title,source_root,source_path,relative_path,file_name,
+      chapter_count,status,updated_at,catalog_revision) VALUES (?,?,'fixture',?,?,?,9,'ok','2026','fixture')`)
+      .run(bookId, bookId, bookId, bookId, bookId);
+    writer.prepare(`WITH RECURSIVE positions(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM positions WHERE n < ?)
+      INSERT INTO novel_chapters(id,book_id,chapter_index,title,content,char_count,updated_at)
+      SELECT ? || '-' || n, ?, n + n / 11, 'Chapter ' || n, 'fixture', 7, '2026' FROM positions`)
+      .run(total, bookId, bookId);
+    DatabaseSync.prototype.prepare = function (sql, ...args) {
+      if (oldPath && sql.includes("SELECT sql FROM main.sqlite_schema") && sql.includes("name = 'novel_chapters'")) {
+        throw new Error("fixture disables the optional ordered chapter proof");
+      }
+      if (sql.includes(countSql)) {
+        if (createShadow) {
+          this.exec("CREATE TEMP VIEW novel_chapters AS SELECT * FROM main.novel_chapters");
+          createShadow = false;
+        }
+        if (afterCount) {
+          const statement = prepare.call(this, sql, ...args);
+          return { get(...parameters) {
+            const row = statement.get(...parameters);
+            const commit = afterCount;
+            afterCount = null;
+            commit();
+            return row;
+          } };
+        }
+      }
+      if (sql.includes("SELECT id, book_id, chapter_index, title, '' AS content") && sql.includes("LIMIT ? OFFSET ?")) {
+        this.function("fixture_chapter_page_visit", chapterIndex => { visits++; return Number(chapterIndex !== null); });
+        const instrumented = sql.replace("WHERE book_id = ?", "WHERE book_id = ? AND fixture_chapter_page_visit(chapter_index)");
+        const db = this;
+        const statement = prepare.call(db, instrumented, ...args);
+        return { all(...parameters) {
+          const plan = statementSql => prepare.call(db, `EXPLAIN QUERY PLAN ${statementSql}`)
+            .all(...parameters).map(row => row.detail);
+          assert.deepEqual(plan(instrumented), plan(sql), "chapter visit instrumentation preserves the actual query plan");
+          return statement.all(...parameters);
+        } };
+      }
+      return prepare.call(this, sql, ...args);
+    };
+    async function page(params) {
+      let wire;
+      const url = new URL(`http://fixture/api/novels/${bookId}/catalog?${new URLSearchParams({ limit: 120, ...params })}`);
+      visits = 0;
+      assert.equal(await routeNovelApi({ method: "GET" }, {}, url, {
+        novelStore, sendJson(_res, status, value) { assert.equal(status, 200, value.error); wire = JSON.stringify(value); }
+      }), true);
+      return { wire, visits };
+    }
+    for (const [params, beforeVisits, afterVisits] of [
+      [{ offset: 0 }, 120, 120], [{ offset: 6000 }, 6120, 6120],
+      [{ offset: 11000 }, 11120, 1003], [{ offset: 11000, order: "desc" }, 11120, 1003],
+      [{ offset: 11990 }, total, 13], [{ offset: 999999 }, total, 3],
+      [{ anchor: 11722 }, 11760, 363], [{ anchor: 120, order: "desc" }, 12000, 123]
+    ]) {
+      oldPath = true;
+      const before = await page(params);
+      oldPath = false;
+      const after = await page(params);
+      assert.equal(after.wire, before.wire);
+      assert.deepEqual([before.visits, after.visits], [beforeVisits, afterVisits]);
+      const body = JSON.parse(after.wire);
+      assert.deepEqual([body.total, body.filteredTotal], [9, total], "offset uses the exact snapshot count, not stale book metadata");
+    }
+    const lastPage = { offset: 999999 };
+    const beforeCommit = await page(lastPage);
+    createShadow = true;
+    assert.deepEqual(await page(lastPage), { ...beforeCommit, visits: total }, "a temporary chapter view keeps the original scan");
+    afterCount = () => writer.prepare(`INSERT INTO novel_chapters
+      (id,book_id,chapter_index,title,content,char_count,updated_at) VALUES (?, ?, 999999, 'new', 'fixture', 7, '2026')`)
+      .run(`${bookId}-next`, bookId);
+    assert.deepEqual(await page(lastPage), beforeCommit, "count and reversed page share the snapshot across a WAL commit");
+    const afterCommit = JSON.parse((await page(lastPage)).wire);
+    assert.equal(afterCommit.filteredTotal, total + 1);
+    assert.equal(afterCommit.chapters.at(-1).index, 999999);
+  } finally {
+    DatabaseSync.prototype.prepare = prepare;
+    writer.prepare("DELETE FROM novel_chapters WHERE book_id=?").run(bookId);
+    writer.prepare("DELETE FROM novel_books WHERE id=?").run(bookId);
+    writer.close();
+  }
+}
+
+function verifyBookTextSearchMaterialization(dbPath, novelStore, book) {
+  const prepare = DatabaseSync.prototype.prepare;
+  let chapterRows = 0;
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    const statement = prepare.call(this, sql, ...args);
+    if (!sql.includes("SELECT id, chapter_index, title, content FROM novel_chapters")) return statement;
+    const iterate = statement.iterate;
+    statement.iterate = function* (...params) {
+      for (const row of iterate.call(this, ...params)) {
+        chapterRows++;
+        yield row;
+      }
+    };
+    return statement;
+  };
+  const search = (query, after = 0) => {
+    chapterRows = 0;
+    return novelStore.searchBookText(book.id, { query, after, sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision });
+  };
+  try {
+    const missing = search("未曾出现");
+    assert.deepEqual(missing.matches, []);
+    assert.equal(chapterRows, 0, "no-match Han searches must not materialize any chapter bodies in JavaScript");
+    const first = search("远山晨光");
+    assert.deepEqual(first.matches.map(row => row.index), Array.from({ length: 20 }, (_, index) => (index + 1) * 9));
+    assert.equal(first.nextAfter, 180);
+    assert.equal(chapterRows, 21, "a sparse first page reads only its matching chapters and one lookahead match");
+    const tail = search("远山晨光", first.nextAfter);
+    assert.deepEqual(tail.matches.map(row => row.index), [189, 198, 207, 216, 225, 234, 243]);
+    assert.equal(tail.nextAfter, null);
+    assert.equal(chapterRows, 7);
+
+    // Existing SQLite files can contain text with NULs and values stored as BLOBs.
+    const db = new DatabaseSync(dbPath);
+    let visibleNulText;
+    try {
+      const update = db.prepare("UPDATE novel_chapters SET content = ? WHERE book_id = ? AND chapter_index = ?");
+      update.run("入夜　𠀀星 　晴。abc[.+]", book.id, 242);
+      update.run("折叠字母 KELVIN ſOUL 以及 1076。", book.id, 243);
+      update.run("前缀\0𠀀星 ASCII Marker", book.id, 244);
+      update.run(new Uint8Array([65, 0, 66]), book.id, 245);
+      visibleNulText = db.prepare("SELECT content FROM novel_chapters WHERE book_id = ? AND chapter_index = 244").get(book.id).content;
+    } finally { db.close(); }
+    const supplementary = search("𠀀星", 241);
+    assert.deepEqual(supplementary.matches.map(row => row.index), visibleNulText.includes("𠀀星") ? [242, 244] : [242]);
+    const [match] = supplementary.matches;
+    assert.deepEqual([match.before, match.match, match.after], ["入夜 ", "𠀀星", " 晴。abc[.+]"]);
+    assert.equal(chapterRows, 3, "both SQL candidates and the legacy non-text row keep the JavaScript check");
+    const mixedCaseLiteral = search("ABC[.+]", 241);
+    assert.deepEqual(mixedCaseLiteral.matches.map(row => [row.index, row.match]), [[242, "abc[.+]"]]);
+    assert.equal(chapterRows, 2, "ASCII candidates include the literal hit and legacy non-text row");
+    const folded = search("kelvin soul", 241);
+    assert.deepEqual(folded.matches.map(row => [row.index, row.match]), [[243, "KELVIN ſOUL"]]);
+    assert.equal(chapterRows, 2, "Unicode case folds for ASCII K and S stay eligible");
+    const numeric = search("1076", 241);
+    assert.deepEqual(numeric.matches.map(row => [row.index, row.match]), [[243, "1076"]]);
+    assert.equal(chapterRows, 2);
+    const nulTail = search("ascii marker", 243);
+    assert.deepEqual(nulTail.matches.map(row => row.index), visibleNulText.includes("ASCII Marker") ? [244] : []);
+    assert.equal(chapterRows, 2, "the SQLite prefilter keeps candidate text after an embedded NUL");
+    assert.deepEqual(search("No ASCII value matches").matches, []);
+    assert.equal(chapterRows, 1, "an ASCII miss materializes only the legacy non-text row");
+    assert.deepEqual(search("Kelvin", 241).matches.map(row => row.index), [243], "non-ASCII queries retain the JavaScript search path");
+    assert.equal(chapterRows, 4);
+  } finally {
+    DatabaseSync.prototype.prepare = prepare;
+  }
+}
 
 async function verifyBookTextSearch(dbPath, novelStore, catalog, longer, replaced) {
   const service = createNovelTextSearch({ dbPath });

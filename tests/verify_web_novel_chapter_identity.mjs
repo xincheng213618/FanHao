@@ -7,6 +7,7 @@ const writerSource = fs.readFileSync(new URL("../public/modules/novels/progress-
 const fullscreenSource = fs.readFileSync(new URL("../public/modules/novels/reader-fullscreen.js", import.meta.url), "utf8");
 const bookmarksSource = fs.readFileSync(new URL("../public/modules/novels/bookmarks.js", import.meta.url), "utf8");
 const chapterSearchSource = fs.readFileSync(new URL("../public/modules/novels/chapter-search.js", import.meta.url), "utf8");
+const accountSessionSource = fs.readFileSync(new URL("../public/platform/accounts/session-context.js", import.meta.url), "utf8");
 const readerFeatures = [
   ["read-later.js", "createNovelReadLater, readingLaterBookKey"],
   ["bookmark-shelf.js", "createNovelBookmarkShelf"],
@@ -23,6 +24,22 @@ class Element {
   constructor(tag="div"){this.tagName=tag.toUpperCase();this.children=[];this.events=new Map();this.attributes={};this.className="";this.style={setProperty(){}};this.dataset={};this.scrollHeight=2000;this.classList={toggle(){},add(){},remove(){}};}
   append(...children){for(const child of children){child.parentNode=this;this.children.push(child);}}
   appendChild(child){this.append(child);return child;}
+  get parentElement() { return this.parentNode ?? null; }
+  insertBefore(child, reference) {
+    if (reference !== null && !this.children.includes(reference)) throw new Error("Reference is outside this element");
+    if (child === reference) return child;
+    child.remove();
+    const index = reference === null ? this.children.length : this.children.indexOf(reference);
+    this.children.splice(index, 0, child);
+    child.parentNode = this;
+    return child;
+  }
+  replaceChildren(...children) {
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+    this.text = "";
+    this.append(...children);
+  }
   prepend(child){child.parentNode=this;this.children.unshift(child);}
   set textContent(value){this.text=String(value);this.children=[];}get textContent(){return(this.text||"")+this.children.map(c=>c.textContent||"").join("");}
   set innerHTML(value){this.children=[];this.text="";}get innerHTML(){return"";}
@@ -33,7 +50,7 @@ class Element {
   querySelectorAll(selector){return this.children.flatMap(child=>[...(child.matches?.(selector)?[child]:[]),...(child.querySelectorAll?.(selector)||[])]);}
   querySelector(selector){return this.querySelectorAll(selector)[0]||null;}
   getBoundingClientRect(){return{top:0,height:2000};}
-  remove(){if(this.parentNode)this.parentNode.children=this.parentNode.children.filter(c=>c!==this);}
+  remove(){if(this.parentNode)this.parentNode.children=this.parentNode.children.filter(c=>c!==this);this.parentNode=null;}
 }
 function detail(revision="r1",recovery=false,index=1){
   const book={id:"book",sourceRealm:"server:synthetic",catalogRevision:revision,title:"Synthetic",author:"Fixture",chapterCount:2,
@@ -55,8 +72,9 @@ function harness({production=source,initial=detail(),respond}={}){
     return Promise.resolve({book:current.book,chapters:[],chapterTotal:2});};
   window.fetch=(url,options)=>api(url,options);
   const context=vm.createContext({document,window,Element,URL,URLSearchParams,AbortController,console,Intl,Map,Set,Date,Promise,
-    captureWebAccount:()=>({owner:"vm",revision:""}),
+    __fanhaoWebAccountContext:{owner:"vm",revision:"",libraryAdmin:false},
     localStorage:{getItem(){return null;},setItem(){}},createNovelCollectionAdmin:()=>({ensureState(){},stopPolling(){}})});
+  vm.runInContext(accountSessionSource.replace(/^export /gm, ""), context, { filename: "production-session-context.js" });
   vm.runInContext(writerSource.replace("export function createNovelProgressWriter", "function createNovelProgressWriter"), context, { filename: "production-progress-writer.js" });
   vm.runInContext(fullscreenSource.replace("export function createNovelReaderFullscreen", "function createNovelReaderFullscreen"), context, { filename: "production-reader-fullscreen.js" });
   vm.runInContext(bookmarksSource.replace(/^import .*\r?\n/gm, "").replace(/^export /gm, ""), context, { filename: "production-bookmarks.js" });
@@ -69,7 +87,10 @@ function harness({production=source,initial=detail(),respond}={}){
 }
 const tests=[];const test=(name,run)=>tests.push({name,run});let passed=0,negative=0;
 test("public openChapter and timer save send the exact ID, revision and realm",async({production=source}={})=>{
-  const h=harness({production});assert.equal(await h.page.openChapter("book",1),true);await h.timers();
+  const h=harness({production});h.page.renderView();
+  const menu=h.grid.querySelector(".novel-section-menu");assert(menu);
+  assert(!menu.querySelectorAll("button").some(button=>button.textContent==="管理"),"a read-only account must not see the management menu");
+  assert.equal(await h.page.openChapter("book",1),true);await h.timers();
   const get=h.requests.find(r=>r.url.includes("/chapters/1")),url=new URL(get.url,"http://synthetic.invalid");
   assert.equal(url.searchParams.get("catalogRevision"),"r1");assert.equal(url.searchParams.get("chapterId"),"r1-1");assert.equal(url.searchParams.get("sourceRealm"),"server:synthetic");
   const post=h.requests.find(r=>r.options.method==="POST");assert(post);assert.equal(post.options.body.chapterId,"r1-1");assert.equal(post.options.body.catalogRevision,"r1");assert.equal(post.options.body.sourceRealm,"server:synthetic");

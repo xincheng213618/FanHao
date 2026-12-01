@@ -20,9 +20,12 @@ export async function routeLocalOpenApi(req, res, url, deps) {
       sendJson(res, 400, { error: target.error });
       return true;
     }
+    if (!(await localOpenService.openFolder(target.folderPath))) {
+      sendJson(res, 500, { error: "无法启动系统文件管理器" });
+      return true;
+    }
 
     sendJson(res, 200, { ok: true, path: target.relativePath });
-    localOpenService.scheduleOpenFolder(target.folderPath);
     return true;
   }
 

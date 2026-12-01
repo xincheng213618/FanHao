@@ -3,6 +3,7 @@ package local.fanhao.library;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.management.ManagementFactory;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -73,6 +74,8 @@ public final class NativeShortVideoHttpHarness {
     verifyChunkedOverflow();
     verifyImageTypeAndStatus();
     verifyNormalImage();
+    verifyDeclaredLengthIsHint();
+    verifyBodyAllocation(Arrays.asList(args).contains("--measure-allocation"));
     System.out.println("native-short-video-http: ok");
   }
 
@@ -134,6 +137,53 @@ public final class NativeShortVideoHttpHarness {
       null
     );
     check(Arrays.equals(expected, NativeShortVideoImageLoader.read(connection)), "normal image bytes must pass unchanged");
+  }
+
+  private static void verifyDeclaredLengthIsHint() throws Exception {
+    byte[] body = new byte[21 * 1024 + 1];
+    for (int i = 0; i < body.length; i++) body[i] = (byte) (i % 17);
+    for (String length : new String[] { "0", "19", "20000", "65536", "invalid", "-5", null }) {
+      FakeConnection connection = new FakeConnection(200, "image/jpeg", length, new ByteArrayInputStream(body), null);
+      check(Arrays.equals(body, NativeShortVideoImageLoader.read(connection)), "body bytes stay exact with Content-Length " + length);
+    }
+    int max = body.length - 1;
+    FakeConnection over = new FakeConnection(200, "image/jpeg", String.valueOf(max), new ByteArrayInputStream(body), null);
+    expectThrows(NativeShortVideoHttpResponse.BodyTooLargeException.class,
+      () -> NativeShortVideoHttpResponse.readBytes(over, true, max), "an understated length does not bypass the actual byte limit");
+  }
+
+  private static void verifyBodyAllocation(boolean measureOnly) throws Exception {
+    java.lang.management.ThreadMXBean threadStats = ManagementFactory.getThreadMXBean();
+    if (!(threadStats instanceof com.sun.management.ThreadMXBean)) return;
+    com.sun.management.ThreadMXBean stats = (com.sun.management.ThreadMXBean) threadStats;
+    if (!stats.isThreadAllocatedMemorySupported()) return;
+    stats.setThreadAllocatedMemoryEnabled(true);
+    for (int size : new int[] { 96 * 1024, 640 * 1024 }) {
+      byte[] body = new byte[size];
+      body[0] = 1;
+      body[size - 1] = 1;
+      ByteArrayInputStream input = new ByteArrayInputStream(body);
+      FakeConnection connection = new FakeConnection(200, "image/jpeg", String.valueOf(size), input, null);
+      int checksum = 0;
+      for (int i = 0; i < 48; i++) {
+        input.reset();
+        checksum += NativeShortVideoImageLoader.read(connection)[size - 1];
+      }
+      long thread = Thread.currentThread().getId();
+      long before = stats.getThreadAllocatedBytes(thread);
+      long start = System.nanoTime();
+      int samples = 64;
+      for (int i = 0; i < samples; i++) {
+        input.reset();
+        byte[] bytes = NativeShortVideoImageLoader.read(connection);
+        checksum += bytes[0] + bytes[bytes.length - 1];
+      }
+      double elapsedMs = (System.nanoTime() - start) / 1_000_000.0;
+      long allocated = (stats.getThreadAllocatedBytes(thread) - before) / samples;
+      check(checksum == 48 + samples * 2, "synthetic frame boundaries must match");
+      System.out.printf("native HTTP frame %d bytes: %d allocated/read, %.2f ms for %d reads%n", size, allocated, elapsedMs, samples);
+      if (!measureOnly) check(allocated <= size + 24 * 1024, "a correctly declared frame must avoid whole-body intermediate copies");
+    }
   }
 
   private static void expectThrows(Class<? extends Throwable> type, ThrowingRunnable action, String message)

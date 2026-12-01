@@ -117,8 +117,9 @@ export function createShortVideoHoldSpeedController({
   // released. Consume that pointer's eventual click without a short timer;
   // the next real pointerdown clears this marker, and keyboard clicks remain
   // native (detail === 0).
+  const shouldSuppressClick = (event) => consumedClick && Number(event.detail || 0) !== 0;
   listen("click", (event) => {
-    if (!consumedClick || Number(event.detail || 0) === 0) return;
+    if (!shouldSuppressClick(event)) return;
     consumedClick = false;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -132,11 +133,12 @@ export function createShortVideoHoldSpeedController({
     clearPending();
     detachGlobals();
     listeners.splice(0).forEach(([name, listener, capture]) => player.removeEventListener(name, listener, capture));
+    if (player.shortVideoShouldSuppressHoldClick === shouldSuppressClick) delete player.shortVideoShouldSuppressHoldClick;
     if (player.shortVideoCancelHoldSpeed === cancel) delete player.shortVideoCancelHoldSpeed;
     if (player.shortVideoDisposeHoldSpeed === dispose) {
       delete player.shortVideoDisposeHoldSpeed;
       delete player.dataset.holdSpeedBound;
     }
   };
-  return { cancel, dispose };
+  return { cancel, dispose, shouldSuppressClick };
 }

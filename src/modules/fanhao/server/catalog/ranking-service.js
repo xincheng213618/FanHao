@@ -1,7 +1,68 @@
 const RANKING_COVER_BATCH_SIZE = 200;
+const RANKING_COVER_SEEK_MIN_BATCH = 8;
+const RANKING_COVER_CANDIDATES_PER_WORK = 4;
 const DEFAULT_RANKING_KEY = "y2025";
 const RANKING_PREWARM_PAGE_SIZE = 64;
 const RANKING_PAGE_CACHE_LIMIT = 64;
+
+const rankingCoverSeekSql = `
+  SELECT CAST(image.owner_id AS TEXT) AS work_id, image.remote_url
+  FROM json_each(?) AS requested
+  CROSS JOIN fanhao_images.images AS image ON image.id = COALESCE(
+    (SELECT ranked.id FROM fanhao_images.images AS ranked INDEXED BY idx_images_owner
+     WHERE ranked.owner_type = 'work' AND ranked.owner_id = requested.value AND ranked.kind = 'cover'
+       AND ranked.source = 'javdb_rankings' ORDER BY ranked.id LIMIT 1),
+    (SELECT fallback.id FROM fanhao_images.images AS fallback INDEXED BY idx_images_owner
+     WHERE fallback.owner_type = 'work' AND fallback.owner_id = requested.value AND fallback.kind = 'cover'
+     ORDER BY fallback.id LIMIT 1)
+  )
+`;
+
+function canSeekRankingCovers(db, requested) {
+  try {
+    const shape = db.prepare(`SELECT type FROM pragma_table_xinfo('images', 'fanhao_images')
+      WHERE name = 'owner_id' AND hidden = 0
+        AND EXISTS (SELECT 1 FROM fanhao_images.sqlite_schema WHERE name = 'images' AND type = 'table')`).all();
+    if (shape[0]?.type !== "INTEGER") return false;
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${rankingCoverSeekSql}`).all(requested);
+    return plan.some(({ detail }) => detail === "SEARCH image USING INTEGER PRIMARY KEY (rowid=?)")
+      && ["ranked", "fallback"].every(alias => plan.some(({ detail }) => detail.startsWith(`SEARCH ${alias} USING `)
+        && detail.endsWith("(owner_type=? AND owner_id=? AND kind=?)")));
+  } catch {
+    return false;
+  }
+}
+
+function readRankingCoverBatch(db, workIds) {
+  const ownerIds = workIds.map(() => "?").join(", ");
+  const readAll = () => db.prepare(`
+    SELECT CAST(owner_id AS TEXT) AS work_id, remote_url
+    FROM fanhao_images.images
+    WHERE owner_type = 'work' AND owner_id IN (${ownerIds}) AND kind = 'cover'
+    ORDER BY owner_id ASC, CASE WHEN source = 'javdb_rankings' THEN 0 ELSE 1 END, id ASC
+  `).all(...workIds);
+  if (workIds.length < RANKING_COVER_SEEK_MIN_BATCH || db.isTransaction !== false) return readAll();
+  let expanded;
+  try {
+    // A covering probe counts only up to the point where resolving one row per work pays off.
+    expanded = db.prepare(`SELECT 1 FROM fanhao_images.images INDEXED BY idx_images_owner
+      WHERE owner_type = 'work' AND owner_id IN (${ownerIds}) AND kind = 'cover'
+      LIMIT 1 OFFSET ?`).all(...workIds, workIds.length * RANKING_COVER_CANDIDATES_PER_WORK).length > 0;
+  } catch { /* Older stores can use the original bulk read. */ }
+  if (!expanded) return readAll();
+  const requested = JSON.stringify(workIds);
+  db.exec("BEGIN");
+  try {
+    // Check the access plan and choose the winning IDs in the same snapshot.
+    // Choose by ID so a preferred row with a NULL URL still wins.
+    const rows = canSeekRankingCovers(db, requested) ? db.prepare(rankingCoverSeekSql).all(requested) : readAll();
+    db.exec("COMMIT");
+    return rows;
+  } catch (error) {
+    try { if (db.isTransaction) db.exec("ROLLBACK"); } catch { /* Keep the cover read error. */ }
+    throw error;
+  }
+}
 
 export function createRankingService({
   clampInteger,
@@ -199,20 +260,8 @@ export function createRankingService({
 
     for (let offset = 0; offset < workIds.length; offset += RANKING_COVER_BATCH_SIZE) {
       const batch = workIds.slice(offset, offset + RANKING_COVER_BATCH_SIZE);
-      const placeholders = batch.map(() => "?").join(", ");
       try {
-        const coverRows = getCoreDb()
-          .prepare(
-            `
-            SELECT CAST(owner_id AS TEXT) AS work_id, remote_url
-            FROM fanhao_images.images
-            WHERE owner_type = 'work'
-              AND owner_id IN (${placeholders})
-              AND kind = 'cover'
-            ORDER BY owner_id ASC, CASE WHEN source = 'javdb_rankings' THEN 0 ELSE 1 END, id ASC
-            `
-          )
-          .all(...batch);
+        const coverRows = readRankingCoverBatch(getCoreDb(), batch);
         for (const coverRow of coverRows) {
           if (!coverUrlByWorkId.has(coverRow.work_id)) {
             coverUrlByWorkId.set(coverRow.work_id, coverRow.remote_url || "");

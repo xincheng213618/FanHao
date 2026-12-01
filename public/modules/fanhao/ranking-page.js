@@ -84,9 +84,15 @@ export function createRankingPage(deps) {
   }
 
   function enter(options = {}) {
-    clearWorkFilter();
-    state.sortMode = "ranking";
-    if (els.sortSelect) els.sortSelect.value = "ranking";
+    const selection = options.workListPosition?.ranking;
+    if (selection) {
+      selectedScope = selection.scope;
+      state.selectedRankingKey = selection.key;
+    } else {
+      clearWorkFilter();
+      state.sortMode = "ranking";
+    }
+    if (els.sortSelect) els.sortSelect.value = state.sortMode;
     loadRankings();
     syncRouteAfterNavigation(options);
   }
@@ -268,7 +274,7 @@ export function createRankingPage(deps) {
     panel.title.textContent = data.label || "TOP250";
     panel.meta.textContent = data.updatedAt ? `更新于 ${formatDate(data.updatedAt) || data.updatedAt}` : "未缓存";
     panel.sourceLink.hidden = !state.rankingPageUrl;
-    panel.refreshButton.hidden = !canManageWebLibrary(state.accessMode === "local");
+    panel.refreshButton.hidden = !canManageWebLibrary();
     if (state.rankingPageUrl) panel.sourceLink.href = state.rankingPageUrl;
     else panel.sourceLink.removeAttribute("href");
   }
@@ -444,6 +450,7 @@ export function createRankingPage(deps) {
     cancelPendingRequests,
     enter,
     prefetchEntry,
+    listSelection: () => ({ key: state.selectedRankingKey, scope: selectedScope }),
     loadMoreRankingWorks,
     loadRankings,
     loadRankingWorks,

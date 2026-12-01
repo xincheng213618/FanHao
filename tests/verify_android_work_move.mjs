@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { setAccountOwner } from "../android-client/www/js/account-owner.js";
 import { routeWorksApi } from "../src/modules/fanhao/server/works/routes-api.js";
 import {
   createAndroidWorkMoveController,
@@ -48,7 +49,7 @@ assert.doesNotMatch(source, /targetDirectory|targetPath|rootPath/, "Android must
 const clientVersion = /export const CLIENT_VERSION = "([^"]+)";/.exec(read("android-client/www/js/config.js"))?.[1];
 assert(clientVersion && source.includes(`cache.js?v=${clientVersion}`), "Android move cache invalidation must share the integrated application module version");
 assert.match(read("android-client/www/modules/fanhao/features/works/actions.js"), /迁移作品 \/ 查看状态/, "work detail must expose the durable move action from its More menu");
-assert.match(read("android-client/www/modules/fanhao/android-module.js"), /handleBack: \(\) => detailViews\.handleBack/, "native Android back must close a work-move dialog before leaving its detail route");
+assert.match(read("android-client/www/modules/fanhao/android-module.js"), /handleBack:[\s\S]{0,240}\bdetailViews\.handleBack(?:\?\.)?\(\)/, "native Android back must close a work-move dialog before leaving its detail route");
 assert.match(read("src/modules/fanhao/server/works/routes-api.js"), /move-targets[\s\S]{0,500}requireLocalAdmin/, "server target list must keep the local-admin boundary");
 assert.match(read("src/modules/fanhao/server/admin/admin-core-mutation-service.js"), /function listWorkMoveTargets/, "server must own target-directory resolution");
 
@@ -190,6 +191,8 @@ slowPost.resolve({ job: { id: "a-job", workId: "42", status: "queued" } });
 assert.equal(await pendingTargets, null, "a pending target response must be discarded after a server switch");
 await pendingStart;
 assert.equal(scopeStorage.get(workMoveRequestStorageKey("http://b:29998", "42")), undefined, "a POST completed after switch must not write B recovery state");
+assert.equal(JSON.parse(scopeStorage.get(workMoveRequestStorageKey("http://a:29998", "42"))).jobId, "a-job",
+  "a POST completed after switch must retain its accepted receipt on the submitting source");
 assert.equal(scopeMessages.length, 0, "a POST completed after switch must not announce into B");
 scopedController.detach();
 
@@ -240,6 +243,142 @@ sameRoutePost.resolve({ job: { id: "same-job", workId: "42", status: "queued" } 
 await staleSameRouteStart;
 assert.equal(sameRouteMessages.length, 0, "a same-server route change must fence a completed POST");
 sameRouteController.detach();
+
+const reopenBase = "http://reopened:29998";
+const reopenedWork = { id: "42", title: "Reopened fixture" };
+const reopenStorage = new Map(), reopenCalls = [];
+const admitted = deferred();
+let reopenedPolls = 0;
+globalThis.window.localStorage = {
+  getItem: (key) => reopenStorage.get(key) || null,
+  setItem: (key, value) => reopenStorage.set(key, String(value)),
+  removeItem: (key) => reopenStorage.delete(key)
+};
+const reopeningController = createAndroidWorkMoveController({
+  getActiveUrl: () => reopenBase,
+  request(_base, endpoint, options = {}) {
+    reopenCalls.push({ endpoint, options });
+    if (endpoint.includes("/move-to-person")) return admitted.promise;
+    return Promise.resolve({ job: null });
+  },
+  async delay() {
+    reopenedPolls++;
+    throw Object.assign(new Error("fixture poll stop"), { name: "AbortError" });
+  }
+});
+await reopeningController.attach(reopenedWork);
+const admission = reopeningController.startMove(reopenedWork, { id: "7", name: "original destination" });
+const journalKey = workMoveRequestStorageKey(reopenBase, "42");
+const originalCommand = JSON.parse(reopenStorage.get(journalKey));
+reopeningController.detach();
+const reopen = reopeningController.attach(reopenedWork);
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(JSON.parse(reopenStorage.get(journalKey) || "null")?.idempotencyKey, originalCommand.idempotencyKey,
+  "returning before the first POST settles must keep the original durable command");
+const conflictingStart = reopeningController.startMove(reopenedWork, { id: "8", name: "different destination" });
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(reopenCalls.filter(({ endpoint }) => endpoint.includes("/move-to-person")).length, 1,
+  "an unsettled admission cannot admit another command even after reopening the work");
+assert.notEqual(reopenCalls.find(({ endpoint }) => endpoint.includes("/move-to-person")).options.signal?.aborted, true,
+  "leaving a work must not abort the admission request that already reached the server");
+admitted.resolve({ job: { id: "admitted-job", workId: "42", status: "queued" } });
+await Promise.all([admission, reopen, conflictingStart]);
+assert.deepEqual(JSON.parse(reopenStorage.get(journalKey)), { ...originalCommand, jobId: "admitted-job" });
+assert.equal(reopenedPolls, 1, "the reopened detail adopts the accepted job and owns its poll");
+reopeningController.detach();
+
+const uncertainBase = "http://uncertain:29998";
+const uncertainKey = workMoveRequestStorageKey(uncertainBase, reopenedWork.id);
+const uncertainRequests = [];
+let uncertainRefreshed = 0;
+const failingAdmission = createAndroidWorkMoveController({
+  getActiveUrl: () => uncertainBase,
+  async request(_base, endpoint, options = {}) {
+    if (!endpoint.includes("/move-to-person")) return { job: null };
+    uncertainRequests.push(options.body);
+    throw new Error("请求超时，已保留本地缓存");
+  }
+});
+await failingAdmission.attach(reopenedWork);
+await failingAdmission.startMove(reopenedWork, { id: "7", name: "original destination" });
+const uncertainCommand = uncertainRequests[0];
+assert.deepEqual(JSON.parse(reopenStorage.get(uncertainKey)), { idempotencyKey: uncertainCommand.idempotencyKey, targetId: "7" },
+  "a timeout and a missing journal row leave the already sent command unconfirmed");
+failingAdmission.detach();
+const coldRecovery = createAndroidWorkMoveController({
+  getActiveUrl: () => uncertainBase,
+  renderWorkDetail: () => { uncertainRefreshed++; },
+  clearDetailCache: async () => {},
+  async request(_base, endpoint, options = {}) {
+    if (!endpoint.includes("/move-to-person")) return { job: null };
+    uncertainRequests.push(options.body);
+    return { job: { id: "completed-during-restart", workId: reopenedWork.id, status: "completed" } };
+  }
+});
+await coldRecovery.attach(reopenedWork);
+await coldRecovery.startMove(reopenedWork, { id: "8", name: "different destination" });
+assert.equal(uncertainRequests.length, 1, "a fresh client must preserve the original target for an unconfirmed durable command");
+await coldRecovery.startMove(reopenedWork, { id: "7", name: "original destination" });
+assert.deepEqual(uncertainRequests, [uncertainCommand, uncertainCommand], "recovery resubmits exactly the same command key");
+assert.equal(uncertainRefreshed, 1, "replay may already be completed and should refresh detail immediately");
+assert.equal(reopenStorage.has(uncertainKey), false);
+coldRecovery.detach();
+
+const accountBase = "http://move-account:29998";
+const legacyAccountKey = workMoveRequestStorageKey(accountBase, reopenedWork.id);
+const legacyAccountCommand = JSON.stringify({ idempotencyKey: "legacy-local-command", targetId: "5" });
+reopenStorage.set(legacyAccountKey, legacyAccountCommand);
+const accountAKey = workMoveRequestStorageKey(accountBase, reopenedWork.id, "account:moveA");
+const accountBKey = workMoveRequestStorageKey(accountBase, reopenedWork.id, "account:moveB");
+const accountAdmission = deferred();
+const accountMessages = [], accountRequests = [];
+let accountPolls = 0;
+setAccountOwner(accountBase, "account:moveA");
+const accountController = createAndroidWorkMoveController({
+  getActiveUrl: () => accountBase,
+  renderMessage: (message) => accountMessages.push(message),
+  async request(_base, endpoint, options = {}) {
+    accountRequests.push({ endpoint, options });
+    if (endpoint.includes("/move-to-person")) {
+      if (options.accountScope.owner === "account:moveA") return accountAdmission.promise;
+      return { job: { id: "current-account-job", workId: reopenedWork.id, status: "queued" } };
+    }
+    return { job: null };
+  },
+  async delay() {
+    accountPolls++;
+    throw Object.assign(new Error("fixture poll stop"), { name: "AbortError" });
+  }
+});
+await accountController.attach(reopenedWork);
+const sourceAccountStart = accountController.startMove(reopenedWork, { id: "7", name: "original destination" });
+const sourceAccountCommand = reopenStorage.get(accountAKey);
+setAccountOwner(accountBase, "account:moveB");
+await accountController.attach(reopenedWork);
+assert.deepEqual(accountRequests.map(({ endpoint }) => endpoint), ["/api/works/42/move-job", "/api/works/42/move-to-person", "/api/works/42/move-job"],
+  "a signed-in account must read neither the previous account's command nor the unowned legacy key");
+await accountController.startMove(reopenedWork, { id: "8", name: "current account destination" });
+assert.equal(accountRequests.filter(({ endpoint }) => endpoint.includes("/move-to-person")).length, 2,
+  "an unfinished submission by one account must not latch another account's action");
+assert.deepEqual(accountRequests.filter(({ endpoint }) => endpoint.includes("/move-to-person")).map(({ options }) => options.accountScope.owner),
+  ["account:moveA", "account:moveB"]);
+accountAdmission.resolve({ job: { id: "old-account-job", workId: reopenedWork.id, status: "queued" } });
+await sourceAccountStart;
+assert.equal(reopenStorage.get(accountAKey), sourceAccountCommand, "an old-account receipt cannot change recovery state after the account switches");
+assert.equal(JSON.parse(reopenStorage.get(accountBKey)).jobId, "current-account-job", "the new account owns its own receipt");
+assert.equal(accountPolls, 1, "only the current account can start a poll");
+assert.deepEqual(accountMessages, ["已创建迁移任务：current account destination。"], "only the owning account can announce a receipt");
+assert.equal(reopenStorage.get(legacyAccountKey), legacyAccountCommand, "signed-in accounts leave the old local journal intact");
+const requestsBeforePending = accountRequests.length;
+setAccountOwner(accountBase, "pending");
+await accountController.attach(reopenedWork);
+await accountController.startMove(reopenedWork, { id: "5", name: "legacy destination" });
+assert.equal(accountRequests.length, requestsBeforePending, "an unresolved account must not restore a receipt or submit a command");
+setAccountOwner(accountBase, "guest");
+await accountController.attach(reopenedWork);
+assert.equal(accountRequests.at(-1).endpoint, "/api/works/42/move-job?idempotencyKey=legacy-local-command",
+  "the local guest can still recover an unowned command written by an older Android client");
+accountController.detach();
 
 let cleanupAttempts = 0;
 const cleanupJob = { id: "cleanup-job", workId: "42", status: "cleanup_pending", retryRequired: true };

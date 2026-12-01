@@ -23,8 +23,10 @@ for (const [url, hash] of Object.entries(hashes)) {
   assert.equal(createHash("sha256").update(oldSources[url]).digest("hex"), hash);
   currentSources[url] = fs.readFileSync(path.join(www, url), "utf8").replaceAll("\r\n", "\n");
 }
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-host-reset"));
+assert.ok(process.argv.slice(2).every(value => ["--legacy-host-reset", "--media-normalization-only", "--measure-media-normalization"].includes(value)));
 const negative = process.argv.includes("--legacy-host-reset");
+const measureNormalization = process.argv.includes("--measure-media-normalization");
+const normalizationOnly = measureNormalization || process.argv.includes("--media-normalization-only");
 if (negative) {
   const condition = "!preserveShortVideoHome && !preserveMangaLibraryActions && !preserveChannelList";
   assert.equal(currentSources["/app.js"].split(condition).length, 3);
@@ -40,10 +42,29 @@ function item(index, prefix = "") {
     category: "Synthetic", year: "2026", size: 1000000 + index, updatedAt: "2026-11-05T00:00:00Z",
     coverUrl: `/synthetic/${prefix}cover-${index}.svg`, movieMetadata: { title: `合成影片 ${index}`, year: "2026", rating: 7.5, genres: ["合成"] } };
 }
+function movieWithLegacyMetadata(index) {
+  const base = item(index);
+  const movieMetadata = { ...base.movieMetadata, subjectType: "Movie", episodeCount: "0", episodeDuration: "00:00" };
+  if (index % 4) return { ...base, movieMetadata };
+  return { ...base, title: `错误匹配 ${index}`, movieMetadata: { ...movieMetadata, title: `错误匹配 ${index}`,
+    movieTitle: base.title, episodeCount: "共 7 集" } };
+}
 function startup() {
   localStorage.setItem("fanhao.serverUrl", location.origin);
   localStorage.setItem("fanhao.android.lastView", JSON.stringify({ view: "channel", params: { mode: "movie" } }));
   window.__channelAudit = { realm: crypto.randomUUID(), host: null, updateServer: null, readers: [], cards: new WeakMap(), createdCards: 0, elements: 0, scrollWrites: [] };
+  const watchlistKey = "fanhao.android.media.watchlist.v1:" + JSON.stringify([location.origin, "guest"]);
+  localStorage.setItem(watchlistKey, JSON.stringify([{ kind: "movie", id: "movie-00000", title: "合成影片 0" }]));
+  __channelAudit.watchlistKey = watchlistKey;
+  __channelAudit.watchlistReads = 0;
+  __channelAudit.metadataChecks = 0;
+  __channelAudit.metadataNormalizeMs = 0;
+  __channelAudit.rowSignatures = 0;
+  const getItem = Storage.prototype.getItem;
+  Storage.prototype.getItem = function (key) {
+    if (typeof key === "string" && key.startsWith("fanhao.android.media.watchlist.v1:")) __channelAudit.watchlistReads++;
+    return getItem.call(this, key);
+  };
   const create = document.createElement;
   document.createElement = function (...args) { __channelAudit.elements++; return create.apply(this, args); };
   const fetch = window.fetch.bind(window);
@@ -66,6 +87,19 @@ function instrument(source, url) {
     const card = "    card.className = `channel-card ${mode}`;";
     assert.equal(source.split(card).length, 2);
     source = source.replace(card, `${card}\n    window.__channelAudit.cards.set(card, item);`);
+    const conflict = "export function movieMetadataHasSeriesConflict(metadata = {}) {";
+    assert.equal(source.split(conflict).length, 2);
+    source = source.replace(conflict, `${conflict}\n  window.__channelAudit.metadataChecks++;`);
+    const normalize = /^export function normalizeMediaMetadataPayload\((.*)\) \{/m;
+    assert.match(source, normalize);
+    source = source.replace(normalize, `export function normalizeMediaMetadataPayload(...args) {
+  const start = performance.now();
+  try { return normalizeMediaMetadataPayloadAudited(...args); }
+  finally { window.__channelAudit.metadataNormalizeMs += performance.now() - start; }
+}
+function normalizeMediaMetadataPayloadAudited($1) {`);
+    const signature = "      const signature = JSON.stringify(items[index]);";
+    source = source.replace(signature, `${signature}\n      window.__channelAudit.rowSignatures++;`);
   }
   return source;
 }
@@ -108,7 +142,7 @@ async function surface(sources) {
         if (gate) { gate.used = true; pending.add(gate); gate.requested(); await gate.promise; pending.delete(gate); if (gate.error) return send(JSON.stringify({ error: gate.error }), "application/json", 503); }
         return send(JSON.stringify(payload));
       }
-      if (apiPath.startsWith("/synthetic/")) { f?.covers.push(apiPath); return send('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="340"><rect width="240" height="340" fill="#759477"/></svg>', "image/svg+xml"); }
+      if (apiPath.startsWith("/synthetic/") || /^\/media\/gallery-media-cover\/movie-\d+$/.test(apiPath)) { f?.covers.push(apiPath); return send('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="340"><rect width="240" height="340" fill="#759477"/></svg>', "image/svg+xml"); }
       if (url.pathname === "/favicon.ico") return send("", "image/x-icon", 204);
       const relative = url.pathname === "/" ? "/index.html" : url.pathname;
       const target = path.resolve(www, `.${relative}`); assert.ok(target.startsWith(`${www}${path.sep}`));
@@ -119,8 +153,8 @@ async function surface(sources) {
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const result = { base, async open(count = 12000) {
-    const id = `case-${++sequence}`, f = { id, items: Array.from({ length: count }, (_, index) => item(index)), requests: [], covers: [], holds: [], revision: "synthetic-stable" };
+  const result = { base, async open(count = 12000, createItem = item) {
+    const id = `case-${++sequence}`, f = { id, items: Array.from({ length: count }, (_, index) => createItem(index)), requests: [], covers: [], holds: [], revision: "synthetic-stable" };
     cases.set(id, f);
     f.context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, extraHTTPHeaders: { "X-Fixture-Case": id } });
     f.page = await f.context.newPage(); f.page.on("pageerror", error => failures.push(error.message));
@@ -180,6 +214,11 @@ async function settleViewport(page) {
 async function verifyNative(surface) {
   const f = await surface.open(2160);
   try {
+    const toggles = f.page.locator("#viewContent .media-watch-toggle");
+    assert.equal(await toggles.first().getAttribute("aria-pressed"), "true", "the initial page paints its saved title");
+    await f.page.evaluate(() => localStorage.setItem(__channelAudit.watchlistKey, JSON.stringify([
+      { kind: "movie", id: "movie-00720", title: "合成影片 720" }
+    ])));
     await f.page.waitForFunction(() => { const img = document.querySelector("#viewContent .channel-card img"); return img?.complete && img.naturalWidth > 0; });
     await saveNodes(f.page); await f.page.evaluate(() => { __channelAudit.oldImage = __channelAudit.oldCard.querySelector("img"); window.scrollTo({ top: 5000, behavior: "auto" }); });
     const position = await settleViewport(f.page); assert.equal(position.stable, 3);
@@ -193,6 +232,14 @@ async function verifyNative(surface) {
     await f.page.locator("#viewContent .channel-card").nth(720).scrollIntoViewIfNeeded();
     await f.page.waitForFunction(() => { const img = document.querySelectorAll("#viewContent .channel-card")[720]?.querySelector("img"); return img?.complete && img.naturalWidth > 0; });
     assert.ok(f.covers.includes("/synthetic/cover-720.svg"));
+    const appended = toggles.nth(720);
+    assert.equal(await appended.getAttribute("aria-pressed"), "true", "an appended page paints storage changes since the first page");
+    await f.page.evaluate(() => localStorage.setItem(__channelAudit.watchlistKey, JSON.stringify([
+      { kind: "movie", id: "external-edit", title: "外部加入的电影" }
+    ])));
+    await appended.click();
+    assert.deepEqual(await f.page.evaluate(() => JSON.parse(localStorage.getItem(__channelAudit.watchlistKey)).map(item => item.id)),
+      ["external-edit", "movie-00720"], "a mounted toggle mutates current storage instead of its painting snapshot");
     await f.page.evaluate(() => document.querySelector("#viewContent .channel-more").focus({ preventScroll: true }));
     await f.page.keyboard.press("Space"); await ready(f.page, 2160);
     assert.equal(await f.page.evaluate(() => __channelAudit.cards.get(document.activeElement)?.id), "movie-02159", "EOF focuses the actual final card");
@@ -265,25 +312,58 @@ async function verifyAccount(surface) {
   } finally { for (const gate of f.holds) gate.release(); await f.context.close(); }
 }
 
+async function verifyMediaNormalization(surface) {
+  const count = 7200, f = await surface.open(count, movieWithLegacyMetadata);
+  try {
+    const samples = () => f.page.evaluate(() => ({ checks: __channelAudit.metadataChecks, signatures: __channelAudit.rowSignatures,
+      payloadMs: Number(__channelAudit.metadataNormalizeMs.toFixed(2)) }));
+    const initial = await samples();
+    const first = await f.page.locator(".channel-card").first().elementHandle();
+    for (let page = 2; page <= count / 720; page++) await more(f, page * 720);
+    const final = await samples();
+    const append = Object.fromEntries(Object.keys(final).map(key => [key, Number((final[key] - initial[key]).toFixed(2))]));
+    const reads = f.requests.filter(value => value.path === "/api/image-library/items");
+    assert.deepEqual(reads.map(read => [Number(read.query.offset), read.rows]), Array.from({ length: 10 }, (_, index) => [index * 720, 720]));
+    assert.equal(await first.evaluate(node => node.isConnected && node.textContent.includes("合成影片 0") && node.textContent.includes("资料待核对")), true);
+    console.log(JSON.stringify({ mediaNormalization: measureNormalization ? "baseline" : "current", count, ...append }));
+    if (!measureNormalization) {
+      assert.ok(append.checks <= 3 * (count - 720), "media append should only classify newly accepted DTOs");
+      assert.equal(append.signatures, count - 720, "legacy-corrected rows retain their projection and skip repeated stringification");
+      f.items[0] = { ...item(0), title: "新服务修正资料", movieMetadata: { ...item(0).movieMetadata, title: "新服务修正资料" } };
+      f.revision = "updated-movie-metadata";
+      await f.page.evaluate(() => __channelAudit.host.navigation.showView("channel", { mode: "movie" }));
+      await f.page.getByText("新服务修正资料", { exact: true }).waitFor();
+      assert.equal(await f.page.locator(".channel-card").first().getByText("资料待核对").count(), 0, "new DTOs with a reused ID are independently evaluated");
+    }
+  } finally { await f.context.close(); }
+}
+
 try {
   browser = await chromium.launch({ executablePath, headless: true });
   const oldSurface = await surface(oldSources), nextSurface = await surface(currentSources);
-  const old = await oldSurface.open(), next = await nextSurface.open();
-  try {
-    compare(await snapshot(next.page), await snapshot(old.page), "complete initial channel DTO/DOM/header");
-    for (let page = 2; page <= 10; page++) { await more(old, page * 720); await more(next, page * 720); compare(await snapshot(next.page), await snapshot(old.page), `complete channel page ${page}`); }
-    const stats = async f => ({ ...(await f.page.evaluate(() => ({ cards: __channelAudit.createdCards, elements: __channelAudit.elements }))), api: f.requests.filter(value => value.path === "/api/image-library/items") });
-    const scale = { before: await stats(old), current: await stats(next) };
-    compare(scale.current.api, scale.before.api, "network retains true offset page requests");
-    console.log(JSON.stringify({ comparisons, negativeControl: negative, scale }));
-    assert.equal(scale.before.cards, 39600); assert.equal(scale.current.cards, 7200, "actual host creates only each new page's cards");
-    assert.equal(await next.page.locator("#viewContent .media-watch-entry").count(), 1);
-    const watchCardElements = await next.page.locator("#viewContent .media-watch-card, #viewContent .media-watch-card > .media-watch-toggle").count();
-    assert.equal(watchCardElements, 14400, "each movie adds one wrapper and one independent watchlist action");
-    assert.ok(scale.current.elements - watchCardElements < 60000, "actual host DOM work remains proportional to accepted rows");
-    await verifyFailure(nextSurface); await verifyRetirement(nextSurface); await verifyPhotoAdapter(nextSurface); await verifyAccount(nextSurface); const native = await verifyNative(nextSurface);
+  if (!negative) await verifyMediaNormalization(nextSurface);
+  if (normalizationOnly) {
     assert.deepEqual(failures, []);
-    console.log(JSON.stringify({ comparisons, native }));
-    assert.equal(native.card, true); assert.equal(native.image, true);
-  } finally { await old.context.close(); await next.context.close(); }
+  } else {
+    const old = await oldSurface.open(), next = await nextSurface.open();
+    try {
+      compare(await snapshot(next.page), await snapshot(old.page), "complete initial channel DTO/DOM/header");
+      for (let page = 2; page <= 10; page++) { await more(old, page * 720); await more(next, page * 720); compare(await snapshot(next.page), await snapshot(old.page), `complete channel page ${page}`); }
+      const stats = async f => ({ ...(await f.page.evaluate(() => ({ cards: __channelAudit.createdCards, elements: __channelAudit.elements,
+        watchlistReads: __channelAudit.watchlistReads }))), api: f.requests.filter(value => value.path === "/api/image-library/items") });
+      const scale = { before: await stats(old), current: await stats(next) };
+      compare(scale.current.api, scale.before.api, "network retains true offset page requests");
+      console.log(JSON.stringify({ comparisons, negativeControl: negative, scale }));
+      assert.equal(scale.before.cards, 39600); assert.equal(scale.current.cards, 7200, "actual host creates only each new page's cards");
+      assert.equal(scale.current.watchlistReads, 10, "the initial page and nine appends read watchlist storage once per batch");
+      assert.equal(await next.page.locator("#viewContent .media-watch-entry").count(), 1);
+      const watchCardElements = await next.page.locator("#viewContent .media-watch-card, #viewContent .media-watch-card > .media-watch-toggle").count();
+      assert.equal(watchCardElements, 14400, "each movie adds one wrapper and one independent watchlist action");
+      assert.ok(scale.current.elements - watchCardElements < 60000, "actual host DOM work remains proportional to accepted rows");
+      await verifyFailure(nextSurface); await verifyRetirement(nextSurface); await verifyPhotoAdapter(nextSurface); await verifyAccount(nextSurface); const native = await verifyNative(nextSurface);
+      assert.deepEqual(failures, []);
+      console.log(JSON.stringify({ comparisons, native }));
+      assert.equal(native.card, true); assert.equal(native.image, true);
+    } finally { await old.context.close(); await next.context.close(); }
+  }
 } finally { await browser?.close(); for (const value of surfaces) await value.close(); }

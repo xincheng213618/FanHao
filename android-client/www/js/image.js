@@ -1,6 +1,7 @@
-import { captureCachedImageFence, readCachedImage, writeCachedImage } from "./cache.js?v=assets-840c3df8b9e4";
+import { captureCachedImageFence, readCachedImage, writeCachedImage } from "./cache.js?v=assets-7b1ec4efd8a5";
 
 const IMAGE_PREPARE_RETRY_DELAYS_MS = Object.freeze([700, 900, 1200, 1600, 2200, 3000]);
+const PREVIEW_ACCESS_TOUCH_INTERVAL_MS = 30 * 1000;
 
 export function absoluteUrl(baseUrl, path) {
   if (!path) return "";
@@ -95,7 +96,9 @@ export async function loadPreviewImage(target, imageUrl, options = {}) {
   };
 
   try {
-    const cacheRead = readCachedImage(imageUrl, cacheOptions).catch(() => null);
+    const cacheRead = readCachedImage(imageUrl, {
+      ...cacheOptions, touchIntervalMs: PREVIEW_ACCESS_TOUCH_INTERVAL_MS
+    }).catch(() => null);
     const cached = cacheReadTimeoutMs > 0
       ? await Promise.race([cacheRead, delay(cacheReadTimeoutMs, null)])
       : await cacheRead;

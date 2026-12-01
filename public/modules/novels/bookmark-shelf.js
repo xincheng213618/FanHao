@@ -36,7 +36,7 @@ export function createNovelBookmarkShelf({ api, formatNumber, openBookmark, isRe
     const retry = section.querySelector("[data-retry]"), pager = section.querySelector("nav"), count = pager.querySelector("span");
     const previous = pager.querySelector("[data-prev]"), next = pager.querySelector("[data-next]");
     input.value = browse.query;
-    let records = null, lastOpen = null, composing = false;
+    let records = null, projection = null, lastOpen = null, composing = false;
     const current = () => {
       if (!section.isConnected || !section.open || !isReadingHome() || presentation !== browse) return false;
       try {
@@ -48,10 +48,20 @@ export function createNovelBookmarkShelf({ api, formatNumber, openBookmark, isRe
     function syncRows() {
       if (!records || !browse.metadata) return;
       const query = normalize(browse.query);
-      const groups = records.books.map(book => ({ ...book, currentBook: browse.metadata.get(book.id) }));
-      groups.sort((a, b) => (a.currentBook?.title || a.id).localeCompare(b.currentBook?.title || b.id));
-      const matches = groups.flatMap(book => book.items.filter(mark => !query || normalize(`${book.currentBook?.title || ""} ${mark.title}`).includes(query))
-        .map(mark => ({ book, mark })));
+      if (!projection || projection.records !== records || projection.metadata !== browse.metadata) {
+        const groups = records.books.map(book => ({ ...book, currentBook: browse.metadata.get(book.id) }));
+        groups.sort((a, b) => (a.currentBook?.title || a.id).localeCompare(b.currentBook?.title || b.id));
+        const rows = groups.flatMap(book => book.items.map(mark => ({ book, mark, searchText: null })));
+        projection = { records, metadata: browse.metadata, rows, matches: rows, query: "" };
+      }
+      if (query !== projection.query) {
+        projection.matches = query ? projection.rows.filter(row => {
+          row.searchText ??= normalize(`${row.book.currentBook?.title || ""} ${row.mark.title}`);
+          return row.searchText.includes(query);
+        }) : projection.rows;
+        projection.query = query;
+      }
+      const matches = projection.matches;
       const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
       browse.page = Math.max(0, Math.min(browse.page, pages - 1));
       pager.hidden = pages === 1;

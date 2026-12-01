@@ -117,13 +117,12 @@ async function verifySmartDetailCounts() {
       ? "music_track_state s CROSS JOIN music_tracks t ON t.id = s.track_id"
       : isMetadataOnlySmartMix(mix)
         ? "music_tracks t"
-        : "music_tracks t LEFT JOIN music_track_state s ON s.track_id = t.id";
-    const total = database.prepare(\`SELECT COUNT(*) AS count FROM \${countFrom} \${where}\`).get(...condition.args)?.count || 0;`;
+        : "music_tracks t LEFT JOIN music_track_state s ON s.track_id = t.id";`;
   assert.equal(source.split(countBlock).length, 2);
   // Restore only the complete former count SQL. Rows/ORDER BY, serializers,
   // summaries, facets and the real factory remain unchanged in this oracle.
   const previousSource = source.replace(countBlock,
-    "    const total = database.prepare(`SELECT COUNT(*) AS count FROM music_tracks t LEFT JOIN music_track_state s ON s.track_id = t.id ${where}`).get(...condition.args)?.count || 0;")
+    '    const countFrom = "music_tracks t LEFT JOIN music_track_state s ON s.track_id = t.id";')
     .replace(/from "(\.\/[^"]+)"/gu, (_, relative) => `from ${JSON.stringify(new URL(relative, storeUrl).href)}`);
   const { createMusicStore: previousFactory } = await import(`data:text/javascript;base64,${Buffer.from(previousSource).toString("base64")}`);
   const sparseGate = "const sparseState = qualifyState && canDriveSmartPlaylistFromState(database, mix, condition);";

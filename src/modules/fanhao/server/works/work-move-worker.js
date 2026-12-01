@@ -5,6 +5,7 @@ import { ensureRealPathWithinRoots } from "../../../../platform/server/library-p
 
 const RETRYABLE_CODES = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
 const VERIFY_SAMPLE_BYTES = 64 * 1024;
+const VERIFY_BUFFER_BYTES = 1024 * 1024;
 
 function validateWorkerPaths(...paths) {
   const roots = Array.isArray(workerData.allowedRoots) ? workerData.allowedRoots : [];
@@ -27,11 +28,12 @@ async function pathType(filePath) {
   }
 }
 
-async function renameWithRetry(sourcePath, targetPath, attempts = 8, delayMs = 450) {
+async function renameWithRetry(sourcePath, targetPath, attempts = 8, delayMs = 450, preflight) {
   let lastError = null;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       validateWorkerPaths(sourcePath, targetPath);
+      preflight?.();
       await fs.promises.rename(sourcePath, targetPath);
       return attempt;
     } catch (error) {
@@ -86,7 +88,7 @@ async function sameFile(targetPath, sourcePath, sourceFile) {
       sampleFile(sourcePath, sourceFile.size),
       sampleFile(targetPath, sourceFile.size)
     ]);
-    return sourceSample.equals(targetSample);
+    return sourceSample.equals(targetSample) && Boolean(compareFileContents(sourcePath, targetPath, sourceFile.size));
   } catch (error) {
     if (error?.code === "ENOENT") return false;
     throw error;
@@ -113,7 +115,46 @@ async function sampleFile(filePath, size) {
   }
 }
 
-async function matchingContent(sourcePath, targetPath, files, targetFiles) {
+function sameVersion(stat, before) {
+  return stat?.ino && stat.ino === before.ino && stat.dev === before.dev && stat.size === before.size
+    && stat.mtimeNs === before.mtimeNs && stat.ctimeNs === before.ctimeNs;
+}
+
+function readChunk(handle, buffer, length, position) {
+  let offset = 0;
+  while (offset < length) {
+    const count = fs.readSync(handle, buffer, offset, length - offset, position + offset);
+    if (!count) return false;
+    offset += count;
+  }
+  return true;
+}
+
+function compareFileContents(sourcePath, targetPath, size) {
+  validateWorkerPaths(sourcePath, targetPath);
+  const source = fs.openSync(sourcePath, "r");
+  let target;
+  try {
+    target = fs.openSync(targetPath, "r");
+    const sourceStat = fs.fstatSync(source, { bigint: true }), targetStat = fs.fstatSync(target, { bigint: true });
+    if (!sourceStat.isFile() || !targetStat.isFile() || sourceStat.size !== BigInt(size) || targetStat.size !== sourceStat.size) return null;
+    const capacity = Math.min(VERIFY_BUFFER_BYTES, size);
+    const sourceBuffer = Buffer.allocUnsafe(capacity), targetBuffer = Buffer.allocUnsafe(capacity);
+    for (let position = 0; position < size; position += capacity) {
+      const count = Math.min(capacity, size - position);
+      if (!readChunk(source, sourceBuffer, count, position) || !readChunk(target, targetBuffer, count, position)
+        || !sourceBuffer.subarray(0, count).equals(targetBuffer.subarray(0, count))) return null;
+    }
+    if (!sameVersion(fs.fstatSync(source, { bigint: true }), sourceStat)
+      || !sameVersion(fs.fstatSync(target, { bigint: true }), targetStat)) return null;
+    return { sourceStat, targetStat };
+  } finally {
+    try { if (target !== undefined) fs.closeSync(target); }
+    finally { fs.closeSync(source); }
+  }
+}
+
+async function matchingContent(sourcePath, targetPath, files, targetFiles, proof) {
   const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
   parentPort.postMessage({ type: "progress", phase: "verifying", completedFiles: 0, totalFiles: files.length, completedBytes: 0, totalBytes });
   await delay(Number(workerData.delayBeforeVerificationMs || 0));
@@ -123,11 +164,15 @@ async function matchingContent(sourcePath, targetPath, files, targetFiles) {
     const file = files[index];
     const target = targetFiles.get(file.relativePath.toLowerCase());
     if (!target || target.size !== file.size) return false;
-    const [sourceSample, targetSample] = await Promise.all([
-      sampleFile(path.join(sourcePath, file.relativePath), file.size),
-      sampleFile(path.join(targetPath, target.relativePath), target.size)
-    ]);
-    if (!sourceSample.equals(targetSample)) return false;
+    const sourceFile = path.join(sourcePath, file.relativePath), targetFile = path.join(targetPath, target.relativePath);
+    if (proof) {
+      const state = compareFileContents(sourceFile, targetFile, file.size);
+      if (!state) return false;
+      proof.push({ sourceRelative: file.relativePath, targetRelative: target.relativePath, ...state });
+    } else {
+      const [sourceSample, targetSample] = await Promise.all([sampleFile(sourceFile, file.size), sampleFile(targetFile, target.size)]);
+      if (!sourceSample.equals(targetSample)) return false;
+    }
     completedBytes += file.size;
     parentPort.postMessage({ type: "progress", phase: "verifying", completedFiles: index + 1, totalFiles: files.length, completedBytes, totalBytes });
   }
@@ -170,17 +215,46 @@ async function copyTree(sourcePath, stagingPath) {
   return tree;
 }
 
-async function verifyTrees(sourcePath, targetPath) {
+async function verifyTrees(sourcePath, targetPath, { allowExtraTarget = false, sampleOnly = false } = {}) {
   const [source, target] = await Promise.all([collectTree(sourcePath), collectTree(targetPath)]);
-  if (source.files.length !== target.files.length || source.totalBytes !== target.totalBytes) return false;
+  if (!allowExtraTarget && (source.files.length !== target.files.length || source.totalBytes !== target.totalBytes)) return null;
   const targetFiles = new Map(target.files.map((file) => [file.relativePath.toLowerCase(), file]));
-  return matchingContent(sourcePath, targetPath, source.files, targetFiles);
+  if (targetFiles.size !== target.files.length || new Set(source.files.map((file) => file.relativePath.toLowerCase())).size !== source.files.length) return null;
+  const files = sampleOnly ? null : [];
+  const directories = sampleOnly ? null : source.directories.map((relative) => ({
+    relative, stat: fs.lstatSync(path.join(sourcePath, relative), { bigint: true })
+  }));
+  const targetRoot = sampleOnly ? null : fs.lstatSync(targetPath, { bigint: true });
+  return await matchingContent(sourcePath, targetPath, source.files, targetFiles, files)
+    ? { sourcePath, targetPath, targetRoot, directories, files } : null;
 }
 
-async function sourceIsCoveredByTarget(sourcePath, targetPath) {
-  const [source, target] = await Promise.all([collectTree(sourcePath), collectTree(targetPath)]);
-  const targetFiles = new Map(target.files.map((file) => [file.relativePath.toLowerCase(), file]));
-  return matchingContent(sourcePath, targetPath, source.files, targetFiles);
+function assertVerifiedTreeCurrent(proof, targetPath = proof.targetPath) {
+  const { sourcePath, directories, files } = proof;
+  validateWorkerPaths(sourcePath, targetPath);
+  const remaining = new Set([...directories.map(({ relative }) => relative).filter(Boolean), ...files.map(({ sourceRelative }) => sourceRelative)]);
+  const changed = () => { throw new Error("文件或目录在校验期间发生变化，已拒绝删除或发布"); };
+  const stat = (file) => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const targetDirectory = stat(targetPath);
+  if (!targetDirectory?.isDirectory() || !targetDirectory.ino || targetDirectory.ino !== proof.targetRoot.ino
+    || targetDirectory.dev !== proof.targetRoot.dev) changed();
+  for (const { relative, stat: before } of directories) {
+    const directory = path.join(sourcePath, relative), current = stat(directory);
+    if (!current?.isDirectory() || !sameVersion(current, before)) changed();
+    for (const name of fs.readdirSync(directory)) if (!remaining.delete(path.join(relative, name))) changed();
+  }
+  if (remaining.size) changed();
+  for (const { sourceRelative, targetRelative, sourceStat, targetStat } of files) {
+    const sourceFile = path.join(sourcePath, sourceRelative), targetFile = path.join(targetPath, targetRelative);
+    validateWorkerPaths(sourceFile, targetFile);
+    const source = stat(sourceFile), target = stat(targetFile);
+    if (!source?.isFile() || !target?.isFile() || !sameVersion(source, sourceStat) || !sameVersion(target, targetStat)) changed();
+  }
+}
+
+function assertReadyToPublish(proof, destination) {
+  assertVerifiedTreeCurrent(proof);
+  if (fs.lstatSync(destination, { throwIfNoEntry: false })) throw new Error("发布路径已被其他内容占用，已保留校验后的副本");
 }
 
 async function stageMove() {
@@ -192,9 +266,12 @@ async function stageMove() {
       validateWorkerPaths(targetPath);
       return { mode: "rename-resume", sourceRemoved: true };
     }
-    if (sourceType === "directory" && await verifyTrees(sourcePath, targetPath)) {
-      validateWorkerPaths(sourcePath, targetPath);
-      return { mode: "copy-resume", sourceRemoved: false };
+    if (sourceType === "directory") {
+      const proof = await verifyTrees(sourcePath, targetPath);
+      if (proof) {
+        assertVerifiedTreeCurrent(proof);
+        return { mode: "copy-resume", sourceRemoved: false };
+      }
     }
     throw new Error("目标作品文件夹已存在且与源目录不一致");
   }
@@ -212,11 +289,11 @@ async function stageMove() {
   }
 
   const tree = await copyTree(sourcePath, stagingPath);
-  if (!(await verifyTrees(sourcePath, stagingPath))) throw new Error("跨卷复制校验失败");
+  const proof = await verifyTrees(sourcePath, stagingPath);
+  if (!proof) throw new Error("跨卷复制校验失败");
   parentPort.postMessage({ type: "progress", phase: "publishing", completedFiles: tree.files.length, totalFiles: tree.files.length, completedBytes: tree.totalBytes, totalBytes: tree.totalBytes });
   await delay(Number(workerData.delayBeforePublishMs || 0));
-  validateWorkerPaths(sourcePath, stagingPath, targetPath);
-  await renameWithRetry(stagingPath, targetPath, process.platform === "win32" ? 8 : 2, 450);
+  await renameWithRetry(stagingPath, targetPath, process.platform === "win32" ? 8 : 2, 450, () => assertReadyToPublish(proof, targetPath));
   validateWorkerPaths(sourcePath, targetPath);
   return { mode: "copy", sourceRemoved: false, totalFiles: tree.files.length, totalBytes: tree.totalBytes };
 }
@@ -302,16 +379,18 @@ async function cleanupSource({ isolateOnly = false } = {}) {
       }
       throw new Error(reason);
     };
-    if (!(await sourceIsCoveredByTarget(quarantinePath, targetPath))) {
+    if (!(await verifyTrees(quarantinePath, targetPath, { allowExtraTarget: true, sampleOnly: true }))) {
       await restoreOrPreserve("隔离后的源目录仍有目标目录未覆盖的文件，已拒绝删除");
     }
     await delay(Number(workerData.delayAfterCleanupVerificationMs || 0));
     await ensureCleanupGuard(sourcePath);
-    if (!(await sourceIsCoveredByTarget(quarantinePath, targetPath))) {
-      await restoreOrPreserve("隔离目录在校验期间发生变化，已拒绝删除");
+    const proof = await verifyTrees(quarantinePath, targetPath, { allowExtraTarget: true });
+    if (!proof) {
+      await restoreOrPreserve("隔离目录仍有目标目录未覆盖的内容，已拒绝删除");
     }
     await ensureCleanupGuard(sourcePath);
     validateWorkerPaths(sourcePath, quarantinePath, targetPath);
+    assertVerifiedTreeCurrent(proof);
     await fs.promises.rm(quarantinePath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
     await ensureCleanupGuard(sourcePath);
     await removeCleanupGuard(sourcePath);
@@ -344,30 +423,38 @@ async function rollbackMove() {
     await renameWithRetry(quarantinePath, sourcePath, process.platform === "win32" ? 8 : 2, 450);
   }
   if (await pathType(stagingPath) === "directory") {
-    validateWorkerPaths(stagingPath);
+    validateWorkerPaths(sourcePath, targetPath, stagingPath);
+    const exists = (file) => fs.statSync(file, { throwIfNoEntry: false })?.isDirectory();
+    if (!exists(sourcePath) && !exists(targetPath)) {
+      throw new Error("源目录和目标目录均不可用，暂存副本已保留，请恢复目录后重试回滚");
+    }
     await fs.promises.rm(stagingPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   const [sourceType, targetType] = await Promise.all([pathType(sourcePath), pathType(targetPath)]);
   if (sourceType === "directory" && targetType === "directory") {
-    if (!(await verifyTrees(sourcePath, targetPath))) throw new Error("目标副本与源目录不一致，拒绝自动删除目标目录");
-    validateWorkerPaths(sourcePath, targetPath);
+    const proof = await verifyTrees(targetPath, sourcePath);
+    if (!proof) throw new Error("目标副本与源目录不一致，拒绝自动删除目标目录");
+    assertVerifiedTreeCurrent(proof);
     await fs.promises.rm(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     return { rolledBack: true, mode: "remove-copy" };
   }
   if (sourceType === "missing" && targetType === "directory") {
-    try {
-      await renameWithRetry(targetPath, sourcePath, process.platform === "win32" ? 8 : 2, 450);
-      return { rolledBack: true, mode: "rename" };
-    } catch (error) {
-      if (String(error?.code || "").toUpperCase() !== "EXDEV") throw error;
-      const rollbackStaging = `${sourcePath}.fanhao-rollback-${workerData.jobId}`;
-      await copyTree(targetPath, rollbackStaging);
-      if (!(await verifyTrees(targetPath, rollbackStaging))) throw new Error("跨卷回滚校验失败");
-      await renameWithRetry(rollbackStaging, sourcePath, process.platform === "win32" ? 8 : 2, 450);
-      validateWorkerPaths(targetPath);
-      await fs.promises.rm(targetPath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
-      return { rolledBack: true, mode: "copy" };
+    if (!workerData.forceCopy) {
+      try {
+        await renameWithRetry(targetPath, sourcePath, process.platform === "win32" ? 8 : 2, 450);
+        return { rolledBack: true, mode: "rename" };
+      } catch (error) {
+        if (String(error?.code || "").toUpperCase() !== "EXDEV") throw error;
+      }
     }
+    const rollbackStaging = `${sourcePath}.fanhao-rollback-${workerData.jobId}`;
+    await copyTree(targetPath, rollbackStaging);
+    const proof = await verifyTrees(targetPath, rollbackStaging);
+    if (!proof) throw new Error("跨卷回滚校验失败");
+    await renameWithRetry(rollbackStaging, sourcePath, process.platform === "win32" ? 8 : 2, 450, () => assertReadyToPublish(proof, sourcePath));
+    assertVerifiedTreeCurrent(proof, sourcePath);
+    await fs.promises.rm(targetPath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
+    return { rolledBack: true, mode: "copy" };
   }
   if (sourceType === "directory" && targetType === "missing") return { rolledBack: true, mode: "already-source" };
   throw new Error("源目录与目标目录都不存在，无法自动回滚");

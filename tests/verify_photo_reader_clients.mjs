@@ -44,7 +44,8 @@ for (const marker of [
   assert(webStyles.includes(marker), `web photo reader styles are missing: ${marker}`);
 }
 const shellStyles = read("public", "css", "shell.css");
-assert.match(shellStyles, /body\.gallery-view \.main\s*\{\s*overflow: visible;/, "gallery main must not create a scroll container that breaks the sticky reader toolbar");
+const galleryMainRule = /body\.gallery-view \.main\s*\{([^{}]*)\}/u.exec(shellStyles)?.[1] || "";
+assert.match(galleryMainRule, /(?:^|;)\s*overflow\s*:\s*visible\s*;/u, "gallery main must not create a scroll container that breaks the sticky reader toolbar");
 
 const androidReader = read("android-client", "www", "platform", "content-index", "channel-views.js");
 for (const marker of [

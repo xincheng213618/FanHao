@@ -1,3 +1,5 @@
+import { baseWorkFilter, excludedWorkFilter } from "./work-filter-condition.js";
+
 const VERSION_FILTERS = [
   ["uncensored", "无码"],
   ["uncensoredAi", "无码破解"],
@@ -39,6 +41,7 @@ export function traitFilterLabel(filter) {
 }
 
 export function workMatchesTraitFilter(work, filter) {
+  if (filter === "ltx") return Boolean(work?.traits?.flags?.ltx || work?.traits?.flags?.ltxLocal);
   if (editionLabels.has(filter)) return work?.traits?.flags?.[filter] === true;
   if (String(filter).startsWith("tag:")) {
     const name = tagFilterName(filter);
@@ -67,11 +70,12 @@ export function loadedTraitFacets(works = []) {
   };
 }
 
-export function createBrowseTraitControls({ facets, filters = [], toggle, loadedOnly = false, showResultTotal = true }) {
+export function createBrowseTraitControls({ facets, filters = [], toggle, loadedOnly = false, showResultTotal = true, allowExclusion = false }) {
   const tags = new Map((facets?.tags || []).map((item) => [String(item.name), item]));
   const editions = new Map((facets?.editions || []).filter((item) => editionLabels.has(item.key)).map((item) => [item.key, item]));
   // Keep selected conditions visible even when their intersection has no results.
-  for (const filter of filters) {
+  for (const condition of filters) {
+    const filter = baseWorkFilter(condition);
     const name = tagFilterName(filter);
     if (name && !tags.has(name)) tags.set(name, { name, count: 0 });
     if (editionLabels.has(filter) && !editions.has(filter)) editions.set(filter, { key: filter, count: 0 });
@@ -81,13 +85,13 @@ export function createBrowseTraitControls({ facets, filters = [], toggle, loaded
   const root = document.createElement("section");
   root.className = "browse-traits";
   root.setAttribute("aria-label", "标签与版本筛选");
-  if (showResultTotal || loadedOnly) {
+  if (showResultTotal || loadedOnly || allowExclusion) {
     const note = document.createElement("div");
     note.className = "browse-traits-note";
     const total = Math.max(0, Number(facets?.total) || 0).toLocaleString("zh-CN");
     note.textContent = showResultTotal
       ? `${loadedOnly ? "仅统计已加载的" : "当前结果"} ${total} 部 · 多个条件同时满足`
-      : "筛选项仅统计已加载的作品";
+      : loadedOnly ? "筛选项仅统计已加载的作品" : "点击筛选项依次切换：包含 → 排除 → 不限";
     root.append(note);
   }
 
@@ -103,20 +107,24 @@ export function createBrowseTraitControls({ facets, filters = [], toggle, loaded
     list.setAttribute("role", "group");
     list.setAttribute("aria-label", label);
     for (const { value, name, count } of values) {
+      const excluded = filters.includes(excludedWorkFilter(value));
       const active = filters.includes(value);
       const button = document.createElement("button");
       button.type = "button";
-      button.className = `browse-trait-chip${active ? " active" : ""}`;
+      button.className = `browse-trait-chip${excluded ? " excluded" : active ? " active" : ""}`;
       button.dataset.workFilter = value;
-      button.setAttribute("aria-pressed", String(active));
-      button.setAttribute("aria-label", `${name}，${Math.max(0, Number(count) || 0).toLocaleString("zh-CN")} 部`);
+      button.setAttribute("aria-pressed", String(active || excluded));
       const caption = document.createElement("span");
-      caption.textContent = name;
-      const number = document.createElement("span");
-      number.className = "browse-trait-count";
-      number.textContent = Math.max(0, Number(count) || 0).toLocaleString("zh-CN");
-      number.setAttribute("aria-hidden", "true");
-      button.append(caption, number);
+      caption.textContent = excluded ? `排除 ${name}` : name;
+      button.append(caption);
+      if (!excluded) {
+        const number = document.createElement("span");
+        number.className = "browse-trait-count";
+        number.textContent = Math.max(0, Number(count) || 0).toLocaleString("zh-CN");
+        number.setAttribute("aria-hidden", "true");
+        button.setAttribute("aria-label", `${name}，${number.textContent} 部`);
+        button.append(number);
+      }
       button.addEventListener("click", () => toggle(value));
       list.append(button);
     }

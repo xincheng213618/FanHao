@@ -15,14 +15,48 @@ export function listLyricMatches(db, urlOrOptions = {}) {
   if (!query) return emptyLyricSearch(query, limit, offset);
 
   const indexed = Array.from(query.replace(/\s+/gu, "")).length >= 3;
+  const { rows, total } = indexed || db.isTransaction !== false
+    ? readLyricPage(db, query, limit, offset, indexed)
+    : readShortLyricSnapshot(db, query, limit, offset);
+  const context = lyricQueryContext(query);
+  return {
+    query,
+    matches: rows.map((row) => lyricMatch(row, query, context)),
+    total,
+    limit,
+    offset,
+    hasMore: offset + rows.length < total,
+    indexed
+  };
+}
+
+function readShortLyricSnapshot(db, query, limit, offset) {
+  db.exec("BEGIN");
+  try {
+    const page = readLyricPage(db, query, limit, offset, false, true);
+    db.exec("COMMIT");
+    return page;
+  } catch (error) {
+    // SQLite may already have rolled back the transaction on a read error.
+    try { if (db.isTransaction) db.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
+}
+
+function readLyricPage(db, query, limit, offset, indexed, canSkipEmpty = false) {
   const searchJoin = indexed ? "JOIN music_search ON music_search.track_id = t.id" : "";
   const condition = indexed ? "music_search MATCH ?" : "l.raw_text LIKE ? ESCAPE '\\'";
   const searchArg = indexed ? `lyrics: ${ftsTerm(query)}` : `%${escapeLike(query)}%`;
+  // Keep MATCH outside the track and lyric lookups. The covering track index
+  // otherwise lets SQLite reopen the same FTS search for every eligible track.
+  // If no track is active, return zero even if the FTS table still has hits.
   const total = Number(db.prepare(indexed
-    ? `SELECT COUNT(*) AS count FROM music_search
-       JOIN music_tracks t ON t.id = music_search.track_id
-       JOIN music_lyrics l ON l.track_id = t.id
-       WHERE t.status = 'ok' AND music_search MATCH ?`
+    ? `SELECT CASE WHEN EXISTS (SELECT 1 FROM music_tracks WHERE status = 'ok') THEN (
+         SELECT COUNT(*) FROM music_search
+         CROSS JOIN music_tracks t ON t.id = music_search.track_id
+         CROSS JOIN music_lyrics l ON l.track_id = t.id
+         WHERE t.status = 'ok' AND music_search MATCH ?
+       ) ELSE 0 END AS count`
     : `SELECT COUNT(*) AS count FROM music_lyrics l
        WHERE l.raw_text LIKE ? ESCAPE '\\' AND EXISTS (
          SELECT 1 FROM music_tracks t WHERE t.id = l.track_id AND t.status = 'ok'
@@ -45,23 +79,33 @@ export function listLyricMatches(db, urlOrOptions = {}) {
     ORDER BY bm25(music_search, 0, 0, 0, 0, 12) ASC,
              COALESCE(s.play_count, 0) DESC, t.title COLLATE NOCASE ASC
     LIMIT ? OFFSET ?
-  `).all(searchArg, limit, offset) : shortLyricRows(db, searchArg, limit, offset, select);
-  const context = lyricQueryContext(query);
-  return {
-    query,
-    matches: rows.map((row) => lyricMatch(row, query, context)),
-    total,
-    limit,
-    offset,
-    hasMore: offset + rows.length < total,
-    indexed
-  };
+  `).all(searchArg, limit, offset) : shortLyricRows(db, searchArg, limit, offset, select, canSkipEmpty && offset >= total);
+  return { rows, total };
 }
 
-function shortLyricRows(db, searchArg, limit, offset, select) {
+function hasOrdinaryShortLyricTables(db) {
+  try {
+    return db.prepare(`
+      SELECT COUNT(*) = 5 AND COUNT(*) FILTER (WHERE schema = 'main' AND type = 'table') = 5
+        AND (SELECT COUNT(*) FROM pragma_table_xinfo('music_lyrics', 'main')
+             WHERE name COLLATE NOCASE IN ('track_id', 'raw_text') AND hidden = 0) = 2
+        AND (SELECT COUNT(*) FROM pragma_table_xinfo('music_tracks', 'main')
+             WHERE name COLLATE NOCASE IN ('id', 'status') AND hidden = 0) = 2
+        AND NOT EXISTS (SELECT 1 FROM pragma_function_list() WHERE name = 'like' AND narg IN (-1, 3) AND builtin = 0)
+        AND NOT EXISTS (SELECT 1 FROM pragma_collation_list() WHERE name NOT IN ('BINARY', 'NOCASE', 'RTRIM'))
+        AS eligible
+      FROM pragma_table_list()
+      WHERE name COLLATE NOCASE IN ('music_lyrics', 'music_tracks', 'music_artists', 'music_albums', 'music_track_state')
+    `).get()?.eligible === 1;
+  } catch {
+    return false;
+  }
+}
+
+function shortLyricRows(db, searchArg, limit, offset, select, emptyPage) {
   // Keep the lyric candidate scan in its existing order. Active membership is
   // applied before paging; CROSS JOIN keeps the bounded page as the outer loop.
-  return prepareTrackList(db, `
+  const statement = prepareTrackList(db, `
     ${select}
     FROM (
       SELECT track_id, parsed_json, raw_text
@@ -76,7 +120,10 @@ function shortLyricRows(db, searchArg, limit, offset, select) {
     LEFT JOIN music_albums al ON al.id = t.album_id
     LEFT JOIN music_track_state s ON s.track_id = t.id
     WHERE t.id = l.track_id
-  `).all(searchArg, limit, offset);
+  `);
+  // The count uses exactly the bounded page's inner predicate in the same
+  // snapshot. Preparing the original page still checks its schema even at EOF.
+  return emptyPage && hasOrdinaryShortLyricTables(db) ? [] : statement.all(searchArg, limit, offset);
 }
 
 function emptyLyricSearch(query, limit, offset) {

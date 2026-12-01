@@ -158,13 +158,14 @@ assert(indexHtml.includes('classList.remove("app-module-loading")'), "standalone
 assert(indexHtml.includes('document.documentElement.classList.add("app-module-loading")') && !indexHtml.includes('if (!shortVideoEntry) document.documentElement.classList.add("app-module-loading")'), "all shared-shell routes must use the initial visibility guard");
 assert(indexHtml.includes('id="currentPath">本地资料库</div>') && indexHtml.includes('id="currentTitle">资料库</h2>'), "the static shell must not expose a stale drive letter before boot");
 assert(adminStyles.includes('.admin-modal[aria-hidden="true"]') && adminStyles.includes('.detail-drawer[aria-hidden="true"]'), "closed overlays must be removed from layout instead of remaining faintly visible");
-assert(indexHtml.includes('id="topAdminLink" href="/admin#overview">设置与运维</a>'), "the library shell must expose one combined settings and operations entry");
+assert.match(indexHtml, /<a\b(?=[^>]*\bid="topAdminLink")(?=[^>]*\bhref="\/admin#overview")[^>]*>设置与运维<\/a>/, "the library shell must expose one combined settings and operations entry");
 assert(!indexHtml.includes('id="topRescanButton"') && !indexHtml.includes('id="adminModal"') && !indexHtml.includes("脚本与维护后台"), "the retired duplicate admin modal must not remain in the shared shell");
 assert(adminUrl("overview") === "/admin#overview", "admin navigation must support the overview section");
 assert(adminUrl("scripts", { scriptId: "novel-library-rescan" }) === "/admin?script=novel-library-rescan#scripts", "admin navigation must deep-link to a selected script");
 assert(adminPageSource.includes('params.get("script")') && adminPageSource.includes("applyPendingScriptDefaults()"), "the admin page must restore script deep links and their pending defaults");
 assert(adminHtmlSource.includes('class="app-module-loading"') && adminHtmlSource.includes('html.app-module-loading body'), "the admin page must hide its incomplete shell during startup");
-assert(adminHtmlSource.includes('await import("/admin.js?v=20260815-admin-lazy-load-01")') && adminHtmlSource.includes('classList.remove("app-module-loading")'), "the admin page must release its visibility guard after startup");
+assert.match(adminHtmlSource, /try\s*\{\s*await import\("\/admin\.js\?v=[^"\s]+"\);?\s*\}\s*finally\s*\{\s*document\.documentElement\.classList\.remove\("app-module-loading"\)/,
+  "the admin page must release its visibility guard after the versioned startup import succeeds or fails");
 assert(!adminHtmlSource.includes('href="/styles.css') && adminHtmlSource.includes('/css/foundation.css') && adminHtmlSource.includes('/modules/system/admin.css'), "the admin page must not load the full application stylesheet graph");
 assert(adminPageSource.includes("const VIEW_RESOURCES") && adminPageSource.includes("await loadView(state.activeView)") && !adminPageSource.includes("await refreshAll()"), "the admin page must load only the active section on startup");
 assert(!adminPageSource.startsWith("import ") && adminPageSource.includes('import("' + './modules/system/settings-controller.js?v=20260815-admin-lazy-load-01")'), "admin feature controllers must load only when their section is opened");
@@ -207,9 +208,9 @@ assert(!fanhaoModuleIndexSource.includes("createWorkDetailPage"), "the FanHao ba
 assert(!webApp.includes("createWorkDetailPage") && webApp.includes("createWorkActions"), "the FanHao composition root must use focused work actions without composing the retired drawer");
 assert(webApp.includes("toggleFavorite(work.id, favorite)"), "work cards must expose immediate favorite-control feedback while the API is pending");
 const collectionChangeSource = /function onCollectionStateChanged\([\s\S]*?\n  \}/.exec(collectionPageSource)?.[0] || "";
-assert(webApp.includes("onCollectionStateChanged: (change) => collectionPage.onCollectionStateChanged(change)")
+assert(/onCollectionStateChanged\(change\) \{\s*searchRequests\.invalidateFavoriteSnapshots\(\);\s*collectionPage\.onCollectionStateChanged\(change\);\s*\}/.test(webApp)
   && workActionsSource.includes("onCollectionStateChanged({ removedWorkIds });")
-  && collectionChangeSource.includes("invalidatePrefetches();"), "favorite changes must invalidate prefetched collection pages through the owned collection mutation handler");
+  && collectionChangeSource.includes("invalidatePrefetches();"), "confirmed favorite changes must invalidate search and collection snapshots through the owned mutation handler");
 assert(webApp.includes('window.open(fromHistory ? historyPlayerUrl(work) : playerPageUrl(work.id), "_blank", "noopener")'), "work cards must keep opening the standalone player, with the history return path where applicable");
 assert(webApp.includes("playbackPrefetch.bindContainer(els.workGrid)") && webApp.includes("cover.dataset.playbackWorkId") && webApp.includes("body.dataset.playbackWorkId"), "work-card primary targets must delegate playback preparation through the persistent grid");
 assert(!webApp.includes("playbackPrefetch.bind(cover") && !webApp.includes("playbackPrefetch.bind(body"), "work cards must not attach playback listeners per rendered card");
@@ -256,11 +257,11 @@ assert(!webApp.includes("WORK_AUTO_LOAD_RECHECK_DELAYS"), "work rendering must n
 assert(!webApp.includes("workLoadMoreObserver"), "work continuation observers must stay scoped to their rendered sentinel");
 assert(webApp.includes("const moduleNavigationPromise = initializeModuleNavigation();"), "FanHao startup must begin module navigation without blocking the first route");
 const startupCollectionPrefetch = "collectionPage.prefetch(initialRoute.view, { retainFailureForActivation: true });";
-const startupRouteRead = "const routePromise = applyRoute(initialRoute);";
+const startupRouteRead = webApp.search(/const routePromise = applyRoute\(initialRoute[,)]/);
 assert(webApp.includes(startupCollectionPrefetch), "direct collection routes must start their data request before library hydration and retain its result for activation");
-assert(webApp.includes(startupRouteRead) && webApp.indexOf(startupCollectionPrefetch) < webApp.indexOf(startupRouteRead), "collection and library startup requests must overlap");
+assert(startupRouteRead !== -1 && webApp.indexOf(startupCollectionPrefetch) < startupRouteRead, "collection and library startup requests must overlap");
 assert(!webApp.includes("await initializeModuleNavigation();"), "FanHao startup must not serialize module discovery ahead of the first library request");
-assert(webApp.indexOf("const moduleNavigationPromise = initializeModuleNavigation();") < webApp.indexOf(startupRouteRead), "module discovery and route data must start concurrently");
+assert(webApp.indexOf("const moduleNavigationPromise = initializeModuleNavigation();") < startupRouteRead, "module discovery and route data must start concurrently");
 assert(webApp.includes("await moduleNavigationPromise;"), "FanHao startup must still observe module-navigation completion");
 assert.match(webApp, /els\.productTabs = renderWebModuleNavigation\(els\.productNav, modules\);\s*syncNavigationState\(state\.activeView\);/, "dynamic module navigation must restore the current route state after replacing its links");
 assert(!webApp.includes('button.setAttribute("aria-pressed", String(active));\n    if (active) button.setAttribute("aria-current", "page");'), "module links must expose current-page state without button-only aria-pressed semantics");
@@ -270,7 +271,7 @@ assert(webApp.includes('globalThis.matchMedia?.("(max-width: 720px)")') && webAp
 assert(webApp.includes("Math.min(defaultWorkPageSize, Number(state.accessHints.workPageSize)"), "FanHao clients must not accept oversized work-page hints");
 assert(latestRequestSource.includes("controller?.abort()"), "latest-request gates must abort superseded work");
 assert.match(fanhaoModuleIndexSource, /from "\.\/people-page\.js\?v=[^"\s]+"/, "FanHao barrel must use a versioned URL for the people page");
-assert(fanhaoModuleIndexSource.includes('code-prefix-page.js?v=20261113-code-batch-lookup-01') && fanhaoModuleIndexSource.includes('search-request-service.js?v=20261112-search-suggestions-01'), "prefix and search request changes must use fresh browser module URLs");
+assert(fanhaoModuleIndexSource.includes('code-prefix-page.js?v=20261113-code-batch-lookup-01') && fanhaoModuleIndexSource.includes('search-request-service.js?v=20261120-favorite-search-01'), "prefix and search request changes must use fresh browser module URLs");
 assert(fanhaoModuleIndexSource.includes('work-page-appender.js?v=20260724-work-pagination-02'), "in-place work pagination must use a fresh browser module URL");
 assert(fanhaoModuleIndexSource.includes('ranking-page.js?v=20261113-ranking-coverage-01') && fanhaoModuleIndexSource.includes('query.js?v=20260726-work-sort-01'), "ranking coverage changes must refresh the ranking module while retaining the versioned work query");
 assert(webApp.includes('["ratingCountDesc", "评价人数最多"]') && webApp.includes('["popularityDesc", "热度最高"]') && !webApp.includes("评分最低"), "Web work sorting must expose audience and popularity sorts without the lowest-rating option");
@@ -355,7 +356,9 @@ assert(workPresenterServiceSource.includes("PERSON_FALLBACK_AVATAR_BATCH_SIZE = 
 assert(workPresenterServiceSource.includes("prewarmCoreWorkCovers(batch)") && workPresenterServiceSource.includes("prewarmWorkInfoDetails(batch)"), "person avatar fallbacks must batch metadata before scanning works");
 assert(workPresenterServiceSource.includes("personFallbackAvatarCache") && workPresenterServiceSource.includes("getPersonFallbackAvatarStamp"), "repeated person presentation must reuse versioned fallback avatars");
 assert(!workPresenterServiceSource.includes("workCoverRow(work.id)"), "person and work cards must not repeat the retired per-work cover query after metadata prewarm");
-assert(workPresenterServiceSource.includes("publicWorkInfoSummary(workInfoDetailRow(work.id, { includeMetadata: false }), work.infoSummary)"), "person avatar fallbacks must reuse batch-prepared summary rows");
+assert(workPresenterServiceSource.includes("const infoSummary = workCardInfoSummary(work);")
+  && workPresenterServiceSource.includes("const infoRow = lightweightInfo ? null : workInfoDetailRow(work.id, { includeMetadata: false });"),
+  "person avatar fallbacks must reuse batch-prepared summary rows");
 for (const view of ["favorites", "history", "vr"]) {
   assert(collectionPageSource.includes(`state.activeView !== "${view}"`), `stale ${view} responses must not overwrite newer navigation`);
 }
@@ -524,6 +527,25 @@ assert.equal(normalizeWorkCategory("FC2"), "fc2", "server category parsing must 
 assert.equal(normalizeWorkCategory("unknown"), "all", "unknown server categories must fall back to the complete library");
 assert.equal(isFc2Work({ infoSummary: { code: "FC2-PPV-4923651" } }), true, "FC2 classification must recognize authoritative metadata codes");
 assert.equal(isAnimeWork({ personName: "[动漫]" }), true, "anime classification must recognize the library actor marker");
+{
+  let fallbackReads = 0;
+  const work = {
+    relativePath: "catalog\\[動畫]\\work",
+    get videos() { fallbackReads++; return [{ path: "catalog/[anime]/media.mp4" }]; },
+    get images() { fallbackReads++; return []; },
+    get infos() { fallbackReads++; return []; }
+  };
+  assert.equal(isAnimeWork(work), true);
+  assert.equal(fallbackReads, 0, "an anime source path needs no file metadata");
+  work.relativePath = "catalog/Animation/work";
+  assert.equal(isAnimeWork(work), true);
+  assert.equal(fallbackReads, 1, "a matching video path bypasses image and info paths");
+  assert.equal(isAnimeWork({ relativePath: "catalog/Animation/work", videos: [{ path: "catalog/Animes/media.mp4" }] }), false);
+  const fc2 = { infoSummary: { code: "FC2 PPV 765" }, get title() { fallbackReads++; return "fallback"; } };
+  assert.equal(isFc2Work(fc2), true);
+  assert.equal(fallbackReads, 1, "an authoritative FC2 code needs no title fallback");
+  assert.equal(isFc2Work({ code: "not-fc2", directoryName: "Archive (FC2-876)" }), true);
+}
 assert.equal(classifyWorkCategory({ title: "FC2-123456" }, { isWestern: true }), "western", "western roots must remain authoritative when category signals overlap");
 assert.deepEqual(summarizeWorkCategories([
   { title: "ABC-123" },
@@ -792,7 +814,7 @@ assert.equal(shouldUseCompactPeopleLayout(sparseWesternPeople.map((person, index
 assert(androidPeopleViews.includes('strip.className = "people-category-strip"') && androidPeopleViews.includes('strip.setAttribute("aria-label", "演员分类")'), "Android actor browsing must expose the compact JavDB-style category rail");
 assert(!androidPeopleViews.includes('meta.className = "index-person-meta"') && !androidPeopleViews.includes('meta.textContent = `本地 ${formatNumber(person.workCount)} 部'), "Android author tiles must show identity without local-count or source metadata");
 assert(androidSectionStyles.includes("grid-template-columns: repeat(3, minmax(0, 1fr))") && androidSectionStyles.includes("contain-intrinsic-size: auto 158px") && /\.index-person-body\s*\{[\s\S]*?text-align: center;/.test(androidSectionStyles), "Android author browsing must use a dense three-column identity grid with centered names");
-assert(androidPeopleViews.includes('grid.classList.toggle("is-compact", shouldUseCompactPeopleLayout(people, scope))') && androidSectionStyles.includes(".people-grid.is-compact") && androidSectionStyles.includes("grid-template-columns: repeat(2, minmax(0, 1fr))"), "portrait-sparse Western actors must use compact two-column native rows instead of oversized blank covers");
+assert(androidPeopleViews.includes('grid.classList.toggle("is-compact", shouldUseCompactPeopleLayout(people, scope, westernPortraits))') && androidSectionStyles.includes(".people-grid.is-compact") && androidSectionStyles.includes("grid-template-columns: repeat(2, minmax(0, 1fr))"), "portrait-sparse Western actors must use compact two-column native rows instead of oversized blank covers");
 assert(!androidPeopleViews.includes("renderCurrentViewPreservingScroll"), "Android people continuation must not rebuild the existing index");
 assert(androidWorkCards.includes("coverLoader.schedule(thumb, imagePath)"), "Android work cards must defer cover reads until they approach the viewport");
 assert(androidWorkCards.includes("compactMeta ? compactWorkCardTitle(work)") && androidWorkCardPresentation.includes("export function compactWorkCode(work)"), "Android compact work cards must keep the work code visible beside the cleaned title");
@@ -904,9 +926,7 @@ assert(androidWorkViews.includes(`cards.js?v=${androidClientVersion}`) && androi
 assert((androidWorkViews.match(/pageDataService\.load\(activeUrl, path/g) || []).length >= 5 && androidWorkPageDataService.includes("Promise.race([freshRequest, cacheRequest])"), "remaining Android FanHao pages must race IndexedDB with the live response");
 const scheduledViewportBatches = new Map();
 let nextViewportBatchId = 1;
-let viewportObserverCallback = null;
-let viewportObserverOptions = null;
-let viewportObservedTarget = null;
+let currentViewportObserver = null;
 const viewportContainer = {
   children: [],
   ownerDocument: {
@@ -928,13 +948,20 @@ const viewportContainer = {
 };
 class ViewportObserver {
   constructor(callback, options) {
-    viewportObserverCallback = callback;
-    viewportObserverOptions = options;
+    currentViewportObserver = this;
+    this.callback = callback;
+    this.options = options;
   }
   observe(target) {
-    viewportObservedTarget = target;
+    this.target = target;
+    this.observing = true;
   }
-  disconnect() {}
+  disconnect() {
+    this.observing = false;
+  }
+  deliver() {
+    this.callback([{ target: this.target, isIntersecting: true }]);
+  }
 }
 const viewportBatchRenderer = createViewportBatchRenderer({
   container: viewportContainer,
@@ -964,9 +991,10 @@ viewportBatchRenderer.render([1, 2, 3, 4, 5], () => {
 });
 assert.deepEqual(viewportContainer.children.slice(0, 2), [1, 2], "Web work lists must expose the first card batch synchronously");
 assert.equal(viewportContainer.children.length, 3, "Web work lists must retain only one viewport sentinel beyond the first batch");
-assert.equal(viewportObserverOptions.rootMargin, "720px 0px", "Web work batches must observe only the configured viewport lookahead");
+assert.equal(currentViewportObserver.options.rootMargin, "720px 0px", "Web work batches must observe only the configured viewport lookahead");
 assert.equal(scheduledViewportBatches.size, 0, "far-offscreen Web work batches must not schedule autonomous DOM work");
-viewportObserverCallback([{ target: viewportObservedTarget, isIntersecting: true }]);
+const firstViewportObserver = currentViewportObserver;
+firstViewportObserver.deliver();
 const runNextViewportBatch = () => {
   const entry = scheduledViewportBatches.entries().next().value;
   assert(entry, "an intersecting Web work sentinel must schedule one bounded batch");
@@ -976,10 +1004,38 @@ const runNextViewportBatch = () => {
 runNextViewportBatch();
 assert.deepEqual(viewportContainer.children.slice(0, 4), [1, 2, 3, 4], "Web work continuation must append one bounded batch ahead of its sentinel");
 assert.equal(viewportBatchComplete, false, "Web load-more must stay hidden before the loaded page reaches its real end");
-viewportObserverCallback([{ target: viewportObservedTarget, isIntersecting: true }]);
+firstViewportObserver.deliver();
+assert.equal(currentViewportObserver.observing, true, "an earlier batch callback must leave the successor observer connected");
+assert.equal(scheduledViewportBatches.size, 0, "only the successor observer can schedule another batch");
+currentViewportObserver.deliver();
 runNextViewportBatch();
 assert.deepEqual(viewportContainer.children, [1, 2, 3, 4, 5], "Web viewport rendering must eventually append the complete loaded page");
 assert.equal(viewportBatchComplete, true, "Web load-more must activate only after the loaded page reaches its real end");
+
+viewportContainer.children.length = 0;
+viewportBatchRenderer.render([6, 7, 8]);
+const previousRenderObserver = currentViewportObserver;
+viewportContainer.children.length = 0;
+viewportBatchRenderer.render([9, 10, 11]);
+previousRenderObserver.deliver();
+assert.equal(currentViewportObserver.observing, true, "an old render callback must leave the replacement viewport observer connected");
+assert.equal(scheduledViewportBatches.size, 0);
+currentViewportObserver.deliver();
+runNextViewportBatch();
+assert.deepEqual(viewportContainer.children, [9, 10, 11]);
+
+viewportContainer.children.length = 0;
+viewportBatchRenderer.render([12, 13, 14]);
+currentViewportObserver.deliver();
+const cancelledViewportTimer = scheduledViewportBatches.values().next().value;
+viewportContainer.children.length = 0;
+viewportBatchRenderer.render([15, 16, 17]);
+currentViewportObserver.deliver();
+assert.equal(scheduledViewportBatches.size, 1);
+cancelledViewportTimer();
+viewportBatchRenderer.cancel();
+assert.equal(scheduledViewportBatches.size, 0, "an old timer callback must leave the replacement timer available for cancellation");
+assert.deepEqual(viewportContainer.children, [15, 16]);
 const scheduledWorkBatches = new Map();
 let nextWorkBatchId = 1;
 const progressiveWorkListRenderer = createProgressiveWorkListRenderer({
@@ -1360,7 +1416,7 @@ assert(loadMoreCodePrefixDetailSource.includes("appendLoadedWorkPage();") && !lo
 const appendLoadMoreSource = /function appendLoadMore\([\s\S]*?\n\}/.exec(webApp)?.[0] || "";
 assert(/state\.workVisibleLimit\s*\+=\s*state\.workPageSize\s*;\s*appendLoadedWorkPage\(\)\s*;/.test(appendLoadMoreSource), "client-side work pagination must advance the visible window, then append the next page without replacing the work grid");
 assert((webApp.match(/appendLoadedWorkPage\(\);/g) || []).length >= 2, "search and person pagination must append the next server page without resetting scroll position");
-assert(webApp.includes("function appendLoadedWorkPage()") && webApp.includes("appendWorkCardsInPlace({"), "shared work pagination must reconcile each next page without clearing the grid");
+assert(webApp.includes("function appendLoadedWorkPage(") && webApp.includes("appendWorkCardsInPlace({"), "shared work pagination must reconcile each next page without clearing the grid");
 assert(workPageAppenderSource.includes("container.insertBefore(card, reference)") && workPageAppenderSource.includes("restoreScrollAnchor(anchor, anchorTop, viewport)"), "reordered work pages must reuse cards and preserve the visible scroll anchor");
 advisories.check(lines("public/modules/fanhao/features/works/work-page-appender.js") <= 120, "in-place work pagination is over 120 lines; review its responsibilities");
 assert(peoplePage.includes("const PERSON_INDEX_DESKTOP_PAGE_SIZE = 64"), "Web people index must keep the desktop first page compact");
@@ -1497,7 +1553,6 @@ assert(studioService.includes("detailPageCacheKey(makerId, selectedSeriesId, fil
 assert(workFilterServiceSource.includes("requested.every((item) => matches(work, item))"), "shared server work filtering must support combined-filter semantics");
 advisories.check(lines("src/modules/fanhao/server/works/work-filter-service.js") <= 100, "server work-filter service is over 100 lines; review its responsibilities");
 assert(workClassificationServiceSource.includes("function isCompilation(work)") && workClassificationServiceSource.includes("function filterForRequest(works, url, filter"), "compilation classification and visibility must live on the server");
-assert(personDetailServiceSource.includes('url.searchParams.get("includeMissingLocal")') && personDetailServiceSource.includes('url.searchParams.get("includeCompilation")'), "person page caches must distinguish server visibility options");
 assert(webApp.includes('if (state.activeView === "people" && state.selectedPersonId) return state.works;'), "person cards must render the server page without client-side visibility filtering or sorting");
 assert(peoplePageSource.includes("state.workVisibleLimit = Math.max(state.workVisibleLimit, state.works.length);") && webApp.includes("return peoplePage.loadMoreWorks(button);"), "person continuation must expose each server page immediately instead of adding a second client paging layer");
 const workAutoloadSource = /function setupWorkLoadMoreAutoload\([\s\S]*?\r?\n}\r?\n\r?\nfunction renderEmpty/.exec(webApp)?.[0] || "";
@@ -1606,7 +1661,9 @@ assert.equal(searchIndex.createMatcher("人妻")(externalSearchWork), true, "can
 const workImageServiceSource = read("src/modules/fanhao/server/works/image-service.js");
 assert(workImageServiceSource.includes("FROM local_works lw"), "work-cover facets must index only local catalog entries");
 assert(!workImageServiceSource.includes("SELECT DISTINCT CAST(owner_id AS TEXT)"), "work-cover facets must not hydrate every historical image owner");
-assert(workImageServiceSource.includes("owner_id IN (${placeholders})"), "visible work covers must load metadata in bounded batches");
+const workCoverMetadataSource = read("src/modules/fanhao/server/works/work-cover-metadata-query.js");
+assert(workImageServiceSource.includes("readWorkCoverMetadata(getCoreDb(), batch.map(Number))")
+  && workCoverMetadataSource.includes("owner_id IN (${placeholders})"), "visible work covers must load metadata in bounded batches");
 assert(workImageServiceSource.includes("workCoverMetadataCache = { stamp, rows: new Map() }"), "work-cover metadata batches must be reused until the image table changes");
 const mediaResponseServiceSource = read("src/platform/server/media-response-service.js");
 const mediaBlobWorkerClientSource = read("src/platform/server/media-blob-worker-client.js");
@@ -1655,8 +1712,8 @@ assert(mediaResponseServiceSource.includes("work.cachedCover?.coverUrl, work.rem
 assert(mediaResponseServiceSource.includes("await cachedMediaBlobRow"), "database-backed images must leave synchronous request handling");
 assert(mediaResponseServiceSource.includes("mediaBlobCacheMaxBytes = 512 * 1024 * 1024"), "database-backed images must reuse a bounded memory hot cache");
 const remoteImageWarmQueueSource = read("src/platform/server/remote-image-warm-queue.js");
-assert(mediaResponseServiceSource.includes("pending.queued + pending.active >= queueLimit") && remoteImageWarmQueueSource.includes("keys.size >= maxTasks"), "both visible-page prewarming and direct remote-image requests must keep their backlog bounded");
-assert(mediaResponseServiceSource.includes("remoteImageWarmer.replaceQueued()") && remoteImageWarmQueueSource.includes("for (const key of queued.splice(0)) keys.delete(key)"), "newly visible remote images must discard stale queued downloads");
+assert(mediaResponseServiceSource.includes("pending.queued + pending.active >= queueLimit") && remoteImageWarmQueueSource.includes("pending.size >= maxTasks"), "both visible-page prewarming and direct remote-image requests must keep their backlog bounded");
+assert(mediaResponseServiceSource.includes("remoteImageWarmer.replaceQueued()") && remoteImageWarmQueueSource.includes("for (const { key, resolve } of queued.splice(0))"), "newly visible remote images must discard stale queued downloads");
 assert(!mediaResponseServiceSource.includes("remoteImageCacheRow(remoteUrl)?.image_blob || remoteImageWarmQueued"), "remote-image warming must not read cached blobs on the response path");
 assert(!mediaResponseServiceSource.includes("WHERE image_blob IS NOT NULL AND url IN"), "remote-image warming must use the URL covering index instead of opening cached blobs");
 assert(mediaResponseServiceSource.includes("SELECT 1 AS ready") && mediaResponseServiceSource.includes("prewarmLocalImages"), "local-cover warming must check cache freshness without selecting image blobs");
@@ -2186,6 +2243,31 @@ assert.deepEqual(
   [classifiedWorks[0], classifiedWorks[1]],
   "server visibility must allow ordinary missing-local works without leaking compilations"
 );
+{
+  const config = { compilationPrefixes: ["A+B", "ZZ"], compilationKeywords: ["Straße"] };
+  let configReads = 0;
+  const classification = createWorkClassificationService({
+    appConfigService: { current() { configReads++; return config; } }
+  });
+  const url = new URL("http://fanhao.local/api/people/1?includeCompilation=0");
+  const ordinary = Array.from({ length: 256 }, (_, i) => ({ title: `AZZ-${i} ordinary`, missingLocal: true }));
+  const literalPrefix = { title: "Alias (a+b-42)", missingLocal: true };
+  const keyword = { directoryName: "Backup STRASSE", missingLocal: true };
+  const leading = { infoSummary: { code: "ZZ-24", title: "Custom title" }, missingLocal: true };
+  assert.deepEqual(classification.filterForRequest([...ordinary, literalPrefix, keyword, leading], url), ordinary);
+  assert.equal(configReads, 1, "one visibility filter compiles settings once for the entire source");
+  assert.equal(classification.isCompilation(literalPrefix), true, "prefix patterns must treat configured punctuation literally");
+  config.compilationPrefixes[0] = "YY";
+  config.compilationKeywords[0] = "Collection";
+  assert.equal(classification.isCompilation(literalPrefix), false, "direct classification sees mutable rule changes");
+  assert.deepEqual(classification.filterForRequest([literalPrefix, keyword, leading], url), [literalPrefix, keyword]);
+  const noMissing = new URL("http://fanhao.local/api/people/1?includeCompilation=0&includeMissingLocal=0");
+  const beforeMissing = configReads;
+  assert.deepEqual(classification.filterForRequest([classifiedWorks[0], leading], noMissing), [classifiedWorks[0]]);
+  assert.equal(configReads, beforeMissing, "hiding all missing works does not need compilation rules");
+  assert.deepEqual(classification.filterForRequest([classifiedWorks[0], leading, literalPrefix], noMissing, "missingLocal"),
+    [classifiedWorks[0], literalPrefix], "explicit missing-local selection still hides configured compilations");
+}
 assert.deepEqual(
   selectVisibleWorks(works, { showCompilationWorks: true, showMissingLocalWorks: true, sortMode: "releaseDesc" }).map((work) => work.id),
   ["newer", "older"],
@@ -2452,7 +2534,8 @@ assert.equal(personDetailPayloadReadCount, 1, "identical person pages must reuse
 assert.equal(cachedFirstPersonDetail.works, firstPersonDetail.works, "cached person pages must preserve the prepared work list");
 const repeatedPersonDetail = cachedPersonDetailService.detailPayload("person-1", new URL("http://127.0.0.1/api/people/person-1?filter=rated&limit=48&offset=48"));
 assert.equal(personDetailSourceBuildCount, 1, "repeated person paging and filters must reuse the prepared work source");
-assert.equal(personDetailFacetReadCount, 2, "person detail facets must still read live favorite and progress state");
+assert.equal(personDetailFacetReadCount, 1, "the same year and account revision must reuse person facets across filters and pages");
+assert.deepEqual(repeatedPersonDetail.facets, firstPersonDetail.facets);
 assert.equal(personDetailPayloadReadCount, 2, "person detail paging must still build each requested response");
 assert.equal(firstPersonDetail.person.id, "person-1", "prepared person details must preserve the person payload");
 assert.equal(firstPersonDetail.filmographyCount, 1, "prepared person details must expose the complete deduplicated filmography count");
@@ -2461,6 +2544,7 @@ assert.equal(repeatedPersonDetail.filter, "rated", "prepared person details must
 const yearFilteredPersonDetail = cachedPersonDetailService.detailPayload("person-1", new URL("http://127.0.0.1/api/people/person-1?filter=all&year=2025&limit=48&offset=0"));
 assert.equal(yearFilteredPersonDetail.year, "2025", "person detail responses must echo the normalized selected year");
 assert.equal(yearFilteredPersonDetail.total, 0, "person detail responses must filter works before facets and pagination");
+assert.equal(yearFilteredPersonDetail.facets.all, 0, "a different year must compute its own facet counts");
 assert.equal(yearFilteredPersonDetail.filmographyCount, 1, "person detail filmography counts must remain stable when the selected year has no works");
 assert.deepEqual(yearFilteredPersonDetail.years, [
   { value: "all", label: "全部年份", count: 1 },
@@ -2468,7 +2552,7 @@ assert.deepEqual(yearFilteredPersonDetail.years, [
 ], "person detail responses must retain year choices from the complete filmography");
 personDetailUserStateStamp = "user-v2";
 cachedPersonDetailService.detailPayload("person-1", personDetailUrl);
-assert.equal(personDetailFacetReadCount, 4, "favorite and progress changes must invalidate prepared person facets");
+assert.equal(personDetailFacetReadCount, 3, "favorite and progress changes must invalidate prepared person facets");
 assert.equal(personDetailPayloadReadCount, 4, "favorite and progress changes must invalidate prepared person pages");
 personDetailDataStamp = "person-v2";
 cachedPersonDetailService.detailPayload("person-1", personDetailUrl);
@@ -3890,6 +3974,49 @@ assert.equal(incrementalLibrary.peopleById.has("10"), false, "incremental deleti
 assert.equal(incrementalLibrary.people.length, 0, "incremental deletion must keep people arrays and maps aligned");
 assert.equal(incrementalLibrary.totals.people, 0, "incremental deletion must update the people total");
 assert.equal(incrementalLibrary.totals.videos, 0, "incremental deletion must clear the final file totals");
+
+{
+  let personIdReads = 0;
+  const originalPeople = Array.from({ length: 256 }, (_, index) => ({
+    get id() { personIdReads += 1; return String(index); },
+    name: `Person ${index}`,
+    relativePath: `fixture/${index}`,
+    works: index % 2 ? [`remove-${index}`, `keep-${index}`] : [`remove-${index}`]
+  }));
+  const requested = Array.from({ length: 40 }, (_, index) => 255 - index * 3);
+  const removedPeople = new Set(requested.filter((index) => index % 2 === 0));
+  const affectedPeople = new Set(requested);
+  const people = [...originalPeople];
+  const library = {
+    people,
+    peopleById: new Map(originalPeople.map((person) => [person.id, person])),
+    worksById: new Map(originalPeople.flatMap((person) => person.works.map((id) => [id, {
+      id, title: id, personId: person.id, videoCount: 0, playableCount: 0, imageCount: 0, infoCount: 0,
+      videos: [], images: [], infos: []
+    }]))),
+    filesById: new Map(),
+    totals: {}
+  };
+  personIdReads = 0;
+  const workIds = requested.map((index) => `remove-${index}`);
+  assert.deepEqual(removeLocalWorksFromLibrary(library, workIds, compareIncrementalWorks), {
+    removedWorkIds: workIds,
+    affectedPersonIds: requested.map(String)
+  });
+  assert(personIdReads <= originalPeople.length + requested.length, "a batch must locate affected people in one pass");
+  assert.strictEqual(library.people, people, "reconciliation preserves the shared people array");
+  const expected = originalPeople.map((_, index) => index).filter((index) => !removedPeople.has(index));
+  assert.deepEqual(people.map(({ id }) => id), expected.map(String), "batch removal and replacements retain order");
+  for (const [slot, index] of expected.entries()) {
+    const person = library.peopleById.get(String(index));
+    assert.strictEqual(people[slot], person);
+    if (affectedPeople.has(index)) assert.deepEqual(person.works, [`keep-${index}`]);
+    else assert.strictEqual(person, originalPeople[index], "an unrelated person retains its identity");
+  }
+  for (const index of removedPeople) assert(!library.peopleById.has(String(index)));
+  assert.equal(library.totals.people, expected.length);
+  assert.equal(library.totals.works, library.worksById.size);
+}
 
 const coverMigrationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-cover-migration-"));
 try {

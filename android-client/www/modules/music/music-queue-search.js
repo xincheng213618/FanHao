@@ -1,9 +1,9 @@
 import { formatNumber } from "../../js/format.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-840c3df8b9e4";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-7b1ec4efd8a5";
 
 const PAGE_SIZE = 30;
 
-export function openMusicQueueSearch({ trigger, isCurrent, readQueue, isCurrentTrack, resolveRow, locate }) {
+export function openMusicQueueSearch({ trigger, isCurrent, readQueue, readCurrentTrackId, resolveRow, locate }) {
   const sheet = openMobileActionSheet({ title: "搜索播放队列", trigger });
   sheet.panel.classList.add("music-mobile-queue-search-sheet");
   const search = document.createElement("input");
@@ -24,6 +24,7 @@ export function openMusicQueueSearch({ trigger, isCurrent, readQueue, isCurrentT
   const normalize = text => String(text || "").normalize("NFKC").toLocaleLowerCase();
   let composing = false;
   let limit = PAGE_SIZE;
+  let snapshot;
 
   function choose(track, play) {
     const row = resolveRow(track);
@@ -37,20 +38,28 @@ export function openMusicQueueSearch({ trigger, isCurrent, readQueue, isCurrentT
     else locate(row);
   }
 
-  function render(message = "") {
+  function render(message = "", extend = false) {
     const tracks = readQueue();
-    const terms = normalize(search.value).trim().split(/\s+/u).filter(Boolean);
-    const matches = [];
-    if (terms.length) tracks.forEach((track, index) => {
-      const text = normalize([track.title, track.fileName, track.artist, track.album].filter(Boolean).join(" "));
-      if (terms.every(term => text.includes(term))) matches.push({ track, index });
-    });
-    status.textContent = message || (!terms.length ? `可搜索队列中的 ${formatNumber(tracks.length)} 首歌曲`
-      : matches.length ? `匹配 ${formatNumber(matches.length)} 首` : "没有匹配的歌曲");
-    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    const query = search.value;
+    const currentId = readCurrentTrackId();
+    const append = extend && snapshot?.tracks === tracks && snapshot.query === query && snapshot.currentId === currentId;
+    if (!append) {
+      const terms = normalize(query).trim().split(/\s+/u).filter(Boolean);
+      const matches = [];
+      if (terms.length) tracks.forEach((track, index) => {
+        const text = normalize([track.title, track.fileName, track.artist, track.album].filter(Boolean).join(" "));
+        if (terms.every(term => text.includes(term))) matches.push({ track, index });
+      });
+      const summary = !terms.length ? `可搜索队列中的 ${formatNumber(tracks.length)} 首歌曲`
+        : matches.length ? `匹配 ${formatNumber(matches.length)} 首` : "没有匹配的歌曲";
+      snapshot = { tracks, query, currentId, matches, summary };
+    }
+    const statusText = message || snapshot.summary;
+    if (status.textContent !== statusText) status.textContent = statusText;
+    const focused = !append && list.contains(document.activeElement) ? document.activeElement : null;
     let nextFocus;
     const fragment = document.createDocumentFragment();
-    for (const { track, index } of matches.slice(0, limit)) {
+    for (const { track, index } of snapshot.matches.slice(append ? list.children.length : 0, limit)) {
       const title = track.title || track.fileName || "未知歌曲";
       const position = `第 ${formatNumber(index + 1)} 首`;
       const item = document.createElement("li");
@@ -63,20 +72,21 @@ export function openMusicQueueSearch({ trigger, isCurrent, readQueue, isCurrentT
       meta.textContent = [position, track.artist, track.album].filter(Boolean).join(" · ");
       target.append(name, meta);
       target.addEventListener("click", () => { if (current() && target.isConnected) choose(track, false); });
-      const playing = isCurrentTrack(track);
+      const playing = track.id === currentId;
       const play = button(playing ? "当前" : "播放", "music-mobile-queue-search-play");
       play.dataset.trackId = String(track.id);
       play.disabled = playing;
       play.setAttribute("aria-label", `${play.disabled ? "当前歌曲" : "播放"}「${title}」`);
-      play.addEventListener("click", () => { if (current() && play.isConnected && !isCurrentTrack(track)) choose(track, true); });
+      play.addEventListener("click", () => { if (current() && play.isConnected && track.id !== readCurrentTrackId()) choose(track, true); });
       item.append(target, play);
       fragment.append(item);
       if (focused?.dataset.trackId === target.dataset.trackId) {
         nextFocus = !play.disabled && focused.className === play.className ? play : target;
       }
     }
-    list.replaceChildren(fragment);
-    more.hidden = matches.length <= limit;
+    if (append) list.append(fragment);
+    else list.replaceChildren(fragment);
+    more.hidden = snapshot.matches.length <= limit;
     if (focused) (nextFocus || search).focus({ preventScroll: true });
   }
 
@@ -94,7 +104,7 @@ export function openMusicQueueSearch({ trigger, isCurrent, readQueue, isCurrentT
     const focused = document.activeElement === more;
     const firstNew = limit;
     limit += PAGE_SIZE;
-    render();
+    render("", true);
     if (focused) (list.children[firstNew]?.firstElementChild || search).focus();
   });
   sheet.panel.addEventListener("keydown", event => {

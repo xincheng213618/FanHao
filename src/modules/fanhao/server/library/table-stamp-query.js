@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { STUDIO_CATALOG_CACHE_TABLES } from "./cache-contracts.js";
 
 const CATALOG_COMMIT_TABLES = new Set(STUDIO_CATALOG_CACHE_TABLES.filter((table) => table !== "works"));
+const MAX_CACHED_STAMP_ROWS = 32;
 const connectionIds = new WeakMap();
 
 const TABLE_MAP = Object.freeze({
@@ -15,6 +16,35 @@ const TABLE_MAP = Object.freeze({
   local_image_cache: "fanhao_images.local_image_cache",
   remote_image_cache: "fanhao_images.remote_image_cache"
 });
+
+export function createReadOnlyTableStampReader(db, { hasImageStore = false } = {}) {
+  const mainVersion = db.prepare("PRAGMA main.data_version");
+  const imageVersion = hasImageStore ? db.prepare("PRAGMA fanhao_images.data_version") : null;
+  const readVersion = () => `${mainVersion.get().data_version}:${imageVersion?.get().data_version ?? ""}`;
+  const rows = new Map();
+  let version;
+
+  return (table) => {
+    if (CATALOG_COMMIT_TABLES.has(table)) return readTableStampRow(db, table);
+
+    const before = readVersion();
+    if (before !== version) {
+      rows.clear();
+      version = before;
+    }
+    const cached = rows.get(table);
+    if (cached) return cached;
+
+    const row = readTableStampRow(db, table);
+    // A commit can arrive while the aggregate is running. Keep the result of
+    // this read, but only reuse it if both database versions stayed stable.
+    if (readVersion() === before) {
+      if (rows.size >= MAX_CACHED_STAMP_ROWS) rows.clear();
+      rows.set(table, row);
+    }
+    return row;
+  };
+}
 
 export function readTableStampRow(db, table) {
   const safeTable = TABLE_MAP[table] || table;

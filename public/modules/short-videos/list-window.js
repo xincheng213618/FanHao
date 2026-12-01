@@ -23,7 +23,9 @@ export function createShortVideoListWindow(dependencies) {
   const EAGER_COVER_COUNT = 18;
   const COVER_BATCH_SIZE = 2;
   const COVER_BATCH_DELAY = 24;
+  const emptyFeed = [];
 
+  let coveredFeed = null;
   let columns = 0;
   let cardWidth = 0;
   let cardHeight = 0;
@@ -51,6 +53,7 @@ export function createShortVideoListWindow(dependencies) {
 
   function reset() {
     coverGeneration += 1;
+    coveredFeed = null;
     start = 0;
     end = 0;
     total = 0;
@@ -106,12 +109,18 @@ export function createShortVideoListWindow(dependencies) {
     };
   }
 
+  function coveredFeedVideos(data) {
+    const source = data?.videos || emptyFeed;
+    // Summary updates can replace the wrapper while retaining the accepted feed.
+    if (coveredFeed?.source !== source) coveredFeed = { source, videos: shortVideosWithCovers(source) };
+    return coveredFeed.videos;
+  }
+
   function render(force = false) {
     const renderStartedAt = Date.now();
-    const state = getState();
     const grid = gridElement;
     const inner = innerElement;
-    const videos = shortVideosWithCovers(state.shortVideo?.data?.videos || []);
+    const videos = coveredFeedVideos(getState().shortVideo?.data);
     const itemCount = videos.length;
     if (!grid || !itemCount) {
       if (grid) grid.style.height = "";
@@ -235,7 +244,7 @@ export function createShortVideoListWindow(dependencies) {
     const state = getState();
     const data = state.shortVideo?.data;
     if (data?.hasMore && !state.shortVideo.loading && !state.shortVideo.loadingMore) {
-      const itemCount = shortVideosWithCovers(data.videos || []).length;
+      const itemCount = coveredFeedVideos(data).length;
       if (end >= itemCount - columns * APPEND_LOOKAHEAD_ROWS) {
         loadVideos({ append: true, keepCurrent: true }).catch(showError);
       }
@@ -245,7 +254,7 @@ export function createShortVideoListWindow(dependencies) {
   function restorePosition(position) {
     const grid = gridElement;
     if (!grid?.isConnected || !innerElement) return;
-    const videos = shortVideosWithCovers(getState().shortVideo.data?.videos || []);
+    const videos = coveredFeedVideos(getState().shortVideo.data);
     const index = videos.findIndex(video => String(video.id) === position.videoId);
     const gridTop = grid.getBoundingClientRect().top + window.scrollY;
     const sameWidth = grid.clientWidth === position.gridWidth;

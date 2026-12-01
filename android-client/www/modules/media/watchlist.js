@@ -1,5 +1,5 @@
 import { isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-840c3df8b9e4";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-7b1ec4efd8a5";
 
 const STORAGE_PREFIX = "fanhao.android.media.watchlist.v1:";
 const MAX_ITEMS = 200;
@@ -34,6 +34,18 @@ export function createMediaWatchlist({ container, getActiveUrl }) {
     return items;
   }
 
+  function captureMembership(options) {
+    const scope = scopeFor(options);
+    let items;
+    return key => {
+      if (items === undefined) {
+        try { items = scope ? read(scope) : null; }
+        catch { items = null; }
+      }
+      return items?.has(key) ?? false;
+    };
+  }
+
   function write(scope, items, key) {
     const raw = JSON.stringify([...items.values()]);
     localStorage.setItem(scope.key, raw);
@@ -54,13 +66,13 @@ export function createMediaWatchlist({ container, getActiveUrl }) {
     if (status) status.textContent = message;
   }
 
-  function createToggle(input, options) {
+  function createToggle(input, options, membership) {
     const item = normalizeItem(input), scope = scopeFor(options);
     if (!item || !scope) return null;
     const button = createButton("", "media-watch-toggle");
     button.dataset.mediaWatchKey = item.key;
     button.dataset.mediaWatchTitle = item.title;
-    try { paint(button, read(scope).has(item.key)); }
+    try { paint(button, membership ? membership(item.key) : read(scope).has(item.key)); }
     catch { paint(button, false); }
     button.addEventListener("click", () => {
       if (!current(scope, button)) return;
@@ -112,14 +124,36 @@ export function createMediaWatchlist({ container, getActiveUrl }) {
     paging.append(previous, pageLabel, next);
     sheet.panel.append(filters, status, list, paging);
     let page = 0, query = "", composing = false;
+    let savedItems = null, items = [], visibleItems = [];
+    const searchTitles = new WeakMap();
     const owns = () => sheet.panel.isConnected && current(scope, trigger);
 
     function render() {
       if (!owns()) return;
-      let items;
-      try { items = [...read(scope).values()].reverse(); }
-      catch { status.textContent = "待看清单无法读取，请检查手机存储。"; list.replaceChildren(); paging.hidden = true; return; }
-      const matches = items.filter(item => (kind.value === "all" || item.kind === kind.value) && folded(item.title).includes(query));
+      let stored;
+      try { stored = read(scope); }
+      catch {
+        status.textContent = "待看清单无法读取，请检查手机存储。";
+        visibleItems = [];
+        list.replaceChildren();
+        paging.hidden = true;
+        return;
+      }
+      if (stored !== savedItems) {
+        savedItems = stored;
+        items = [...stored.values()].reverse();
+      }
+      const type = kind.value;
+      const matches = items.filter(item => {
+        if (type !== "all" && item.kind !== type) return false;
+        if (!query) return true;
+        let title = searchTitles.get(item);
+        if (title === undefined) {
+          title = folded(item.title);
+          searchTitles.set(item, title);
+        }
+        return title.includes(query);
+      });
       const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
       page = Math.min(Math.max(0, page), pages - 1);
       paging.hidden = pages === 1;
@@ -127,7 +161,11 @@ export function createMediaWatchlist({ container, getActiveUrl }) {
       next.disabled = page === pages - 1;
       pageLabel.textContent = `${page + 1} / ${pages}`;
       status.textContent = matches.length ? `${matches.length} 部待看` : items.length ? "没有匹配的作品。" : "在影视卡片上选择「加入待看」。";
-      list.replaceChildren(...matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(row));
+      const nextItems = matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+      if (nextItems.length !== visibleItems.length || nextItems.some((item, index) => item !== visibleItems[index])) {
+        list.replaceChildren(...nextItems.map(row));
+        visibleItems = nextItems;
+      }
       list.scrollTop = 0;
     }
 
@@ -169,7 +207,7 @@ export function createMediaWatchlist({ container, getActiveUrl }) {
     render();
   }
 
-  return { createEntry, createToggle };
+  return { captureMembership, createEntry, createToggle };
 }
 
 function createButton(label, className = "") {

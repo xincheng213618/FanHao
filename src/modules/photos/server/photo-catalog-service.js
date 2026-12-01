@@ -8,7 +8,12 @@ import { safeChildPath } from "../../../platform/server/request-io.js";
 const MAX_LINKS = 30;
 const MAX_PAGE = 100;
 const MAX_SEED_BATCH = 400;
+const MAX_CACHED_CATALOG_COUNTS = 8;
+const CATALOG_COUNT_TABLES = "'photo_catalog_works','photo_catalog_archives','photo_catalog_sources','photo_catalog_collections','photo_catalog_people'";
 const ARCHIVE_CATEGORY = "coalesce(nullif(json_extract(data_json,'$.category'),''),'未分类')";
+const CATALOG_WORK_LOCAL = "EXISTS (SELECT 1 FROM photo_catalog_archives a WHERE a.work_id=w.id)";
+const CATALOG_WORK_SOURCE = "EXISTS (SELECT 1 FROM photo_catalog_sources s WHERE s.work_id=w.id)";
+const CATALOG_WORK_CATEGORY = `w.id IN (SELECT work_id FROM photo_catalog_archives WHERE ${ARCHIVE_CATEGORY}=?)`;
 const ARCHIVE_IMAGE_JOIN = `i.archive_path=a.archive_path AND i.indexer_version=? AND i.archive_identity<>'' AND (
   i.archive_identity=a.archive_identity OR (a.archive_identity='' AND i.archive_size=json_extract(a.data_json,'$.size')
     AND cast(i.archive_mtime_ms AS INTEGER)=json_extract(a.data_json,'$.scanMtimeMs')))`;
@@ -365,11 +370,70 @@ function hydrate(db, rows) {
   }));
 }
 
+function catalogRelatedFacetRows(table, column, workIds) {
+  return `SELECT facet.${column} AS key, min(coalesce(nullif(json_extract(facet.data_json,'$.name'),''),
+    json_extract(facet.data_json,'$.personId'))) AS name,count(DISTINCT facet.work_id) AS count
+    FROM ${table} facet WHERE facet.work_id IN (${workIds})
+    GROUP BY facet.${column} ORDER BY count DESC,name,facet.${column} LIMIT 100`;
+}
+
+function catalogCategoryFacetRows(workIds) {
+  return `SELECT ${ARCHIVE_CATEGORY} AS key,count(DISTINCT work_id) AS count
+    FROM photo_catalog_archives WHERE work_id IN (${workIds})
+    GROUP BY ${ARCHIVE_CATEGORY} ORDER BY count DESC,key LIMIT 100`;
+}
+
+function readCatalogSearchSummary(db, matchedWorks, args, { category, totalColumn, scoped, pageLimit, pageOffset, order }) {
+  const scopePredicate = scoped ? `WHERE ${scoped}` : "";
+  const scopedPlan = scoped ? "MATERIALIZED" : "NOT MATERIALIZED";
+  const selectedIds = "SELECT id FROM scoped WHERE in_category";
+  const orderedFacetJson = (rows, name = "name") => `(SELECT json_group_array(json_object('key',key,'name',${name},'count',count)) FROM (${rows}))`;
+  const related = (table, column) => orderedFacetJson(catalogRelatedFacetRows(table, column, selectedIds));
+  // Category choices include alternatives in the selected scope. Counts ignore
+  // scope, but they do respect the active category.
+  const categories = orderedFacetJson(catalogCategoryFacetRows("SELECT id FROM scoped"), "key");
+  const hasMatches = `counts.${totalColumn} > 0`;
+  return db.prepare(`WITH candidates AS MATERIALIZED (
+      SELECT w.rowid AS row_id, w.id, ${category ? CATALOG_WORK_CATEGORY : "1"} AS in_category ${matchedWorks}
+    ), scoped AS ${scopedPlan} (
+      SELECT w.row_id, w.id, w.in_category FROM candidates w ${scopePredicate}
+    ), counts AS (
+      SELECT count(*) AS total, coalesce(sum(${CATALOG_WORK_LOCAL}),0) AS local,
+        coalesce(sum(${CATALOG_WORK_SOURCE}),0) AS source FROM candidates w WHERE in_category
+    )
+    SELECT counts.*,
+      CASE WHEN ${category ? "1" : hasMatches} THEN ${categories} ELSE '[]' END AS categories,
+      CASE WHEN ${hasMatches} THEN ${related("photo_catalog_collections", "collection_key")} ELSE '[]' END AS collections,
+      CASE WHEN ${hasMatches} THEN ${related("photo_catalog_people", "person_key")} ELSE '[]' END AS people,
+      CASE WHEN counts.${totalColumn} > ? THEN (SELECT json_group_array(row_id) FROM (
+        SELECT w.rowid AS row_id FROM photo_catalog_works w WHERE w.rowid IN (SELECT row_id FROM scoped WHERE in_category)
+        ORDER BY ${order} LIMIT ? OFFSET ?
+      )) ELSE '[]' END AS pageRowIds
+    FROM counts`).get(...(category ? [category, ...args] : args), pageOffset, pageLimit, pageOffset);
+}
+
+function catalogCountStamp(db) {
+  try {
+    // Capture the main snapshot before consulting a cached count or reading its page.
+    const version = db.prepare("PRAGMA main.data_version").get()?.data_version;
+    const schema = db.prepare("PRAGMA main.schema_version").get()?.schema_version;
+    const state = db.prepare(`SELECT total_changes() AS changes, count(*) AS tables,
+      EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN (${CATALOG_COUNT_TABLES})) AS shadowed
+      FROM main.sqlite_schema WHERE name IN (${CATALOG_COUNT_TABLES}) AND type='table' AND sql GLOB 'CREATE TABLE *'`).get();
+    if (Number.isSafeInteger(version) && Number.isSafeInteger(schema) && Number.isSafeInteger(state?.changes)
+      && state.tables === 5 && state.shadowed === 0) return `${version}:${schema}:${state.changes}`;
+  } catch { /* Unsupported metadata reads use the original count query. */ }
+  return null;
+}
+
 export function createPhotoCatalogService({
   getImageGalleryDb, photoSetById, resolvePersonId, now = () => new Date().toISOString(), createId = () => `pw_${randomUUID()}`
 }) {
   const initialized = new WeakSet();
   const confirmationKey = randomBytes(32);
+  let countCacheDb;
+  let countCacheStamp;
+  const countCache = new Map();
 
   function database() {
     const db = getImageGalleryDb();
@@ -641,13 +705,35 @@ export function createPhotoCatalogService({
     return result;
   }
 
-  function list({ q, category, collection, person, limit, offset, scope, sort } = {}) {
+  function list(filters, { includeFacets = true } = {}) {
     const db = database();
+    if (db.isTransaction) return readList(db, filters, includeFacets);
+    const ownsSnapshot = db.isTransaction === false;
+    db.exec("BEGIN");
+    try {
+      const result = readList(db, filters, includeFacets, ownsSnapshot);
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function readList(db, { q, category, collection, person, limit, offset, scope, sort } = {}, includeFacets, ownsSnapshot = false) {
     const where = [], args = [];
     const query = text(q, 300).toLowerCase();
     const categoryFilter = text(category, 1000), collectionFilter = text(collection, 600), personFilter = text(person, 500);
     const pageLimit = Math.max(1, Math.min(MAX_PAGE, Math.floor(Number(limit) || 24)));
     const pageOffset = Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(Number(offset) || 0)));
+    const stamp = ownsSnapshot ? catalogCountStamp(db) : null;
+    if (stamp && (countCacheDb !== db || countCacheStamp !== stamp)) {
+      countCache.clear();
+      countCacheDb = db;
+      countCacheStamp = stamp;
+    }
+    // Scope chooses one column of the same counts. Sort and pagination only affect rows.
+    const countKey = stamp ? JSON.stringify([query, categoryFilter, collectionFilter, personFilter]) : null;
     if (collectionFilter) {
       where.push(`EXISTS (SELECT 1 FROM photo_catalog_collections c WHERE c.work_id=w.id
         AND (c.collection_key=? OR json_extract(c.data_json,'$.name')=?))`);
@@ -667,36 +753,49 @@ export function createPhotoCatalogService({
         OR EXISTS (SELECT 1 FROM photo_catalog_people p WHERE p.work_id=w.id AND instr(lower(json_extract(p.data_json,'$.name')),?)>0))`);
       args.push(query, query, query, query, query, query, query);
     }
-    const local = "EXISTS (SELECT 1 FROM photo_catalog_archives a WHERE a.work_id=w.id)";
-    const source = "EXISTS (SELECT 1 FROM photo_catalog_sources s WHERE s.work_id=w.id)";
     const selection = filters => `FROM photo_catalog_works w${filters.length ? ` WHERE ${filters.join(" AND ")}` : ""}`;
-    const scoped = scope === "local" ? local : scope === "source" ? source : "";
-    const categorySelection = selection(scoped ? [...where, scoped] : where), categoryArgs = [...args];
+    const totalColumn = scope === "local" || scope === "source" ? scope : "total";
+    const scoped = totalColumn === "local" ? CATALOG_WORK_LOCAL : totalColumn === "source" ? CATALOG_WORK_SOURCE : "";
+    const sortPrefix = sort === "release" ? "w.release_date DESC," : sort === "size"
+      ? "(SELECT sum(json_extract(a.data_json,'$.size')) FROM photo_catalog_archives a WHERE a.work_id=w.id) DESC," : "";
+    const order = `${sortPrefix}w.updated_at DESC,w.id`;
+    const summary = includeFacets && query ? readCatalogSearchSummary(db, selection(where), args, {
+      category: categoryFilter, totalColumn, scoped, pageLimit, pageOffset, order
+    }) : null;
+    const categorySelection = includeFacets && !summary ? selection(scoped ? [...where, scoped] : where) : "";
+    const categoryArgs = categorySelection ? [...args] : [];
     if (categoryFilter) {
-      where.push(`w.id IN (SELECT work_id FROM photo_catalog_archives WHERE ${ARCHIVE_CATEGORY}=?)`);
+      where.push(CATALOG_WORK_CATEGORY);
       args.push(categoryFilter);
     }
-    const countsRow = db.prepare(`SELECT count(*) AS total, coalesce(sum(${local}),0) AS local,
-      coalesce(sum(${source}),0) AS source ${selection(where)}`).get(...args);
+    const cachedCounts = !includeFacets && countKey ? countCache.get(countKey) : null;
+    const countsRow = summary ?? cachedCounts ?? db.prepare(`SELECT count(*) AS total, coalesce(sum(${CATALOG_WORK_LOCAL}),0) AS local,
+      coalesce(sum(${CATALOG_WORK_SOURCE}),0) AS source ${selection(where)}`).get(...args);
     if (scoped) where.push(scoped);
     const selected = selection(where);
     const counts = { local: countsRow.local, source: countsRow.source };
-    const total = scope === "local" ? counts.local : scope === "source" ? counts.source : countsRow.total;
-    const sortPrefix = sort === "release" ? "w.release_date DESC," : sort === "size"
-      ? "(SELECT sum(json_extract(a.data_json,'$.size')) FROM photo_catalog_archives a WHERE a.work_id=w.id) DESC," : "";
-    const items = hydrate(db, db.prepare(`SELECT w.* ${selected} ORDER BY ${sortPrefix}w.updated_at DESC,w.id LIMIT ? OFFSET ?`)
-      .all(...args, pageLimit, pageOffset));
-    function facets(table, column) {
-      return db.prepare(`SELECT facet.${column} AS key, min(coalesce(nullif(json_extract(facet.data_json,'$.name'),''),
-        json_extract(facet.data_json,'$.personId'))) AS name,count(DISTINCT facet.work_id) AS count
-        FROM ${table} facet WHERE facet.work_id IN (SELECT w.id ${selected})
-        GROUP BY facet.${column} ORDER BY count DESC,name,facet.${column} LIMIT 100`).all(...args).map(row => ({ ...row }));
+    const total = countsRow[totalColumn];
+    const rows = pageOffset >= total ? [] : summary
+      ? db.prepare(`SELECT w.* FROM json_each(?) AS page CROSS JOIN photo_catalog_works w ON w.rowid=page.value ORDER BY page.key`).all(summary.pageRowIds)
+      : db.prepare(`SELECT w.* ${selected} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...args, pageLimit, pageOffset);
+    const items = hydrate(db, rows);
+    if (countKey) {
+      countCache.delete(countKey);
+      countCache.set(countKey, { total: countsRow.total, local: countsRow.local, source: countsRow.source });
+      if (countCache.size > MAX_CACHED_CATALOG_COUNTS) countCache.delete(countCache.keys().next().value);
     }
-    const categories = db.prepare(`SELECT ${ARCHIVE_CATEGORY} AS key,count(DISTINCT work_id) AS count
-      FROM photo_catalog_archives WHERE work_id IN (SELECT w.id ${categorySelection})
-      GROUP BY ${ARCHIVE_CATEGORY} ORDER BY count DESC,key LIMIT 100`).all(...categoryArgs).map(row => ({ key: row.key, name: row.key, count: row.count }));
-    return { items, total, counts, limit: pageLimit, offset: pageOffset,
-      facets: { categories, collections: facets("photo_catalog_collections", "collection_key"), people: facets("photo_catalog_people", "person_key") } };
+    const page = { items, total, counts, limit: pageLimit, offset: pageOffset };
+    if (!includeFacets) return page;
+    if (summary) return { ...page, facets: {
+      categories: JSON.parse(summary.categories), collections: JSON.parse(summary.collections), people: JSON.parse(summary.people)
+    } };
+    const related = (table, column) => total ? db.prepare(catalogRelatedFacetRows(table, column, `SELECT w.id ${selected}`))
+      .all(...args).map(row => ({ ...row })) : [];
+    const categories = total || categoryFilter ? db.prepare(catalogCategoryFacetRows(`SELECT w.id ${categorySelection}`))
+      .all(...categoryArgs).map(({ key, count }) => ({ key, name: key, count })) : [];
+    return { ...page, facets: {
+      categories, collections: related("photo_catalog_collections", "collection_key"), people: related("photo_catalog_people", "person_key")
+    } };
   }
 
   return { preview, confirm, detail, list, seedScannedArchives, stats };

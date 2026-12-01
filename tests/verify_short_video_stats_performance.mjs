@@ -28,6 +28,7 @@ if (realDbPath) {
 async function runFixtureVerification() {
   await verifyCatalogRequestScheduler();
   verifyProjectedStatsNative();
+  verifyAuthorFacetPaging();
   const fixture = createProductionShapeFixture(PRODUCTION_VIDEO_COUNT);
   let authorPageColdMs = 0;
   let authorResolveColdMs = 0;
@@ -531,6 +532,120 @@ function verifyAuthorFacetCoveringIndex(dbPath) {
     }
   } finally {
     db.close();
+  }
+}
+
+function verifyAuthorFacetPaging() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-author-page-"));
+  const dbPath = path.join(root, "authors.sqlite");
+  const settings = { dbPath, roots: [], skipStartupMaintenance: true };
+  const seed = createShortVideoStore(settings);
+  const readers = [];
+  let writer;
+  function openReader() {
+    const store = createShortVideoStore({ ...settings, readOnly: true, trustExplicitInvalidation: true });
+    readers.push(store);
+    const prepare = DatabaseSync.prototype.prepare;
+    let db;
+    DatabaseSync.prototype.prepare = function (sql, ...args) {
+      db = this;
+      return prepare.call(this, sql, ...args);
+    };
+    try { store.prepareSchema(); }
+    finally { DatabaseSync.prototype.prepare = prepare; }
+    return { store, db };
+  }
+  function list(reader, offset = 0, filter = "all") {
+    return reader.store.listAuthors(new URL(`http://fixture/api/short-videos/authors?limit=96&offset=${offset}&filter=${filter}`));
+  }
+  function oracle(offset, filter) {
+    const reader = openReader();
+    reader.db.exec("BEGIN");
+    try { return list(reader, offset, filter); }
+    finally { reader.db.exec("ROLLBACK"); reader.store.close(); }
+  }
+  try {
+    seed.prepareSchema();
+    seed.close();
+    writer = new DatabaseSync(dbPath);
+    writer.exec(`
+      PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; BEGIN;
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<16320)
+      INSERT INTO short_video_users (id, sec_uid, nickname, account_status, nickname_history_json, raw_json)
+      SELECT 'user-'||i, 'sec-'||i,
+        CASE WHEN i%5=0 THEN 'Same' WHEN i%5=1 THEN 'same' ELSE '作者 '||(i%97) END,
+        CASE WHEN i%37=0 THEN 'banned' ELSE 'active' END,
+        '[{"value":"Earlier name"}]', json_object('fixture', hex(zeroblob(512)))
+      FROM n ORDER BY (i * 331) % 16321;
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<80000),
+        videos(i, author) AS (SELECT i, CASE WHEN i<=16000 THEN i+320 ELSE 1+i%320 END FROM n)
+      INSERT INTO short_videos (id, visibility, source_path, author_sec_uid, author_name, owner_user_id, author_following, cover_source, mtime_ms)
+      SELECT 'video-'||i, 'local_only', '', 'sec-'||author, 'Fallback '||author, 'user-'||author, i%3=0,
+        CASE WHEN i%13=0 THEN 'sqlite' ELSE '' END, i FROM videos;
+      COMMIT;
+    `);
+
+    const baselineMs = [], coldMs = [], warmMs = [];
+    for (let trial = 0; trial < 3; trial++) {
+      const reader = openReader();
+      try {
+        const start = performance.now();
+        const expected = oracle(0, "all");
+        baselineMs.push(Math.round(performance.now() - start));
+        const cold = performance.now();
+        const first = list(reader);
+        coldMs.push(Math.round(performance.now() - cold));
+        assert.deepEqual(first, expected);
+        const warm = performance.now();
+        const second = list(reader, 96);
+        warmMs.push(Math.round(performance.now() - warm));
+        assert.deepEqual(second, oracle(96, "all"), "count and NOCASE ties must preserve their order across pages");
+      } finally { reader.store.close(); }
+    }
+
+    const reader = openReader();
+    const prepare = reader.db.prepare.bind(reader.db);
+    let directoryReads = 0, joinedCandidates = 0, mutateBeforeHydration = false;
+    reader.db.prepare = sql => {
+      if (sql.includes("SELECT grouped.*, banned.id IS NOT NULL")) directoryReads++;
+      if (!sql.includes("AS (VALUES") || !sql.includes("LEFT JOIN short_video_users author_user")) return prepare(sql);
+      if (mutateBeforeHydration) {
+        mutateBeforeHydration = false;
+        writer.exec(`
+          BEGIN IMMEDIATE;
+          UPDATE short_video_users SET nickname = 'New name', account_status = 'banned' WHERE id = 'user-1';
+          INSERT INTO short_videos (id, visibility, source_path, author_sec_uid, owner_user_id)
+          VALUES ('new-video', 'local_only', '', 'sec-1', 'user-1');
+          COMMIT;
+        `);
+      }
+      const statement = prepare(sql);
+      return { all(...args) { joinedCandidates += (sql.match(/\(\?/gu) || []).length; return statement.all(...args); } };
+    };
+    const unchanged = list(reader);
+    assert.equal(joinedCandidates, 320, "cold page should only join the 320 authors tied at its boundary");
+    assert.equal(directoryReads, 1);
+    mutateBeforeHydration = true;
+    assert.deepEqual(list(reader), unchanged, "a writer committing before page hydration must not mix snapshot rows");
+    assert.equal(directoryReads, 1, "an unchanged pinned snapshot must reuse its directory");
+    const changed = list(reader);
+    assert.notDeepEqual(changed, unchanged);
+    assert.deepEqual(changed, oracle(0, "all"));
+    assert.equal(directoryReads, 2, "the next author page must rebuild its directory after the external commit");
+    assert.deepEqual(list(reader, 96, "banned"), oracle(96, "banned"));
+    assert.deepEqual(list(reader, 1000000), oracle(1000000, "all"));
+    assert.deepEqual(list(reader, 480), oracle(480, "all"), "oversized tie buckets must retain legacy ordering");
+
+    writer.exec("DROP INDEX idx_short_video_users_account_status");
+    const legacy = openReader();
+    assert.deepEqual(list(legacy), oracle(0, "all"), "a catalog with the older schema must retain its full facet path");
+    console.log(JSON.stringify({ check: "short-video-author-page", videos: 80000, authorGroups: unchanged.scopeTotal,
+      baselineMs, coldMs, warmMs, firstPageProfileCandidates: 320 }));
+  } finally {
+    for (const reader of readers) reader.close();
+    writer?.close();
+    seed.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

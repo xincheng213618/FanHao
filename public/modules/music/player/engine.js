@@ -11,7 +11,7 @@ import { captureWebAccount } from "../../../platform/accounts/session-context.js
  * @param {() => object} options.getState  返回宿主全局 state（需含 .music 与 .activeView）
  * @param {object} options.callbacks  UI 更新回调
  *   onPlay / onPause / onTimeUpdate / onEnded({ stopAfterCurrent }) / onError(message)
- *   onSleepTimerChange() / onSaveProgress() / onLyricFollowResume()
+ *   onPositionReady() / onSleepTimerChange() / onSaveProgress() / onLyricFollowResume()
  */
 export function createMusicPlayer({ getState, callbacks = {} }) {
   const music = () => getState().music;
@@ -79,6 +79,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
       if (restore && position > 0 && Number.isFinite(audio.duration) && position < resumeLimit) {
         audio.currentTime = position;
       }
+      if (!audio.paused) callbacks.onPositionReady?.();
       callbacks.onTimeUpdate && callbacks.onTimeUpdate();
     });
     audio.addEventListener("timeupdate", () => {
@@ -177,17 +178,18 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     // An initial seek also installs a native default start. It must not carry
     // into a replacement track, even when both tracks share the same URL.
     const resettingStart = Boolean(retryPosition) || Boolean(audio.src && !metadataLoaded && !restoreSavedPosition && audio.readyState === 0);
-    playGeneration += 1;
-    metadataLoaded = false;
-    retryPosition = null;
-    restoreSavedPosition = true;
     const target = new URL(track.streamUrl, window.location.href).href;
+    const needsLoad = audio.src !== target || resettingStart;
+    playGeneration += 1;
+    if (needsLoad) metadataLoaded = false;
+    retryPosition = null;
+    restoreSavedPosition = !metadataLoaded;
     if (sleepTrack && (!ownsPlaybackSource(sleepTrack) || target !== sleepTrack.source || track.id !== sleepTrack.trackId)) {
       clearSleepTimer();
       callbacks.onSleepTimerChange && callbacks.onSleepTimerChange();
     }
     applyPlaybackRate(music().playbackSpeed);
-    if (audio.src !== target || resettingStart) {
+    if (needsLoad) {
       audio.src = target;
       audio.load();
       if (resettingStart) audio.currentTime = 0;
@@ -210,6 +212,13 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
   function getAudio() {
     ensureAudio();
     return audio;
+  }
+
+  function progressPosition() {
+    // An unloaded element's zero does not represent a listening position.
+    if (!audio || sourceDiscarded || (restoreSavedPosition && !retryPosition)) return null;
+    if (retryPosition && !ownsPlaybackSource(retryPosition)) return null;
+    return audio.currentTime;
   }
 
   function setVolume(value) {
@@ -608,6 +617,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     load,
     seek,
     getAudio,
+    progressPosition,
     setVolume,
     setRate,
     setVisualizerCanvas,

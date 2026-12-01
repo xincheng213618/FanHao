@@ -58,6 +58,19 @@ try {
     assert.equal(valid.code.localWorkByCodeKey().get("aa001"), valid.works[0]);
     assert.deepEqual(valid.code.localWorksByCodePrefix("Local"), valid.works);
     valid.code.invalidate(); equal(codeSnapshot(valid), codeSnapshot(fixture()), "explicit code invalidation retains its healthy behavior"); cases++;
+
+    let repeatedNameReads = 0;
+    const repeated = fixture({ count: 24, readLooseCodeKey(value) {
+      if (value === "01.mp4") repeatedNameReads++;
+      return looseCodeKey(value);
+    } });
+    for (const work of repeated.works) work.videos = [{ name: "01.mp4", relativePath: `fixture/${work.id}/01.mp4` }];
+    const first = codeSnapshot(repeated);
+    assert.equal(repeatedNameReads, 1, "cold catalogue parsing reuses an identical file name within the index build");
+    repeated.code.invalidate();
+    equal(codeSnapshot(repeated), first, "bounded batch reuse preserves loose, exact and prefix index results");
+    assert.equal(repeatedNameReads, 2, "parsed text does not survive an index rebuild");
+    cases++;
   }
 
   for (const phase of ["prepare", "all"]) for (const kind of ["favorites", "history"]) {
@@ -133,11 +146,11 @@ function equal(actual, expected, message) {
   assert.deepEqual(actual, expected, message);
   assert.equal(JSON.stringify(actual), JSON.stringify(expected), message); comparisons++;
 }
-function fixture({ count = 2, status = !legacy } = {}) {
+function fixture({ count = 2, status = !legacy, readLooseCodeKey = looseCodeKey } = {}) {
   const owner = createWorkInfoCacheFixture({ count }); owners.push(owner);
   const readStatus = status ? owner.info.withReadStatus : undefined;
   owner.code = createWorkCodeIndexService({ getLibrary: () => owner.library, getStamp: () => owner.state.stamp,
-    looseWorkCodeKey: looseCodeKey, storedWorkCodeKey: codeKey, workInfoRow: owner.info.row, withWorkInfoReadStatus: readStatus });
+    looseWorkCodeKey: readLooseCodeKey, storedWorkCodeKey: codeKey, workInfoRow: owner.info.row, withWorkInfoReadStatus: readStatus });
   owner.collection = createCollectionQueryService({ ...owner.grouped.userState,
     withWorkInfoReadStatus: readStatus, workInfoReadCacheable: status ? owner.info.readCacheable : undefined });
   return owner;

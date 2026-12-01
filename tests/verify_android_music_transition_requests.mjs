@@ -71,7 +71,7 @@ function fixture(source, { restore = false } = {}) {
   let url = "http://synthetic.invalid", adjacentCalls = 0, preloadCalls = 0, progressSaves = 0;
   class AudioDouble extends EventTarget {
     constructor(name) {
-      super(); this.name = name; this.readyState = 3; this.currentTime = 52;
+      super(); this.name = name; this.src = `blob:synthesis/${name}`; this.readyState = 3; this.currentTime = 52;
       this.duration = 180; this.paused = false; this.volume = 0.86; this.playbackRate = 1;
     }
     play() { const gate = deferred(); plays.push({ target: this, ...gate }); return gate.promise; }
@@ -116,11 +116,17 @@ function fixture(source, { restore = false } = {}) {
     cancelProgressClock() {}, createMusicProgressSession: (trackId, activeUrl, startedAt) => ({ trackId, activeUrl, startedAt }),
     hasLyrics: () => false, rememberLastTrack(track) { remembered.push(track.id); },
     absoluteUrl: (activeUrl, stream) => activeUrl + stream,
-    audioSourceStore: { load(slot, target, targetUrl, options) { const gate = deferred(); loads.push({ slot, target, targetUrl, options, ...gate }); return gate.promise; } },
+    audioSourceStore: { load(slot, target, targetUrl, options) {
+      const gate = deferred(); loads.push({ slot, target, targetUrl, options, ...gate });
+      return gate.promise.then(loaded => {
+        if (loaded) { target.src = targetUrl; options.onAttach?.(target.src); }
+        return loaded;
+      });
+    } },
     playAudio() { context.inspect().audio.play(); }, cancelAudioFade() {},
     scheduleGaplessPreload() { preloadCalls += 1; }, updatePlaybackUi() {}, updateLyricHighlight() {},
     transitionPreloadEnabled: () => true, reportPlayedOnce() {},
-    saveProgressSoon() { progressSaves += 1; }, maybePromoteGaplessPreload() {},
+    saveProgress() {}, saveProgressSoon() { progressSaves += 1; }, maybePromoteGaplessPreload() {},
     sleepAfterCurrentTimerActive: () => false, expireSleepTimer() {},
     async playAdjacent() { adjacentCalls += 1; },
     retireAudioElement(target) { if (target) { retired.push(target.name); target.pause(); } },
@@ -141,10 +147,13 @@ function fixture(source, { restore = false } = {}) {
     let batchListOwner=null, collectionDataOwner=null, collectionSearchError="";
     let playReportSession=0, currentPlaybackUrl="http://synthetic.invalid";
     let gaplessPreloadAudio=incoming, gaplessPreloadTrackId="A", gaplessPreloadActiveUrl=currentPlaybackUrl;
+    let gaplessPreloadAccount=captureAccountOwner(currentPlaybackUrl);
     let audio=outgoing, gaplessHandoffPending=false, progressSession=null, progressClaimRequired=false, playedReport=null;
     let currentLyricIndex=-1, crossfadeToken=0, crossfadeOutgoingAudio=null;
     const audioEventTargets=new WeakSet();
     ${actualFunctions(source)}
+    let audioPlayback=createAudioPlayback(audio,"P",currentPlaybackUrl,captureAccountOwner(currentPlaybackUrl));
+    audioPlayback.source=audio.src;audioPlayback.metadataReady=true;
     function inspect() { return { audio, openTrackGeneration, pendingTrackSelection, playReportSession, gaplessHandoffPending }; }
   `, context, { filename: fileURLToPath(sourcePath) });
   context.installAudioEvents(outgoing);

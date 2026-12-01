@@ -1,7 +1,7 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-840c3df8b9e4";
-import { cacheAgeText, captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../../../js/cache.js?v=assets-840c3df8b9e4";
+import { fetchJson } from "../../../../js/api.js?v=assets-7b1ec4efd8a5";
+import { cacheAgeText, captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../../../js/cache.js?v=assets-7b1ec4efd8a5";
 import { formatDate, formatNumber } from "../../../../js/format.js";
-import { absoluteUrl, imageUrlForWork, precacheImage } from "../../../../js/image.js?v=assets-840c3df8b9e4";
+import { absoluteUrl, imageUrlForWork, precacheImage } from "../../../../js/image.js?v=assets-7b1ec4efd8a5";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
 
 const STORAGE_KEY = "fanhao.android.rankingKey";
@@ -29,6 +29,7 @@ export function createRankingViews(deps) {
     const account = accountPayloadOwner(data) || captureAccountOwner(activeUrl);
     const summaryAccount = accountPayloadOwner(summary);
     if (!isAccountOwnerCurrent(account) || (summaryAccount && !isAccountOwnerCurrent(summaryAccount))) return false;
+    const hadLists = Boolean(lists.length);
     lists = summary?.lists || [];
     const dataKey = chooseKey(lists, rankingDataKey(data, selectedKey));
     const activeKey = options.displayKey === undefined ? dataKey : normalizeKey(options.displayKey);
@@ -40,7 +41,18 @@ export function createRankingViews(deps) {
     } else {
       selectedKey = activeKey;
     }
-    paintRanking({ activeUrl, account, fence, data, dataCache, sequence: renderSequence, notice: "" });
+    const next = { activeUrl, account, fence, data, dataCache, sequence: renderSequence, notice: "" };
+    const previous = mountedRanking;
+    if (!dataCache && previous?.dataCache && !previous.notice && ownsRanking(previous)
+      && hadLists === Boolean(lists.length) && isCachedJsonFenceCurrent(previous.fence) && isCachedJsonFenceCurrent(fence)
+      && JSON.stringify(previous.data) === JSON.stringify(data)) {
+      // Mounted controls retain this presentation as their owner.
+      Object.assign(previous, next);
+      paintRankingHeader(previous);
+      refreshChrome();
+    } else {
+      paintRanking(next);
+    }
     return true;
   };
 
@@ -50,16 +62,22 @@ export function createRankingViews(deps) {
       && isAccountOwnerCurrent(presentation.account);
   }
 
-  function paintRanking(presentation) {
-    mountedRanking = presentation;
+  function paintRankingHeader(presentation) {
     const { data, dataCache } = presentation;
-    const works = data?.works || [];
-    const resultTotal = Number(data?.total || data?.rankingTotal || works.length);
+    const count = data?.works?.length || 0;
     const suffix = dataCache ? ` · 缓存 ${cacheAgeText(dataCache.updatedAt)}` : "";
     els.viewTitle.textContent = data?.label || "JavDB TOP250";
-    els.viewMeta.textContent = metaText(data, works.length, suffix);
-    if (els.rankingsCount) els.rankingsCount.textContent = compactCount(data?.rankingTotal || data?.total || works.length);
+    els.viewMeta.textContent = metaText(data, count, suffix);
+    if (els.rankingsCount) els.rankingsCount.textContent = compactCount(data?.rankingTotal || data?.total || count);
     els.viewContent.removeAttribute("aria-busy");
+  }
+
+  function paintRanking(presentation) {
+    mountedRanking = presentation;
+    const { data } = presentation;
+    const works = data?.works || [];
+    const resultTotal = Number(data?.total || data?.rankingTotal || works.length);
+    paintRankingHeader(presentation);
     els.viewContent.innerHTML = "";
     renderWorks(works, lists.length ? "这个榜单没有匹配项目。" : "还没有缓存排行榜。", {
       compactMeta: true,

@@ -1,15 +1,15 @@
-import { deleteJson, fetchJson, postJson } from "../../js/api.js?v=assets-840c3df8b9e4";
-import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-840c3df8b9e4";
+import { deleteJson, fetchJson, postJson } from "../../js/api.js?v=assets-7b1ec4efd8a5";
+import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-7b1ec4efd8a5";
 import { formatBytes, formatNumber } from "../../js/format.js";
-import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-840c3df8b9e4";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-840c3df8b9e4";
+import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-7b1ec4efd8a5";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-7b1ec4efd8a5";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-840c3df8b9e4";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-7b1ec4efd8a5";
 import { openChapterSearch } from "./chapter-search.js";
 import { createBookTextSearch } from "./book-text-search.js";
 import { openNovelReadLater, readNovelReadLater, toggleNovelReadLater } from "./read-later.js";
 import { mountNovelBookmarks } from "./bookmarks.js";
-import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js?v=assets-840c3df8b9e4";
+import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js?v=assets-7b1ec4efd8a5";
 
 const NOVEL_SETTINGS_KEY = "fanhao.android.novel.settings";
 const NOVEL_SORT_STORAGE_KEY = "fanhao.android.novelSort";
@@ -2700,6 +2700,7 @@ export function createNovelViews(context) {
   function createCatalogBrowser(book, chapters, options = {}) {
     let source = Array.isArray(chapters) ? chapters : [];
     let preparedLocal = null;
+    let rangeOptionTotal = null;
     const ownAction = options.ownAction || (handler => handler);
     let serverPaged = Boolean(options.serverPaged);
     let loading = Boolean(options.loading), error = "";
@@ -2784,16 +2785,19 @@ export function createNovelViews(context) {
       order.textContent = catalogState.descending ? "倒序" : "正序";
       previous.disabled = catalogState.page <= 0;
       next.disabled = catalogState.page >= pageCount - 1;
-      range.innerHTML = "";
-      for (let page = 0; page < pageCount; page += 1) {
-        const first = page * NOVEL_CATALOG_PAGE_SIZE + 1;
-        const last = Math.min(filteredTotal, first + NOVEL_CATALOG_PAGE_SIZE - 1);
-        const option = document.createElement("option");
-        option.value = String(page);
-        option.textContent = filteredTotal ? `${formatNumber(first)}–${formatNumber(last)}` : "无结果";
-        option.selected = page === catalogState.page;
-        range.append(option);
+      if (rangeOptionTotal !== filteredTotal) {
+        range.innerHTML = "";
+        for (let page = 0; page < pageCount; page += 1) {
+          const first = page * NOVEL_CATALOG_PAGE_SIZE + 1;
+          const last = Math.min(filteredTotal, first + NOVEL_CATALOG_PAGE_SIZE - 1);
+          const option = document.createElement("option");
+          option.value = String(page);
+          option.textContent = filteredTotal ? `${formatNumber(first)}–${formatNumber(last)}` : "无结果";
+          range.append(option);
+        }
+        rangeOptionTotal = filteredTotal;
       }
+      if (range.selectedIndex !== catalogState.page) range.selectedIndex = catalogState.page;
       range.disabled = pageCount <= 1;
       status.textContent = query
         ? `找到 ${formatNumber(filteredTotal)} 章`
@@ -2945,9 +2949,12 @@ export function createNovelViews(context) {
       }
     }
 
-    const prefetchKey = remoteChapterPrefetchKey(activeUrl, bookId, index, sourceRealm, anchor.catalogRevision);
-    const prefetched = openingBookmark ? null : takePrefetchedRemoteChapter(prefetchKey);
-    if (matchesRemotePayload(prefetched, bookId, sourceRealm, index, anchor)) {
+    const prefetchKey = () => remoteChapterPrefetchKey(activeUrl, bookId, index, sourceRealm, anchor.catalogRevision);
+    const renderCompletedPrefetch = () => {
+      if (openingBookmark) return false;
+      const prefetched = takePrefetchedRemoteChapter(prefetchKey());
+      if (!matchesRemotePayload(prefetched, bookId, sourceRealm, index, anchor)
+        || !ownsNovelPayload(prefetched) || !canUseRemotePayload(activeUrl, prefetched)) return false;
       const data = {
         ...prefetched,
         book: {
@@ -2958,14 +2965,16 @@ export function createNovelViews(context) {
         }
       };
       writeCachedJson(activeUrl, path, data).catch(() => {});
-      if (!isActive()) return;
       renderNovelReaderData(data, null, { bookmarkAccount: accountPayloadOwner(prefetched) });
       prefetchNextRemoteChapter(activeUrl, data);
-      return;
-    }
+      return true;
+    };
+    if (!isActive() || page.preferRecoveredLocal || renderCompletedPrefetch()) return;
 
     const cached = await readCachedJson(activeUrl, path).catch(() => null);
     if (!isActive()) return;
+    // The prefetch can move from the pending map to the completed map during this read.
+    if (page.preferRecoveredLocal || renderCompletedPrefetch()) return;
     const usableCache = () => matchesRemotePayload(cached?.payload, bookId, undefined, index, anchor)
       && canUseRemotePayload(activeUrl, cached.payload) && (!openingBookmark || ownsNovelPayload(cached.payload));
     if (!openingBookmark && usableCache()) {
@@ -2975,10 +2984,11 @@ export function createNovelViews(context) {
     }
 
     try {
-      const pendingPrefetch = openingBookmark ? null : remoteChapterPrefetchRequests.get(prefetchKey);
+      const key = prefetchKey();
+      const pendingPrefetch = openingBookmark ? null : remoteChapterPrefetchRequests.get(key);
       const data = await (pendingPrefetch || fetchJson(activeUrl, path, { timeoutMs: 18000, signal: isActive.signal,
         ...(openingBookmark ? { accountScope: bookmarkAccount, cache: "no-store" } : {}) }));
-      prefetchedRemoteChapters.delete(prefetchKey);
+      prefetchedRemoteChapters.delete(key);
       if (!isActive() || page.preferRecoveredLocal) return;
       if (!matchesRemotePayload(data, bookId, undefined, index, anchor)) {
         const error = new Error("章节或内容版本已变化，请返回详情重新选择续读位置");
@@ -3021,7 +3031,8 @@ export function createNovelViews(context) {
   }
 
   function remoteChapterPrefetchKey(activeUrl, bookId, chapterIndex, sourceRealm = remoteSourceRealms.get(activeUrl) || "", catalogRevision = "") {
-    const tuple = [String(activeUrl || "").replace(/\/+$/, ""), sourceRealm, String(bookId || ""), String(chapterIndex || "")];
+    const account = captureAccountOwner(activeUrl);
+    const tuple = [String(activeUrl || "").replace(/\/+$/, ""), account.owner, account.revision, sourceRealm, String(bookId || ""), String(chapterIndex || "")];
     if (catalogRevision) tuple.push(catalogRevision);
     return JSON.stringify(tuple);
   }

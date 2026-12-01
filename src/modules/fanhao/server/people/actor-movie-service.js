@@ -8,6 +8,56 @@ const LOCAL_ACTOR_INFO_ROWS = `
   LEFT JOIN work_external_refs wref ON wref.work_id = w.id AND wref.provider = 'javdb-video'
 `;
 
+function readLocalActorInfoBatch(db, codes) {
+  const placeholders = codes.map(() => "?").join(", ");
+  const order = "ORDER BY person_id, COALESCE(position_index, 999999), w.code";
+  const original = `${LOCAL_ACTOR_INFO_ROWS}
+    WHERE w.code_search IN (${placeholders}) AND wp.source = 'actor_movies' ${order}`;
+  if (codes.length < 8 || db.isTransaction !== false) return db.prepare(original).all(...codes);
+
+  const selected = `${LOCAL_ACTOR_INFO_ROWS}
+    WHERE wp.work_id IN (SELECT candidate.id FROM works candidate WHERE candidate.code_search IN (${placeholders}))
+      AND wp.source = 'actor_movies' ${order}`;
+  db.exec("BEGIN");
+  try {
+    const sql = canSeekLocalActorInfoBatch(db, original, selected, codes) ? selected : original;
+    const rows = db.prepare(sql).all(...codes);
+    db.exec("COMMIT");
+    return rows;
+  } catch (error) {
+    try { if (db.isTransaction) db.exec("ROLLBACK"); } catch { /* Keep the metadata read error. */ }
+    throw error;
+  }
+}
+
+function canSeekLocalActorInfoBatch(db, original, selected, codes) {
+  try {
+    const column = db.prepare(`SELECT type FROM pragma_table_xinfo('work_people', 'main')
+      WHERE name = 'work_id' AND hidden = 0
+        AND EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'work_people' AND type = 'table')
+        AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema
+          WHERE name COLLATE NOCASE IN ('works', 'work_people', 'work_external_refs') AND type IN ('table','view'))`).get();
+    if (column?.type !== "INTEGER") return false;
+    const explain = sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...codes).map(row => row.detail);
+    const [driver, ...originalReads] = explain(original);
+    const indexName = /^SEARCH wp USING (?:COVERING )?INDEX (.+) \(source=\?\)$/u.exec(driver || "")?.[1];
+    if (!indexName || originalReads[0] !== "SEARCH w USING INTEGER PRIMARY KEY (rowid=?)") return false;
+
+    // Keep the same ascending source/work order so rows tied by the public order keep their original priority.
+    const indexKeys = db.prepare(`SELECT name, "desc" AS descending FROM pragma_index_xinfo(?, 'main')
+      WHERE key = 1 ORDER BY seqno`).all(indexName);
+    if (indexKeys[0]?.name !== "source" || indexKeys[1]?.name !== "work_id" || indexKeys[1].descending !== 0) return false;
+    const [seek, subquery, candidates, ...selectedReads] = explain(selected);
+    return seek === driver.replace("(source=?)", "(source=? AND work_id=?)")
+      && /^LIST SUBQUERY \d+$/u.test(subquery || "")
+      && /^SEARCH candidate USING (?:COVERING )?INDEX .+ \(code_search=\?\)$/u.test(candidates || "")
+      && originalReads.length === selectedReads.length
+      && originalReads.every((read, index) => read === selectedReads[index]);
+  } catch {
+    return false;
+  }
+}
+
 export function createActorMovieService({
   createId,
   dbBoolOrNull,
@@ -313,15 +363,7 @@ export function createActorMovieService({
       const batch = pending.slice(offset, offset + LOCAL_CODE_BATCH_SIZE);
       const loaded = new Map();
       try {
-        const placeholders = batch.map(() => "?").join(", ");
-        const rows = getCoreDb()
-          .prepare(`
-            ${LOCAL_ACTOR_INFO_ROWS}
-            WHERE w.code_search IN (${placeholders})
-              AND wp.source = 'actor_movies'
-            ORDER BY person_id, COALESCE(position_index, 999999), w.code
-          `)
-          .all(...batch);
+        const rows = readLocalActorInfoBatch(getCoreDb(), batch);
         for (const row of rows) {
           const codeKey = storedWorkCodeKey(row.code_key) || looseWorkCodeKey(row.code);
           if (codeKey && !loaded.has(codeKey)) loaded.set(codeKey, row);
@@ -591,6 +633,27 @@ export function createActorMovieService({
     });
   }
 
+  function cachedSearchExclusions(source, excludedCodeKeys) {
+    if (!(excludedCodeKeys instanceof Set) || !excludedCodeKeys.size || excludedCodeKeys.size >= source.works.length) {
+      return filterExcludedMissingWorks(source.works, excludedCodeKeys);
+    }
+    const selection = source.filtered;
+    if (selection && sameCodeKeys(selection.keys, excludedCodeKeys)) return selection.works.slice();
+    const works = filterExcludedMissingWorks(source.works, excludedCodeKeys);
+    // Keep one selection on the current catalog. Snapshot the inputs and
+    // retain a separate array so callers can edit their returned results.
+    source.filtered = { keys: new Set(excludedCodeKeys), works: works.slice() };
+    return works;
+  }
+
+  function sameCodeKeys(left, right) {
+    if (left.size !== right.size) return false;
+    for (const key of right) {
+      if (!left.has(key)) return false;
+    }
+    return true;
+  }
+
   function missingSearchWorks(excludedCodeKeys = new Set()) {
     return missingSearchResult(excludedCodeKeys).works;
   }
@@ -602,7 +665,7 @@ export function createActorMovieService({
   function loadMissingSearchResult(excludedCodeKeys) {
     const stamp = getSearchStamp();
     if (actorMissingSearchCache?.stamp === stamp) {
-      return { works: filterExcludedMissingWorks(actorMissingSearchCache.works, excludedCodeKeys), cacheable: true };
+      return { works: cachedSearchExclusions(actorMissingSearchCache, excludedCodeKeys), cacheable: true };
     }
 
     const library = getLibrary();
@@ -624,7 +687,8 @@ export function createActorMovieService({
 
     const cacheable = loaded.cacheable && workInfoReadCacheable();
     if (cacheable) actorMissingSearchCache = { stamp, works };
-    return { works: filterExcludedMissingWorks(works, excludedCodeKeys), cacheable };
+    return { works: cacheable ? cachedSearchExclusions(actorMissingSearchCache, excludedCodeKeys)
+      : filterExcludedMissingWorks(works, excludedCodeKeys), cacheable };
   }
 
   function missingSearchWorksForPeople(personIds = [], excludedCodeKeys = new Set()) {

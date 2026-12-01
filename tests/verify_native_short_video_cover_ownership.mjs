@@ -19,7 +19,8 @@ const take = (name, optional = false) => {
   assert(optional || method, name); return method?.replace("private ", "") || "";
 };
 const implementation = [take("normalVideoFrameKey", true), take("isBoundVideoFrame", true), take("applyLoadedVideoFrame", true), take("requestFrame"),
-  ...["bindFrame", "applyCachedFrame", "applyVideoFrame", "loadCover"].map(name => take(name))].join("\n");
+  ...["bindFrame", "applyCachedFrame", "applyVideoFrame", "loadCover", "loadImageInto"].map(name => take(name))].join("\n");
+const measureThumbnails = process.argv.includes("--measure-thumbnails");
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-native-cover-ownership-"));
 const javaHome = process.env.JAVA_HOME || "C:/Program Files/Android/openjdk/jdk-21.0.8";
 const executable = name => fs.existsSync(path.join(javaHome, "bin", `${name}.exe`)) ? path.join(javaHome, "bin", `${name}.exe`) : name;
@@ -28,7 +29,17 @@ const harness = `package local.fanhao.library;
   public final class CoverOwnerProbe implements AutoCloseable {
     static class View {static final int GONE=8,VISIBLE=0;int visibility;void setVisibility(int value){visibility=value;}}
     static final class Bitmap {final String source;Bitmap(String source){this.source=source;}public String toString(){return source;}}
-    static final class ImageView extends View {enum ScaleType {FIT_CENTER,CENTER_CROP}Bitmap bitmap;void setImageBitmap(Bitmap value){bitmap=value;}void setScaleType(ScaleType value){}}
+    static final class ImageView extends View {
+      enum ScaleType {FIT_CENTER,CENTER_CROP}
+      Bitmap bitmap;
+      Object tag;
+      void setImageBitmap(Bitmap value){bitmap=value;}
+      void setScaleType(ScaleType value){}
+      Object getTag(){return tag;}
+      void setTag(Object value){tag=value;}
+      Object getDrawable(){return bitmap;}
+      void setImageDrawable(Object value){if(value==null)bitmap=null;}
+    }
     static final class ShortVideoHolder {final int index;final ImageView cover=new ImageView(),videoBackdrop=new ImageView();ShortVideoHolder(int index){this.index=index;}}
     static final class ShortVideoItem {
       final String id,streamUrl,coverUrl;boolean gallery;
@@ -55,17 +66,18 @@ const harness = `package local.fanhao.library;
     final CountDownLatch newStarted=new CountDownLatch(1),releaseNew=new CountDownLatch(1);
     final Set<String> pendingFrameIds=Collections.synchronizedSet(new HashSet<>());
     final Map<String,Bitmap> frameCache=new ConcurrentHashMap<>();
+    final Map<String,Set<ImageView>> thumbnailTargets=new HashMap<>();
     final List<ShortVideoItem> videos=new ArrayList<>();
     final Map<Integer,ShortVideoHolder> attachedHolders=new HashMap<>();
     final Map<String,Integer> galleryPositions=new HashMap<>();
     final AtomicInteger decodes=new AtomicInteger();
-    static final int PLAYER_COVER_MAX_WIDTH=720,PLAYER_COVER_MAX_HEIGHT=1280;
-    volatile boolean destroying,holdNew;boolean videoFitMode;int galleryBinds,galleryPrewarms;
+    static final int PLAYER_COVER_MAX_WIDTH=720,PLAYER_COVER_MAX_HEIGHT=1280,THUMBNAIL_MAX_SIZE=512;
+    volatile boolean destroying,holdNew,failRetry;boolean videoFitMode;int galleryBinds,galleryPrewarms;
     Bitmap decode(String source){
       decodes.incrementAndGet();
       if(source.endsWith("old")){oldStarted.countDown();try{if(!releaseOld.await(3,TimeUnit.SECONDS))throw new AssertionError("old decode not released");}catch(InterruptedException error){Thread.currentThread().interrupt();throw new RuntimeException(error);}}
       if(source.endsWith("new")&&holdNew){newStarted.countDown();try{if(!releaseNew.await(3,TimeUnit.SECONDS))throw new AssertionError("new decode not released");}catch(InterruptedException error){Thread.currentThread().interrupt();throw new RuntimeException(error);}}
-      return source.endsWith("fail")?null:new Bitmap(source);
+      return source.endsWith("fail")||failRetry&&source.endsWith("retry")?null:new Bitmap(source);
     }
     Bitmap loadBitmap(String source,int width,int height){return decode(source);}
     Bitmap extractFirstFrame(String source){return decode(source);}
@@ -75,6 +87,11 @@ const harness = `package local.fanhao.library;
     void select(ShortVideoItem item){videos.clear();videos.add(item);attachedHolders.clear();attachedHolders.put(0,new ShortVideoHolder(0));}
     void reply()throws Exception{mainHandler.awaitReply();mainHandler.drain();}
     void waitOld()throws Exception{require(oldStarted.await(3,TimeUnit.SECONDS),"actual old worker must be in flight");}
+    void finishThumbnails()throws Exception{
+      releaseOld.countDown();executor.shutdown();
+      require(executor.awaitTermination(3,TimeUnit.SECONDS),"thumbnail workers must drain");
+      mainHandler.drain();
+    }
     public void close()throws Exception{releaseOld.countDown();releaseNew.countDown();frameLoading.close();executor.shutdownNow();require(executor.awaitTermination(3,TimeUnit.SECONDS),"physical Java workers failed to drain");}
     static final List<String> failures=new ArrayList<>();static int cases;static String selected;
     interface Case {void run()throws Exception;}
@@ -82,6 +99,42 @@ const harness = `package local.fanhao.library;
     static void require(boolean condition,String message){if(!condition)throw new AssertionError(message);}
     public static void main(String[] args)throws Exception {
       selected=args.length==0?"all":args[0];
+      boolean measure=args.length>1&&args[1].equals("measure");
+      check("thumbnails_coalesce_pending_bindings",()->{try(CoverOwnerProbe h=new CoverOwnerProbe()){
+        List<ImageView> targets=new ArrayList<>();
+        targets.add(new ImageView());h.loadImageInto(targets.get(0),"avatar:old","avatar:same");h.waitOld();
+        for(int n=1;n<12;n++){ImageView target=new ImageView();targets.add(target);h.loadImageInto(target,"avatar:old","avatar:same");}
+        h.finishThumbnails();
+        require(targets.stream().allMatch(view->view.bitmap!=null&&"avatar:old".equals(view.bitmap.source)),"every current target receives the avatar");
+        System.out.println("native avatar: "+h.decodes.get()+" reads/decodes for "+targets.size()+" bindings");
+        if(!measure){
+          Bitmap result=targets.get(0).bitmap;
+          require(h.decodes.get()==1&&targets.stream().allMatch(view->view.bitmap==result),"all pending avatar bindings must share one physical read and decode");
+          ImageView cached=new ImageView();h.loadImageInto(cached,"avatar:old","avatar:same");
+          require(cached.bitmap==result&&h.decodes.get()==1,"completed thumbnail still serves synchronous cache hits");
+        }
+      }});
+      check("thumbnail_rebinding_checks_full_source",()->{try(CoverOwnerProbe h=new CoverOwnerProbe()){
+        ImageView changed=new ImageView(), stable=new ImageView();
+        h.loadImageInto(changed,"avatar:old","avatar:same");h.waitOld();
+        h.loadImageInto(stable,"avatar:old","avatar:same");h.loadImageInto(changed,"avatar:new","avatar:same");
+        h.reply();
+        Bitmap recent=changed.bitmap;
+        require(recent!=null&&"avatar:new".equals(recent.source),"new source cannot wait behind the old source");
+        h.finishThumbnails();
+        require(changed.bitmap==recent&&stable.bitmap!=null&&"avatar:old".equals(stable.bitmap.source),"late old source only paints its remaining owner");
+        ImageView hit=new ImageView();h.loadImageInto(hit,"avatar:new","avatar:same");
+        require(hit.bitmap==recent&&h.decodes.get()==2,"late old source must not poison the new source's cache");
+      }});
+      check("thumbnail_failure_retries_and_destroy_retires",()->{try(CoverOwnerProbe h=new CoverOwnerProbe()){
+        ImageView target=new ImageView();h.failRetry=true;h.loadImageInto(target,"thumb:retry","cover:retry");h.reply();
+        require(target.bitmap==null&&h.frameCache.isEmpty()&&h.decodes.get()==1,"failed thumbnail must leave the cache empty");
+        h.failRetry=false;h.loadImageInto(target,"thumb:retry","cover:retry");h.reply();
+        require(target.bitmap!=null&&h.decodes.get()==2,"failed thumbnail must be eligible for a new physical read");
+        ImageView retired=new ImageView();h.loadImageInto(retired,"thumb:old","cover:old");h.waitOld();
+        h.destroying=true;h.thumbnailTargets.clear();h.finishThumbnails();
+        require(retired.bitmap==null&&h.frameCache.size()==1,"destroyed activity cannot paint or cache the late thumbnail");
+      }});
       for(boolean cover:List.of(false,true)) {
         check("late_other_item_"+cover,()->{try(CoverOwnerProbe h=new CoverOwnerProbe()){
           h.select(new ShortVideoItem("A","old",cover));h.bindFrame(0);h.waitOld();
@@ -158,19 +211,22 @@ function compile(name, code) {
     path.join(root, "android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoFrameLoader.java")], { encoding: "utf8", timeout: 30000 });
   assert.equal(result.status, 0, result.stderr); return path.join(temp, name);
 }
-function run(folder, name = "all") {
-  return spawnSync(executable("java"), ["-cp", folder, "local.fanhao.library.CoverOwnerProbe", name], { encoding: "utf8", timeout: 30000 });
+function run(folder, name = "all", measure = false) {
+  return spawnSync(executable("java"), ["-cp", folder, "local.fanhao.library.CoverOwnerProbe", name, ...(measure ? ["measure"] : [])], { encoding: "utf8", timeout: 30000 });
 }
 try {
-  const current = run(compile("current", harness)); assert.equal(current.status, 0, current.stderr); process.stdout.write(current.stdout);
-  const noOwner = harness.replace("if (bitmap == null || !isBoundVideoFrame(holder, item)) return;", "if (holder == null || item == null || bitmap == null) return;");
-  assert.notEqual(noOwner, harness, "paint guard mutation anchor");
-  const stale = run(compile("no-owner", noOwner), "retired_holder_and_item_cannot_paint"); assert.equal(stale.status, 1); assert.match(stale.stderr, /retired_holder_and_item_cannot_paint/);
-  const noLoadedSource = harness.replace("if (!frameKey.equals(normalVideoFrameKey(current))) return;", ""); assert.notEqual(noLoadedSource, harness, "late loaded source mutation anchor");
-  const late = run(compile("no-loaded-source", noLoadedSource), "late_other_item_true"); assert.equal(late.status, 1); assert.match(late.stderr, /late_other_item_true/);
-  const noSource = harness.replace(/return "video-frame:"[^;]+;/, "return item.id;"); assert.notEqual(noSource, harness, "source key mutation anchor");
-  const poisoned = run(compile("no-source", noSource), "same_id_source_cache_true"); assert.equal(poisoned.status, 1); assert.match(poisoned.stderr, /same_id_source_cache_true/);
-  console.log("native-short-video-cover-ownership: retired-holder, stale-source paint and same-id cache-poisoning negative controls rejected");
+  const current = run(compile("current", harness), measureThumbnails ? "thumbnails_coalesce_pending_bindings" : "all", measureThumbnails);
+  assert.equal(current.status, 0, current.stderr); process.stdout.write(current.stdout);
+  if (!measureThumbnails) {
+    const noOwner = harness.replace("if (bitmap == null || !isBoundVideoFrame(holder, item)) return;", "if (holder == null || item == null || bitmap == null) return;");
+    assert.notEqual(noOwner, harness, "paint guard mutation anchor");
+    const stale = run(compile("no-owner", noOwner), "retired_holder_and_item_cannot_paint"); assert.equal(stale.status, 1); assert.match(stale.stderr, /retired_holder_and_item_cannot_paint/);
+    const noLoadedSource = harness.replace("if (!frameKey.equals(normalVideoFrameKey(current))) return;", ""); assert.notEqual(noLoadedSource, harness, "late loaded source mutation anchor");
+    const late = run(compile("no-loaded-source", noLoadedSource), "late_other_item_true"); assert.equal(late.status, 1); assert.match(late.stderr, /late_other_item_true/);
+    const noSource = harness.replace(/return "video-frame:"[^;]+;/, "return item.id;"); assert.notEqual(noSource, harness, "source key mutation anchor");
+    const poisoned = run(compile("no-source", noSource), "same_id_source_cache_true"); assert.equal(poisoned.status, 1); assert.match(poisoned.stderr, /same_id_source_cache_true/);
+    console.log("native-short-video-cover-ownership: retired-holder, stale-source paint and same-id cache-poisoning negative controls rejected");
+  }
 } finally {
   const resolved = fs.realpathSync(temp); assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));
   assert(path.basename(resolved).startsWith("fanhao-native-cover-ownership-"));

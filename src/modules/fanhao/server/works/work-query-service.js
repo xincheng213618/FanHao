@@ -1,4 +1,6 @@
 import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS } from "./work-category.js";
+import { createPersonWorkMatcher, isVrWork as isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../../../../../public/modules/fanhao/file-workflows/intake-work-matches.js";
+import { baseWorkFilter } from "../../../../../public/modules/fanhao/work-filter-condition.js";
 import { createWorkSorter } from "./work-sorter.js";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "./work-cache-budget.js";
 import { createWorkTitleMatcher } from "./work-title-search.js";
@@ -7,6 +9,7 @@ import { deriveWorkTraits, isWorkTraitFilter as isTraitFilter, matchesWorkTraitF
 const LIST_PAGE_CACHE_LIMIT = 96;
 const SEARCH_PAGE_CACHE_LIMIT = 192;
 const WORK_PAYLOAD_CACHE_LIMIT = 4096;
+const PEOPLE_COUNT_PAGE_LIMIT = 4096;
 const FILTER_SOURCE_CACHE_LIMIT = 96;
 const SORTED_SOURCE_CACHE_LIMIT = 64;
 // Reference counts bound copied source/filter/order arrays without retaining
@@ -60,6 +63,7 @@ export function createWorkQueryService({
   publicPerson,
   publicWork,
   publicWorkAvailability = () => ({}),
+  publicWorkPeopleCountRecord,
   rankingMissingSearchResult = null,
   rankingMissingSearchWorks,
   recordPerformanceSpan = null,
@@ -267,10 +271,12 @@ export function createWorkQueryService({
     return optionalNumber(compactFacetRow(work, stamp)?.rating, work.infoSummary?.rating);
   }
 
-  function workSortMetadata(work, options = {}) {
+  function workSortMetadata(work, options, sort) {
     const infoRow = options.lightweightInfo ? null : compactFacetRow(work, options.workStamp);
+    const releaseDate = String(infoRow?.release_date || work.infoSummary?.releaseDate || "");
+    if (sort === "releaseDesc" || sort === "releaseAsc") return { releaseDate };
     return {
-      releaseDate: String(infoRow?.release_date || work.infoSummary?.releaseDate || ""),
+      releaseDate,
       rating: optionalNumber(infoRow?.rating, work.infoSummary?.rating),
       ratingCount: optionalNumber(infoRow?.rating_count, work.infoSummary?.ratingCount) || 0,
       duration: optionalNumber(infoRow?.duration_minutes, work.infoSummary?.durationMinutes) || 0,
@@ -417,7 +423,11 @@ export function createWorkQueryService({
         prewarmWorkInfoDetails(missing);
       }
     }
-    const page = pageSource.map((work) => preparedPublicWork(work, options));
+    // Use the same trait projection as the list facets instead of building a
+    // separate version in the card presenter and immediately replacing it.
+    const cardOptions = { ...options, includeTraits: false };
+    const traitStamp = missing.length ? currentStamp() : undefined;
+    const page = pageSource.map((work) => preparedPublicWork(work, cardOptions, traitStamp));
     prewarmRemoteImagesForWorks(page);
     const traitFacets = options.traitFacetSource
       ? workTraitFacets(options.traitFacetSource, url)
@@ -458,14 +468,14 @@ export function createWorkQueryService({
     };
   }
 
-  function preparedPublicWork(work, options = {}) {
-    return withWorkInfoReadStatus(() => loadPreparedPublicWork(work, options)).value;
+  function preparedPublicWork(work, options, traitStamp) {
+    return withWorkInfoReadStatus(() => loadPreparedPublicWork(work, options, traitStamp)).value;
   }
 
-  function loadPreparedPublicWork(work, options) {
+  function loadPreparedPublicWork(work, options, traitStamp) {
     const cached = readPreparedWork(work, options);
     if (cached) return cached;
-    const payload = { ...publicWork(work, false, options), traits: traitsForWork(work) };
+    const payload = { ...publicWork(work, false, options), traits: traitsForWork(work, traitStamp) };
     const cacheKey = preparedWorkCacheKey(work, options);
     if (!cacheKey || !workInfoReadCacheable() || !workSearchReadCacheable()) return payload;
     workPayloadCache.set(cacheKey, { work, payload, userStateStamp: userStateStamp() });
@@ -527,6 +537,29 @@ export function createWorkQueryService({
     return withWorkInfoReadStatus(() => loadListPayload(url)).value;
   }
 
+  function peopleCountPage(works, url, lightweightInfo = false) {
+    const offset = clampInteger(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
+    const limit = clampInteger(url.searchParams.get("limit"), PEOPLE_COUNT_PAGE_LIMIT, 1, PEOPLE_COUNT_PAGE_LIMIT);
+    const end = Math.min(offset + limit, works.length);
+    const personQuery = (url.searchParams.get("personQuery") || "").trim();
+    const matchPerson = createPersonWorkMatcher(personQuery);
+    const options = { lightweightInfo, includeMatchFields: Boolean(personQuery) };
+    const stamp = currentStamp();
+    const rows = [];
+    for (let index = offset; index < end; index++) {
+      const work = works[index];
+      if (work.missingLocal || !(work.videoCount > 0)) continue;
+      const record = publicWorkPeopleCountRecord(work, options);
+      const traits = traitsForWork(work, stamp);
+      const flags = (traits.flags.embeddedChinese ? peopleCountEmbeddedChinese : 0)
+        | (traits.flags.hasChineseSidecar ? peopleCountChineseSidecar : 0)
+        | (isIntakeVrWork({ ...record, traits }) ? peopleCountVr : 0);
+      rows.push([String(work.id), matchPerson(record) ? String(record.personId || "") : "", flags]);
+    }
+    // Browse offsets index the original list, including items without video.
+    return { rows, nextOffset: end < works.length ? end : null };
+  }
+
   function loadListPayload(url) {
     const scope = peopleScopeService.normalize(url.searchParams.get("scope"));
     const excludeWestern = url.searchParams.get("excludeWestern") === "1";
@@ -535,14 +568,16 @@ export function createWorkQueryService({
     const sort = url.searchParams.get("sort") || "releaseDesc";
     const limit = clampInteger(url.searchParams.get("limit"), defaultWorkLimit, 1, maxWorkLimit);
     const offset = clampInteger(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
+    const peopleCounts = url.searchParams.get("projection") === "people-counts";
     const pageCacheKey = JSON.stringify([scope, category, filter, sort, limit, offset, excludeWestern]);
-    const cachedPage = readListPage(pageCacheKey);
+    const cachedPage = peopleCounts ? null : readListPage(pageCacheKey);
     if (cachedPage) return cachedPage;
 
     const stamp = currentStamp();
     const source = cachedListSourceResult(scope, filter, stamp, category, excludeWestern);
     const filtered = source.works;
     const works = sortWorkList(filtered, sort);
+    if (peopleCounts) return peopleCountPage(works, url);
     const payload = pagedWorksPayload(works, url, {
       category,
       categories: category === "all" ? undefined : categorySummaryItems(stamp).map(option =>
@@ -787,8 +822,9 @@ export function createWorkQueryService({
     const sort = url.searchParams.get("sort") || "releaseDesc";
     const limit = clampInteger(url.searchParams.get("limit"), defaultWorkLimit, 1, maxWorkLimit);
     const offset = clampInteger(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
+    const peopleCounts = url.searchParams.get("projection") === "people-counts";
     const pageCacheKey = JSON.stringify([rawQuery, category, filter, sort, limit, offset, excludeWestern]);
-    const cachedPage = readSearchPage(pageCacheKey);
+    const cachedPage = peopleCounts ? null : readSearchPage(pageCacheKey);
     mark("pageCache");
     if (cachedPage) {
       timings.pageCacheHit = true;
@@ -798,12 +834,13 @@ export function createWorkQueryService({
     mark("source");
     const categoryWorks = cachedSearchCategory(source, category);
     mark("category");
-    const facets = cachedSearchFacets(source, category, categoryWorks);
+    const facets = peopleCounts ? null : cachedSearchFacets(source, category, categoryWorks);
     mark("facets");
     const filteredWorks = cachedSearchFilter(source, category, categoryWorks, filter);
     mark("filter");
     const works = sortWorkList(filteredWorks, sort, { lightweightInfo: true, releaseOrderSource: categoryWorks });
     mark("sort");
+    if (peopleCounts) return peopleCountPage(works, url, true);
     const categories = source.categories ??= categorySummaryForWorks(source.works);
     const payload = pagedWorksPayload(works, url, {
       category,
@@ -811,7 +848,8 @@ export function createWorkQueryService({
       filter,
       q: rawQuery,
       facets,
-      people: source.people
+      people: source.people,
+      ...(/^class:/i.test(rawQuery) ? { supportsFilterExclusion: true } : {})
     }, { hydrateMissingSearchResults: true, lightweightInfo: true });
     mark("payload");
     if (source.cacheable !== false && workInfoReadCacheable() && workSearchReadCacheable()) cacheSearchPage(pageCacheKey, payload);
@@ -1027,8 +1065,13 @@ export function createWorkQueryService({
     if (!filters.length) return categoryWorks;
     const filterKey = `${category}:${filters.join(",")}`;
     const workStamp = currentStamp();
-    const matchesFilters = (work) => filters.every((item) => lightweightWorkMatchesFilter(work, item, workStamp));
-    if (!filters.every((item) => cacheableFilters.has(item) || isTraitFilter(item))) return categoryWorks.filter(matchesFilters);
+    const conditions = filters.map((item) => {
+      const key = baseWorkFilter(item);
+      return { key, excluded: item !== key, known: cacheableFilters.has(key) || isTraitFilter(key) };
+    });
+    const matchesFilters = (work) => conditions.every(({ key, excluded, known }) =>
+      !known || Boolean(lightweightWorkMatchesFilter(work, key, workStamp)) !== excluded);
+    if (!conditions.every(({ known }) => known)) return categoryWorks.filter(matchesFilters);
     const stamp = userStateStamp();
     if (source.filteredByModeStamp !== stamp) {
       source.filteredByModeStamp = stamp;

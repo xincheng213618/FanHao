@@ -121,6 +121,77 @@ export async function runMusicProgressFixture({ legacy = false, sourceOverrides 
       } finally { await page.close(); }
     });
 
+    await run("opening then leaving before initial metadata preserves stored music progress", async test => {
+      test.store.saveProgress("A", { positionMs: 56000, durationMs: 180000 });
+      const page = await newPage(test, { real: true, deferMetadata: true });
+      try {
+        assert.deepEqual(await page.evaluate(() => [__audios[0].readyState, __audios[0].currentTime]), [0, 0]);
+        await page.goto(`${base}/left`);
+        await stable(test);
+        assert.equal(saved(test, "A").positionMs, 56000, "leaving before metadata must not turn stored progress into zero");
+        assert.equal(test.received.length, 0, "an untouched open must not claim a newer progress position");
+      } finally { await page.close(); }
+    });
+
+    await run("explicit zero before initial metadata persists on real document exit", async test => {
+      test.store.saveProgress("A", { positionMs: 56000, durationMs: 180000 });
+      const page = await newPage(test, { real: true, deferMetadata: true });
+      try {
+        await page.locator('.music-lyric-lines button[data-time-ms="0"]').click();
+        assert.equal(await page.evaluate(() => __audios[0].readyState), 0);
+        await page.goto(`${base}/left`);
+        await until(() => saved(test, "A").positionMs === 0, "a deliberate seek to zero must still replace the stored checkpoint");
+        assert(test.committed.some(entry => entry.trackId === "A" && entry.body.positionMs === 0));
+      } finally { await page.close(); }
+    });
+
+    for (const first of ["play", "metadata"]) await run(`switching unready songs preserves both positions and counts playback once with ${first} first`, async test => {
+      test.store.saveProgress("A", { positionMs: 56000, durationMs: 180000 });
+      test.store.saveProgress("B", { positionMs: 21000, durationMs: 180000 });
+      const clock = hold(test, entry => entry.trackId === "B" && entry.path.endsWith("/progress-session"));
+      const page = await newPage(test, { deferMetadata: true });
+      try {
+        await open(page, "A");
+        await open(page, "B");
+        await stable(test);
+        assert.deepEqual(test.received, [], "replacing an unready source must not write a discarded position");
+        assert.deepEqual([saved(test, "A").positionMs, saved(test, "B").positionMs], [56000, 21000]);
+        if (first === "metadata") {
+          await page.evaluate(() => { const audio = __audios[0]; audio.paused = false; audio.metadata(); });
+          await until(() => saved(test, "B").playCount === 1, "a ready and unpaused source can report before its queued play event");
+          assert.equal(clock.used, false, "metadata callback must not claim a second playback clock");
+          await play(page, 21);
+          await requested(clock);
+        } else {
+          await play(page, 0);
+          await requested(clock);
+          await stable(test);
+          assert.deepEqual(test.received, [], "play must not overwrite the stored position while initial metadata is held");
+          await page.evaluate(() => __audios[0].metadata());
+        }
+        await until(() => saved(test, "B").playCount === 1, "playback must report when the position is ready even while the clock request is held");
+        assert.deepEqual(await page.evaluate(() => [fixture.state.music.current.id, __audios[0].currentTime]), ["B", 21]);
+        clock.release();
+        await until(() => clock.entry.status === 200 && test.committed.some(entry =>
+          entry.body.progressSessionId === clock.entry.result.progressSessionId && entry.result.progressApplied), "the granted clock must continue saving the established position");
+        await stable(test);
+        assert.equal(saved(test, "B").playCount, 1, "callback order and a clock handoff must not count playback twice");
+        assert.equal(saved(test, "B").positionMs, 21000);
+        assert.equal(saved(test, "A").positionMs, 56000);
+        if (first === "play") {
+          await page.evaluate(() => {
+            const audio = __audios[0]; audio.currentTime = 42; audio.error = { code: 2 }; audio.dispatchEvent(new Event("error"));
+          });
+          await page.locator(".music-stage-player").getByRole("button", { name: "播放", exact: true }).click();
+          assert.deepEqual(await page.evaluate(() => [__audios[0].readyState, __audios[0].currentTime]), [0, 42], "same-source retry must carry its known position before metadata");
+          await page.evaluate(() => __audios[0].metadata());
+          await until(() => saved(test, "B").positionMs === 42000, "same-source retry must keep the latest position");
+          await stable(test);
+          assert.equal(saved(test, "B").playCount, 1, "metadata after retry must not duplicate an acknowledged played receipt");
+        }
+      } finally { clock.release(); await page.close(); }
+    });
+
     await run("normal played and document leave duplicate receipt count once", async test => {
       const older = hold(test, entry => entry.method === "POST" && entry.trackId === "A" && entry.body.played), page = await newPage(test, { real: true });
       try {
@@ -267,10 +338,10 @@ export async function runMusicProgressFixture({ legacy = false, sourceOverrides 
   }
 
   function hold(test, match) { let release; const gate = { test, match, used: false, entry: null, promise: new Promise(resolve => { release = resolve; }), release }; gates.add(gate); return gate; }
-  async function newPage(test, { real = false, ignoreAbort = false } = {}) {
+  async function newPage(test, { real = false, ignoreAbort = false, deferMetadata = false } = {}) {
     const page = await test.context.newPage(); page.on("pageerror", error => faults.push(error.message));
     await page.route(url => url.origin !== base, route => { unexpected.push(`blocked outside fixture: ${new URL(route.request().url()).origin}`); return route.abort(); });
-    await page.addInitScript(({ number, ignoreAbort }) => {
+    await page.addInitScript(({ number, ignoreAbort, deferMetadata }) => {
       window.__audios = []; window.__packetsKey = `fixture.music.packets.${number}`; window.__blockedWriteTimers = new Map(); window.__holdWriteTimers = false;
       const nativeSetTimeout = window.setTimeout.bind(window), nativeClearTimeout = window.clearTimeout.bind(window); let blockedId = -1;
       window.setTimeout = (callback, delay, ...args) => {
@@ -280,7 +351,8 @@ export async function runMusicProgressFixture({ legacy = false, sourceOverrides 
       window.clearTimeout = id => { if (id < 0) __blockedWriteTimers.delete(id); else nativeClearTimeout(id); };
       class ControlledAudio extends EventTarget {
         constructor() { super(); this.src = ""; this.paused = true; this.currentTime = 0; this.duration = 180; this.loads = 0; this.volume = .82; this.playbackRate = 1; this.readyState = 4; this.preload = "metadata"; __audios.push(this); }
-        load() { this.loads++; this.currentTime = 0; this.paused = true; queueMicrotask(() => this.dispatchEvent(new Event("loadedmetadata"))); }
+        load() { this.loads++; this.currentTime = 0; this.paused = true; this.error = null; this.readyState = 0; if (!deferMetadata) queueMicrotask(() => this.metadata()); }
+        metadata() { this.readyState = 4; this.dispatchEvent(new Event("loadedmetadata")); }
         play() { this.paused = false; this.dispatchEvent(new Event("play")); return Promise.resolve(); }
         pause() { this.paused = true; this.dispatchEvent(new Event("pause")); }
         removeAttribute(name) { if (name === "src") this.src = ""; }
@@ -300,7 +372,7 @@ export async function runMusicProgressFixture({ legacy = false, sourceOverrides 
         }
         return response;
       };
-    }, { number: test.number, ignoreAbort });
+    }, { number: test.number, ignoreAbort, deferMetadata });
     await page.goto(real ? `${base}/music/track/A` : `${base}/probe`);
     await page.waitForFunction(real ? () => !document.documentElement.classList.contains("app-module-loading") && document.querySelector(".music-stage-meta h2")?.textContent === "Track A" : () => window.fixture?.ready);
     return page;

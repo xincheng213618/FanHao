@@ -453,6 +453,8 @@ export async function runMusicPlaybackRecoveryFixture({ casePattern = "", source
         }, change);
         held.release(); await page.waitForFunction(() => __audios[0].readyState >= 1 && !__audios[0].error);
         assert.deepEqual(await page.evaluate(() => [__audios[0].currentTime, __audios[0].paused, fixture.state.music.playing]), [0, true, false], "an old account default start must be removed and stay paused in native media");
+        await page.evaluate(() => __audios[0].dispatchEvent(new Event("loadedmetadata")));
+        assert.equal(await page.evaluate(() => __audios[0].currentTime), 0, "a late metadata event must not restore an already discarded account's listening point");
         await page.waitForTimeout(150);
         assert.deepEqual(await page.evaluate(() => fixture.writes.slice(fixture.staleWritesStart)), [], "discarding old native media must not save progress or played receipts for the new account");
       } finally { held?.release(); failures.clear(); await page.close(); }
@@ -529,6 +531,26 @@ export async function runMusicPlaybackRecoveryFixture({ casePattern = "", source
         claim.release(); await page.waitForFunction(() => fixture.claims > 0);
         await page.waitForTimeout(150);
         assert.deepEqual(await page.evaluate(() => fixture.writes.slice(fixture.staleWritesStart)), [], "discarding a pending retry must not write progress or played receipts using the new account");
+      } finally { claim.release(); await page.close(); }
+    });
+    await run("a ready track ignores a late clock from the previous account", async () => {
+      const claim = holdRequest(heldClaims, "A");
+      const page = await newPage({ controlled: true });
+      try {
+        await page.evaluate(() => fixture.page.openTrack("A", { autoplay: false }));
+        await page.waitForFunction(() => __audios[0].readyState >= 1);
+        await retry(page);
+        await claim.requested;
+        await page.waitForFunction(() => fixture.writes.some(record => record.played));
+        await page.evaluate(() => {
+          __audios[0].currentTime = 37;
+          globalThis.__fanhaoWebAccountContext.owner = "guest";
+        });
+        claim.release();
+        await page.waitForFunction(() => fixture.claims > 0);
+        await page.waitForTimeout(150);
+        assert.equal(await page.evaluate(() => fixture.writes.some(record => record.accountOwner === "guest" && record.positionMs === 37000)),
+          false, "a late prior-account clock must not save the current measurable position for the new account");
       } finally { claim.release(); await page.close(); }
     });
     await run("new seek while retry is pending takes precedence", async () => {
@@ -645,10 +667,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "pending retry progress", casePattern: "pause while retry metadata is pending cannot restart playback", marker: "if (Number.isFinite(position) && position > 0) audio.currentTime = position;", replacement: "", failure: /pausing a pending retry must not overwrite the listening point with an unloaded zero/ },
       { name: "retry account ownership", casePattern: "account owner change discards pending retry position", marker: "return account.owner === pending.account.owner && account.revision === pending.account.revision;", replacement: "return true;", failure: /an old account retry must not retain its default listening point or play intent/ },
       { name: "stale default start disposal", casePattern: "native account owner change cancels its old default start", marker: "audio.currentTime = 0;\n    audio.pause();", replacement: "audio.pause();", failure: /an old account default start must be removed and stay paused in native media/ },
-      { name: "same-source retry disposal", casePattern: "native same-source new track discards an old default start and play intent", marker: "if (audio.src !== target || resettingStart) {", replacement: "if (audio.src !== target) {", failure: /same-source replacement must discard the old default start and pending play/ },
+      { name: "same-source retry disposal", casePattern: "native same-source new track discards an old default start and play intent", marker: "const needsLoad = audio.src !== target || resettingStart;", replacement: "const needsLoad = audio.src !== target;", failure: /same-source replacement must discard the old default start and pending play/ },
       { name: "same-source default clearing", casePattern: "native same-source new track discards an old default start and play intent", marker: "if (resettingStart) audio.currentTime = 0;", replacement: "", failure: /same-source replacement must discard the old default start and pending play/ },
-      { name: "discarded source callback suppression", casePattern: "native account owner change cancels its old default start", marker: "sourceDiscarded = true;", replacement: "", failure: /discarding old native media must not save progress or played receipts for the new account/ },
-      { name: "progress claim account ownership", path: "/modules/music/actions.js", source: actionsSource, casePattern: "account owner change discards pending retry position", marker: "checkProgressAccount(request);", replacement: "", failure: /discarding a pending retry must not write progress or played receipts using the new account/ },
+      { name: "discarded source callback suppression", casePattern: "native account owner change cancels its old default start", marker: "sourceDiscarded = true;", replacement: "", failure: /a late metadata event must not restore an already discarded account/ },
+      { name: "progress claim account ownership", path: "/modules/music/actions.js", source: actionsSource, casePattern: "a ready track ignores a late clock from the previous account", marker: "checkProgressAccount(request);", replacement: "", failure: /a late prior-account clock must not save the current measurable position/ },
       { name: "manual loop-all queue wrap", path: "/modules/music/actions.js", source: actionsSource, casePattern: "native queue loop-all next and previous wrap the boundaries", marker: 'const wrap = options.wrap ?? (music().repeat === "all");', replacement: "const wrap = options.wrap;", failure: /loop-all next at the last song must request the first queued song/ },
       { name: "new seek precedence", casePattern: "new seek while retry is pending takes precedence", marker: "if (retryPosition && ownsPlaybackSource(retryPosition)) retryPosition.position = position;", replacement: "", failure: /retry must not overwrite a newer explicit seek/ }
     ]) {

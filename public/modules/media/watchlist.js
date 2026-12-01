@@ -41,8 +41,10 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
   }
 
   function paint(button, saved) {
+    const pressed = String(saved);
+    if (button.getAttribute("aria-pressed") === pressed) return;
     button.textContent = saved ? "已加入待看" : "加入待看";
-    button.setAttribute("aria-pressed", String(saved));
+    button.setAttribute("aria-pressed", pressed);
     button.setAttribute("aria-label", `${button.textContent} · ${button.dataset.mediaWatchTitle}`);
   }
 

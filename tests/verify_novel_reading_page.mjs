@@ -28,11 +28,16 @@ const source = fs.readFileSync(ownerUrl, "utf8").replace(/\r\n/g, "\n");
 const joinSlot = 'const pageFrom = stateDrivenPage\n        ? "novel_reading_state s CROSS JOIN novel_books b ON s.book_id = b.id"\n        : "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id";';
 assert.equal(source.split(joinSlot).length, 2, "one page-only FROM choice");
 const fallbackFactory = await factory(source.replace(joinSlot, 'const pageFrom = "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id";'));
-const testedFactory = process.argv.includes("--legacy-reading-page") ? fallbackFactory : createNovelStore;
+const negative = process.argv.includes("--legacy-reading-page");
+const testedFactory = negative ? fallbackFactory : createNovelStore;
+const reviewSlot = 'const sparseReview = readingStatus === "review" && hasSparseReviewCandidates(database);';
+assert.equal(source.split(reviewSlot).length, 2);
+const reviewBaselineFactory = await factory(source.replace(reviewSlot, "const sparseReview = false;"));
 const directory = createVerifiedTempDir("fanhao-novel-reading-page-");
 const dbPath = path.join(directory.tempDir, "private.sqlite");
 const current = testedFactory({ dbPath }), previous = beforeFactory({ dbPath });
 const fallback = fallbackFactory({ dbPath });
+const reviewBaseline = reviewBaselineFactory({ dbPath });
 const prepare = DatabaseSync.prototype.prepare, randomUuid = crypto.randomUUID;
 let writer, definitions, work = null, fault = null, beforePage = null, readerSetup = null;
 let responseOracles = 0, errorOracles = 0;
@@ -46,6 +51,7 @@ const probeName = sql => /^PRAGMA table_info\(novel_books\)$/u.test(sql) ? "book
 DatabaseSync.prototype.prepare = function(sql, ...rest) {
   if (readerSetup && this !== writer) { const setup = readerSetup; readerSetup = null; setup(this); }
   const page = isPage(sql), probe = !work?.pageSeen && probeName(sql);
+  const reviewCount = /^SELECT COUNT\(\*\) AS count FROM/u.test(sql) && sql.includes("s.book_id IS NOT NULL AND NOT COALESCE");
   if (page && beforePage) { const action = beforePage; beforePage = null; action(); }
   if (fault?.phase === "prepare" && fault.matches(sql, probe)) { const error = fault.error; fault = null; throw error; }
   const nativeSql = sql, connection = this;
@@ -65,6 +71,7 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
       if (work && ["get", "all"].includes(key)) {
         work.reads++;
         if (probe) { work.probes++; work.probeNames.push(probe); }
+        if (reviewCount && key === "get") work.reviewCountPlan = prepare.call(connection, `EXPLAIN QUERY PLAN ${nativeSql}`).all(...args).map(row => row.detail);
       }
       if (page && key === "all" && work) {
         const plan = text => prepare.call(connection, "EXPLAIN QUERY PLAN " + text).all(...args).map(row => row.detail);
@@ -241,6 +248,8 @@ function verifyReadingStatus() {
   assert.deepEqual(ids(list("finished", { q: "Book 00006", category: "分类2", author: "Author 6" })), ["b62"]);
   assert.deepEqual(ids(list("reading", { reading: "1", sort: "progress" })).sort(), ["b50", "b51"]);
   assert.deepEqual(ids(list("review")), ["b70", "b71", "b72", "b73"]);
+  const small = measure(current, { readingStatus: "review", sort: "title" });
+  assert(small.sql.includes("FROM novel_books b LEFT JOIN"), "small catalogues keep the original query");
   assert.equal(list("unread", { limit: "1" }).total, 72);
   assert.equal(list("unread", { reading: "1" }).total, 0);
   assert.equal(list("unsupported", { limit: "1" }).total, 80);
@@ -249,12 +258,64 @@ function verifyReadingStatus() {
   assert.equal(profile.total, 1);
   assert.equal(profile.author.bookCount, 11, "the author profile still describes all of the author's works");
 }
+
+function verifyReviewPage() {
+  // verifyScale has already populated the real 100,000-book catalogue.
+  writer.exec("BEGIN"); states(36); writer.exec("COMMIT; ANALYZE");
+  const params = { readingStatus: "review", sort: "progress", limit: "10" };
+  function parity(request, label, countVisits = false) {
+    const old = measure(reviewBaseline, request, countVisits), next = measure(current, request, countVisits);
+    assert.equal(JSON.stringify(next.result), JSON.stringify(old.result), label);
+    responseOracles++;
+    return { old, next };
+  }
+  const { old, next } = parity(params, "sparse review progress page", true);
+  assert.equal(old.visits, 100000);
+  assert.equal(next.visits, 36);
+  assert(old.reviewCountPlan.some(step => step.includes("LEFT-JOIN")));
+  assert(next.reviewCountPlan[0].includes("SCAN s"));
+  assert(!next.reviewCountPlan.some(step => step.includes("LEFT-JOIN")));
+  for (const sort of ["updated", "title", "size", "chars", "chapters"]) {
+    const result = parity({ ...params, sort, offset: "2", category: "分类1" }, `review ${sort} offset and category`);
+    assert(result.next.sql.includes("FROM novel_reading_state s CROSS JOIN"));
+  }
+  parity({ ...params, author: "Author 1", q: "Book", reading: "yes" }, "review with author, text search and reading scope");
+  parity({ ...params, offset: "999" }, "empty review page preserves total");
+
+  writer.exec("UPDATE novel_books SET title=CASE id WHEN 'b0' THEN 'Twin' ELSE 'tWIN' END WHERE id IN ('b0','b1')");
+  const tied = parity({ ...params, sort: "title" }, "NOCASE ties retain native book traversal");
+  assert(tied.next.sql.includes("FROM novel_books b LEFT JOIN"));
+  assert(tied.next.reviewCountPlan[0].includes("SCAN s"), "ties only require the original page traversal");
+
+  const shadow = db => db.exec("CREATE TEMP VIEW novel_reading_state AS SELECT * FROM main.novel_reading_state");
+  readerSetup = shadow; const shadowOld = measure(reviewBaseline, params);
+  readerSetup = shadow; const shadowNext = measure(current, params);
+  assert.deepEqual(shadowNext.result, shadowOld.result);
+  assert(shadowNext.sql.includes("FROM novel_books b LEFT JOIN")); responseOracles++;
+
+  writer.exec("BEGIN"); states(1025); writer.exec("COMMIT");
+  const dense = parity(params, "dense review uses the original queries");
+  assert(dense.next.sql.includes("FROM novel_books b LEFT JOIN"));
+  assert.deepEqual(dense.next.reviewCountPlan, dense.old.reviewCountPlan);
+
+  writer.exec("BEGIN"); states(36); writer.exec("COMMIT");
+  const beforeCommit = current.listBooks(url(params));
+  beforePage = () => writer.exec("DELETE FROM novel_reading_state WHERE book_id='b35'");
+  const committedDuringRead = current.listBooks(url(params));
+  assert.deepEqual(committedDuringRead.books, beforeCommit.books);
+  assert.equal(committedDuringRead.total, beforeCommit.total);
+  assert.equal(current.listBooks(url(params)).total, beforeCommit.total - 1);
+  responseOracles += 2;
+  measurements.push({ reviewStates: 36, previousVisits: old.visits, visits: next.visits,
+    previousCountPlan: old.reviewCountPlan, countPlan: next.reviewCountPlan });
+}
 try {
   current.bookMeta("missing"); writer = new DatabaseSync(dbPath);
   definitions = writer.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('table','index')").all();
   verifyResponses(); verifyLegacy(); verifyErrors(); verifyWal(); verifyReadingStatus(); verifyScale();
+  if (!negative) verifyReviewPage();
   console.log(JSON.stringify({ fixture: "novel-reading-page", responseOracles, errorOracles, measurements }, null, 2));
 } finally {
   DatabaseSync.prototype.prepare = prepare; crypto.randomUUID = randomUuid;
-  current.invalidate(); previous.invalidate(); fallback.invalidate(); if (writer?.isOpen) writer.close(); directory.cleanup();
+  current.invalidate(); previous.invalidate(); fallback.invalidate(); reviewBaseline.invalidate(); if (writer?.isOpen) writer.close(); directory.cleanup();
 }

@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { setImmediate as immediate } from "node:timers/promises";
 import { createWorkSearchIndexService } from "../src/modules/fanhao/server/works/work-search-index-service.js";
+import { readLocalWorkIndexRows } from "../src/modules/fanhao/server/works/local-work-index-rows.js";
 
 const args = process.argv.slice(2);
 assert.ok(args.every(value => ["--legacy-metadata-retention", "--heap-child", "--baseline", "--diagnostic"].includes(value)));
@@ -34,9 +35,10 @@ const helpers = new Function(helperNames.map(serverFunction).join("\n") + "\nret
 function factory(source) {
   const slot = "  return { createMatcher, invalidate, prewarm, withReadStatus, readCacheable };";
   assert.equal(source.split(slot).length, 2, "single test-only cache observation slot");
-  return new Function(source.replace("export function createWorkSearchIndexService", "function createWorkSearchIndexService")
+  return new Function("readLocalWorkIndexRows",
+    source.replace(/^import .*;\n/mu, "").replace("export function createWorkSearchIndexService", "function createWorkSearchIndexService")
     .replace(slot, slot.replace(" };", ", cacheState: () => ({ info: workInfoCache, text: workTextCache, grams: gramIndexCache, scope: readScope }) };"))
-    + "\nreturn createWorkSearchIndexService;")();
+    + "\nreturn createWorkSearchIndexService;")(readLocalWorkIndexRows);
 }
 const compactionGuard = "if (cacheable && info) {";
 let subjectSource = currentSource;

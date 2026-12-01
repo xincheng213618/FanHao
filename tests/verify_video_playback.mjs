@@ -101,8 +101,9 @@ assert(playerSource.includes('document.addEventListener("click", restoreAutoplay
 assert(playerSource.includes("handleVideoPlaybackError") && playerSource.includes("currentPlayInfo?.fallbackStreamUrl") && playerSource.includes("直连失败，正在切换兼容播放"), "standalone playback must retry a failed direct HEVC source through the server-provided compatibility stream");
 assert(workDetailPlayerSource.includes("playInfoOverride = null") && workDetailPlayerSource.includes("playInfo.fallbackStreamUrl") && workDetailPlayerSource.includes("renderPlayer(work, selected.id, fallbackPosition, true, fallbackInfo)"), "work-detail playback must preserve position while falling back from direct decoding to compatibility transcoding");
 assert(androidWebPlayerSource.includes("nativeFallbackInfo") && androidWebPlayerSource.includes("playInfo.fallbackStreamUrl") && androidWebPlayerSource.includes('fallbackStreamUrl: ""'), "Android FanHao playback must give the native player a real compatibility fallback instead of retrying the versioned direct URL");
-assert(playerSource.includes('els.markerA.textContent = playbackSnapshot?.videoId ? "释放播放"') && playerSource.includes("stopCurrentPlayback();") && playerSource.includes("await delay(LOCAL_MARKER_RELEASE_DELAY_MS);"), "local markers must release the active media handle before renaming its folder");
-assert(playerSource.includes("await restorePlaybackSnapshot(playbackSnapshot);") && playerSource.includes("resumePosition: snapshot.position") && playerSource.includes("autoPlay: snapshot.autoPlay"), "local markers must restore the same playback position and playing state after the rename");
+const tagSaveSource = playerSource.slice(playerSource.indexOf("async function saveTagCorrection("), playerSource.indexOf("function capturePlaybackSnapshot("));
+assert.match(tagSaveSource, /stopCurrentPlayback\(\);[\s\S]+?await delay\(LOCAL_MARKER_RELEASE_DELAY_MS\);[\s\S]+?await api\(`\$\{owner\.workPath\}\/local-marker`/, "local markers must release the active media handle before renaming its folder");
+assert(tagSaveSource.includes("await restorePlaybackSnapshot(owner.playback);") && playerSource.includes("resumePosition: snapshot.position") && playerSource.includes("autoPlay: snapshot.autoPlay"), "local markers must restore the same playback position and playing state after the rename");
 assert(playerSource.includes('createMoveField("搜索人物", existingInput)') && playerSource.includes('existingInput.placeholder = "输入人物姓名，例如：皆瀬あかり"'), "existing-person migration must ask for a searchable name instead of an internal person id");
 assert(playerSource.includes('const data = await api("/api/library");') && playerSource.includes("searchMovePeople(movePeople, query)") && playerSource.includes('option.setAttribute("role", "option")'), "existing-person migration must render selectable matching people from the library");
 assert(playerSource.includes("submit.disabled = !selectedExistingPerson") && playerSource.includes("const personId = targetPerson?.id || parsePersonIdInput(existingInput.value);"), "migration must derive the internal id from the selected person");
@@ -505,6 +506,10 @@ await verifyVideoRouteForwarding();
 await verifyTranscodeResponseContract();
 await verifyWorkTranscodeRelocation();
 await verifyTranscodeRelocationCancellation();
+await verifySharedVideoRelocation();
+await verifyRelocationSizeEvidence();
+await verifyRecoveredIndexedVideo();
+await verifyUnreadableRelocationEvidence();
 await verifyWorkPlayInfoSourceChecks();
 console.log("video-playback: ok (range contract, awaited video routes, direct fallback, bounded transcode, truthful failures)");
 
@@ -788,11 +793,11 @@ async function verifyWorkTranscodeRelocation() {
     assert.equal(res.status, 200);
     assert.equal(inputPath, relocatedVideoPath);
     assert.equal(file.path, staleVideoPath, "relocation must not mutate the indexed descriptor");
-    assert.deepEqual(calls, [staleVideoPath, "R:\\", otherPath, relocatedVideoPath]);
+    assert.deepEqual(calls, [staleVideoPath, "R:\\", otherPath, relocatedVideoPath, staleVideoPath]);
     assert.equal(warnings.length, 1);
     calls.length = 0;
     assert.equal((await relocation.resolveMissingSource(file)).path, relocatedVideoPath);
-    assert.deepEqual(calls, [relocatedVideoPath], "a cached relocation is checked without another directory scan");
+    assert.deepEqual(calls, [relocatedVideoPath, staleVideoPath], "a cached relocation checks for a restored original without another directory scan");
     assert.equal(await relocation.resolveMissingSource({ ...file, size: 1024 }), null, "relocation must reject mismatched sizes");
     stats.set(otherPath, relocatedFileStat);
     assert.equal(await relocation.resolveMissingSource(file), null, "multiple matching files must not select an arbitrary source");
@@ -812,12 +817,154 @@ async function verifyTranscodeRelocationCancellation() {
     });
     if (phase === "before-scan") controller.abort();
     const pending = relocation.resolveMissingSource(file, controller.signal);
-    if (phase === "stat") await new Promise(resolve => setImmediate(resolve));
+    if (phase !== "before-scan") await new Promise(resolve => setImmediate(resolve));
+    let finished = false;
+    pending.then(() => { finished = true; });
     controller.abort();
+    if (phase !== "before-scan") {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(finished, false, "cancelled relocation retains ownership while filesystem I/O remains pending");
+    }
     gate.resolve(phase === "scan" ? ["Polly Yangs", "Other"] : relocatedFileStat);
     assert.equal(await pending, null);
     assert.deepEqual(calls, phase === "before-scan" ? [] : phase === "scan" ? ["scan"] : ["scan", "stat"],
       "an abort must prevent the next relocation IO");
+  }
+}
+
+async function verifySharedVideoRelocation() {
+  const gate = controlledRangeGate();
+  const controller = new AbortController();
+  const directories = Array.from({ length: 40 }, (_, index) => `candidate-${index}`);
+  directories.push("Polly Yangs");
+  const calls = [], warnings = [];
+  let rootReads = 0;
+  const relocation = createMediaFileRelocationService({
+    async readRootDirectoryNamesAsync() { rootReads++; return gate.promise; },
+    async statFile(candidate) { calls.push(candidate); return candidate === relocatedVideoPath ? relocatedFileStat : null; },
+    warn: (message) => warnings.push(message)
+  });
+  const file = { path: staleVideoPath, size: 2048 };
+  const abandoned = relocation.resolveMissingSource({ ...file, id: "disconnected" }, controller.signal);
+  const range = relocation.resolveMissingSource({ ...file, id: "range" });
+  const playInfo = relocation.resolveMissingSource({ ...file, id: "play-info" });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  gate.resolve(directories);
+  const results = await Promise.all([abandoned, range, playInfo]);
+  assert.deepEqual(results, [null, { ...file, id: "range", path: relocatedVideoPath }, { ...file, id: "play-info", path: relocatedVideoPath }]);
+  assert.equal(rootReads, 1, "concurrent consumers of the same missing video share one drive enumeration");
+  assert.equal(calls.length, directories.length + 1, "a shared relocation checks each alternative and the indexed path exactly once");
+  assert.equal(calls.at(-1), staleVideoPath);
+  assert.equal(warnings.length, 1, "the successful search publishes a single relocation");
+}
+
+async function verifyRelocationSizeEvidence() {
+  const unknown = { path: staleVideoPath };
+  const known = { ...unknown, size: relocatedFileStat.size };
+  const siblingPath = "R:\\Other\\nested\\movie.mp4";
+  for (const [warm, read] of [["resolve", "resolveMissingSource"], ["resolveMissingSource", "resolve"]]) {
+    const stats = new Map([[relocatedVideoPath, relocatedFileStat], [siblingPath, { ...relocatedFileStat, size: 4096 }]]);
+    const directories = ["Other", "Polly Yangs"];
+    const relocation = createMediaFileRelocationService({
+      safeStat: (candidate) => stats.get(candidate),
+      statFile: async (candidate) => stats.get(candidate),
+      readRootDirectoryNames: () => directories,
+      readRootDirectoryNamesAsync: async () => directories,
+      warn() {}
+    });
+    assert.equal(await relocation[read](unknown), null, "an unverified size cannot distinguish two matching relative paths");
+    assert.equal((await relocation[warm](known)).path, relocatedVideoPath);
+    assert.equal(await relocation[read](unknown), null, "a different size lookup cannot inherit an earlier unique match");
+
+    stats.delete(siblingPath);
+    assert.equal((await relocation[warm](unknown)).path, relocatedVideoPath, "a uniquely relocated legacy file still resolves");
+    stats.set(siblingPath, relocatedFileStat);
+    assert.equal(await relocation[read](known), null, "a sized lookup cannot inherit an earlier unsized path decision");
+  }
+}
+
+async function verifyRecoveredIndexedVideo() {
+  const file = { path: staleVideoPath, size: relocatedFileStat.size };
+  let originalAvailable = false;
+  const synchronous = createMediaFileRelocationService({
+    safeStat(candidate) {
+      if (candidate === staleVideoPath) return originalAvailable ? relocatedFileStat : null;
+      if (candidate === relocatedVideoPath) originalAvailable = true;
+      return relocatedFileStat;
+    },
+    readRootDirectoryNames: () => ["Polly Yangs", "Other"],
+    warn() { assert.fail("reappearing indexed paths are not relocation results"); }
+  });
+  assert.equal(synchronous.resolve(file), file, "a reappearing indexed file takes precedence over two alternate paths");
+
+  for (const cached of [false, true]) {
+    let originalAvailable = false, holdAlternate = false;
+    const started = controlledRangeGate(), alternate = controlledRangeGate();
+    const relocation = createMediaFileRelocationService({
+      async statFile(candidate) {
+        if (candidate === staleVideoPath) return originalAvailable ? relocatedFileStat : null;
+        if (candidate !== relocatedVideoPath) return null;
+        if (holdAlternate) { started.resolve(); await alternate.promise; }
+        return relocatedFileStat;
+      },
+      readRootDirectoryNamesAsync: async () => ["Polly Yangs"],
+      warn() {}
+    });
+    if (cached) assert.equal((await relocation.resolveMissingSource(file)).path, relocatedVideoPath);
+    holdAlternate = true;
+    const pending = relocation.resolveMissingSource(file);
+    try {
+      await started.promise;
+      originalAvailable = true;
+    } finally { alternate.resolve(); }
+    assert.equal(await pending, file, `the indexed file returned during a ${cached ? "cached" : "fresh"} alternate lookup`);
+  }
+}
+
+async function verifyUnreadableRelocationEvidence() {
+  const file = { path: staleVideoPath, size: relocatedFileStat.size };
+  const otherPath = "R:\\Other\\nested\\movie.mp4";
+  for (const method of ["resolveMissingSource", "resolve"]) {
+    let inaccessible = otherPath;
+    let indexedAvailable = false;
+    let otherAvailable = false;
+    let directories = ["Polly Yangs", "Other"];
+    const warnings = [];
+    function stat(candidate) {
+      if (candidate === inaccessible) {
+        throw Object.assign(new Error("fixture path unreadable"), { code: candidate === staleVideoPath ? "EIO" : "EACCES" });
+      }
+      if (candidate === relocatedVideoPath || (candidate === staleVideoPath && indexedAvailable) || (candidate === otherPath && otherAvailable)) {
+        return relocatedFileStat;
+      }
+      throw Object.assign(new Error("fixture path missing"), { code: "ENOENT" });
+    }
+    const relocation = createMediaFileRelocationService({
+      safeStat: stat, statFile: async (candidate) => stat(candidate),
+      readRootDirectoryNames: () => directories,
+      readRootDirectoryNamesAsync: async () => directories,
+      warn: (message) => warnings.push(message)
+    });
+    const resolve = () => relocation[method](file);
+    assert.equal(await resolve(), null, "an unreadable candidate prevents claiming the other path is unique");
+    assert.deepEqual(warnings, [], "an incomplete search must not publish a cache match");
+
+    inaccessible = null;
+    assert.equal((await resolve()).path, relocatedVideoPath, "a confirmed missing sibling permits the unique fallback");
+    inaccessible = staleVideoPath;
+    assert.equal(await resolve(), null, "an unreadable indexed file must not be replaced even with a cached fallback");
+    assert.equal(warnings.length, 1);
+
+    inaccessible = relocatedVideoPath;
+    directories = ["Other"];
+    otherAvailable = true;
+    assert.equal(await resolve(), null, "an unreadable cached alternate cannot authorize choosing a different path");
+    assert.equal(warnings.length, 1);
+
+    inaccessible = null;
+    indexedAvailable = true;
+    assert.equal(await resolve(), file, "the indexed path wins after access returns");
   }
 }
 

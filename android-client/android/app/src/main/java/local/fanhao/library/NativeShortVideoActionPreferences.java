@@ -46,13 +46,13 @@ final class NativeShortVideoActionPreferences {
 
   void reconcile(List<ShortVideoItem> items) {
     if (items == null || serverScope.length() == 0) return;
-    boolean migrateLegacy = serverScope.equals(preferences.getString(LEGACY_SCOPE, ""));
+    boolean migrateLegacy = !items.isEmpty() && serverScope.equals(preferences.getString(LEGACY_SCOPE, ""));
+    Set<String> legacyLikes = migrateLegacy ? preferenceSet(LEGACY_LIKED_KEYS) : Collections.emptySet();
+    Set<String> legacyCollects = migrateLegacy ? preferenceSet(LEGACY_COLLECTED_KEYS) : Collections.emptySet();
     for (ShortVideoItem item : items) {
       if (item == null || item.id.length() == 0) continue;
-      if (migrateLegacy) {
-        rememberLegacyAliases(item, NativeShortVideoActionState.Type.LIKE, LEGACY_LIKED_KEYS);
-        rememberLegacyAliases(item, NativeShortVideoActionState.Type.COLLECT, LEGACY_COLLECTED_KEYS);
-      }
+      if (!legacyLikes.isEmpty()) rememberLegacyAliases(item, NativeShortVideoActionState.Type.LIKE, legacyLikes);
+      if (!legacyCollects.isEmpty()) rememberLegacyAliases(item, NativeShortVideoActionState.Type.COLLECT, legacyCollects);
       state.observeServer(item.id, NativeShortVideoActionState.Type.LIKE, item.userLiked);
       state.observeServer(item.id, NativeShortVideoActionState.Type.COLLECT, item.userCollected);
     }
@@ -156,14 +156,17 @@ final class NativeShortVideoActionPreferences {
     return stored;
   }
 
-  private void rememberLegacyAliases(ShortVideoItem item, NativeShortVideoActionState.Type type, String key) {
-    Set<String> legacy = preferenceSet(key);
-    Set<String> matches = new HashSet<>();
-    if (legacy.contains(item.id)) matches.add(item.id);
-    if (item.awemeId.length() > 0 && legacy.contains(item.awemeId)) matches.add(item.awemeId);
-    if (item.awemeId.length() > 0 && legacy.contains("aweme:" + item.awemeId)) matches.add("aweme:" + item.awemeId);
-    if (matches.isEmpty() || !state.importLegacy(item.id, type)) return;
-    legacyAliases.computeIfAbsent(storedKey(item.id, type), ignored -> new HashSet<>()).addAll(matches);
+  private void rememberLegacyAliases(ShortVideoItem item, NativeShortVideoActionState.Type type, Set<String> legacy) {
+    String awemeId = item.awemeId;
+    String prefixedAwemeId = awemeId.isEmpty() ? "" : "aweme:" + awemeId;
+    boolean matchesVideo = legacy.contains(item.id);
+    boolean matchesAweme = !awemeId.isEmpty() && legacy.contains(awemeId);
+    boolean matchesPrefixedAweme = !prefixedAwemeId.isEmpty() && legacy.contains(prefixedAwemeId);
+    if (!(matchesVideo || matchesAweme || matchesPrefixedAweme) || !state.importLegacy(item.id, type)) return;
+    Set<String> matches = legacyAliases.computeIfAbsent(storedKey(item.id, type), ignored -> new HashSet<>());
+    if (matchesVideo) matches.add(item.id);
+    if (matchesAweme) matches.add(awemeId);
+    if (matchesPrefixedAweme) matches.add(prefixedAwemeId);
   }
 
   private Set<String> preferenceSet(String key) {

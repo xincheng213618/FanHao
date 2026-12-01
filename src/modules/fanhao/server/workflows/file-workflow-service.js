@@ -13,7 +13,7 @@ const within = (file, root) => { const r = path.relative(root, file); return !r 
 const signature = (s) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}`;
 const fail = (message, statusCode = 409) => Object.assign(new Error(message), { statusCode });
 
-export function createFileWorkflowService({ dataDir, roots, indexedPaths = () => [], maxFiles = 5000 }) {
+export function createFileWorkflowService({ dataDir, roots, indexedPaths = () => [], indexedPathRevision, maxFiles = 5000 }) {
   const stateDir = path.resolve(dataDir, "file-workflows");
   const allowedRoots = [...new Set(roots.map((root) => path.resolve(root)))];
   let active = null;
@@ -209,20 +209,28 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
   async function execute(job) {
     try {
       checkDirectories(job);
-      const indexed = indexedFileKeys();
+      let indexed, indexedRevision;
+      function assertSourceUnindexed(file) {
+        const revision = indexedPathRevision?.();
+        if (revision == null || revision !== indexedRevision || !indexed) {
+          indexed = indexedFileKeys();
+          indexedRevision = revision;
+        }
+        if (isIndexed(file, indexed)) throw fail("预览后文件已入库，请改用作品迁移");
+      }
       for (let i = 0; i < job.items.length; i += 1) {
         const item = job.items[i];
         if (item.reason) continue;
         if (item.phase === "done") { await cleanupTemporary(job, item, i); continue; }
         if (closing || job.status === "stopping") { job.status = "interrupted"; save(job); return; }
-        if (isIndexed(item.source, indexed)) throw fail("预览后文件已入库，请改用作品迁移");
-        await moveFile(job, item, i);
+        assertSourceUnindexed(item.source);
+        await moveFile(job, item, i, assertSourceUnindexed);
       }
       job.status = "completed"; save(job);
     } catch (error) { job.status = "blocked"; job.error = String(error.message || error); save(job); }
   }
 
-  async function moveFile(job, item, index) {
+  async function moveFile(job, item, index, assertSourceUnindexed) {
     checkDirectories(job, item);
     if (fs.lstatSync(item.target, { throwIfNoEntry: false })?.isSymbolicLink()) throw fail("目标文件变成了链接，停止任务");
     if (!within(item.source, job.source) || !within(item.target, job.target)) throw fail("任务路径不属于预览目录");
@@ -265,9 +273,19 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
       item.phase = "published"; save(job);
     }
     checkDirectories(job, item);
-    if (fs.lstatSync(item.target).isSymbolicLink()) throw fail("目标文件变成了链接，保留源文件");
-    if (signature(await fsp.lstat(item.source)) !== item.signature || await hashFile(item.target) !== item.hash) throw fail("删除源文件前校验失败，保留两份文件");
-    await fsp.unlink(item.source);
+    const targetBeforeHash = fs.lstatSync(item.target);
+    if (targetBeforeHash.isSymbolicLink()) throw fail("目标文件变成了链接，保留源文件");
+    if (!targetBeforeHash.isFile() || await hashFile(item.target) !== item.hash) throw fail("删除源文件前校验失败，保留两份文件");
+    // Recheck ownership and identity after the final asynchronous read.
+    assertSourceUnindexed(item.source);
+    checkDirectories(job, item);
+    const finalSource = fs.lstatSync(item.source, { throwIfNoEntry: false });
+    const finalTarget = fs.lstatSync(item.target, { throwIfNoEntry: false });
+    if (!finalSource?.isFile() || signature(finalSource) !== item.signature
+      || !finalTarget?.isFile() || signature(finalTarget) !== signature(targetBeforeHash)) {
+      throw fail("删除源文件前校验失败，保留两份文件");
+    }
+    fs.unlinkSync(item.source);
     item.phase = "done"; save(job);
     await cleanupTemporary(job, item, index);
   }

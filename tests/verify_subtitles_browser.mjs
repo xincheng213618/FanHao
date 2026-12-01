@@ -17,6 +17,18 @@ const work = { id: "subtitle-work", title: "中性字幕验证视频", relativeP
 const requests = [];
 const uploaded = [];
 let mode = "direct", failList = false, delaySearch = false, probedDuration = 60;
+let nextSubtitleSave = null, subtitleOwner = "";
+const heldSubtitleSaves = new Set();
+function holdSubtitleSave(kind, id) {
+  const pending = { kind, id, started: Promise.withResolvers(), release: Promise.withResolvers() };
+  nextSubtitleSave = pending;
+  heldSubtitleSaves.add(pending);
+  return pending;
+}
+async function waitForSubtitleSave(pending) {
+  const timeout = setTimeout(() => pending.started.reject(new Error("Expected subtitle save did not arrive")), 5000);
+  try { return await pending.started.promise; } finally { clearTimeout(timeout); }
+}
 const extraTracks = new Map();
 const fixtureTrackLists = new Map();
 function track(id, label, language = "zh", autoSelect = false) { return { id, label, language, autoSelect, format: "srt", match: "exact", source: "local", url: `/api/works/subtitle-work/subtitles/vtt/${id}?videoId=subtitle-a`, downloadUrl: `/api/works/subtitle-work/subtitles/original/${id}?videoId=subtitle-a` }; }
@@ -42,6 +54,7 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   requests.push({ method: req.method, url });
   if (url.pathname === "/fixture-drawer") { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(drawerHtml); return; }
+  if (url.pathname === "/fixture-account-switch") { res.writeHead(200, { "Content-Type": "text/html" }); res.end("<!doctype html><title>Private account fixture</title>"); return; }
   if (url.pathname === "/fixture-media.mp4") {
     const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range || "");
     const start = Number(range?.[1] || 0), end = range?.[2] ? Math.min(Number(range[2]), media.length - 1) : media.length - 1;
@@ -50,6 +63,7 @@ const server = createServer(async (req, res) => {
   if (url.pathname.includes("/subtitles/vtt/")) { res.writeHead(200, { "Content-Type": "text/vtt; charset=utf-8" }); res.end(vtt(url.pathname.split("/").at(-1), Number(url.searchParams.get("offsetSeconds")) || 0)); return; }
   if (url.pathname.includes("/subtitles/original/")) { res.writeHead(200, { "Content-Type": "application/x-subrip", "Content-Disposition": 'attachment; filename="fixture.srt"' }); res.end("1\n00:00:05,000 --> 00:00:09,000\nneutral fixture\n"); return; }
   if (url.pathname.startsWith("/api/")) {
+    const owner = subtitleOwner;
     let payload = {}, status = 200;
     if (url.pathname === "/api/works/subtitle-work") payload = { work };
     else if (url.pathname.startsWith("/api/playinfo/")) payload = { mode, streamUrl: "/fixture-media.mp4", duration: probedDuration, label: mode === "direct" ? "直接播放" : "转码测试" };
@@ -62,10 +76,20 @@ const server = createServer(async (req, res) => {
       let body = ""; for await (const chunk of req) body += chunk;
       const data = JSON.parse(body); const upload = url.pathname.endsWith("/upload");
       if (upload) uploaded.push(data);
-      const saved = track(upload ? "uploaded" : "online", upload ? "本地导入字幕" : "在线下载中文"); extraTracks.set(saved.id, saved);
+      const pending = nextSubtitleSave?.kind === (upload ? "upload" : "download") ? nextSubtitleSave : null;
+      if (pending) nextSubtitleSave = null;
+      const saved = track(pending?.id || (upload ? "uploaded" : "online"), upload ? "本地导入字幕" : "在线下载中文");
+      extraTracks.set(saved.id, saved);
+      if (pending) {
+        pending.started.resolve(data);
+        await pending.release.promise;
+        heldSubtitleSaves.delete(pending);
+      }
       payload = { track: saved, tracks: tracks(data.videoId), sidecarName: saved.name || `${saved.id}.srt`, savedBesideVideo: true };
     } else if (url.pathname.startsWith("/api/progress/")) payload = { progress: {} };
-    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(payload)); return;
+    if (res.destroyed) return;
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...(owner ? { "X-FanHao-Account-Owner": owner } : {}) });
+    res.end(JSON.stringify(payload)); return;
   }
   const target = path.resolve(root, `.${url.pathname}`);
   if (!target.startsWith(`${path.resolve(root)}${path.sep}`) || !fs.statSync(target, { throwIfNoEntry: false })?.isFile()) { res.writeHead(404); res.end(); return; }
@@ -78,7 +102,8 @@ try {
   const executablePath = process.env.FANHAO_CHROME_PATH || ["C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "/usr/bin/chromium", "/usr/bin/google-chrome"].find((candidate) => fs.existsSync(candidate));
   assert(executablePath, "a Chromium browser is required");
   browser = await chromium.launch({ executablePath, headless: true });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, acceptDownloads: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 850 }, acceptDownloads: true });
+  const page = await context.newPage();
   const errors = []; page.on("pageerror", (error) => errors.push(error.message));
   const address = `http://127.0.0.1:${server.address().port}`;
   const screenshotIndex = process.argv.indexOf("--screenshots");
@@ -89,6 +114,9 @@ try {
     const create = URL.createObjectURL.bind(URL), revoke = URL.revokeObjectURL.bind(URL);
     URL.createObjectURL = (...args) => { window.fixtureObjectUrls.created++; return create(...args); };
     URL.revokeObjectURL = (...args) => { window.fixtureObjectUrls.revoked++; return revoke(...args); };
+    const fetch = window.fetch.bind(window);
+    window.fetch = (url, options) => window.fixtureIgnoreSubtitleAbort && String(url).endsWith("/subtitles/download")
+      ? fetch(url, { ...options, signal: undefined }) : fetch(url, options);
   });
   async function waitTrack(id, offset = 0) {
     await page.waitForFunction(({ id, offset }) => {
@@ -258,6 +286,103 @@ try {
   failList = true; await page.getByRole("button", { name: "重新读取", exact: true }).click();
   await page.getByRole("button", { name: "重试", exact: true }).waitFor();
   failList = false; await page.getByRole("button", { name: "重试", exact: true }).click(); await waitTrack("uploaded");
+
+  const chooseTrack = page.getByRole("combobox", { name: "字幕轨道" });
+  const downloadAndUse = page.getByRole("button", { name: /下载并使用/ });
+  const slowDownload = holdSubtitleSave("download", "saved-after-off");
+  try {
+    await downloadAndUse.click();
+    assert.equal((await waitForSubtitleSave(slowDownload)).videoId, "subtitle-a");
+    await chooseTrack.selectOption("");
+    slowDownload.release.resolve();
+    await page.getByText("字幕已保存，可从轨道列表选择。", { exact: true }).waitFor();
+    assert.equal(await chooseTrack.inputValue(), "", "an older download receipt must preserve explicit off");
+    assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0);
+    await chooseTrack.selectOption("saved-after-off");
+    await waitTrack("saved-after-off");
+  } finally { slowDownload.release.resolve(); }
+  extraTracks.delete("saved-after-off");
+
+  const slowUpload = holdSubtitleSave("upload", "saved-after-alternate");
+  try {
+    await page.getByLabel("加载本地字幕", { exact: true }).setInputFiles({ name: "later-local.srt", mimeType: "application/x-subrip", buffer: gbBytes });
+    assert.equal((await waitForSubtitleSave(slowUpload)).videoId, "subtitle-a");
+    await chooseTrack.selectOption("en");
+    await waitTrack("en");
+    await page.evaluate(() => { window.fixtureChosenSubtitleTrack = document.querySelector("video track[data-subtitle-id]"); });
+    slowUpload.release.resolve();
+    await page.getByText("本地字幕已保存，可从轨道列表选择。", { exact: true }).waitFor();
+    assert.equal(await chooseTrack.inputValue(), "en", "an older upload receipt must preserve the latest language");
+    assert.equal(await page.evaluate(() => document.querySelector("video track[data-subtitle-id]") === window.fixtureChosenSubtitleTrack), true);
+    await checkCaption("English subtitle fixture");
+    await chooseTrack.selectOption("saved-after-alternate");
+    await waitTrack("saved-after-alternate");
+  } finally { slowUpload.release.resolve(); }
+  extraTracks.delete("saved-after-alternate");
+
+  const beforeSwitch = holdSubtitleSave("download", "saved-before-file-switch");
+  try {
+    await page.evaluate(() => { window.fixtureIgnoreSubtitleAbort = true; });
+    await downloadAndUse.click();
+    assert.equal((await waitForSubtitleSave(beforeSwitch)).videoId, "subtitle-a");
+    await chooseTrack.selectOption("");
+    await page.locator(".subtitle-controls > summary").click();
+    if (await page.locator("#toggleSidebarButton").getAttribute("aria-expanded") === "false") await page.locator("#toggleSidebarButton").click();
+    await page.locator("#playerFiles button").nth(1).click();
+    await page.locator(".subtitle-status").filter({ hasText: "没有匹配字幕" }).waitFor({ state: "attached" });
+    const response = page.waitForResponse(result => result.url().endsWith("/subtitles/download"));
+    beforeSwitch.release.resolve();
+    assert.equal((await (await response).json()).track.id, "saved-before-file-switch");
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('option[value="saved-before-file-switch"]').count(), 0, "file B cannot consume file A's delayed receipt");
+    assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0);
+    await page.locator("#playerFiles button").first().click();
+    await page.locator('option[value="saved-before-file-switch"]').waitFor({ state: "attached" });
+    await openControls();
+    assert.equal(await chooseTrack.inputValue(), "", "returning to file A keeps off and lists its saved track");
+  } finally {
+    beforeSwitch.release.resolve();
+    await page.evaluate(() => { window.fixtureIgnoreSubtitleAbort = false; });
+  }
+  extraTracks.delete("saved-before-file-switch");
+  console.log("PASS subtitle save receipts preserve newer off/language, the native track and file ownership");
+
+  subtitleOwner = "account:fixture-alpha";
+  await page.reload();
+  await waitTrack("zh");
+  assert.equal(await page.evaluate(async () => (await import("/platform/accounts/session-context.js")).captureWebAccount().owner), subtitleOwner);
+  await openControls();
+  await page.getByRole("button", { name: "搜索字幕", exact: true }).click();
+  await page.getByRole("button", { name: "查看语言与文件" }).click();
+  const beforeSignIn = holdSubtitleSave("download", "saved-before-account-switch");
+  const accountPage = await context.newPage();
+  try {
+    await downloadAndUse.click();
+    await waitForSubtitleSave(beforeSignIn);
+    await accountPage.goto(address + "/fixture-account-switch");
+    const reopened = page.waitForNavigation({ waitUntil: "domcontentloaded" });
+    subtitleOwner = "account:fixture-beta";
+    await accountPage.evaluate(async () => {
+      const { publishWebAccountChange } = await import("/platform/accounts/session-context.js");
+      publishWebAccountChange("account:fixture-beta");
+    });
+    await reopened;
+    await waitTrack("zh");
+    assert.equal(await page.evaluate(async () => (await import("/platform/accounts/session-context.js")).captureWebAccount().owner), subtitleOwner);
+    await openControls();
+    await chooseTrack.selectOption("en");
+    await waitTrack("en");
+    beforeSignIn.release.resolve();
+    await page.waitForLoadState("networkidle");
+    assert.equal(await chooseTrack.inputValue(), "en", "an older account's receipt cannot activate a track in the new page");
+  } finally {
+    beforeSignIn.release.resolve();
+    await accountPage.close();
+    subtitleOwner = "";
+    extraTracks.delete("saved-before-account-switch");
+  }
+  console.log("PASS account change retires the preceding subtitle save owner");
+
   if (screenshotDir) { await pauseAt(6); await page.screenshot({ path: path.join(screenshotDir, "subtitles-player-neutral.png") }); }
   await page.setViewportSize({ width: 390, height: 844 });
   if (await page.locator("#toggleSidebarButton").getAttribute("aria-expanded") === "true") await page.locator("#toggleSidebarButton").click();
@@ -370,6 +495,7 @@ try {
   assert(requests.some(({ url }) => url.pathname.includes("/subtitles/vtt/en") && url.searchParams.get("offsetSeconds") === "-20"));
   console.log("Subtitle browser checks passed: both players render real VTT cues on synthetic media, default matched subtitles, off/manual tracks, online search/download, original-byte upload, download, retry, cancellation, file switching, 390px panel and segmented seek offsets.");
 } finally {
+  for (const pending of heldSubtitleSaves) pending.release.resolve();
   await browser?.close(); await new Promise((resolve) => server.close(resolve));
   fs.unlinkSync(mediaPath); fs.rmdirSync(temporary);
 }

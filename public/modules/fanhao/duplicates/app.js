@@ -32,7 +32,6 @@ let orderedGroups = [];
 let catalog = null;
 let exportSnapshot = null;
 const groups = new Map(), elements = new Map(), comparisons = new Map(), fileLimits = new Map(), jobs = new Map(), busy = new Set(), errors = new Map(), pollErrors = new Map(), previews = new Map(), pollTimers = new Map(), pollRequests = new Map();
-const jobCatalogSignatures = new Map();
 const legacyReferences = readStored(localStorage, REFERENCES_KEY);
 const reviews = readStored(localStorage, REVIEWS_KEY), notes = new Map();
 const groupReviews = readStored(localStorage, GROUP_REVIEWS_KEY), folderMenus = new Set();
@@ -52,6 +51,14 @@ function fingerprint(file) { return JSON.stringify([file.path, Number(file.size)
 function reviewKey(groupId, fileId) { return JSON.stringify([groupId, String(fileId)]); }
 function review(groupId, file) { const value = reviews[reviewKey(groupId, file.id)]; return value?.fingerprint === fingerprint(file) ? value.status : ""; }
 function groupFingerprint(group) { return JSON.stringify(group.files.map(fingerprint).sort()); }
+function savedJobId(groupId) {
+  const saved = savedJobs[groupId];
+  return typeof saved === "string" ? saved : saved?.id;
+}
+function jobForCatalog(group) {
+  const job = jobs.get(group.id), saved = savedJobs[group.id];
+  return job && saved?.id === job.id && saved.signature === groupFingerprint(group) ? job : null;
+}
 function isGroupIgnored(group) { const value = groupReviews[group.id]; return value?.ignored === true && value.fingerprint === groupFingerprint(group); }
 function matchesReviewFilter(group, ignored = isGroupIgnored(group)) {
   if (reviewFilter === "all") return true;
@@ -130,10 +137,13 @@ function operationBody(groupId) {
 function requiresSelection(groupId) { return participating(groupId).length > WHOLE_GROUP_LIMIT && selected(groupId).size !== 2; }
 function cannotCompare(groupId) { return participating(groupId).length < 2 || requiresSelection(groupId); }
 
+function fileAvailableForEvidence(file) {
+  return !file.availabilityError && (!file.availabilityStatus || file.availabilityStatus === "available");
+}
 function verifiedMatches(group, job) {
   if (job?.status !== "complete") return [];
   const states = new Map((job.files || []).map((file) => [String(file.id), file]));
-  const ids = new Set(group.files.map((file) => String(file.id)));
+  const ids = new Set(group.files.filter(fileAvailableForEvidence).map((file) => String(file.id)));
   return (job.matches || []).filter((match) => {
     const members = [...new Set((match.fileIds || []).map(String))];
     if (members.length < 2 || members.some((id) => !ids.has(id))) return false;
@@ -144,15 +154,11 @@ function verifiedMatches(group, job) {
 }
 
 function exportEvidence(group) {
-  const job = jobs.get(group.id), accepted = jobCatalogSignatures.get(group.id);
-  if (!job || accepted?.jobId !== job.id || accepted.signature !== groupFingerprint(group)) return null;
-  const available = new Set(group.files.filter((file) => !file.availabilityError
-    && (!file.availabilityStatus || file.availabilityStatus === "available")).map((file) => String(file.id)));
+  const job = jobForCatalog(group);
+  if (!job) return null;
   const matches = new Map();
   for (const [index, match] of verifiedMatches(group, job).entries()) {
-    if (match.fileIds.every((id) => available.has(String(id)))) {
-      for (const id of match.fileIds) matches.set(String(id), index + 1);
-    }
+    for (const id of match.fileIds) matches.set(String(id), index + 1);
   }
   return { matches, finishedAt: job.finishedAt || "" };
 }
@@ -177,7 +183,7 @@ function renderSummary(summary = {}) {
   $("summary").hidden = false;
 }
 
-function fileCard(group, file, matched) {
+function fileCard(group, file, matched, job) {
   const id = String(file.id), comparison = selected(group.id), comparing = comparison.has(id), status = review(group.id, file), reference = status === "keep", ignored = status === "ignore";
   const card = node("article", "", `file-card${comparing ? " comparing" : ""}${reference ? " reference" : ""}${ignored ? " ignored" : ""}`);
   card.dataset.fileId = id;
@@ -197,8 +203,8 @@ function fileCard(group, file, matched) {
   for (const [label, value, wide] of [["文件体积", bytes(file.size)], ["时长", duration(file.duration)], ["清晰度", file.resolutionLabel || "待读取"], ["分卷", group.partLabel || "未标分卷"], ["修改时间", modified(file.modifiedAt), true]]) { const cell = node("div", "", wide ? "wide" : ""); cell.append(node("dt", label), node("dd", value)); facts.append(cell); }
   card.append(identity); if (badges.childElementCount) card.append(badges); card.append(path, facts);
   if (file.availabilityError) card.append(node("p", file.availabilityError, "file-hash-state"));
-  const jobState = jobs.get(group.id)?.files?.find((item) => String(item.id) === id);
-  if (jobState) {
+  const jobState = job?.files?.find((item) => String(item.id) === id);
+  if (jobState && (fileAvailableForEvidence(file) || !["hashed", "same_file"].includes(jobState.status))) {
     const state = node("div", "", "file-hash-state"); state.append(node("span", fileStates[jobState.status] || "状态待确认"));
     if (jobState.status === "same_file" && jobState.sameAs) state.append(node("p", `对应文件 ${jobState.sameAs}，不计为可回收副本。`));
     if (jobState.error) state.append(node("p", String(jobState.error)));
@@ -240,7 +246,7 @@ function hashPanel(group, job, matches) {
 function renderGroup(id) {
   const group = groups.get(id); if (!group) return;
   const previous = elements.get(id), focused = previous?.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
-  const job = jobs.get(id), matches = verifiedMatches(group, job), comparison = selected(id);
+  const job = jobs.get(id), catalogJob = jobForCatalog(group), matches = verifiedMatches(group, catalogJob), comparison = selected(id);
   const valid = new Set(group.files.map((file) => String(file.id))); for (const chosen of comparison) if (!valid.has(chosen)) comparison.delete(chosen);
   const ignored = isGroupIgnored(group), folders = groupFolders(group), opening = folders.some(folder => busy.has(key("folder", id, folder.identity)));
   const needsPair = requiresSelection(id), tooFew = participating(id).length < 2;
@@ -265,7 +271,8 @@ function renderGroup(id) {
   if (comparison.size) compareBar.append(button("清除对比", () => { comparison.clear(); renderGroup(id); }, key("clear-compare", id)));
   const ordered = [...group.files.filter((file) => comparison.has(String(file.id))), ...group.files.filter((file) => !comparison.has(String(file.id)))];
   const visibleLimit = Math.max(FILE_BATCH_SIZE, fileLimits.get(id) || FILE_BATCH_SIZE), visible = ordered.slice(0, visibleLimit);
-  const files = node("div", "", "file-comparison"); files.setAttribute("role", "group"); files.setAttribute("aria-label", `${group.code || "候选"}文件并排比较，可横向滚动`); for (const file of visible) files.append(fileCard(group, file, matches));
+  const files = node("div", "", "file-comparison"); files.setAttribute("role", "group"); files.setAttribute("aria-label", `${group.code || "候选"}文件并排比较，可横向滚动`);
+  for (const file of visible) files.append(fileCard(group, file, matches, catalogJob));
   article.append(header, context);
   if (folderMenus.has(id) && folders.length > 1) {
     const picker = node("section", "", "folder-picker"); picker.setAttribute("aria-label", "本组文件夹");
@@ -282,7 +289,11 @@ function renderGroup(id) {
     more.append(node("span", `已显示 ${visible.length} / ${group.files.length} 份`), button(`展开其余 ${group.files.length - visible.length} 份`, () => { fileLimits.set(id, visibleLimit + FILE_BATCH_SIZE); renderGroup(id); }, key("more-files", id)), node("span", "每次显示 6 份；所选文件按原顺序置前"));
     article.append(more);
   }
-  if (job) article.append(hashPanel(group, job, matches));
+  if (catalogJob || isRunning(job)) article.append(hashPanel(group, job, matches));
+  if (job && !catalogJob) {
+    const reason = savedJobs[id]?.signature == null ? "校验记录缺少文件版本信息" : "文件索引已更新";
+    article.append(node("p", `${reason}，请重新校验文件内容。`, "group-note"));
+  }
   if (notes.has(id)) { const message = node("p", notes.get(id), "group-note"); message.setAttribute("role", "status"); article.append(message); }
   if (errors.has(id)) article.append(node("p", errors.get(id), "group-error"));
   if (previous?.isConnected) previous.replaceWith(article); else $("groups").append(article);
@@ -318,7 +329,9 @@ function openFolder(group, folder) {
   });
 }
 function recheckGroup(id) { return action(id, key("recheck", id), async () => {
+  const version = view;
   const result = await api("/api/fanhao/duplicates/recheck", { method: "POST", body: { groupId: id } });
+  if (!active || version !== view) return;
   if (String(result.group?.id) !== id) throw new Error("文件检查结果无效，请重试。");
   const removed = result.missingFileIds?.length || 0, unknown = result.warnings?.length || 0;
   notes.set(id, `检查完成：${removed ? `已移除 ${removed} 份确认不存在的文件。` : "未发现已删除的文件。"}${result.cleanup ? `已清理 ${result.cleanup.removedFileIds.length} 条失效文件索引、${result.cleanup.removedLocalWorkIds.length} 条目录索引。` : ""}${unknown ? `有 ${unknown} 项无法确认，请检查磁盘或索引状态。` : ""}${result.group.files.length < 2 ? "本组已不足两份，不再属于重复候选；重新读取索引后将移出列表。" : ""}`);
@@ -326,7 +339,16 @@ function recheckGroup(id) { return action(id, key("recheck", id), async () => {
   updateGroup(result.group);
   if (active && visible && !groups.has(id)) $("status").textContent = notes.get(id);
 }); }
-function probeGroup(id) { if (cannotCompare(id)) return; return action(id, key("probe", id), async () => { const result = await api("/api/fanhao/duplicates/probe", { method: "POST", body: operationBody(id) }); if (!result.group || String(result.group.id) !== id) throw new Error("媒体参数结果无效，请重试。"); updateGroup(result.group); }); }
+function probeGroup(id) {
+  if (cannotCompare(id)) return;
+  return action(id, key("probe", id), async () => {
+    const version = view;
+    const result = await api("/api/fanhao/duplicates/probe", { method: "POST", body: operationBody(id) });
+    if (!active || version !== view) return;
+    if (!result.group || String(result.group.id) !== id) throw new Error("媒体参数结果无效，请重试。");
+    updateGroup(result.group);
+  });
+}
 function acceptJob(groupId, job, signature) {
   if (!job?.id) throw new Error("未取得校验任务，请重试。");
   const previous = jobs.get(groupId);
@@ -334,28 +356,39 @@ function acceptJob(groupId, job, signature) {
     if (terminal.has(previous.status) && isRunning(job)) return;
     if (previous.cancelRequested && isRunning(job)) job = { ...job, cancelRequested: true };
   }
-  jobs.set(groupId, job); savedJobs[groupId] = String(job.id); saveStored(sessionStorage, JOBS_KEY, savedJobs); pollErrors.delete(groupId);
-  const group = groups.get(groupId) || catalog?.groups.find((item) => item.id === groupId);
-  if (job.status === "complete" && group && signature === groupFingerprint(group)) jobCatalogSignatures.set(groupId, { jobId: job.id, signature });
-  else jobCatalogSignatures.delete(groupId);
+  const saved = savedJobs[groupId];
+  // A newer catalog read cannot change which file version a running job read.
+  if (saved?.id !== job.id) {
+    savedJobs[groupId] = { id: job.id, signature };
+    saveStored(sessionStorage, JOBS_KEY, savedJobs);
+  }
+  jobs.set(groupId, job); pollErrors.delete(groupId);
   if (active && groups.has(groupId)) { renderGroup(groupId); if (isRunning(job)) schedulePoll(groupId, job.id, view); }
 }
 function startJob(id) { if (isRunning(jobs.get(id)) || cannotCompare(id)) return; return action(id, key("check", id), async () => { const signature = groupFingerprint(groups.get(id)); const result = await api("/api/fanhao/duplicates/check", { method: "POST", body: operationBody(id) }); acceptJob(id, result.job, signature); }); }
-function cancelJob(id) { const job = jobs.get(id); if (!isRunning(job) || job.cancelRequested) return; return action(id, key("cancel", id), async () => { const signature = groupFingerprint(groups.get(id)); const result = await api(`/api/fanhao/duplicates/checks/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }); acceptJob(id, result.job, signature); }); }
+function cancelJob(id) {
+  const job = jobs.get(id);
+  if (!isRunning(job) || job.cancelRequested) return;
+  return action(id, key("cancel", id), async () => {
+    const signature = savedJobs[id].signature;
+    const result = await api(`/api/fanhao/duplicates/checks/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+    if (savedJobId(id) === job.id) acceptJob(id, result.job, signature);
+  });
+}
 function schedulePoll(groupId, jobId, version) { clearTimeout(pollTimers.get(groupId)); if (active && version === view && groups.has(groupId)) pollTimers.set(groupId, setTimeout(() => pollJob(groupId, jobId, version), POLL_MS)); }
 async function pollJob(groupId, jobId, version) {
-  if (!active || view !== version || !groups.has(groupId)) return;
+  if (!active || view !== version || !groups.has(groupId) || savedJobId(groupId) !== jobId) return;
   clearTimeout(pollTimers.get(groupId)); pollRequests.get(groupId)?.abort();
   const request = new AbortController(); pollRequests.set(groupId, request);
-  const signature = groupFingerprint(groups.get(groupId));
+  const signature = savedJobs[groupId]?.signature ?? null;
   try {
     const result = await api(`/api/fanhao/duplicates/checks/${encodeURIComponent(jobId)}`, { signal: request.signal });
-    if (request.signal.aborted || view !== version || !active) return;
+    if (request.signal.aborted || view !== version || !active || savedJobId(groupId) !== jobId) return;
     acceptJob(groupId, result.job, signature);
   } catch (error) {
-    if (request.signal.aborted || view !== version || !active) return;
+    if (request.signal.aborted || view !== version || !active || savedJobId(groupId) !== jobId) return;
     pollErrors.set(groupId, error.message || "请重试"); renderGroup(groupId);
-    if (error.status === 404) { delete savedJobs[groupId]; saveStored(sessionStorage, JOBS_KEY, savedJobs); jobs.delete(groupId); jobCatalogSignatures.delete(groupId); errors.set(groupId, "校验任务已失效，可以重新发起校验。"); renderGroup(groupId); }
+    if (error.status === 404) { delete savedJobs[groupId]; saveStored(sessionStorage, JOBS_KEY, savedJobs); jobs.delete(groupId); errors.set(groupId, "校验任务已失效，可以重新发起校验。"); renderGroup(groupId); }
   } finally { if (pollRequests.get(groupId) === request) pollRequests.delete(groupId); }
 }
 function stopPolling() { for (const timer of pollTimers.values()) clearTimeout(timer); pollTimers.clear(); for (const request of pollRequests.values()) request.abort(); pollRequests.clear(); }
@@ -376,17 +409,26 @@ async function readCatalog(request, force) {
   const search = query;
   if (!force && catalog?.query === search && Date.now() - catalog.at < INDEX_CACHE_MS) return catalog;
   const readPage = start => api(`/api/fanhao/duplicates?${new URLSearchParams({ q: search, offset: String(start), limit: String(INDEX_BATCH_SIZE), ...(force && start === 0 ? { refresh: "1" } : {}) })}`, { signal: request.signal });
-  const first = await readPage(0), pages = [first];
-  const count = Math.max(0, Number(first.total) || 0);
+  const invalidCatalog = () => new Error("候选索引已变化，请重新读取候选。");
+  const first = await readPage(0), count = first?.total, revision = first?.catalogRevision;
+  if (!Number.isSafeInteger(count) || count < 0) throw invalidCatalog();
+  const unique = new Map();
+  const addPage = (page, start) => {
+    if (!page || page.offset !== start || page.total !== count || page.catalogRevision !== revision
+      || !Array.isArray(page.groups) || page.groups.length !== Math.min(INDEX_BATCH_SIZE, count - start)) throw invalidCatalog();
+    for (const group of page.groups) {
+      const id = String(group?.id ?? "");
+      if (!id || unique.has(id)) throw invalidCatalog();
+      unique.set(id, { ...group, id, files: group.files || [] });
+    }
+  };
+  addPage(first, 0);
   // Load only indexed metadata, in bounded batches, so browser-local review
   // choices can be sorted across the entire result before UI pagination.
   for (let start = INDEX_BATCH_SIZE; start < count; start += INDEX_BATCH_SIZE * 4) {
     const offsets = Array.from({ length: 4 }, (_, index) => start + index * INDEX_BATCH_SIZE).filter(value => value < count);
-    pages.push(...await Promise.all(offsets.map(readPage)));
-  }
-  const unique = new Map();
-  for (const page of pages) for (const group of page.groups || []) {
-    const id = String(group.id); if (!unique.has(id)) unique.set(id, { ...group, id, files: group.files || [] });
+    const pages = await Promise.all(offsets.map(readPage));
+    pages.forEach((page, index) => addPage(page, offsets[index]));
   }
   return { query: search, at: Date.now(), summary: first.summary, groups: [...unique.values()] };
 }
@@ -421,7 +463,7 @@ function renderPage() {
   $("status").classList.toggle("empty", !groups.size);
   $("resultCount").textContent = `共 ${count(total)} 组${reviewFilter !== "all" ? ` · 搜索匹配 ${count(catalog.groups.length)} 组` : ""}${groups.size && !reviewCursor ? ` · 当前 ${count(offset + 1)}–${count(offset + groups.size)} 组` : ""}`;
   updatePaging();
-  for (const id of groups.keys()) { const job = jobs.get(id); if (isRunning(job)) schedulePoll(id, job.id, view); else if (!job && typeof savedJobs[id] === "string") pollJob(id, savedJobs[id], view); }
+  for (const id of groups.keys()) { const job = jobs.get(id), savedId = savedJobId(id); if (isRunning(job)) schedulePoll(id, job.id, view); else if (!job && savedId) pollJob(id, savedId, view); }
 }
 function syncBrowseAddress() {
   const url = new URL(location.href);
@@ -440,7 +482,7 @@ function revealReviewGroup() {
   $("groups").querySelector("h2")?.focus({ preventScroll: true });
 }
 function toggleReview() {
-  if (loading || !reviewCursor && !total) return;
+  if (loading || !total) return;
   if (reviewCursor) {
     const groupId = reviewCursor.groupId;
     reviewCursor = null;
@@ -500,6 +542,8 @@ async function load({ force = false } = {}) {
     catalog = result; migrateLegacyKeeps(result.groups); renderSummary(result.summary); renderPage();
   } catch (error) {
     if (request.signal.aborted || version !== view || !active) return;
+    if (catalog?.query === query) catalog = null;
+    orderedGroups = [];
     total = 0; hasMore = false; $("status").textContent = error.message || "候选读取失败，请重试。"; $("status").classList.add("error"); $("retry").hidden = false; $("resultCount").textContent = "候选读取失败";
   } finally { if (version === view) { loading = false; $("refresh").disabled = false; $("search").disabled = false; updatePaging(); } }
 }
@@ -507,10 +551,10 @@ function updatePaging() {
   $("reviewFilter").disabled = loading;
   $("groupSort").disabled = loading;
   $("listPaging").hidden = Boolean(reviewCursor);
-  $("previous").disabled = loading || offset === 0;
+  $("previous").disabled = loading || !total || offset === 0;
   $("next").disabled = loading || !hasMore;
   $("pageLabel").textContent = total ? `第 ${Math.floor(offset / PAGE_SIZE) + 1} / ${Math.max(1, Math.ceil(total / PAGE_SIZE))} 页` : "";
-  $("reviewToggle").disabled = loading || !reviewCursor && !total;
+  $("reviewToggle").disabled = loading || !total;
   $("openReviewExport").disabled = loading || !total || !$("retry").hidden;
   $("reviewToggle").setAttribute("aria-pressed", String(Boolean(reviewCursor)));
   $("reviewNavigation").hidden = !reviewCursor || !total || loading;
@@ -552,15 +596,20 @@ document.addEventListener("keydown", (event) => {
 $("refresh").addEventListener("click", () => load({ force: true })); $("retry").addEventListener("click", () => load({ force: true }));
 $("cleanup").addEventListener("click", async () => {
   if ($("cleanup").disabled || loading) return;
+  const cleanupQuery = query, cleanupView = view, status = $("cleanupStatus");
+  status.textContent = "";
+  status.classList.remove("error");
   $("cleanup").disabled = true; $("cleanup").textContent = "正在检查并清理…";
   try {
-    const result = await api("/api/fanhao/duplicates/cleanup", { method: "POST", body: { q: query } });
-    await load({ force: true });
-    $("status").textContent = `已清理 ${count(result.removedFileIds.length)} 条失效文件索引、${count(result.removedLocalWorkIds.length)} 条目录索引。作品资料、收藏和观看记录保留。${result.uncertainFiles ? ` ${count(result.uncertainFiles)} 份文件状态无法确认，已保留。` : ""}${result.warnings?.length ? ` ${result.warnings.map(warning => warning.error).join(" ")}` : ""}`;
-  } catch (error) { $("status").textContent = error.message || "索引清理失败，请重试。"; $("status").classList.add("error"); }
+    const result = await api("/api/fanhao/duplicates/cleanup", { method: "POST", body: { q: cleanupQuery } });
+    const scope = cleanupQuery ? `搜索「${cleanupQuery}」的候选中，` : "全部候选中，";
+    status.textContent = `${scope}已清理 ${count(result.removedFileIds.length)} 条失效文件索引、${count(result.removedLocalWorkIds.length)} 条目录索引。作品资料、收藏和观看记录保留。${result.uncertainFiles ? ` ${count(result.uncertainFiles)} 份文件状态无法确认，已保留。` : ""}${result.warnings?.length ? ` ${result.warnings.map(warning => warning.error).join(" ")}` : ""}`;
+    if (catalog) catalog.at = -Infinity;
+    if (active && cleanupView === view) await load({ force: true });
+  } catch (error) { status.textContent = error.message || "索引清理失败，请重试。"; status.classList.add("error"); }
   finally { $("cleanup").disabled = false; $("cleanup").textContent = "清理失效索引"; }
 });
-$("previous").addEventListener("click", () => { if (loading || offset <= 0) return; offset = Math.max(0, offset - PAGE_SIZE); renderPage(); });
+$("previous").addEventListener("click", () => { if (loading || !total || offset <= 0) return; offset = Math.max(0, offset - PAGE_SIZE); renderPage(); });
 $("next").addEventListener("click", () => { if (loading || !hasMore) return; offset += PAGE_SIZE; renderPage(); });
 window.addEventListener("pagehide", () => { active = false; listRequest?.abort(); stopPolling(); if ($("reviewExport").open) $("reviewExport").close(); });
 window.addEventListener("pageshow", (event) => { if (event.persisted) { active = true; load(); } });

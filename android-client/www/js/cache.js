@@ -1,4 +1,4 @@
-import { CLIENT_VERSION } from "./config.js?v=assets-840c3df8b9e4";
+import { CLIENT_VERSION } from "./config.js?v=assets-7b1ec4efd8a5";
 import { accountPayloadOwner, captureAccountOwner, confirmAccountOwner, isAccountOwnerCurrent, prepareAccountOwner, rememberAccountPayload } from "./account-owner.js";
 
 const DB_NAME = "fanhao-android-cache";
@@ -104,7 +104,9 @@ export async function readCachedImage(url, options = {}) {
   const db = await openCacheDb();
   const entry = await requestToPromise(db.transaction(IMAGE_STORE, "readonly").objectStore(IMAGE_STORE).get(imageCacheKey(url)));
   if (!isCachedImageFenceCurrent(fence) || !entry || !entry.blob) return null;
-  touchCachedImage(entry, options, fence).catch(() => {});
+  if (imageTouchDue(entry, normalizeBaseUrl(options.baseUrl), options.touchIntervalMs)) {
+    touchCachedImage(entry, options, fence).catch(() => {});
+  }
   return entry;
 }
 
@@ -449,15 +451,23 @@ async function trimResponseCache() {
   await trimCacheStore(db, RESPONSE_STORE, RESPONSE_CACHE_MAX_ENTRIES, RESPONSE_CACHE_MAX_BYTES, responseEntryBytes);
 }
 
+function imageTouchDue(entry, baseUrl, intervalMs) {
+  if (!intervalMs || !entry.baseUrl || (baseUrl && entry.baseUrl !== baseUrl)) return true;
+  const ageMs = Date.now() - Date.parse(entry.accessedAt);
+  return !(ageMs >= 0 && ageMs < intervalMs);
+}
+
 async function touchCachedImage(entry, options, fence) {
   if (!entry?.key) return;
   const db = await openCacheDb();
   if (!isCachedImageFenceCurrent(fence)) return;
+  const baseUrl = normalizeBaseUrl(options.baseUrl);
   await runCacheTransaction(db, IMAGE_STORE, "readwrite", async (store) => {
     const current = await requestToPromise(store.get(entry.key));
     if (!current || !isCachedImageFenceCurrent(fence)) return;
+    if (!imageTouchDue(current, baseUrl, options.touchIntervalMs)) return;
     await requestToPromise(store.put({ ...current,
-      baseUrl: normalizeBaseUrl(options.baseUrl) || current.baseUrl || imageBaseUrl(current.url || current.key),
+      baseUrl: baseUrl || current.baseUrl || imageBaseUrl(current.url || current.key),
       accessedAt: new Date().toISOString()
     }));
   });

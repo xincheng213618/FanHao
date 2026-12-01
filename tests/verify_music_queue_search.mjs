@@ -23,10 +23,17 @@ if (!caseOption) {
     },
     {
       name: "full queue operation index",
-      marker: "for (const { track, index } of matches.slice(0, limit)) list.append(createQueueRow(track, index, list));",
-      replacement: "for (const [index, { track }] of matches.slice(0, limit).entries()) list.append(createQueueRow(track, index, list));",
+      marker: "for (const { track, index } of page) list.append(createQueueRow(track, index, list));",
+      replacement: "for (const [index, { track }] of page.entries()) list.append(createQueueRow(track, index, list));",
       casePattern: "queue search: filtered move",
       failure: /the first filtered match is movable when it is not first in the complete queue/
+    },
+    {
+      name: "stable queue search rows",
+      marker: "if (reuseSearchPage && query && updateQueueSearchPage(view, queue, matches, limit)) return;",
+      replacement: "// Negative control: rebuild the whole matching page on every query change.",
+      casePattern: "queue search: matching results stay paged",
+      failure: /typing a refined query with the same first page must retain matching song rows in order/
     },
     {
       name: "live search ancestry during metadata update",
@@ -49,5 +56,5 @@ if (!caseOption) {
     }), { name: "AssertionError", message: negative.failure });
     console.log(`PASS negative control detects missing ${negative.name}`);
   }
-  console.log(`Music queue search passed (${negativeOnly ? 0 : 7} private Chromium families + 4 independent behavior negative controls; controlled Audio, synthetic API and composition)`);
+  console.log(`Music queue search passed (${negativeOnly ? 0 : 7} private Chromium families + 5 independent behavior negative controls; controlled Audio, synthetic API and composition)`);
 }

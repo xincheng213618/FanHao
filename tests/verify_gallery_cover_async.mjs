@@ -3,10 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
+import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
+import { createImageLibraryIndexService } from "../src/modules/content-index/server/image-library-index-service.js";
+import { createImageLibraryService } from "../src/modules/content-index/server/image-library-service.js";
+import { createPhotoLibraryStore } from "../src/modules/content-index/server/photo-library-store.js";
 import { createGalleryMediaService } from "../src/modules/media/server/gallery-media-service.js";
 import { createMediaRuntime } from "../src/modules/media/server/runtime.js";
 import { createFileServer } from "../src/platform/server/file-server.js";
@@ -22,10 +27,163 @@ const onUnhandled = (error) => unhandled.push(error);
 process.on("unhandledRejection", onUnhandled);
 try {
   await directRangeRoute();
+  await detailRouteWhileStatPending();
+  await publishedMediaDetailLookup();
   await realRoutes(); await queueLifecycle(); await identities(); await failures();
   await immediate(); assert.deepEqual(unhandled, []);
   console.log("gallery-cover-async: ok (route/health, async probe/frame, seek/scale/q, coalescing, bounds, warm/error cache, source/cache/DB identity, disconnect, timeout/overflow/JPEG, held-close stop and stale start)");
 } finally { process.off("unhandledRejection", onUnhandled); }
+
+async function publishedMediaDetailLookup() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-gallery-detail-"));
+  const dbPath = path.join(root, "gallery.sqlite");
+  const owner = createImageGalleryDbService({ dbPath, ensureDataDir() {} });
+  const db = owner.getDb();
+  const writer = new DatabaseSync(dbPath);
+  const config = { photoSetRoots: [], galleryMediaSources: [], videoExts: [] };
+  const publish = createPhotoLibraryStore({ ...config, getDb: () => writer }).publish;
+  const publicGalleryMediaItem = createImageLibraryService({
+    metadataService: { movieRow: () => null, publicMovie: () => null }
+  }).publicGalleryMediaItem;
+  const mediaItems = Array.from({ length: 2400 }, (_, i) => ({ id: `media-${i}`, type: "media", title: `Video ${i}`, mediaKind: "movie",
+    sourceRoot: root, relativePath: `video-${i}.mp4`, size: i + 4, updatedAt: "", extra: "x".repeat(480) }));
+  const selected = mediaItems.at(-1);
+  const revision = items => publish({ scannedAt: "2026-11-20", mediaRoots: [], mediaItems: items }, { photo: false, media: true });
+  revision(mediaItems);
+  const source = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
+  assert.match(source, /getImageLibraryIndex: imageLibraryIndexService\.getMediaIndex,\s+publishedMediaById: photoLibraryStore\.publishedMediaById,\s+getLinkedVideoById:/u,
+    "the production service receives the native lookup used by the route fixture");
+  let work = null, plan = null, onSnapshot = null, warmed = null, pointPrepares = 0;
+  function pointSnapshot(revision) {
+    const commit = onSnapshot;
+    onSnapshot = null;
+    commit?.();
+    return revision;
+  }
+  db.function("fixture_point_snapshot", pointSnapshot);
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql, ...args) => {
+    if (sql.includes("LEFT JOIN main.gallery_media_library_items item")) {
+      pointPrepares++;
+      const statement = prepare(sql.replace("SELECT s.revision,", "SELECT fixture_point_snapshot(s.revision) AS revision,"), ...args);
+      return { get(...params) {
+        plan ??= prepare("EXPLAIN QUERY PLAN " + sql).all(...params).map(row => row.detail);
+        const result = statement.get(...params);
+        if (work && typeof result?.data_json === "string") {
+          work.pointRows++;
+          work.bytes += Buffer.byteLength(result.data_json);
+        }
+        return result;
+      } };
+    }
+    const statement = prepare(sql, ...args);
+    if (!sql.includes("SELECT data_json FROM gallery_media_library_items ORDER BY position")) return statement;
+    return { all(...params) {
+      const rows = statement.all(...params);
+      if (work) {
+        work.bulkRows += rows.length;
+        work.bytes += rows.reduce((sum, row) => sum + Buffer.byteLength(row.data_json), 0);
+      }
+      return rows;
+    } };
+  };
+  function service(withPointLookup) {
+    const store = createPhotoLibraryStore({ ...config, getDb: () => db });
+    const index = createImageLibraryIndexService({ ...config, photoLibraryStore: store });
+    const gallery = createGalleryMediaService({
+      getImageLibraryIndex: index.getMediaIndex,
+      ...(withPointLookup ? { publishedMediaById: store.publishedMediaById } : {}),
+      getLinkedVideoById: id => ["linked", selected.id].includes(id) ? { ...selected, id, title: "Linked" } : null,
+      publicGalleryMediaItem, safeChildPath, normalizeExt: path.extname,
+      playbackProgressService: { getVideoProgress: () => ({ position: 16, duration: 88 }) },
+      async statFile() { return { isFile: () => true, size: 24, mtimeMs: 1760000000000 }; },
+      safeStat: () => assert.fail("detail uses async stat")
+    });
+    return { index, gallery };
+  }
+  const notFound = res => { res.writeHead(404); res.end(); };
+  const server = http.createServer(async (req, res) => {
+    const target = req.headers["fixture-mode"];
+    const entry = target === "warm" ? warmed : service(target !== "former");
+    const runtime = createMediaRuntime({ galleryMediaService: entry.gallery, notFound,
+      sendJson(_res, status, body) { res.writeHead(status); res.end(JSON.stringify(body)); } });
+    try { await runtime.routeApi(req, res, new URL(req.url, "http://fixture")); }
+    catch (error) { res.writeHead(500); res.end(JSON.stringify({ name: error.name, message: error.message })); }
+    finally { if (entry !== warmed) await runtime.stop(); }
+  });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  async function read(mode, id = selected.id) {
+    work = { bulkRows: 0, pointRows: 0, bytes: 0 };
+    const result = await fetch(`http://127.0.0.1:${server.address().port}/api/gallery-media/${encodeURIComponent(id)}`,
+      { headers: { "Fixture-Mode": mode } });
+    const body = await result.text();
+    return { status: result.status, body, ...work };
+  }
+  async function pair(id, status) {
+    const before = await read("former", id), after = await read("current", id);
+    assert.deepEqual([after.status, after.body], [before.status, before.body], id);
+    assert.equal(after.status, status);
+    return { before, after };
+  }
+  try {
+    const { before, after } = await pair(selected.id, 200);
+    assert.deepEqual([before.bulkRows, after.bulkRows, after.pointRows], [2400, 0, 1]);
+    assert.ok(before.bytes > after.bytes * 1000);
+    assert.ok(plan.some(step => /^SEARCH s USING INTEGER PRIMARY KEY /u.test(step)));
+    assert.ok(plan.some(step => /^SEARCH item USING INDEX .+ \(id=\?\) LEFT-JOIN$/u.test(step)));
+    assert.equal((await pair("not present", 404)).after.bulkRows, 2400);
+    assert.equal(JSON.parse((await pair("linked", 200)).after.body).item.title, "Linked");
+
+    warmed = service(true);
+    const loaded = warmed.index.getMediaIndex().mediaItems.at(-1);
+    assert.equal(warmed.gallery.byId(selected.id), loaded, "an already loaded snapshot keeps the existing object identity");
+    const warm = await read("warm");
+    assert.deepEqual([warm.body, warm.bulkRows, warm.pointRows, warm.bytes], [before.body, 0, 0, 0]);
+
+    const preparedBeforeReopen = pointPrepares;
+    db.close();
+    db.open();
+    db.function("fixture_point_snapshot", pointSnapshot);
+    assert.equal((await read("warm")).body, before.body, "a finalized statement falls through on the reopened connection");
+    assert.equal((await read("warm")).body, before.body);
+    assert.equal(pointPrepares, preparedBeforeReopen + 1, "the following read prepares a fresh point statement");
+
+    onSnapshot = () => revision([...mediaItems.slice(0, -1), { ...selected, title: "Replacement" }]);
+    const interleaved = await read("current");
+    assert.equal(interleaved.body, before.body, "snapshot and item belong to the same statement despite a WAL commit");
+    assert.equal(JSON.parse((await pair(selected.id, 200)).after.body).item.title, "Replacement");
+    assert.equal(JSON.parse((await read("warm")).body).item.title, "Replacement");
+
+    writer.prepare("UPDATE gallery_media_library_items SET id=? WHERE id=?").run("physical-alias", selected.id);
+    assert.equal((await pair(selected.id, 200)).after.bulkRows, 2400);
+    assert.equal((await pair("physical-alias", 404)).after.bulkRows, 2400);
+    revision(mediaItems);
+    db.exec(`CREATE TEMP VIEW gallery_media_library_items AS
+      SELECT id, position, media_kind, json_set(data_json,'$.title','Temporary projection') AS data_json
+      FROM main.gallery_media_library_items`);
+    try {
+      const shadow = (await pair(selected.id, 200)).after;
+      assert.equal(shadow.bulkRows, 2400);
+      assert.equal(JSON.parse(shadow.body).item.title, "Temporary projection");
+    } finally { db.exec("DROP VIEW temp.gallery_media_library_items"); }
+
+    const replaceJson = writer.prepare("UPDATE gallery_media_library_items SET data_json=? WHERE id=?");
+    replaceJson.run("malformed", selected.id);
+    assert.equal((await pair(selected.id, 500)).after.bulkRows, 0, "selected malformed data still throws its parse error");
+    revision(mediaItems);
+    replaceJson.run("malformed", mediaItems[0].id);
+    assert.equal((await read("former")).status, 500);
+    assert.equal((await read("current")).status, 200, "a valid requested item does not parse unrelated damaged rows");
+    console.log(`gallery-published-detail: 2400 -> 1 SQLite rows, ${before.bytes} -> ${after.bytes} bytes, exact detail, fallback and WAL snapshot passed`);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await warmed?.gallery.stop();
+    writer.close();
+    owner.close();
+    removeVerifiedTempDir(root);
+  }
+}
 
 function database() {
   const native = new DatabaseSync(":memory:");
@@ -142,6 +300,94 @@ async function directRangeRoute() {
     removeVerifiedTempDir(sourceRoot);
   }
 }
+async function detailRouteWhileStatPending() {
+  let statGate = deferred(), entered = deferred();
+  const allRequested = deferred();
+  const accounts = new AsyncLocalStorage();
+  const item = { id: "fixture-video", title: "Fixture", sourceRoot: path.resolve("detail-fixture"), relativePath: "video.mp4",
+    size: 10, updatedAt: "2026-01-01T00:00:00.000Z" };
+  const index = { mediaItems: [item] };
+  let statReads = 0, detailRequests = 0;
+  const galleryMediaService = createGalleryMediaService({
+    getImageLibraryIndex: () => index, safeChildPath, normalizeExt: path.extname,
+    publicGalleryMediaItem: value => value,
+    playbackProgressService: { getVideoProgress: () => ({ position: accounts.getStore() === "other" ? 9 : 5 }) },
+    safeStat: () => assert.fail("gallery detail must not stat synchronously"),
+    async statFile(filePath) {
+      assert.equal(filePath, path.join(item.sourceRoot, item.relativePath));
+      statReads += 1;
+      entered.resolve();
+      return statGate.promise;
+    }
+  });
+  const notFound = res => { res.writeHead(404); res.end(); };
+  const runtime = createMediaRuntime({ galleryMediaService, notFound,
+    sendJson(res, status, value) { res.writeHead(status); res.end(JSON.stringify(value)); } });
+  const server = http.createServer((req, res) => accounts.run(req.headers["fixture-account"], async () => {
+    if (req.url === "/health") { res.end("healthy"); return; }
+    if (req.url === `/api/gallery-media/${item.id}` && ++detailRequests === 3) allRequested.resolve();
+    try { if (!await runtime.routeApi(req, res, new URL(req.url, "http://fixture"))) notFound(res); }
+    catch (error) { if (!res.destroyed) { res.writeHead(error.statusCode || 500); res.end(error.message); } }
+  }));
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const url = `${base}/api/gallery-media/${item.id}`;
+    const pending = fetch(url);
+    await Promise.race([entered.promise, pending.then(res => assert.fail(`detail reached HTTP ${res.status} before async stat`))]);
+    const controller = new AbortController();
+    const duplicate = fetch(url, { signal: controller.signal });
+    const other = fetch(url, { headers: { "fixture-account": "other" } });
+    await allRequested.promise;
+    const started = performance.now();
+    const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) });
+    assert.equal(await health.text(), "healthy");
+    console.log(`gallery detail async: health=${Math.round(performance.now() - started)}ms during pending source stat`);
+    assert.equal((await fetch(`${base}/api/gallery-media/unknown`)).status, 404);
+    controller.abort();
+    await assert.rejects(duplicate, { name: "AbortError" });
+    const mtimeMs = Date.parse("2026-11-01T00:00:00Z");
+    statGate.resolve({ size: 24, mtimeMs, isFile: () => true });
+    const res = await pending;
+    assert.equal(res.status, 200);
+    const { item: detail } = await res.json();
+    assert.equal(statReads, 1);
+    assert.equal(detail.exists, true);
+    assert.equal(detail.size, 24);
+    assert.equal(detail.updatedAt, new Date(mtimeMs).toISOString());
+    assert.equal(detail.progress.position, 5);
+    assert.equal((await (await other).json()).item.progress.position, 9, "concurrent detail callers must keep personal progress separate");
+
+    statGate = deferred(); entered = deferred();
+    const missing = fetch(url);
+    await entered.promise;
+    statGate.resolve(null);
+    const { item: stale } = await (await missing).json();
+    assert.equal(stale.exists, false);
+    assert.equal(stale.size, item.size);
+    assert.equal(stale.updatedAt, item.updatedAt);
+
+    statGate = deferred(); entered = deferred();
+    const held = fetch(url);
+    await entered.promise;
+    let drained = false;
+    const stop = runtime.stop().then(() => { drained = true; });
+    await immediate();
+    assert.equal(drained, false, "shutdown must wait for physical stat completion");
+    assert.equal((await fetch(url)).status, 503, "shutdown must not admit another stat");
+    statGate.resolve({ size: 24, mtimeMs, isFile: () => true });
+    assert.equal((await held).status, 503);
+    await stop;
+    await runtime.start();
+    assert.equal((await fetch(url)).status, 200, "restart resumes detail reads");
+  } finally {
+    statGate.resolve(null);
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await runtime.stop();
+  }
+}
+
 async function realRoutes() {
   const owned = children({ frameDelay: 300 }); const env = environment({ spawnFn: owned.spawnFn });
   const server = http.createServer(async (req, res) => {

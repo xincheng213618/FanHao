@@ -34,7 +34,7 @@ export function createToolViews(context) {
     const title = document.createElement("strong");
     title.textContent = "电脑控制";
     const meta = document.createElement("span");
-    meta.textContent = "仅本机或局域网";
+    meta.textContent = "管理员功能";
     head.append(title, meta);
 
     const list = document.createElement("div");
@@ -52,7 +52,7 @@ export function createToolViews(context) {
     view.section.hidden = true;
     view.list.replaceChildren();
     try {
-      // This uncached GET uses the same server-side network/admin gate as POST.
+      // This uncached GET uses the same administrator check as POST.
       const status = await getComputerControlStatus(view.sourceUrl);
       if (!isComputerControlViewActive(view, request) || status?.ok !== true
         || !Array.isArray(status.actions) || !status.actions.some(action => action?.id === "sleep")) return;
@@ -91,7 +91,7 @@ export function createToolViews(context) {
       }
     } catch (error) {
       if (isComputerControlViewActive(view, request)) {
-        detail.textContent = `休眠失败：${error?.message || "请确认手机与电脑在同一局域网"}`;
+        detail.textContent = `休眠失败：${error?.message || "请检查服务器连接"}`;
       }
     } finally {
       setComputerControlBusy(false);

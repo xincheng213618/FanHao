@@ -1,24 +1,48 @@
-import { putJson } from "../../../../js/api.js?v=assets-840c3df8b9e4";
-import { captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../../../js/cache.js?v=assets-840c3df8b9e4";
+import { fetchJson } from "../../../../js/api.js?v=assets-7b1ec4efd8a5";
+import { captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
 import { createDetailSectionTitle } from "../../../../js/detail-ui.js";
 import { formatNumber } from "../../../../js/format.js";
 import { absoluteUrl } from "../../../../js/image.js";
+import { updateCachedWorkDetail } from "./detail-cache.js";
+
+const COVER_FIELDS = ["coverId", "manualCoverId", "autoCoverId", "cachedCover", "remoteCoverUrl", "canGenerateCover"];
 
 export function createWorkPreviewMedia(deps) {
-  const { detailErrorMessage, getActiveUrl, mediaViewer, renderMessage, renderWorkDetail } = deps;
+  const { detailErrorMessage, getActiveUrl, mediaViewer, renderMessage, refreshDetail } = deps;
+  const currentBaseUrl = () => String(getActiveUrl() || "").replace(/\/+$/u, "");
+  const coverOwners = new WeakMap();
 
-  function render(work) {
+  function coverOwner(isActive, workId, baseUrl) {
+    const previous = coverOwners.get(isActive);
+    if (previous?.workId === workId && previous.baseUrl === baseUrl && isAccountOwnerCurrent(previous.accountScope)) return previous;
+    const owner = { isActive, workId, baseUrl, accountScope: captureAccountOwner(baseUrl), mount: null, pending: null };
+    coverOwners.set(isActive, owner);
+    return owner;
+  }
+
+  function ownsCurrentPreview(owner) {
+    return owner.mount?.section.isConnected && coverOwners.get(owner.isActive) === owner && owner.isActive()
+      && currentBaseUrl() === owner.baseUrl && isAccountOwnerCurrent(owner.accountScope);
+  }
+
+  function render(work, { isActive = () => true } = {}) {
     const info = work.infoMetadata || work.infoSummary || {};
-    const activeUrl = getActiveUrl();
+    const activeUrl = currentBaseUrl();
+    const owner = coverOwner(isActive, String(work.id || ""), activeUrl);
     const images = uniqueItems([
       ...localItems(work).map((item) => ({ ...item, url: absoluteUrl(activeUrl, item.url) })),
       ...remoteItems(info.previewImages || [])
     ]).slice(0, 12);
     const videoUrl = cleanRemoteUrl(info.previewVideoUrl);
-    if (!images.length && !videoUrl) return null;
+    if (!images.length && !videoUrl) {
+      owner.mount = null;
+      return null;
+    }
 
     const section = document.createElement("div");
     section.className = "detail-block work-preview-media-block";
+    const mount = { section, work, controls: [] };
+    owner.mount = mount;
     const titleRow = document.createElement("div");
     titleRow.className = "work-preview-title-row";
     titleRow.append(createDetailSectionTitle("预览媒体", images.length ? `${formatNumber(images.length)} 张` : ""));
@@ -27,7 +51,7 @@ export function createWorkPreviewMedia(deps) {
       reset.type = "button";
       reset.className = "work-preview-cover-reset";
       reset.textContent = "恢复默认封面";
-      reset.addEventListener("click", () => setCover(work, "", reset));
+      bindCoverControl(owner, mount, reset, "");
       titleRow.append(reset);
     }
     section.append(titleRow);
@@ -35,7 +59,7 @@ export function createWorkPreviewMedia(deps) {
     if (images.length) {
       const strip = document.createElement("div");
       strip.className = "work-preview-strip";
-      for (const item of images) strip.append(createImageFrame(work, item));
+      for (const item of images) strip.append(createImageFrame(work, item, owner, mount));
       section.append(strip);
     }
     if (videoUrl) {
@@ -49,10 +73,11 @@ export function createWorkPreviewMedia(deps) {
       actions.append(button);
       section.append(actions);
     }
+    syncCoverControls(owner);
     return section;
   }
 
-  function createImageFrame(work, item) {
+  function createImageFrame(work, item, owner, mount) {
     const frame = document.createElement("div");
     frame.className = `work-preview-item${item.imageId && item.imageId === work.manualCoverId ? " selected" : ""}`;
     const button = document.createElement("button");
@@ -79,41 +104,53 @@ export function createWorkPreviewMedia(deps) {
         coverButton.disabled = true;
       } else {
         coverButton.textContent = "设为封面";
-        coverButton.addEventListener("click", () => setCover(work, item.imageId, coverButton));
+        bindCoverControl(owner, mount, coverButton, item.imageId);
       }
       frame.append(coverButton);
     }
     return frame;
   }
 
-  async function setCover(work, imageId, button) {
-    if (!work?.id) return;
-    const previousText = button?.textContent || "";
-    if (button) {
-      button.disabled = true;
-      button.textContent = imageId ? "设置中" : "恢复中";
-    }
-    try {
-      const data = await putJson(getActiveUrl(), `/api/works/${encodeURIComponent(work.id)}/cover`, { imageId });
-      if (data.work) Object.assign(work, data.work);
-      await updateCache(work).catch(() => null);
-      renderMessage(imageId ? "封面已更新。" : "已恢复默认封面。", "quiet", false);
-      renderWorkDetail(work.id);
-    } catch (error) {
-      if (button) {
-        button.disabled = false;
-        button.textContent = previousText;
-      }
-      renderMessage(detailErrorMessage(error, "封面设置失败，请稍后重试"), "error", false);
+  function bindCoverControl(owner, mount, button, imageId) {
+    mount.controls.push({ button, imageId, label: button.textContent });
+    button.addEventListener("click", () => setCover(owner, mount, imageId));
+  }
+
+  function syncCoverControls(owner) {
+    for (const { button, imageId, label } of owner.mount.controls) {
+      button.disabled = owner.pending !== null;
+      button.textContent = owner.pending === imageId ? (imageId ? "设置中" : "恢复中") : label;
     }
   }
 
-  async function updateCache(work) {
-    const activeUrl = getActiveUrl();
-    const path = `/api/works/${encodeURIComponent(work.id)}`;
-    const fence = captureCachedJsonFence(activeUrl);
-    const cached = await readCachedJson(activeUrl, path).catch(() => null);
-    return writeCachedJson(activeUrl, path, { ...(cached?.payload || {}), work }, { fence });
+  async function setCover(owner, mount, imageId) {
+    const { baseUrl, accountScope, workId } = owner;
+    if (!workId || owner.pending !== null || owner.mount !== mount || !ownsCurrentPreview(owner)) return;
+    owner.pending = imageId;
+    syncCoverControls(owner);
+    try {
+      const data = await fetchJson(baseUrl, `/api/works/${encodeURIComponent(workId)}/cover`, {
+        method: "PUT", body: { imageId }, timeoutMs: 0, accountScope
+      });
+      if (!ownsCurrentPreview(owner)) return;
+      const patch = {};
+      for (const field of COVER_FIELDS) {
+        if (Object.hasOwn(data.work || {}, field)) patch[field] = data.work[field];
+      }
+      const currentMount = owner.mount;
+      await updateCachedWorkDetail({ ...currentMount.work, ...patch }, baseUrl, accountScope, {
+        isCurrent: () => owner.mount === currentMount && ownsCurrentPreview(owner), signal: owner.isActive.signal
+      }).catch(() => null);
+      if (!ownsCurrentPreview(owner)) return;
+      Object.assign(owner.mount.work, patch);
+      renderMessage(imageId ? "封面已更新。" : "已恢复默认封面。", "quiet", false);
+      refreshDetail();
+    } catch (error) {
+      if (ownsCurrentPreview(owner)) renderMessage(detailErrorMessage(error, "封面设置失败，请稍后重试"), "error", false);
+    } finally {
+      owner.pending = null;
+      if (ownsCurrentPreview(owner)) syncCoverControls(owner);
+    }
   }
 
   return { render };

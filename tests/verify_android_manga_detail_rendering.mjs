@@ -24,7 +24,7 @@ for (const [url, hash] of Object.entries(hashes)) {
 assert.ok(process.argv.slice(2).every(value => ["--legacy-dom-reuse", "--legacy-auto-retry"].includes(value) || value.startsWith("--case=")));
 const negative = process.argv.includes("--legacy-dom-reuse"), pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
 if (negative) {
-  const marker = "  function appendMountedMangaDetail(owner, comic, signature, visible) {";
+  const marker = "  function appendMountedMangaDetail(owner, comic, signature, visible, readingProgress) {";
   assert.equal(candidate["/platform/content-index/channel-views.js"].split(marker).length, 2);
   candidate["/platform/content-index/channel-views.js"] = candidate["/platform/content-index/channel-views.js"].replace(marker, `${marker}\n    return false; // Only disable equivalent-snapshot DOM reuse.`);
 }
@@ -46,11 +46,16 @@ function startup() {
   localStorage.setItem("fanhao.serverUrl", location.origin);
   localStorage.setItem("fanhao.android.lastView", JSON.stringify({ view: "mangaDetail", params: { id: "comic-a" } }));
   const records = {};
-  for (let i = 0; i < 60; i++) records[i ? `synthetic-${i}` : "comic-a"] = { chapterIndex: 1 + i, chapterTitle: `合成进度 ${i}`, pageIndex: 7, pageTotal: 12, updatedAt: "2026-11-05" };
+  for (let i = 0; i < 60; i++) records[i ? `synthetic-${i}` : "comic-a"] = { chapterIndex: 1 + i, chapterTitle: `合成进度 ${i}`, pageIndex: 7, pageTotal: 12, updatedAt: "2026-11-05", source: location.origin, owner: "guest" };
   localStorage.setItem("fanhao.android.mangaReadingProgress.v1", JSON.stringify(records));
-  window.__mangaAudit = { realm: `${Date.now()}:${Math.random()}`, cards: 0, elements: 0, rows: new WeakMap(), host: null, effects: [], comic: null, readers: [] };
+  window.__mangaAudit = { realm: `${Date.now()}:${Math.random()}`, cards: 0, elements: 0, progressReads: 0, rows: new WeakMap(), host: null, effects: [], comic: null, readers: [] };
   const create = document.createElement;
   document.createElement = function (...args) { __mangaAudit.elements++; return create.apply(this, args); };
+  const getItem = Storage.prototype.getItem;
+  Storage.prototype.getItem = function (key) {
+    if (this === localStorage && String(key).startsWith("fanhao.android.mangaReadingProgress.")) __mangaAudit.progressReads++;
+    return getItem.call(this, key);
+  };
   const fetch = window.fetch.bind(window);
   window.fetch = (input, options = {}) => fetch(input, __mangaAudit.ignoreAbort ? { ...options, signal: undefined } : options);
 }
@@ -60,7 +65,7 @@ function instrument(source, url) {
     assert.equal(source.split(marker).length, 2);
     return source.replace(marker, "function createAndroidModuleHost() {\n  window.__mangaAudit.updateServer = updateServer;\n  return window.__mangaAudit.host = Object.freeze({");
   }
-  const create = /  function createMangaChapterButton\(comic, chapter = \{\}(?:, owner = null)?\) \{/g;
+  const create = /  function createMangaChapterButton\(comic, chapter = \{\}(?:, owner = null(?:, readingProgress = null)?)?\) \{/g;
   assert.equal([...source.matchAll(create)].length, 1);
   source = source.replace(create, value => `${value}\n    window.__mangaAudit.cards++;`);
   const card = '    card.className = "manga-chapter-card";'; assert.equal(source.split(card).length, 2);
@@ -168,9 +173,10 @@ async function scale(oldSurface, nextSurface, count, pages) {
       compare(await snapshot(next.page), await snapshot(old.page), `${oldSurface.wan ? "WAN" : "LAN"} complete comic/cards/effects page ${index + 1}`);
     }
     compare(details(next), details(old), "GET order, complete response chapters and bytes stay unchanged");
-    const read = async f => f.page.evaluate(() => ({ cards: __mangaAudit.cards, elements: __mangaAudit.elements }));
+    const read = async f => f.page.evaluate(() => ({ cards: __mangaAudit.cards, elements: __mangaAudit.elements, progressReads: __mangaAudit.progressReads }));
     const oldStats = await read(old), nextStats = await read(next);
-    console.log(`Manga detail ${count}/${pages} ${oldSurface.wan ? "WAN" : "LAN"}: cards ${oldStats.cards} -> ${nextStats.cards}; elements ${oldStats.elements} -> ${nextStats.elements}; GET ${details(next).length}`);
+    console.log(`Manga detail ${count}/${pages} ${oldSurface.wan ? "WAN" : "LAN"}: cards ${oldStats.cards} -> ${nextStats.cards}; elements ${oldStats.elements} -> ${nextStats.elements}; progress storage reads ${oldStats.progressReads} -> ${nextStats.progressReads}; GET ${details(next).length}`);
+    assert.ok(nextStats.progressReads <= pages * 4, "scoped progress reads depend on cached/fresh render count, not visible chapter count");
     return { actual: nextStats.cards, expected: Math.min(count, first + (pages - 1) * step) };
   } finally { await old.context.close(); await next.context.close(); }
 }

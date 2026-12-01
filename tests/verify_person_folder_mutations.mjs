@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createCoreLibraryService } from "../src/modules/fanhao/server/library/core-library-service.js";
 import { createPersonFolderMutationService } from "../src/modules/fanhao/server/people/person-folder-mutation-service.js";
 import { createPersonLibraryService } from "../src/modules/fanhao/server/people/person-library-service.js";
+import { findIntakePersonRelink } from "../src/modules/fanhao/server/workflows/intake-catalog.js";
 import { routeAdminApi } from "../src/modules/system/server/admin/routes.js";
 
 function withinRoot(candidate, root) {
@@ -37,6 +38,8 @@ function createDatabase() {
       id INTEGER PRIMARY KEY,
       local_work_id INTEGER,
       file_path TEXT,
+      file_type TEXT,
+      size INTEGER,
       relative_path TEXT,
       updated_at TEXT
     );
@@ -82,8 +85,9 @@ function seedDatabase(db, fixture) {
   db.prepare("INSERT INTO person_library_locations VALUES(1,1,?,?, '')").run(fixture.source, fixture.source.replaceAll("\\", "/").toLowerCase());
   db.prepare("INSERT INTO work_people VALUES (101, 1, 'actor')").run();
   db.prepare("INSERT INTO local_works VALUES (11, 101, ?, ?, '')").run(workPath, infoPath);
-  db.prepare("INSERT INTO local_files VALUES (21, 11, ?, ?, '')").run(videoPath, path.relative(fixture.root, videoPath));
-  db.prepare("INSERT INTO local_files VALUES (22, 12, ?, ?, '')").run(similarPrefixPath, path.relative(fixture.root, similarPrefixPath));
+  const insertVideo = db.prepare("INSERT INTO local_files (id, local_work_id, file_path, file_type, size, relative_path, updated_at) VALUES (?, ?, ?, 'video', ?, ?, '')");
+  insertVideo.run(21, 11, videoPath, Buffer.byteLength("fixture"), path.relative(fixture.root, videoPath).replaceAll(path.sep, "/"));
+  insertVideo.run(22, 12, similarPrefixPath, null, path.relative(fixture.root, similarPrefixPath));
   db.prepare("INSERT INTO video_probe_cache VALUES ('video-1', ?, '')").run(videoPath);
   db.prepare("INSERT INTO fanhao_images.images VALUES (31, ?, ?, '')").run(
     path.join(workPath, "cover.jpg"),
@@ -220,6 +224,63 @@ function cleanup(fixture) {
     );
     assert.equal(fixture.db.prepare("SELECT folder_path FROM people WHERE id = 1").get().folder_path, fixture.source);
     assert.equal(fixture.db.prepare("SELECT COUNT(*) AS count FROM person_folder_operations").get().count, 0);
+  } finally {
+    cleanup(fixture);
+  }
+}
+
+{
+  const fixture = createFixture("missing-indexed-video", { createSource: false, createTarget: true });
+  try {
+    const targetVideo = path.join(fixture.target, "WORK-001", "video.mp4");
+    fs.unlinkSync(targetVideo);
+    assert.equal(fs.readFileSync(path.join(fixture.target, "WORK-001", "info.txt"), "utf8"), "fixture");
+    assert.throws(
+      () => fixture.service.relinkPersonFolder({ personId: "1", sourcePath: fixture.source, targetPath: fixture.target }),
+      (error) => error?.code === "PERSON_FOLDER_RELINK_INCOMPLETE" && error.message.includes("视频")
+    );
+    fs.writeFileSync(targetVideo, "fix");
+    assert.throws(
+      () => fixture.service.relinkPersonFolder({ personId: "1", sourcePath: fixture.source, targetPath: fixture.target }),
+      (error) => error?.code === "PERSON_FOLDER_RELINK_INCOMPLETE" && error.message.includes("大小")
+    );
+    assertDatabasePaths(fixture, fixture.source);
+    assert.equal(fixture.db.prepare("SELECT COUNT(*) AS count FROM person_folder_operations").get().count, 0);
+    assert.equal(fixture.refreshCount, 0);
+
+    const timestamp = new Date().toISOString();
+    fixture.db.prepare(`INSERT INTO person_folder_operations(
+      operation_id, person_id, mode, source_path, target_path, status, error, created_at, updated_at, completed_at
+    ) VALUES ('recover-relink', '1', 'relink', ?, ?, 'prepared', '', ?, ?, '')`)
+      .run(fixture.source, fixture.target, timestamp, timestamp);
+    assert.deepEqual(fixture.service.recoverPendingOperations(), [], "replay must verify the same videos before rewriting paths");
+    const blocked = fixture.db.prepare("SELECT status,error FROM person_folder_operations").get();
+    assert.equal(blocked.status, "blocked");
+    assert.match(blocked.error, /大小/);
+    assertDatabasePaths(fixture, fixture.source);
+    assert.equal(fixture.refreshCount, 0);
+
+    fs.writeFileSync(targetVideo, "fixture");
+    const [result] = fixture.service.recoverPendingOperations();
+    assert.equal(result.recovered, true);
+    assertDatabasePaths(fixture, fixture.target);
+    assert.equal(fixture.refreshCount, 1);
+  } finally {
+    cleanup(fixture);
+  }
+}
+
+for (const size of [null, 0]) {
+  const fixture = createFixture(`legacy-size-${size}`, { createSource: false, createTarget: true });
+  try {
+    const targetVideo = path.join(fixture.target, "WORK-001", "video.mp4");
+    fixture.db.prepare("UPDATE local_files SET size=? WHERE id=21").run(size);
+    fs.writeFileSync(targetVideo, "");
+    assert.throws(() => fixture.service.relinkPersonFolder({ personId: "1", sourcePath: fixture.source, targetPath: fixture.target }),
+      (error) => error?.code === "PERSON_FOLDER_RELINK_INCOMPLETE");
+    fs.writeFileSync(targetVideo, "legacy complete copy");
+    assert.equal(fixture.service.relinkPersonFolder({ personId: "1", sourcePath: fixture.source, targetPath: fixture.target }).ok, true);
+    assertDatabasePaths(fixture, fixture.target);
   } finally {
     cleanup(fixture);
   }
@@ -422,6 +483,38 @@ function cleanup(fixture) {
 }
 
 {
+  const db = new DatabaseSync(":memory:");
+  const root = path.resolve("synthetic-folder-name-index");
+  const normalize = (value) => String(value || "").toLowerCase().replace(/\s+/g, "");
+  const sourcePathToAbsolute = (value) => value ? path.resolve(root, value) : "";
+  const coreLibrary = createCoreLibraryService({
+    libraryRoots: [root], normalizePersonSearchValue: normalize, pathWithinRoot: withinRoot, sourcePathToAbsolute,
+    uniquePersonNames: (values) => [...new Set(values.filter(Boolean))]
+  });
+  try {
+    db.exec(`CREATE TABLE people(id, name, display_name, folder_path);
+      WITH RECURSIVE numbers(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM numbers WHERE id < 600)
+      INSERT INTO people SELECT id, 'Actor ' || id, 'Triage', NULL FROM numbers;
+      INSERT INTO people VALUES ('10', 'Old alternate name', 'T r i a g e', 'nested/Triage');`);
+    const nativeFind = Array.prototype.find;
+    let comparisons = 0;
+    let folders;
+    Array.prototype.find = function (predicate, thisArg) {
+      if (!Array.isArray(this[0]?.declaredFolderPaths)) return nativeFind.call(this, predicate, thisArg);
+      return nativeFind.call(this, (...args) => { comparisons++; return predicate.call(thisArg, ...args); });
+    };
+    try { folders = coreLibrary.peopleByFolderName(db); }
+    finally { Array.prototype.find = nativeFind; }
+    const shared = folders.get("triage");
+    assert.deepEqual(shared.map(({ id }) => id), Array.from({ length: 600 }, (_, index) => index + 1));
+    assert.deepEqual(shared[9], { id: 10, name: "Actor 10", displayName: "Triage", declaredFolderPaths: [sourcePathToAbsolute("nested/Triage")] });
+    assert.equal(coreLibrary.personFromLocalPath(folders, path.join(root, "Triage", "work")), null, "a shared name is still ambiguous");
+    assert.equal(String(coreLibrary.personFromLocalPath(folders, path.join(root, "nested", "Triage", "work")).id), "10");
+    assert(comparisons <= 500, `building a large shared-name bucket must keep its linear scans bounded, got ${comparisons}`);
+  } finally { db.close(); }
+}
+
+{
   let response = null;
   let mutation = null;
   const handled = await routeAdminApi(
@@ -458,8 +551,25 @@ function cleanup(fixture) {
 {
   const fixture = createFixture("consolidated-location", { createSource: false, createTarget: true });
   try {
+    const video = { path: path.join(fixture.source, "WORK-001", "video.mp4"), size: Buffer.byteLength("fixture"), workId: 101 };
+    const relink = { personId: "1", sourcePath: fixture.source, targetPath: fixture.target };
+    const findRelink = () => findIntakePersonRelink(fixture.db, video, [fixture.root]);
+    assert.equal(findRelink(), null, "an unregistered directory must not be suggested");
     fixture.db.prepare("INSERT INTO person_library_locations VALUES(2,1,?,?, 'target-provenance')")
       .run(fixture.target, fixture.target.replaceAll("\\", "/").toLowerCase());
+    assert.deepEqual(findRelink(), relink);
+    assertDatabasePaths(fixture, fixture.source);
+    const duplicate = path.join(fixture.root, "another-location");
+    fs.mkdirSync(path.join(duplicate, "WORK-001"), { recursive: true });
+    fs.writeFileSync(path.join(duplicate, "WORK-001", "video.mp4"), "fixture");
+    fixture.db.prepare("INSERT INTO person_library_locations VALUES(3,1,?,?, '')")
+      .run(duplicate, duplicate.replaceAll("\\", "/").toLowerCase());
+    assert.equal(findRelink(), null, "two matching bound directories require manual disambiguation");
+    fixture.db.prepare("DELETE FROM person_library_locations WHERE id=3").run();
+    fs.mkdirSync(fixture.source);
+    assert.equal(findRelink(), null, "an existing source may still contain other works");
+    fs.rmdirSync(fixture.source);
+    assert.equal(findIntakePersonRelink(fixture.db, { ...video, size: video.size + 1 }, [fixture.root]), null);
     const result = fixture.service.relinkPersonFolder({ personId: "1", sourcePath: fixture.source, targetPath: fixture.target });
     assert.equal(result.ok, true);
     const locations = fixture.db.prepare("SELECT id,path,updated_at FROM person_library_locations WHERE person_id=1").all();

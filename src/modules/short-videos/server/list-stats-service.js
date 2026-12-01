@@ -1,6 +1,6 @@
 import { normalizeShortVideoStatsFilter } from "./stats-query.js";
 
-export function createShortVideoListStatsService({ store, catalogWorker, ensureCatalogSchema = null, logger = console }) {
+export function createShortVideoListStatsService({ store, catalogWorker, feedCatalogWorker = catalogWorker, ensureCatalogSchema = null, logger = console }) {
   if (!store || typeof store.listVideos !== "function" || typeof store.catalogStamp !== "function") {
     throw new Error("short-video list stats service requires a catalog-aware store");
   }
@@ -15,7 +15,8 @@ export function createShortVideoListStatsService({ store, catalogWorker, ensureC
     if (filter.source === "recommended" || params.get("stats") === "0") {
       try {
         ensureCatalogSchema?.();
-        return await catalogWorker.query(workerListUrl(urlOrOptions), "list", workerOptions);
+        const worker = isDefaultFeed(filter, params) ? feedCatalogWorker : catalogWorker;
+        return await worker.query(workerListUrl(urlOrOptions), "list", workerOptions);
       } catch (error) {
         if (error?.name === "AbortError") throw error;
         const admissionError = shortVideoCatalogAdmissionError(error);
@@ -59,6 +60,14 @@ export function createShortVideoListStatsService({ store, catalogWorker, ensureC
   }
 
   return { list };
+}
+
+function isDefaultFeed(filter, params) {
+  if (params.get("facets") === "1" || filter.q || filter.topic || filter.sound || filter.author
+    || filter.media !== "all" || filter.quality !== "all" || filter.deleted !== "all" || filter.includePending) return false;
+  const sort = params.get("sort") || "published";
+  if (filter.source === "history") return sort === "watched";
+  return (filter.source === "all" || filter.source === "liked") && sort === "published";
 }
 
 const CATALOG_ADMISSION_MESSAGES = {

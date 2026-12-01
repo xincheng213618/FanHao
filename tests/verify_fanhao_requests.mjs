@@ -14,6 +14,13 @@ import { normalizeFanhaoSearchSort } from "../public/js/router.js";
 // Execute production request/page services and the current shell functions.
 // DOM and HTTP completion order are doubled; no browser, service or DB is used.
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+function workListRestoreFixtureSource(source) {
+  const start = source.indexOf("function cancelWorkListRestore(");
+  const end = source.indexOf("async function restoreWorkListPosition(", start);
+  assert(start >= 0 && end > start, "shell fixture work-list restore cancellation is missing");
+  return `let workListRestore = null;\n${source.slice(start, end)}`;
+}
+
 function deferredApi({ ignoreAbort = false } = {}) {
   const calls = [];
   let active = 0, peak = 0;
@@ -293,6 +300,7 @@ async function verifySearchPaginationOwnership() {
       beginNavigation(options = {}) { return options.navigationIntent !== undefined ? options.navigationIntent : ++context.navigationSequence; },
       parseClassificationQuery: () => null, normalizeFanhaoSearchSort,
       syncNavigationState() {}, hidePersonProfile() {}, setMainHeader() {}, selectedWorkFilters: () => [],
+      visibleWorks: () => state.works,
       renderSearchStats() {}, renderWorks() {}, syncRouteAfterNavigation() {}, appendLoadedWorkPage() {}, resolveWorkPage,
       resetWorkPaging() { state.workVisibleLimit = 48; },
       renderEmpty(message) { errors.push(message); }, toastInline(_button, message) { errors.push(message); }
@@ -383,7 +391,7 @@ function shellFixture() {
     resetWorkPaging() {}, sortPeopleForList: (value) => value, codePrefixPage: { invalidateIndex() {} }, resetPersonPaging() {},
     PEOPLE_SCOPE_NAMES: new Set(["main", "western"])
   });
-  vm.runInContext(`let navigationSequence = 0;\n${section("function beginNavigation(", "async function applyRoute(")}\n${section("async function loadLibrary(", "function normalizeSourcePath(")}\nfunction setActiveView(view, options = {}) { beginNavigation(options); state.activeView = view; }`, context);
+  vm.runInContext(`let navigationSequence = 0;\n${workListRestoreFixtureSource(source)}\n${section("function beginNavigation(", "async function applyRoute(")}\n${section("async function loadLibrary(", "function normalizeSourcePath(")}\nfunction setActiveView(view, options = {}) { beginNavigation(options); state.activeView = view; }`, context);
   return { ...transport, state, context, setAccount: (next) => { account = next; } };
 }
 
@@ -817,7 +825,8 @@ async function verifyCatalogRequests() {
     studio.state.filterMode = "favorite,highRating";
     const source = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
     const context = vm.createContext({ state: studio.state, studioPage: studio.page, resetWorkPaging() {}, codePrefixPage: { reloadForActiveView: () => false }, renderWorks() { assert.fail("studio filters must query the complete dataset before paging"); } });
-    vm.runInContext(source.slice(source.indexOf("function handleFilterModeChange("), source.indexOf("function renderStatsForWorks(")), context);
+    const filterSource = source.slice(source.indexOf("function handleFilterModeChange("), source.indexOf("function renderStatsForWorks("));
+    vm.runInContext(`${workListRestoreFixtureSource(source)}\n${filterSource}`, context);
     context.handleFilterModeChange();
     const params = new URL(studio.calls[1].path, "http://fixture").searchParams;
     assert.equal(params.get("filter"), "favorite,highRating"); assert.equal(params.get("offset"), "0");

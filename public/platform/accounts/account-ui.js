@@ -82,7 +82,7 @@ export function mountAccountPanel(root, { request, authenticate = (mode, body) =
       <label class="account-switch"><input name="invitationRequired" type="checkbox" ${state.invitationRequired ? "checked" : ""}><span>注册时必须填写邀请码</span></label>
       <p class="account-hint">关闭邀请码要求时可以直接注册；填写的邀请码仍会验证并消耗次数。</p>
       <label class="account-switch"><input name="accountLoginRequired" type="checkbox" ${state.accountLoginRequired ? "checked" : ""}><span>访问资料库必须登录账号</span></label>
-      <p class="account-hint">开启后，本机和局域网也需登录用户账号。管理员账号仅可从本机或局域网使用。</p>
+      <p class="account-hint">关闭时，本机和可信局域网直连可管理资料库。开启后，这些访问也需要登录，资料库管理要求管理员账号。</p>
       <button class="account-primary" type="submit">保存设置</button></form>`;
   }
   function sessions(payload) {

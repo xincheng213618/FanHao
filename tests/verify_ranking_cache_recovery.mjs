@@ -95,6 +95,38 @@ try {
   assert.equal(partial.works.filter(work => work.remoteCoverUrl).length, 205);
   many.state.failure = null;
   assert.deepEqual(many.page(), manyExpected.page()); comparisons++;
+  const wideCovers = fixture(createRanking, 250);
+  wideCovers.state.db.exec(`
+    CREATE INDEX fanhao_images.idx_images_owner ON images(owner_type, owner_id, kind);
+    UPDATE fanhao_images.images SET remote_url=NULL WHERE owner_id IN (2, 3);
+    UPDATE fanhao_images.images SET source='manual' WHERE owner_id IN (3, 4);
+    WITH RECURSIVE copies(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM copies WHERE n<39)
+    INSERT INTO fanhao_images.images(owner_id, owner_type, kind, source, remote_url)
+      SELECT w.id,'work','cover',CASE WHEN w.id=3 THEN 'manual' ELSE 'javdb_rankings' END,
+        printf('https://fixture.invalid/%d/alternative/%d.jpg', w.id, n)
+      FROM works w CROSS JOIN copies;
+  `);
+  const selected = wideCovers.service.rows("top", "y2025");
+  assert.equal(wideCovers.counts.coverRows, 250, "a wide indexed ranking must return only one candidate per work");
+  assert.equal(wideCovers.counts.cover, 2, "cover batches retain the existing 200-work boundary");
+  assert.equal(selected[1].image_url, "", "a preferred NULL URL must not fall back to a later one");
+  assert.equal(selected[2].image_url, "", "a fallback NULL URL must remain the first fallback");
+  assert.match(selected[3].image_url, /4\/alternative\/1\.jpg$/, "the ranking source outranks an earlier manual row");
+  wideCovers.service.invalidateSearch();
+  wideCovers.state.failure = { phase: "all", kind: "cover", at: wideCovers.counts.cover + 2 };
+  const partialWide = wideCovers.service.rows("top", "y2025");
+  assert.equal(partialWide[0].image_url, selected[0].image_url);
+  assert.equal(partialWide[249].image_url, "", "a failed optimized batch must keep the original partial fallback");
+  wideCovers.state.failure = null;
+  assert.deepEqual(wideCovers.service.rows("top", "y2025"), selected, "the partial result must permit same-stamp recovery");
+  // A legacy owner index with an incompatible layout must keep the bulk selector.
+  wideCovers.state.db.exec(`DROP INDEX fanhao_images.idx_images_owner;
+    CREATE INDEX fanhao_images.idx_images_owner ON images(source)`);
+  wideCovers.service.invalidateSearch();
+  const copied = wideCovers.counts.coverRows;
+  assert.deepEqual(wideCovers.service.rows("top", "y2025"), selected);
+  assert.equal(wideCovers.counts.coverRows - copied, 10_000);
+  comparisons += 2;
   // Native closed-connection failure, followed by an equivalent fresh database.
   actual.state.db.close();
   assert.equal(actual.page().count, 0);
@@ -181,7 +213,7 @@ function seed(count = 6) {
 
 function fixture(create, count = 6, localRanks = []) {
   const state = { db: seed(count), failure: null, user: "alice", stamp: "same" };
-  const counts = { list: 0, missing: 0, cover: 0 };
+  const counts = { list: 0, missing: 0, cover: 0, coverRows: 0 };
   const local = new Map(localRanks.map((rank) => [`abc${rank}`, { id: `local:${rank}`, title: `Local ${rank}` }]));
   const instrumented = new WeakSet();
   const getCoreDb = () => {
@@ -189,7 +221,7 @@ function fixture(create, count = 6, localRanks = []) {
     if (!instrumented.has(db)) {
       instrumented.add(db); const prepare = db.prepare.bind(db);
       db.prepare = sql => {
-        const kind = sql.includes("FROM fanhao_images.images") ? "cover" : sql.includes("substr(c.source_key") ? "missing"
+        const kind = !sql.startsWith("EXPLAIN") && sql.includes("AS work_id,") && sql.includes("FROM fanhao_images.images") ? "cover" : sql.includes("substr(c.source_key") ? "missing"
           : sql.includes("AND c.source_key = ?") ? "list" : null;
         if (kind && state.failure?.kind === kind && state.failure.phase === "prepare") throw new Error("synthetic ranking prepare failure");
         const statement = prepare(sql);
@@ -197,7 +229,9 @@ function fixture(create, count = 6, localRanks = []) {
           if (kind) counts[kind]++;
           if (kind && state.failure?.kind === kind && state.failure.phase === "all"
             && (!state.failure.at || counts[kind] === state.failure.at)) throw new Error("synthetic ranking step failure");
-          return statement.all(...args);
+          const rows = statement.all(...args);
+          if (kind === "cover") counts.coverRows += rows.length;
+          return rows;
         } };
       };
     }

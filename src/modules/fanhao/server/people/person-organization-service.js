@@ -9,7 +9,8 @@ import { ensureRealPathWithinRoots } from "../../../../platform/server/library-p
 import { sameLocalVideo } from "../library/local-video-identity.js";
 
 const key = (value) => path.resolve(value).replaceAll("\\", "/").toLowerCase();
-const within = (value, root) => key(value) === key(root) || key(value).startsWith(`${key(root).replace(/\/$/, "")}/`);
+const keyWithin = (value, root) => value === root || value.startsWith(`${root.replace(/\/$/, "")}/`);
+const within = (value, root) => keyWithin(key(value), key(root));
 const overlap = (a, b) => within(a, b) || within(b, a);
 const signature = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
 const fail = (message) => Object.assign(new Error(message), { statusCode: 409 });
@@ -40,6 +41,48 @@ function collectFiles(directory) {
     if (result.length > 10000) throw fail("作品文件过多，请先手动检查");
   }
   return result;
+}
+
+function readOrganizationOwnership(db, roots) {
+  const rootKeys = roots.map(key);
+  const inScope = (pathKey) => rootKeys.some((root) => keyWithin(pathKey, root));
+  const directories = [];
+  const fileOwners = new Map();
+  const addFile = (file, owner) => {
+    const pathKey = key(file);
+    if (!inScope(pathKey)) return;
+    if (!fileOwners.has(pathKey)) fileOwners.set(pathKey, []);
+    fileOwners.get(pathKey).push(owner);
+  };
+  // Use the same normalization as file moves, including Unicode case and
+  // Windows dot segments. SQLite's lower() only folds ASCII.
+  for (const row of db.prepare("SELECT id, work_id, local_path, source_info_path FROM local_works").iterate()) {
+    const owner = { localWorkId: row.id, workId: row.work_id };
+    if (row.local_path) {
+      const pathKey = key(row.local_path);
+      if (inScope(pathKey)) directories.push({ pathKey, localWorkId: row.id });
+    }
+    if (row.source_info_path) addFile(row.source_info_path, owner);
+  }
+  for (const row of db.prepare("SELECT local_work_id, work_id, file_path FROM local_files WHERE file_path <> ''").iterate()) {
+    addFile(row.file_path, { localWorkId: row.local_work_id, workId: row.work_id });
+  }
+  return function assertOrganizationOwnership(group) {
+    const localWorkId = Number(group.localWorkId);
+    const workId = Number(group.workId);
+    // Loose works intentionally share the person directory. Other source
+    // folders move and clean up as a unit.
+    const movedDirectories = (group.loose ? [group.target] : [group.oldPath, group.target]).map(key);
+    if (directories.some((row) => row.localWorkId !== localWorkId
+      && movedDirectories.some((directory) => keyWithin(row.pathKey, directory)))) {
+      throw fail("作品目录与其他本地作品共用，请单独核对");
+    }
+    for (const item of group.items) for (const file of [item.source, item.target]) {
+      if (fileOwners.get(key(file))?.some((row) => row.localWorkId !== localWorkId || row.workId !== workId)) {
+        throw fail("待整理文件路径已被其他作品引用，请单独核对");
+      }
+    }
+  };
 }
 
 export function assertNoOrganizationMove(db, roots, ownPlanId = "") {
@@ -126,6 +169,7 @@ export function createPersonOrganizationService({ getCoreDb, resolvePerson, sour
     const groups = unfinished ? [...unfinished.groups] : [], skipped = [];
     const knownLocalWorks = new Set(groups.map((group) => Number(group.localWorkId)));
     const targets = new Set(groups.map((group) => key(group.target)));
+    const assertOwnership = readOrganizationOwnership(db, sources);
     for (const row of rows) {
       if (knownLocalWorks.has(Number(row.id))) continue;
       const source = sources.find((p) => within(row.local_path, p));
@@ -177,6 +221,7 @@ export function createPersonOrganizationService({ getCoreDb, resolvePerson, sour
           ensureRealPathWithinRoots(destination, [source], "目标文件");
           return { source: file, target: destination, signature: signature(stat), done: false };
         });
+        assertOwnership({ localWorkId: row.id, workId: row.work_id, oldPath: row.local_path, target, loose, items });
         targets.add(key(target));
         const parsed = parseInfoMetadata(row.raw_text || "", { title: row.title });
         const metadata = { ...parsed, code: row.code, title: row.title,
@@ -269,9 +314,10 @@ export async function organizeGroup(db, group, plan, planFile, relativeFromRoot 
   db.exec("BEGIN IMMEDIATE");
   try {
     assertNoOrganizationMove(db, [group.root], plan.id);
-    organizationMutationMode(db, plan, "organize");
     const row = db.prepare("SELECT work_id, local_path FROM local_works WHERE id = ?").get(group.localWorkId);
     if (!row || Number(row.work_id) !== Number(group.workId) || ![key(group.oldPath), key(group.target)].includes(key(row.local_path))) throw fail("作品记录已经改变，请检查整理计划");
+    readOrganizationOwnership(db, [group.root])(group);
+    organizationMutationMode(db, plan, "organize");
     for (const item of group.items) {
       if (key(item.source) === key(item.target)) continue;
       fs.mkdirSync(path.dirname(item.target), { recursive: true });

@@ -19,6 +19,7 @@ import { ensureSchema } from "../src/modules/music/server/schema.js";
 import { writeScanRecords } from "../src/modules/music/server/scan.js";
 import { artistNameForSort } from "../src/modules/music/server/helpers.js";
 import { insertMusicPhoneticSearchRow } from "../src/modules/music/server/search.js";
+import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const legacyAlbumCount = process.argv.includes("--legacy-album-count");
 const legacyWideArtistCache = process.argv.includes("--legacy-wide-artist-cache");
@@ -1254,6 +1255,8 @@ async function verifyAlbumListProjection() {
   };
   DatabaseSync.prototype.prepare = function(sql, ...parameters) {
     const page = pageQuery(sql), db = this;
+    const summaryPlan = sql.includes("WHERE type = 'table' AND name = 'music_track_state'")
+      || (sql.startsWith("EXPLAIN QUERY PLAN ") && sql.includes("ORDER BY s.last_played_at DESC") && sql.includes("LIMIT 8"));
     if (page && measurement?.db === db) measurement.prepares++;
     if (page && failure && failureStage === "prepare") throw failure;
     const statement = prepare.call(db, sql, ...parameters);
@@ -1267,7 +1270,8 @@ async function verifyAlbumListProjection() {
           if (page && beforeRead) { const action = beforeRead; beforeRead = null; action(); }
           const result = value.apply(target, values);
           if (measurement?.db === db) {
-            measurement.sqlReads++;
+            if (summaryPlan) measurement.summaryPlanReads++;
+            else measurement.sqlReads++;
             if (page) {
               measurement.pageReads++;
               const rows = Array.isArray(result) ? result : result ? [result] : [];
@@ -1296,11 +1300,14 @@ async function verifyAlbumListProjection() {
       const coldBefore = read(previous), coldAfter = read(current);
       equal(coldAfter, coldBefore, "complete cold default page " + bytes);
       assert.equal(coldBefore.sqlReads, 9); assert.equal(coldAfter.sqlReads, 9);
+      assert.equal(coldAfter.summaryPlanReads, coldBefore.summaryPlanReads);
+      assert(coldAfter.summaryPlanReads <= 3, "the cold summary can verify its seek and compare the two query plans");
       const warmTimes = [];
       for (let index = 0; index < 3; index++) {
         const before = read(previous), after = read(current);
         equal(after, before, "complete warm default page " + bytes + "/" + index);
         assert.equal(before.sqlReads, 2); assert.equal(after.sqlReads, 2);
+        assert.equal(before.summaryPlanReads + after.summaryPlanReads, 0, "warm pages reuse the summary");
         assert.equal(before.pageReads, 1); assert.equal(after.pageReads, 1);
         warmTimes.push({ formerMs: before.ms, ms: after.ms });
       }
@@ -1312,12 +1319,15 @@ async function verifyAlbumListProjection() {
       const maxColdBefore = read(previous, { limit: 300 }), maxColdAfter = read(current, { limit: 300 });
       equal(maxColdAfter, maxColdBefore, "complete cold maximum page " + bytes);
       assert.equal(maxColdBefore.sqlReads, 9); assert.equal(maxColdAfter.sqlReads, 9);
+      assert.equal(maxColdAfter.summaryPlanReads, maxColdBefore.summaryPlanReads);
+      assert(maxColdAfter.summaryPlanReads <= 3);
       distributions.push({ introBytesPerAlbum: bytes,
         formerDefaultIntroBytes: coldBefore.introBytes, defaultIntroBytes: coldAfter.introBytes,
         formerDefaultColdMs: coldBefore.ms, defaultColdMs: coldAfter.ms, warmTimes,
         formerMaximumIntroBytes: before.introBytes, maximumIntroBytes: after.introBytes,
         formerMaximumMs: before.ms, maximumMs: after.ms,
-        coldSqlReads: coldAfter.sqlReads, warmSqlReads: after.sqlReads });
+        coldSqlReads: coldAfter.sqlReads, coldSummaryPlanReads: coldAfter.summaryPlanReads,
+        warmSqlReads: after.sqlReads });
       if (bytes === MAX_INTRO_BYTES) payloadWork = { albums: 320, defaultRows: 80, maximumRows: 300,
         formerDefaultIntroBytes: coldBefore.introBytes, defaultIntroBytes: coldAfter.introBytes,
         formerIntroBytes: before.introBytes, introBytes: after.introBytes,
@@ -1487,7 +1497,7 @@ async function verifyAlbumListProjection() {
   }
   function albumUrl(parameters = {}) { return new URL("http://fixture.invalid/api/music/albums?" + new URLSearchParams(parameters)); }
   function read(owner, parameters) {
-    measurement = { db: owner.db, sqlReads: 0, pageReads: 0, prepares: 0, rows: 0, rawFields: 0, introBytes: 0, unusedBytes: 0, queries: [] };
+    measurement = { db: owner.db, sqlReads: 0, summaryPlanReads: 0, pageReads: 0, prepares: 0, rows: 0, rawFields: 0, introBytes: 0, unusedBytes: 0, queries: [] };
     const started = performance.now();
     try {
       const response = owner.store.listAlbums(albumUrl(parameters)), ms = performance.now() - started;
@@ -1530,13 +1540,34 @@ async function verifyUpdatedAlbumPage() {
   const { routeMusicApi } = await import("../src/modules/music/server/routes.js");
   const prepare = DatabaseSync.prototype.prepare, now = Date.now;
   let opening = null, measurement = null;
+  let afterWindowStamp = null;
   const owners = [];
+  const windowDirectory = createVerifiedTempDir("fanhao-music-album-window-");
   Date.now = () => 1800000000000;
   DatabaseSync.prototype.prepare = function(sql, ...args) {
     if (opening && !opening.db) opening.db = this;
     const native = prepare.call(this, sql, ...args);
+    if (afterWindowStamp?.db === this && sql.includes("total_changes() AS changes")) {
+      const get = native.get.bind(native);
+      native.get = (...input) => {
+        const result = get(...input);
+        const publish = afterWindowStamp.publish;
+        afterWindowStamp = null;
+        publish();
+        return result;
+      };
+    }
+    if (measurement?.db === this && /^SELECT al\._rowid_ FROM music_albums/u.test(sql)) {
+      const all = native.all.bind(native);
+      native.all = (...input) => {
+        const rows = all(...input);
+        measurement.windowRows += rows.length;
+        measurement.windowSorts++;
+        return rows;
+      };
+    }
     if (measurement?.db !== this || /^EXPLAIN/u.test(sql) || !sql.includes("a.name AS artist_name")
-      || !sql.includes("ORDER BY al.updated_at DESC, al.title COLLATE NOCASE ASC")) return native;
+      || !(sql.includes("ORDER BY al.updated_at DESC, al.title COLLATE NOCASE ASC") || sql.includes("ORDER BY page.position"))) return native;
     const db = this, all = native.all.bind(native);
     native.all = (...values) => {
       const probe = sql.replace("a.id = al.artist_id", "a.id = fixture_album_artist(al.artist_id)");
@@ -1549,8 +1580,8 @@ async function verifyUpdatedAlbumPage() {
     };
     return native;
   };
-  function open(factory) {
-    const owner = { store: factory({ dbPath: ":memory:", roots: [], scanWorker: {
+  function open(factory, options = {}) {
+    const owner = { store: factory({ dbPath: options.dbPath || ":memory:", roots: [], scanWorker: {
       start() { assert.fail("no worker start"); }, scan() { assert.fail("no scan"); }, async stop() {}
     } }) };
     owners.push(owner); opening = owner;
@@ -1560,7 +1591,7 @@ async function verifyUpdatedAlbumPage() {
     db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
       INSERT INTO music_artists(id,name,source_root,source_path,relative_path,track_count,updated_at)
       SELECT 'a'||i,'Artist '||i,'fixture','fixture','fixture',10,'2026' FROM n;
-      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000)
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${options.albums || 100000})
       INSERT INTO music_albums(id,artist_id,title,year,source_root,source_path,relative_path,track_count,duration_ms,size_bytes,updated_at)
       SELECT CASE WHEN i%101=0 THEN NULL ELSE 'al'||i END,
         CASE WHEN i%100=0 THEN 'orphan' ELSE 'a'||(i%10000+1) END,
@@ -1577,9 +1608,79 @@ async function verifyUpdatedAlbumPage() {
     return result;
   }
   async function measure(owner, query) {
-    measurement = { db: owner.db, lookups: 0, plan: null };
-    try { const result = await route(owner, query); return { result, lookups: measurement.lookups, plan: measurement.plan }; }
+    measurement = { db: owner.db, lookups: 0, plan: null, windowRows: 0, windowSorts: 0 };
+    try { const result = await route(owner, query); return { ...measurement, db: undefined, result }; }
     finally { measurement = null; }
+  }
+  async function measureUncached(owner, query) {
+    owner.db.exec("BEGIN");
+    try { return await measure(owner, query); }
+    finally { owner.db.exec("COMMIT"); }
+  }
+  async function verifySequentialWindow(owner, writer) {
+    const page = offset => `limit=80&offset=${offset}`;
+    const first = await measure(owner, page(0));
+    const second = await measure(owner, page(80));
+    assert.equal(first.windowSorts, 0, "the first request uses the existing single-page SQL");
+    assert.equal(second.windowSorts, 1);
+    assert.equal(second.windowRows, 800, "lookahead transfers at most 800 signed rowids");
+    assert.equal(second.lookups, 80, "only the visible album page joins artists");
+    const third = await measure(owner, page(160));
+    assert.equal(third.windowSorts, 0, "a warmed page skips the album rank sort");
+    assert(third.plan.includes("MATERIALIZE page"));
+    assert.deepEqual(third.result, (await measureUncached(owner, page(160))).result);
+    const filtered = await measure(owner, "sort=title&artist=a10");
+    assert.deepEqual(filtered.result, (await measureUncached(owner, "sort=title&artist=a10")).result);
+    assert.equal(filtered.windowSorts, 0);
+
+    const oldSnapshot = (await measureUncached(owner, page(240))).result;
+    afterWindowStamp = { db: owner.db, publish() {
+      writer.exec("UPDATE music_albums SET updated_at='first external commit' WHERE id='al400'");
+    } };
+    const raced = await measure(owner, page(240));
+    assert.equal(afterWindowStamp, null, "external writer committed after the pinned revision read");
+    assert.deepEqual(raced.result, oldSnapshot, "a cache hit and its SQLite DTO reads share the pre-write snapshot");
+    const published = await measure(owner, page(240));
+    assert.notDeepEqual(published.result, oldSnapshot, "the next request retires the old ranks");
+    assert.deepEqual(published.result, (await measureUncached(owner, page(240))).result);
+
+    await measure(owner, page(320));
+    owner.db.exec("UPDATE music_albums SET updated_at='z own write' WHERE id='al600'");
+    const owned = await measure(owner, page(400));
+    assert.deepEqual(owned.result, (await measureUncached(owner, page(400))).result);
+    assert.equal(owned.windowSorts, 0, "a same-connection write retires the window before rank reuse");
+    await measure(owner, page(480));
+    const prior = (await measureUncached(owner, page(560))).result;
+    owner.db.exec("SAVEPOINT outer_fixture_write; UPDATE music_albums SET updated_at='zz pending' WHERE id='al800'");
+    try {
+      const modified = await measure(owner, page(560));
+      assert.notDeepEqual(modified.result, prior);
+      assert.equal(modified.windowSorts, 0, "a caller's uncommitted snapshot cannot seed the window");
+    } finally {
+      owner.db.exec("ROLLBACK TO outer_fixture_write; RELEASE outer_fixture_write");
+    }
+    assert.deepEqual((await measure(owner, page(560))).result, prior);
+
+    owner.db.exec(`
+      INSERT INTO music_albums(rowid,id,artist_id,title,source_root,source_path,relative_path,updated_at)
+      VALUES(9007199254740992,'large-rowid','a1','Album 0','fixture','fixture','fixture','2026-000029');
+    `);
+    await measure(owner, "limit=1&offset=0");
+    const signed = await measure(owner, "limit=300&offset=1");
+    assert.equal(signed.windowRows, 800);
+    assert.deepEqual(signed.result, (await measureUncached(owner, "limit=300&offset=1")).result, "signed 64-bit row IDs round-trip exactly");
+
+    const { ALBUM_FACET_COLUMNS, readUpdatedAlbumPage } = await import("../src/modules/music/server/facets.js");
+    const originalOrder = "al.updated_at DESC, al.title COLLATE NOCASE ASC";
+    const originalSql = `SELECT ${ALBUM_FACET_COLUMNS}, a.name AS artist_name FROM music_albums al
+      LEFT JOIN music_artists a ON a.id = al.artist_id ORDER BY ${originalOrder} LIMIT ? OFFSET ?`;
+    assert.equal(readUpdatedAlbumPage(owner.db, originalSql, originalOrder, 801, 301).length, 801,
+      "direct callers requesting more than the window keep the full page");
+
+    owner.db.exec("CREATE TEMP VIEW music_albums AS SELECT * FROM main.music_albums WHERE id <> 'large-rowid'");
+    const shadow = await measure(owner, page(80));
+    assert.deepEqual(shadow.result, (await measureUncached(owner, page(80))).result, "a TEMP shadow keeps the original query");
+    assert(!shadow.plan.includes("MATERIALIZE page"));
   }
   try {
     const previous = open(previousFactory), current = open(createMusicStore);
@@ -1625,11 +1726,18 @@ async function verifyUpdatedAlbumPage() {
     const median = values => +values.sort((a, b) => a - b)[3].toFixed(3);
     const result = { albums: 100000, completeRouteOracles: oracles + 1, artistLookups: [before.lookups, after.lookups],
       beforeMedianMs: median(oldSamples), afterMedianMs: median(newSamples) };
+    const walPath = path.join(windowDirectory.tempDir, "albums.sqlite");
+    const wal = open(createMusicStore, { dbPath: walPath, albums: 6100 });
+    const writer = new DatabaseSync(walPath);
+    try { await verifySequentialWindow(wal, writer); }
+    finally { writer.close(); }
+    result.sequentialWindowWithWal = true;
     console.log(JSON.stringify({ check: "music-updated-album-page", ...result }));
     return result;
   } finally {
-    Date.now = now; DatabaseSync.prototype.prepare = prepare;
+    Date.now = now; DatabaseSync.prototype.prepare = prepare; afterWindowStamp = null;
     for (const { store } of owners) await store.stop();
+    windowDirectory.cleanup();
   }
 }
 

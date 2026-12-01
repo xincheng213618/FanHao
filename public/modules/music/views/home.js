@@ -42,7 +42,7 @@ export function createMusicHome({ music, actions, h, formatNumber, showError }) 
       else if (music.queue[0]?.id) actions.openTrack(music.queue[0].id, { autoplay: true }).catch(showError);
     });
     actionsEl.append(play);
-    if (canManageWebLibrary(true)) actionsEl.append(scan);
+    if (canManageWebLibrary()) actionsEl.append(scan);
     hero.append(copy, actionsEl);
     return hero;
   }

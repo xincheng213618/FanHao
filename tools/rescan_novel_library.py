@@ -326,13 +326,15 @@ def build_book(root: Path, source_path: Path) -> BookRecord:
         formatted, _stats = format_novel_text(raw_text, indent=False, clean_junk=True)
         formatted = formatted.strip()
         chapters = split_chapters(formatted)
+        if not chapters:
+            raise ValueError("TXT 解析后没有有效章节")
         title = clean_title(source_path.stem)
         author = detect_author(raw_text, source_path.stem, author_folder_for(root, source_path))
         category = category_for(root, source_path)
         summary = summarize_text("\n\n".join(chapter.content for chapter in chapters[:2]) or formatted)
-        first_id = f"{book_id}-{chapters[0].index:05d}" if chapters else ""
-        latest_id = f"{book_id}-{chapters[-1].index:05d}" if chapters else ""
-        latest_title = chapters[-1].title if chapters else ""
+        first_id = f"{book_id}-{chapters[0].index:05d}"
+        latest_id = f"{book_id}-{chapters[-1].index:05d}"
+        latest_title = chapters[-1].title
         tags = [item for item in [category, root.name] if item]
         return BookRecord(
             id=book_id,
@@ -545,6 +547,16 @@ def write_records(
             if book.id in seen:
                 raise sqlite3.IntegrityError("UNIQUE constraint failed: novel_books.id")
             seen.add(book.id)
+            if book.status != "ok" and conn.execute(
+                """
+                SELECT 1 FROM novel_books AS existing
+                WHERE existing.id = ? AND existing.status = 'ok'
+                  AND EXISTS (SELECT 1 FROM novel_chapters WHERE book_id = existing.id)
+                """,
+                (book.id,),
+            ).fetchone():
+                print(f"[warn] existing book retained: {book.source_path}: {book.error}", file=sys.stderr)
+                continue
             replacement = prepare_chapter_replacement(conn, book.id, [dict(index=c.index, title=c.title, content=c.content) for c in book.chapters])
             conn.execute("DELETE FROM novel_chapters WHERE book_id = ?", (book.id,))
             conn.execute("DELETE FROM novel_books WHERE id = ?", (book.id,))

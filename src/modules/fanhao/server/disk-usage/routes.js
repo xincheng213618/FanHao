@@ -3,6 +3,11 @@ import path from "node:path";
 import { scheduleLocalPathAction } from "../../../../platform/server/local-path-action.js";
 
 const NON_PLAYABLE_VIDEO = "该缓存项目不是可播放的视频";
+const VIDEO_READ_ROUTES = new Set([
+  "/api/disk-usage/playback-target",
+  "/api/disk-usage/item",
+  "/api/disk-usage/playinfo"
+]);
 
 export function createDiskUsageRoutes({
   getLibrary = () => null,
@@ -21,7 +26,7 @@ export function createDiskUsageRoutes({
   async function routeApi(req, res, url) {
     try {
       if (url.pathname === "/api/disk-usage/summary" && req.method === "GET") {
-        sendJson(res, 200, store.summary());
+        sendJson(res, 200, await store.summary());
         return true;
       }
       if (url.pathname === "/api/disk-usage/status" && req.method === "GET") {
@@ -41,37 +46,14 @@ export function createDiskUsageRoutes({
         sendJson(res, 200, store.search(url.searchParams.get("drive"), url.searchParams.get("q"), url.searchParams.get("limit")));
         return true;
       }
-      if (url.pathname === "/api/disk-usage/playback-target" && req.method === "GET") {
-        const { cached, file } = requireCachedVideo(url.searchParams.get("drive"), url.searchParams.get("path"));
-        const indexed = findIndexedVideo(file.path);
-        const params = indexed
-          ? new URLSearchParams({ workId: indexed.workId, videoId: indexed.videoId, returnTo: "/disk-usage" })
-          : new URLSearchParams({ diskDrive: cached.drive.id, diskPath: file.path, returnTo: "/disk-usage" });
-        const playerUrl = `/player.html?${params}`;
-        if (url.searchParams.get("redirect") === "1") {
-          res.writeHead(302, { "Cache-Control": "no-store", Location: playerUrl });
-          res.end();
-          return true;
-        }
-        sendJson(res, 200, {
-          indexed: Boolean(indexed),
-          playerUrl
-        });
-        return true;
-      }
-      if (url.pathname === "/api/disk-usage/item" && req.method === "GET") {
-        const { cached, file } = requireCachedVideo(url.searchParams.get("drive"), url.searchParams.get("path"));
-        sendJson(res, 200, { work: diskVideoAsWork(cached.drive, file) });
-        return true;
-      }
-      if (url.pathname === "/api/disk-usage/playinfo" && req.method === "GET") {
-        await sendCachedVideoPlayInfo(req, res, url.searchParams);
+      if (req.method === "GET" && VIDEO_READ_ROUTES.has(url.pathname)) {
+        await sendCachedVideoData(req, res, url);
         return true;
       }
       if (url.pathname === "/api/disk-usage/refresh" && req.method === "POST") {
         if (!requireLocalAdmin(req, res)) return true;
         const body = await readJsonBody(req);
-        sendJson(res, 202, { ok: true, task: store.refresh(body.driveId || body.drive) });
+        sendJson(res, 202, { ok: true, task: await store.refresh(body.driveId || body.drive) });
         return true;
       }
       if (url.pathname === "/api/disk-usage/open" && req.method === "POST") {
@@ -116,7 +98,7 @@ export function createDiskUsageRoutes({
     return true;
   }
 
-  async function sendCachedVideoPlayInfo(req, res, searchParams) {
+  async function sendCachedVideoData(req, res, { pathname, searchParams }) {
     const controller = new AbortController();
     const { signal } = controller;
     const disconnected = () => signal.aborted || req.aborted || res.destroyed || res.writableEnded;
@@ -129,11 +111,22 @@ export function createDiskUsageRoutes({
       const { drive, node } = store.cachedNode(searchParams.get("drive"), searchParams.get("path"));
       const ext = normalizeExt(node.path);
       if (!videoExtensions.has(ext)) throw publicError(NON_PLAYABLE_VIDEO, 400);
-      const id = diskVideoId(node.path);
-      const playInfo = await videoProbeService.playInfoForFileAsync({ id, path: node.path, ext }, id, { signal, requireSource: true });
+      const file = { id: diskVideoId(node.path), path: node.path, ext };
+      if (pathname === "/api/disk-usage/playinfo") {
+        const playInfo = await videoProbeService.playInfoForFileAsync(file, file.id, { signal, requireSource: true });
+        if (disconnected()) return;
+        if (!playInfo) throw publicError(NON_PLAYABLE_VIDEO, 400);
+        sendJson(res, 200, diskPlayInfo(playInfo, drive.id, file.path));
+        return;
+      }
+      const source = await videoProbeService.verifyPlaybackSource(file, { signal });
       if (disconnected()) return;
-      if (!playInfo) throw publicError(NON_PLAYABLE_VIDEO, 400);
-      sendJson(res, 200, diskPlayInfo(playInfo, drive.id, node.path));
+      if (!source) throw publicError(NON_PLAYABLE_VIDEO, 400);
+      if (pathname === "/api/disk-usage/item") {
+        sendJson(res, 200, { work: diskVideoAsWork(drive, diskVideoFile(file, source.stat)) });
+        return;
+      }
+      sendPlaybackTarget(res, drive, file.path, searchParams.get("redirect") === "1");
     } catch (error) {
       if (!disconnected()) throw error;
     } finally {
@@ -142,27 +135,18 @@ export function createDiskUsageRoutes({
     }
   }
 
-  function requireCachedVideo(driveId, requestedPath) {
-    const cached = store.cachedNode(driveId, requestedPath);
-    const stat = safeStat(cached.node.path);
-    const extension = normalizeExt(cached.node.path);
-    if (!stat?.isFile() || !videoExtensions.has(extension)) throw publicError(NON_PLAYABLE_VIDEO, 400);
-    return {
-      cached,
-      file: {
-        cacheControl: "private, no-store",
-        ext: extension,
-        fullResponse: false,
-        id: diskVideoId(cached.node.path),
-        modifiedAt: stat.mtime?.toISOString?.() || "",
-        name: path.basename(cached.node.path),
-        path: cached.node.path,
-        playable: true,
-        relativePath: cached.node.path,
-        size: stat.size,
-        type: "video"
-      }
-    };
+  function sendPlaybackTarget(res, drive, filePath, redirect) {
+    const indexed = findIndexedVideo(filePath);
+    const params = indexed
+      ? new URLSearchParams({ workId: indexed.workId, videoId: indexed.videoId, returnTo: "/disk-usage" })
+      : new URLSearchParams({ diskDrive: drive.id, diskPath: filePath, returnTo: "/disk-usage" });
+    const playerUrl = `/player.html?${params}`;
+    if (redirect) {
+      res.writeHead(302, { "Cache-Control": "no-store", Location: playerUrl });
+      res.end();
+      return;
+    }
+    sendJson(res, 200, { indexed: Boolean(indexed), playerUrl });
   }
 
   function findIndexedVideo(filePath) {
@@ -177,6 +161,20 @@ export function createDiskUsageRoutes({
   }
 
   return { routeApi, routeMedia };
+}
+
+function diskVideoFile(file, stat) {
+  return {
+    ...file,
+    cacheControl: "private, no-store",
+    fullResponse: false,
+    modifiedAt: stat.mtime?.toISOString?.() || "",
+    name: path.basename(file.path),
+    playable: true,
+    relativePath: file.path,
+    size: stat.size,
+    type: "video"
+  };
 }
 
 function diskVideoAsWork(drive, file) {

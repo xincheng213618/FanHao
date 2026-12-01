@@ -6,14 +6,19 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { createNovelStore } from "../src/modules/novels/server/store.js";
 
-// Current, zero-total-only and unguarded stores read the same private SQLite
-// file. Restore only the guards; cache/count/snapshot behavior stays real.
+// Current and prior page strategies read the same private SQLite file.
+// Keep cache and snapshot behavior real for each comparison.
 const sourceUrl = new URL("../src/modules/novels/server/store.js", import.meta.url);
 const currentSource = fs.readFileSync(sourceUrl, "utf8");
-let source = currentSource;
+const authorWindow = "const countFromPage = offset === 0;";
+assert.equal(currentSource.split(authorWindow).length, 2);
+const countFirstSource = currentSource.replace(authorWindow, "const countFromPage = false;");
+let source = countFirstSource;
 let zeroOnlySource = source;
-for (const variable of ["countRow", "total"]) {
-  const guard = '${where}${Number(' + variable + '?.count || 0) <= offset ? " AND 0" : ""}';
+for (const guard of [
+  '${where}${Number(countRow?.count || 0) <= offset ? " AND 0" : ""}',
+  '${where}${!countFromPage && Number(total?.count || 0) <= offset ? " AND 0" : ""}'
+]) {
   assert.equal(source.split(guard).length, 2);
   source = source.replace(guard, "${where}");
   zeroOnlySource = zeroOnlySource.replace(guard, guard.replace("<= offset", "=== 0"));
@@ -23,6 +28,7 @@ async function factoryFromSource(text) {
   return (await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`)).createNovelStore;
 }
 const previousFactory = await factoryFromSource(source), zeroOnlyFactory = await factoryFromSource(zeroOnlySource);
+const countFirstFactory = await factoryFromSource(countFirstSource);
 const recentPageChoice = "? prepareRecentBookPage(database, pageSql, limit, offset) : null";
 assert.equal(currentSource.split(recentPageChoice).length, 2);
 const unrankedFactory = await factoryFromSource(currentSource.replace(recentPageChoice, "? null : null"));
@@ -31,6 +37,7 @@ const factory = process.argv.includes("--legacy") ? previousFactory : process.ar
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-novel-empty-pages-"));
 const dbPath = path.join(temporary, "private.sqlite");
 const current = factory({ dbPath }), previous = previousFactory({ dbPath }), zeroOnly = zeroOnlyFactory({ dbPath });
+const countFirst = countFirstFactory({ dbPath });
 const unranked = unrankedFactory({ dbPath });
 const originalPrepare = DatabaseSync.prototype.prepare;
 const originalUuid = crypto.randomUUID;
@@ -41,13 +48,17 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
   const ranked = sql.includes("WITH page AS MATERIALIZED (") && sql.includes("FROM page CROSS JOIN novel_books b");
   const page = !sql.startsWith("EXPLAIN") && (ranked || /SELECT b\.\*,[\s\S]*LIMIT \? OFFSET \?/u.test(sql)
     || /TRIM\(author\) AS name,[\s\S]*LIMIT \? OFFSET \?/u.test(sql));
-  const count = /SELECT COUNT\(\*\) AS count FROM (?:novel_books b|novel_reading_state rs CROSS JOIN novel_books b)/u.test(sql)
-    || /SELECT COUNT\(DISTINCT TRIM\(author\)\) AS count FROM novel_books /u.test(sql);
+  const authorCount = /SELECT COUNT\(DISTINCT TRIM\(author\)\) AS count FROM novel_books /u.test(sql);
+  const count = authorCount || /SELECT COUNT\(\*\) AS count FROM (?:novel_books b|novel_reading_state rs CROSS JOIN novel_books b)/u.test(sql);
   if (page && beforePage) { const run = beforePage; beforePage = null; run(); }
   if (page && fault === "compile") sql = sql.replace("SELECT", "SELECT fixture_missing_column,");
   if (sql.startsWith("EXPLAIN QUERY PLAN") && fault === "ranked-plan") throw new Error("controlled unavailable query plan");
   const originalSql = sql;
   const database = this;
+  if (authorCount && work) {
+    this.function("fixture_author_count_visit", value => { if (work) work.countVisits++; return value; });
+    sql = sql.replace("status = 'ok'", "status = 'ok' AND fixture_author_count_visit(status) = 'ok'");
+  }
   if (page && work) {
     work.prepared++;
     work.pageSql = sql;
@@ -172,8 +183,7 @@ try {
   seed(50000);
   for (const [method, params] of [
     ["listBooks", { q: "NoSuchNovel", limit: "30" }],
-    ["listBooks", { q: "NoSuchNovel", reading: "1", limit: "30" }],
-    ["listAuthors", { q: "NoSuchNovel", limit: "30" }]
+    ["listBooks", { q: "NoSuchNovel", reading: "1", limit: "30" }]
   ]) {
     const next = measure(current, method, params), old = measure(previous, method, params);
     assert.deepEqual(next.result, old.result); responseOracles++;
@@ -185,6 +195,24 @@ try {
     assert.ok(old.visits > 10000, "the former empty page must exercise catalogue-sized work");
     assert.equal(next.visits, 0, `${method}/${params.reading || "all"}: no repeated empty-page scan`);
     metrics.push({ method, reading: params.reading || "0", previousVisits: old.visits, currentVisits: next.visits });
+  }
+  for (const params of [
+    { q: "NoSuchNovel", limit: "30" }, { q: "Author", sort: "books", limit: "4" },
+    { q: "Literal", sort: "updated", limit: "30" }, { sort: "name", limit: "30" }
+  ]) {
+    const next = measure(current, "listAuthors", params), old = measure(countFirst, "listAuthors", params);
+    assert.deepEqual(next.result, old.result); responseOracles++;
+    assert.equal(next.counts, 0, "the first author page must get its total from the grouped rows");
+    assert.equal(old.counts, 1);
+    assert.equal(next.prepared, 1);
+    assert.equal(next.executed, 1);
+    assert.deepEqual(next.pageArgs, old.pageArgs);
+    assert.equal(next.pageSql.replace(", COUNT(*) OVER () AS author_total", ""), old.pageSql.replace(" AND 0", ""));
+    assert.equal(old.visits, next.result.total === 0 ? 0 : next.visits, "only the former empty page skips its grouping scan");
+    assert.ok(old.countVisits > 10000, "the prior separate count traversed the catalogue");
+    assert.equal(next.visits, old.countVisits, "one grouping scan supplies the same author total");
+    assert.equal(next.countVisits, 0);
+    metrics.push({ method: "listAuthors", query: params.q || "", previousVisits: old.countVisits + old.visits, currentVisits: next.visits });
   }
   for (const [method, params] of [
     ["listBooks", { q: "Literal", sort: "title", limit: "30" }],
@@ -219,7 +247,7 @@ try {
 } finally {
   work = null; beforePage = null; fault = null;
   DatabaseSync.prototype.prepare = originalPrepare; crypto.randomUUID = originalUuid;
-  current.invalidate(); previous.invalidate(); zeroOnly.invalidate(); unranked.invalidate(); writer?.close();
+  current.invalidate(); previous.invalidate(); zeroOnly.invalidate(); countFirst.invalidate(); unranked.invalidate(); writer?.close();
   // Delete only known fixture-owned files, then the empty directory; never
   // recursively remove an inferred path or touch an application database.
   for (const suffix of ["", "-wal", "-shm"]) {
@@ -261,7 +289,7 @@ function errorFrom(run) {
   assert.fail("the original page error must remain visible");
 }
 function measure(target, method, params, probeProgress = false) {
-  work = { visits: 0, counts: 0, prepared: 0, executed: 0, probeProgress, progressLookups: 0 };
+  work = { visits: 0, countVisits: 0, counts: 0, prepared: 0, executed: 0, probeProgress, progressLookups: 0 };
   try { return { result: call(target, method, params), ...work }; }
   finally { work = null; }
 }

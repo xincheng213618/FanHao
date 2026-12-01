@@ -1,3 +1,26 @@
+export function recalculateLibraryTotals(library) {
+  library.scannedAt = new Date().toISOString();
+  library.totals.people = library.people.length;
+  library.totals.works = library.worksById.size;
+
+  let videos = 0;
+  let playableVideos = 0;
+  let images = 0;
+  let infoFiles = 0;
+  for (const file of library.filesById.values()) {
+    const type = file.type;
+    if (type === "video") {
+      videos += 1;
+      if (file.playable) playableVideos += 1;
+    } else if (type === "image") {
+      images += 1;
+    } else if (type === "info") {
+      infoFiles += 1;
+    }
+  }
+  Object.assign(library.totals, { videos, playableVideos, images, infoFiles });
+}
+
 export function createLocalLibraryIndexService({
   coreLibraryService,
   coreLibrarySyncService,

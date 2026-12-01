@@ -49,7 +49,7 @@ export function createGalleryImageOverview({ signal, images, currentIndex, catal
   let previousImages = null;
   let previousQuery = "";
   let matches = null;
-  let displayed = [];
+  let displayed = new Map();
   const events = { signal };
   const isOpen = () => !panel.hidden;
 
@@ -81,20 +81,7 @@ export function createGalleryImageOverview({ signal, images, currentIndex, catal
     const offset = page * PAGE_SIZE;
     const entries = matches ? matches.slice(offset, offset + PAGE_SIZE)
       : list.slice(offset, offset + PAGE_SIZE).map((image, index) => ({ index: offset + index, image }));
-    const changed = entries.length !== displayed.length || entries.some(({ index, image }, position) => {
-      const previous = displayed[position];
-      return !previous || index !== previous.index || image.url !== previous.image.url || image.previewUrl !== previous.image.previewUrl
-        || image.name !== previous.image.name || image.archivePath !== previous.image.archivePath;
-    });
-    const focusedTile = grid.contains(document.activeElement) ? document.activeElement.dataset.index : "";
-    if (changed) {
-      grid.replaceChildren(...entries.map(renderTile));
-      displayed = entries;
-      if (focusedTile) (grid.querySelector(`[data-index="${focusedTile}"]`) || input).focus({ preventScroll: true });
-    }
-    for (const tile of grid.children) {
-      tile.setAttribute("aria-current", String(Number(tile.dataset.index) === currentIndex()));
-    }
+    updateTiles(entries);
     if ((document.activeElement === previous && page === 0) || (document.activeElement === next && page === pageCount - 1)) {
       (grid.firstElementChild || input).focus({ preventScroll: true });
     }
@@ -104,6 +91,33 @@ export function createGalleryImageOverview({ signal, images, currentIndex, catal
     count.textContent = totalMatches
       ? `${formatNumber(offset + 1)}–${formatNumber(offset + entries.length)} / ${formatNumber(totalMatches)} 张` : "";
     clear.hidden = !query && !input.value;
+  }
+
+  function updateTiles(entries) {
+    const focused = grid.contains(document.activeElement) ? document.activeElement : null;
+    const nextTiles = new Map();
+    for (const entry of entries) {
+      const { index, image } = entry;
+      const previous = displayed.get(index);
+      const reuse = previous && image.url === previous.image.url && image.previewUrl === previous.image.previewUrl
+        && image.name === previous.image.name && image.archivePath === previous.image.archivePath;
+      nextTiles.set(index, { image, tile: reuse ? previous.tile : renderTile(entry) });
+    }
+    for (const [index, { tile }] of displayed) {
+      if (nextTiles.get(index)?.tile !== tile) tile.remove();
+    }
+    const current = currentIndex();
+    let before = grid.firstElementChild;
+    for (const [index, { tile }] of nextTiles) {
+      if (tile === before) before = tile.nextElementSibling;
+      else grid.insertBefore(tile, before);
+      const selected = String(index === current);
+      if (tile.getAttribute("aria-current") !== selected) tile.setAttribute("aria-current", selected);
+    }
+    displayed = nextTiles;
+    if (focused && document.activeElement !== focused) {
+      (displayed.get(Number(focused.dataset.index))?.tile || input).focus({ preventScroll: true });
+    }
   }
 
   function renderTile({ index, image }) {
@@ -163,7 +177,7 @@ export function createGalleryImageOverview({ signal, images, currentIndex, catal
     button.setAttribute("aria-expanded", "false");
     visibilityChanged(false);
     grid.replaceChildren();
-    displayed = [];
+    displayed.clear();
     composing = false;
     button.focus({ preventScroll: true });
   }

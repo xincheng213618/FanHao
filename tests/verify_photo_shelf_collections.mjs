@@ -73,7 +73,37 @@ try {
   const rabbit = original.items.find(item => item.title === "兔玩映画");
   assert.equal(rabbit.albumCount, 4);
   assert.deepEqual(photoShelfCollectionScope(rabbit.collectionId), { sourceRoot: root, category: loli, subCategory: "兔玩映画" });
-  assert.equal(page(loli, { sort: "count", direction: "asc", offset: 10, limit: 1 }).items[0].id, rabbit.id);
+  const bufferFrom = Buffer.from;
+  const collator = Intl.Collator;
+  let shelfDecodes = 0, shelfSorts = 0;
+  Buffer.from = function (value, encoding, ...args) {
+    if (encoding === "base64url") shelfDecodes++;
+    return bufferFrom.call(this, value, encoding, ...args);
+  };
+  Intl.Collator = new Proxy(collator, { construct(target, args) {
+    shelfSorts++;
+    return Reflect.construct(target, args);
+  } });
+  try {
+    const next = page(loli, { sort: "count", offset: 3, limit: 2 });
+    assert.deepEqual(next.items, original.items.slice(3, 5));
+    assert.deepEqual(next.stats, original.stats);
+    assert.deepEqual(next.facets, original.facets);
+    assert.equal(next.listRevision, original.listRevision);
+    const reverse = page(loli, { sort: "count", direction: "asc", offset: 10, limit: 1 });
+    assert.equal(reverse.items[0].id, rabbit.id);
+    assert.deepEqual(page(loli, { sort: "count", direction: "asc", offset: 100, limit: 1 }).items, []);
+    assert.equal(shelfDecodes, 0, "warm continuation and reversed pages must reuse matching shelf order and totals");
+    assert.equal(shelfSorts, 0, "warm continuation must not prepare a new shelf sort for the same locale");
+    next.stats.albumCount = 0;
+    next.facets.subCategories.length = 0;
+    const repeated = page(loli, { sort: "count", offset: 3, limit: 2 });
+    assert.deepEqual(repeated.stats, original.stats);
+    assert.deepEqual(repeated.facets, original.facets);
+  } finally {
+    Buffer.from = bufferFrom;
+    Intl.Collator = collator;
+  }
   const detail = page(loli, { collection: rabbit.collectionId, sort: "title" });
   assert.deepEqual(detail.items.map(item => item.id), ["base-9", "rabbit-a", "rabbit-b", "rabbit-c"]);
   assert.equal(detail.collectionSummary.title, "兔玩映画");
@@ -171,8 +201,13 @@ try {
   assert.deepEqual(scopedPage, fullPage, "scope keeps exact credits and the full gallery facets");
   assert.deepEqual(result.items.map(item => item.id).sort(), ["direct-credit", "western-credit"]);
 
-  store.publish({ scannedAt: timestamp, roots: [], photoSets: [...photoSets, personAlbums[0]] });
+  const beforePublish = page("catalog:likes", { sort: "title", limit: 1 });
+  const newShelf = album("fresh-shelf", likes, "A Fresh Person");
+  store.publish({ scannedAt: timestamp, roots: [], photoSets: [...photoSets, personAlbums[0], newShelf] });
   assert.deepEqual(scoped.itemsPayload(personUrl).items.map(item => item.id), ["western-credit"]);
+  const afterPublish = page("catalog:likes", { sort: "title", limit: 1 });
+  assert.equal(afterPublish.total, beforePublish.total + 1, "a new publication replaces the prepared shelf page");
+  assert.notEqual(afterPublish.listRevision, beforePublish.listRevision);
   console.log("photo shelf collections: first-level groups, nested issues, taxonomy membership, reverse pages and old links verified");
 } finally {
   db.close();

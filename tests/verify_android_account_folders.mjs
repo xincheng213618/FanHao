@@ -435,6 +435,7 @@ try {
     } else if (result.change === 'account') assert.deepEqual(result.a, { sentinel: 'new account unchanged' });
     else assert.equal(result.a, null);
   }
+  await verifyLocalDetailActions(page);
   await verifyBatchMove(page, account, later.id);
   await verifyDirectFolderSave(page, account, later.id);
   const overflow = await page.evaluate(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
@@ -442,8 +443,81 @@ try {
       .slice(0, 12).map(node => [node.className, node.getBoundingClientRect().right]) }));
   assert(overflow.scrollWidth <= overflow.width, `favorite page must fit the viewport: ${JSON.stringify(overflow)}`);
   assert.deepEqual(errors, []);
-  console.log("android-account-folders-browser: passed (management drawer, rename/delete/default migration/recreation, cross-page batch move and retry, direct card save and retry, late batch receipt, captured-server action cache and account/object reuse fences)");
+  console.log("android-account-folders-browser: passed (folder management, batch move, direct save/retry, scoped action caches, and late marker/delete receipts)");
 } finally { await browser.close(); await fixture.close(); }
+
+async function verifyLocalDetailActions(page) {
+  const results = await page.evaluate(async () => {
+    const [{ createWorkActions }, cache, owner] = await Promise.all([
+      import('/android/modules/fanhao/features/works/actions.js'), import('/android/js/cache.js'), import('/android/js/account-owner.js')
+    ]);
+    const nativeFetch = window.fetch, nativeConfirm = window.confirm;
+    const collected = [];
+    window.confirm = () => true;
+    try {
+      for (const action of ['local-marker', 'local-files/delete']) {
+        for (const boundary of ['server', 'view', 'current']) {
+          const scenario = `${action.split('/')[0]}-${boundary}`;
+          const source = `http://${scenario}-a.fixture`, destination = `http://${scenario}-b.fixture`;
+          const pathname = '/api/works/shared';
+          let activeUrl = source;
+          owner.setAccountOwner(source, 'account:alpha');
+          owner.setAccountOwner(destination, 'account:beta');
+          const work = { id: 'shared', title: 'Source work', localMarkers: [], missingLocal: false };
+          const accepted = { ...work, title: 'Accepted on A', ...(action === 'local-marker' ? { localMarkers: ['A'] } : { missingLocal: true }) };
+          const sentinel = { work: { id: 'shared', title: 'Other server work', localMarkers: [], missingLocal: false } };
+          await cache.writeCachedJson(destination, pathname, sentinel, { fence: cache.captureCachedJsonFence(destination) });
+          let entered, release;
+          const arrived = new Promise(resolve => { entered = resolve; });
+          const gate = new Promise(resolve => { release = resolve; });
+          window.fetch = async (input, options) => {
+            if (input !== source + pathname + '/' + action) return nativeFetch(input, options);
+            entered(options.method);
+            await gate;
+            return new Response(JSON.stringify({ work: accepted }), { headers: { 'Content-Type': 'application/json', 'X-FanHao-Account-Owner': 'account:alpha' } });
+          };
+          const messages = [], refreshed = [];
+          const actions = createWorkActions({ getActiveUrl: () => activeUrl, detailErrorMessage: error => error.message,
+            extractWorkCode: () => '', formatNumber: String, renderMessage: message => messages.push(message),
+            renderWorkDetail: id => refreshed.push(id), renderCurrentView: () => refreshed.push(work.id) });
+          const row = actions.createActionRow(work);
+          document.body.append(row);
+          if (action === 'local-marker') row.querySelector('.local-marker-action').click();
+          else {
+            row.querySelector('.work-more-action').click();
+            [...document.querySelectorAll('.mobile-action-sheet-panel button')].find(button => button.textContent === '删除本地文件').click();
+          }
+          const method = await arrived;
+          if (boundary === 'view') row.remove();
+          if (boundary === 'server') {
+            activeUrl = destination;
+            Object.assign(work, sentinel.work);
+          }
+          release();
+          let values;
+          for (let n = 0; n < 100; n++) {
+            values = await Promise.all([source, destination].map(base => cache.readCachedJson(base, pathname)));
+            if (values.some(value => value?.payload?.work?.title === accepted.title)) break;
+            await new Promise(resolve => setTimeout(resolve, 0));
+          }
+          collected.push({ action, boundary, method, work, accepted, sentinel, source: values[0]?.payload,
+            destination: values[1]?.payload, messages, refreshed });
+          row.remove();
+        }
+      }
+    } finally { window.fetch = nativeFetch; window.confirm = nativeConfirm; }
+    return collected;
+  });
+  for (const result of results) {
+    const label = `${result.action} after ${result.boundary}`;
+    assert.equal(result.method, "POST", label);
+    assert.deepEqual(result.destination, result.sentinel, `${label}: must not overwrite the other server's same-ID cache`);
+    assert.deepEqual(result.source?.work, result.accepted, `${label}: accepted result stays in the original server cache`);
+    assert.equal(result.messages.length, Number(result.boundary === "current"), `${label}: feedback belongs to the visible detail`);
+    assert.deepEqual(result.refreshed, result.boundary === "current" && result.action.endsWith("/delete") ? ["shared"] : [], label);
+    if (result.boundary === "server") assert.deepEqual(result.work, result.sentinel.work, `${label}: must not replace a reused work object`);
+  }
+}
 
 async function verifyDirectFolderSave(page, account, targetId) {
   const saved = await api("/api/works/102");

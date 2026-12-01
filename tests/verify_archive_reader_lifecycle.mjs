@@ -1471,6 +1471,84 @@ async function verifyWarmCoverIdentity() {
   }
 }
 
+async function verifyConcurrentInventoryFiles() {
+  const root = path.join(temporary, "concurrent-inventory");
+  fs.mkdirSync(root);
+  const names = ["a.jpg", "b.jpg", "c.jpg"];
+  const [first, second] = names.map(name => path.join(root, name));
+  for (const name of names) {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, name);
+    fs.utimesSync(file, new Date(1000), new Date(1000));
+  }
+  const opened = [];
+  const gateA = gate();
+  let secondResolved = false;
+  const ops = {
+    ...fs.promises,
+    async readdir(...args) {
+      const entries = await fs.promises.readdir(...args);
+      return entries.sort((left, right) => left.name.localeCompare(right.name));
+    },
+    async lstat(value) {
+      if (value !== root) opened.push(path.basename(value));
+      if (value === first) await gateA.promise;
+      return fs.promises.lstat(value);
+    },
+    async realpath(value) {
+      const canonical = await fs.promises.realpath(value);
+      if (value === second) secondResolved = true;
+      return canonical;
+    }
+  };
+  const options = { rootDir: root, getMaxBytes: () => 1000, cleanupIntervalMs: 60000, cleanupTargetRatio: .8, warn() {} };
+  const reader = createImageReaderCacheService({ ...options, fsOps: ops });
+  services.push(reader);
+  const scan = outcome(reader.statusAsync());
+  try {
+    await until(() => secondResolved, "second file resolves while the first file is held");
+    assert.deepEqual(opened, names.slice(0, 2), "only two files may enter a batch");
+    gateA.resolve();
+    const result = await scan;
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.value.entries.map(entry => entry.relativePath), names,
+      "equal timestamps retain directory order even when probes complete out of order");
+    assert.equal(result.value.currentBytes, names.join("").length);
+  } finally {
+    gateA.resolve();
+    await reader.stop();
+  }
+
+  const gateB = gate();
+  const error = new Error("private file inspection failed");
+  let secondHeld = false;
+  const failing = createImageReaderCacheService({ ...options, fsOps: {
+    ...ops,
+    async lstat(value) {
+      if (value === first) throw error;
+      if (value === second) {
+        secondHeld = true;
+        await gateB.promise;
+      }
+      return fs.promises.lstat(value);
+    }
+  } });
+  services.push(failing);
+  let settled = false;
+  const failedScan = outcome(failing.statusAsync()).then(result => { settled = true; return result; });
+  try {
+    await until(() => secondHeld, "failed scan still owns its held file probe");
+    assert.equal(settled, false);
+    assert.equal(failing.diagnostics().scanning, true);
+    gateB.resolve();
+    assert.strictEqual((await failedScan).error, error);
+  } finally {
+    gateB.resolve();
+    await failing.stop();
+  }
+  scenarios += 2;
+}
+
 async function verifyPhotoCardCoverFallback() {
   const database = galleryDb();
   const album = { id: "empty", sourceRoot: temporary, relativePath: "empty.zip" };
@@ -1764,6 +1842,7 @@ function cleanupOwnedRoot() {
 try {
   if (!inlineCase) {
     await verifyBoundedPool();await verifyChildCloseOwnership();await verifyIndexAuthority();await verifyOldSchemaAndZipIdentity();await verifyPhotoAuthority();await verifyPhotoAuthorityBytes();await verifyPhotoCoverSelection();await verifyAsyncInventory();await verifyCacheInterleavingAndLinks();await verifyWarmCoverIdentity();await verifyPhotoCardCoverFallback();await verifyLateTargetJunction();await verifyHostDrain();
+    await verifyConcurrentInventoryFiles();
   }
   if (!inlineCase) await verifyIndexStampWork();
   if (!inlineCase || inlineCase === "photo-detail-paging") await verifyPhotoDetailPaging();

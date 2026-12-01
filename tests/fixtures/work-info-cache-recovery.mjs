@@ -64,11 +64,11 @@ export function createWorkInfoDatabase({ count = 2 } = {}) {
     db.prepare("INSERT INTO work_series VALUES(?,1)").run(id);
     db.prepare("INSERT INTO collection_items VALUES(1,?,?,NULL,NULL,NULL,'2026','2026')").run(id, id);
   }
-  db.exec("COMMIT");
+  db.exec("ALTER TABLE works ADD COLUMN local_edition TEXT; COMMIT");
   return db;
 }
 
-export function createWorkInfoCacheFixture({ connectStatus = true, count = 2, dependencies: overrides = {} } = {}) {
+export function createWorkInfoCacheFixture({ connectStatus = true, count = 2, dependencies: overrides = {}, nativeWorkRows = false } = {}) {
   const state = { db: createWorkInfoDatabase({ count }), stamp: "fixed", failure: null,
     counts: { row: 0, facet: 0, detail: 0, other: 0 }, onRead: null };
   const owners = new WeakMap();
@@ -103,7 +103,7 @@ export function createWorkInfoCacheFixture({ connectStatus = true, count = 2, de
     if (failure.once) state.failure = null;
     throw Object.assign(new Error(`controlled ${reader} ${phase} failure`), { code: "SQLITE_BUSY" });
   }
-  const info = createWorkInfoService({ getCoreDb, getStamp: () => state.stamp, displayWorkTitle: String,
+  const info = createWorkInfoService({ getCoreDb: nativeWorkRows ? () => state.db : getCoreDb, getStamp: () => state.stamp, displayWorkTitle: String,
     parseJsonArray: parseJson, parseJsonTextArray: parseJson, proxiedRemoteImageUrl: value => value || "",
     proxiedRemoteImageUrlArray: value => value || [], publicRemoteUrl: value => value || "",
     renderInfoMetadataText: () => "Fixture fields", uniqueTextArray: uniqueText });

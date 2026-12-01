@@ -53,9 +53,9 @@ export function checkWebAccountResponse(response, snapshot, explicitOwner = "") 
   }
 }
 
-export function canManageWebLibrary(fallback = false) {
+export function canManageWebLibrary() {
   captureWebAccount();
-  return context.libraryAdmin ?? fallback;
+  return context.libraryAdmin === true;
 }
 
 export function publishWebAccountChange(owner = "") {

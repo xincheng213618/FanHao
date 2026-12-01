@@ -33,7 +33,14 @@ export async function runPeopleIndexSnapshot({ casePattern = "", sourceOverride 
       if (url.pathname === "/api/library") {
         const scope = url.searchParams.get("scope") || "main"; reads.push(scope);
         const prefix = scope === "western" ? "W" : "M";
-        const people = Array.from({ length: 10000 }, (_, index) => ({ id: `${prefix}-${index}`, name: `${prefix} Person ${String(index).padStart(5, "0")}`, workCount: 1, sourceCount: 1, actorProfile: { gender: index % 5 === 0 ? "male" : "female" } }));
+        const people = Array.from({ length: 10000 }, (_, index) => ({
+          id: `${prefix}-${index}`, name: `${prefix} Person ${String(index).padStart(5, "0")}`,
+          workCount: index === 9999 ? 3 : 1, sourceCount: index === 9999 ? 2 : 1,
+          avatarUrl: index === 9996 ? "/fixture-person-avatar.svg" : undefined,
+          coverId: index === 9998 ? "fixture-cover" : undefined,
+          actorProfile: { gender: index % 5 === 0 ? "male" : "female",
+            avatarUrl: index === 9995 || index === 9997 ? "/fixture-person-avatar.svg" : undefined }
+        }));
         return json(res, { scope, people, works: [], totals: {}, user: {}, access: { mode: "local" } });
       }
       if (url.pathname.startsWith("/api/")) return json(res, {});
@@ -89,7 +96,11 @@ export async function runPeopleIndexSnapshot({ casePattern = "", sourceOverride 
         const original = await page.locator(".person-index-card").all();
         await page.evaluate(() => { window.__initialPeopleCards = [...document.querySelectorAll(".person-index-card")]; });
         assert.equal(original.length, 48);
-        assert.equal(await page.locator("#statsRow .stat strong").first().textContent(), "8,000");
+        assert.match(await page.locator("#currentPath").textContent(), /8,000 位人物/);
+        assert.deepEqual(await page.locator("#statsRow .stat strong").allTextContents(), ["8,000", "3", "8,002", "1"]);
+        const startupInspections = await page.evaluate(() => __profileInspections);
+        console.log(`MEASURE people startup: ${startupInspections} profile inspections including sorting and first-page cards`);
+        assert(startupInspections < 25000, "the initial people heading, stats and grid must share the same filtered records");
         const initialReads = reads.length;
         for (let pageNumber = 2; pageNumber <= 4; pageNumber++) {
           await page.evaluate(() => { __profileInspections = 0; });
@@ -159,7 +170,7 @@ export async function runPeopleIndexSnapshot({ casePattern = "", sourceOverride 
         await waitForScope(page, "main");
         assert.equal(await page.locator(".person-index-card").count(), 48, "a matched scope gets its own first page");
         assert.equal(await page.locator("#topAdminLink").evaluate((link) => link.hidden), true,
-          "metadata-only reply must apply current access mode");
+          "metadata-only reply must apply current library permissions");
         assert.deepEqual(await page.evaluate(() => __libraryReplies.at(-1)), { scope: "main", revision: mainRevision, full: false });
 
         await changeScope(page, "western");
@@ -267,7 +278,11 @@ export async function runPeopleIndexSnapshot({ casePattern = "", sourceOverride 
       const request = { scope: url.searchParams.get("scope") || "main", revision: url.searchParams.get("peopleRevision"),
         owner: route.request().headers()["x-fanhao-account-owner"] };
       requests.push(request);
-      return route.fulfill({ headers: { "X-FanHao-Account-Owner": fixtureOwner }, json: await reply(request) });
+      const data = await reply(request);
+      return route.fulfill({ headers: {
+        "X-FanHao-Account-Owner": fixtureOwner,
+        "X-FanHao-Library-Admin": data.access?.mode === "local" ? "1" : "0"
+      }, json: data });
     } });
     return { page, requests };
   }
@@ -292,6 +307,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!option) {
     const source = fs.readFileSync(path.join(publicRoot, "modules/fanhao/people-page.js"), "utf8").replaceAll("\r\n", "\n");
     for (const negative of [
+      { name: "shared startup people projection", pattern: "people index appends", failure: /the initial people heading, stats and grid must share the same filtered records/,
+        edits: [["renderPeopleIndexStats(index);", "renderPeopleIndexStats();"], ["renderPeopleIndex(index.people);", "renderPeopleIndex();"]] },
       { name: "bounded snapshot continuation", pattern: "people index appends", failure: /appending one people page must not rescan all 10000 library records/,
         edits: [["const people = snapshot.people;", "const people = filteredPeople();"]] },
       { name: "retired control snapshot", pattern: "people index retires", failure: /a retired load-more button must not append into a different library scope/,

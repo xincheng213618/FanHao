@@ -1,25 +1,28 @@
 import path from "node:path";
 
 export function createLibraryPathServices({ libraryRoots, extraOpenRoots = [], getAvailableRoots = () => [] }) {
+  let previousRoots = [];
+  let orderedRoots = [];
+
   function rootLabel(rootPath) {
     return rootPath.replace(/[\\/]+$/, "").replaceAll(path.sep, "/");
   }
 
   function relativeFromRoot(fullPath) {
-    const matchingRoot = [...libraryRoots]
-      .sort((a, b) => b.length - a.length)
-      .find((rootPath) => {
-        const relative = path.relative(rootPath, fullPath);
-        return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-      });
-
-    if (!matchingRoot) {
-      return fullPath.replaceAll(path.sep, "/");
+    const roots = Array.isArray(libraryRoots) ? libraryRoots : [...libraryRoots];
+    if (roots.length !== previousRoots.length || roots.some((root, index) => root !== previousRoots[index])) {
+      orderedRoots = [...roots].sort((a, b) => b.length - a.length)
+        .map((root) => ({ root, label: rootLabel(root) }));
+      previousRoots = [...roots];
     }
 
-    const relative = path.relative(matchingRoot, fullPath).replaceAll(path.sep, "/");
-    const label = rootLabel(matchingRoot);
-    return relative ? `${label}/${relative}` : label;
+    for (const { root, label } of orderedRoots) {
+      const relative = path.relative(root, fullPath);
+      if (relative !== "" && (relative.startsWith("..") || path.isAbsolute(relative))) continue;
+      if (!root) break;
+      return relative ? `${label}/${relative.replaceAll(path.sep, "/")}` : label;
+    }
+    return fullPath.replaceAll(path.sep, "/");
   }
 
   function sourcePathToAbsolute(sourcePath) {

@@ -1,8 +1,8 @@
-import { postJson } from "../../../../js/api.js?v=assets-840c3df8b9e4";
+import { postJson } from "../../../../js/api.js?v=assets-7b1ec4efd8a5";
 import { updateCachedWorkDetail } from "./detail-cache.js";
 import { accountChangedError, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
-import { openFanhaoSheet } from "../../sheet.js?v=assets-840c3df8b9e4";
-import { syncFavoriteButton } from "./favorite-folders.js?v=assets-840c3df8b9e4";
+import { openFanhaoSheet } from "../../sheet.js?v=assets-7b1ec4efd8a5";
+import { syncFavoriteButton } from "./favorite-folders.js?v=assets-7b1ec4efd8a5";
 export function createWorkActions(deps) {
   const {
     detailErrorMessage,
@@ -13,21 +13,23 @@ export function createWorkActions(deps) {
     onUserStateChange,
     renderMessage, renderWorkDetail, workMove
   } = deps;
-  const updateCachedDetail = (work, baseUrl = getActiveUrl(), accountScope) => updateCachedWorkDetail(work, baseUrl, accountScope);
+  const currentBaseUrl = () => String(getActiveUrl() || "").replace(/\/+$/u, "");
 
   function createActionRow(work) {
     const actions = document.createElement("div");
     actions.className = "detail-action-row";
-    const markerButton = actionButton("local-marker-action", "", () => toggleLocalMarker(work, "A", markerButton));
+    const owner = captureLocalAction(actions);
+    const markerButton = actionButton("local-marker-action", "", () => toggleLocalMarker(work, "A", markerButton, owner));
     syncMarkerButton(markerButton, work, "A");
     const favoriteButton = actionButton("favorite-action", "", () => toggleFavorite(work, favoriteButton));
     syncFavoriteButton(favoriteButton, work);
-    const moreButton = actionButton("work-more-action", "更多", () => openMoreActions(work, favoriteButton, moreButton));
+    const moreButton = actionButton("work-more-action", "更多", () => openMoreActions(work, favoriteButton, moreButton, owner));
     actions.append(markerButton, favoriteButton, moreButton);
     return actions;
   }
 
-  function openMoreActions(work, favoriteButton, trigger) {
+  function openMoreActions(work, favoriteButton, trigger, owner) {
+    if (!owner.ownsView()) return;
     const code = extractWorkCode(work);
     openFanhaoSheet({
       title: "更多操作",
@@ -59,7 +61,7 @@ export function createWorkActions(deps) {
           label: "删除本地文件",
           variant: "danger wide",
           hidden: !work?.id || work.missingLocal,
-          select: (_value, button) => deleteLocalFiles(work, button)
+          select: (_value, button) => deleteLocalFiles(work, button, owner)
         }
       ]
     });
@@ -101,58 +103,67 @@ export function createWorkActions(deps) {
     button.title = available ? "删除这个作品的本地文件夹，数据库资料会保留" : "";
   }
 
-  async function toggleLocalMarker(work, marker, button) {
+  function captureLocalAction(control) {
+    const baseUrl = currentBaseUrl();
+    const accountScope = captureAccountOwner(baseUrl);
+    const ownsView = () => control.isConnected && currentBaseUrl() === baseUrl && isAccountOwnerCurrent(accountScope);
+    return { baseUrl, accountScope, ownsView };
+  }
+
+  async function toggleLocalMarker(work, marker, button, { baseUrl, accountScope, ownsView }) {
+    if (!ownsView()) return;
+    const original = structuredClone(work);
     const key = String(marker || "A").toUpperCase();
     const markers = new Set(work.localMarkers || []);
     const nextEnabled = !markers.has(key);
-    const previousMarkers = [...markers];
     button.disabled = true;
     button.textContent = nextEnabled ? "标记中" : "移除中";
     try {
-      const data = await postJson(getActiveUrl(), `/api/works/${encodeURIComponent(work.id)}/local-marker`, { marker: key, enabled: nextEnabled });
-      if (data.work) Object.assign(work, data.work);
-      else {
-        if (nextEnabled) markers.add(key);
-        else markers.delete(key);
-        work.localMarkers = [...markers];
-      }
-      syncMarkerButton(button, work, key);
-      updateCachedDetail(work).catch(() => {});
+      const data = await postJson(baseUrl, `/api/works/${encodeURIComponent(original.id)}/local-marker`, { marker: key, enabled: nextEnabled });
+      if (nextEnabled) markers.add(key);
+      else markers.delete(key);
+      const patch = data.work || { localMarkers: [...markers] };
+      void updateCachedWorkDetail({ ...original, ...patch }, baseUrl, accountScope).catch(() => {});
+      if (!ownsView()) return;
+      Object.assign(work, patch);
       renderMessage(nextEnabled ? `${key} 标记已添加。` : `${key} 标记已移除。`, "quiet", false);
     } catch (error) {
-      work.localMarkers = previousMarkers;
-      syncMarkerButton(button, work, key);
-      renderMessage(detailErrorMessage(error, "更新作品标记失败，请稍后重试"), "error", false);
+      if (ownsView()) renderMessage(detailErrorMessage(error, "更新作品标记失败，请稍后重试"), "error", false);
     } finally {
-      button.disabled = false;
-      syncMarkerButton(button, work, key);
+      if (ownsView()) {
+        button.disabled = false;
+        syncMarkerButton(button, work, key);
+      }
     }
   }
 
-  async function deleteLocalFiles(work, button) {
-    if (!work?.id || work.missingLocal) return;
+  async function deleteLocalFiles(work, button, { baseUrl, accountScope, ownsView }) {
+    if (!ownsView() || !work?.id || work.missingLocal) return;
     const title = work.title || work.directoryName || extractWorkCode(work) || "这个作品";
     if (!window.confirm(`确认删除「${title}」的本地文件夹？\n\n数据库资料会保留，删除后会显示为未下载。`)) return;
+    const original = structuredClone(work);
     button.disabled = true;
     button.textContent = "删除中";
     try {
-      const data = await postJson(getActiveUrl(), `/api/works/${encodeURIComponent(work.id)}/local-files/delete`);
-      if (data.work) Object.assign(work, data.work);
-      else work.missingLocal = true;
-      await updateCachedDetail(work).catch(() => null);
+      const data = await postJson(baseUrl, `/api/works/${encodeURIComponent(original.id)}/local-files/delete`);
+      const patch = data.work || { missingLocal: true };
+      await updateCachedWorkDetail({ ...original, ...patch }, baseUrl, accountScope).catch(() => null);
+      if (!ownsView()) return;
+      Object.assign(work, patch);
       const removedEmpty = data.emptyRemovedPaths?.length ? `，并清理 ${formatNumber(data.emptyRemovedPaths.length)} 个空目录` : "";
       renderMessage(`本地文件已删除${removedEmpty}。`, "quiet", false);
-      renderWorkDetail(work.id);
+      renderWorkDetail(original.id);
     } catch (error) {
+      if (!ownsView()) return;
       button.disabled = false;
       button.textContent = "删除失败";
       renderMessage(detailErrorMessage(error, "删除本地文件失败，请稍后重试"), "error", false);
-      window.setTimeout(() => syncDeleteButton(button, work), 1400);
+      window.setTimeout(() => { if (ownsView()) syncDeleteButton(button, work); }, 1400);
     }
   }
 
   async function toggleFavorite(work, button) {
-    const activeBaseUrl = String(getActiveUrl() || "").replace(/\/+$/u, "");
+    const activeBaseUrl = currentBaseUrl();
     const accountScope = captureAccountOwner(activeBaseUrl);
     const cacheWork = structuredClone(work);
     const wasFavorite = Boolean(work.favorite);
@@ -173,7 +184,7 @@ export function createWorkActions(deps) {
       if (!favoriteFolders && data.user) onUserStateChange?.(data.user);
       Object.assign(cacheWork, { favorite: Boolean(data.favorite), favoriteFolderId: String(data.favoriteFolder?.folderId || ""),
         favoriteFolderName: String(data.favoriteFolder?.folderName || "") });
-      if (activeBaseUrl) updateCachedDetail(cacheWork, activeBaseUrl, accountScope).catch(() => {});
+      if (activeBaseUrl) updateCachedWorkDetail(cacheWork, activeBaseUrl, accountScope).catch(() => {});
     } catch (error) {
       syncFavoriteButton(button, work);
       renderMessage(detailErrorMessage(error, "收藏状态更新失败，请稍后重试"), "error", false);

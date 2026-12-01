@@ -30,27 +30,31 @@ const currentSource = fs.readFileSync(ownerUrl, "utf8").replace(/\r\n/g, "\n");
 const indexSlot = "database.exec(AUTHOR_INDEX_SQL)";
 assert.equal(currentSource.split(indexSlot).length, 2, "one optional index installation");
 const withoutIndexFactory = await factory(currentSource.replace(indexSlot, "void AUTHOR_INDEX_SQL"));
+const filteredProfileSlot = "(!profileFiltered || hasBoundedAuthorProfile(database, authorWhere, author, profileIndexLimit))";
+assert.equal(currentSource.split(filteredProfileSlot).length, 2, "one filtered-profile admission check");
+const beforeFilteredProfileFactory = await factory(currentSource.replace(filteredProfileSlot, "!profileFiltered"));
 const testedFactory = disabled ? withoutIndexFactory : createNovelStore;
 const temporary = createVerifiedTempDir("fanhao-novel-author-index-");
 const nativePrepare = DatabaseSync.prototype.prepare;
 const pairs = [];
-let sequence = 0, active = null, fault = null, readerSetup = null, afterProof = null;
+let sequence = 0, active = null, fault = null, readerSetup = null, afterProof = null, afterProfileBound = null;
 let responses = 0, errors = 0, policyChecks = 0;
 const measurements = [];
 const isPage = sql => /^\s*SELECT b\.\*,[\s\S]*LIMIT \? OFFSET \?/u.test(sql);
 const isProof = sql => sql.includes("AS schema_name") && sql.includes("idx_novel_books_author_updated");
 const isCount = sql => /^SELECT COUNT\(\*\) AS count FROM /u.test(sql);
 const isProfile = sql => /GROUP BY TRIM\(author\)/u.test(sql) && !sql.includes("LIMIT ? OFFSET ?");
+const isProfileBound = sql => sql.includes("FROM novel_books INDEXED BY idx_novel_books_author_updated") && sql.includes("LIMIT 1 OFFSET ?");
 DatabaseSync.prototype.prepare = function(sql, ...rest) {
   if (readerSetup && !pairs.some(pair => pair.writer === this)) { const setup = readerSetup; readerSetup = null; setup(this); }
   if (fault?.phase === "prepare" && fault.matches(sql)) { const error = fault.error; fault = null; throw error; }
-  const originalSql = sql, database = this, page = isPage(sql), count = isCount(sql), profile = isProfile(sql);
+  const originalSql = sql, database = this, page = isPage(sql), count = isCount(sql), profile = isProfile(sql), profileBound = isProfileBound(sql);
   if (active?.visits && (page || count)) {
     this.function("fixture_author_visit", value => { active[page ? "pageVisits" : "countVisits"]++; return value; });
     sql = sql.replace("b.status = 'ok'", "b.status = 'ok' AND fixture_author_visit(b.status) = 'ok'");
   }
-  if (active?.visits && profile) {
-    this.function("fixture_profile_visit", value => { active.profileVisits++; return value; });
+  if (active?.visits && (profile || profileBound)) {
+    this.function("fixture_profile_visit", value => { active[profile ? "profileVisits" : "profileBoundVisits"]++; return value; });
     sql = sql.replace("status = 'ok'", "status = 'ok' AND fixture_profile_visit(status) = 'ok'");
   }
   const statement = nativePrepare.call(this, sql, ...rest);
@@ -68,10 +72,11 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
         active.plan = plan(originalSql); active.sql = originalSql;
         assert.deepEqual(plan(sql), active.plan, "visit callback preserves the unmodified native page plan");
       }
-      if (active && profile && key === "get") {
+      if (active && (profile || profileBound) && key === "get") {
         const plan = text => nativePrepare.call(database, "EXPLAIN QUERY PLAN " + text).all(...args).map(row => row.detail);
-        active.profilePlan = plan(originalSql);
-        assert.deepEqual(plan(sql), active.profilePlan, "visit callback preserves the unmodified profile plan");
+        const planKey = profile ? "profilePlan" : "profileBoundPlan";
+        active[planKey] = plan(originalSql);
+        assert.deepEqual(plan(sql), active[planKey], "visit callback preserves the unmodified profile plan");
       }
       if (active && ["get", "all"].includes(key)
         && (/COUNT\(DISTINCT TRIM\(author\)\)/u.test(originalSql) || /GROUP BY TRIM\(author\)/u.test(originalSql))) {
@@ -79,6 +84,7 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
       }
       const result = value.apply(target, args);
       if (isProof(originalSql) && key === "all" && afterProof) { const action = afterProof; afterProof = null; action(); }
+      if (profileBound && key === "get" && afterProfileBound) { const action = afterProfileBound; afterProfileBound = null; action(); }
       return result;
     };
   } });
@@ -113,7 +119,7 @@ function compare(target, params, label = "complete DTO", method = "listBooks") {
   assert.deepEqual(next, old, label); assert.equal(JSON.stringify(next), JSON.stringify(old), label + " wire order"); responses++; return next;
 }
 function measure(owner, params, visits = false, method = "listBooks") {
-  active = { reads: 0, probes: 0, visits, countVisits: 0, pageVisits: 0, profileVisits: 0 };
+  active = { reads: 0, probes: 0, visits, countVisits: 0, pageVisits: 0, profileVisits: 0, profileBoundVisits: 0 };
   try { return { result: invoke(owner, method, params), ...active }; } finally { active = null; }
 }
 function sameError(first, second, label) {
@@ -182,6 +188,11 @@ function verifyResponses() {
   const profile = compare(aggregate, { author: "Writer", offset: "3" }, "profile aggregate visits rows in original order", "authorDetail");
   assert.equal(profile.author.sizeBytes, 5, "index order would overflow before cancellation");
   assert(measure(aggregate.current, { author: "Writer", offset: "3" }, false, "authorDetail").profilePlan.some(line => line.includes("idx_novel_books_author_updated")));
+  const filteredProfile = { author: "Writer", q: "absent title" };
+  const filtered = compare(aggregate, filteredProfile, "an empty filtered page still aggregates the original full author", "authorDetail");
+  assert.equal(filtered.total, 0);
+  assert.equal(filtered.author.sizeBytes, 5);
+  assert.equal(measure(aggregate.current, filteredProfile, true, "authorDetail").profileBoundVisits, 3, "mixed text/BLOB authors qualify in the same index range");
   const truncatedAuthor = "x".repeat(79) + "\t";
   book(aggregate.writer, "truncated-author", 1, { author: truncatedAuthor, size_bytes: 0 });
   const truncatedParams = { author: truncatedAuthor + "suffix" };
@@ -192,6 +203,8 @@ function verifyResponses() {
   aggregate.writer.exec("CREATE INDEX fixture_profile_legacy ON novel_books(category)");
   compare(aggregate, { author: "Writer", offset: "3" }, "legacy profile SQL retains exact aggregation", "authorDetail");
   assert(!measure(aggregate.current, { author: "Writer", offset: "3" }, false, "authorDetail").profilePlan.some(line => line.includes("idx_novel_books_author_updated")));
+  compare(aggregate, filteredProfile, "a filtered legacy profile retains exact aggregation", "authorDetail");
+  assert.equal(measure(aggregate.current, filteredProfile, true, "authorDetail").profileBoundPlan, undefined);
 }
 function verifyLegacy() {
   for (const [label, mutate] of [
@@ -247,6 +260,20 @@ function verifyErrorsAndWal() {
   assert.equal(afterProof, null);
   assert.deepEqual({ ...concurrentProfile, listRevision: null }, { ...expectedProfile, listRevision: null }, "profile and page share the original WAL snapshot");
   assert.equal(compare(profileSnapshot, profileParams, "next profile sees external write", "authorDetail").author.bookCount, 2);
+  const filteredProfileParams = { ...profileParams, q: "Book" };
+  const expectedFiltered = compare(profileSnapshot, filteredProfileParams, "filtered profile before external write", "authorDetail");
+  for (const phase of ["prepare", "get"]) {
+    fault = { phase, matches: isProfileBound, error: new Error("synthetic author range proof failure") };
+    const failed = measure(profileSnapshot.current, filteredProfileParams, false, "authorDetail");
+    assert.equal(fault, null);
+    assert.deepEqual(failed.result, expectedFiltered, "optional range failure falls back to the original full profile");
+    assert(!failed.profilePlan.some(line => line.includes("idx_novel_books_author_updated")));
+  }
+  afterProfileBound = () => profileSnapshot.writer.exec("UPDATE novel_books SET author='Sparse' WHERE id='b3'");
+  const concurrentFiltered = invoke(profileSnapshot.current, "authorDetail", filteredProfileParams);
+  assert.equal(afterProfileBound, null);
+  assert.deepEqual({ ...concurrentFiltered, listRevision: null }, { ...expectedFiltered, listRevision: null }, "filtered page, range proof and aggregate share one WAL snapshot");
+  assert.equal(compare(profileSnapshot, filteredProfileParams, "next filtered profile sees external write", "authorDetail").author.bookCount, 3);
   for (const [phase, matches] of [["prepare", isPage], ["all", isPage], ["get", isCount]]) {
     const invoke = owner => { fault = { phase, matches, error: new Error("synthetic native failure") }; return owner.listBooks(url({ author: "Writer", limit: "8" })); };
     sameError(() => invoke(target.previous), () => invoke(target.current), "original SQL " + phase); assert.equal(fault, null);
@@ -286,6 +313,7 @@ async function verifyScale() {
       statement.run(id, "Book " + String(index).padStart(6, "0"), index < 10 ? "Sparse" : index < 1010 ? "Common" : "Other",
         "synthetic://" + id, id, id + ".txt", new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString());
     }
+    target.writer.exec("INSERT INTO novel_reading_state(book_id, chapter_index, scroll_ratio, updated_at) VALUES ('b0', 1, .5, 'synthetic')");
     target.writer.exec("COMMIT"); insertTimes.push(performance.now() - start); target.current.summary();
   }
   await verifyProfileScale(indexed);
@@ -349,6 +377,7 @@ async function verifyScale() {
 
 async function verifyProfileScale(target) {
   const previous = beforeProfileFactory({ dbPath: target.dbPath });
+  const previousFiltered = beforeFilteredProfileFactory({ dbPath: target.dbPath });
   async function route(owner, author, filters = {}) {
     const response = {};
     const requestUrl = new URL(`http://fixture.invalid/api/novels/authors/${encodeURIComponent(author)}?limit=40`);
@@ -389,25 +418,43 @@ async function verifyProfileScale(target) {
     }
     assert.deepEqual(await route(previous, "Absent"), { status: 404 });
     assert.deepEqual(await route(target.current, "Absent"), { status: 404 });
-    for (const params of [
-      { author: "Other", limit: "40" },
-      { author: "Sparse", limit: "40", q: "", search: " Book " },
-      { author: "Sparse", limit: "40", category: " 分类 " },
-      { author: "Sparse", limit: "40", reading: "YES" }
+    for (const [author, filters, pageBooks, boundVisits, profileVisits] of [
+      ["Sparse", { q: "", search: " Book " }, 10, 10, 10],
+      ["Sparse", { q: "missing title" }, 0, 10, 10],
+      ["Sparse", { category: " 分类 " }, 10, 10, 10],
+      ["Sparse", { reading: "YES" }, 1, 10, 10],
+      ["Sparse", { readingStatus: "review" }, 1, 10, 10],
+      ["Common", { q: "Book 00010" }, 10, 1000, 1000],
+      ["Other", { q: "Book 019999" }, 1, 8193, 100000],
+      ["Other", { q: "missing title" }, 0, 8193, 100000],
+      ["Other", { q: "Book" }, 98990, 0, 100000],
+      ["Other", {}, 98990, 0, 100000]
     ]) {
-      const before = measure(previous, params, false, "authorDetail");
-      const after = measure(target.current, params, false, "authorDetail");
-      assert.deepEqual(after.result, before.result, "dense or filtered author detail preserves complete response");
-      assert.deepEqual(after.profilePlan, before.profilePlan, "dense or filtered profiles retain the original aggregate plan");
-      const { author, ...filters } = params;
-      assert.equal(JSON.stringify(await route(target.current, author, filters)), JSON.stringify(await route(previous, author, filters)));
+      const params = { author, limit: "40", ...filters };
+      const before = measure(previousFiltered, params, true, "authorDetail");
+      const after = measure(target.current, params, true, "authorDetail");
+      assert.deepEqual(after.result, before.result, "filtered author detail preserves the complete existing response");
+      assert.equal(after.result.total, pageBooks);
+      assert.equal(before.profileVisits, 100000, "the previous aggregate scans all active books");
+      assert.equal(after.profileVisits, profileVisits);
+      assert.equal(after.profileBoundVisits, boundVisits);
+      if (boundVisits) {
+        assert.deepEqual(after.profileBoundPlan, ["SEARCH novel_books USING INDEX idx_novel_books_author_updated (<expr>=?)"], "the sentinel uses one bounded index range with no sort");
+      } else assert.equal(after.profileBoundPlan, undefined, "an unfiltered or already large page does not need a probe");
+      if (profileVisits === 100000) assert.deepEqual(after.profilePlan, before.profilePlan, "dense profiles keep the original aggregate plan");
+      else assert(after.profilePlan.some(line => line.includes("SEARCH novel_books USING INDEX idx_novel_books_author_updated")));
+      assert.equal(JSON.stringify(await route(target.current, author, filters)), JSON.stringify(await route(previousFiltered, author, filters)));
+      console.log(JSON.stringify({ check: "novel-filtered-author-profile", author, filters, pageBooks,
+        beforeVisits: before.profileVisits, afterVisits: after.profileBoundVisits + after.profileVisits }));
     }
     const whitespace = { q: "   ", search: "Book", category: " all ", reading: " YES " };
     const normalized = measure(target.current, { author: "Sparse", limit: "40", ...whitespace }, true, "authorDetail");
     assert.equal(normalized.profileVisits, 10, "profile eligibility uses the list's normalized filters");
+    assert.equal(normalized.profileBoundPlan, undefined, "the normalized unfiltered page already supplies the bound");
     assert.equal(JSON.stringify(await route(target.current, "Sparse", whitespace)), JSON.stringify(await route(previous, "Sparse", whitespace)));
   } finally {
     previous.invalidate();
+    previousFiltered.invalidate();
   }
 }
 try {

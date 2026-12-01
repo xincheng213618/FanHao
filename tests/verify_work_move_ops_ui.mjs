@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
 import {
   createWorkMoveCleanupRetryGuard,
   fetchWorkMoveJobWithBackoff,
@@ -381,7 +383,7 @@ try {
   const cleanupController = createWorkMoveOpsController({
     api: async (requestPath, options = {}) => {
       cleanupRequests.push({ requestPath, method: options.method || "GET" });
-      if (options.method === "POST") return { job: { id: "cleanup-retry-job", status: "cleanup_pending", retryRequired: false } };
+      if (options.method === "POST") return { job: { id: "cleanup-retry-job", workId: "1", status: "cleanup_pending", attempts: 2, retryRequired: false } };
       return { jobs: [], summary: {} };
     },
     formatBytes: String,
@@ -454,8 +456,131 @@ assert.match(resumeMoveSource, /const completed = await waitForWorkMoveJob\(job\
 assert.match(playerSource, /createCompletedWorkMoveReloader/);
 assert.match(playerSource, /await applyCompletedMoveJob\(completedJob\)/);
 assert.match(playerSource, /if \(await applyCompletedMoveJob\(completed\)\) showNotice\("迁移任务已完成"\)/);
-assert.match(playerSource, /showReloadFailure: \(\) => showNotice\("迁移已完成，但刷新作品资料失败。请手动刷新页面后重试。"\)/);
+assert.match(playerSource, /showReloadFailure: \(\) => showMoveRecoveryNotice\("迁移已完成，但刷新作品资料失败。请手动刷新页面后重试。"\)/);
 assert.doesNotMatch(playerSource, /completedJob\.result|result\.work/);
 assert.doesNotMatch(panelSource, /plan_json|request_json|result_json|oldDir|newDir/);
+
+const retryChrome = [process.env.CHROME_PATH,
+  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+  "/usr/bin/chromium", chromium.executablePath()].find((candidate) => candidate && fs.existsSync(candidate));
+assert.ok(retryChrome, "a Chromium executable is required for the work move ops browser fixture");
+const panelMarkup = adminHtml.match(/<section class="admin-panel work-move-ops-panel"[\s\S]*?<\/section>/)?.[0];
+assert.ok(panelMarkup);
+const panelPage = `<!doctype html><main data-admin-view="tasks" class="active">${panelMarkup}</main>
+  <script type="module">
+    import { createWorkMoveOpsController } from "/panel.js";
+    async function api(path, options) {
+      const response = await fetch(path, options);
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw Object.assign(new Error(payload.error), { statusCode: response.status });
+      return payload;
+    }
+    window.movePanel = createWorkMoveOpsController({ api, formatBytes: String, formatDateTime: String,
+      root: document.getElementById("adminWorkMoveOps") });
+  </script>`;
+const failed = { id: "fixture-retry", workId: "1", status: "failed", phase: "copying", recoverable: true, attempts: 1 };
+const other = { ...failed, id: "fixture-other", workId: "2" };
+const accepted = { ...failed, status: "queued", phase: "queued", attempts: 2 };
+const failedAgain = { ...failed, attempts: 2 };
+let retryState = failed, retryResult, postGate, exactUnavailable, exactReads = 0, retryPosts = 0;
+const retryServer = createServer(async (request, response) => {
+  const url = new URL(request.url, "http://fixture");
+  if (url.pathname === "/panel.js") {
+    response.writeHead(200, { "Content-Type": "text/javascript" }).end(panelSource);
+    return;
+  }
+  if (url.pathname === "/") {
+    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(panelPage);
+    return;
+  }
+  let payload;
+  if (url.pathname === `/api/work-move-jobs/${failed.id}/retry` && request.method === "POST") {
+    retryPosts += 1;
+    const gate = postGate;
+    gate.arrived.resolve();
+    await gate.release.promise;
+    retryState = retryResult;
+    response.writeHead(202, { "Content-Type": "application/json" }).end('{"incompleteReceipt":');
+    return;
+  }
+  if (url.pathname === `/api/work-move-jobs/${failed.id}`) {
+    exactReads += 1;
+    if (exactUnavailable) {
+      exactUnavailable = false;
+      response.writeHead(503, { "Content-Type": "application/json" }).end('{"error":"fixture exact read unavailable"}');
+      return;
+    }
+    payload = { job: retryState };
+  } else if (url.pathname === "/api/work-move-jobs") {
+    const statuses = url.searchParams.get("status")?.split(",") || [];
+    payload = { jobs: [retryState, other].filter(({ status }) => !statuses.length || statuses.includes(status)), summary: {} };
+  }
+  if (payload) response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(payload));
+  else response.writeHead(404).end();
+});
+let retryBrowser;
+try {
+  await new Promise((resolve) => retryServer.listen(0, "127.0.0.1", resolve));
+  retryBrowser = await chromium.launch({ executablePath: retryChrome, headless: true });
+  for (const scenario of ["accepted", "switched", "failed-again", "unchanged", "read-error"]) {
+    const switchJob = scenario === "switched", failedRead = scenario === "read-error", unchanged = scenario === "unchanged";
+    retryState = failed;
+    retryResult = scenario === "failed-again" ? failedAgain : scenario === "unchanged" ? failed : accepted;
+    exactUnavailable = failedRead;
+    postGate = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+    const page = await retryBrowser.newPage();
+    page.setDefaultTimeout(5000);
+    const before = { retryPosts, exactReads };
+    try {
+      await page.goto(`http://127.0.0.1:${retryServer.address().port}`);
+      await page.locator("[data-work-move-status]").selectOption("failed,rolled_back");
+      const retry = page.locator('[data-work-move-action="retry"]');
+      await retry.click();
+      await postGate.arrived.promise;
+      await page.evaluate(() => window.movePanel.load({ quiet: true }));
+      assert.equal(await retry.isDisabled(), true, "list refresh must keep a retry locked until its receipt is read");
+      await retry.dispatchEvent("click");
+      if (switchJob) {
+        await page.locator('[data-work-move-action="card"][data-work-move-job-id="fixture-other"]').click();
+        await page.evaluate(() => window.movePanel.load());
+      }
+      const notice = page.locator("[data-work-move-notice]");
+      const previousNotice = await notice.textContent();
+      const exactRead = (response) => response.url().endsWith(`/api/work-move-jobs/${failed.id}`);
+      const exact = page.waitForResponse(exactRead);
+      postGate.release.resolve();
+      await (await exact).finished();
+      if (failedRead || unchanged) {
+        const verify = page.getByRole("button", { name: "核对重试结果", exact: true });
+        await notice.getByText(failedRead ? /暂不可读/ : /尚未确认重试已接单/).waitFor();
+        assert.equal(await verify.isEnabled(), true);
+        const reread = page.waitForResponse(exactRead);
+        await verify.click();
+        await (await reread).finished();
+      }
+      if (retryResult === accepted) {
+        await page.waitForFunction(() => !document.querySelector('[data-work-move-action="card"][data-work-move-job-id="fixture-retry"]'));
+      } else {
+        await notice.getByText(unchanged ? /^仍未看到.*fixture-retry.*失败/ : /^任务 fixture-retry.*失败/).waitFor();
+      }
+      assert.equal(retryPosts - before.retryPosts, 1, "a pending retry posts only once");
+      assert.equal(exactReads - before.exactReads, failedRead || unchanged ? 2 : 1,
+        "a lost retry response and manual receipt check read by ID even outside the filtered list");
+      if (switchJob) assert.equal(await notice.textContent(), previousNotice, "a prior job's receipt must not replace the current notice");
+      else if (retryResult === accepted) {
+        assert.match(await notice.textContent(), /fixture-retry.*排队中/);
+        assert.equal(await retry.isEnabled(), true, "the other job remains actionable");
+      } else assert.equal(await retry.isEnabled(), true, "a confirmed failure or an unchanged record leaves an explicit retry action");
+    } finally {
+      postGate.release.resolve();
+      await page.close();
+    }
+  }
+} finally {
+  await retryBrowser?.close();
+  retryServer.closeAllConnections();
+  await new Promise((resolve) => retryServer.close(resolve));
+}
 
 console.log("work-move-ops-ui: ok (sanitized retry UX, single-flight polling, focus restoration, finite player backoff)");

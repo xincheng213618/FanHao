@@ -47,7 +47,7 @@ async function until(check) {
 const error = name => Object.assign(new Error(name), { code: name });
 const flatten = failure => failure instanceof AggregateError ? failure.errors.flatMap(flatten) : [failure];
 const parallelResources = ["imageLibraryService", "videoProbeService", "mediaResponseService", "mediaStreamService", "archiveImageService", "imageReaderCacheService", "workCoverMutationService", "mediaBlobStore", "fileServer", "staticFiles"];
-const orderedResources = ["accessAnalyticsService", "workMoveJobService", "actorProfilePublicationLifecycleService", "actorProfileOutboxService", "moduleRegistry", "accountUserStateService", "closeAccounts"];
+const orderedResources = ["adminTaskService", "accessAnalyticsService", "workMoveJobService", "actorProfilePublicationLifecycleService", "actorProfileOutboxService", "moduleRegistry", "accountUserStateService", "closeAccounts"];
 
 function mainFixture({ failures = {}, gates = {}, staticFiles = null, handler = () => {}, hostFactory = options => options } = {}) {
   const events = [];
@@ -114,20 +114,22 @@ add("main:sync-and-async-parallel-failures-preserve-all-other-cleanups", async (
   assert.deepEqual(f.events, [...parallelResources, ...orderedResources]);
 });
 add("main:ordered-close-gate-and-mixed-errors-do-not-close-accounts-early", async () => {
-  const gate = deferred(), early = error("FILE_FAILURE"), later = error("MODULE_FAILURE");
-  const f = mainFixture({ failures: { fileServer: early, moduleRegistry: later }, gates: { workMoveJobService: gate } });
-  let actual;
-  const pending = f.options.stop().catch(caught => { actual = caught; });
-  await until(() => f.events.includes("workMoveJobService"));
-  assert(!f.events.includes("moduleRegistry")); assert(!f.events.includes("closeAccounts"));
-  gate.resolve(); await pending; assert.deepEqual(flatten(actual), [early, later]);
-  assert.deepEqual(f.events, [...parallelResources, ...orderedResources]);
+  for (const resource of ["adminTaskService", "workMoveJobService"]) {
+    const gate = deferred(), early = error("FILE_FAILURE"), later = error("MODULE_FAILURE");
+    const f = mainFixture({ failures: { fileServer: early, moduleRegistry: later }, gates: { [resource]: gate } });
+    let actual;
+    const pending = f.options.stop().catch(caught => { actual = caught; });
+    await until(() => f.events.includes(resource));
+    assert(!f.events.includes("moduleRegistry")); assert(!f.events.includes("closeAccounts"));
+    gate.resolve(); await pending; assert.deepEqual(flatten(actual), [early, later]);
+    assert.deepEqual(f.events, [...parallelResources, ...orderedResources]);
+  }
 });
 add("main:success-and-stop-admission-retain-order", async () => {
   const f = mainFixture(); await f.options.beginStop(); await f.options.stop();
-  assert.deepEqual(f.events.slice(0, 9), ["staticFiles", "fileServer", "videoProbeService", "mediaResponseService", "mediaStreamService", "archiveImageService", "imageReaderCacheService", "mediaBlobStore", "workCoverMutationService"].map(name => `begin:${name}`));
-  assert(f.events.includes("begin:moduleRegistry"));
-  assert.deepEqual(f.events.slice(10), [...parallelResources, ...orderedResources]);
+  const beginResources = ["staticFiles", "fileServer", "videoProbeService", "mediaResponseService", "mediaStreamService", "archiveImageService",
+    "imageReaderCacheService", "mediaBlobStore", "workCoverMutationService", "adminTaskService", "moduleRegistry"];
+  assert.deepEqual(f.events, [...beginResources.map(name => `begin:${name}`), ...parallelResources, ...orderedResources]);
 });
 add("main:actual-http-head-held-static-close-refuses-clean-exit", async () => {
   const gate = deferred(), exits = [], logs = [], operations = [];

@@ -35,7 +35,7 @@ function createServices(stateService) {
     getLibrary: () => library, getUserState: stateService.state, userStateService: stateService
   });
   const playback = createPlaybackProgressService({
-    getLibrary: () => library, publicFavoriteFolders: favorites.publicFavoriteFolders,
+    getLibrary: () => library, publicFavoriteSummary: favorites.publicFavoriteSummary,
     recentWatchedDays: 7, getUserState: stateService.state, userStateService: stateService
   });
   return { favorites, playback };
@@ -88,7 +88,17 @@ try {
   for (const [user, position] of [[alice, 35], [bob, 79], [alice, 35]]) service.runForUser(user, () => {
     assert.equal(playback.getWorkProgress(work1).position, position, "Shared work object cache leaked another owner's progress");
     assert.deepEqual(playback.historyWorks().map((work) => work.id), [work1.id]);
-    assert.equal(playback.userStateSummary().favoriteCount, 1);
+    const knownWork = library.worksById.has;
+    let favoriteChecks = 0;
+    library.worksById.has = function (id) { favoriteChecks++; return knownWork.call(this, id); };
+    try {
+      const summary = playback.userStateSummary();
+      assert.equal(summary.favoriteCount, 1);
+      assert.equal(summary.favoriteFolders.find(folder => folder.id === (user === alice ? folderId : "default"))?.count, 1);
+      assert.equal(favoriteChecks, 1, "the overview count and folder counts must share each favorite membership lookup");
+    } finally {
+      delete library.worksById.has;
+    }
   });
   assert.equal(fs.readFileSync(statePath, "utf8"), beforeLegacy, "Account writes changed the legacy file");
   assert.equal(playback.getWorkProgress(work1), null);

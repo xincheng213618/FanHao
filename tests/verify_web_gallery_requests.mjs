@@ -33,7 +33,12 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture"), key = `${url.pathname}${url.search}`;
     requests.set(key, (requests.get(key) || 0) + 1);
-    if (req.headers["x-fixture-owner"] && url.pathname.startsWith("/api/")) res.setHeader("X-FanHao-Account-Owner", req.headers["x-fixture-owner"]);
+    if (url.pathname.startsWith("/api/")) {
+      const owner = req.headers["x-fixture-owner"] || "guest";
+      // The default fixture session is a guest connecting directly over loopback.
+      res.setHeader("X-FanHao-Account-Owner", owner);
+      res.setHeader("X-FanHao-Library-Admin", owner === "guest" ? "1" : "0");
+    }
     if (url.pathname.startsWith('/api/')) apiMethods.push({ method: req.method, url: key });
     if (fullscreenDenied) res.setHeader('Permissions-Policy', 'fullscreen=()');
     try {
@@ -620,6 +625,170 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.match(await page.locator('.gallery-photo-album-card').first().innerText(), /Album B/);
       } finally { releaseSummaryGates(overview, obsolete, sorted, category, detail, search); collectionShelf = null; await page.close(); }
     });
+    await run("photo catalog pagination indexes only added rows and preserves a rebased directory", async () => {
+      const person = "Merge Person Fixture", total = 1120, selector = ".gallery-photo-album-card";
+      let albums = Array.from({ length: total }, (_, index) => ({
+        ...listItem(`merge-scale-${index}`), coverUrl: "", personName: person, contentImageCount: 12
+      }));
+      let revision = "merge-v1";
+      const ranges = [];
+      collectionShelf = url => {
+        assert.equal(url.searchParams.get("person"), person);
+        const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
+        ranges.push([offset, limit]);
+        const items = albums.slice(offset, offset + Math.min(limit, revision === "merge-v1" ? Infinity : 240));
+        return { items, mode: "photo", photoView: "albums", offset, limit, total, listRevision: revision, facets: {} };
+      };
+      const page = await newPage({ real: true, route: `/photo/albums?person=${encodeURIComponent(person)}`, waitReady: false });
+      try {
+        const more = page.locator(".gallery-more"), cards = page.locator(selector);
+        const append = () => more.evaluate(button => button.click());
+        const waitRows = count => page.waitForFunction(({ selector, count }) => document.querySelectorAll(selector).length === count, { selector, count });
+        for (let count = 80; count < 960; count += 80) { await waitRows(count); await append(); }
+        await waitRows(960);
+        await measurePhotoCatalogIndexWrites(page, selector);
+        ranges.length = 0;
+        await append(); await waitRows(1040);
+        const continuation = await page.evaluate(() => __readListIndexWrites());
+        assert.equal(continuation.retained, 960);
+        assert.deepEqual(ranges, [[960, 80]]);
+        revision = "merge-v2";
+        albums = [{ ...albums[1], title: "New revision B" }, albums[0], ...albums.slice(2)];
+        albums[243] = { ...albums[230], title: "Duplicate replacement" };
+        ranges.length = 0;
+        await append(); await waitRows(1119);
+        const rebase = await page.evaluate(() => __readListIndexWrites(true));
+        console.log("PHOTO_CATALOG_INDEX_WRITES", JSON.stringify({ continuation: continuation.writes, rebase: rebase.writes }));
+        assert.equal(continuation.writes, 80, "an accepted continuation must index only new album positions");
+        assert.equal(rebase.writes, 1119, "a multi-page rebase must index each unique album position once");
+        assert.deepEqual(ranges, [[1040, 80], [0, 1120], [240, 880], [480, 640], [720, 400], [960, 160]],
+          "the rebase must advance by the raw positions consumed, including the overlapping item");
+        assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.galleryAlbumId)), [...new Set(albums.map(album => album.id))]);
+        assert.match(await cards.first().textContent(), /New revision B/);
+        assert.match(await page.locator(`${selector}[data-gallery-album-id="merge-scale-230"]`).textContent(), /Duplicate replacement/);
+        assert.equal(await more.count(), 0);
+      } finally { collectionShelf = null; await page.close(); }
+    });
+    await run("photo catalog pagination keeps accepted positions through failed and obsolete rebases", async () => {
+      const person = "Rebase Owner Fixture", other = "New Owner Fixture", total = 320, selector = ".gallery-photo-album-card";
+      const path = value => `/photo/albums?person=${encodeURIComponent(value)}`;
+      const albums = Array.from({ length: total }, (_, index) => ({
+        ...listItem(`merge-scale-${index}`), coverUrl: "", personName: person, contentImageCount: 12
+      }));
+      const reversed = [...albums].reverse();
+      let revision = "merge-v1";
+      collectionShelf = url => {
+        const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
+        const selected = url.searchParams.get("person") === person;
+        const items = selected ? (revision === "merge-v1" ? albums : reversed).slice(offset, offset + Math.min(limit, 80))
+          : [{ ...listItem("new-owner"), coverUrl: "", personName: other, contentImageCount: 12 }];
+        return { items, mode: "photo", photoView: "albums", offset, limit, total: selected ? total : 1, listRevision: revision, facets: {} };
+      };
+      const rebasePage = limit => url => url.pathname === "/api/image-library/items" && url.searchParams.get("person") === person
+        && url.searchParams.get("offset") === "80" && url.searchParams.get("limit") === String(limit);
+      const failed = hold(rebasePage(160), "Synthetic rebase interrupted");
+      const stale = hold(rebasePage(240));
+      const page = await newPage({ real: true, route: path(person), waitReady: false });
+      try {
+        const more = page.locator(".gallery-more"), cards = page.locator(selector);
+        const append = () => more.evaluate(button => button.click());
+        const waitRows = count => page.waitForFunction(({ selector, count }) => document.querySelectorAll(selector).length === count, { selector, count });
+        const visibleIds = () => cards.evaluateAll(nodes => nodes.map(node => node.dataset.galleryAlbumId));
+        await waitRows(80); await append(); await waitRows(160);
+        await measurePhotoCatalogIndexWrites(page, selector);
+        revision = "merge-v2"; await append(); await requested(failed);
+        assert.deepEqual(await visibleIds(), albums.slice(0, 160).map(album => album.id));
+        await settle(page, failed);
+        assert.match(await more.textContent(), /^重试/);
+        assert.deepEqual(await page.evaluate(() => __readListIndexWrites()), { writes: 80, retained: 160 });
+        revision = "merge-v1"; await append(); await waitRows(240);
+        assert.deepEqual(await page.evaluate(() => __readListIndexWrites(true)), { writes: 80, retained: 160 },
+          "failure must preserve the accepted index for a same-revision continuation");
+        assert.deepEqual(await visibleIds(), albums.slice(0, 240).map(album => album.id));
+        revision = "merge-v2"; await append(); await requested(stale);
+        await navigateRoute(page, path(other)); await waitRows(1);
+        await settle(page, stale);
+        assert.deepEqual(await visibleIds(), ["new-owner"]);
+        assert.equal(new URL(page.url()).searchParams.get("person"), other);
+      } finally { releaseSummaryGates(failed, stale); collectionShelf = null; await page.close(); }
+    });
+    await run("photo person albums append keeps mounted cards and refreshes the person count", async () => {
+      const person = "Fixture Person";
+      let albums = Array.from({ length: 480 }, (_, index) => ({
+        ...listItem(`person-${index}`), personName: person,
+        coverUrl: index < 20 ? `/synthetic/person-${index}/cover.svg` : "", contentImageCount: 30
+      }));
+      let total = 475, listRevision = "person-albums-v1";
+      const isPage = (url, offset) => url.pathname === "/api/image-library/items"
+        && url.searchParams.get("person") === person && Number(url.searchParams.get("offset")) === offset;
+      collectionShelf = (url) => {
+        const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
+        return { items: albums.slice(offset, offset + limit), mode: "photo", photoView: "albums",
+          offset, limit, total, listRevision, facets: {} };
+      };
+      const failure = hold(url => isPage(url, 320), "合成人物套图续页失败");
+      const retry = hold(url => isPage(url, 320));
+      const reordered = hold(url => isPage(url, 400));
+      const prefix = hold(url => isPage(url, 0) && url.searchParams.get("limit") === "480");
+      const page = await newPage({ real: true, route: `/photo/albums?person=${encodeURIComponent(person)}`, waitReady: false });
+      try {
+        const more = page.locator(".gallery-more"), cards = page.locator(".gallery-photo-album-card");
+        const personCount = page.locator(".gallery-person-bar-text span");
+        const waitRows = count => page.waitForFunction(count => document.querySelectorAll(".gallery-photo-album-card").length === count, count);
+        const append = () => more.evaluate(button => button.click());
+        for (let count = 80; count < 320; count += 80) { await waitRows(count); await append(); }
+        await waitRows(320);
+        assert.equal(await personCount.textContent(), "475 套图");
+        await cards.nth(200).focus();
+        await page.evaluate(() => {
+          const cards = [...document.querySelectorAll(".gallery-photo-album-card")];
+          const images = cards.slice(0, 20).map(card => card.querySelector("img"));
+          const more = document.querySelector(".gallery-more"), bar = document.querySelector(".gallery-person-bar");
+          const active = document.activeElement, make = Document.prototype.createElement;
+          let created = 0;
+          Document.prototype.createElement = function (...args) { created++; return make.apply(this, args); };
+          window.measurePhotoPersonAppend = (finish = false) => {
+            if (finish) Document.prototype.createElement = make;
+            return { created, retained: cards.filter(card => card.isConnected).length,
+              images: images.filter(image => image?.isConnected).length, more: more.isConnected, bar: bar.isConnected,
+              focusKept: document.activeElement === active };
+          };
+        });
+        const retained = { retained: 320, images: 20, more: true, bar: true, focusKept: true };
+        await append();
+        await requested(failure);
+        const pending = await page.evaluate(() => measurePhotoPersonAppend());
+        assert.deepEqual(pending, { created: 0, ...retained }, "pending pagination must not replace the loaded person's album cards");
+        await settle(page, failure);
+        assert.match(await more.textContent(), /^重试 · 显示更多/);
+        assert.deepEqual(await page.evaluate(() => measurePhotoPersonAppend()), { created: 0, ...retained });
+        total = 480;
+        await append();
+        await requested(retry);
+        assert.equal(retry.url, failure.url, "retry must preserve the raw person-album range");
+        await settle(page, retry);
+        await waitRows(400);
+        const done = await page.evaluate(() => measurePhotoPersonAppend(true));
+        console.log("PHOTO_PERSON_APPEND", JSON.stringify({ pending, done }));
+        const { created, ...preserved } = done;
+        assert.deepEqual(preserved, retained);
+        assert(created < 900, "an 80-album page must only mount new cards and update its controls");
+        assert.equal(await personCount.textContent(), "480 套图");
+        assert.match(await more.textContent(), /400 \/ 480/);
+
+        listRevision = "person-albums-v2";
+        albums = [albums[1], albums[0], ...albums.slice(2)];
+        await append();
+        await requested(reordered);
+        await settle(page, reordered);
+        await requested(prefix);
+        await settle(page, prefix);
+        await waitRows(480);
+        assert.deepEqual(await cards.evaluateAll(nodes => nodes.slice(0, 2).map(node => node.dataset.galleryAlbumId)), ["person-1", "person-0"],
+          "a reordered album revision must replace the old prefix in the accepted order");
+        assert.equal(await more.count(), 0);
+      } finally { releaseSummaryGates(failure, retry, reordered, prefix); collectionShelf = null; await page.close(); }
+    });
     await run('photo people browse has an inner sort, direction and person drill-down', async () => {
       const isPeople = url => url.pathname === '/api/image-library/items' && url.searchParams.get('photoView') === 'people';
       const people = [
@@ -801,6 +970,65 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(apiMethods.filter(item => item.method !== 'GET').length, writes, 'watchlist membership belongs to this browser');
       } finally { collectionShelf = null; await page.close(); }
     });
+    await run('media watchlist writes only changed controls on a large catalog', async () => {
+      const owner = 'account:watch-extended', storageKey = `fanhao.media.watchlist.v1:${owner}`;
+      const movies = Array.from({ length: 960 }, (_, index) => ({
+        ...listItem(`watch-film-${index}`), type: 'movie', mediaKind: 'movie', title: `Film ${index}`, coverUrl: ''
+      }));
+      collectionShelf = url => {
+        const offset = Number(url.searchParams.get('offset') || 0), limit = Number(url.searchParams.get('limit') || 80);
+        const items = movies.slice(offset, offset + limit);
+        return { mode: 'media', items, total: movies.length, offset, limit, nextOffset: offset + items.length, facets: {} };
+      };
+      const page = await newPage({ real: true, route: '/media?sort=title', observer: false, waitReady: false, accountOwner: owner });
+      const buttons = page.locator('.gallery-watch-toggle');
+      try {
+        await buttons.first().waitFor();
+        let mounted = await buttons.count();
+        while (mounted < movies.length) {
+          await page.locator('.gallery-more').click();
+          await page.waitForFunction(count => document.querySelectorAll('.gallery-watch-toggle').length > count, mounted);
+          mounted = await buttons.count();
+        }
+        const reads = countRequests(url => url.pathname.startsWith('/api/'));
+        const result = await buttons.evaluateAll((controls, key) => {
+          const [first, external, third] = controls;
+          const observer = new MutationObserver(() => {});
+          observer.observe(document.querySelector('#workGrid'), { childList: true, attributes: true, subtree: true,
+            attributeFilter: ['aria-label', 'aria-pressed'] });
+          const state = button => [button.getAttribute('aria-pressed'), button.textContent, button.getAttribute('aria-label')];
+          const records = () => observer.takeRecords().filter(record => record.target.classList.contains('gallery-watch-toggle'));
+          const toggles = [];
+          first.focus();
+          try {
+            for (let index = 0; index < 5; index++) {
+              first.click();
+              const changes = records();
+              toggles.push({ writes: changes.length, targetOnly: changes.every(record => record.target === first), state: state(first) });
+            }
+            const externalId = JSON.parse(external.dataset.mediaWatchKey)[1];
+            localStorage.setItem(key, JSON.stringify([{ kind: 'movie', id: externalId, title: external.dataset.mediaWatchTitle }]));
+            third.click();
+            const reconciled = records();
+            return { toggles, focused: document.activeElement === first, reconciled: reconciled.length,
+              changed: [...new Set(reconciled.map(record => record.target.dataset.mediaWatchTitle))],
+              states: [first, external, third].map(state), storage: JSON.parse(localStorage.getItem(key)).map(item => item.id) };
+          } finally { observer.disconnect(); }
+        }, storageKey);
+        for (const [index, toggle] of result.toggles.entries()) {
+          const selected = index % 2 === 0, caption = selected ? '已加入待看' : '加入待看';
+          assert.equal(toggle.writes, 3, 'one watchlist toggle must update only the changed button');
+          assert.equal(toggle.targetOnly, true);
+          assert.deepEqual(toggle.state, [String(selected), caption, `${caption} · Film 0`]);
+        }
+        assert.equal(result.focused, true);
+        assert.equal(result.reconciled, 9);
+        assert.deepEqual(result.changed, ['Film 0', 'Film 1', 'Film 2']);
+        assert.deepEqual(result.states.map(([pressed]) => pressed), ['false', 'true', 'true']);
+        assert.deepEqual(result.storage, ['watch-film-1', 'watch-film-2']);
+        assert.equal(countRequests(url => url.pathname.startsWith('/api/')), reads);
+      } finally { collectionShelf = null; await page.close(); }
+    });
     await run('media watchlist searches the full saved list and keeps accounts isolated', async () => {
       const owner = 'account:watch-list-a', key = `fanhao.media.watchlist.v1:${owner}`;
       const page = await newPage({ real: true, route: '/media', accountOwner: owner, waitReady: false });
@@ -836,6 +1064,50 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await panel.getByRole('link').count(), 0);
         assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).length, key), 45);
       } finally { await page.close(); }
+    });
+    await run('TV revised order retains the real shelf and focuses the updated watchlist control', async () => {
+      const entries = Array.from({ length: 160 }, (_, index) => ({
+        ...listItem(`series-${index}`), type: 'tvSeriesWork', mediaKind: 'tv', title: `Series ${index}`,
+        seriesName: `Series ${index}`, seriesKey: `series-${index}`, episodeCount: 1, coverUrl: ''
+      }));
+      let ordered = entries, revision = 'tv-before';
+      collectionShelf = url => {
+        const offset = Number(url.searchParams.get('offset') || 0), limit = Number(url.searchParams.get('limit') || 80);
+        const items = ordered.slice(offset, offset + limit);
+        return { mode: 'tv', items, total: ordered.length, offset, limit, nextOffset: offset + items.length, listRevision: revision, facets: {} };
+      };
+      const page = await newPage({ real: true, route: '/tv?sort=rating', accountOwner: 'account:tv-revision', observer: false, waitReady: false });
+      let next, prefix;
+      try {
+        const grid = page.locator('.gallery-tv-series-grid'), cards = grid.locator('.gallery-tv-series-card');
+        const more = page.locator('.gallery-more');
+        const previous = grid.getByRole('button', { name: '加入待看 · Series 7', exact: true });
+        await previous.click();
+        const saved = grid.getByRole('button', { name: '已加入待看 · Series 7', exact: true });
+        await saved.evaluate(control => {
+          control.focus();
+          window.__tvWatchOld = control;
+          window.__tvBefore = [...control.closest('.gallery-tv-series-grid').children];
+        });
+        const revised = { ...entries[7], tvSeries: { title: 'Revised series', rating: 0.1 } };
+        ordered = [...entries.slice(0, 7), ...entries.slice(8), revised];
+        revision = 'tv-after';
+        const reads = url => url.pathname === '/api/image-library/items';
+        next = hold(url => reads(url) && url.searchParams.get('offset') === '80');
+        prefix = hold(url => reads(url) && url.searchParams.get('offset') === '0');
+        await more.evaluate(button => button.click()); await requested(next);
+        assert.equal(await more.isDisabled(), true);
+        await settle(page, next); await requested(prefix);
+        assert.equal(await saved.evaluate(node => node === document.activeElement && window.__tvBefore.every(row => row.isConnected)), true);
+        await settle(page, prefix);
+        const updated = grid.getByRole('button', { name: '已加入待看 · Revised series', exact: true });
+        await updated.waitFor();
+        assert.equal(await updated.evaluate(control => control === document.activeElement && !window.__tvWatchOld.isConnected &&
+          window.__tvBefore.filter(row => row.isConnected).length === 79), true);
+        assert.deepEqual(await cards.locator('strong').allTextContents(), ordered.map(item => item.tvSeries?.title || item.title));
+        await updated.press('Enter');
+        assert.equal(await grid.getByRole('button', { name: '加入待看 · Revised series', exact: true }).getAttribute('aria-pressed'), 'false');
+      } finally { releaseSummaryGates(...[next, prefix].filter(Boolean)); collectionShelf = null; await page.close(); }
     });
     await run('media catalogues omit continue watching and do not request account history', async () => {
       const matches = url => url.pathname === '/api/gallery-media/continue-watching';
@@ -947,6 +1219,124 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await cards.count(), 90);
       } finally { collectionShelf = null; releaseSummaryGates(pending); await page.close(); }
     });
+    await run("media episode append retains a large mounted shelf through read failure and retry", async () => {
+      const seriesKey = "large-series-append";
+      const episodes = Array.from({ length: 1120 }, (_, index) => ({
+        ...listItem("ep-" + index), type: "movie", mediaKind: "tv", seriesKey, title: "第 " + (index + 1) + " 集",
+        seriesName: "Synthetic series", ...(index >= 1040 ? { tvSeries: { title: "Updated series", episodeCount: 1200 } } : {})
+      }));
+      const tail = url => url.pathname === "/api/image-library/items" && url.searchParams.get("seriesKey") === seriesKey
+        && url.searchParams.get("offset") === "960";
+      collectionShelf = (url) => {
+        const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
+        return { seriesKey, mode: "tv", total: episodes.length, limit, offset, facets: {}, items: episodes.slice(offset, offset + limit) };
+      };
+      const failure = hold(tail, "合成剧集续页失败");
+      const retry = hold(tail);
+      const overview = hold(url => url.pathname === "/api/image-library/summary", "", { totals: {
+        photoSets: 14, manga: 3, western: 5, movies: 4, tv: 8, anime: 2
+      }, facets: {} });
+      const page = await newPage({ real: true, route: "/tv?seriesKey=" + seriesKey, waitReady: false });
+      try {
+        const more = page.locator(".gallery-more");
+        const cards = page.locator(".gallery-episode-card");
+        const waitForRows = (count) => page.waitForFunction((expected) =>
+          document.querySelectorAll(".gallery-episode-card").length === expected, count);
+        const append = () => more.evaluate((button) => button.click());
+        for (let count = 80; count < 960; count += 80) {
+          await waitForRows(count);
+          await append();
+        }
+        await waitForRows(960);
+        await cards.nth(200).focus();
+        await page.evaluate(() => {
+          const cards = [...document.querySelectorAll(".gallery-episode-card")];
+          const images = cards.slice(0, 20).map(card => card.querySelector("img"));
+          const more = document.querySelector(".gallery-more"), active = document.activeElement;
+          const hero = document.querySelector(".gallery-series-hero");
+          const stats = [...document.querySelectorAll("#statsRow .stat")];
+          const make = Document.prototype.createElement;
+          let created = 0;
+          Document.prototype.createElement = function (...args) { created++; return make.apply(this, args); };
+          window.readEpisodeAppend = (finish = false) => {
+            if (finish) Document.prototype.createElement = make;
+            return { created, visible: document.querySelectorAll(".gallery-episode-card").length,
+              retained: cards.filter(card => card.isConnected).length, images: images.filter(image => image?.isConnected).length,
+              more: more.isConnected, hero: hero.isConnected, focused: document.activeElement === active,
+              stats: stats.filter(stat => stat.isConnected).length };
+          };
+        });
+        const retained = { visible: 960, retained: 960, images: 20, more: true, hero: true, focused: true, stats: 4 };
+        await append();
+        await requested(failure);
+        await requested(overview);
+        await settle(page, overview);
+        const pending = await page.evaluate(() => readEpisodeAppend());
+        assert.deepEqual(pending, { created: 0, ...retained });
+        assert.deepEqual(await page.locator("#statsRow .stat strong").allTextContents(), ["14", "3", "5", "14"]);
+        assert(await more.isDisabled());
+        await settle(page, failure);
+        assert.match(await more.textContent(), /^重试 · 显示更多/);
+        assert.deepEqual(await page.evaluate(() => readEpisodeAppend()), { created: 0, ...retained });
+        await append();
+        await requested(retry);
+        assert.equal(retry.url, failure.url, "retry must keep the exact failed episode pagination range");
+        await settle(page, retry);
+        await waitForRows(1040);
+        const done = await page.evaluate(() => readEpisodeAppend(true));
+        console.log("GALLERY_EPISODE_APPEND_MEASUREMENT " + JSON.stringify({ pending, done }));
+        const { created, ...preserved } = done;
+        assert.deepEqual(preserved, { ...retained, visible: 1040 });
+        assert(created < 700, "an 80-episode page must create only the new episode cards");
+        assert.equal(await page.locator(".gallery-series-stats strong").textContent(), "1,040");
+
+        const input = page.getByRole("searchbox", { name: "搜索本剧分集" });
+        await input.fill("未提交的分集筛选");
+        await input.evaluate(element => { window.oldEpisodeFilter = element; });
+        await append();
+        await waitForRows(1120);
+        assert.equal(await more.count(), 0);
+        assert.equal(await page.locator(".gallery-series-hero h1").textContent(), "Updated series");
+        assert.equal(await page.locator(".gallery-series-stats strong").textContent(), "1,200");
+        assert.equal(await input.inputValue(), "未提交的分集筛选");
+        assert.equal(await input.evaluate(element => element === oldEpisodeFilter && document.activeElement === element), true);
+      } finally { collectionShelf = null; releaseSummaryGates(failure, retry, overview); await page.close(); }
+    });
+
+    await run("media episode append rebuilds a reordered revision while retaining the search draft", async () => {
+      const seriesKey = "reordered-episode-append";
+      const episodes = Array.from({ length: 160 }, (_, index) => ({
+        ...listItem("ep-" + index), type: "movie", mediaKind: "tv", seriesKey, title: "第 " + (index + 1) + " 集"
+      }));
+      const offsets = [];
+      let latest = false;
+      collectionShelf = (url) => {
+        const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
+        offsets.push(offset);
+        if (offset === 80) latest = true;
+        const ordered = latest ? episodes.toReversed() : episodes;
+        return { seriesKey, mode: "tv", total: ordered.length, listRevision: latest ? "b" : "a",
+          offset, limit, facets: {}, items: ordered.slice(offset, offset + limit) };
+      };
+      const page = await newPage({ real: true, route: "/tv?seriesKey=" + seriesKey, waitReady: false });
+      try {
+        await page.locator(".gallery-episode-card").first().waitFor();
+        const filter = page.getByRole("searchbox", { name: "搜索本剧分集" });
+        await filter.fill("未提交的搜索");
+        await filter.evaluate((input) => {
+          window.episodeFilterBeforeRebase = input;
+          window.episodeCardBeforeRebase = document.querySelector(".gallery-episode-card");
+        });
+        await page.locator(".gallery-more").evaluate(button => button.click());
+        await page.waitForFunction(() => document.querySelectorAll(".gallery-episode-card").length === 160);
+        assert.deepEqual(offsets.slice(-2), [80, 0]);
+        assert.match(await page.locator(".gallery-episode-card").first().getAttribute("aria-label"), /第 160 集/);
+        assert.equal(await page.evaluate(() => episodeCardBeforeRebase.isConnected), false);
+        assert.equal(await filter.inputValue(), "未提交的搜索");
+        assert.equal(await filter.evaluate(input => input === episodeFilterBeforeRebase && document.activeElement === input), true);
+      } finally { collectionShelf = null; await page.close(); }
+    });
+
     await run('media episode search retains the series while retrying and clearing a failed filter', async () => {
       const seriesKey = 'retry-fixture', query = '未收录';
       const isList = url => url.pathname === '/api/image-library/items' && url.searchParams.get('seriesKey') === seriesKey;
@@ -1854,6 +2244,75 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await resume.count(), 0, "another owner must not see guest reading positions");
       } finally { await page.close(); }
     });
+    for (const intent of ["new pager progress", "new pager without a page change", "new inline progress", "new archive progress"]) {
+      await run(`photo reading resume yields to ${intent} during its held catalog`, async () => {
+        const page = await newPage({ real: true });
+        const archive = { revision: "1".repeat(24), total: 210 };
+        const key = "fanhao.photo.readingPositions.v1:guest";
+        const original = { id: "A", title: "Album A", archive: archive.revision, page: archive.total };
+        const requestedFull = Promise.withResolvers(), releaseFull = Promise.withResolvers();
+        let fullReads = 0;
+        const pager = page.locator(".gallery-image-pager"), resume = page.locator(".gallery-photo-resume-button");
+        const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) || "[]").find(item => item.id === "A"), key);
+        const seed = record => page.evaluate(([key, record]) => localStorage.setItem(key, JSON.stringify([record])), [key, record]);
+        try {
+          await mockReadingArchive(page, archive);
+          await seed(original);
+          archive.hold = async () => { fullReads++; requestedFull.resolve(); await releaseFull.promise; };
+          await clickAlbum(page, "A");
+          await readerTitle(page, "Album A");
+          await resume.click();
+          await requested({ requested: requestedFull.promise });
+
+          if (intent.startsWith("new pager")) {
+            await page.locator(".gallery-reader-open").click();
+            await pager.waitFor();
+            if (intent === "new pager progress") {
+              await page.keyboard.press("ArrowRight");
+              await page.keyboard.press("ArrowRight");
+              await page.waitForFunction(() => document.querySelector(".gallery-image-pager-counter")?.textContent.startsWith("第 3 /"));
+            }
+            await page.keyboard.press("Escape");
+            await pager.waitFor({ state: "detached" });
+            assert.equal((await saved()).page, intent === "new pager progress" ? 3 : original.page);
+          } else if (intent === "new inline progress") {
+            await page.mouse.move(450, 420);
+            await page.mouse.wheel(0, 2200);
+            await page.waitForFunction(({ key, original }) => {
+              const position = JSON.parse(localStorage.getItem(key) || "[]").find(item => item.id === "A");
+              return position?.page > 1 && position.page < original;
+            }, { key, original: original.page });
+          } else {
+            await seed({ ...original, archive: "2".repeat(24), page: 4 });
+          }
+
+          const latest = await saved();
+          const focus = await page.evaluateHandle(() => document.activeElement);
+          releaseFull.resolve();
+          await page.waitForFunction(() => __transport.settled.some(entry => entry.url === "/api/photo-sets/A?imageLimit=all"));
+          await tick(page);
+          assert.equal(await pager.count(), 0, "a late resume must not reopen the pager after a newer reading action");
+          assert.deepEqual(await saved(), latest, "a late resume must preserve the current stored position and archive");
+          assert.equal(await focus.evaluate(node => node === document.activeElement), true, "the retired resume leaves the current native focus in place");
+          assert.equal(fullReads, 1, "the pending resume and normal pager share one full catalog read");
+          assert.equal(await page.locator(".gallery-photo-resume [role=status]").textContent(), "", "a superseded resume clears its own loading status after settlement");
+          assert.equal(await resume.isEnabled(), true, "a new explicit resume remains available");
+
+          if (intent === "new archive progress") {
+            await page.locator(".gallery-reader-back").click();
+            await page.locator(".gallery-card").first().waitFor();
+            archive.revision = latest.archive;
+            await clickAlbum(page, "A");
+            await readerTitle(page, "Album A");
+          }
+          await resume.click();
+          await page.waitForFunction(({ index, total }) => document.querySelector(".gallery-image-pager-counter")?.textContent === `第 ${index} / ${total} 张`,
+            { index: latest.page, total: archive.total });
+          assert.equal(fullReads, intent === "new archive progress" ? 2 : 1, "fresh explicit resume can reuse a catalog only within its archive mount");
+          assert.deepEqual(await saved(), latest);
+        } finally { releaseFull.resolve(); await page.close(); }
+      });
+    }
     await run("photo reading resume yields to Back and invalidates a replaced archive", async () => {
       const page = await newPage({ real: true });
       const archive = { revision: "1".repeat(24), total: 210 };
@@ -2437,6 +2896,82 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await page.keyboard.press("Escape");
         assert.equal(await stage.count(), 0);
         assert.equal(await opener.evaluate(node => node === document.activeElement), true);
+      } finally { full.release(); await page.close(); }
+    });
+    await run("photo overview retains shared preview nodes across overlapping results", async () => {
+      const page = await newPage({ real: true });
+      const largeAlbum = album("A", 0, 10000);
+      largeAlbum.images[0].name = "First frame";
+      largeAlbum.images[5].previewUrl = "/synthetic/A/106.svg";
+      largeAlbum.images[9].url = "/synthetic/A/107.svg";
+      const full = hold(url => url.pathname === "/api/photo-sets/A" && url.searchParams.get("imageLimit") === "all", "", { album: largeAlbum });
+      const trigger = page.getByRole("button", { name: "图片总览", exact: true });
+      const overview = page.getByRole("region", { name: "图片总览", exact: true });
+      const tiles = overview.locator(".gallery-image-overview-tile");
+      try {
+        await clickAlbum(page, "A"); await readerTitle(page, "Album A");
+        await page.locator(".gallery-reader-open").click(); await requested(full);
+        await trigger.click();
+        await overview.evaluate(panel => {
+          window.__overviewBefore = [...panel.querySelectorAll(".gallery-image-overview-tile")];
+          window.__overviewBefore[5].focus();
+        });
+        await settle(page, full);
+        await tiles.nth(5).locator('img[src="/synthetic/A/106.svg"]').waitFor();
+        assert.equal(await tiles.nth(9).locator("img").getAttribute("src"), "/synthetic/A/107.svg");
+        const publication = await overview.evaluate(panel => {
+          const updated = [...panel.querySelectorAll(".gallery-image-overview-tile")];
+          const retained = updated.flatMap((tile, index) => tile === window.__overviewBefore[index] ? [index] : []);
+          delete window.__overviewBefore;
+          return { retained, focus: document.activeElement === updated[5], first: updated[0].getAttribute("aria-label") };
+        });
+        assert.deepEqual(publication.retained, Array.from({ length: 18 }, (_, index) => index).filter(index => ![0, 5, 9].includes(index)),
+          "a catalogue publication must replace only changed previews");
+        assert.equal(publication.focus, true, "a changed preview must restore focus by image index");
+        assert.match(publication.first, /First frame$/);
+
+        const result = await overview.evaluate(panel => {
+          const grid = panel.querySelector(".gallery-image-overview-grid"), form = panel.querySelector("form"), input = form.querySelector("input");
+          const focus = document.activeElement;
+          const observer = new MutationObserver(() => {});
+          observer.observe(grid, { childList: true });
+          const transitions = [];
+          try {
+            for (const query of ["ＳＹＮＴＨＥＴＩＣ", " ", "ＳＹＮＴＨＥＴＩＣ", " ", "ＳＹＮＴＨＥＴＩＣ", " "]) {
+              const previous = new Set(grid.children);
+              input.value = query;
+              form.requestSubmit();
+              const children = [...grid.children];
+              transitions.push({
+                indices: children.map(tile => Number(tile.dataset.index)),
+                retained: children.filter(tile => previous.has(tile)).length,
+                added: observer.takeRecords().reduce((count, record) => count + record.addedNodes.length, 0),
+                focusRetained: document.activeElement === focus,
+                selected: grid.querySelector('[aria-current="true"]')?.dataset.index || null
+              });
+            }
+            input.value = "synthetic 10000";
+            form.requestSubmit();
+            return { transitions, fallbackFocus: document.activeElement === input };
+          } finally { observer.disconnect(); }
+        });
+        for (const [index, transition] of result.transitions.entries()) {
+          const first = index % 2 === 0 ? 1 : 0;
+          assert.deepEqual(transition.indices, Array.from({ length: 18 }, (_, image) => first + image));
+          assert.equal(transition.retained, 17, "a one-tile shift must preserve the overlapping thumbnail nodes");
+          assert.equal(transition.added, 1);
+          assert.equal(transition.focusRetained, true);
+          assert.equal(transition.selected, first ? null : "0");
+        }
+        assert.equal(result.fallbackFocus, true, "filtering out the focused preview must return focus to search");
+        assert.equal(await tiles.count(), 1);
+        await overview.getByRole("button", { name: /打开第 10,000 张/ }).click();
+        assert.equal(await page.locator(".gallery-image-pager-stage img").getAttribute("src"), "/synthetic/A/10000.svg");
+        await trigger.click();
+        const search = overview.getByRole("searchbox");
+        await search.fill("synthetic 10"); await search.press("Enter");
+        await overview.getByRole("button", { name: "打开第 10 张 · synthetic 10", exact: true }).click();
+        assert.equal(await page.locator(".gallery-image-pager-stage img").getAttribute("src"), "/synthetic/A/107.svg");
       } finally { full.release(); await page.close(); }
     });
     await run("photo overview retries its full catalogue without resetting the query or choosing a page", async () => {
@@ -3088,6 +3623,102 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await page.evaluate(() => fixture.state.gallery.album.id), "B"); assert.equal(await page.evaluate(() => Boolean(fixture.state.gallery.album.fullImages)), false); assert.equal(await page.locator(".gallery-image-pager").count(), 0);
       } finally { await page.close(); }
     });
+    for (const profile of ["revisioned", "legacy", "directory missing revision", "noncontiguous prefix"]) {
+      await run("photo inline directory reuse: " + profile, async () => {
+        const page = await newPage();
+        const revision = "1".repeat(24), reads = [];
+        try {
+          await page.route(url => url.pathname === "/api/photo-sets/A", (route) => {
+            const params = new URL(route.request().url()).searchParams;
+            const full = params.get("imageLimit") === "all";
+            const offset = Number(params.get("imageOffset") || 0);
+            const limit = full ? 10000 : Number(params.get("imageLimit"));
+            const versioned = profile !== "legacy" && (!full || profile !== "directory missing revision");
+            const snapshot = album("A", offset, limit);
+            if (profile === "noncontiguous prefix" && !full && offset === 0) snapshot.images[0].index = 2;
+            const body = JSON.stringify({ album: { ...snapshot, imageOffset: offset,
+              ...(versioned ? { imageRevision: revision } : {}) } });
+            reads.push({ offset, limit, bytes: Buffer.byteLength(body) });
+            return route.fulfill({ body, contentType: "application/json" });
+          });
+          await open(page, "A");
+          await page.locator(".gallery-reader-open").click();
+          await page.waitForFunction(() => document.querySelector(".gallery-image-pager-range")?.max === "10000");
+          await page.keyboard.press("Escape");
+          const figure = page.locator(".gallery-reader-figure").first();
+          await figure.evaluate(node => { fixture.cachedPrefixFigure = node; });
+          const prior = reads.length;
+          await page.evaluate(() => {
+            document.querySelector(".gallery-more").click();
+            fixture.sameCachedPage = fixture.page.loadPhotoReaderImages(320) === fixture.page.loadPhotoReaderImages(320);
+          });
+          assert.equal(await page.evaluate(() => fixture.sameCachedPage), true, "the inline continuation stays single-flight");
+          await page.waitForFunction(expected => document.querySelectorAll(".gallery-reader-figure").length === expected,
+            profile === "noncontiguous prefix" ? 319 : 320);
+          if (profile === "revisioned") {
+            for (const total of [480, 640]) {
+              await more(page);
+              await page.waitForFunction(count => document.querySelectorAll(".gallery-reader-figure").length === count, total);
+            }
+            const appended = await page.evaluate(() => fixture.state.gallery.album.images.slice(160).map(image => ({
+              index: image.index, revision: new URL(image.url, location.href).searchParams.get("archive")
+            })));
+            assert.equal(appended.length, 480);
+            assert(appended.every((image, index) => image.index === index + 161 && image.revision === revision));
+            assert.equal(await figure.evaluate(node => node === fixture.cachedPrefixFigure), true);
+            assert.deepEqual(reads.slice(prior), [], "already downloaded revisioned pages must not make offset reads");
+            console.log("PHOTO_DIRECTORY_APPEND_MEASUREMENT " + JSON.stringify({ rowsReused: appended.length, offsetReads: reads.length - prior }));
+          } else {
+            assert.deepEqual(reads.slice(prior).map(({ offset, limit }) => [offset, limit]), [[160, 160]],
+              "an unversioned complete directory or noncontiguous prefix must keep the ordinary archive validation read");
+          }
+        } finally { await page.close(); }
+      });
+    }
+    await run("photo inline directory reuse: rejected member refreshes the archive revision", async () => {
+      const page = await newPage({ observer: false });
+      const before = "1".repeat(24), after = "2".repeat(24), reads = [];
+      let revision = before;
+      try {
+        await page.route(url => url.pathname === "/api/photo-sets/A", (route) => {
+          const params = new URL(route.request().url()).searchParams;
+          const offset = Number(params.get("imageOffset") || 0);
+          const limit = params.get("imageLimit") === "all" ? 400 : Number(params.get("imageLimit"));
+          reads.push({ revision, offset, limit });
+          return route.fulfill({ json: { album: { ...album("A", offset, limit), imageCount: 400, imageOffset: offset, imageRevision: revision } } });
+        });
+        await open(page, "A");
+        await page.locator(".gallery-reader-open").click();
+        await page.waitForFunction(() => document.querySelector(".gallery-image-pager-range")?.max === "400");
+        await page.keyboard.press("Escape");
+        rejectedPhotoRevision = { token: before, status: 409 };
+        revision = after;
+        await more(page);
+        const appended = page.locator('.gallery-reader-figure[data-image-index="161"]');
+        const retry = appended.locator(".gallery-reader-retry");
+        const deadline = Date.now() + 5000;
+        while (!await retry.isVisible()) {
+          assert(Date.now() < deadline, "the rejected cached member must become retryable");
+          await appended.scrollIntoViewIfNeeded();
+          await tick(page);
+        }
+        assert.equal(reads.length, 2, "reuse must keep the old revision on member URLs and avoid an offset read");
+        await page.waitForFunction(() => {
+          const figure = document.querySelector('.gallery-reader-figure[data-image-index="161"]');
+          if (!figure?.classList.contains("failed") || figure.dataset.galleryLoading === "1") return false;
+          figure.click();
+          return true;
+        });
+        await page.waitForFunction(expected => fixture.state.gallery.album.imageRevision === expected, after);
+        assert.equal(await page.locator(".gallery-reader-figure").count(), 160);
+        assert.equal(await page.evaluate(() => Boolean(fixture.state.gallery.album.fullImages)), false);
+        assert.deepEqual(reads.at(-1), { revision: after, offset: 0, limit: 160 });
+        await more(page);
+        await page.waitForFunction(() => document.querySelectorAll(".gallery-reader-figure").length === 320);
+        assert.deepEqual(reads.at(-1), { revision: after, offset: 160, limit: 160 });
+      } finally { rejectedPhotoRevision = null; await page.close(); }
+    });
+
     for (const shrink of [false, true]) await run(`photo archive change: ${shrink ? "shrink retries from the first page" : "same-count replacement retires the old directory"}`, async () => {
       const page = await newPage(), path = "/api/photo-sets/A";
       const prefix = url => url.pathname === path && !url.searchParams.has("imageOffset") && url.searchParams.get("imageLimit") !== "all";
@@ -3607,7 +4238,13 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
   async function coldSummaryPage(route = '/photo?photoView=albums') {
     const failed = hold(isSummary, 'Synthetic cold summary unavailable');
     const page = await newPage({ real: true, route, waitReady: false });
-    try { await requested(failed); await settle(page, failed); assert.equal(await page.locator('.gallery-summary-retry').count(), 1, 'cold failure must offer one current summary recovery control'); return page; }
+    try {
+      await requested(failed); await settle(page, failed);
+      const retry = page.locator('.gallery-summary-retry');
+      await retry.first().waitFor({ state: 'visible' });
+      assert.equal(await retry.count(), 1, 'cold failure must offer one current summary recovery control');
+      return page;
+    }
     catch (error) { await page.close(); throw error; }
     finally { failed.release(); }
   }
@@ -3769,6 +4406,25 @@ async function more(page) { await page.evaluate(() => document.querySelector(".g
 async function clickAlbum(page, id) { await page.getByRole("button").filter({ hasText: `Album ${id}` }).click(); }
 async function readerTitle(page, title) { await page.waitForFunction(text => document.querySelector(".gallery-reader-title strong")?.textContent === text, title, { timeout: 5000 }); }
 async function navigateRoute(page, target) { await page.evaluate(url => { history.pushState(null, "", url); dispatchEvent(new PopStateEvent("popstate")); }, target); }
+async function measurePhotoCatalogIndexWrites(page, selector) {
+  await page.evaluate(selector => {
+    const set = Map.prototype.set;
+    let writes = 0;
+    Map.prototype.set = function (key, value) {
+      // The renderer stores node wrappers. List merging stores the raw records or their indices.
+      if (typeof key === "string" && key.startsWith("photo:merge-scale-")
+          && (typeof value === "number" || value?.id === key.slice(6))) writes++;
+      return set.call(this, key, value);
+    };
+    const prefix = [...document.querySelectorAll(selector)];
+    window.__readListIndexWrites = (finish = false) => {
+      const result = { writes, retained: prefix.filter(card => card.isConnected).length };
+      writes = 0;
+      if (finish) Map.prototype.set = set;
+      return result;
+    };
+  }, selector);
+}
 function sendText(res, body, type, cache = "no-store") { res.writeHead(200, { "Content-Type": type, "Cache-Control": cache }); res.end(body); }
 function sendJson(res, body, status = 200) { res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(body)); }
 function collectionShelfFixture(collectionCount, { grouped = false, revision = "fixture-v1", first = 1 } = {}) {

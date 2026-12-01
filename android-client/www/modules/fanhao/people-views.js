@@ -1,6 +1,6 @@
 import { formatNumber } from "../../js/format.js";
-import { createFallbackCover, portraitUrlForPerson } from "../../js/image.js?v=assets-840c3df8b9e4";
-import { createViewportImageLoader } from "./features/shared/viewport-image-loader.js?v=assets-840c3df8b9e4";
+import { createFallbackCover, portraitUrlForPerson } from "../../js/image.js?v=assets-7b1ec4efd8a5";
+import { createViewportImageLoader } from "./features/shared/viewport-image-loader.js?v=assets-7b1ec4efd8a5";
 
 const PEOPLE_SORT_STORAGE_KEY = "fanhao.android.peopleSort";
 const PEOPLE_FILTER_STORAGE_KEY = "fanhao.android.peopleFilter";
@@ -24,7 +24,11 @@ function displayPersonName(person) {
 }
 
 export function isBrowsableAuthor(person) {
-  const name = displayPersonName(person).trim();
+  return isBrowsableName(displayPersonName(person));
+}
+
+function isBrowsableName(value) {
+  const name = value.trim();
   const compact = name.toLocaleLowerCase().replace(/\s+/gu, "");
   if (!name || /^(?:noactor|unknownactor|unknown|未知|未知作者|无名|無名|なし)$/iu.test(compact)) return false;
   if (/^[\[【][^\]】]*[\]】]$/u.test(name)) return false;
@@ -52,17 +56,21 @@ function filterBrowsablePeople(candidates, filter) {
   if (filter === "male") return candidates.filter((person) => person?.actorProfile?.gender === "male");
   if (filter === "all") return candidates;
   return candidates.filter((person) => (
-    person?.actorProfile?.gender !== "male"
-    && !person?.isWestern
+    isRecommendedActor(person?.actorProfile?.gender, person?.isWestern)
     && Boolean(portraitUrlForPerson(person))
   ));
 }
 
-export function shouldUseCompactPeopleLayout(people, scope = "main") {
+function isRecommendedActor(gender, western) {
+  return gender !== "male" && !western;
+}
+
+export function shouldUseCompactPeopleLayout(people, scope = "main", knownPortraitCount) {
   if (normalizePeopleScope(scope) !== "western") return false;
-  const candidates = (Array.isArray(people) ? people : []).filter(isBrowsableAuthor);
+  const source = Array.isArray(people) ? people : [];
+  const candidates = knownPortraitCount === undefined ? source.filter(isBrowsableAuthor) : source;
   if (candidates.length < 6) return false;
-  const portraitCount = candidates.filter((person) => Boolean(portraitUrlForPerson(person))).length;
+  const portraitCount = knownPortraitCount ?? candidates.filter((person) => Boolean(portraitUrlForPerson(person))).length;
   return portraitCount * 2 < candidates.length;
 }
 
@@ -122,6 +130,8 @@ export function createPeopleViews(context) {
     getActiveUrl,
     rootMargin: PERSON_AVATAR_ROOT_MARGIN
   });
+  // Metadata refreshes retain the same People array until the snapshot changes.
+  const indexesBySource = new WeakMap();
   let peopleIndexCache = null;
   let activePeopleScope = "main";
 
@@ -179,10 +189,10 @@ export function createPeopleViews(context) {
     const filterMode = scope === "western" ? "western" : getPeopleFilterMode();
     if (restorePeopleIndex(sourcePeople, scope, sortMode, filterMode)) return;
 
-    const candidates = sourcePeople.filter(isBrowsableAuthor);
-    const people = filterBrowsablePeople(candidates, filterMode);
+    const { groups, sortFields, westernPortraits } = sourcePeopleIndex(sourcePeople);
+    const people = groups[filterMode].slice();
     const limit = getPeopleLimit();
-    const { compare, validCounts } = peopleIndexComparator(people, sortMode);
+    const { compare, validCounts } = peopleIndexComparator(people, sortMode, sortFields);
     const rankUntil = createPeopleRanker(people, compare, validCounts ? limit + PEOPLE_PAGE_SIZE : people.length);
     const visible = rankUntil(limit + PEOPLE_PAGE_SIZE).slice(0, limit);
     indexAvatarLoader.reset();
@@ -190,14 +200,41 @@ export function createPeopleViews(context) {
     els.viewKicker.textContent = scope === "western" ? "欧美" : "演员";
     els.viewTitle.textContent = scope === "western" ? "人物" : peopleFilterTitle(filterMode);
     els.viewMeta.textContent = `${formatNumber(people.length)} 位演员 · ${sortDescription(sortMode)}`;
-    const filterStrip = scope === "western" ? null : createPeopleFilterStrip(candidates, filterMode, people.length);
+    const filterStrip = scope === "western" ? null : createPeopleFilterStrip(groups, filterMode);
     const grid = document.createElement("div");
     grid.className = "people-grid";
-    grid.classList.toggle("is-compact", shouldUseCompactPeopleLayout(people, scope));
+    grid.classList.toggle("is-compact", shouldUseCompactPeopleLayout(people, scope, westernPortraits));
     appendPeopleCards(grid, visible, indexAvatarLoader, scope);
     peopleIndexCache = { filterMode, filterStrip, grid, loadMore: null, peopleCount: people.length, rankUntil, scope, sortMode, sourcePeople };
     els.viewContent.replaceChildren(...[filterStrip, grid].filter(Boolean));
     appendPeopleIndexLoadMore(peopleIndexCache);
+  }
+
+  function sourcePeopleIndex(sourcePeople) {
+    const cached = indexesBySource.get(sourcePeople);
+    if (cached) return cached;
+    const groups = { recommended: [], female: [], male: [], all: [], western: [] };
+    const sortFields = new Map();
+    let westernPortraits = 0;
+    for (const person of sourcePeople) {
+      const name = displayPersonName(person);
+      if (!isBrowsableName(name)) continue;
+      const gender = person.actorProfile?.gender;
+      const western = person.isWestern;
+      const visual = Boolean(portraitUrlForPerson(person));
+      sortFields.set(person, { name, visual });
+      groups.all.push(person);
+      if (gender === "female") groups.female.push(person);
+      else if (gender === "male") groups.male.push(person);
+      if (western) {
+        groups.western.push(person);
+        if (visual) westernPortraits++;
+      }
+      if (isRecommendedActor(gender, western) && visual) groups.recommended.push(person);
+    }
+    const index = { groups, sortFields, westernPortraits };
+    indexesBySource.set(sourcePeople, index);
+    return index;
   }
 
   function restorePeopleIndex(sourcePeople, scope, sortMode, filterMode) {
@@ -212,7 +249,7 @@ export function createPeopleViews(context) {
     return true;
   }
 
-  function createPeopleFilterStrip(candidates, activeFilter, activeCount) {
+  function createPeopleFilterStrip(groups, activeFilter) {
     const strip = document.createElement("nav");
     strip.className = "people-category-strip";
     strip.setAttribute("aria-label", "演员分类");
@@ -225,7 +262,7 @@ export function createPeopleViews(context) {
       const label = document.createElement("strong");
       label.textContent = option.label;
       const count = document.createElement("span");
-      count.textContent = formatNumber(active ? activeCount : filterBrowsablePeople(candidates, option.value).length);
+      count.textContent = formatNumber(groups[option.value].length);
       button.append(label, count);
       button.addEventListener("click", () => setPeopleFilterMode(option.value));
       strip.append(button);
@@ -273,17 +310,12 @@ export function createPeopleViews(context) {
     return comparePeople(a, b, "smart");
   }
 
-  function peopleIndexComparator(people, mode) {
-    const sortFields = new Map();
+  function peopleIndexComparator(people, mode, sortFields) {
     const usesSourceCount = mode === "sources" || mode === "smart";
-    let validCounts = true;
-    for (const person of people) {
-      sortFields.set(person, { name: displayPersonName(person), visual: Boolean(portraitUrlForPerson(person)) });
-      // Keep the old full-sort result for historical DTOs whose count
-      // subtraction can fall through to a different comparator key.
-      validCounts &&= Number.isFinite(Number(person.workCount || 0))
-        && (!usesSourceCount || Number.isFinite(Number(person.sourceCount || 0)));
-    }
+    // Keep the old full-sort result for historical DTOs whose count
+    // subtraction can fall through to a different comparator key.
+    const validCounts = people.every(person => Number.isFinite(Number(person.workCount || 0))
+      && (!usesSourceCount || Number.isFinite(Number(person.sourceCount || 0))));
     return { compare: (a, b) => comparePeople(a, b, mode, sortFields), validCounts };
   }
 

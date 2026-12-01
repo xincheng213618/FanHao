@@ -48,6 +48,26 @@ const boundaries = fixture(createPerson);
 for (const params of [{}, { limit: "0" }, { limit: "-1" }, { limit: "2.8", offset: "1.9" }, { limit: "bad", offset: "bad" }, { offset: "999" }, { limit: "16001" }, { year: "2024" }]) {
   assert.deepEqual(boundaries.read(params), fixture(createPerson).read(params)); comparisons++;
 }
+for (const flag of ["includeMissingLocal", "includeCompilation"]) {
+  for (const firstValue of [undefined, ""]) {
+    const warm = fixture(createPerson, { missing: true });
+    const page = { limit: "16", offset: "0", traitScope: "person" };
+    const read = (value) => warm.read(value === undefined ? page : { ...page, [flag]: value });
+    const secondValue = firstValue === undefined ? "" : undefined;
+    const first = read(firstValue);
+    const second = read(secondValue);
+    assert.equal(first.total, firstValue === undefined ? 9 : 8);
+    assert.equal(second.total, secondValue === undefined ? 9 : 8,
+      `${flag} must distinguish an omitted flag from an empty flag on the same page`);
+    for (const [value, result] of [[firstValue, first], [secondValue, second]]) {
+      assert.equal(result.traitFacets.total, result.total);
+      const calls = warm.calls;
+      assert.deepEqual(read(value === undefined ? "1" : "0"), result);
+      assert.equal(warm.calls, calls, "the same effective visibility reuses its prepared page");
+      comparisons++;
+    }
+  }
+}
 const scoped = fixture(createPerson, { missing: true });
 const allPersonTraits = scoped.read({ traitScope: "person" }).traitFacets;
 assert.equal(allPersonTraits.total, 9);
@@ -96,7 +116,10 @@ function fixture(create, { missing = false } = {}) {
     workInfoFacetRow: id => id === "7" ? { code: "CP-105" } : null,
     publicWork: work => ({ id: work.id, user: state.user, visibility: state.visibility }),
     prewarmRemoteImagesForWorks: () => {},
-    workClassificationService: { ...createWorkClassificationService({}), visibilityStamp: () => state.visibility }
+    workClassificationService: {
+      ...createWorkClassificationService({ appConfigService: { current: () => ({ compilationKeywords: ["missing fixture"] }) } }),
+      visibilityStamp: () => state.visibility
+    }
   });
   const target = { state, calls: 0 };
   const service = create({ library, maxActorAvatarBytes: 1024, peoplePayloadStamp: () => "people", workQueryStamp: () => "works",

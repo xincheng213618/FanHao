@@ -16,6 +16,11 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   const person = { id: "favorite-person", name: "收藏测试人物", workCount: 1000 };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture"), current = runtime;
+    if (url.pathname.startsWith("/api/")) {
+      res.setHeader("X-FanHao-Account-Owner", "guest");
+      res.setHeader("X-FanHao-Account-Role", "guest");
+      res.setHeader("X-FanHao-Library-Admin", current?.libraryAdmin === false ? "0" : "1");
+    }
     try {
       if (current?.favoritePendingOnly && url.pathname.startsWith("/api/")) {
         current.favoritePendingApi.push({ method: req.method, path: url.pathname, query: url.search });
@@ -62,11 +67,14 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         json(res, { people: [person], works: [], totals: {}, user: {}, access: { mode: "local" } }); return;
       }
       if (url.pathname === "/api/favorite-folders" && req.method === "GET") {
-        const plan = current.directFolderLookup;
-        current.directFolderReads++;
-        plan?.arrived?.(); if (plan?.wait) await plan.wait;
-        if (plan?.error) { json(res, { error: plan.error }, 503); return; }
         json(res, { folders: folderDtos(current) }); return;
+      }
+      if (current.cardActor && url.pathname === "/api/people/credited-person") {
+        json(res, { person: current.cardActor, works: [], total: 0 }); return;
+      }
+      if (current.cardActor && url.pathname === "/api/search" && url.searchParams.get("q") === current.cardActor.actorProfile.aliases[0]) {
+        json(res, { people: [{ id: "partial", name: "另一位" + current.cardActor.actorProfile.aliases[0] }, current.cardActor], works: [], total: 0 });
+        return;
       }
       if (url.pathname === "/api/people/favorite-person") {
         const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 64);
@@ -77,6 +85,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         const plan = current.personRead?.offset === offset && !current.personRead.used ? current.personRead : null;
         if (plan) { plan.used = true; plan.arrived(); await plan.wait; }
         const payload = { person, works: all.slice(offset, offset + limit).map(work => fixtureWorkDto(work, undefined, false)), total: all.length, facets: { all: current.works.length, favorite: current.favorites.size }, offset, limit };
+        if (current.personTraitFacets) payload.traitFacets = current.personTraitFacets;
         await holdMarkerRead(url, payload); json(res, payload); return;
       }
       if (url.pathname === "/api/search" || url.pathname === "/api/favorites") {
@@ -96,6 +105,10 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         const plan = url.pathname === "/api/favorites" && current.favoriteRead?.folder === folder && !current.favoriteRead.used
           && (current.favoriteRead.query === undefined || current.favoriteRead.query === query) ? current.favoriteRead : null;
         if (plan) { plan.used = true; plan.arrived?.(); if (plan.wait) await plan.wait; if (plan.error) { json(res, { error: plan.error }, 503); return; } }
+        const search = url.pathname === "/api/search" && current.searchRead?.query === query && current.searchRead.offset === offset
+          && (!current.searchRead.favoriteOnly || (url.searchParams.get("filter") || "").split(",").includes("favorite"))
+          && !current.searchRead.used ? current.searchRead : null;
+        if (search) { search.used = true; search.payload = payload; search.arrived(); await search.wait; }
         await holdMarkerRead(url, payload); json(res, payload); return;
       }
       if (current?.markerMode && /^\/api\/works\/f\d+\/local-marker$/.test(url.pathname) && req.method === "POST") {
@@ -122,8 +135,12 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         plan?.arrived?.();
         if (plan?.wait) await plan.wait;
         if (plan?.error) { json(res, { error: plan.error }, 503); return; }
+        if (plan?.incompleteReceipt) {
+          json(res, { ok: true, workIds: workIds.slice(0, 1), folderId, movedCount: 1, folders: folderDtos(current) }); return;
+        }
+        const movedCount = workIds.filter(id => (current.folderIds.get(id) || "default") !== folderId).length;
         for (const id of workIds) current.folderIds.set(id, folderId);
-        json(res, { ok: true, workIds, folderId, folders: folderDtos(current) }); return;
+        json(res, { ok: true, workIds, folderId, movedCount, folders: folderDtos(current) }); return;
       }
       if (url.pathname === "/api/favorites/batch-remove" && req.method === "PUT") {
         let body = "";
@@ -150,21 +167,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         current.folderIds.set(id, folderId);
         json(res, { favorite: { folderId, folderName: folderId === "later" ? "稍后" : "默认" }, folders: folderDtos(current), user: {} }); return;
       }
-      if (/^\/api\/favorites\/f\d+$/.test(url.pathname) && req.method === "PUT") {
-        let body = ""; for await (const chunk of req) body += chunk;
-        const { folderId } = JSON.parse(body), workId = url.pathname.split("/").at(-1), plan = current.directFolderMutation;
-        assert(current.works.some(work => work.id === workId));
-        assert(["default", "later"].includes(folderId));
-        current.directFolderWrites.push({ workId, folderId });
-        plan?.arrived?.(); if (plan?.wait) await plan.wait;
-        if (!plan?.error || plan.commitBeforeError) {
-          current.favorites.add(workId);
-          current.folderIds.set(workId, folderId);
-        }
-        if (plan?.error) { json(res, { error: plan.error }, plan.status || 503); return; }
-        json(res, { ok: true, workId, favorite: true, favoriteFolder: { folderId, folderName: folderId === "later" ? "稍后" : "默认" },
-          folders: folderDtos(current), user: { favoriteCount: current.favorites.size } }); return;
-      }
       if (/^\/api\/favorites\/f\d+$/.test(url.pathname) && req.method === "POST") {
         const id = url.pathname.split("/").at(-1), plan = current.mutation;
         current.posts++; plan?.arrived?.();
@@ -188,110 +190,54 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
   try {
     browser = await chromium.launch({ executablePath, headless: true });
-    if (!baseline) await run("direct favorite folder saves from the search card and keeps its 390px surface", async () => {
-      const page = await newPage(5, false, 390);
+    if (!baseline) await run("search card shows one actor beside the date and keeps its favorite star", async () => {
+      const page = await newPage(4, false, 390);
       try {
-        await openSearch(page, "direct-folder");
+        const actor = "合成演员长姓名".repeat(5);
+        const date = "2026-10-23";
+        runtime.works[0].infoSummary = { releaseDate: date, actors: [actor, "另一位演员"] };
+        runtime.cardActor = { id: "credited-person", name: "资料人物", actorProfile: { aliases: [actor] }, searchScopes: ["main"] };
+        Object.assign(runtime.works[0], { personId: person.id, personDisplayName: "关联人物" });
+        runtime.works[1].infoSummary = { releaseDate: date, actors: [] };
+        Object.assign(runtime.works[1], { personId: person.id, personName: "备用人物" });
+        runtime.works[2].infoSummary = { releaseDate: date };
+        runtime.works[2].personName = "noactor";
+        Object.assign(runtime.works[3], { personId: person.id, personName: "关联人物", infoSummary: { actors: ["无人物页的演员"] } });
+        await openSearch(page, "card-metadata");
         const card = page.locator('.work-card[data-work-id="f0000"]');
-        const trigger = card.getByRole("button", { name: /选择收藏夹/ });
-        const picker = page.getByRole("dialog", { name: "选择收藏夹" });
-        await card.evaluate(node => { window.directFavoriteCard = node; });
-        const url = page.url(), reads = runtime.reads.length;
-        await trigger.press("Enter");
-        const select = picker.getByRole("combobox", { name: "收藏夹" });
-        await select.selectOption("later");
-        assert.equal(await picker.evaluate(node => {
-          const box = node.getBoundingClientRect();
-          return box.left >= 0 && box.right <= innerWidth && node.scrollWidth <= node.clientWidth;
-        }), true);
-        await picker.getByRole("button", { name: "保存", exact: true }).click();
-        await picker.waitFor({ state: "hidden" });
-        assert.deepEqual(runtime.directFolderWrites, [{ workId: "f0000", folderId: "later" }]);
-        assert.equal(runtime.directFolderReads, 1);
-        assert.equal(runtime.posts, 0);
-        assert.equal(runtime.reads.length, reads);
-        assert.equal(await star(page, "f0000").getAttribute("aria-label"), "取消收藏");
-        assert.match(await trigger.getAttribute("title"), /稍后/);
-        assert.equal(await trigger.evaluate(node => node === document.activeElement && node.closest(".work-card") === directFavoriteCard), true);
-        assert.equal(page.url(), url);
-        await page.goto(`${base}/fanhao/favorites?folder=later`);
-        await card.waitFor();
-        assert.equal(await card.getByRole("combobox", { name: "移动到收藏夹" }).inputValue(), "later");
-      } finally { await page.close(); }
-    });
-    if (!baseline) await run("direct favorite folder preserves the draft after errors and retries the same explicit save", async () => {
-      const page = await newPage(3);
-      try {
-        runtime.directFolderLookup = { error: "Synthetic folder lookup failure" };
-        await openSearch(page, "direct-folder");
-        const trigger = page.locator('.work-card[data-work-id="f0000"]').getByRole("button", { name: /选择收藏夹/ });
-        const picker = page.getByRole("dialog", { name: "选择收藏夹" });
-        const select = picker.getByRole("combobox"), save = picker.getByRole("button", { name: "保存", exact: true });
-        await trigger.click();
-        await picker.getByRole("status").getByText("Synthetic folder lookup failure").waitFor();
-        assert.equal(await save.isDisabled(), true);
-        runtime.directFolderLookup = null;
-        await picker.getByRole("button", { name: "重新读取收藏夹" }).click();
-        await select.selectOption("later");
-        runtime.directFolderMutation = { error: "Synthetic acknowledgement lost", commitBeforeError: true };
-        await save.click();
-        await picker.getByRole("status").getByText("Synthetic acknowledgement lost").waitFor();
-        assert.equal(await select.inputValue(), "later");
-        assert.equal(runtime.favorites.has("f0000"), true);
-        assert.equal(await star(page, "f0000").getAttribute("aria-label"), "收藏");
-        runtime.directFolderMutation = null;
-        await save.click();
-        await picker.waitFor({ state: "hidden" });
-        assert.deepEqual(runtime.directFolderWrites, ["later", "later"].map(folderId => ({ workId: "f0000", folderId })));
-        assert.equal(runtime.favorites.size, 1);
-        await trigger.click();
-        await select.selectOption("default");
-        await save.click();
-        await picker.waitFor({ state: "hidden" });
-        assert.equal(runtime.folderIds.get("f0000"), "default");
-        assert.equal(runtime.favorites.size, 1);
-      } finally { await page.close(); }
-    });
-    if (!baseline) await run("direct favorite folder retires its dialog on Back and reconciles a late save in the destination", async () => {
-      const page = await newPage(3), lookup = deferred(), saving = deferred();
-      const moveRoute = (route) => page.evaluate(route => {
-        history.pushState(null, "", route); dispatchEvent(new PopStateEvent("popstate"));
-      }, route);
-      try {
-        const trigger = page.locator('.work-card[data-work-id="f0000"]').getByRole("button", { name: /选择收藏夹/ });
-        const picker = page.getByRole("dialog", { name: "选择收藏夹" });
-        await openSearch(page, "direct-folder");
-        runtime.directFolderLookup = lookup;
-        await trigger.click();
-        await lookup.requested;
+        assert.equal(await card.locator(".work-updated").textContent(), date);
+        assert.equal(await card.locator(".work-updated + .work-actor-name").textContent(), "· " + actor);
+        assert.equal(await page.locator('[data-work-id="f0001"] .work-actor-name').textContent(), "· 备用人物");
+        assert.equal(await page.locator('[data-work-id="f0002"] .work-actor-name').count(), 0);
+        assert.equal(await page.locator(".work-card").getByRole("button", { name: /选择收藏夹|收藏到/ }).count(), 0);
+        assert(await card.locator(".work-card-facts").evaluate(facts => {
+          const date = facts.querySelector(".work-updated").getBoundingClientRect();
+          const name = facts.querySelector(".work-actor-name").getBoundingClientRect();
+          return name.left >= date.right && Math.abs(name.top - date.top) < 1
+            && name.width > 0 && name.right <= facts.getBoundingClientRect().right;
+        }), "the actor stays beside the date without overflowing a narrow card");
+        await clickStar(page, "f0000");
+        await card.getByRole("button", { name: "取消收藏", exact: true }).waitFor();
+        assert.equal(runtime.posts, 1);
+
+        const popups = [];
+        page.on("popup", popup => popups.push(popup));
+        const linkedActor = page.getByRole("link", { name: "备用人物", exact: true });
+        assert.equal(await linkedActor.getAttribute("href"), "/fanhao?personId=favorite-person");
+        await linkedActor.press("Enter");
+        await page.waitForURL(url => url.searchParams.get("personId") === "favorite-person");
         await page.goBack();
-        await page.locator(".person-index-card").waitFor();
-        lookup.release();
-        assert.equal(await picker.count(), 0);
-        assert.equal(runtime.directFolderWrites.length, 0);
-        runtime.directFolderLookup = null;
-        await openSearch(page, "direct-folder");
-        await trigger.click();
-        await picker.getByRole("combobox").selectOption("later");
-        runtime.directFolderMutation = saving;
-        await picker.getByRole("button", { name: "保存", exact: true }).click();
-        await saving.requested;
-        await picker.getByRole("button", { name: "关闭" }).press("Escape");
-        await picker.waitFor({ state: "hidden" });
-        assert.equal(await star(page, "f0000").isDisabled(), true);
-        await trigger.click();
-        await picker.getByRole("combobox").selectOption("default");
-        await picker.getByRole("button", { name: "保存", exact: true }).click();
-        await picker.getByRole("status").getByText("作品的收藏正在更新，请稍后重试").waitFor();
-        assert.deepEqual(runtime.directFolderWrites, [{ workId: "f0000", folderId: "later" }]);
-        await moveRoute("/fanhao/favorites?folder=later");
-        await page.locator('[data-favorite-folder="later"]').waitFor();
-        assert.equal(await picker.count(), 0);
-        saving.release();
-        await page.locator('.work-card[data-work-id="f0000"]').waitFor();
-        assert.equal(await page.locator('.work-card[data-work-id="f0000"] .favorite-folder-select').inputValue(), "later");
-        assert.equal(new URL(page.url()).searchParams.get("folder"), "later");
-      } finally { lookup.release(); saving.release(); await page.close(); }
+        await card.getByRole("button", { name: actor, exact: true }).click();
+        await page.waitForURL(url => url.searchParams.get("personId") === "credited-person");
+        assert.equal(await page.locator("#currentTitle").textContent(), "资料人物");
+        await page.goBack();
+        const searchUrl = page.url();
+        const missingActor = page.getByRole("button", { name: "无人物页的演员", exact: true });
+        await missingActor.click();
+        await page.getByText("未找到唯一对应的人物页", { exact: true }).waitFor();
+        assert.equal(page.url(), searchUrl, "a credit without a matching person page must keep the existing search");
+        assert.equal(popups.length, 0, "opening either actor must not open the work player");
+      } finally { await page.close(); }
     });
     for (const failed of [false, true]) await run(`${baseline ? "baseline measures" : "1000-card favorite"} ${failed ? "rollback" : "success"}${baseline ? " on 1000 cards" : " retains the live grid"}`, async () => {
       const page = await newPage(1000); runtime.mutation = failed ? { error: "Synthetic favorite failure" } : null;
@@ -319,12 +265,18 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       } finally { await page.close(); }
     });
     if (!baseline) {
+      await run("person work append skips the reorder index for its mounted prefix", verifyPersonWorkAppendPrefix);
+      await run("person work facets retain their mounted filter controls across publication", verifyPersonFilterSurface);
       await run("1000-card person bulk selection keeps native cards and covers", verifyPersonBulkNativeSelection);
       await run("person bulk selection all reads the loaded local prefix through append", verifyPersonBulkLoadedPrefix);
       await run("person bulk selection retired controls cannot change a new person view", verifyPersonBulkRetiredControls);
       await run("1000-card local marker native roundtrip retains the current grid", verifyLocalMarkerNativeRoundtrip);
       await run("ordinary favorite pending follows same-ID replacement without duplicate toggles", verifyFavoritePendingReplacement);
       await run("ordinary favorite failure keeps a persistent safe feedback surface", verifyFavoriteFailureFeedback);
+      for (const kind of ["settled prefetch", "adopted prefetch", "foreground request"]) {
+        for (const failed of [false, true]) await run(`favorite search freshness: ${kind} after ${failed ? "failed" : "confirmed"} favorite`, () => verifyFavoriteSearchFreshness(kind, failed));
+      }
+      await run("favorite search freshness: current filtered append restarts with the new membership", verifyFavoriteFilteredAppendFreshness);
       await run("local marker current failure retries without stealing a newer draft", verifyLocalMarkerCurrentFailure);
       await run("local marker native recovery focus preserves visibility and newer intent", verifyLocalMarkerNativeRecoveryFocus);
       for (const failed of [false, true]) await run(`local marker obsolete ${failed ? "failure" : "success"} preserves a newer search error`, () => verifyLocalMarkerObsolete(failed));
@@ -421,8 +373,10 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           await page.locator('[data-work-filter="favorite"]').click(); await (await filtered).finished();
           await clickStar(page, "f0000"); await pending.requested;
           await page.evaluate(() => { window.__favoriteBeforeHistory = document.querySelector('[data-work-id="f0000"] .favorite-button'); });
-          if (replaced) await openSearch(page, "same-id");
-          await page.goBack({ waitUntil: "commit" });
+          if (replaced) {
+            await openSearch(page, "same-id");
+            await returnPastReplacementSearch(page, "same-id");
+          } else await page.goBack({ waitUntil: "commit" });
           assert.equal(new URL(page.url()).search, "");
           assert.equal(await page.evaluate(() => __favoriteBeforeHistory.isConnected), !replaced, "the original control's lifetime must reflect whether the search grid was replaced");
           assert.equal(await page.locator('.work-card[data-work-id="f0000"]').count(), 1, "a previous search stays visible while the initial library is pending");
@@ -445,7 +399,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           await star(page, "f0000").waitFor();
           const rawHistory = page.waitForResponse(response => new URL(response.url()).pathname === "/api/search" && new URL(response.url()).searchParams.get("q") === "same-id");
           await page.evaluate(() => {
-            history.replaceState(null, "", "/fanhao?q=%20same-id%20");
+            history.replaceState(null, "", "/fanhao?q=%20same-id%20&filter=favorite");
             dispatchEvent(new PopStateEvent("popstate"));
           });
           await (await rawHistory).finished(); await star(page, "f0000").waitFor();
@@ -541,8 +495,10 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           await loadAll(page, 2);
         } finally { await page.close(); }
       });
+      await run("favorite batch single checkbox updates only its own selection", verifyFavoriteBatchSingleToggle);
       await run("favorite batch move keeps cross-page selection through failure and retry", verifyFavoriteBatchRetry);
       await run("favorite batch move receipt leaves a newer search in place", verifyFavoriteBatchNavigation);
+      await run("favorite batch move validates receipt and reports actual changes", verifyFavoriteBatchMoveReceipt);
       await run("favorite batch removal confirms once and retries without losing cross-page selection", verifyFavoriteBatchRemoval);
       for (const failure of [false, true]) {
         await run(`favorite batch removal ${failure ? "failure" : "receipt"} settles the same work without replacing a newer search`, () => verifyFavoriteBatchRemovalNavigation(failure));
@@ -672,7 +628,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   async function newPage(count, favorites = false, width = 1280, ignoreFavoriteAbort = false) {
     runtime = { works: Array.from({ length: count }, (_, index) => ({ id: `f${String(index).padStart(4, "0")}`, title: `Synthetic ${String(index).padStart(4, "0")}`, remoteCoverUrl: `/fixture-cover/${index}.svg`, videoCount: 1, playableCount: 1 })), favorites: new Set(), coverRequests: 0, lastCoverAt: 0, reads: [], posts: 0, mutation: null, libraryRead: null };
     runtime.folderIds = new Map(); runtime.puts = 0; runtime.folderWrites = [];
-    runtime.directFolderWrites = []; runtime.directFolderReads = 0;
     if (favorites) runtime.works.forEach(work => runtime.favorites.add(work.id));
     const page = await browser.newPage({ viewport: { width, height: 900 } }); page.on("pageerror", error => faults.push(error.message));
     await page.addInitScript(({ ignoreFavoriteAbort }) => {
@@ -695,6 +650,62 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       Object.defineProperty(HTMLImageElement.prototype, "src", { ...descriptor, set(value) { window.__lastCoverSrcAt = performance.now(); if (window.__favoriteProbe) __favoriteProbe.srcAssignments++; descriptor.set.call(this, value); } });
     }, { ignoreFavoriteAbort });
     return page;
+  }
+  async function verifyFavoriteBatchSingleToggle() {
+    const page = await newPage(1000, true);
+    const control = key => page.locator(`[data-favorite-batch="${key}"]`);
+    const selected = id => page.locator(`[data-favorite-batch-work="${id}"]`);
+    try {
+      await page.goto(`${base}/fanhao/favorites`);
+      await loadAll(page, 1000);
+      await control("open").click();
+      await page.evaluate(() => {
+        const grid = document.querySelector("#workGrid"), query = grid.querySelectorAll;
+        const counts = { scans: 0, checked: 0, disabled: 0 }, descriptors = new Map();
+        grid.querySelectorAll = function (selector) {
+          if (selector === "[data-favorite-batch-work]") counts.scans += 1;
+          return query.call(this, selector);
+        };
+        for (const property of ["checked", "disabled"]) {
+          const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, property);
+          descriptors.set(property, descriptor);
+          Object.defineProperty(HTMLInputElement.prototype, property, { ...descriptor, set(value) {
+            if (this.hasAttribute("data-favorite-batch-work")) counts[property] += 1;
+            return descriptor.set.call(this, value);
+          } });
+        }
+        window.__finishFavoriteBatchToggle = () => {
+          grid.querySelectorAll = query;
+          for (const [property, descriptor] of descriptors) Object.defineProperty(HTMLInputElement.prototype, property, descriptor);
+          return counts;
+        };
+      });
+      const first = selected("f0000");
+      for (let toggle = 0; toggle < 6; toggle += 1) {
+        const checked = toggle % 2 === 0;
+        await first.press("Space");
+        assert.equal(await first.isChecked(), checked);
+        assert.equal(await control("summary").textContent(), `已选 ${checked ? 1 : 0} 部`);
+      }
+      const measured = await page.evaluate(() => window.__finishFavoriteBatchToggle());
+      console.log("FAVORITE_BATCH_SINGLE_TOGGLE", JSON.stringify(measured));
+      assert.deepEqual(measured, { scans: 0, checked: 0, disabled: 0 }, "individual checkbox changes must not rescan or rewrite other card controls");
+      assert.equal(await first.evaluate(input => input === document.activeElement), true);
+
+      await control("all").click();
+      const overflow = selected("f0500");
+      assert.equal(await page.locator("[data-favorite-batch-work]:checked").count(), 500);
+      await overflow.press("Space");
+      assert.equal(await overflow.isChecked(), false, "a rejected selection at the batch limit must reset the clicked checkbox");
+      assert.match(await control("feedback").textContent(), /每批最多选择 500/);
+      await first.press("Space");
+      await overflow.press("Space");
+      assert.equal(await first.isChecked(), false);
+      assert.equal(await overflow.isChecked(), true);
+      assert.equal(await control("summary").textContent(), "已选 500 部");
+      assert.equal(await page.locator("[data-favorite-batch-work]:checked").count(), 500);
+      assert.equal(runtime.posts, 0);
+    } finally { await page.close(); }
   }
   async function verifyFavoriteBatchRetry() {
     const page = await newPage(51, true, 390);
@@ -753,6 +764,37 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       assert.equal(runtime.batchWrites.length, 1);
       assert.equal(runtime.batchWrites[0].workIds.length, 3);
     } finally { pending.release(); await page.close(); }
+  }
+  async function verifyFavoriteBatchMoveReceipt() {
+    const page = await newPage(3, true);
+    runtime.batchWrites = [];
+    runtime.folderIds.set("f0000", "later");
+    runtime.mutation = { incompleteReceipt: true };
+    const control = key => page.locator(`[data-favorite-batch="${key}"]`);
+    const selected = id => page.locator(`[data-favorite-batch-work="${id}"]`);
+    try {
+      await page.goto(`${base}/fanhao/favorites`);
+      await control("open").click();
+      await selected("f0000").check();
+      await selected("f0001").check();
+      await control("target").selectOption("later");
+      await control("move").click();
+      await page.getByText(/未收到完整的批量移动结果|已将 2 部作品归入/).waitFor();
+      assert.equal(await control("move").isVisible(), true, "a partial receipt must keep batch mode open");
+      assert.equal(await selected("f0000").isChecked(), true);
+      assert.equal(await selected("f0001").isChecked(), true);
+      assert.equal(await control("target").inputValue(), "later");
+      assert.equal(runtime.folderIds.has("f0001"), false);
+      runtime.mutation = null;
+      await control("move").click();
+      await page.getByText("已将 1 部作品归入「稍后」，1 部原已在目标收藏夹", { exact: true }).waitFor();
+      await control("open").click();
+      await selected("f0001").check();
+      await control("target").selectOption("later");
+      await control("move").click();
+      await page.getByText("所选作品均已在「稍后」", { exact: true }).waitFor();
+      assert.equal(runtime.batchWrites.length, 3);
+    } finally { await page.close(); }
   }
   async function verifyFavoriteBatchRemoval() {
     const page = await newPage(51, true, 320);
@@ -842,6 +884,13 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
     await page.locator("#workSearch").fill(query); await page.locator("#workSearch").press("Enter");
     if (query !== "new-error") await page.locator('.work-card[data-work-id="f0000"]').waitFor();
   }
+  async function returnPastReplacementSearch(page, query) {
+    // The newer search has its own history entry after the initial query.
+    await page.waitForURL(url => url.searchParams.get("q") === query, { waitUntil: "commit" });
+    const returning = page.waitForURL(`${base}/fanhao`, { waitUntil: "commit" });
+    await page.evaluate(() => history.go(-2));
+    await returning;
+  }
   async function loadAll(page, count) {
     for (let attempt = 0; attempt < 220 && await page.locator("#workGrid .work-card").count() < count; attempt++) {
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(20);
@@ -916,6 +965,98 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       "favorite pending cases must issue only their explicit synthetic favorite and folder mutations");
     assert.deepEqual(await page.evaluate(() => __alerts), []);
   }
+  async function verifyFavoriteSearchFreshness(kind, failed) {
+    const page = await newPage(3), write = deferred(), read = kind === "settled prefetch" ? null : deferred();
+    const query = "favorite-search-freshness";
+    runtime.mutation = { ...write, error: failed ? "Synthetic favorite write failed" : "" };
+    if (read) runtime.searchRead = { ...read, query, offset: 0 };
+    try {
+      await openSearch(page, "same-id");
+      await clickStar(page, "f0000");
+      await write.requested;
+      const input = page.locator("#workSearch");
+      const searchReads = () => runtime.reads.filter(row => row.path === "/api/search" && row.query === query).length;
+      const staleResponse = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/search" && url.searchParams.get("q") === query;
+      });
+      if (kind !== "foreground request") {
+        await page.evaluate(() => Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: false } }));
+      }
+      await input.fill(query);
+      if (kind === "foreground request") await input.press("Enter");
+      if (read) {
+        await read.requested;
+        assert.equal(runtime.searchRead.payload.works.find(work => work.id === "f0000").favorite, false);
+        if (kind === "adopted prefetch") await input.press("Enter");
+        await page.evaluate(() => Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } }));
+        await input.fill("较新的搜索草稿");
+      } else {
+        const response = await staleResponse;
+        const data = await response.json();
+        assert.equal(data.works.find(work => work.id === "f0000").favorite, false);
+        await pendingResponse(page);
+      }
+      await input.evaluate(node => node.setSelectionRange(1, 4, "backward"));
+      const capturedInput = () => input.evaluate(node => [node.value, node.selectionStart, node.selectionEnd, node.selectionDirection, node === document.activeElement]);
+      const before = await capturedInput();
+      const urlBefore = page.url();
+      assert.equal(searchReads(), 1, "one search read captures the earlier favorite state");
+      await releaseMutation(page, write);
+      assert.equal(runtime.favorites.has("f0000"), !failed);
+      assert.deepEqual(await capturedInput(), before, "a favorite receipt preserves native focus, draft and caret");
+      assert.equal(page.url(), urlBefore);
+      assert.equal(searchReads(), 1, "a receipt alone must not issue an unrelated or duplicate search");
+      if (read) { read.release(); await (await staleResponse).finished(); }
+      else await input.press("Enter");
+      await page.waitForFunction(value => new URLSearchParams(location.search).get("q") === value, query);
+      await star(page, "f0000").waitFor();
+      assert.equal(await star(page, "f0000").getAttribute("aria-label"), failed ? "收藏" : "取消收藏", "the mounted query must reflect the confirmed favorite");
+      assert.equal(searchReads(), failed ? 1 : 2, "only a successful favorite invalidates searches that took earlier snapshots");
+      if (read) assert.deepEqual(await capturedInput(), before, "publishing a fresh result keeps a later draft and native selection");
+      assert.equal(runtime.posts, 1);
+    } finally { read?.release(); write.release(); await page.close(); }
+  }
+
+  async function verifyFavoriteFilteredAppendFreshness() {
+    const page = await newPage(60, true, 390), write = deferred(), read = deferred();
+    const query = "favorite-filtered-append";
+    runtime.favorites.delete("f0000");
+    runtime.mutation = write;
+    runtime.searchRead = { ...read, query, offset: 48, favoriteOnly: true };
+    try {
+      await openSearch(page, query);
+      await clickStar(page, "f0000");
+      await write.requested;
+      const appending = page.waitForRequest(request => {
+        const url = new URL(request.url());
+        return url.pathname === "/api/search" && url.searchParams.get("q") === query && url.searchParams.get("offset") === "48"
+          && (url.searchParams.get("filter") || "").split(",").includes("favorite");
+      }, { timeout: 8000 });
+      await page.locator('#statsRow [data-work-filter="favorite"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-work-id="f0000"]') && document.querySelector('[data-work-id="f0001"]'));
+      for (let attempt = 0; attempt < 80 && await page.locator("#workGrid .work-card").count() < 48; attempt++) {
+        await page.evaluate(() => {
+          const sentinel = document.querySelector("#workGrid .work-render-sentinel");
+          if (sentinel) window.scrollBy({ top: sentinel.getBoundingClientRect().top - innerHeight - 550, behavior: "instant" });
+        });
+        await page.waitForTimeout(20);
+      }
+      await page.locator("#workGrid .load-more-row button").press("Enter");
+      await appending;
+      await read.requested;
+      assert.equal(runtime.searchRead.payload.works[0].id, "f0049");
+      await releaseMutation(page, write);
+      read.release();
+      await page.locator('[data-work-id="f0000"]').waitFor();
+      await loadAll(page, 60);
+      assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(nodes => nodes.map(node => node.dataset.workId)), runtime.works.map(work => work.id));
+      const offsets = runtime.reads.filter(row => row.path === "/api/search" && row.query === query).slice(-3).map(row => row.offset);
+      assert.deepEqual(offsets, [48, 0, 48], "old filtered offsets are replaced with a fresh prefix and the new continuation");
+      assert.equal(runtime.posts, 1);
+    } finally { read.release(); write.release(); await page.close(); }
+  }
+
   async function verifyFavoritePendingReplacement() {
     for (const failed of [false, true]) {
       const page = await newFavoritePendingPage(), pending = deferred();
@@ -1510,6 +1651,171 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
     });
     return page;
   }
+  async function loadPersonPrefix(page, size) {
+    await page.addInitScript(() => {
+      // Finish initial render batches while keeping pagination under explicit action.
+      window.IntersectionObserver = class {
+        constructor(callback) { this.callback = callback; }
+        observe(target) {
+          if (target.classList.contains("work-render-sentinel")) setTimeout(() => {
+            if (target.isConnected) this.callback([{ target, isIntersecting: true }]);
+          }, 0);
+        }
+        unobserve() {}
+        disconnect() {}
+      };
+    });
+    await page.goto(`${base}/fanhao`);
+    await page.locator(".person-index-card").click();
+    const selector = "#workGrid .work-card", cards = page.locator(selector), more = page.locator(".load-more-row button");
+    const append = async count => {
+      await more.evaluate(button => button.click());
+      await page.waitForFunction(({ selector, count }) => document.querySelectorAll(selector).length > count, { selector, count });
+    };
+    await cards.first().waitFor();
+    for (let count = await cards.count(); count < size; count = await cards.count()) await append(count);
+    assert.equal(await cards.count(), size);
+    return { selector, cards, append };
+  }
+  async function verifyPersonWorkAppendPrefix() {
+    const page = await newPage(1200);
+    try {
+      const { selector, cards, append } = await loadPersonPrefix(page, 960);
+      await page.evaluate(selector => {
+        const nodes = [...document.querySelectorAll(selector)], prefix = new Set(nodes);
+        const button = nodes[0].querySelector(".work-card-main");
+        button.focus({ preventScroll: true });
+        const scroll = scrollY, set = Map.prototype.set;
+        const dataset = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "dataset");
+        let mapWrites = 0, datasetReads = 0;
+        Map.prototype.set = function (key, value) {
+          if (prefix.has(value)) mapWrites++;
+          return set.call(this, key, value);
+        };
+        Object.defineProperty(HTMLElement.prototype, "dataset", { ...dataset, get() {
+          if (prefix.has(this)) datasetReads++;
+          return dataset.get.call(this);
+        } });
+        window.__finishWorkAppendIndex = () => {
+          Map.prototype.set = set;
+          Object.defineProperty(HTMLElement.prototype, "dataset", dataset);
+          const mounted = document.querySelectorAll(selector);
+          return { mapWrites, datasetReads, retained: nodes.filter((node, index) => mounted[index] === node).length,
+            focus: document.activeElement === button, scrollDelta: scrollY - scroll };
+        };
+      }, selector);
+      await append(960);
+      const metrics = await page.evaluate(() => __finishWorkAppendIndex());
+      console.log("MEASURE work-card append prefix", JSON.stringify(metrics));
+      assert.equal(metrics.mapWrites, 0, "an append with an unchanged prefix must skip the reorder index");
+      assert(metrics.datasetReads <= 960, `append must read mounted work IDs at most once, received ${metrics.datasetReads} reads`);
+      assert.deepEqual({ retained: metrics.retained, focus: metrics.focus, scrollDelta: metrics.scrollDelta }, { retained: 960, focus: true, scrollDelta: 0 });
+      assert.equal(await cards.count(), 1024);
+      assert.deepEqual(runtime.reads.filter(read => read.path === "/api/people/favorite-person").slice(-1).map(({ offset, limit }) => [offset, limit]), [[960, 64]]);
+      assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.workId)), runtime.works.slice(0, 1024).map(work => work.id));
+
+      const contract = await page.evaluate(async () => {
+        const { appendWorkCardsInPlace } = await import("/modules/fanhao/features/works/work-page-appender.js?v=20260724-work-pagination-02");
+        const container = document.createElement("section");
+        const createCard = (work, index) => {
+          const card = document.createElement("article");
+          card.className = "work-card";
+          card.dataset.workId = work?.id || "";
+          const image = document.createElement("img");
+          image.className = "progressive-cover-image";
+          image.dataset.src = `/synthetic-work-append-${index}.svg`;
+          card.append(image);
+          return card;
+        };
+        const mounted = [createCard({ id: "existing" }, 0), createCard({ id: "existing" }, 1)];
+        container.append(...mounted);
+        let activated;
+        const items = ["existing", "existing", "existing", "existing", "new", "new", ""].map(id => ({ id }));
+        items[8] = undefined;
+        const result = appendWorkCardsInPlace({ container, createCard, items,
+          activateImages: images => { activated = images.map(image => image.parentElement.dataset.workId); } });
+        const sparseContainer = document.createElement("section"), emptyId = createCard({ id: "" }, 0);
+        sparseContainer.append(emptyId);
+        const sparse = Array(2);
+        sparse[1] = { id: "tail" };
+        const reordered = appendWorkCardsInPlace({ container: sparseContainer, createCard, items: sparse });
+        return { append: { ...result, activated, retained: mounted.every((card, index) => container.children[index] === card) },
+          sparsePrefix: { ...reordered, retained: sparseContainer.contains(emptyId), ids: [...sparseContainer.children].map(card => card.dataset.workId) } };
+      });
+      assert.deepEqual(contract.append, { added: 4, reordered: false, activated: ["existing", "existing", "new", "new", "", "", ""], retained: true },
+        "normal append must count occurrences absent from the original mounted IDs and activate just the appended covers");
+      assert.deepEqual(contract.sparsePrefix, { added: 1, reordered: true, retained: false, ids: ["", "tail"] },
+        "a missing array slot must differ from a mounted empty work ID");
+    } finally { await page.close(); }
+  }
+  async function verifyPersonFilterSurface() {
+    const page = await newPage(1200);
+    runtime.personTraitFacets = { total: 1200,
+      editions: [{ key: "quality4k", name: "4K", count: 700 }, { key: "formatMp4", name: "MP4", count: 1050 }],
+      tags: Array.from({ length: 24 }, (_, index) => ({ name: `Fixture Tag ${index}`, count: 500 - index })) };
+    try {
+      const { cards, append } = await loadPersonPrefix(page, 960);
+      const advanced = page.locator(".browse-advanced-toggle"), pane = page.locator("#personAdvancedFilters");
+      const select = page.locator(".browse-select-works"), batchGroup = page.locator(".bulk-delete-controls");
+      const tag = count => page.getByRole("button", { name: `Fixture Tag 0，${count} 部`, exact: true });
+      await advanced.click(); await tag(500).focus();
+      const originalTag = await tag(500).elementHandle();
+      await page.evaluate(() => {
+        const wrap = document.querySelector(".work-browse-controls"), focused = document.activeElement;
+        const nodes = [...wrap.querySelectorAll("*")], mutations = [];
+        let blur = 0;
+        focused.addEventListener("blur", () => blur++);
+        const observer = new MutationObserver(records => mutations.push(...records));
+        observer.observe(wrap, { subtree: true, childList: true });
+        window.__finishPersonFilterSurface = () => {
+          mutations.push(...observer.takeRecords()); observer.disconnect();
+          let added = 0;
+          for (const record of mutations) for (const node of record.addedNodes) {
+            if (node.nodeType === 1) added += 1 + node.querySelectorAll("*").length;
+          }
+          return { added, controls: nodes.length, retained: nodes.filter(node => node.isConnected).length,
+            originalFocus: document.activeElement === focused, blur };
+        };
+      });
+      await append(960);
+      const stable = await page.evaluate(() => __finishPersonFilterSurface());
+      console.log("MEASURE person filter publication", JSON.stringify(stable));
+      assert.equal(stable.added, 0, "an unchanged person publication must retain all mounted filter elements");
+      assert.deepEqual(stable, { added: 0, controls: stable.controls, retained: stable.controls, originalFocus: true, blur: 0 });
+      assert.equal(await advanced.getAttribute("aria-expanded"), "true");
+      assert.equal(await pane.isVisible(), true);
+
+      runtime.personTraitFacets.tags[0].count = 501;
+      await append(1024);
+      assert.equal(await originalTag.evaluate(node => node.isConnected), false);
+      assert.equal(await tag(501).evaluate(node => node === document.activeElement), true, "a changed count must publish and restore focus to the same filter action");
+      const originalSelection = await select.elementHandle();
+      runtime.libraryAdmin = false;
+      await append(1088);
+      assert.equal(await select.count(), 0, "a changed Library Admin response must retire the selection control");
+      runtime.libraryAdmin = true;
+      await append(1152);
+      assert.equal(await cards.count(), 1200);
+      await select.waitFor();
+      await originalSelection.evaluate(node => node.click());
+      assert.equal(await batchGroup.count(), 0);
+      await select.click(); await batchGroup.waitFor();
+      await page.getByRole("button", { name: "退出多选" }).click();
+      assert.equal(await batchGroup.count(), 0, "leaving bulk selection must rebuild its ordinary controls");
+      const retiring = await select.elementHandle();
+      const refreshed = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/people/favorite-person" && url.searchParams.get("offset") === "0";
+      });
+      await page.evaluate(() => { history.pushState(null, "", location.href); dispatchEvent(new PopStateEvent("popstate")); });
+      await (await refreshed).finished();
+      await page.waitForFunction(node => !node.isConnected, retiring);
+      await retiring.evaluate(node => node.click());
+      assert.equal(await batchGroup.count(), 0, "an older control must yield to the fresh owner of the same person route");
+      await select.click(); await batchGroup.waitFor();
+      assert.equal(runtime.posts + runtime.puts, 0);
+    } finally { await page.close(); }
+  }
   async function openBulkPerson(page) {
     await page.goto(`${base}/fanhao`);
     await page.locator(".person-index-card").click();
@@ -1582,6 +1888,32 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   async function endBulkProbe(page) {
     await page.evaluate(() => { __bulkProbe.observer.disconnect(); window.__bulkProbe = null; window.__favoriteProbe = null; });
   }
+  async function verifyBulkSelectionWork(page, control, key, selector) {
+    await page.evaluate(() => {
+      const querySelector = Element.prototype.querySelector, filter = Array.prototype.filter;
+      const metrics = { cardLookups: 0, membershipScans: 0 };
+      Element.prototype.querySelector = function (selector) {
+        if (selector === ".bulk-delete-select" && this.classList.contains("work-card")) metrics.cardLookups++;
+        return querySelector.call(this, selector);
+      };
+      Array.prototype.filter = function (...args) {
+        if (this.length === 1000 && this[0]?.id === "f0000") metrics.membershipScans++;
+        return Reflect.apply(filter, this, args);
+      };
+      window.__finishBulkSelectionWork = () => {
+        Element.prototype.querySelector = querySelector;
+        Array.prototype.filter = filter;
+        return metrics;
+      };
+    });
+    await control.press(key);
+    const retained = await assertBulkRetained(page, selector, 1000);
+    const work = await page.evaluate(() => __finishBulkSelectionWork());
+    console.log("MEASURE person bulk click", JSON.stringify(work));
+    assert(work.cardLookups <= 1, "a single bulk selection must inspect only its own card button");
+    assert(work.membershipScans <= 1, "a single bulk selection must evaluate loaded membership once");
+    return { ...retained, ...work };
+  }
   async function verifyPersonBulkNativeSelection() {
     const page = await newBulkPage(1000);
     try {
@@ -1590,12 +1922,11 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       await page.locator(selector).scrollIntoViewIfNeeded(); await page.locator(selector).focus();
       await settleCovers(page);
       const control = await beginBulkProbe(page, selector), reads = runtime.apiCalls.length;
-      await control.press("Enter");
-      const metrics = await assertBulkRetained(page, selector, 1000);
+      const metrics = await verifyBulkSelectionWork(page, control, "Enter", selector);
       assert.equal(await control.getAttribute("aria-pressed"), "true");
       assert.equal(await page.locator('.work-card[data-work-id="f0500"]').evaluate(node => node.classList.contains("bulk-delete-selected")), true);
       await bulkSummary(page, 1, 1000);
-      await control.press("Space"); await assertBulkRetained(page, selector, 1000);
+      await verifyBulkSelectionWork(page, control, "Space", selector);
       assert.equal(await control.getAttribute("aria-pressed"), "false"); await bulkSummary(page, 0, 1000);
       assert.equal(runtime.apiCalls.length, reads, "native selection changes must not read or mutate APIs");
       await endBulkProbe(page);
@@ -1606,10 +1937,10 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       coverPhases.push({ phase: "after cover focus", calls: runtime.apiCalls.length });
       const cover = await beginBulkProbe(page, coverSelector);
       runtime.bulkPhase = "cover Enter";
-      await cover.press("Enter"); await assertBulkRetained(page, coverSelector, 1000); await bulkSummary(page, 1, 1000);
+      await verifyBulkSelectionWork(page, cover, "Enter", coverSelector); await bulkSummary(page, 1, 1000);
       coverPhases.push({ phase: "after cover Enter", calls: runtime.apiCalls.length });
       runtime.bulkPhase = "cover Space";
-      await cover.press("Space"); await assertBulkRetained(page, coverSelector, 1000); await bulkSummary(page, 0, 1000);
+      await verifyBulkSelectionWork(page, cover, "Space", coverSelector); await bulkSummary(page, 0, 1000);
       coverPhases.push({ phase: "after cover Space", calls: runtime.apiCalls.length });
       if (runtime.apiCalls.length !== reads) console.log(`DIAGNOSTIC person bulk cover ${JSON.stringify({ beforeCover: reads, coverPhases, addedApiCalls: runtime.apiCalls.slice(reads) })}`);
       assert.equal(runtime.apiCalls.length, reads, "a cover activation in bulk mode must select locally instead of opening a work");
@@ -2322,7 +2653,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       await page.goto(`${base}/fanhao?q=small`); await marker(page).waitFor(); await library.requested;
       const origin = await marker(page).elementHandle(); await origin.press("Enter"); await pending.requested;
       const empty = await acceptEmptyMarkerDestination(page, "query", origin);
-      await page.goBack({ waitUntil: "commit" }); await pendingResponse(page);
+      await returnPastReplacementSearch(page, "[A]"); await pendingResponse(page);
       assert.equal(new URL(page.url()).search, "");
       assert.equal(await empty.evaluate(node => node.isConnected), true, "pending library history must leave the accepted empty anchor mounted until its navigation can finish");
       await page.locator("#workSearch").fill("历史导航等待中的草稿"); await page.locator("#workSearch").evaluate(node => node.setSelectionRange(1, 5, "backward"));
@@ -2351,7 +2682,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       await page.locator('[data-work-filter="localMarkedA"]').click(); await (await filtered).finished();
       const control = await marker(page).elementHandle(); await control.press("Enter"); await pending.requested;
       await openSearch(page, "same-id");
-      await page.goBack({ waitUntil: "commit" });
+      await returnPastReplacementSearch(page, "same-id");
       assert.equal(new URL(page.url()).search, "");
       assert.equal(await control.evaluate(node => node.isConnected), false, "the marker origin is retired while its same-ID replacement remains visible for pending library history");
       assert.equal(await marker(page).count(), 1);
@@ -2468,7 +2799,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const app = fs.readFileSync(path.join(publicRoot, "app.js"), "utf8").replaceAll("\r\n", "\n");
     const workActions = fs.readFileSync(path.join(publicRoot, "modules/fanhao/features/works/work-actions.js"), "utf8").replaceAll("\r\n", "\n");
     const collectionPage = fs.readFileSync(path.join(publicRoot, "modules/fanhao/features/collections/collection-page.js"), "utf8").replaceAll("\r\n", "\n");
+    const workAppenderPath = "/modules/fanhao/features/works/work-page-appender.js";
+    const workAppender = fs.readFileSync(path.join(publicRoot, workAppenderPath.slice(1)), "utf8");
     for (const negative of [
+      { name: "stable person filter publication", casePattern: "person work facets retain", marker: "const personOwner = personView && !(bulkAvailable && state.personBulkDeleteActive)", replacement: "const personOwner = false && personView && !(bulkAvailable && state.personBulkDeleteActive)", failure: /an unchanged person publication must retain all mounted filter elements/ },
+      { name: "stable append index budget", source: workAppender, path: workAppenderPath, casePattern: "person work append skips", marker: "const appendedCount = stableAppendCount(renderedCards, visible);", replacement: "const appendedCount = null;", failure: /an append with an unchanged prefix must skip the reorder index/ },
       { name: "ordinary favorite in-place update", casePattern: "1000-card favorite success", marker: 'if (state.activeView === "favorites") {\n        if (kind === "folder" && !removedWorkIds.length && foldersSynced) return true;\n        return false;\n      }', replacement: "return false;", failure: /one favorite update must retain all 1000 existing work cards/ },
       { name: "obsolete favorite failure feedback ownership", casePattern: "late favorite failure cannot replace a new query error", marker: "if (current) showFavoriteError(workId, control, error, ownsOrigin);", replacement: "showFavoriteError(workId, control, error, ownsOrigin);", failure: /an obsolete favorite failure must not publish feedback during newer pending history navigation/ },
       { name: "same-ID replacement star synchronization", casePattern: "favorite completion synchronizes the same ID in a replacement grid", marker: 'const cards = [...grid.querySelectorAll(".work-card")].filter(card => card.dataset.workId === String(workId));', replacement: "const cards = [];", failure: /the current same-ID card must receive confirmed favorite state/ },
@@ -2491,6 +2826,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "favorite-folder pending replacement control", casePattern: "favorite folder pending follows", marker: 'select.disabled = isFavoriteFolderPending(work.id);\n  select.addEventListener("click"', replacement: 'select.disabled = false;\n  select.addEventListener("click"', failure: /a replacement folder select must reflect the outstanding same-work write/ },
       { name: "pending history URL ownership", casePattern: "favorite completion yields to history waiting for the initial library after grid replacement", marker: 'if (state.activeView !== "search" || (route.view === "search" && route.q === state.searchQuery)) {\n            refreshFavoriteFilteredWorks();\n          }', replacement: "refreshFavoriteFilteredWorks();", failure: /an obsolete visible favorite control must not restart its old filtered search during history navigation/ },
       { name: "raw history query normalization", casePattern: "favorite completion refreshes a genuinely replaced filtered grid", marker: 'const route = normalizeRoute(routeFromUrl());\n          if (state.activeView !== "search"', replacement: 'const route = routeFromUrl();\n          if (state.activeView !== "search"', failure: /a genuinely new filtered grid must still refresh its changed membership/ },
+      { name: "bounded favorite batch checkbox update", source: collectionPage, path: "/modules/fanhao/features/collections/collection-page.js", casePattern: "favorite batch single checkbox", marker: "syncFavoriteBatchControls({ syncInputs: false });", replacement: "syncFavoriteBatchControls();", failure: /individual checkbox changes must not rescan or rewrite other card controls/ },
       { name: "pending destination folder shape", source: collectionPage, path: "/modules/fanhao/features/collections/collection-page.js", casePattern: "favorite folder destination held read", marker: "request.favoriteShape = requestShape(path);", replacement: 'request.favoriteShape = "";', failure: /commit must replace the pending destination snapshot with a fresh same-condition read/ },
       { name: "failed destination read ownership", source: collectionPage, path: "/modules/fanhao/features/collections/collection-page.js", casePattern: "favorite folder destination read error", marker: "const pending = pendingRead?.favoriteShape === shape;", replacement: "const pending = true;", failure: /a folder receipt must not cover a newer destination read error/ }
     ]) {

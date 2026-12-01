@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { setImmediate as immediate } from "node:timers/promises";
 import { createWorkSearchIndexService } from "../src/modules/fanhao/server/works/work-search-index-service.js";
+import { readLocalWorkIndexRows } from "../src/modules/fanhao/server/works/local-work-index-rows.js";
 
 const args = process.argv.slice(2);
 assert.ok(args.every(value => ["--legacy-postings", "--falsy-singleton", "--falsy-normalized", "--heap-child", "--baseline", "--diverse", "--diagnostic"].includes(value)));
@@ -32,9 +33,10 @@ const helpers = new Function(helperNames.map(name => functionSource(serverSource
 function factory(source) {
   const slot = "  return { createMatcher, invalidate, prewarm, withReadStatus, readCacheable };";
   assert.equal(source.split(slot).length, 2, "single private observation slot");
-  return new Function(source.replace("export function createWorkSearchIndexService", "function createWorkSearchIndexService")
+  return new Function("readLocalWorkIndexRows",
+    source.replace(/^import .*;\n/mu, "").replace("export function createWorkSearchIndexService", "function createWorkSearchIndexService")
     .replace(slot, slot.replace(" };", ", cacheState: () => ({ info: workInfoCache, text: workTextCache, grams: gramIndexCache, scope: readScope }) };"))
-    + "\nreturn createWorkSearchIndexService;")();
+    + "\nreturn createWorkSearchIndexService;")(readLocalWorkIndexRows);
 }
 let subjectSource = currentSource;
 if (args.includes("--legacy-postings")) {
@@ -45,7 +47,13 @@ if (args.includes("--legacy-postings")) {
     assert.equal(subjectSource.split(current).length, 2);
     subjectSource = subjectSource.replace(current, previous);
   }
-  assert.equal(subjectSource, previousSource, "only postings build, selection, and decoding differ from the complete pre-change engine");
+  // Remove the independent local-membership planner when comparing to the
+  // captured pre-postings source. The actual test still runs today's planner.
+  const beforeLocalMembership = subjectSource
+    .replace(/^import \{ readLocalWorkIndexRows \} from "\.\/local-work-index-rows\.js";\n\n/u, "")
+    .replace("readLocalWorkIndexRows(db, db.prepare(`", "db.prepare(`")
+    .replace("      `))) {", "      `).all()) {");
+  assert.equal(beforeLocalMembership, previousSource, "the captured engine differs only in postings and the independent local-membership planner");
   let restored = subjectSource;
   for (const [current, previous] of swaps) restored = restored.replace(previous, current);
   assert.equal(restored, currentSource, "precise negative control restores the current engine byte-for-byte");

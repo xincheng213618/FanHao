@@ -12,6 +12,8 @@ const unassignedFolder = `NOT EXISTS (SELECT 1 FROM photo_browse_category_folder
   WHERE assigned.source_category=${albumCategory} AND assigned.sub_category=${albumSubCategory})`;
 const collectionPrefix = "collection:";
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
+const photoArchiveCategoryIndex = "idx_photo_library_archive_category";
+const maxIndexedCoverScopeRows = 4096;
 
 function requestError(statusCode, message) {
   return Object.assign(new Error(message), { statusCode });
@@ -69,7 +71,30 @@ function canonicalSelectors(db, selectors) {
     END AS category_key FROM json_each(?) AS input`).all(JSON.stringify(selectors));
 }
 
-function categoryScope(db, key, activePhotoRevision) {
+function narrowFolderCoverScope(db, categories, folders) {
+  try {
+    const index = db.prepare(`SELECT sql FROM main.sqlite_schema
+      WHERE type='index' AND name=? AND tbl_name='photo_library_archives'
+        AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema
+          WHERE name COLLATE NOCASE IN ('photo_library_archives', 'photo_browse_category_folders'))
+        AND NOT EXISTS (SELECT 1 FROM pragma_function_list()
+          WHERE name IN ('json_extract', 'lower', 'instr') AND builtin=0)`).get(photoArchiveCategoryIndex);
+    if (index?.sql !== `CREATE INDEX ${photoArchiveCategoryIndex} ON photo_library_archives(json_extract(data_json, '$.category'), position)`) return null;
+    const { count } = db.prepare("SELECT count(*) AS count FROM main.photo_library_archives").get();
+    if (count < maxIndexedCoverScopeRows) return null;
+    const budget = Math.min(maxIndexedCoverScopeRows, Math.floor(count / 8));
+    const values = JSON.stringify([...new Set([...categories, ...folders.map(([category]) => category)])]);
+    // The regular and folder branches can only match in these categories.
+    // Check their combined index range before preferring seeks to a scan.
+    const where = `${albumCategory} IN (SELECT value FROM json_each(?))`;
+    return db.prepare(`SELECT 1 FROM photo_library_archives AS archive INDEXED BY ${photoArchiveCategoryIndex}
+      WHERE ${where} LIMIT 1 OFFSET ?`).get(values, budget) ? null : { where, values };
+  } catch {
+    return null;
+  }
+}
+
+function categoryScope(db, key, activePhotoRevision, { narrowChoices = false } = {}) {
   if (key.startsWith("catalog:")) {
     const id = key.slice("catalog:".length);
     const definition = db.prepare("SELECT source_category FROM photo_browse_categories WHERE id=?").get(id);
@@ -96,8 +121,10 @@ function categoryScope(db, key, activePhotoRevision) {
         json_extract(value, '$[1]') FROM json_each(?))`);
       args.push(JSON.stringify(folders));
     }
+    const where = clauses.length ? `(${clauses.join(" OR ")})` : "0";
+    const narrowed = narrowChoices && folders.length > 1 ? narrowFolderCoverScope(db, categories, folders) : null;
     return { sourceCategory: defaultSourceCategory(db, definition.source_category),
-      where: clauses.length ? `(${clauses.join(" OR ")})` : "0", args };
+      where: narrowed ? `${narrowed.where} AND ${where}` : where, args: narrowed ? [narrowed.values, ...args] : args };
   }
   if (key.startsWith("publisher:")) {
     const id = key.slice("publisher:".length);
@@ -172,10 +199,10 @@ export function createPhotoCategoryCoverStore({ getDb, getPhotoRevision, photoSe
     return { source: "default", coverUrl };
   }
 
-  function requireScope(db, selector, activePhotoRevision) {
+  function requireScope(db, selector, activePhotoRevision, options) {
     if (!validSelector(selector)) throw requestError(400, "分类或合集编号无效");
     const key = canonicalSelectors(db, [selector])[0].category_key;
-    const scope = categoryScope(db, key, activePhotoRevision);
+    const scope = categoryScope(db, key, activePhotoRevision, options);
     if (!scope) throw requestError(404, "分类或合集不存在");
     return { key, scope };
   }
@@ -184,7 +211,7 @@ export function createPhotoCategoryCoverStore({ getDb, getPhotoRevision, photoSe
     const db = getDb();
     return readSnapshot(db, () => {
       const activePhotoRevision = getPhotoRevision();
-      const { key, scope } = requireScope(db, selector, activePhotoRevision);
+      const { key, scope } = requireScope(db, selector, activePhotoRevision, { narrowChoices: true });
       const row = db.prepare("SELECT source, version, album_id FROM photo_category_covers WHERE category_key=?").get(key);
       const settings = publicOverride(db, key, row, scope, activePhotoRevision) || defaultSettings(db, scope, activePhotoRevision);
       if (!activePhotoRevision) return { settings, choices: [], total: 0, nextOffset: null };

@@ -109,6 +109,37 @@ try {
   assert.equal(await drawer.locator(".novel-mobile-chapter").count(), 80);
   assert.deepEqual(await page.evaluate(() => __chapterReads), { catalogRows: chapterCount, chapterBodies: 2, pointRows: 2, neighborRows: 4 });
   console.log("Actual Android app: first chapter and next chapter use the bounded window; opening the drawer loads the catalog at the current chapter without more bodies.");
+  const catalogPaging = await drawer.evaluate(node => {
+    const range = node.querySelector('select[aria-label="目录分段"]');
+    const next = [...node.querySelectorAll("button")].find(button => button.textContent === "下一段");
+    const original = [...range.options];
+    const observer = new MutationObserver(() => {});
+    observer.observe(range, { childList: true });
+    const initial = Number(range.value);
+    const started = performance.now();
+    try {
+      for (let index = 0; index < 20; index += 1) next.click();
+      const elapsedMs = performance.now() - started;
+      return { elapsedMs, initial, selected: Number(range.value), retained: original.filter(option => option.isConnected).length,
+        optionMounts: observer.takeRecords().reduce((sum, record) => sum + record.addedNodes.length, 0),
+        first: node.querySelector(".novel-mobile-chapter strong").textContent };
+    } finally { observer.disconnect(); }
+  });
+  console.log(`Android local catalog paging: ${JSON.stringify(catalogPaging)}`);
+  assert.equal(catalogPaging.selected, catalogPaging.initial + 20);
+  assert.equal(catalogPaging.first, `章节 ${catalogPaging.selected * 80 + 1}`);
+  assert.equal(catalogPaging.optionMounts, 0, "paging must retain options when the catalogue ranges stay the same");
+  assert.equal(catalogPaging.retained, chapterCount / 80);
+  const search = drawer.getByRole("searchbox", { name: "搜索章节" });
+  const ranges = drawer.getByRole("combobox", { name: "目录分段" });
+  await search.fill("199");
+  assert.deepEqual(await ranges.locator("option").allTextContents(), ["1–80", "81–140"]);
+  await search.fill("章节 199");
+  assert.deepEqual(await ranges.locator("option").allTextContents(), ["1–80", "81–111"], "changing the last range refreshes labels even if the page count stays the same");
+  await ranges.selectOption("1");
+  assert.equal(await ranges.inputValue(), "1");
+  assert.equal(await drawer.locator(".novel-mobile-chapter").count(), 31);
+  assert.deepEqual(await page.evaluate(() => __chapterReads), { catalogRows: chapterCount, chapterBodies: 2, pointRows: 2, neighborRows: 4 });
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

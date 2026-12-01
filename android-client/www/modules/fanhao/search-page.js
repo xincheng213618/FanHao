@@ -1,9 +1,9 @@
 import { formatNumber } from "../../js/format.js";
-import { absoluteUrl, imageUrlForWork, portraitUrlForPerson } from "../../js/image.js?v=assets-840c3df8b9e4";
-import { compactWorkCardTitle, workGridMeta, workGridPerson } from "./features/works/card-presentation.js?v=assets-840c3df8b9e4";
-import { captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
+import { absoluteUrl, imageUrlForWork, portraitUrlForPerson } from "../../js/image.js?v=assets-7b1ec4efd8a5";
+import { compactWorkCardTitle, workGridMeta, workGridPerson } from "./features/works/card-presentation.js?v=assets-7b1ec4efd8a5";
+import { captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../../js/account-owner.js";
 
-const SEARCH_HISTORY_STORAGE_KEY = "fanhao.android.searchHistory";
+const SEARCH_HISTORY_STORAGE_PREFIX = "fanhao.android.searchHistory.v2:";
 const DEFAULT_SEARCH_TERMS = Object.freeze(["[A]"]);
 const MAX_SEARCH_HISTORY = 8;
 const MAX_AUTHOR_SUGGESTIONS = 12;
@@ -34,13 +34,19 @@ export function createFanhaoSearchPage({
     activePage?.retire();
     let suggestionTimer = 0, warmTimer = 0, blurTimer = 0, suggestionVersion = 0;
     let suggestionController = null, warmRequest = null, retired = false;
+    let historyKey = "", historyGroup = null;
     const activeUrl = getActiveUrl(), accountScope = captureAccountOwner(activeUrl);
-    const page = { isCurrent: () => !retired && activePage === page && head.isConnected
-      && getActiveUrl() === activeUrl && isAccountOwnerCurrent(accountScope), retire(committedQuery) {
-      retired = true;
-      window.clearTimeout(blurTimer);
-      hideSuggestions(committedQuery);
-    } };
+    const page = {
+      isCurrent: () => !retired && activePage === page && head.isConnected && getActiveUrl() === activeUrl
+        && isAccountOwnerCurrent(accountScope),
+      historyKey: () => page.isCurrent() ? historyKey : "",
+      retire(committedQuery) {
+        retired = true;
+        historyGroup?.remove();
+        window.clearTimeout(blurTimer);
+        hideSuggestions(committedQuery);
+      }
+    };
     activePage = page;
     els.viewContent.className = "content-list fanhao-search-page-content";
     const head = document.createElement("header");
@@ -116,8 +122,14 @@ export function createFanhaoSearchPage({
       if (text) submitQuery("", { remember: false });
     });
 
+    const showHistory = text ? null : renderLanding(results, page);
+    void prepareAccountOwner(activeUrl).then(scope => {
+      // The persisted owner only becomes usable after the native session and its token digest settle.
+      if (!page.isCurrent() || !isAccountOwnerCurrent(scope) || !scope.origin || !scope.tokenKnown || scope.owner === "pending") return;
+      historyKey = SEARCH_HISTORY_STORAGE_PREFIX + JSON.stringify([scope.origin, scope.owner]);
+      historyGroup = showHistory?.(historyKey) || null;
+    }, () => {});
     if (!text) {
-      renderLanding(results);
       window.requestAnimationFrame(() => {
         if (!page.isCurrent()) return;
         input.focus({ preventScroll: true });
@@ -179,7 +191,7 @@ export function createFanhaoSearchPage({
         button.addEventListener("click", () => {
           if (!ownsSuggestions() || suggestions.hidden || !button.isConnected) return;
           const query = cleanQuery(input.value);
-          rememberSearch(query);
+          rememberSearch(page.historyKey(), query);
           preserveQuery(query);
           hideSuggestions();
           input.blur();
@@ -290,22 +302,10 @@ export function createFanhaoSearchPage({
     return visual;
   }
 
-  function renderLanding(container) {
-    const page = activePage;
+  function renderLanding(container, page) {
     const landing = document.createElement("section");
     landing.className = "fanhao-search-landing";
     const defaultKeys = new Set(DEFAULT_SEARCH_TERMS.map((query) => query.toLocaleLowerCase("zh-CN")));
-    const history = readSearchHistory().filter((query) => !defaultKeys.has(query.toLocaleLowerCase("zh-CN")));
-    if (history.length) {
-      landing.append(createSearchGroup("搜索历史", history.map((query) => ({ query, label: query })), {
-        actionLabel: "清空",
-        onAction() {
-          if (!page?.isCurrent()) return;
-          localStorage.removeItem(SEARCH_HISTORY_STORAGE_KEY);
-          landing.replaceWith(createLanding());
-        }
-      }));
-    }
     landing.append(createSearchGroup("快捷搜索", DEFAULT_SEARCH_TERMS.map((query) => ({
       query,
       label: query,
@@ -326,11 +326,21 @@ export function createFanhaoSearchPage({
     prompt.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m16 16 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><strong>继续输入也可以搜索</strong><span>支持番号、作品标题、文件名和演员</span>';
     landing.append(prompt);
     container.append(landing);
+    return showHistory;
 
-    function createLanding() {
-      const next = document.createElement("div");
-      renderLanding(next);
-      return next.firstElementChild;
+    function showHistory(historyKey) {
+      const history = readSearchHistory(historyKey).filter((query) => !defaultKeys.has(query.toLocaleLowerCase("zh-CN")));
+      if (!history.length) return;
+      const group = createSearchGroup("搜索历史", history.map((query) => ({ query, label: query })), {
+        actionLabel: "清空",
+        onAction() {
+          if (page.historyKey() !== historyKey || !group.isConnected) return;
+          localStorage.removeItem(historyKey);
+          group.remove();
+        }
+      });
+      landing.prepend(group);
+      return group;
     }
 
     function createSearchGroup(titleText, items, options = {}) {
@@ -379,7 +389,7 @@ export function createFanhaoSearchPage({
 
   function submitQuery(value, options = {}) {
     const query = cleanQuery(value);
-    if (query && options.remember !== false) rememberSearch(query);
+    if (query && options.remember !== false) rememberSearch(activePage?.historyKey(), query);
     activePage?.retire(query);
     showView("search", { ...getSearchParams(), query }, { skipHistory: true, replaceHistory: true });
   }
@@ -433,9 +443,10 @@ export function buildFanhaoSearchSuggestions(data = {}, limit = MAX_LIVE_SUGGEST
   return items.slice(0, max);
 }
 
-function readSearchHistory() {
+function readSearchHistory(historyKey) {
+  if (!historyKey) return [];
   try {
-    const parsed = JSON.parse(localStorage.getItem(SEARCH_HISTORY_STORAGE_KEY) || "[]");
+    const parsed = JSON.parse(localStorage.getItem(historyKey) || "[]");
     return Array.isArray(parsed) ? uniqueQueries(parsed).slice(0, MAX_SEARCH_HISTORY) : [];
   } catch {
     return [];
@@ -468,13 +479,13 @@ function compareAuthorSuggestion(a, b) {
   return b.sourceCount - a.sourceCount || b.workCount - a.workCount || a.name.localeCompare(b.name, "zh-Hans-CN");
 }
 
-function rememberSearch(value) {
+function rememberSearch(historyKey, value) {
   const query = cleanQuery(value);
-  if (!query) return;
+  if (!historyKey || !query) return;
   const key = query.toLocaleLowerCase("zh-CN");
-  const next = [query, ...readSearchHistory().filter((item) => item.toLocaleLowerCase("zh-CN") !== key)]
+  const next = [query, ...readSearchHistory(historyKey).filter((item) => item.toLocaleLowerCase("zh-CN") !== key)]
     .slice(0, MAX_SEARCH_HISTORY);
-  localStorage.setItem(SEARCH_HISTORY_STORAGE_KEY, JSON.stringify(next));
+  try { localStorage.setItem(historyKey, JSON.stringify(next)); } catch {}
 }
 
 function uniqueQueries(values) {

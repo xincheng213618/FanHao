@@ -39,10 +39,13 @@ function fixture(factory, count = 120) {
     infoSummary: { code: `FIX-${index}`, tags: [index % 2 ? "Tag A" : "Tag B"] } }));
   const library = { scannedAt: "scan-1", worksById: new Map(works.map(work => [work.id, work])) };
   const state = { user: "alice:1", work: "info-1", cacheable: true, fail: false, clock: 20,
-    calls: { source: 0, filter: 0, sort: 0, facets: 0, trait: 0, public: 0 } };
+    calls: { source: 0, filter: 0, sort: 0, facets: 0, trait: 0, public: 0, folders: 0 } };
   const info = id => ({ rating: Number(id) % 5, ratingCount: Number(id), releaseDate: "2026-01-01" });
   const favorites = { normalizeFavoriteFolderId: value => value === "old" ? "default" : value,
-    publicFavoriteFolders: () => [{ id: "default", name: "Default", owner: state.user }],
+    publicFavoriteFolders() {
+      state.calls.folders++;
+      return [{ id: "default", name: "Default", owner: state.user, count: library.worksById.size }];
+    },
     isFavoriteWork: () => true,
     favoriteWorks(folder) {
       state.calls.source++;
@@ -91,6 +94,7 @@ for (const kind of ["favorites", "history"]) for (let page = 0; page < 10; page+
 const visits = { before: { ...scale.previous.state.calls }, after: { ...scale.current.state.calls } };
 assert.equal(visits.before.source, 20);
 assert.equal(visits.after.public, 480, "work DTO reuse remains independent of prepared query reuse");
+assert.equal(visits.after.folders, 1, "ten favorite pages read the folder summary once");
 
 const selections = pair(150);
 for (const kind of ["favorites", "history"]) for (const values of [
@@ -113,7 +117,19 @@ for (const change of [owner => { owner.state.user = "bob:1"; }, owner => { owner
   both(owners, change);
   compare(owners, "favorites", { filter: "rated", sort: "ratingDesc", offset: "48" });
   assert.equal(owners.current.state.calls.source, before + 1, "existing library/work/user stamps invalidate prepared membership");
+  assert.equal(owners.current.state.calls.folders, 2, "a changed library, catalog or account stamp refreshes the folders");
 }
+
+const folderScope = fixture(createCollectionQueryService);
+const firstFolders = read(folderScope, "favorites").folders;
+const nextFolders = read(folderScope, "favorites", { folder: "odd", q: "Work", offset: "48" }).folders;
+assert.deepEqual(nextFolders, firstFolders, "filter and title changes keep collection-wide counts");
+assert.notEqual(nextFolders[0], firstFolders[0], "fresh pages own their public folder rows");
+assert.equal(folderScope.state.calls.folders, 1);
+folderScope.state.user = "";
+read(folderScope, "favorites", { offset: "48" });
+read(folderScope, "favorites", { offset: "96" });
+assert.equal(folderScope.state.calls.folders, 3, "an unversioned provider cannot reuse folders across pages");
 const rolling = pair(100);
 compare(rolling, "history", { days: "7" });
 both(rolling, owner => { owner.state.clock = 70; });
@@ -129,6 +145,7 @@ both(recovery, owner => { owner.state.cacheable = true; });
 compare(recovery, "favorites", { sort: "ratingDesc", offset: "48" });
 compare(recovery, "favorites", { sort: "ratingDesc", offset: "96" });
 assert.equal(recovery.current.state.calls.source, legacy ? 3 : 2, "healthy same-stamp retry can publish a prepared query");
+assert.equal(recovery.current.state.calls.folders, 2, "a failed operation must not admit a folder summary");
 const failure = pair(100);
 both(failure, owner => { owner.state.fail = true; assert.throws(() => read(owner, "favorites"), /controlled presentation failure/); owner.state.fail = false; });
 compare(failure, "favorites");

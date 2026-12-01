@@ -164,6 +164,9 @@ async function measure(page, count) {
 
 async function harness(version) {
   const { createGalleryRenderer } = await import(`/modules/content-index/fixture-gallery-renderer.js?version=${version}`);
+  const { captureWebAccount, checkWebAccountResponse } = await import("/platform/accounts/session-context.js");
+  checkWebAccountResponse(new Response(null, { headers: { "X-FanHao-Account-Owner": "guest", "X-FanHao-Library-Admin": "1" } }),
+    captureWebAccount());
   const state = { activeView: "gallery", accessMode: "local", uiConfig: {}, gallery: { mode: "photo", photoView: "albums", category: "all", subCategory: "all", person: "all", photoDate: "all", query: "", sort: "updated", mediaKind: "all", seriesKey: "", visibleLimit: 80, fitWidth: true,
     album: null, comic: null, media: null, data: { totals: {}, facets: {}, photoSets: [] }, status: "" } };
   const workGrid = document.querySelector("#workGrid"), formatNumber = value => new Intl.NumberFormat("zh-CN").format(value || 0);

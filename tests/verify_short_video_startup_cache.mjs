@@ -111,7 +111,7 @@ function fixture({ stage = "", closeFailure = false, rollbackFailure = false } =
     runtimeTestHooks: {}, imageAccepting: true, smoothPlaybackAccepting: true, smoothVideoExecutions: new Set(),
     beginStopImageRequests: async () => {}, beginStopSmoothPlaybackRequests: async () => {}, stopSmoothVideoQueue: async () => {},
     downloadManagerSync: { start() {}, stop: () => holdOtherStop ? otherStop.promise : Promise.resolve() }, stopListServices: async () => {},
-    catalogWorker: { reopen() {} }, smoothWarmupWorker: { reopen() {} }, watchWriter: { start: async () => {} }, autoSmoothWarmup: false
+    catalogWorkers: [{ reopen() {} }], smoothWarmupWorker: { reopen() {} }, watchWriter: { start: async () => {} }, autoSmoothWarmup: false
   });
   vm.runInContext(`${globals}\n${implementation}\n${names.map(take).join("\n")}\nglobalThis.api = { queueStartupVideoCache, runVideoCacheQueue, stopVideoCacheQueue, stopDownloadManagerSync, startDownloadManagerSync,
     descriptor: startupVideoCacheDescriptor, state: () => ({ active: videoCacheActive, activeJob: videoCacheActiveJob, accepting: videoCacheAccepting, jobs: [...videoCacheJobs.values()], queued: [...videoCacheQueue], executions: videoCacheExecutions.size }),

@@ -1,3 +1,5 @@
+import { readLocalWorkIndexRows } from "./local-work-index-rows.js";
+
 export function createWorkSearchIndexService({
   getCoreDb,
   getLibrary,
@@ -49,7 +51,7 @@ export function createWorkSearchIndexService({
         markReadFailure();
         return failed;
       }
-      for (const row of db.prepare(`
+      for (const row of readLocalWorkIndexRows(db, db.prepare(`
         SELECT CAST(id AS TEXT) AS work_id, code, title, director,
                fields_json, raw_text, javdb_tags_json AS tags_json
         FROM works
@@ -59,7 +61,7 @@ export function createWorkSearchIndexService({
             FROM local_works lw
             WHERE lw.work_id = works.id
           )
-      `).all()) {
+      `))) {
         rows.set(row.work_id, { ...row, actors: [] });
       }
 

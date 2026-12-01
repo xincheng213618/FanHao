@@ -1,4 +1,5 @@
 import { workInfoDetailQuery } from "./work-info-detail-query.js";
+import { readLocalWorkIndexRows } from "./local-work-index-rows.js";
 import { parseInfoMetadataTags } from "../../../../../lib/info-metadata.js";
 import { DatabaseSync } from "node:sqlite";
 import { isProxy } from "node:util/types";
@@ -118,17 +119,13 @@ export function createWorkInfoService({
     return Number.isSafeInteger(number) && number > 0 ? String(number) : "";
   }
 
-  function rememberDetailRow(cache, workId, row, metadataComplete = true) {
-    const bytes = detailRowWeight(row);
+  function rememberDetailEntry(cache, workId, entry) {
     // An oversized upgrade must not evict the useful summary of this row.
-    if (bytes > DETAIL_CACHE_MAX_BYTES) return;
+    if (entry.bytes > DETAIL_CACHE_MAX_BYTES) return;
     const previous = cache.rows.get(workId);
-    if (previous) {
-      cache.bytes -= previous.bytes;
-      cache.rows.delete(workId);
-    }
-    cache.rows.set(workId, { row, bytes, metadataComplete });
-    cache.bytes += bytes;
+    if (previous) cache.rows.delete(workId);
+    cache.rows.set(workId, entry);
+    cache.bytes += entry.bytes - (previous?.bytes || 0);
     while (cache.rows.size > DETAIL_CACHE_MAX_ENTRIES || cache.bytes > DETAIL_CACHE_MAX_BYTES) {
       const oldest = cache.rows.keys().next().value;
       cache.bytes -= cache.rows.get(oldest).bytes;
@@ -159,7 +156,7 @@ export function createWorkInfoService({
     for (const workId of requested) {
       const cached = cachedDetailEntry(cache, workId, includeMetadata);
       if (!cached) { pending.push(workId); continue; }
-      rememberDetailRow(cache, workId, cached.row, cached.metadataComplete);
+      rememberDetailEntry(cache, workId, cached);
       result.set(workId, cached.row);
       entries.set(workId, cached);
     }
@@ -174,10 +171,10 @@ export function createWorkInfoService({
         for (const workId of batch) {
           const row = result.get(workId) || null;
           // A confirmed absent row is equally absent for both projections.
-          const metadataComplete = includeMetadata || row === null;
+          const entry = { row, bytes: detailRowWeight(row), metadataComplete: includeMetadata || row === null };
           result.set(workId, row);
-          entries.set(workId, { row, metadataComplete });
-          rememberDetailRow(cache, workId, row, metadataComplete);
+          entries.set(workId, entry);
+          rememberDetailEntry(cache, workId, entry);
         }
       } catch (error) {
         console.warn("[core-work-info-detail]", error.message);
@@ -207,7 +204,7 @@ export function createWorkInfoService({
     const cache = ensureWorkInfoDetailCache();
     const cached = cachedDetailEntry(cache, normalizedId, includeMetadata);
     if (cached) {
-      rememberDetailRow(cache, normalizedId, cached.row, cached.metadataComplete);
+      rememberDetailEntry(cache, normalizedId, cached);
       return cached.row;
     }
     return loadDetailRows([normalizedId], cache, false, includeMetadata).get(normalizedId) || null;
@@ -223,8 +220,7 @@ export function createWorkInfoService({
       owner = getCoreDb();
       const failed = indexFailure("rows", stamp, owner);
       if (failed) return failed.rows;
-      for (const row of owner
-        .prepare(
+      for (const row of readLocalWorkIndexRows(owner, owner.prepare(
           `
           SELECT
             CAST(w.id AS TEXT) AS work_id,
@@ -250,8 +246,7 @@ export function createWorkInfoService({
               WHERE lw.work_id = w.id
             )
           `
-        )
-        .all()) {
+        ))) {
         rows.set(row.work_id, row);
       }
     } catch (error) {
@@ -279,7 +274,7 @@ export function createWorkInfoService({
       owner ??= getCoreDb();
       const failed = indexFailure("facets", stamp, owner);
       if (failed) return failed.rows;
-      for (const row of facetStatement(owner).all()) {
+      for (const row of readLocalWorkIndexRows(owner, facetStatement(owner))) {
         const compact = compactFacetRow(row);
         rows.set(compact.work_id, compact);
       }
@@ -299,7 +294,7 @@ export function createWorkInfoService({
     // Older catalogs and isolated consumers may omit these optional metadata
     // columns. Only a confirmed missing-column error permits a projection
     // downgrade; busy, closed or missing-table failures still reach read status.
-    const metadataColumns = new Set(["fields_json", "javdb_tags_json"]);
+    const metadataColumns = new Set(["fields_json", "javdb_tags_json", "local_edition"]);
     let statement;
     while (!statement) {
       try {
@@ -312,7 +307,8 @@ export function createWorkInfoService({
             w.rating,
             w.rating_count,
             ${metadataColumns.has("fields_json") ? "w.fields_json" : "NULL AS fields_json"},
-            ${metadataColumns.has("javdb_tags_json") ? "w.javdb_tags_json" : "NULL AS javdb_tags_json"}
+            ${metadataColumns.has("javdb_tags_json") ? "w.javdb_tags_json" : "NULL AS javdb_tags_json"},
+            ${metadataColumns.has("local_edition") ? "w.local_edition" : "NULL AS local_edition"}
           FROM works w
           WHERE w.status = 'ok'
             AND EXISTS (
@@ -323,7 +319,7 @@ export function createWorkInfoService({
             ${point ? "AND w.id = ?" : ""}
           `);
       } catch (error) {
-        const missing = /no such column:\s+(?:w\.)?(fields_json|javdb_tags_json)\b/i.exec(String(error?.message || ""))?.[1];
+        const missing = /no such column:\s+(?:w\.)?(fields_json|javdb_tags_json|local_edition)\b/i.exec(String(error?.message || ""))?.[1];
         if (!missing || !metadataColumns.delete(missing)) throw error;
       }
     }
@@ -331,7 +327,8 @@ export function createWorkInfoService({
   }
 
   function compactFacetRow(row) {
-    const { fields_json, javdb_tags_json, ...compact } = row;
+    const { fields_json, javdb_tags_json, local_edition, ...compact } = row;
+    if (local_edition === "ltx") compact.local_edition = local_edition;
     const fields = Object.create(null);
     for (const field of parseJsonArray(fields_json)) {
       const key = String(field?.label || field?.name || field?.key || "").trim();
@@ -409,7 +406,8 @@ export function createWorkInfoService({
       }
       const cached = cache.rows.get(id);
       if (cached && !callerTransaction) {
-        rememberDetailFacet(cache, id, cached.row);
+        cache.rows.delete(id);
+        cache.rows.set(id, cached);
         return cached.row;
       }
       if (!isProxy(owner) && Object.getPrototypeOf(owner) === DatabaseSync.prototype && !owner.isTransaction) {

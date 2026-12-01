@@ -4,11 +4,12 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { localImageDiskIdentity } from "../../../platform/server/local-image-read-queue.js";
 import { DEFAULT_MAX_COVER_BYTES, extractCoverFrame, extractCoverFrameAsync } from "../../../../lib/cover-frame.js";
-import { authorFacet, followingAuthorFacet, parseAuthorProfileHistory, prepareAuthorMentionQuery, searchAuthorFacet } from "./author-facets.js";
+import { authorFacet, authorFacetPage, followingAuthorFacet, parseAuthorProfileHistory, prepareAuthorMentionQuery, searchAuthorFacet } from "./author-facets.js";
 import { ensureAuthorFacetIndex } from "./author-facet-index.js";
 import { createShortVideoAuthorCleanupService } from "./author-cleanup-service.js";
 import { createShortVideoAuthorDeleteService } from "./author-delete-service.js";
-import { LOCAL_SHORT_VIDEO_USER_ID, SHORT_VIDEO_RECOMMENDATION_SCORE_SQL } from "./constants.js";
+import { LOCAL_SHORT_VIDEO_USER_ID } from "./constants.js";
+import { ensureShortVideoRecommendationIndex, readShortVideoRecommendationRows } from "./recommendation-query.js";
 import { createShortVideoCommentsRepository } from "./comments-repository.js";
 import { createShortVideoCollectionsRepository } from "./collections-repository.js";
 import { createShortVideoCoverDatabase, defaultShortVideoCoverDbPath, SHORT_VIDEO_COVER_GENERATION_VERSION, SQLITE_SHORT_VIDEO_COVER_SOURCE } from "./cover-database.js";
@@ -28,7 +29,7 @@ import {
   normalizedDouyinShareUrl,
   normalizedDouyinUserUrl
 } from "./import-item-mapper.js";
-import { createShortVideoListPageQueries, indexedRelatedCandidates } from "./list-page-queries.js";
+import { boundedRelatedEngagementCandidates, createShortVideoListPageQueries, indexedRelatedCandidates } from "./list-page-queries.js";
 import { shortVideoLibraryInsights } from "./library-insights.js";
 import { createShortVideoNavigationQueries } from "./navigation-queries.js";
 import {
@@ -41,6 +42,7 @@ import {
   ensureShortVideoColumns,
   ensureShortVideoCollectionSchema,
   ensureShortVideoSearchIndex,
+  hasCanonicalShortVideoSearchIndex,
   recreateShortVideoCatalogView,
   refreshShortVideoAuthorFollowingFlags,
   refreshShortVideoRelationshipFlags
@@ -49,6 +51,7 @@ import {
   actualVideoQualityWhere,
   escapeLike,
   formatSuggestionCount,
+  isShortVideoTrigramLiteral,
   normalizeMediaFilter,
   normalizeSourceFilter,
   shortVideoFtsMatchQuery,
@@ -56,6 +59,7 @@ import {
   videoFilter
 } from "./query-contract.js";
 import { queryShortVideoStats } from "./stats-query.js";
+import { readCachedShortVideoSuggestions } from "./suggestion-cache.js";
 import { normalizedWatchTimestamp, watchReceiptFromDatabase } from "./watch-history.js";
 const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mov", ".webm"]);
 const DEFAULT_LIMIT = 72;
@@ -343,7 +347,10 @@ export function createShortVideoStore(options = {}) {
           CREATE INDEX IF NOT EXISTS idx_short_video_playback_issues_active_recent
             ON short_video_playback_issues(active, last_reported_at DESC, video_id);
         `);
-        if (!readOnly) ensureAuthorFacetIndex(opened);
+        if (!readOnly) {
+          ensureAuthorFacetIndex(opened);
+          ensureShortVideoRecommendationIndex(opened);
+        }
         if (!skipStartupMaintenance) cleanupSupersededFfmpegCovers(opened, coverCacheDir);
         db = opened;
         if (!readOnly) deleteJobs.initialize(opened);
@@ -435,6 +442,7 @@ export function createShortVideoStore(options = {}) {
     catalogCache.likeDistribution = null;
     catalogCache.authors = null;
     catalogCache.followingAuthors = null;
+    authorFacetDirectory = null;
     catalogCache.sourceTotals.clear();
     recommendationCache = { key: "", ids: [] };
     explicitCatalogStamp = "";
@@ -459,6 +467,7 @@ export function createShortVideoStore(options = {}) {
   // 用 scanned_at + download_manager_imported_at 两个 meta 戳做缓存键：
   // scan 写入 scanned_at、import 写入 download_manager_imported_at，自动失效，零额外查询。
   const catalogCache = { key: null, summary: null, likeDistribution: null, likeDistributionKey: "", authors: null, followingAuthors: null, sourceTotals: new Map() };
+  let authorFacetDirectory = null;
   let recommendationRevision = 0;
   let recommendationCache = { key: "", ids: [] };
   let explicitCatalogStamp = "";
@@ -539,10 +548,7 @@ export function createShortVideoStore(options = {}) {
   function recommendedVideoIds(database, filter = {}) {
     const cacheKey = `${catalogStamp()}::${recommendationRevision}::${filter.q || ""}::${filter.topic || ""}::${filter.sound || ""}::${filter.author || "all"}::${filter.media || "all"}::${filter.quality || "all"}`;
     if (recommendationCache.key === cacheKey) return recommendationCache.ids;
-    const where = [
-      "v.visibility = 'local_only'",
-      "COALESCE(user_dislike.active, 0) = 0"
-    ];
+    const where = ["v.visibility = 'local_only'"];
     const args = [];
     if (filter.q) {
       const ftsQuery = shortVideoFtsMatchQuery(filter.q);
@@ -592,19 +598,7 @@ export function createShortVideoStore(options = {}) {
       if (filter.quality === "unknown") where.push(shortVideoMediaWhere("video", "v."));
       where.push(qualityWhere);
     }
-    const rows = database.prepare(`
-      SELECT
-        v.id,
-        MAX(${SHORT_VIDEO_RECOMMENDATION_SCORE_SQL}) AS recommendation_group_score
-      FROM short_videos v
-      LEFT JOIN short_video_user_actions user_dislike
-        ON user_dislike.video_id = v.id
-       AND user_dislike.local_user_id = '${LOCAL_SHORT_VIDEO_USER_ID}'
-       AND user_dislike.action_type = 'dislike'
-      WHERE ${where.join(" AND ")}
-      GROUP BY COALESCE(NULLIF(v.owner_user_id, ''), NULLIF(v.author_sec_uid, ''), NULLIF(v.author_name, ''), v.id)
-      ORDER BY recommendation_group_score DESC, v.published_at DESC, v.id DESC
-    `).all(...args);
+    const rows = readShortVideoRecommendationRows(database, where, args);
     recommendationCache = {
       key: cacheKey,
       ids: rows.map((row) => String(row.id || "")).filter(Boolean)
@@ -668,6 +662,19 @@ export function createShortVideoStore(options = {}) {
     const offset = clampInt(params.get("offset"), 0, 0, 1000000);
     const normalizedQuery = query.toLocaleLowerCase("zh-CN");
     const database = databaseOrOpen();
+    if (readOnly && scope === "all" && !query && !catalogCache.authors) {
+      const page = authorFacetPage(database, authorFacetDirectory, { filter: authorFilter, offset, limit });
+      if (page) {
+        authorFacetDirectory = page.directory;
+        return {
+          query, scope, sort: "count", filter: authorFilter,
+          scopeTotal: page.scopeTotal, unlikedTotal: 0, bannedTotal: page.bannedTotal,
+          total: page.total, limit, offset,
+          hasMore: offset + page.authors.length < page.total,
+          authors: page.authors
+        };
+      }
+    }
     const scopedAuthors = scope === "following"
       ? cachedFollowingAuthorFacet(database)
       : cachedAuthorFacet(database);
@@ -848,6 +855,15 @@ export function createShortVideoStore(options = {}) {
     const limit = clampInt(params.get("limit"), 8, 1, 12);
     if (!query) return { query, media, author, suggestions: [] };
     const database = databaseOrOpen();
+    const ftsQuery = shortVideoFtsMatchQuery(query);
+    const filters = { query, media, author, limit };
+    if (readOnly && !ftsQuery) {
+      return readCachedShortVideoSuggestions(database, filters, () => loadSearchSuggestions(database, filters, ftsQuery));
+    }
+    return loadSearchSuggestions(database, filters, ftsQuery);
+  }
+
+  function loadSearchSuggestions(database, { query, media, author, limit }, ftsQuery) {
     const like = `%${escapeLike(query)}%`;
     if (!author) {
       const indexedMediaWhere = media === "all" ? "" : `AND ${shortVideoMediaWhere(media, "v.")}`;
@@ -886,8 +902,11 @@ export function createShortVideoStore(options = {}) {
         };
       }
     }
-    const ftsQuery = shortVideoFtsMatchQuery(query);
     if (ftsQuery) {
+      let schemaVersion;
+      if (isShortVideoTrigramLiteral(query)) {
+        try { schemaVersion = database.prepare("PRAGMA main.schema_version").get()?.schema_version; } catch {}
+      }
       const ftsAuthorWhere = author ? `AND ${author.startsWith("name:") ? "author_name" : "author_sec_uid"} = ?` : "";
       const ftsAuthorArgs = author ? [author.startsWith("name:") ? author.slice(5) : author] : [];
       const ftsMediaWhere = media === "all" ? "" : `AND ${shortVideoMediaWhere(media)}`;
@@ -900,6 +919,15 @@ export function createShortVideoStore(options = {}) {
           ${ftsMediaWhere}
         LIMIT 160
       `).all(ftsQuery, ...ftsAuthorArgs);
+      if (!indexedRows.length && Number.isInteger(schemaVersion)) {
+        // The canonical trigram index covers all three literal LIKE fields in this scope.
+        try {
+          if (hasCanonicalShortVideoSearchIndex(database)
+            && database.prepare("PRAGMA main.schema_version").get()?.schema_version === schemaVersion) {
+            return { query, media, author, suggestions: [] };
+          }
+        } catch {}
+      }
       if (indexedRows.length) {
         const suggestions = [];
         const seen = new Set();
@@ -1332,6 +1360,11 @@ function summary() {
     return true;
   }
 
+  function invalidateLikeDistributionCache() {
+    catalogCache.likeDistribution = null;
+    catalogCache.likeDistributionKey = "";
+  }
+
   function likeDistribution(options = {}) {
     const database = databaseOrOpen();
     const catalogKey = String(options.catalogStamp || catalogStamp());
@@ -1494,7 +1527,15 @@ function summary() {
       const middle = Math.floor(sorted.length / 2);
       return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
     };
-    const medianValues = (values) => medianSorted(values.sort((left, right) => left - right));
+    const sortNumeric = (values) => {
+      // Native numeric sorting avoids a JS comparator for every comparison.
+      // Legacy NaN or signed-zero samples retain the original sort semantics.
+      if (values.length < 64 || values.some((value) => Number.isNaN(value) || Object.is(value, -0))) {
+        return values.sort((left, right) => left - right);
+      }
+      return Float64Array.from(values).sort();
+    };
+    const medianValues = (values) => medianSorted(sortNumeric(values));
     const quantileSorted = (sorted, probability) => {
       if (!sorted.length) return 0;
       const position = Math.max(0, Math.min(sorted.length - 1, (sorted.length - 1) * probability));
@@ -1505,9 +1546,7 @@ function summary() {
     };
     const popularityBand = (likes) => Math.max(0, Math.min(7, Math.floor(Math.log10(Math.max(1, likes)))));
     const ratioGroups = new Map();
-    const collectRatios = [];
-    const shareRatios = [];
-    const commentRatios = [];
+    const allRatios = { collect: [], share: [], comment: [] };
     const prepared = rows.map((row) => {
       const likes = Math.max(0, Number(row.likes || 0));
       const comments = Math.max(0, Number(row.comments || 0));
@@ -1526,20 +1565,18 @@ function summary() {
         group.share.push(ratios.share);
         group.comment.push(ratios.comment);
         ratioGroups.set(band, group);
-        collectRatios.push(ratios.collect);
-        shareRatios.push(ratios.share);
-        commentRatios.push(ratios.comment);
+        allRatios.collect.push(ratios.collect);
+        allRatios.share.push(ratios.share);
+        allRatios.comment.push(ratios.comment);
       }
       return { row, likes, comparable, band, ratios };
     });
-    for (const group of ratioGroups.values()) {
-      group.collect.sort((left, right) => left - right);
-      group.share.sort((left, right) => left - right);
-      group.comment.sort((left, right) => left - right);
+    for (const group of [...ratioGroups.values(), allRatios]) {
+      group.collect = sortNumeric(group.collect);
+      group.share = sortNumeric(group.share);
+      group.comment = sortNumeric(group.comment);
     }
-    collectRatios.sort((left, right) => left - right);
-    shareRatios.sort((left, right) => left - right);
-    commentRatios.sort((left, right) => left - right);
+    const { collect: collectRatios, share: shareRatios, comment: commentRatios } = allRatios;
     const percentile = (sorted, value) => {
       if (!sorted?.length) return 0;
       if (sorted.length === 1) return 0.5;
@@ -1967,7 +2004,8 @@ function summary() {
 
     const seen = new Set(candidates.map((item) => String(item.id || "")));
     if (candidates.length < Math.min(candidateLimit, limit * 4)) {
-      const fallback = database.prepare(`
+      const fallbackLimit = Math.max(120, limit * 5);
+      const fallback = boundedRelatedEngagementCandidates(database, current.id, fallbackLimit, candidateColumns) ?? database.prepare(`
         SELECT ${candidateColumns}
         FROM short_video_stats s INDEXED BY idx_short_video_stats_engagement
         JOIN short_videos v ON v.id = s.video_id
@@ -1979,7 +2017,7 @@ function summary() {
           v.published_at DESC,
           v.id DESC
         LIMIT ?
-      `).all(current.id, Math.max(120, limit * 5));
+      `).all(current.id, fallbackLimit);
       for (const item of fallback) {
         const candidateId = String(item.id || "");
         if (!candidateId || seen.has(candidateId)) continue;
@@ -3527,6 +3565,7 @@ function summary() {
     galleryFileAsync,
     importDownloadManagerDb,
     importRemoteComments,
+    invalidateLikeDistributionCache,
     listAuthors,
     listCollections: collections.listCollections,
     listCollectionVideos: collections.listCollectionVideos,

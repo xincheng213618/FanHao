@@ -1,6 +1,6 @@
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-840c3df8b9e4";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-7b1ec4efd8a5";
 import { formatNumber } from "../../../../js/format.js";
-import { createBrandModeSwitch } from "../brands/brand-switch.js?v=assets-840c3df8b9e4";
+import { createBrandModeSwitch } from "../brands/brand-switch.js?v=assets-7b1ec4efd8a5";
 
 const PREFIX_PAGE_SIZE = 64;
 const PREFIX_SORT_STORAGE_KEY = "fanhao.android.codePrefixSort";
@@ -150,6 +150,32 @@ export function createCodePrefixViews(context) {
   function renderPrefixBrowser(prefixes, data) {
     const toolbar = document.createElement("section");
     toolbar.className = "code-prefix-mobile-toolbar";
+    const results = document.createElement("section");
+    results.className = "code-prefix-mobile-results";
+    const sortedByMode = new Map();
+    const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+    let searchKeys;
+    const paintResults = () => {
+      const query = prefixQuery.toLocaleUpperCase("zh-CN");
+      const sorted = sortedByMode.get(prefixSort);
+      // An added substring only removes rows from the previously sorted results.
+      const canReuseOrder = sorted && query.includes(sorted.query);
+      const candidates = canReuseOrder ? sorted.items : prefixes;
+      if (query) {
+        searchKeys ||= new Map(prefixes.map(item => [item,
+          `${item.prefix || ""} ${item.maker?.name || ""} ${(item.makers || []).map(maker => maker.name).join(" ")}`.toLocaleUpperCase("zh-CN")
+        ]));
+      }
+      let filtered = query ? candidates.filter(item => searchKeys.get(item).includes(query)) : candidates;
+      if (!canReuseOrder) {
+        if (!query) filtered = [...candidates];
+        filtered.sort((a, b) => prefixSort === "name"
+          ? collator.compare(a.prefix, b.prefix) || Number(b.localCount || 0) - Number(a.localCount || 0)
+          : Number(b.localCount || 0) - Number(a.localCount || 0) || collator.compare(a.prefix, b.prefix));
+        sortedByMode.set(prefixSort, { query, items: filtered });
+      }
+      paintPrefixResults(results, filtered, data);
+    };
 
     const search = document.createElement("label");
     search.className = "code-prefix-mobile-search";
@@ -174,31 +200,22 @@ export function createCodePrefixViews(context) {
         prefixSort = value;
         visibleLimit = PREFIX_PAGE_SIZE;
         localStorage.setItem(PREFIX_SORT_STORAGE_KEY, prefixSort);
-        paintPrefixResults(results, prefixes, data);
+        paintResults();
       });
       sort.append(button);
     }
     toolbar.append(search, sort);
 
-    const results = document.createElement("section");
-    results.className = "code-prefix-mobile-results";
     input.addEventListener("input", () => {
       prefixQuery = input.value.trim();
       visibleLimit = PREFIX_PAGE_SIZE;
-      paintPrefixResults(results, prefixes, data);
+      paintResults();
     });
     els.viewContent.replaceChildren(createBrandModeSwitch("codePrefixes", showView), toolbar, results);
-    paintPrefixResults(results, prefixes, data);
+    paintResults();
   }
 
-  function paintPrefixResults(container, prefixes, data) {
-    const query = prefixQuery.toLocaleUpperCase("zh-CN");
-    const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
-    const filtered = [...prefixes]
-      .filter((item) => !query || `${item.prefix || ""} ${item.maker?.name || ""} ${(item.makers || []).map((maker) => maker.name).join(" ")}`.toLocaleUpperCase("zh-CN").includes(query))
-      .sort((a, b) => prefixSort === "name"
-        ? collator.compare(a.prefix, b.prefix) || Number(b.localCount || 0) - Number(a.localCount || 0)
-        : Number(b.localCount || 0) - Number(a.localCount || 0) || collator.compare(a.prefix, b.prefix));
+  function paintPrefixResults(container, filtered, data) {
     container.replaceChildren();
 
     const summary = document.createElement("div");

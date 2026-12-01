@@ -21,6 +21,8 @@ function ensureCoreTables(db) {
     CREATE INDEX IF NOT EXISTS idx_works_code_search ON works(code_search);
     CREATE INDEX IF NOT EXISTS idx_works_code_nocase ON works(code COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS idx_works_status_code_search ON works(status, code_search, id);
+    CREATE INDEX IF NOT EXISTS idx_works_status_code_search_nocase
+      ON works(status, code_search COLLATE NOCASE) WHERE status = 'ok';
     CREATE INDEX IF NOT EXISTS idx_work_people_updated_at ON work_people(updated_at);
     CREATE INDEX IF NOT EXISTS idx_people_updated_at ON people(updated_at);
     CREATE INDEX IF NOT EXISTS idx_person_external_refs_updated_at ON person_external_refs(updated_at);
@@ -49,6 +51,7 @@ function ensureCoreTables(db) {
     CREATE INDEX IF NOT EXISTS idx_local_files_local_work ON local_files(local_work_id);
     CREATE INDEX IF NOT EXISTS idx_local_files_path ON local_files(file_path);
     -- Match media intake's path-ownership and subtitle descriptor lookups.
+    CREATE INDEX IF NOT EXISTS idx_local_works_normalized_path ON local_works(lower(replace(local_path, char(92), '/')));
     CREATE INDEX IF NOT EXISTS idx_local_files_normalized_path ON local_files(lower(replace(file_path, char(92), '/')));
     CREATE INDEX IF NOT EXISTS idx_local_files_video_name_size ON local_files(name COLLATE NOCASE, size) WHERE file_type = 'video';
   `);
@@ -62,6 +65,7 @@ function ensureCoreSchema(db) {
     ensureColumn(db, "works", "is_streamable", "INTEGER");
     ensureColumn(db, "works", "has_subtitles", "INTEGER");
     ensureColumn(db, "works", "javdb_tags_json", "TEXT");
+    ensureColumn(db, "works", "local_edition", "TEXT");
     ensureColumn(db, "person_external_refs", "updated_at", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "work_external_refs", "updated_at", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "person_aliases", "updated_at", "TEXT NOT NULL DEFAULT ''");

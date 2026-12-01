@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import http from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
@@ -142,7 +142,15 @@ export async function runJsonResponseFixture({ sendJson = actualSendJson } = {})
     });
     for (const [accepted, encoding] of [["br, gzip", "br"], ["br;q=0, gzip", "gzip"]]) {
       await run(`compressed UTF-8 JSON parts ${encoding}`, async () => {
-        check(await start({ accepted, parts: largeParts }).promise, { encoding });
+        const concat = Buffer.concat;
+        let inputCopies = 0;
+        Buffer.concat = function (chunks, ...args) {
+          if (chunks.length === largeParts.length && chunks.every((part, index) => part === largeParts[index])) inputCopies++;
+          return concat.call(this, chunks, ...args);
+        };
+        try { check(await start({ accepted, parts: largeParts }).promise, { encoding }); }
+        finally { Buffer.concat = concat; }
+        assert.equal(inputCopies, 0, "compression must not concatenate the original JSON parts");
       });
     }
     for (const size of [4095, 4096]) await run(`parts compression threshold ${size} bytes`, async () => {
@@ -190,7 +198,7 @@ export async function runJsonResponseFixture({ sendJson = actualSendJson } = {})
       check(await start({ accepted: "gzip", cached: true, payload }).promise, { encoding: "gzip" });
     });
     for (const identityAllowed of [true, false]) await run(`parts compression failure / identity ${identityAllowed}`, async () => {
-      await withCompressionGate("br", async gate => {
+      await withPartsCompressionGate("br", largeParts, async gate => {
         const pending = start({ accepted: `br, identity;q=${identityAllowed ? 1 : 0}`, parts: largeParts, status: 202 });
         await bounded(gate.entered, "parts compression entry");
         gate.finish(new Error("controlled parts compression failure"));
@@ -198,7 +206,7 @@ export async function runJsonResponseFixture({ sendJson = actualSendJson } = {})
       });
     });
     await run("disconnect before parts compression callback", async () => {
-      await withCompressionGate("gzip", async gate => {
+      await withPartsCompressionGate("gzip", largeParts, async gate => {
         const closed = deferred(), calls = { head: 0, end: 0 };
         const pending = start({ accepted: "gzip", parts: largeParts, onResponse(res) {
           countWrites(res, calls);
@@ -286,6 +294,24 @@ async function withCompressionGate(encoding, action) {
   syncBuiltinESMExports();
   try { return await action({ entered: entered.promise, finish(...args) { assert(callback, "compression must have started"); callback(...args); } }); }
   finally { zlib[name] = original; syncBuiltinESMExports(); }
+}
+
+async function withPartsCompressionGate(encoding, expected, action) {
+  const name = encoding === "br" ? "createBrotliCompress" : "createGzip";
+  const original = Object.getOwnPropertyDescriptor(zlib, name);
+  const entered = deferred(), chunks = [];
+  const stream = new EventEmitter();
+  stream.write = (chunk) => { chunks.push(chunk); return true; };
+  stream.end = (chunk) => {
+    chunks.push(chunk);
+    assert.equal(chunks.length, expected.length);
+    chunks.forEach((value, index) => assert.equal(value, expected[index], "the compressor must receive the original buffers"));
+    entered.resolve();
+  };
+  Object.defineProperty(zlib, name, { ...original, value: () => stream });
+  syncBuiltinESMExports();
+  try { return await action({ entered: entered.promise, finish(error) { stream.emit("error", error); } }); }
+  finally { Object.defineProperty(zlib, name, original); syncBuiltinESMExports(); }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runJsonResponseFixture();

@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { types } from "node:util";
 import { archiveImageRevision } from "../../../platform/server/archive-image-service.js";
 import { createArchiveTaskPool, runArchiveChild, archiveStoppedError } from "../../../platform/server/archive-task-pool.js";
 import { parseBoBoSocksAlbum } from "../../../../lib/bobosocks-album.js";
@@ -56,6 +58,7 @@ export function createPhotoSetService({
 }) {
   const coverPool = createArchiveTaskPool();
   const coverChildren = new Set();
+  const coverPresenceReaders = new WeakMap();
   const videoCoversEnabled = Boolean(archiveVideosPayload && extractArchiveVideoCover);
   function withDatabase(db, operation) {
     if (typeof db.exec !== "function") return operation(db);
@@ -145,9 +148,49 @@ export function createPhotoSetService({
     return await archiveImageSignature(targetArchivePath, request);
   }
 
-  function coverRow(album, database = getImageGalleryDb()) {
+  function readCoverPresence(database, albumId) {
+    if (types.isProxy(database) || !(database instanceof DatabaseSync) || !database.isOpen) return;
     try {
-      return withDatabase(database, db => db.prepare("SELECT * FROM photo_set_covers WHERE album_id = ?").get(album.id)) || null;
+      const reader = coverPresenceReaders.get(database);
+      if (reader) {
+        const row = reader.statement.get(reader.version, albumId);
+        if (row) return row.album_id === null ? null : row;
+        coverPresenceReaders.delete(database);
+      }
+      const version = database.prepare("PRAGMA main.schema_version").get()?.schema_version;
+      const table = database.prepare(`SELECT sql FROM main.sqlite_schema
+        WHERE type='table' AND name='photo_set_covers' COLLATE NOCASE
+          AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name='photo_set_covers' COLLATE NOCASE)`).get();
+      if (!Number.isSafeInteger(version)
+        || !/^CREATE\s+TABLE\s+photo_set_covers\s*\(\s*album_id\s+TEXT\s+PRIMARY\s+KEY\s*,/iu.test(table?.sql || "")) return;
+      const columns = database.prepare("PRAGMA main.table_xinfo(photo_set_covers)").all();
+      if (columns.some(column => column.hidden !== 0) || !columns.some(column => column.name === "cover_blob")) return;
+      const projection = columns.map(({ name }) => name === "cover_blob"
+        // Empty BLOBs are also truthy Uint8Arrays. Keep every other SQLite value intact.
+        ? "CASE WHEN typeof(c.cover_blob) = 'blob' THEN 1 ELSE c.cover_blob END AS cover_blob"
+        : `c."${name.replaceAll('"', '""')}"`).join(", ");
+      const statement = database.prepare(`WITH eligible AS (
+        SELECT 1 FROM main.pragma_schema_version WHERE schema_version = ?
+          AND NOT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name='pragma_schema_version' COLLATE NOCASE)
+          AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name='photo_set_covers' COLLATE NOCASE)
+        ) SELECT ${projection} FROM eligible LEFT JOIN main.photo_set_covers c ON c.album_id = ?`);
+      const row = statement.get(version, albumId);
+      if (row) {
+        coverPresenceReaders.set(database, { statement, version });
+        return row.album_id === null ? null : row;
+      }
+    } catch {
+      // Reopened handles and unsupported shapes use the existing full read.
+      coverPresenceReaders.delete(database);
+    }
+  }
+
+  function coverRow(album, database = getImageGalleryDb(), presenceOnly = false) {
+    try {
+      return withDatabase(database, db => {
+        const presence = presenceOnly ? readCoverPresence(db, album.id) : undefined;
+        return presence !== undefined ? presence : db.prepare("SELECT * FROM photo_set_covers WHERE album_id = ?").get(album.id) || null;
+      });
     } catch (error) {
       console.warn("[image-gallery-cover-db]", error.message || error);
       return null;
@@ -604,8 +647,8 @@ export function createPhotoSetService({
     res.end(buffer);
   }
 
-  function publishedCover(album) {
-    const cached = coverRow(album);
+  function publishedCover(album, presenceOnly = false) {
+    const cached = coverRow(album, getImageGalleryDb(), presenceOnly);
     if (cached && (officialPhotoCoverRevision(cached) || Number(cached.generator_version) === coverGeneratorVersion)
       && !needsCoverRetry(cached) && matchesPublishedArchive(album, {
       archivePath: cached.archive_path, archiveSize: Number(cached.archive_size),
@@ -619,7 +662,7 @@ export function createPhotoSetService({
     const album = publishedPhotoSetById?.(albumId);
     if (!album) return "missing";
     if (overrideMatchesAlbum(coverOverride(album), album)) return "cached";
-    const cached = publishedCover(album);
+    const cached = publishedCover(album, true);
     if (cached?.status === "ok" && cached.cover_blob) return "cached";
     if (cached?.status === "error") return "missing";
     const row = await coverPool.run(`image-cover:${albumId}`,

@@ -28,6 +28,7 @@ export const pathKey = (value) => path.resolve(value).normalize("NFC").toLowerCa
 export const inside = (file, root) => { const rel = path.relative(root, file); return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`)); };
 export const lstat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
 export const identity = (stat) => stat ? [stat.dev, stat.ino] : null;
+export const exactIntakeIdentity = (stat) => stat?.isFile() && stat.ino ? identity(stat).map(String) : null;
 export const signature = (stat) => stat ? [...identity(stat), stat.size, stat.mtimeMs] : null;
 export const same = (left, right) => Array.isArray(left) && Array.isArray(right) && left.length === right.length && left.every((value, index) => value === right[index]);
 
@@ -164,7 +165,12 @@ export async function collectIntakeFiles(input, roots, { searchRoots = intakeSea
       } catch { /* The indexed file is unavailable. */ }
     }
   }
-  await searchIntakeFiles([...roots, ...await searchRoots()], excludedRoots, wanted, excludePath);
+  const unresolved = new Map();
+  for (const [name, items] of wanted) {
+    const missing = items.filter((item) => !item.hits.size);
+    if (missing.length) unresolved.set(name, missing);
+  }
+  if (unresolved.size) await searchIntakeFiles([...roots, ...await searchRoots()], excludedRoots, unresolved, excludePath);
   const unmatched = [];
   for (const items of wanted.values()) for (const item of items) {
     const hits = [...item.hits.values()];
@@ -192,32 +198,28 @@ export function subtitleSuffix(name, videoName, legacy) {
   return lower.startsWith(`${stem.toLowerCase()}.`) ? name.slice(stem.length) : "";
 }
 
-export function subtitleFiles(video, { legacy = false, exclusive = false } = {}) {
+export function subtitleFiles(video, { legacy = false, exclusive = false, preferLongestStem = false } = {}) {
   const folder = path.dirname(video), videoName = path.basename(video);
   const files = fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => entry.name);
   const siblings = exclusive ? files.filter((name) => VIDEO.test(name) && pathKey(path.join(folder, name)) !== pathKey(video)) : [];
   return files.flatMap((name) => {
     const suffix = subtitleSuffix(name, videoName, legacy);
-    if (!suffix || siblings.some((other) => subtitleSuffix(name, other, legacy))) return [];
+    if (!suffix || siblings.some((other) => {
+      const otherSuffix = subtitleSuffix(name, other, legacy);
+      return otherSuffix && (!preferLongestStem || otherSuffix.length <= suffix.length);
+    })) return [];
     return [{ file: path.join(folder, name), suffix }];
   });
 }
 
-export async function sameIntakeFileContent(left, right, { leftSignature, rightSignature }) {
+export async function sameIntakeFileContent(left, right, { leftSignature, rightSignature, onProgress = () => {},
+  changedMessage = "同名字幕在比对时已改变，请重新核对", signal }) {
   if (leftSignature[2] !== rightSignature[2]) return false;
-  const abort = new AbortController();
-  const hashes = [left, right].map((file) => hashFile(file, () => {}, abort.signal));
-  try {
-    const [leftHash, rightHash] = await Promise.all(hashes);
-    if (!same(signature(regular(left)), leftSignature) || !same(signature(regular(right)), rightSignature)) {
-      throw intakeError("同名字幕在比对时已改变，请重新核对");
-    }
-    return leftHash === rightHash;
-  } catch (error) {
-    abort.abort();
-    await Promise.allSettled(hashes);
-    throw error;
+  const [leftHash, rightHash] = await verifyIntakeCopy({ source: left, temp: right, sourceSignature: leftSignature }, null, onProgress, signal);
+  if (!same(signature(regular(left)), leftSignature) || !same(signature(regular(right)), rightSignature)) {
+    throw intakeError(changedMessage);
   }
+  return leftHash === rightHash;
 }
 
 export async function probeIntakeVideo(executable, file) {
@@ -247,6 +249,29 @@ export async function fetchIntakeMetadata({ python, script, profile, cwd }, code
   const prefix = "FANHAO_INTAKE_METADATA=";
   const line = stdout.split(/\r?\n/).findLast((value) => value.startsWith(prefix));
   return line ? JSON.parse(line.slice(prefix.length)) : null;
+}
+
+export async function fetchIntakeMetadataBatch({ python, script, profile, cwd, pacing }, codes, { signal } = {}) {
+  const args = [script, "--batch", "--cookie-profile-dir", profile, "--headless", ...pacing];
+  for (const code of codes) args.push("--code", code);
+  const { stdout } = await runFile(python, args, {
+    cwd, signal, windowsHide: true, timeout: 60000 + codes.length * 120000, maxBuffer: 2 * 1024 * 1024
+  }).catch((error) => {
+    if (signal?.aborted || !error.stdout) throw error;
+    return error;
+  });
+  signal?.throwIfAborted();
+  const prefix = "FANHAO_INTAKE_METADATA=";
+  const requested = new Set(codes);
+  const results = new Map();
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.startsWith(prefix)) continue;
+    let receipt;
+    try { receipt = JSON.parse(line.slice(prefix.length)); }
+    catch { continue; } // An interrupted child can leave only part of its last receipt.
+    if (receipt && requested.has(receipt.code) && Object.hasOwn(receipt, "result")) results.set(receipt.code, receipt.result);
+  }
+  return results;
 }
 
 export function is4kOrHigher(probe) {
@@ -360,7 +385,7 @@ function isWindowsCopyCrash(error) {
   return typeof error.code === "number" && (error.code >>> 0) === 0xc0000005;
 }
 
-function copyWithWindows(item, onTransferred) {
+function copyWithWindows(item, onTransferred, signal) {
   const size = item.sourceSignature[2];
   const lock = createHash("sha256").update(pathKey(item.temp)).digest("hex");
   let reported = 0;
@@ -372,11 +397,13 @@ function copyWithWindows(item, onTransferred) {
   };
   return new Promise((resolve, reject) => {
     const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", windowsCopyCommand], {
-      windowsHide: true,
+      windowsHide: true, signal,
       env: { ...process.env, FANHAO_COPY_SOURCE: path.toNamespacedPath(item.source), FANHAO_COPY_TARGET: path.toNamespacedPath(item.temp),
         FANHAO_COPY_PARENT: String(process.pid), FANHAO_COPY_MUTEX: `Global\\FanHaoIntake-${lock}` }
     }, (error) => {
-      if (!error) {
+      if (signal?.aborted) {
+        reject(signal.reason);
+      } else if (!error) {
         report(size);
         resolve();
       } else if (isWindowsCopyCrash(error)) {
@@ -391,8 +418,9 @@ function copyWithWindows(item, onTransferred) {
   });
 }
 
-async function verifyIntakeCopy(item, copiedHash, onChunk) {
+async function verifyIntakeCopy(item, copiedHash, onChunk, signal) {
   const abort = new AbortController();
+  const verifySignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
   let sourceBytes = copiedHash ? item.sourceSignature[2] : 0;
   let targetBytes = 0;
   let reported = 0;
@@ -402,8 +430,8 @@ async function verifyIntakeCopy(item, copiedHash, onChunk) {
     reported = verified;
   }
   const hashes = [
-    copiedHash ?? hashFile(item.source, (size) => { sourceBytes += size; report(); }, abort.signal),
-    hashFile(item.temp, (size) => { targetBytes += size; report(); }, abort.signal)
+    copiedHash ?? hashFile(item.source, (size) => { sourceBytes += size; report(); }, verifySignal),
+    hashFile(item.temp, (size) => { targetBytes += size; report(); }, verifySignal)
   ];
   try {
     return await Promise.all(hashes);
@@ -414,36 +442,60 @@ async function verifyIntakeCopy(item, copiedHash, onChunk) {
   }
 }
 
-export async function stageIntakeFile(item, persist, onProgress = () => {}, windowsCopy = process.platform === "win32" ? copyWithWindows : null) {
+export async function stageIntakeFile(item, persist, onProgress = () => {}, windowsCopy = process.platform === "win32" ? copyWithWindows : null, signal) {
+  signal?.throwIfAborted();
   if (item.staged && same(signature(lstat(item.temp)), item.staged)) return;
   if (item.source && !same(signature(regular(item.source)), item.sourceSignature)) throw intakeError("源文件已改变，请重新核对");
   if (!item.tempIdentity) {
     if (item.source) {
-      if (same(signature(lstat(item.temp)), item.sourceSignature)) {
-        item.tempIdentity = identity(regular(item.temp));
+      const existingLink = same(signature(lstat(item.temp)), item.sourceSignature);
+      let linked = existingLink;
+      if (!linked) {
+        try {
+          await fsp.link(item.source, item.temp);
+          linked = true;
+        } catch (error) {
+          if (item.linkOnly) throw intakeError("无法在馆藏目录中暂存重命名，请检查文件占用或目录权限");
+          if (!["EXDEV", "EPERM", "ENOTSUP", "EACCES"].includes(error.code)) throw error;
+        }
+      }
+      if (linked) {
+        const temp = regular(item.temp);
+        const tempIdentity = exactIntakeIdentity(fs.lstatSync(item.temp, { bigint: true }));
+        const sourceIdentity = exactIntakeIdentity(fs.lstatSync(item.source, { bigint: true }));
+        const exactMatch = same(tempIdentity, sourceIdentity);
+        const missingIdentityOnNewLink = !existingLink && (!tempIdentity || !sourceIdentity);
+        if ((!exactMatch && !missingIdentityOnNewLink) || !same(signature(temp), item.sourceSignature)) {
+          throw intakeError("暂存文件身份已改变，需检查任务记录");
+        }
+        item.tempIdentity = identity(temp);
+        item.tempExactIdentity = exactMatch ? tempIdentity : null;
         item.staged = item.sourceSignature;
         persist();
         return;
       }
-      try {
-        await fsp.link(item.source, item.temp);
-        item.tempIdentity = identity(regular(item.temp));
-        item.staged = signature(regular(item.temp));
-        persist();
-        return;
-      } catch (error) {
-        if (item.linkOnly) throw intakeError("无法在馆藏目录中暂存重命名，请检查文件占用或目录权限");
-        if (!["EXDEV", "EPERM", "ENOTSUP", "EACCES"].includes(error.code)) throw error;
-      }
     }
     const file = await fsp.open(item.temp, "wx");
-    try { item.tempIdentity = identity(await file.stat()); persist(); } finally { await file.close(); }
+    try {
+      const temp = await file.stat({ bigint: true });
+      item.tempIdentity = identity(temp).map(Number);
+      item.tempExactIdentity = exactIntakeIdentity(temp);
+      persist();
+    } finally { await file.close(); }
   }
   if (!same(identity(regular(item.temp)), item.tempIdentity)) throw intakeError("暂存文件身份已改变，需检查任务记录");
-  if (item.source && same(identity(regular(item.source)), item.tempIdentity)) throw intakeError("同卷暂存期间源文件发生变化");
+  if (item.source && same(identity(regular(item.source)), item.tempIdentity)) {
+    // Distinct NTFS IDs can yield the same Number inode.
+    const sourceIdentity = exactIntakeIdentity(fs.lstatSync(item.source, { bigint: true }));
+    if (!sourceIdentity || !item.tempExactIdentity || same(sourceIdentity, item.tempExactIdentity)) {
+      throw intakeError("同卷暂存期间源文件发生变化");
+    }
+  }
   const handle = await fsp.open(item.temp, "r+");
   try {
-    if (!same(identity(await handle.stat()), item.tempIdentity)) throw intakeError("暂存文件已被替换");
+    const opened = await handle.stat({ bigint: Boolean(item.tempExactIdentity) });
+    const matches = item.tempExactIdentity ? same(exactIntakeIdentity(opened), item.tempExactIdentity) : same(identity(opened), item.tempIdentity);
+    if (!matches) throw intakeError("暂存文件已被替换");
     if (item.source) {
       let copiedHash;
       let copiedWithHelper = false;
@@ -455,9 +507,10 @@ export async function stageIntakeFile(item, persist, onProgress = () => {}, wind
       }
       if (windowsCopy) {
         try {
-          await windowsCopy(item, reportCopy);
+          await windowsCopy(item, reportCopy, signal);
           copiedWithHelper = true;
         } catch (error) {
+          signal?.throwIfAborted();
           if (!isWindowsCopyCrash(error)) throw error;
           console.warn("[fanhao intake] Windows copy helper exited with 0xC0000005; retrying with streamed copy");
           if (!same(signature(regular(item.source)), item.sourceSignature)) throw intakeError("源文件已改变，请重新核对");
@@ -469,7 +522,7 @@ export async function stageIntakeFile(item, persist, onProgress = () => {}, wind
         const hash = createHash("sha256");
         let transferred = 0;
         async function* chunks() {
-          for await (const chunk of fs.createReadStream(item.source)) {
+        for await (const chunk of fs.createReadStream(item.source, { signal })) {
             hash.update(chunk);
             yield chunk;
             transferred += chunk.length;
@@ -482,7 +535,7 @@ export async function stageIntakeFile(item, persist, onProgress = () => {}, wind
       await handle.sync();
       const tempStat = regular(item.temp);
       if (!same(identity(tempStat), item.tempIdentity)) throw intakeError("暂存文件已被替换");
-      const [sourceHash, targetHash] = await verifyIntakeCopy(item, copiedHash, (size) => onProgress("verify", size));
+      const [sourceHash, targetHash] = await verifyIntakeCopy(item, copiedHash, (size) => onProgress("verify", size), signal);
       if (!same(signature(regular(item.source)), item.sourceSignature)) throw intakeError("传输期间源文件被改动，请等下载或其他程序结束后重试");
       if (sourceHash !== targetHash) throw intakeError("目标盘上的副本与源文件内容不一致，可重试传输");
       if (!same(signature(regular(item.temp)), signature(tempStat))) throw intakeError("校验期间暂存文件被改动，可重试传输");

@@ -11,12 +11,12 @@ export function syncRenderedVideoCardMetric(card, metric, video, iconFactory, co
   card.setAttribute("aria-label", `${openLabel}，${stateLabel}`);
 }
 
-export function refreshRenderedVideoCards(root, video, iconFactory, countFormatter) {
-  const videoId = String(video?.id || "").trim();
-  if (!root || !videoId) return 0;
+export function refreshRenderedVideoCards(root, videosById, iconFactory, countFormatter) {
+  if (!root || !videosById.size) return 0;
   let refreshed = 0;
   for (const wrap of root.querySelectorAll(".short-video-mobile-card-wrap[data-video-id]")) {
-    if (wrap.dataset.videoId !== videoId) continue;
+    const video = videosById.get(wrap.dataset.videoId);
+    if (!video) continue;
     const card = wrap.querySelector(".short-video-mobile-card");
     const metric = wrap.querySelector(".short-video-mobile-thumb-metric");
     if (!card || !metric) continue;

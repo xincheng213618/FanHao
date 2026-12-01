@@ -1,5 +1,5 @@
-import { AUTHOR_APPEND_COUNT, AUTHOR_INITIAL_COUNT, DEFAULT_LIMIT, DEFAULT_SORT, DEFAULT_SOURCE, normalizeAuthorAccountStatus, normalizeFollowingAuthorFilter, normalizeFollowingAuthorSort, normalizeSearchTab, normalizeSortForSource, normalizeSource } from "../shared.js?v=assets-840c3df8b9e4";
-import { isStaleResponseEnvelope } from "../api.js?v=assets-840c3df8b9e4";
+import { AUTHOR_APPEND_COUNT, AUTHOR_INITIAL_COUNT, DEFAULT_LIMIT, DEFAULT_SORT, DEFAULT_SOURCE, normalizeAuthorAccountStatus, normalizeFollowingAuthorFilter, normalizeFollowingAuthorSort, normalizeSearchTab, normalizeSortForSource, normalizeSource } from "../shared.js?v=assets-7b1ec4efd8a5";
+import { isStaleResponseEnvelope } from "../api.js?v=assets-7b1ec4efd8a5";
 export function createShortVideoListController(context = {}) {
   const { api, getActiveUrl, listState, showView } = context;
   let listLoadMoreObserver = null;
@@ -330,17 +330,21 @@ export function createShortVideoListController(context = {}) {
   }
 
   function applyRevalidatedListData(data, authorIndex, snapshot) {
+    if (authorIndex) {
+      if (listState.searchPage && listAppendRequestId !== snapshot.appendRequestId) return "retained";
+      return applyRevalidatedAuthorIndex(data, snapshot);
+    }
     const previousVideos = listState.data?.videos;
     const nextVideos = data?.videos;
-    if (authorIndex || !Array.isArray(previousVideos) || !Array.isArray(nextVideos)
+    if (!Array.isArray(previousVideos) || !Array.isArray(nextVideos)
       || listEnvelopeSignature(data) !== snapshot.envelope
       || JSON.stringify(nextVideos.map(revalidationVideoId)) !== snapshot.ids
       || JSON.stringify(nextVideos.map(videoContent)) !== snapshot.content) {
-      if (authorIndex && listState.searchPage && listAppendRequestId !== snapshot.appendRequestId) return "retained";
-      replaceWithRevalidatedList(data, authorIndex, snapshot);
+      applyLoadedListData(data, { append: false, authorIndex: false, pageOffset: 0 });
       return "full";
     }
     const currentById = new Map(previousVideos.map((video) => [revalidationVideoId(video), video]));
+    const changedVideos = new Map();
     for (const fresh of nextVideos) {
       const video = currentById.get(revalidationVideoId(fresh));
       if (!video) continue;
@@ -349,8 +353,10 @@ export function createShortVideoListController(context = {}) {
       if (!actionsChanged && !statsChanged) continue;
       video.actions = fresh.actions && typeof fresh.actions === "object" ? { ...fresh.actions } : {};
       video.stats = fresh.stats && typeof fresh.stats === "object" ? { ...fresh.stats } : {};
-      refreshVideoCards(video);
+      const id = revalidationVideoId(video).trim();
+      if (id) changedVideos.set(id, video);
     }
+    if (changedVideos.size) refreshVideoCards(changedVideos);
     return "targeted";
   }
 
@@ -367,11 +373,7 @@ export function createShortVideoListController(context = {}) {
     };
   }
 
-  function replaceWithRevalidatedList(data, authorIndex, context = {}) {
-    if (!authorIndex) {
-      applyLoadedListData(data, { append: false, authorIndex: false, pageOffset: 0 });
-      return;
-    }
+  function applyRevalidatedAuthorIndex(data, context) {
     const appendAdvanced = listAppendRevision !== context.appendRevision;
     const currentData = listState.data && typeof listState.data === "object" ? listState.data : {};
     let nextData = data;
@@ -380,21 +382,30 @@ export function createShortVideoListController(context = {}) {
       const merged = mergeUniqueEntries(data?.authors, tail, shortVideoAuthorFilterValue);
       nextData = { ...data, ...currentData, authors: merged, offset: 0 };
     }
-    if (listState.searchPage) {
-      const rows = data.authors;
-      listState.data = { ...nextData, authors: mergeUniqueEntries(rows, [], shortVideoAuthorFilterValue) };
-      recordListPage(rows, "authors", 0, 0);
-    } else listState.data = nextData;
-    listState.loading = false;
-    const finalEntries = nextData?.authors;
-    const hasResults = Number(nextData?.total || 0) > 0 || Boolean(finalEntries?.length);
-    listState.status = hasResults ? "" : listState.source === "following" && listState.authorFilter === "unliked"
+    const hasResults = Number(nextData?.total || 0) > 0 || Boolean(nextData?.authors?.length);
+    const status = hasResults ? "" : listState.source === "following" && listState.authorFilter === "unliked"
         ? "没有未点赞的关注账号。"
         : listState.source === "following"
           ? "还没有关注账号。"
           : listState.authorAccountStatus === "banned"
             ? "没有已封禁的作者。"
             : "还没有作者数据。";
+    const searchRows = listState.searchPage ? data.authors : null;
+    if (searchRows) nextData = { ...nextData, authors: mergeUniqueEntries(searchRows, [], shortVideoAuthorFilterValue) };
+    // Compare after reconciling the fresh prefix with any appended pages. The
+    // existing cards still reference their original author objects.
+    const retained = isAuthorIndexMounted() && !listState.loading && listState.status === status
+      && sameAuthorIndexData(currentData, nextData);
+    if (!retained) listState.data = nextData;
+    if (searchRows) recordListPage(searchRows, "authors", 0, 0);
+    listState.loading = false;
+    listState.status = status;
+    return retained ? "retained" : "full";
+  }
+
+  function sameAuthorIndexData(left, right) {
+    try { return JSON.stringify(left) === JSON.stringify(right); }
+    catch { return false; }
   }
 
   function mergeUniqueEntries(primary = [], tail = [], keyOf = () => "") {

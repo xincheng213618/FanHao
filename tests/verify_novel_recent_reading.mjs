@@ -56,6 +56,7 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
   if (readerSetup && this !== writer) { const setup = readerSetup; readerSetup = null; setup(this); }
   const recent = isRecent(sql), probe = isProbe(sql);
   const authorProbe = sql.includes("name = 'idx_novel_books_author_updated' COLLATE NOCASE");
+  const authorRangeProbe = sql.includes("FROM novel_books INDEXED BY idx_novel_books_author_updated") && sql.includes("LIMIT 1 OFFSET ?");
   if (recent && beforeRecent) { const action = beforeRecent; beforeRecent = null; action(); }
   if (fault?.phase === "prepare" && fault.matches(sql)) { const error = fault.error; fault = null; throw error; }
   if (recent && work) {
@@ -79,6 +80,7 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
         work.reads++;
         if (probe) work.probes++;
         if (authorProbe) work.authorProbes++;
+        if (authorRangeProbe) work.authorRangeProbes++;
         if (recent) work.executed++;
       }
       return value.apply(target, parameters);
@@ -143,7 +145,7 @@ function compareError(method, params = {}, label = method) {
   errorOracles++;
 }
 function measure(owner, method = "summary", params = {}) {
-  work = { visits: 0, reads: 0, probes: 0, authorProbes: 0, prepared: 0, executed: 0 };
+  work = { visits: 0, reads: 0, probes: 0, authorProbes: 0, authorRangeProbes: 0, prepared: 0, executed: 0 };
   const started = performance.now();
   try { return { result: call(owner, method, params), milliseconds: +(performance.now() - started).toFixed(2), ...work }; }
   finally { work = null; }
@@ -382,7 +384,9 @@ function verifyScale() {
       assert.equal(next.probes, 4, "qualification uses two PK probes, one catalog/shadow proof and one bounded aggregate");
       assert.equal(old.authorProbes, 0, "the frozen owner has no author-index qualification");
       assert.equal(next.authorProbes, method === "authorDetail" ? 1 : 0, "only the author request adds one metadata qualification");
-      assert.equal(next.reads, old.reads + 4 + next.authorProbes, "recent qualifications and the optional author proof are counted separately");
+      assert.equal(old.authorRangeProbes, 0, "the frozen owner has no filtered author range probe");
+      assert.equal(next.authorRangeProbes, method === "authorDetail" ? 1 : 0, "only the filtered author detail adds a bounded range probe");
+      assert.equal(next.reads - next.authorProbes - next.authorRangeProbes, old.reads + 4, "recent reads preserve their budget independently of author qualifications");
       let nativeDiagnosticMs;
       if (method === "summary") {
         const beforeTimes = [], afterTimes = [];

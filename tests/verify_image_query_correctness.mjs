@@ -48,7 +48,13 @@ export function previousQuerySource(current) {
   replace('tvMetadataByKey ? tvMetadataByKey.get(sourceSeriesKey) : metadataService.tvSeriesRow(sourceSeriesKey)', 'tvMetadataByKey?.get(sourceSeriesKey) || metadataService.tvSeriesRow(sourceSeriesKey)');
   replace('movieMetadataById ? movieMetadataById.get(item.id) : metadataService.movieRow(item.id)', 'movieMetadataById?.get(item.id) || metadataService.movieRow(item.id)');
   replace(`      const tvMetadataByKey = rawItems.some((item) => isEpisodicMediaKind(item.mediaKind)) ? metadataService.tvSeriesRowsMap({ forPublication: true }) : new Map();
-      const movieMetadataById = movieListRead ? movieListRead.rows : rawItems.some((item) => item.mediaKind === "movie") ? metadataService.movieRowsMap() : new Map();
+      // These media scopes include movie rows only in the four list facets.
+      // Their published items, search results and series summary are episodic.
+      const movieFacetsOnly = mode === "media" && Boolean(seriesKey || person !== "all"
+        || mediaKind === "tv" || mediaKind === "anime"
+        || category === "__fanhao_media_kind_tv__" || category === "__fanhao_media_kind_anime__");
+      const movieMetadataById = movieListRead ? movieListRead.rows : rawItems.some((item) => item.mediaKind === "movie")
+        ? metadataService.movieRowsMap(movieFacetsOnly ? { facetsOnly: true } : undefined) : new Map();
       const publicTvSeriesByKey = new Map();
       // Only pure string derivations are shared within this list read. Field
       // conversion and metadata key generation still run for every item.

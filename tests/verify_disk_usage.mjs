@@ -60,10 +60,11 @@ try {
     excludedNames: ["$RECYCLE.BIN"],
     sources: [{ path: fixture.root, label: "测试资料" }, { path: fixture.allowedLinkedRoots[0], label: "链接资料" }]
   };
+  await verifyConfiguredLinkDiscovery(storeOptions, fixture.allowedLinkedRoots[0]);
   await verifyScanPublication(storeOptions, driveId, fixture, outputPath);
   store = createDiskUsageStore(storeOptions);
   store.start();
-  const summary = store.summary();
+  const summary = await store.summary();
   assert.equal(summary.cacheOnly, true);
   assert.equal(summary.drives.length, 1);
   assert.equal(summary.drives[0].cache.scanId, "fixture");
@@ -79,14 +80,14 @@ try {
   assert.deepEqual(tree.children[1].treemapChildren.map((item) => item.name), ["linked.mp4"]);
   const nested = store.tree(driveId, path.join(fixture.root, "Videos"), 100);
   assert.deepEqual(nested.children.map((item) => item.name), ["large.mp4", "small.mp4", "Series"]);
-  const search = store.search(driveId, "large", 20);
-  assert.equal(search.items.length, 1);
-  assert.equal(search.items[0].size, 200);
+  verifySearchPlan(store, driveId, outputPath, fixture.baseDir);
   assert.throws(() => store.cachedNode(driveId, "Z:\\outside.txt"), /不在所选监控磁盘|未知的监控磁盘/);
-  await verifyPlayInfo(store, driveId, fixture.root);
+  await verifyVideoReads(store, driveId, fixture.root);
   await verifyDirectMedia(store, driveId, fixture.root);
   await store.stop();
   await verifyPointReader(storeOptions, driveId, outputPath);
+  await verifyCapacityReads(fixture.cacheDir);
+  await verifyRootChecks(path.join(fixture.baseDir, "drive-check-cache"));
 
   const staticServer = createStaticFileServer({
     publicDir: path.resolve("public"),
@@ -99,6 +100,222 @@ try {
 } finally {
   try { await store?.stop(); }
   finally { fixture.cleanup(); }
+}
+
+async function verifyCapacityReads(cacheDir) {
+  // Synthetic drive roots are used only as catalogue keys. The stat adapter
+  // below controls completion without querying a real drive.
+  const roots = ["X:\\", "Y:\\", "Z:\\"];
+  const started = [], pending = new Map();
+  const store = createDiskUsageStore({
+    cacheDir,
+    sources: roots.map(root => ({ path: root })),
+    capacityTimeoutMs: 80,
+    statCapacity(root) {
+      started.push(root);
+      assert(!pending.has(root), "one physical stat per drive");
+      const pendingRead = Promise.withResolvers();
+      pending.set(root, pendingRead);
+      return pendingRead.promise.finally(() => pending.delete(root));
+    }
+  });
+  const routes = createDiskUsageRoutes({ store, sendJson(res, status, payload) { Object.assign(res, { status, payload }); } });
+  const get = async (endpoint) => {
+    const res = {};
+    assert.equal(await routes.routeApi({ method: "GET" }, res, new URL(`http://fixture/api/disk-usage/${endpoint}`)), true);
+    assert.equal(res.status, 200);
+    return res.payload;
+  };
+  const stat = { bsize: 4096n, blocks: 100n, bavail: 25n };
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+  const available = summary => summary.drives.map(drive => drive.capacity.available);
+  try {
+    let returned = false;
+    const first = get("summary").then(value => { returned = true; return value; });
+    const second = get("summary");
+    assert.deepEqual(started, roots.slice(0, 2));
+    assert.deepEqual(await get("status"), { active: null, tasks: [] });
+    assert.equal(returned, false, "unrelated API must respond while capacity checks are pending");
+    assert.deepEqual(available(await first), [false, false, false]);
+    assert.deepEqual(available(await second), [false, false, false]);
+    assert.deepEqual(started, roots.slice(0, 2), "the timed-out queued drive must not start");
+    assert.deepEqual(available(await get("summary")), [false, false, false]);
+    assert.deepEqual(started, roots.slice(0, 2), "timeouts cannot free physical slots or duplicate held reads");
+
+    pending.get(roots[0]).resolve(stat);
+    await nextTurn();
+    const recovered = get("summary");
+    pending.get(roots[0]).resolve(stat);
+    await nextTurn();
+    assert.deepEqual(started, [roots[0], roots[1], roots[0], roots[2]]);
+    pending.get(roots[2]).reject(new Error("fixture drive unreachable"));
+    const summary = await recovered;
+    assert.deepEqual(available(summary), [true, false, false]);
+    assert.deepEqual(summary.drives[0].capacity, { available: true, free: 102400, total: 409600, used: 307200 });
+
+    const interrupted = get("summary");
+    await store.stop();
+    assert.deepEqual(available(await interrupted), [false, false, false]);
+    assert.equal(pending.size, 2, "shutdown releases callers while the OS retains its bounded slots");
+    store.start();
+    const afterRestart = get("summary");
+    assert.equal(pending.has(roots[2]), false, "restart cannot replace a physically held capacity check");
+    pending.get(roots[1]).resolve(stat);
+    await nextTurn();
+    pending.get(roots[2]).resolve(stat);
+    assert.deepEqual(available(await afterRestart), [false, false, true]);
+  } finally {
+    for (const request of pending.values()) request.resolve(stat);
+    await store.stop();
+  }
+}
+
+async function verifyRootChecks(cacheDir) {
+  let pending, probes = 0;
+  const workers = [];
+  const stat = { dev: 41n, ino: 78n, isDirectory: () => true };
+  const store = createDiskUsageStore({
+    cacheDir,
+    sources: [{ path: "X:\\" }],
+    rootCheckTimeoutMs: 80,
+    statScanRoot(root) {
+      assert.equal(root, "X:\\");
+      probes++;
+      pending = Promise.withResolvers();
+      return pending.promise;
+    },
+    createWorker(_file, { workerData }) {
+      workers.push(workerData);
+      return Object.assign(new EventEmitter(), { terminate: async () => 0 });
+    }
+  });
+  const routes = createDiskUsageRoutes({
+    store, readJsonBody: async () => ({ driveId: "X" }),
+    sendJson(res, status, payload) { Object.assign(res, { status, payload }); }
+  });
+  const request = async (endpoint = "refresh", method = "POST") => {
+    const res = {};
+    assert.equal(await routes.routeApi({ method }, res, new URL(`http://fixture/api/disk-usage/${endpoint}`)), true);
+    return res;
+  };
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    store.start();
+    let returned = false;
+    const first = request().then(result => { returned = true; return result; });
+    await nextTurn();
+    assert.equal(probes, 1);
+    assert.equal((await request("status", "GET")).status, 200);
+    assert.equal(returned, false, "a held disk preflight must yield to other requests");
+    assert.equal((await request()).status, 409, "duplicate refresh shares a single admission slot");
+    const timeout = await first;
+    assert.equal(timeout.status, 503);
+    assert.match(timeout.payload.error, /超时/);
+    assert.equal((await request()).status, 503);
+    assert.equal(probes, 1, "a timed-out filesystem read still owns its physical slot");
+    pending.resolve(stat);
+    await nextTurn();
+    assert.equal(workers.length, 0, "a late successful disk check must not start a scan");
+
+    const retiring = request();
+    await nextTurn();
+    assert.equal(probes, 2);
+    await store.stop();
+    assert.equal((await retiring).status, 503);
+    store.start();
+    assert.equal((await request()).status, 503, "restart cannot duplicate the held read");
+    pending.resolve(stat);
+    await nextTurn();
+    assert.equal(workers.length, 0);
+
+    const canceledBeforeStat = assert.rejects(store.refresh("X"), { statusCode: 503 });
+    store.beginStop();
+    await canceledBeforeStat;
+    store.start();
+    assert.equal(probes, 2, "a retired preflight cannot start after the stop fence");
+
+    const unavailable = request();
+    await nextTurn();
+    pending.reject(Object.assign(new Error("fixture disk missing"), { code: "ENOENT" }));
+    assert.equal((await unavailable).status, 404);
+
+    const ready = request();
+    await nextTurn();
+    pending.resolve(stat);
+    assert.equal((await ready).status, 202);
+    assert.equal(workers.length, 1);
+    assert.deepEqual(workers[0].rootIdentity, { dev: stat.dev, ino: stat.ino });
+    assert.equal((await request()).status, 409, "an active Worker keeps the scan slot");
+  } finally {
+    pending?.resolve(stat);
+    await store.stop();
+  }
+}
+
+function verifySearchPlan(store, driveId, snapshotPath, fixtureDir) {
+  const prepare = DatabaseSync.prototype.prepare;
+  let searchSql;
+  try {
+    DatabaseSync.prototype.prepare = function (sql, ...args) {
+      if (sql.includes("WHERE name LIKE")) searchSql = sql;
+      return prepare.call(this, sql, ...args);
+    };
+    const search = store.search(driveId, "large", 20);
+    assert.deepEqual(search.items.map(({ name, size }) => [name, size]), [["large.mp4", 200]]);
+  } finally {
+    DatabaseSync.prototype.prepare = prepare;
+  }
+
+  const comparePath = path.join(fixtureDir, "search-comparison.sqlite");
+  fs.copyFileSync(snapshotPath, comparePath);
+  const db = new DatabaseSync(comparePath);
+  try {
+    const insert = db.prepare(`INSERT INTO nodes VALUES (?, 'Fixture', ?, 0, ?, 1, '.txt', 1, 0, 0, 1)`);
+    insert.run("Fixture/a/movie_%X.txt", "movie_%X.txt", 500);
+    insert.run("Fixture/b/Movie_%x.txt", "Movie_%x.txt", 500);
+    insert.run("Fixture/c/MovieTx.txt", "MovieTx.txt", 500);
+    insert.run("Fixture/d/Movie_%x.txt", "Movie_%x.txt", 20);
+    const indexedPlan = db.prepare(`EXPLAIN QUERY PLAN ${searchSql}`).all("%movie%", 2).map(row => row.detail);
+    assert(indexedPlan.some(step => /USING COVERING INDEX nodes_search_order_idx/.test(step)), "new snapshots must find sorted candidate IDs using the covering search index");
+    assert(indexedPlan.some(step => /SEARCH nodes USING INTEGER PRIMARY KEY/.test(step)), "only winning IDs may materialize complete rows");
+    const queryInputs = [["%movie%", 2], ["%movie%", 80], ["%movie\\_\\%%", 20], ["%missing%", 80]];
+    const current = db.prepare(searchSql);
+    const indexedResults = queryInputs.map(input => current.all(...input));
+
+    db.exec("DROP INDEX nodes_search_order_idx; CREATE INDEX nodes_name_idx ON nodes(name COLLATE NOCASE); ANALYZE");
+    const previous = db.prepare(`SELECT * FROM nodes WHERE name LIKE ? ESCAPE '\\'
+      ORDER BY size_bytes DESC, name COLLATE NOCASE LIMIT ?`);
+    const legacyRead = db.prepare(searchSql);
+    for (const [index, input] of queryInputs.entries()) {
+      const expected = previous.all(...input);
+      assert.deepEqual(indexedResults[index], expected, "the new index must retain ordering, ties and literal wildcards");
+      assert.deepEqual(legacyRead.all(...input), expected, "an existing cache must retain the same search results");
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function verifyConfiguredLinkDiscovery(options, linkPath) {
+  const stat = fs.statSync;
+  let followedLink = false;
+  let store;
+  fs.statSync = (file, ...args) => {
+    if (file === linkPath) {
+      followedLink = true;
+      throw Object.assign(new Error("fixture link target offline at startup"), { code: "EIO" });
+    }
+    return stat(file, ...args);
+  };
+  try {
+    store = createDiskUsageStore({ ...options, statCapacity: async () => null });
+  } finally {
+    fs.statSync = stat;
+  }
+  const { drives } = await store.summary();
+  assert.equal(followedLink, false, "store construction must not access the remote target");
+  assert.deepEqual(drives[0].monitoredLinks, [linkPath]);
+  await store.stop();
 }
 
 async function verifyScanPublication(options, driveId, fixture, snapshotPath) {
@@ -139,18 +356,47 @@ async function verifyScanPublication(options, driveId, fixture, snapshotPath) {
       }
       const root = mode === "detached" ? path.join(fixture.baseDir, "unavailable-root")
         : mode === "replaced" ? fixture.baseDir : fixture.root;
-      if (mode === "unreadable-after-scan") {
+      if (["unreadable-link", "missing-link-entry", "disconnected-link-child", "missing-link-child"].includes(mode)) {
+        return new Worker(`const fs = require("node:fs");
+          const path = require("node:path");
+          const { workerData } = require("node:worker_threads");
+          const [link] = workerData.allowedLinkedRoots;
+          const read = fs.readdirSync;
+          const stat = fs.statSync;
+          fs.readdirSync = (directory, ...args) => {
+            if (directory === link && workerData.mode === "unreadable-link") {
+              throw Object.assign(new Error("fixture link disconnected"), { code: "EIO" });
+            }
+            const entries = read(directory, ...args);
+            return directory === workerData.root && workerData.mode === "missing-link-entry"
+              ? entries.filter((entry) => entry.name !== path.basename(link))
+              : entries;
+          };
+          fs.statSync = (file, ...args) => {
+            if (file === path.join(link, "linked.mp4") && workerData.mode.endsWith("link-child")) {
+              const code = workerData.mode === "missing-link-child" ? "ENOENT" : "EIO";
+              throw Object.assign(new Error("fixture link disconnected while reading entries"), { code });
+            }
+            return stat(file, ...args);
+          };
+          void import(workerData.workerUrl);`, {
+          eval: true, workerData: { ...workerData, mode, root, rootIdentity, workerUrl: file.href }
+        });
+      }
+      if (mode === "unreadable-after-scan" || mode === "unreadable-link-after-scan") {
         return new Worker(`const fs = require("node:fs");
           const { workerData } = require("node:worker_threads");
           const open = fs.opendirSync;
           fs.opendirSync = (directory, ...args) => {
-            if (directory === workerData.root && fs.existsSync(workerData.outputPath)) {
-              throw Object.assign(new Error("fixture root disconnected after scan"), { code: "EIO" });
+            if (directory === workerData.unreadableRoot && fs.existsSync(workerData.outputPath)) {
+              throw Object.assign(new Error("fixture disconnected after scan"), { code: "EIO" });
             }
             return open(directory, ...args);
           };
           void import(workerData.workerUrl);`, {
-          eval: true, workerData: { ...workerData, root, rootIdentity, workerUrl: file.href }
+          eval: true,
+          workerData: { ...workerData, root, rootIdentity, workerUrl: file.href,
+            unreadableRoot: mode === "unreadable-link-after-scan" ? workerData.allowedLinkedRoots[0] : root }
         });
       }
       return new Worker(file, { workerData: { ...workerData, root, rootIdentity } });
@@ -167,12 +413,13 @@ async function verifyScanPublication(options, driveId, fixture, snapshotPath) {
     assert.equal(fs.readFileSync(unrelated, "utf8"), "fixture");
 
     async function checkFailedRefresh(error) {
-      const scan = store.refresh(driveId);
+      const scan = await store.refresh(driveId);
       const task = await waitForScan(store, scan);
       assert.equal(task.state, "failed");
       assert.match(task.error, error);
       assert.equal(fs.readFileSync(manifestPath, "utf8"), priorManifest, "a failed refresh must preserve the selected cache manifest");
       assert.equal(store.tree(driveId, fixture.root).cache.scanId, "fixture");
+      assert.equal(store.cachedNode(driveId, path.join(fixture.allowedLinkedRoots[0], "linked.mp4")).node.size, 60);
       assert.equal(fs.existsSync(path.join(cacheDir, `${driveName}-${scan.scanId}.sqlite`)), false);
       assert.equal(fs.existsSync(`${manifestPath}.${scan.scanId}.tmp`), false);
     }
@@ -182,6 +429,16 @@ async function verifyScanPublication(options, driveId, fixture, snapshotPath) {
     await checkFailedRefresh(/磁盘根目录.*发生变化/);
     mode = "unreadable-after-scan";
     await checkFailedRefresh(/磁盘根目录.*不可访问/);
+    mode = "unreadable-link";
+    await checkFailedRefresh(/链接目录.*不可访问/);
+    mode = "missing-link-entry";
+    await checkFailedRefresh(/链接目录.*未扫描/);
+    mode = "disconnected-link-child";
+    await checkFailedRefresh(/链接目录.*不可访问/);
+    mode = "missing-link-child";
+    await checkFailedRefresh(/链接目录.*不可访问/);
+    mode = "unreadable-link-after-scan";
+    await checkFailedRefresh(/链接目录.*不可访问/);
     mode = "missing-output";
     await checkFailedRefresh(/扫描结果文件不可用/);
 
@@ -196,7 +453,7 @@ async function verifyScanPublication(options, driveId, fixture, snapshotPath) {
     try { await checkFailedRefresh(/fixture manifest storage full/); }
     finally { fs.writeFileSync = originalWrite; }
 
-    const completed = store.refresh(driveId);
+    const completed = await store.refresh(driveId);
     const completedTask = await waitForScan(store, completed);
     assert.equal(completedTask.state, "complete");
     assert.equal(store.tree(driveId, fixture.root).cache.scanId, completed.scanId);
@@ -204,7 +461,7 @@ async function verifyScanPublication(options, driveId, fixture, snapshotPath) {
     assert.equal(cleanupCallbacks.length, 1);
 
     mode = "silent";
-    const interrupted = store.refresh(driveId);
+    const interrupted = await store.refresh(driveId);
     assert.equal(store.status().active.scanId, interrupted.scanId);
     cleanupCallbacks.shift()();
     assert.equal(fs.existsSync(pending.outputPath), true, "earlier cleanup cannot remove the active scan output");
@@ -232,10 +489,10 @@ async function waitForScan(store, scan) {
   assert.fail(`scan ${scan.scanId} did not reach a terminal state`);
 }
 
-async function verifyPlayInfo(store, driveId, root) {
+async function verifyVideoReads(store, driveId, root) {
   const videoPath = path.join(root, "Videos", "small.mp4");
   const videoExtensions = new Set([".mp4"]);
-  let heldStat, syncStats = 0, probes = 0;
+  let heldStat, indexedLibrary, syncStats = 0, probes = 0;
   const videoProbeService = createVideoProbeService({
     ffprobePath: "fixture-only", hasNvenc: false, directVideoExts: videoExtensions, probeWaitMs: 0,
     safeStat: () => assert.fail("playinfo probe must not use a synchronous source stat"),
@@ -253,13 +510,17 @@ async function verifyPlayInfo(store, driveId, root) {
   });
   const routes = createDiskUsageRoutes({
     store, videoProbeService, videoExtensions, normalizeExt: path.extname,
+    getLibrary: () => indexedLibrary,
     safeStat(filePath) { syncStats++; return fs.statSync(filePath); },
     sendJson(res, status, payload) { res.json = { status, payload }; }
   });
-  function get(route = "playinfo", requestedPath = videoPath) {
+  function get(route = "playinfo", requestedPath = videoPath, options = {}) {
     const req = Object.assign(new EventEmitter(), { method: "GET" });
-    const res = new EventEmitter();
-    const params = new URLSearchParams({ drive: driveId, path: requestedPath });
+    const res = Object.assign(new EventEmitter(), {
+      writeHead(status, headers) { this.json = { status, headers }; },
+      end() { this.writableEnded = true; }
+    });
+    const params = new URLSearchParams({ drive: driveId, path: requestedPath, ...options });
     const done = routes.routeApi(req, res, new URL(`http://fixture/api/disk-usage/${route}?${params}`)).then(handled => {
       assert.equal(handled, true);
       assert.equal(req.listenerCount("aborted"), 0);
@@ -277,26 +538,46 @@ async function verifyPlayInfo(store, driveId, root) {
     } });
     assert.deepEqual(await get("playinfo", path.join(root, "readme.txt")).done, invalid);
     assert.equal((await get("playinfo", path.join(root, "uncached.mp4")).done).status, 404);
-    for (const event of ["aborted", "close"]) {
-      heldStat = { started: Promise.withResolvers(), result: Promise.withResolvers() };
-      const { req, res, done } = get();
-      await heldStat.started.promise;
-      (event === "aborted" ? req : res).emit(event);
-      assert.equal(await done, undefined);
-      heldStat.result.resolve(await fs.promises.stat(videoPath));
-      heldStat = null;
+    const stat = await fs.promises.stat(videoPath);
+    for (const route of ["playinfo", "item", "playback-target"]) {
+      for (const event of ["aborted", "close"]) {
+        heldStat = { started: Promise.withResolvers(), result: Promise.withResolvers() };
+        const { req, res, done } = get(route);
+        const settled = await Promise.race([heldStat.started.promise.then(() => false), done.then(() => true)]);
+        assert.equal(settled, false, `${route} must wait for the bounded asynchronous source check`);
+        assert.equal((await get("summary").done).status, 200, "a stalled source must leave other requests available");
+        (event === "aborted" ? req : res).emit(event);
+        assert.equal(await done, undefined, `${route} must not write a response after disconnect`);
+        assert.equal(videoProbeService.asyncDiagnostics().sourceLookup.active, 1, "aborted stat retains its physical slot");
+        heldStat.result.resolve(stat);
+        heldStat = null;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(videoProbeService.asyncDiagnostics().sourceLookup.active, 0);
+      }
     }
+    const playerUrl = `/player.html?${new URLSearchParams({ diskDrive: driveId, diskPath: videoPath, returnTo: "/disk-usage" })}`;
+    assert.deepEqual(await get("playback-target").done, { status: 200, payload: { indexed: false, playerUrl } });
+    const indexedVideo = { id: "indexed-video", path: videoPath, type: "video" };
+    indexedLibrary = { filesById: new Map([[indexedVideo.id, indexedVideo]]),
+      worksById: new Map([["indexed-work", { id: "indexed-work", videos: [indexedVideo] }]]) };
+    const indexedPlayerUrl = "/player.html?workId=indexed-work&videoId=indexed-video&returnTo=%2Fdisk-usage";
+    assert.deepEqual(await get("playback-target", videoPath, { redirect: "1" }).done,
+      { status: 302, headers: { "Cache-Control": "no-store", Location: indexedPlayerUrl } });
     fs.rmSync(videoPath);
     assert.deepEqual(await get().done, invalid, "a warmed probe cannot hide a removed source");
+    assert.deepEqual(await get("item").done, invalid);
+    assert.deepEqual(await get("playback-target").done, invalid);
     fs.mkdirSync(videoPath);
     assert.deepEqual(await get().done, invalid, "an indexed video that became a directory cannot play");
     fs.rmdirSync(videoPath);
     fs.writeFileSync(videoPath, Buffer.alloc(125));
-    assert.equal(syncStats, 0, "playinfo does not synchronously stat the source disk");
     assert.equal(probes, 1, "canceled, invalid and unindexed sources do not start probes");
     assert.equal((await get("item").done).payload.work.videoSize, 125, "item still uses live size rather than scan size");
+    assert.equal(syncStats, 0, "video reads never synchronously stat the source disk");
     await videoProbeService.stop();
     assert.equal((await get().done).status, 503, "unavailable validation remains retryable");
+    assert.equal((await get("item").done).status, 503);
+    assert.equal((await get("playback-target").done).status, 503);
   } finally {
     heldStat?.result.resolve(null);
     await videoProbeService.stop();
@@ -473,7 +754,7 @@ async function verifyPointReader(options, driveId, outputPath) {
     const activeReader = readers.at(-1);
     await store.stop();
     assert.equal(activeReader.isOpen, false);
-    assert.throws(() => store.refresh(driveId), { statusCode: 503 });
+    await assert.rejects(store.refresh(driveId), { statusCode: 503 });
     assert.equal(lookup().node.size, 300, "already-authorized reads remain available after stop");
     assert.equal(readers.at(-1).isOpen, false, "post-stop reads do not retain another handle");
   } finally {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
-import { captureAccountOwner, isAccountOwnerCurrent, setAccountOwner } from "../android-client/www/js/account-owner.js";
+import { captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner, setAccountOwner } from "../android-client/www/js/account-owner.js";
 import { formatNumber } from "../android-client/www/js/format.js";
 import { absoluteUrl, imageUrlForWork, portraitUrlForPerson } from "../android-client/www/js/image.js";
 import { compactWorkCardTitle, workGridMeta, workGridPerson } from "../android-client/www/modules/fanhao/features/works/card-presentation.js";
@@ -55,7 +55,7 @@ function fixture() {
     open: (...args) => navigation.push(["external", ...args]) };
   const emit = type => { for (const callback of listeners.get(type) || []) callback(); };
   const content = document.createElement("main"); document.body.append(content);
-  const context = vm.createContext({ document, window, console, AbortController, captureAccountOwner, isAccountOwnerCurrent,
+  const context = vm.createContext({ document, window, console, AbortController, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner,
     formatNumber, absoluteUrl, imageUrlForWork, portraitUrlForPerson, compactWorkCardTitle, workGridMeta, workGridPerson,
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) } });
   const create = vm.runInContext(`(function(){${source.replace(/^import[^\n]*\n/gm, "").replace(/^export /gm, "")}\nreturn createFanhaoSearchPage;})()`, context);

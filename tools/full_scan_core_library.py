@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -136,20 +137,17 @@ def file_base(name: str) -> str:
     return Path(name).stem
 
 
-def stat_mtime_iso(path: Path) -> str:
-    try:
-        return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).astimezone().isoformat()
-    except OSError:
-        return ""
-
-
 def media_file(path: Path, file_type: str, roots: list[Path], sort_order: int) -> MediaFile:
     name = path.name
     ext = path.suffix.lower()
+    size = 0
+    modified_at = ""
     try:
-        size = path.stat().st_size
+        metadata = path.stat()
+        size = metadata.st_size
+        modified_at = datetime.fromtimestamp(metadata.st_mtime, timezone.utc).astimezone().isoformat()
     except OSError:
-        size = 0
+        pass
     full_path = clean_path(path)
     return MediaFile(
         file_id=create_id(file_type[0] or "f", full_path),
@@ -160,7 +158,7 @@ def media_file(path: Path, file_type: str, roots: list[Path], sort_order: int) -
         ext=ext,
         relative_path=relative_from_root(path, roots),
         size=size,
-        modified_at=stat_mtime_iso(path),
+        modified_at=modified_at,
         playable=1 if file_type == "video" and ext in PLAYABLE_VIDEO_EXTS else 0,
         sort_order=sort_order,
     )
@@ -171,9 +169,14 @@ def is_excluded_dir(name: str) -> bool:
     return name in EXCLUDED_DIRS or name.startswith("$") or name.startswith(".") or lower.startswith("found.")
 
 
+def raise_walk_error(error: OSError) -> None:
+    # A partial walk cannot be used to replace an existing file index.
+    raise error
+
+
 def walk_files(root: Path) -> list[Path]:
     files: list[Path] = []
-    for current, dirs, names in os.walk(root):
+    for current, dirs, names in os.walk(root, onerror=raise_walk_error):
         dirs[:] = [name for name in dirs if not is_excluded_dir(name)]
         for name in names:
             files.append(Path(current) / name)
@@ -181,24 +184,18 @@ def walk_files(root: Path) -> list[Path]:
 
 
 def direct_files(root: Path) -> list[Path]:
-    try:
-        return [item for item in root.iterdir() if item.is_file()]
-    except OSError:
-        return []
+    return [item for item in root.iterdir() if item.is_file()]
 
 
 def direct_child_dirs(root: Path, nested_roots: set[str]) -> list[Path]:
-    try:
-        dirs = []
-        for item in root.iterdir():
-            if not item.is_dir() or is_excluded_dir(item.name):
-                continue
-            if path_key(item) in nested_roots:
-                continue
-            dirs.append(item)
-        return sorted(dirs, key=lambda item: item.name.casefold())
-    except OSError:
-        return []
+    dirs = []
+    for item in root.iterdir():
+        if is_excluded_dir(item.name) or not item.is_dir():
+            continue
+        if path_key(item) in nested_roots:
+            continue
+        dirs.append(item)
+    return sorted(dirs, key=lambda item: item.name.casefold())
 
 
 def collect_media(files: list[Path], roots: list[Path]) -> tuple[list[MediaFile], list[MediaFile], list[MediaFile]]:
@@ -250,29 +247,31 @@ def is_single_video_person(person_dir: Path) -> bool:
 def scan_single_video_person(person_dir: Path, roots: list[Path]) -> list[ScannedWork]:
     files = walk_files(person_dir)
     video_paths = sorted((file for file in files if file.suffix.lower() in VIDEO_EXTS), key=lambda item: clean_path(item).casefold())
+    videos_with_dirs = [(video_path, path_key(video_path.parent)) for video_path in video_paths]
     video_count_by_dir: dict[str, int] = {}
-    files_by_dir: dict[str, list[Path]] = {}
+    for _, video_dir in videos_with_dirs:
+        video_count_by_dir[video_dir] = video_count_by_dir.get(video_dir, 0) + 1
+
+    attachments_in_single_video_dirs: dict[str, list[Path]] = {}
+    attachments_by_stem: dict[tuple[str, str], list[Path]] = {}
+    attachment_extensions = IMAGE_EXTS | INFO_EXTS
     for file in files:
-        files_by_dir.setdefault(path_key(file.parent), []).append(file)
-    for video_path in video_paths:
-        key = path_key(video_path.parent)
-        video_count_by_dir[key] = video_count_by_dir.get(key, 0) + 1
+        if file.suffix.lower() not in attachment_extensions:
+            continue
+        directory = path_key(file.parent)
+        if video_count_by_dir.get(directory) == 1:
+            attachments_in_single_video_dirs.setdefault(directory, []).append(file)
+        elif directory in video_count_by_dir:
+            key = (directory, file_base(file.name).casefold())
+            attachments_by_stem.setdefault(key, []).append(file)
 
     works: list[ScannedWork] = []
-    for video_path in video_paths:
-        video_base = file_base(video_path.name).casefold()
-        video_dir_key = path_key(video_path.parent)
-        only_video_in_dir = video_count_by_dir.get(video_dir_key) == 1
-        matching = []
-        for file in files_by_dir.get(video_dir_key, []):
-            if file == video_path:
-                matching.append(file)
-                continue
-            if file.suffix.lower() not in IMAGE_EXTS | INFO_EXTS:
-                continue
-            if only_video_in_dir or file_base(file.name).casefold() == video_base:
-                matching.append(file)
-        work = scan_work(person_dir, video_path, video_path.name, matching, roots)
+    for video_path, directory in videos_with_dirs:
+        if video_count_by_dir[directory] == 1:
+            attachments = attachments_in_single_video_dirs.get(directory, [])
+        else:
+            attachments = attachments_by_stem.get((directory, file_base(video_path.name).casefold()), [])
+        work = scan_work(person_dir, video_path, video_path.name, [video_path, *attachments], roots)
         if work:
             works.append(work)
     return works
@@ -288,15 +287,17 @@ def scan_person(person_dir: Path, roots: list[Path]) -> list[ScannedWork]:
         if work:
             works.append(work)
 
-    root_files = direct_files(person_dir)
-    videos, _, _ = collect_media(root_files, roots)
-    for video in videos:
-        video_base = file_base(video.name)
-        matching = []
-        for file in root_files:
-            ext = file.suffix.lower()
-            if clean_path(file) == video.file_path or (file_base(file.name) == video_base and (ext in IMAGE_EXTS or ext in INFO_EXTS)):
-                matching.append(file)
+    videos: list[Path] = []
+    supplements: dict[str, list[Path]] = {}
+    for file in direct_files(person_dir):
+        ext = file.suffix.lower()
+        if ext in VIDEO_EXTS:
+            videos.append(file)
+        elif ext in IMAGE_EXTS or ext in INFO_EXTS:
+            supplements.setdefault(file.stem, []).append(file)
+
+    for video in sorted(videos, key=lambda item: item.name.casefold()):
+        matching = [video, *supplements.get(video.stem, [])]
         work = scan_work(person_dir, person_dir, video.name, matching, roots)
         if work:
             works.append(work)
@@ -432,9 +433,13 @@ def build_indexes(conn: sqlite3.Connection) -> dict:
     for row in conn.execute(
         """
         SELECT w.id AS work_id, w.code_search, w.code, w.title, wp.person_id,
-               (SELECT COUNT(*) FROM local_works lw WHERE lw.work_id = w.id) AS local_count
+               COALESCE(counts.local_count, 0) AS local_count
         FROM works w
         JOIN work_people wp ON wp.work_id = w.id AND wp.role = 'actor'
+        LEFT JOIN (
+            SELECT work_id, COUNT(*) AS local_count
+            FROM local_works GROUP BY work_id
+        ) counts ON counts.work_id = w.id
         """
     ):
         keys = {row["code_search"] or "", code_key(row["code"] or ""), code_key(row["title"] or "")}
@@ -450,6 +455,7 @@ def build_indexes(conn: sqlite3.Connection) -> dict:
         "by_person_title": by_person_title,
         "work_by_person_code": work_by_person_code,
         "claimed_local_work_ids": set(),
+        "retired_local_work_ids": set(),
         "claimed_work_ids": set(),
     }
 
@@ -624,11 +630,23 @@ def choose_existing_work(
     claimed_work_ids: set[int] = indexes["claimed_work_ids"]
     source_video = work.videos[0] if work.videos else None
     same_video = indexes["by_video_path"].get(path_key(source_video.file_path)) if source_video else None
-    if same_video and int(same_video["id"]) not in claimed_ids and (not distinct_work or int(same_video["work_id"]) not in claimed_work_ids):
-        claimed_ids.add(int(same_video["id"]))
-        if distinct_work:
-            claimed_work_ids.add(int(same_video["work_id"]))
-        return int(same_video["work_id"]), int(same_video["id"]), str(same_video["local_path"] or "")
+    if same_video:
+        local_id = int(same_video["id"])
+        work_id = int(same_video["work_id"])
+        if not distinct_work or work_id not in claimed_work_ids:
+            retired_ids: set[int] = indexes["retired_local_work_ids"]
+            if local_id in retired_ids:
+                # The video still identifies the work, even though its former
+                # local row was retired by an earlier person's scan.
+                retired_ids.remove(local_id)
+                if distinct_work:
+                    claimed_work_ids.add(work_id)
+                return work_id, None, ""
+            if local_id not in claimed_ids:
+                claimed_ids.add(local_id)
+                if distinct_work:
+                    claimed_work_ids.add(work_id)
+                return work_id, local_id, str(same_video["local_path"] or "")
 
     same_path = indexes["by_path"].get(path_key(work.work_dir))
     if same_path and int(same_path["id"]) not in claimed_ids and (not distinct_work or int(same_path["work_id"]) not in claimed_work_ids):
@@ -682,29 +700,99 @@ def sync_single_video_work_title(conn: sqlite3.Connection, work_id: int, work: S
 
 
 def stale_local_work_ids(conn: sqlite3.Connection, scanned_paths: set[str], roots: list[Path]) -> list[int]:
-    root_keys = tuple(path_key(root) for root in roots)
+    root_keys = {path_key(root) for root in roots}
+    root_prefixes = tuple(f"{key}/" for key in root_keys)
     stale = []
     for row in conn.execute("SELECT id, local_path FROM local_works WHERE local_path IS NOT NULL AND local_path <> ''"):
         local_path = str(row["local_path"] or "")
         key = path_key(local_path)
         if key in scanned_paths:
             continue
-        if not key.startswith(root_keys):
+        if key not in root_keys and not key.startswith(root_prefixes):
             continue
-        if not path_exists(local_path):
+        # Path.exists() can report an I/O error as absence.
+        try:
+            Path(local_path).stat()
+        except (FileNotFoundError, NotADirectoryError):
             stale.append(int(row["id"]))
+    if stale:
+        # A mount lost after enumeration can make all its children look absent.
+        for root in roots:
+            with os.scandir(root):
+                pass
     return stale
 
 
-def stale_local_work_ids_for_person(conn: sqlite3.Connection, person_dir: Path, scanned_paths: set[str]) -> list[int]:
-    stale = []
-    for row in conn.execute("SELECT id, local_path FROM local_works WHERE local_path IS NOT NULL AND local_path <> ''"):
-        local_path = str(row["local_path"] or "")
-        if path_key(local_path) in scanned_paths:
-            continue
-        if is_child_or_same(Path(local_path), person_dir):
-            stale.append(int(row["id"]))
-    return stale
+class SingleVideoCleanupIndex:
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        self.roots = sorted(
+            {Path(os.path.normcase(clean_path(root))) for root in WESTERN_ROOTS},
+            key=lambda root: len(root.parts), reverse=True,
+        )
+        self.loaded = False
+        self.rows: dict[int, tuple[str, str, set[Path]]] = {}
+        self.by_folder: dict[Path, set[int]] = {}
+
+    def candidate_folders(self, local_path: str) -> Iterator[Path]:
+        path = Path(os.path.normcase(local_path))
+        for root in self.roots:
+            if not path.is_relative_to(root):
+                continue
+            parts = path.relative_to(root).parts
+            if parts:
+                yield root / parts[0]
+            yield root
+
+    def record(self, local_work_id: int, local_path: str | Path) -> None:
+        if not self.loaded:
+            return
+        normalized = clean_path(local_path)
+        current = self.rows.get(local_work_id)
+        if current and current[0] == normalized:
+            return
+        self.discard(local_work_id)
+        folders = set(self.candidate_folders(normalized))
+        if folders:
+            self.rows[local_work_id] = (normalized, path_key(normalized), folders)
+            for folder in folders:
+                self.by_folder.setdefault(folder, set()).add(local_work_id)
+
+    def discard(self, local_work_id: int) -> None:
+        row = self.rows.pop(local_work_id, None)
+        if row:
+            for folder in row[2]:
+                members = self.by_folder[folder]
+                members.remove(local_work_id)
+                if not members:
+                    del self.by_folder[folder]
+
+    def stale_ids(self, person_dir: Path, scanned_paths: set[str]) -> list[int]:
+        if not self.loaded:
+            # Load under the scanner's transaction, after the first person's writes.
+            self.loaded = True
+            for row in self.conn.execute("SELECT id, local_path FROM local_works WHERE local_path IS NOT NULL AND local_path <> ''"):
+                self.record(int(row["id"]), str(row["local_path"]))
+        folder = next(self.candidate_folders(clean_path(person_dir)), None)
+        if folder is None:
+            return []
+        stale = []
+        for local_work_id in sorted(self.by_folder.get(folder, ())):
+            local_path, key, _folders = self.rows[local_work_id]
+            if key not in scanned_paths and is_child_or_same(Path(local_path), person_dir):
+                stale.append(local_work_id)
+        return stale
+
+    def retire_unscanned(self, person_dir: Path, scanned_paths: set[str], indexes: dict, write: bool, stats: dict) -> None:
+        stale = self.stale_ids(person_dir, scanned_paths)
+        delete_stale_local_works(self.conn, stale, write, stats)
+        if write:
+            # Work matching still uses the initial catalogue snapshot.
+            claimed_ids = indexes["claimed_local_work_ids"]
+            indexes["retired_local_work_ids"].update(local_id for local_id in stale if local_id not in claimed_ids)
+            claimed_ids.update(stale)
+            for local_work_id in stale:
+                self.discard(local_work_id)
 
 
 def delete_stale_local_works(conn: sqlite3.Connection, ids: list[int], write: bool, stats: dict) -> None:
@@ -746,6 +834,8 @@ def scan_all(
     try:
         people = load_people(conn)
         indexes = build_indexes(conn)
+        cleanup_paths = SingleVideoCleanupIndex(conn)
+        claimed_local_ids = indexes["claimed_local_work_ids"]
         processed_people = 0
         for root in available_roots:
             root_nested = nested_roots - {path_key(root)}
@@ -758,6 +848,7 @@ def scan_all(
                 if processed_person_dirs is not None:
                     processed_person_dirs.append(person_dir)
                 stats["person_dirs_seen"] += 1
+                single_video = is_single_video_person(person_dir)
                 actor_dir = person_dir
                 if is_vr_cache and normalize_code(person_dir.name) == person_dir.name.upper() and unassigned_dir.is_dir():
                     actor_dir = unassigned_dir
@@ -773,15 +864,15 @@ def scan_all(
                     scanned_paths.add(work_path_key)
                     person_scanned_paths.add(work_path_key)
                     work_id, local_work_id, old_path = choose_existing_work(
-                        indexes, person_id, work, distinct_work=is_single_video_person(person_dir), relink=not is_vr_cache
+                        indexes, person_id, work, distinct_work=single_video, relink=not is_vr_cache
                     )
                     if not work_id:
                         work_id = create_work(conn, work, write, stats)
-                        if is_single_video_person(person_dir) and work_id > 0:
+                        if single_video and work_id > 0:
                             indexes["claimed_work_ids"].add(int(work_id))
                     if write and work_id < 0:
                         raise RuntimeError("unexpected dry-run work id while writing")
-                    if is_single_video_person(person_dir):
+                    if single_video:
                         sync_single_video_work_title(conn, work_id, work, write)
                     next_local_work_id = create_or_update_local_work(conn, work_id, local_work_id, old_path, work, available_roots, write, stats)
                     if write and next_local_work_id:
@@ -789,11 +880,12 @@ def scan_all(
                     else:
                         replace_local_files(conn, work_id, next_local_work_id or -1, work, write, stats)
                     if next_local_work_id:
-                        indexes["claimed_local_work_ids"].add(int(next_local_work_id))
+                        claimed_local_ids.add(int(next_local_work_id))
+                        if write:
+                            cleanup_paths.record(next_local_work_id, work.work_dir)
                     ensure_work_person(conn, work_id, person_id, write, stats)
-                if is_single_video_person(person_dir):
-                    stale_ids = stale_local_work_ids_for_person(conn, person_dir, person_scanned_paths)
-                    delete_stale_local_works(conn, stale_ids, write, stats)
+                if single_video:
+                    cleanup_paths.retire_unscanned(person_dir, person_scanned_paths, indexes, write, stats)
                 if stats["person_dirs_seen"] % 50 == 0:
                     print(
                         f"[scan] people={stats['person_dirs_seen']} works={stats['works_seen']} "
@@ -951,8 +1043,11 @@ def scan_candidates(
     try:
         people = load_people(conn)
         indexes = build_indexes(conn)
+        cleanup_paths = SingleVideoCleanupIndex(conn)
+        claimed_local_ids = indexes["claimed_local_work_ids"]
         for person_dir in person_dirs[: limit_people or None]:
             stats["person_dirs_seen"] += 1
+            single_video = is_single_video_person(person_dir)
             person_source = clean_path(person_dir)
             person_id = upsert_person(conn, people, person_dir.name, person_source, write, stats)
             works = scan_person(person_dir, available_roots)
@@ -963,24 +1058,25 @@ def scan_candidates(
                 scanned_paths.add(work_path_key)
                 person_scanned_paths.add(work_path_key)
                 work_id, local_work_id, old_path = choose_existing_work(
-                    indexes, person_id, work, distinct_work=is_single_video_person(person_dir)
+                    indexes, person_id, work, distinct_work=single_video
                 )
                 if not work_id:
                     work_id = create_work(conn, work, write, stats)
-                    if is_single_video_person(person_dir) and work_id > 0:
+                    if single_video and work_id > 0:
                         indexes["claimed_work_ids"].add(int(work_id))
                 if write and work_id < 0:
                     raise RuntimeError("unexpected dry-run work id while writing")
-                if is_single_video_person(person_dir):
+                if single_video:
                     sync_single_video_work_title(conn, work_id, work, write)
                 next_local_work_id = create_or_update_local_work(conn, work_id, local_work_id, old_path, work, available_roots, write, stats)
                 replace_local_files(conn, work_id, next_local_work_id or -1, work, write, stats)
                 if next_local_work_id:
-                    indexes["claimed_local_work_ids"].add(int(next_local_work_id))
+                    claimed_local_ids.add(int(next_local_work_id))
+                    if write:
+                        cleanup_paths.record(next_local_work_id, work.work_dir)
                 ensure_work_person(conn, work_id, person_id, write, stats)
-            if is_single_video_person(person_dir):
-                stale_ids = stale_local_work_ids_for_person(conn, person_dir, person_scanned_paths)
-                delete_stale_local_works(conn, stale_ids, write, stats)
+            if single_video:
+                cleanup_paths.retire_unscanned(person_dir, person_scanned_paths, indexes, write, stats)
             print(
                 f"[scan] {stats['person_dirs_seen']}/{stats['candidate_person_dirs']} "
                 f"works={stats['works_seen']} newPeople={stats['people_created']} "

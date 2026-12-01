@@ -44,8 +44,9 @@ const SEARCH_PARALLEL_DRIVES = 3;
 const formatter = new Intl.NumberFormat("zh-CN");
 let treemapPresentation = null;
 let treeRequest = null;
-let searchRequest = null;
 let searchResult = null;
+let pathActionVersion = 0;
+let startingScanDriveId = "";
 const highlightedPaths = new Map();
 
 const state = {
@@ -86,22 +87,32 @@ async function loadSummary(options = {}) {
       const selected = selectedDrive();
       if (!treeRequest) updateSearchAvailability();
       renderScanStatus(selected);
-      if (options.reloadChangedCache && !treeRequest && selected?.cache?.scanId && selected.cache.scanId !== state.cacheScanId) {
-        await reloadTree(selected);
+      if (options.reloadChangedCache) {
+        refreshSearchCaches();
+        if (!treeRequest && selected?.cache?.scanId && selected.cache.scanId !== state.cacheScanId) await reloadTree(selected);
       }
     }
     syncPolling();
+    return true;
   } catch (error) {
-    showStatus(error.message, true);
+    if (options.reportError !== false) showStatus(error.message, true);
+    return false;
   }
 }
 
 function renderDriveCards() {
-  const fragment = document.createDocumentFragment();
-  for (const drive of state.drives) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "drive-card";
+  const mountedCards = new Map([...els.driveGrid.children].map((button) => [button.dataset.driveId, button]));
+  const focusedCard = document.activeElement;
+  for (const [index, drive] of state.drives.entries()) {
+    let button = mountedCards.get(drive.id);
+    if (!button) {
+      button = document.createElement("button");
+      button.type = "button";
+      button.className = "drive-card";
+      button.dataset.driveId = drive.id;
+      button.addEventListener("click", () => selectDrive(drive.id));
+    }
+    mountedCards.delete(drive.id);
     button.classList.toggle("is-active", drive.id === state.selectedDriveId);
     button.setAttribute("aria-pressed", String(drive.id === state.selectedDriveId));
     button.classList.toggle("is-offline", !drive.capacity?.available);
@@ -128,10 +139,13 @@ function renderDriveCards() {
         <span>${capacity.available ? `${formatBytes(capacity.used)} 已用` : "当前不可访问"}</span>
         <span>${capacity.available ? `${formatBytes(capacity.free)} 可用` : "--"}</span>
       </span>`;
-    button.addEventListener("click", () => selectDrive(drive.id));
-    fragment.append(button);
+    const cardAtIndex = els.driveGrid.children[index];
+    if (button !== cardAtIndex) els.driveGrid.insertBefore(button, cardAtIndex || null);
   }
-  els.driveGrid.replaceChildren(fragment);
+  for (const button of mountedCards.values()) button.remove();
+  if (document.activeElement !== focusedCard && focusedCard?.parentElement === els.driveGrid) {
+    focusedCard.focus({ preventScroll: true });
+  }
 }
 
 async function selectDrive(driveId) {
@@ -190,6 +204,7 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
   hideContextMenu();
   els.treemap.setAttribute("aria-busy", "true");
   if (!background) {
+    pathActionVersion++;
     cancelSearch();
     els.pathSearch.disabled = true;
     els.searchScope.disabled = true;
@@ -230,8 +245,8 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
     renderCurrentView();
     if (message) showStatus(message);
     const query = els.pathSearch.value.trim();
-    if (query) {
-      if (!background) setContentView("list");
+    if (query && !background) {
+      setContentView("list");
       void searchCache(query);
     }
   } catch (error) {
@@ -570,15 +585,17 @@ function hideContextMenu() {
 }
 
 async function copyPath(targetPath) {
+  const report = beginPathAction();
   try {
     await navigator.clipboard.writeText(targetPath);
-    showStatus(`已复制：${targetPath}`);
+    report(`已复制：${targetPath}`);
   } catch {
-    showStatus("浏览器未允许复制路径", true);
+    report("浏览器未允许复制路径", true);
   }
 }
 
 function openPreview(item, driveId) {
+  pathActionVersion++;
   state.selectedNode = { item, driveId };
   els.previewTitle.textContent = item.name;
   els.previewPath.textContent = item.path;
@@ -628,43 +645,82 @@ function closePreview() {
 }
 
 async function openSystemPath(item, action, driveId = state.selectedDriveId) {
+  const report = beginPathAction();
   try {
     await fetchJson("/api/disk-usage/open", {
       method: "POST",
       body: JSON.stringify({ action, driveId, path: item.path }),
       headers: { "Content-Type": "application/json" }
     });
-    showStatus(action === "reveal" ? `已定位：${item.name}` : `已打开：${item.name}`);
+    report(action === "reveal" ? `已定位：${item.name}` : `已打开：${item.name}`);
   } catch (error) {
-    showStatus(error.message, true);
+    report(error.message, true);
   }
+}
+
+function beginPathAction() {
+  const version = ++pathActionVersion;
+  const driveId = state.selectedDriveId;
+  const folderPath = state.tree?.path;
+  return (message, isError) => {
+    if (version === pathActionVersion && state.selectedDriveId === driveId && state.tree?.path === folderPath) {
+      showStatus(message, isError);
+    }
+  };
 }
 
 async function refreshSelectedDrive() {
   const drive = selectedDrive();
-  if (!drive || !drive.capacity?.available) return;
+  if (!drive?.capacity?.available || startingScanDriveId || activeScanDrive()) return;
   const confirmed = window.confirm(`重新扫描 ${drive.name} 的完整目录并更新缓存？\n\n扫描会在后台运行，旧缓存会保留到新缓存完整生成。`);
   if (!confirmed) return;
+  pathActionVersion++;
+  const previousScanId = drive.task?.scanId;
+  startingScanDriveId = drive.id;
+  renderScanStatus(drive);
+  let failure;
   try {
     const payload = await fetchJson("/api/disk-usage/refresh", {
       method: "POST",
       body: JSON.stringify({ driveId: drive.id }),
       headers: { "Content-Type": "application/json" }
     });
+    const task = payload?.task;
+    if (!task?.scanId || !["scanning", "publishing", "complete", "failed"].includes(task.state)) {
+      throw new Error("没有收到有效的扫描回执。");
+    }
     const current = state.drives.find((entry) => entry.id === drive.id);
     if (!current) return;
-    current.task = payload.task;
+    current.task = task;
     renderDriveCards();
-    if (current.id === state.selectedDriveId) renderScanStatus(current);
-    syncPolling();
   } catch (error) {
-    if (drive.id === state.selectedDriveId) showStatus(error.message, true);
+    failure = error;
+    if (await loadSummary({ reloadChangedCache: true, reportError: false })) {
+      const recovered = state.drives.find((entry) => entry.id === drive.id)?.task?.scanId;
+      if (recovered && recovered !== previousScanId) failure = null;
+    }
+  } finally {
+    startingScanDriveId = "";
+    renderScanStatus(selectedDrive());
+    if (failure && drive.id === state.selectedDriveId) showStatus(failure.message, true);
+    syncPolling();
   }
+}
+
+function activeScanDrive() {
+  return state.drives.find((drive) => ["scanning", "publishing"].includes(drive.task?.state));
 }
 
 function renderScanStatus(drive) {
   const task = drive?.task;
-  els.refreshButton.disabled = !drive?.capacity?.available || ["scanning", "publishing"].includes(task?.state);
+  const busyDriveId = startingScanDriveId || activeScanDrive()?.id;
+  els.refreshButton.disabled = !drive?.capacity?.available || Boolean(busyDriveId);
+  els.refreshButton.title = busyDriveId && busyDriveId !== drive?.id ? "其他磁盘正在申请或执行扫描。" : "";
+  if (startingScanDriveId && drive?.id === startingScanDriveId) {
+    els.scanStatus.textContent = "正在请求启动磁盘扫描…";
+    els.scanStatus.classList.remove("is-error");
+    return;
+  }
   if (!task) {
     els.scanStatus.textContent = drive?.cacheNeedsRefresh
       ? `当前缓存还未包含 ${(drive.monitoredLinks || []).join("、")}，请手动刷新 ${drive.name} 缓存。`
@@ -684,19 +740,35 @@ function renderScanStatus(drive) {
     els.scanStatus.textContent = `上次刷新失败：${task.error || "未知错误"}。旧缓存未受影响。`;
     els.scanStatus.classList.add("is-error");
   } else {
-    els.scanStatus.textContent = "缓存刷新完成。页面继续使用已保存结果，不会自动重新扫描。";
+    els.scanStatus.textContent = hasPublishedCacheToLoad(drive)
+      ? "新缓存已保存，正在读取。"
+      : "缓存刷新完成。页面继续使用已保存结果，不会自动重新扫描。";
     els.scanStatus.classList.remove("is-error");
   }
 }
 
+function hasPublishedCacheToLoad(drive) {
+  const scanId = drive?.cache?.scanId;
+  return Boolean(scanId && scanId !== state.cacheScanId && drive.task?.state === "complete" && drive.task.scanId === scanId);
+}
+
 function syncPolling() {
-  const hasActive = state.drives.some((drive) => ["scanning", "publishing"].includes(drive.task?.state));
-  if (hasActive && !state.pollTimer) {
-    state.pollTimer = window.setInterval(() => loadSummary({ reloadChangedCache: true }), 1500);
-  } else if (!hasActive && state.pollTimer) {
-    clearInterval(state.pollTimer);
+  if (!activeScanDrive() && !hasPublishedCacheToLoad(selectedDrive())) {
+    clearTimeout(state.pollTimer);
     state.pollTimer = null;
+    return;
   }
+  if (state.pollTimer !== null) return;
+  const timer = window.setTimeout(async () => {
+    try { await loadSummary({ reloadChangedCache: true }); }
+    finally {
+      if (state.pollTimer === timer) {
+        state.pollTimer = null;
+        syncPolling();
+      }
+    }
+  }, 1500);
+  state.pollTimer = timer;
 }
 
 function installEvents() {
@@ -763,8 +835,9 @@ function navigateUp() {
 
 function cancelSearch() {
   clearTimeout(state.searchTimer);
-  searchRequest?.abort();
-  searchRequest = null;
+  const reads = searchResult?.reads;
+  searchResult = null;
+  for (const read of reads?.values() ?? []) read.abort();
 }
 
 function searchDrives(scope = els.searchScope.value) {
@@ -821,51 +894,81 @@ function renderSearchResult(result) {
   els.searchFeedback.hidden = false;
   els.searchStatus.textContent = status.join(" · ");
   els.searchRetry.hidden = pending || !failed.length;
-  renderEntries(items.slice(0, SEARCH_LIMIT), "搜索结果",
+  const visible = items.slice(0, SEARCH_LIMIT);
+  const previous = result.renderedItems;
+  if (visible.length && previous?.length === visible.length && visible.every((item, index) => item === previous[index])) return;
+  result.renderedItems = visible;
+  renderEntries(visible, "搜索结果",
     pending ? "正在搜索缓存…" : failed.length ? "已读取的缓存中没有匹配结果。" : "");
 }
 
-async function searchCache(query, { retry = false } = {}) {
+function refreshSearchCaches() {
+  const result = searchResult;
+  if (!result) return;
+  const drives = searchDrives(result.scope);
+  const versions = new Map(drives.map((drive) => [drive.id, drive.cache.scanId]));
+  let changed = drives.length !== result.drives.length;
+  for (const drive of result.drives) {
+    if (versions.has(drive.id) && versions.get(drive.id) === drive.cache.scanId) continue;
+    changed = true;
+    result.outcomes.delete(drive.id);
+    result.reads.get(drive.id)?.abort();
+  }
+  if (!changed) return;
+  if (!drives.length) return searchCache(result.query);
+  result.drives = drives;
+  renderSearchResult(result);
+  scheduleSearchReads(result);
+}
+
+function searchCache(query, { retry = false } = {}) {
   if (query !== els.pathSearch.value.trim()) return;
   const scope = els.searchScope.value;
-  const drives = searchDrives(scope);
-  cancelSearch();
-  if (query.length < 2 || !drives.length) {
-    resetSearch();
-    renderEntries([], "搜索结果", query.length < 2 ? "请输入至少两个字符。" : "所选范围没有可搜索的磁盘缓存。");
-    return;
-  }
-  const canRetry = retry && searchResult?.query === query && searchResult.scope === scope;
-  const result = canRetry ? searchResult : { query, scope, drives, outcomes: new Map() };
-  const targets = canRetry ? result.drives.filter((drive) => result.outcomes.get(drive.id)?.failed) : drives;
-  for (const drive of targets) result.outcomes.delete(drive.id);
-  searchResult = result;
-  const request = new AbortController();
-  searchRequest = request;
-  renderSearchResult(result);
-  try {
-    let nextDrive = 0;
-    async function readNextDrive() {
-      while (searchRequest === request && nextDrive < targets.length) {
-        const drive = targets[nextDrive++];
-        const params = new URLSearchParams({ drive: drive.id, q: query, limit: String(SEARCH_LIMIT), t: String(Date.now()) });
-        let outcome;
-        try {
-          const payload = await fetchJson(`/api/disk-usage/search?${params}`, { signal: request.signal });
-          const items = (payload.items || []).map((item) => ({ ...item, searchDrive: drive }));
-          outcome = { drive, items };
-        } catch {
-          outcome = { drive, failed: true };
-        }
-        if (searchRequest !== request) return;
-        result.outcomes.set(drive.id, outcome);
-        renderSearchResult(result);
-      }
+  let result = searchResult;
+  if (retry && result?.query === query && result.scope === scope) {
+    for (const [driveId, outcome] of result.outcomes) {
+      if (outcome.failed) result.outcomes.delete(driveId);
     }
-    await Promise.all(Array.from({ length: Math.min(targets.length, SEARCH_PARALLEL_DRIVES) }, readNextDrive));
-  } finally {
-    if (searchRequest === request) searchRequest = null;
+  } else {
+    cancelSearch();
+    const drives = searchDrives(scope);
+    if (query.length < 2 || !drives.length) {
+      resetSearch();
+      renderEntries([], "搜索结果", query.length < 2 ? "请输入至少两个字符。" : "所选范围没有可搜索的磁盘缓存。");
+      return;
+    }
+    result = { query, scope, drives, outcomes: new Map(), reads: new Map() };
+    searchResult = result;
   }
+  renderSearchResult(result);
+  scheduleSearchReads(result);
+}
+
+function scheduleSearchReads(result) {
+  for (const drive of result.drives) {
+    if (result.reads.size >= SEARCH_PARALLEL_DRIVES) return;
+    if (result.outcomes.has(drive.id) || result.reads.has(drive.id)) continue;
+    const read = new AbortController();
+    result.reads.set(drive.id, read);
+    void readSearchDrive(result, drive, read);
+  }
+}
+
+async function readSearchDrive(result, drive, read) {
+  const params = new URLSearchParams({ drive: drive.id, q: result.query, limit: String(SEARCH_LIMIT), t: String(Date.now()) });
+  let outcome;
+  try {
+    const payload = await fetchJson(`/api/disk-usage/search?${params}`, { signal: read.signal });
+    const items = (payload.items || []).map((item) => ({ ...item, searchDrive: drive }));
+    outcome = { drive, items };
+  } catch {
+    outcome = { drive, failed: true };
+  }
+  result.reads.delete(drive.id);
+  if (searchResult !== result) return;
+  if (!read.signal.aborted) result.outcomes.set(drive.id, outcome);
+  renderSearchResult(result);
+  scheduleSearchReads(result);
 }
 
 function binaryTreemap(items, bounds) {

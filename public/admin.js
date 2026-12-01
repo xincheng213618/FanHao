@@ -263,7 +263,7 @@ function workMoveOpsController() {
   if (!workMoveOpsControllerPromise) {
     workMoveOpsControllerPromise = Promise.all([
       loadStylesheet("/modules/system/work-move-ops-panel.css?v=20260815-admin-lazy-load-01"),
-      import("./modules/system/work-move-ops-panel.js?v=20260815-admin-lazy-load-01")
+      import("./modules/system/work-move-ops-panel.js?v=20261127-retry-receipt-01")
     ]).then(([, { createWorkMoveOpsController }]) => createWorkMoveOpsController({
         api,
         formatBytes,
@@ -399,7 +399,7 @@ function renderSystemSummary() {
 
 function renderHealth() {
   const health = state.health;
-  const accessMode = health?.access?.mode === "lan" ? "局域网" : "本机";
+  const accessMode = { local: "本机", lan: "局域网", remote: "远程" }[health?.access?.mode] || "";
   const missingRoots = Number(health?.missingRootCount || 0);
   const ok = Boolean(health?.ok) && !health?.lastScanError && !missingRoots;
   setText(els.serviceMode, `${accessMode}控制台`);

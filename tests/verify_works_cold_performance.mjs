@@ -140,13 +140,15 @@ function createActorService(db, options = {}) {
     createId: (prefix, value) => `${prefix}:${value}`,
     dbBoolOrNull: (value) => value == null ? null : Boolean(value),
     getCoreDb: () => ({
+      get isTransaction() { return options.planDb ? db.isTransaction : undefined; },
+      exec(sql) { return db.exec(sql); },
       prepare(sql) {
         queryLog.push(sql);
         if (options.failNarrow?.() && sql.includes("WHERE w.code_search IN")) {
           throw new Error("fixture transient read failure");
         }
         const statement = db.prepare(sql);
-        if (!options.recordSqlSpan) return statement;
+        if (!options.recordSqlSpan || !sql.includes("AS position_index")) return statement;
         return {
           all(...args) {
             const started = performance.now();
@@ -189,6 +191,8 @@ function verifySemanticEquivalence() {
     insertActorRow(db, { id: 2, personId: 10, code: "abc-001", title: "person 10 / position 5", position: 5 });
     insertActorRow(db, { id: 3, personId: 10, code: "ABC_001", title: "person 10 / position 1", position: 1 });
     insertActorRow(db, { id: 17, personId: 10, code: "ABC-001", title: "person 10 / position 1 / code first", position: 1 });
+    insertActorRow(db, { id: 18, personId: 10, code: "ABC-001", title: "same public order, later work ID", position: 1 });
+    db.prepare("INSERT INTO work_external_refs VALUES(90, 17, 'javdb-video', 'https://example.test/works/later-ref')").run();
     db.prepare("INSERT INTO people (id, name) VALUES (11, 'Person 11')").run();
     db.prepare(`
       INSERT INTO work_people (work_id, person_id, role, sort_order, source, created_at, updated_at)
@@ -247,6 +251,19 @@ function verifySemanticEquivalence() {
     const legacyResult = enrichedBytes(legacy, localWorks, false);
     const optimizedResult = enrichedBytes(optimized, localWorks, true);
     assert.deepEqual(optimizedResult, legacyResult, "narrow enrichment must preserve the old response bytes");
+    const selectedQueries = [];
+    const selected = createActorService(db, { library, planDb: true, queryLog: selectedQueries });
+    assert.deepEqual(enrichedBytes(selected, localWorks, true), optimizedResult, "work-ID seeks must preserve tied works and references");
+    assert.ok(selectedQueries.some(sql => !sql.startsWith("EXPLAIN") && sql.includes("WHERE wp.work_id IN")),
+      "large metadata batches must seek the matched work IDs before visiting actor relationships");
+    db.exec("CREATE TEMP VIEW work_people AS SELECT * FROM main.work_people");
+    try {
+      const shadowQueries = [];
+      const shadowed = createActorService(db, { library, planDb: true, queryLog: shadowQueries });
+      assert.deepEqual(enrichedBytes(shadowed, localWorks, true), optimizedResult);
+      assert.ok(shadowQueries.some(sql => !sql.startsWith("EXPLAIN") && sql.includes("WHERE w.code_search IN")));
+      assert.ok(shadowQueries.every(sql => !sql.includes("WHERE wp.work_id IN")));
+    } finally { db.exec("DROP VIEW temp.work_people"); }
 
     const parsed = JSON.parse(optimizedResult);
     assert.equal(parsed[0].infoSummary.title, "person 10 / position 1 / code first", "person text order, position, and binary w.code order must select the same first row as rowsByCodeKey");
@@ -459,7 +476,7 @@ function createProductionShapeDb() {
   return db;
 }
 
-function createProductionQuery(db, spans, spanCounts) {
+function createProductionQuery(db, spans, spanCounts, { planDb = true, queryLog } = {}) {
   const localWorks = Array.from({ length: LOCAL_WORK_COUNT }, (_, index) => {
     const code = `PRD-${100_000 + index}`;
     return {
@@ -478,6 +495,8 @@ function createProductionQuery(db, spans, spanCounts) {
   let fullStamp = "full-v1";
   const actor = createActorService(db, {
     getFullStamp: () => fullStamp,
+    planDb,
+    queryLog,
     recordSqlSpan: (elapsedMs) => spans.set("narrow-sql", (spans.get("narrow-sql") || 0) + elapsedMs),
     workCodeKeys: cachedMeasuredWorkCodeKeys(spans)
   });
@@ -560,10 +579,12 @@ async function verifyProductionShapeAndHttpGate() {
     await waitForWorkerMessage(worker, (message) => message.type === "ready");
     const spans = new Map();
     const spanCounts = new Map();
-    const { query, changePresentationStamp } = createProductionQuery(db, spans, spanCounts);
+    const queryLog = [];
+    const { query, changePresentationStamp } = createProductionQuery(db, spans, spanCounts, { queryLog });
     const prewarmStarted = performance.now();
     query.prewarmLocalMetadata();
     const prewarmMs = performance.now() - prewarmStarted;
+    assert.ok(queryLog.some(sql => !sql.startsWith("EXPLAIN") && sql.includes("WHERE wp.work_id IN")), "the scale fixture exercises the production seek path");
     assert(prewarmMs < FIXTURE_PRELISTEN_LIMIT_MS, `production-shape metadata prewarm took ${prewarmMs.toFixed(1)}ms`);
     const enrichCountAfterPrewarm = spanCounts.get("enrich");
     changePresentationStamp();
@@ -818,7 +839,7 @@ async function legacyHistoryProgressFactory() {
   const legacySource = source
     .replace("function progressWork(videoId, progress, firstWorkForVideo) {", "function progressWork(videoId, progress) {")
     .replace("    return firstWorkForVideo(videoId);", legacyScan)
-    .replace(/    const progressVideoIds = new Set\(Object\.keys\(progress\)\);[\s\S]*?(?=\n    for \(const \[videoId, progressRow\])/, "")
+    .replace(/    const progressKeys = Object\.keys\(progress\);[\s\S]*?(?=\n    let eagerOrder = false;)/u, "")
     .replace("progressWork(videoId, progressRow, firstWorkForVideo)", "progressWork(videoId, progressRow)");
   assert.notEqual(legacySource, source, "history legacy oracle must restore the actual production scan");
   assert(!legacySource.includes("firstWorkForVideo"), "history legacy oracle restoration hooks must match the current source");
@@ -1233,7 +1254,7 @@ function personSourceFactories(legacy = false, observeBudget = () => {}) {
 function createPersonSourceFixture(factories, { count = 120, missingCount = Math.floor(count / 10), imageOwner = false, ties = false } = {}) {
   const reads = { classification: 0, sort: 0, title: 0, favorite: 0, progress: 0, publicWork: 0, prewarm: 0 };
   const events = [];
-  const state = { user: "alice:1", revision: "work:1", visibility: 1, images: 1, held: null, fault: "", coverWrites: false, metadataWrite: false };
+  const state = { user: "alice:1", revision: "work:1", visibility: 1, images: 1, held: null, fault: "", coverWrites: false, metadataWrite: false, favoriteOffset: null, progressOffset: null };
   const works = Array.from({ length: count }, (_, index) => ({
     id: String(index + 1), personId: "person-fixture", personName: "合成人物",
     title: ties ? "Complete tie" : "Fixture " + String(index * 173 % Math.max(1, count)).padStart(5, "0"),
@@ -1257,15 +1278,15 @@ function createPersonSourceFixture(factories, { count = 120, missingCount = Math
   const record = { id: "person-fixture", name: "合成人物", works: works.map((work) => work.id), relativePath: "fixture/main", sourcePaths: [], sourceCount: 1 };
   const library = { scannedAt: "synthetic-scan", worksById: new Map(works.map((work) => [work.id, work])), peopleById: new Map([[record.id, record]]) };
   const favoriteStateService = {
-    isFavoriteWork(id) { reads.favorite++; return Number.parseInt(id, 10) % 7 === (state.user.startsWith("alice") ? 1 : 2); },
+    isFavoriteWork(id) { reads.favorite++; return Number.parseInt(id, 10) % 7 === (state.favoriteOffset ?? (state.user.startsWith("alice") ? 1 : 2)); },
     publicFavoriteForWork(id) {
-      return Number.parseInt(id, 10) % 7 === (state.user.startsWith("alice") ? 1 : 2) ? { folderId: "fixture", folderName: state.user } : null;
+      return Number.parseInt(id, 10) % 7 === (state.favoriteOffset ?? (state.user.startsWith("alice") ? 1 : 2)) ? { folderId: "fixture", folderName: state.user } : null;
     }
   };
   const playbackProgressService = {
     getWorkProgress(work) {
       reads.progress++;
-      return Number.parseInt(work.id, 10) % 11 === (state.user.startsWith("alice") ? 1 : 2) ? { updatedAt: "2026-10-01", positionMs: 123 } : null;
+      return Number.parseInt(work.id, 10) % 11 === (state.progressOffset ?? (state.user.startsWith("alice") ? 1 : 2)) ? { updatedAt: "2026-10-01", positionMs: 123 } : null;
     },
     getVideoProgress: () => null
   };
@@ -1376,6 +1397,12 @@ function verifyPersonSourcePaging() {
         before.state.user = after.state.user = user;
         for (const filter of ["all", "favorite", "progress"]) compare(before, after, { filter, offset: "12" });
       }
+      before.state.user = after.state.user = "alice:2";
+      before.state.favoriteOffset = after.state.favoriteOffset = -1;
+      before.state.progressOffset = after.state.progressOffset = -1;
+      const changed = compare(before, after, { offset: "13" });
+      assert.equal(changed.facets.favorite, 0, "a new revision for the same account must refresh the favorite count");
+      assert.equal(changed.facets.progress, 0, "a new revision for the same account must refresh the progress count");
       for (const visibility of [2, 1]) {
         before.state.visibility = after.state.visibility = visibility;
         compare(before, after, { includeCompilation: "0", includeMissingLocal: "1", offset: "12" });
@@ -1395,9 +1422,8 @@ function verifyPersonSourcePaging() {
       }
     } finally { before.close(); after.close(); }
   }
-  // Missing flags default to true; an explicitly empty or non-1 value means
-  // false. Distinct offsets expose filter-source collisions without changing
-  // the pre-existing page-key behavior for otherwise identical requests.
+  // Distinct offsets exercise the filter-source cache independently of the page
+  // cache. The focused page-key verifier also checks the same offset.
   for (const flag of ["includeMissingLocal", "includeCompilation"]) {
     for (const values of [[null, "", "0", "true", "1", null], ["", null, "2", "1", "false", "unexpected"]]) {
       const before = createPersonSourceFixture(baselineFactories, { count: 60, missingCount: 60 });
@@ -1438,9 +1464,11 @@ function verifyPersonSourcePaging() {
     assert.throws(() => after.detail.detailPayload("person-fixture", url), (error) => error === held);
     assert.deepEqual(after.events, before.events, "cold failures preserve classification/title/prewarm/presentation order");
     const classifications = after.reads.classification;
+    const favorites = after.reads.favorite;
     before.state.fault = after.state.fault = "";
     compare(before, after, { scope: "western", sort: "title", limit: "12" });
     assert.equal(after.reads.classification - classifications, 120, "failed pages must not admit a person filter selection");
+    assert.equal(after.reads.favorite - favorites, 120, "failed pages must not admit facet counts");
 
     const plainBefore = createPersonSourceFixture(baselineFactories), plainAfter = createPersonSourceFixture(selectedFactories);
     for (const fixture of [plainBefore, plainAfter]) { fixture.state.fault = fault; fixture.state.held = held; }
@@ -1458,12 +1486,14 @@ function verifyPersonSourcePaging() {
   assert.equal(before.reads.classification, 22_000 * 16, "the complete old factory demonstrates one full classification per page");
   assert.equal(before.reads.sort, 16);
   assert.equal(before.reads.title, 22_000 * 16);
-  assert.equal(after.reads.favorite, before.reads.favorite, "dynamic favorite facets still read every source on each page");
-  assert.equal(after.reads.progress, before.reads.progress, "dynamic progress facets and presenter reads remain live");
+  assert.equal(before.reads.favorite - after.reads.favorite, 22_000 * 15, "same-revision pages must reuse the complete favorite count");
+  assert.equal(before.reads.progress - after.reads.progress, 22_000 * 15, "same-revision pages must reuse the complete progress count");
   assert.equal(after.reads.publicWork, before.reads.publicWork, "page presentation and prewarming remain page sized");
   console.log("works-person-source: complete-json-oracles=" + oracles + ", legacy-classification=" + before.reads.classification
     + ", selected-classification=" + after.reads.classification + ", legacy-sorts=" + before.reads.sort + ", selected-sorts=" + after.reads.sort
-    + ", legacy-title-reads=" + before.reads.title + ", selected-title-reads=" + after.reads.title);
+    + ", legacy-title-reads=" + before.reads.title + ", selected-title-reads=" + after.reads.title
+    + ", legacy-favorite-reads=" + before.reads.favorite + ", selected-favorite-reads=" + after.reads.favorite
+    + ", legacy-progress-reads=" + before.reads.progress + ", selected-progress-reads=" + after.reads.progress);
   assert.equal(after.reads.classification, 22_000, "person paging must reuse one successful bounded classification source");
   assert.equal(after.reads.sort, 1, "person paging must reuse its existing sorted source identity");
   assert.equal(after.reads.title, 22_000, "display title preparation stays within one complete source pass");

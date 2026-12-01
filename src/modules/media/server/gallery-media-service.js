@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { extractCoverFrameAsync, probeVideoDurationAsync } from "../../../../lib/cover-frame.js";
+import { createArchiveTaskPool } from "../../../platform/server/archive-task-pool.js";
 
 const CONTINUE_KINDS = new Set(["movie", "tv", "anime"]);
 const CONTINUE_LIMIT = 6;
@@ -16,6 +17,7 @@ export function createGalleryMediaService({
   ffprobePath,
   getImageGalleryDb,
   getImageLibraryIndex,
+  publishedMediaById,
   getLinkedVideoById,
   mediaStreamService,
   normalizeExt,
@@ -37,6 +39,7 @@ export function createGalleryMediaService({
   const queue = [];
   const running = new Set();
   const requests = new Set();
+  const detailStats = createArchiveTaskPool({ concurrency: 4, capacity: 64 });
   const databases = new WeakMap();
   const concurrency = Math.max(1, Math.min(8, Number(generationConcurrency) || 2));
   const capacity = Math.max(concurrency, Math.min(64, Number(generationCapacity) || 16));
@@ -49,11 +52,12 @@ export function createGalleryMediaService({
   function byId(id) {
     const target = String(id || "");
     if (!target) return null;
-    return indexedMedia().get(target) ?? getLinkedVideoById?.(target) ?? null;
+    const published = publishedMediaById?.(target, index => indexedMedia(index).get(target));
+    const item = published === undefined ? indexedMedia().get(target) : published;
+    return item ?? getLinkedVideoById?.(target) ?? null;
   }
 
-  function indexedMedia() {
-    const index = getImageLibraryIndex();
+  function indexedMedia(index = getImageLibraryIndex()) {
     const items = index.mediaItems || [];
     if (mediaLookup?.index !== index || mediaLookup.items !== items) {
       const byId = new Map();
@@ -71,7 +75,7 @@ export function createGalleryMediaService({
       media ||= indexedMedia();
       const mediaKind = media.get(id)?.mediaKind;
       return kind === "all" ? CONTINUE_KINDS.has(mediaKind) : mediaKind === kind;
-    });
+    }, kind === "movie" ? maximum : 0);
     const items = [], series = new Set(), seriesMetadata = new Map();
     for (const entry of progress) {
       const item = publicGalleryMediaItem(media.get(entry.videoId), null, null, seriesMetadata);
@@ -116,10 +120,8 @@ export function createGalleryMediaService({
     };
   }
 
-  function publicDetail(item) {
+  function publicDetail(item, filePath = mediaPath(item), stat = safeStat(filePath)) {
     const publicItem = publicGalleryMediaItem(item);
-    const filePath = mediaPath(item);
-    const stat = safeStat(filePath);
     const progress = playbackProgressService.getVideoProgress(item.id);
     return {
       ...publicItem,
@@ -141,6 +143,27 @@ export function createGalleryMediaService({
     };
   }
 
+  function readDetail(item, options = {}) {
+    return trackRequest(readDetailAsync(item, options));
+  }
+
+  async function readDetailAsync(item, { signal }) {
+    if (stopping) throw stoppedError();
+    if (signal?.aborted) return null;
+    const filePath = mediaPath(item);
+    const stat = filePath ? await detailStats.run(filePath, ({ isCurrent }) => isCurrent() ? readMediaStat(filePath) : null, {
+      signal, waitForCloseOnAbort: true
+    }) : null;
+    // Only the stat is shared. Playback progress belongs to this request's account.
+    return signal?.aborted ? null : publicDetail(item, filePath, stat);
+  }
+
+  async function readMediaStat(filePath) {
+    if (!filePath) return null;
+    try { return (await statFile(filePath)) ?? null; }
+    catch { return null; }
+  }
+
   function coverRow(mediaId, database = getImageGalleryDb()) {
     if (!mediaId) return null;
     try {
@@ -153,8 +176,7 @@ export function createGalleryMediaService({
 
   async function signature(itemOrPath) {
     const filePath = typeof itemOrPath === "string" ? itemOrPath : mediaPath(itemOrPath);
-    let stat;
-    try { stat = filePath ? await statFile(filePath) : null; } catch { return null; }
+    const stat = await readMediaStat(filePath);
     if (!stat?.isFile()) return null;
     return {
       filePath,
@@ -271,7 +293,7 @@ export function createGalleryMediaService({
       row.cover_blob ? crypto.createHash("sha256").update(row.cover_blob).digest("hex") : ""]);
   }
 
-  function stoppedError() { return Object.assign(new Error("影视封面服务正在停止"), { statusCode: 503 }); }
+  function stoppedError() { return Object.assign(new Error("影视服务正在停止"), { statusCode: 503 }); }
   function abortedError() { return new DOMException("生成封面已取消", "AbortError"); }
   function staleError() { return Object.assign(new Error("视频来源或封面缓存已变化，请重新加载"), { statusCode: 409, staleCover: true }); }
 
@@ -397,6 +419,7 @@ export function createGalleryMediaService({
   function beginStop() {
     lifecycleGeneration += 1;
     stopping = true;
+    detailStats.beginStop();
     for (const task of tasks.values()) cancel(task);
   }
   function stop() {
@@ -410,6 +433,8 @@ export function createGalleryMediaService({
   async function start() {
     const generation = lifecycleGeneration;
     if (stopTask) await stopTask;
+    if (generation !== lifecycleGeneration) throw stoppedError();
+    if (stopping) await detailStats.start();
     if (generation !== lifecycleGeneration) throw stoppedError();
     stopTask = null; stopping = false;
   }
@@ -425,7 +450,10 @@ export function createGalleryMediaService({
   }
 
   function serveCover(res, mediaId, options = {}) {
-    const request = serveCoverAsync(res, mediaId, options);
+    return trackRequest(serveCoverAsync(res, mediaId, options));
+  }
+
+  function trackRequest(request) {
     requests.add(request);
     request.then(() => requests.delete(request), () => requests.delete(request));
     return request;
@@ -474,6 +502,7 @@ export function createGalleryMediaService({
     continueWatching,
     mediaPath,
     publicDetail,
+    readDetail,
     start,
     stop,
     serveCover,

@@ -1,5 +1,7 @@
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { runLocalPathAction } from "../../../../platform/server/local-path-action.js";
 
 export function createLocalOpenService({
   libraryOpenRoots,
@@ -51,16 +53,15 @@ export function createLocalOpenService({
     return { filePath: absolutePath, relativePath: relativeFromRoot(absolutePath) };
   }
 
-  function openFolderInSystem(folderPath) {
-    const platform = process.platform;
-    const command = platform === "win32" ? process.env.ComSpec || "cmd.exe" : platform === "darwin" ? "open" : "xdg-open";
-    const args = platform === "win32" ? ["/d", "/c", "start", "", folderPath] : [folderPath];
-    const child = spawn(command, args, {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true
-    });
-    child.unref();
+  async function openFolder(folderPath) {
+    try {
+      const child = runLocalPathAction(folderPath, { isDirectory: true });
+      await once(child, "spawn");
+      return true;
+    } catch (error) {
+      warn("[open-folder]", error.message);
+      return false;
+    }
   }
 
   function openFileInSystem(filePath) {
@@ -78,16 +79,6 @@ export function createLocalOpenService({
     child.unref();
   }
 
-  function scheduleOpenFolder(folderPath) {
-    setTimeout(() => {
-      try {
-        openFolderInSystem(folderPath);
-      } catch (error) {
-        warn("[open-folder]", error.message);
-      }
-    }, 25);
-  }
-
   function scheduleOpenFile(filePath) {
     setTimeout(() => {
       try {
@@ -99,9 +90,9 @@ export function createLocalOpenService({
   }
 
   return {
+    openFolder,
     resolveFileTarget,
     resolveFolderTarget,
-    scheduleOpenFile,
-    scheduleOpenFolder
+    scheduleOpenFile
   };
 }

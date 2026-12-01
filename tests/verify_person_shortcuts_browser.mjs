@@ -15,21 +15,26 @@ const makePerson = (scope, id, gender = "female") => ({
 });
 const ids = ["A", "B", "C", "hidden"];
 const reads = [];
+const failNextPersonRead = new Set();
+const readFailureMessage = "测试人物详情暂时不可用。";
 const server = createServer((request, response) => {
   const url = new URL(request.url, "http://fixture");
   if (url.pathname.startsWith("/api/")) {
     reads.push({ method: request.method, path: url.pathname });
     const scope = url.searchParams.get("scope") || "main";
-    let payload = {};
+    let status = 200, payload = {};
     if (url.pathname === "/api/library") {
       const people = ids.map((id) => makePerson(scope, id, id === "hidden" ? "male" : "female"));
       payload = { people, works: [], totals: { people: people.length }, scope, user: {}, access: { mode: "local" } };
     }
     if (url.pathname.startsWith("/api/people/")) {
       const id = url.pathname.split("/").at(-1);
-      payload = { person: makePerson(scope, id), works: [{ id: `work-${id}`, title: `合成作品 ${id}`, videoCount: 1, playableCount: 1 }], total: 1 };
+      if (failNextPersonRead.delete(`${scope}:${id}`)) {
+        status = 503;
+        payload = { error: readFailureMessage };
+      } else payload = { person: makePerson(scope, id), works: [{ id: `work-${id}`, title: `合成作品 ${id}`, videoCount: 1, playableCount: 1 }], total: 1 };
     }
-    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-FanHao-Account-Owner": owner });
+    response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-FanHao-Account-Owner": owner });
     return response.end(JSON.stringify(payload));
   }
   if (url.pathname === "/blank") {
@@ -83,10 +88,25 @@ try {
     await page.getByRole("button", { name: "返回人物索引" }).click();
     await card(scope, "A").waitFor();
   }
+  async function recoverPerson(entry, scope, id) {
+    failNextPersonRead.add(`${scope}:${id}`);
+    const isPersonRead = (response) => new URL(response.url()).pathname === `/api/people/${id}`;
+    const failed = page.waitForResponse((response) => isPersonRead(response) && response.status() === 503);
+    await entry.click();
+    const retry = page.getByRole("button", { name: "重新读取", exact: true });
+    await retry.waitFor({ timeout: 2000 });
+    await page.getByRole("alert").filter({ hasText: readFailureMessage }).waitFor();
+    assert.equal(await page.getByText("正在加载作品", { exact: true }).count(), 0);
+    const success = page.waitForResponse((response) => isPersonRead(response) && response.status() === 200);
+    await retry.click();
+    assert.equal((await success).url(), (await failed).url(), "retry must reread the same person and conditions");
+    await page.getByText(`合成作品 ${id}`, { exact: true }).waitFor();
+    assert.equal(await retry.count(), 0);
+  }
   await index("/fanhao", "main");
   assert.equal(await navigation.count(), 0, "visits and invalid pins must not produce shortcuts");
   assert.deepEqual(await history(), ["B", "hidden"]);
-  await card("main", "A").click();
+  await recoverPerson(card("main", "A"), "main", "A");
   await pin.click();
   assert.equal(await unpin.getAttribute("aria-pressed"), "true");
   await back("main");
@@ -124,7 +144,7 @@ try {
   await fixed.waitFor();
   const bounds = await navigation.boundingBox();
   assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
-  await fixed.click();
+  await recoverPerson(fixed, "main", "A");
   await unpin.click();
   await pin.waitFor();
   await back("main");

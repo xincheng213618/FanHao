@@ -7,6 +7,7 @@ import { createMusicStore } from "../src/modules/music/server/store.js";
 import { routeMusicApi } from "../src/modules/music/server/routes.js";
 import { MUSIC_FACET_CACHE } from "../src/modules/music/server/constants.js";
 import { insertMusicShortSearchRow, insertMusicPhoneticSearchRow } from "../src/modules/music/server/search.js";
+import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 // Keep the real factory, projection, search/count resolution, summaries and
 // bindings. The response oracle restores only the preceding page predicates.
@@ -131,6 +132,7 @@ try {
   verifySchemaFallback(selection);
   verifyErrors(selection);
   await verifyWalRaces();
+  await verifyAlbumSearchPages();
   console.log(JSON.stringify({ ok: true, responseOracles, errorOracles, tracks: 100000, metrics, races,
     scope: "private SQLite and synthetic metadata only; actual page/helper statements still compile, bind and execute" }, null, 2));
   for (const metric of metrics) {
@@ -143,6 +145,124 @@ try {
   measurement = null; fault = null; interleave = null; schemaOverride = null;
   try { for (const owner of owners) await owner.store.stop(); }
   finally { DatabaseSync.prototype.prepare = savedPrepare; Date.now = savedNow; }
+}
+
+async function verifyAlbumSearchPages() {
+  const slot = "const searchPage = filter.q ? readAlbumSearchPage(database, countSql, pageSql, albumArgs, limit, offset) : null;";
+  assert.equal(source.split(slot).length, 2);
+  const beforeFactory = await factoryFrom(source.replace(slot, "const searchPage = null;"));
+  const temporary = createVerifiedTempDir("fanhao-music-album-search-");
+  const dbPath = path.join(temporary.tempDir, "catalog.sqlite");
+  let writer, current, former;
+  try {
+    current = open(createMusicStore, dbPath);
+    former = open(beforeFactory, dbPath);
+    writer = new DatabaseSync(dbPath);
+    writer.exec(`
+      INSERT INTO music_artists(id,name,source_root,source_path,relative_path,track_count,updated_at)
+        VALUES('a','Fixture artist','fixture','fixture','artist',1,'2026-01-01');
+      WITH RECURSIVE fixture(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM fixture WHERE i<2400)
+      INSERT INTO music_albums(id,artist_id,title,source_root,source_path,relative_path,track_count,updated_at)
+        SELECT 'al'||i,'a',CASE WHEN i%120=0 THEN '雨季纪念' ELSE 'Album '||i END,
+          'fixture','album/'||i,'album/'||i,1,'2026-01-01' FROM fixture;
+      INSERT INTO music_search_phonetic(track_id,artist_id,album_id,title,artist,album,file_name)
+        SELECT id,'a',id,'song','fixture artist','yu ji ji nian yujijinian','fixture' FROM music_albums WHERE title='雨季纪念';
+    `);
+    clock += 6000;
+    for (const owner of [current, former]) owner.store.summary();
+
+    let work, afterCount = null, step = "", prepareFailure = null;
+    for (const owner of [current, former]) {
+      const { db } = owner;
+      db.function("fixture_album_visit", () => { if (work) work[step + "Visits"]++; return 1; });
+      db.prepare = function (sql, ...args) {
+        const guard = sql.includes("FROM pragma_table_list() tables");
+        const albumSearch = sql.includes("FROM music_albums al") && sql.includes("album_id FROM music_search_phonetic");
+        if (!albumSearch && !guard) return savedPrepare.call(this, sql, ...args);
+        const type = guard ? "guard" : sql.includes("COUNT(*) AS count") ? "count" : "page";
+        if (type === "page" && prepareFailure) throw prepareFailure;
+        if (work && type === "page") work.pagePrepares++;
+        const executable = !albumSearch ? sql : sql.replace("WHERE ", "WHERE fixture_album_visit() AND ");
+        const statement = savedPrepare.call(this, executable, ...args);
+        return new Proxy(statement, { get(target, key) {
+          const value = Reflect.get(target, key, target);
+          if (typeof value !== "function") return value;
+          return (...parameters) => {
+            if (key !== "get" && key !== "all") return value.apply(target, parameters);
+            step = type;
+            if (work) work.executions.push({ type, sql, parameters, snapshot: db.isTransaction });
+            try {
+              const rows = value.apply(target, parameters);
+              if (type === "count" && afterCount) {
+                const commit = afterCount;
+                afterCount = null;
+                commit();
+              }
+              return rows;
+            } finally { step = ""; }
+          };
+        } });
+      };
+    }
+    async function page(owner, query, offset = 0) {
+      work = { countVisits: 0, pageVisits: 0, pagePrepares: 0, executions: [] };
+      let response;
+      const url = new URL("http://fixture/api/music/albums?" + new URLSearchParams({ q: query, offset, limit: 10 }));
+      assert(await routeMusicApi({ method: "GET" }, {}, url, { musicStore: owner.store,
+        sendJson(_res, status, payload) { response = { status, body: JSON.stringify(payload) }; } }));
+      const observation = work;
+      work = null;
+      assert.equal(owner.db.isTransaction, false);
+      return { ...response, ...observation };
+    }
+    for (const [query, offset] of [["zzqmissing", 0], ["yujijinian", 20], ["yujijinian", 0], ["Album", 0]]) {
+      const before = await page(former, query, offset);
+      const after = await page(current, query, offset);
+      assert.deepEqual([after.status, after.body], [before.status, before.body], "complete default sort response: " + query);
+      assert.equal(after.pagePrepares, 1);
+      assert.equal(after.countVisits, before.countVisits);
+      if (query === "zzqmissing" || offset) {
+        assert.equal(before.pageVisits, 2400);
+        assert.equal(after.pageVisits, 0);
+        assert.deepEqual(after.executions.map(row => row.type), ["count", "guard"]);
+      } else {
+        assert.ok(JSON.parse(after.body).albums.length > 0, "positive controls exercise the default page");
+        assert.equal(after.pageVisits, before.pageVisits);
+        assert.deepEqual(after.executions.map(({ snapshot, ...read }) => read),
+          before.executions.map(({ snapshot, ...read }) => read), "the positive default sort retains the exact count and page SQL and bindings");
+      }
+      assert.ok(after.executions.every(row => row.snapshot), "the proof, count and any executed page share a native snapshot");
+    }
+
+    afterCount = () => {
+      assert.equal(current.db.isTransaction, true);
+      writer.exec("UPDATE music_albums SET title='wal-album-needle' WHERE id='al1'");
+    };
+    assert.equal(JSON.parse((await page(current, "wal-album-needle")).body).total, 0);
+    assert.equal(afterCount, null);
+    assert.equal(JSON.parse((await page(current, "wal-album-needle")).body).albums[0].id, "al1");
+
+    prepareFailure = new Error("held empty album prepare");
+    assert.throws(() => current.store.listAlbums(new URL("http://fixture/?q=zzqmissing")), error => error === prepareFailure);
+    prepareFailure = null;
+    assert.equal(current.db.isTransaction, false);
+    current.db.exec("CREATE TEMP VIEW music_albums AS SELECT * FROM main.music_albums");
+    const shadowed = await page(current, "zzqmissing");
+    assert.deepEqual(shadowed.executions.map(row => row.type), ["count", "guard", "page"], "temporary shadow keeps the original page execution");
+    current.db.exec("DROP VIEW temp.music_albums");
+    const customLikeError = new Error("legacy LIKE page execution");
+    current.db.function("like", (_pattern, _value, _escape) => {
+      if (step === "page") throw customLikeError;
+      return 0;
+    });
+    assert.throws(() => current.store.listAlbums(new URL("http://fixture/?q=zzqmissing")), error => error === customLikeError);
+    console.log("music-album-search: 2400 -> 0 redundant page visits, default positive and EOF bytes, WAL, preparation, shadow and custom LIKE passed");
+  } finally {
+    await current?.store.stop();
+    await former?.store.stop();
+    writer?.close();
+    temporary.cleanup();
+  }
 }
 
 function open(create, dbPath = ":memory:") {

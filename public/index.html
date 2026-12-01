@@ -97,7 +97,7 @@
         };
         document.addEventListener("DOMContentLoaded", renderStartupNotice, { once: true });
         const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(window.location.pathname);
-        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-332d700f3761";
+        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-58ea6ee10bd2";
         const preloadEntryModule = (href) => {
           const modulePreload = document.createElement("link");
           modulePreload.rel = "modulepreload";
@@ -204,11 +204,11 @@
         window.__fanhaoStylesReady = loadStyleUrls(styleUrls)
           .finally(() => document.documentElement.classList.remove("app-styles-loading"));
         if (standaloneStyleEntry) {
-          preloadEntryModule("/standalone-app.js?v=20261114-remove-tools-01");
+          preloadEntryModule("/standalone-app.js?v=20261120-photo-resume-01");
         } else if (!shortVideoEntry) {
           // The shell imports the core dynamically, so preload both module URLs.
-          preloadEntryModule("/fanhao-app.js?v=20261114-person-search-01");
-          preloadEntryModule("/app.js?v=20261114-person-search-01");
+          preloadEntryModule("/fanhao-app.js?v=20261120-favorite-search-01");
+          preloadEntryModule("/app.js?v=20261120-favorite-search-01");
         }
       })();
     </script>
@@ -358,7 +358,7 @@
       const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(pathname);
       const standaloneEntry = /^\/(?:gallery|photo|photos|photo-sets|manga|media|video|videos|movie|movies|tv|novel|novels|music|musics|songs)(?:\/|$)/.test(pathname) || /^\/western\/.+/.test(pathname);
       if (shortVideoEntry) {
-        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-332d700f3761");
+        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-58ea6ee10bd2");
         shortVideoModulePromise.catch(() => window.__fanhaoReportStartupFailure?.());
         await window.__fanhaoStylesReady;
         try {
@@ -371,7 +371,7 @@
       } else if (standaloneEntry) {
         await window.__fanhaoStylesReady;
         try {
-          await import("/standalone-app.js?v=20261114-remove-tools-01");
+          await import("/standalone-app.js?v=20261120-photo-resume-01");
         } catch {
           window.__fanhaoReportStartupFailure?.();
         } finally {
@@ -380,7 +380,7 @@
       } else {
         await window.__fanhaoStylesReady;
         try {
-          await import("/fanhao-app.js?v=20261114-person-search-01");
+          await import("/fanhao-app.js?v=20261120-favorite-search-01");
         } catch {
           window.__fanhaoReportStartupFailure?.();
         } finally {

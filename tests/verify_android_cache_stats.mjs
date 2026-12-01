@@ -564,6 +564,92 @@ try {
       assert(result.injected); assert.match(result.error, /abort|中止/iu); assert.deepEqual(result.after, result.before); assert.deepEqual(result.keysAfter, result.keysBefore);
     } finally { await testPage.close(); }
   });
+  await run("warm image previews avoid repeated touch transactions and still update stale metadata", async () => {
+    const result = await page.evaluate(async () => {
+      const blob = new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="17" height="23"><rect width="17" height="23"/></svg>'], { type: "image/svg+xml" });
+      const recent = new Date(Date.now() - 1000).toISOString(), old = new Date(Date.now() - 60000).toISOString();
+      const row = (suffix, fields = {}) => {
+        const url = `${fixture.base}/synthetic-preview-${suffix}`;
+        return { key: url, url, baseUrl: fixture.base, blob, bytes: blob.size, accessedAt: recent, updatedAt: recent, ...fields };
+      };
+      const warmRows = Array.from({ length: 48 }, (_, index) => row(index));
+      const aged = row("aged", { accessedAt: old }), renamedBase = row("rebase", { baseUrl: fixture.other });
+      const future = row("clock-rollback", { accessedAt: new Date(Date.now() + 3600000).toISOString() });
+      const missingDate = row("backfill");
+      delete missingDate.accessedAt;
+      const repairs = [renamedBase, missingDate, future];
+      const rows = [...warmRows, aged, ...repairs];
+      const seed = fixture.db.transaction("images", "readwrite"), seeded = fixture.complete(seed);
+      for (const entry of rows) seed.objectStore("images").put(entry);
+      await seeded;
+
+      const transaction = IDBDatabase.prototype.transaction, get = IDBObjectStore.prototype.get, put = IDBObjectStore.prototype.put;
+      let metrics;
+      IDBDatabase.prototype.transaction = function (name, mode, ...args) {
+        if (name === "images" && mode === "readwrite") metrics.transactions++;
+        return transaction.call(this, name, mode, ...args);
+      };
+      IDBObjectStore.prototype.get = function (...args) {
+        if (this.name === "images") metrics[this.transaction.mode === "readwrite" ? "touchReads" : "lookupReads"]++;
+        return get.apply(this, args);
+      };
+      IDBObjectStore.prototype.put = function (...args) {
+        if (this.name === "images") metrics.puts++;
+        return put.apply(this, args);
+      };
+      async function measure(task) {
+        metrics = { transactions: 0, lookupReads: 0, touchReads: 0, puts: 0 };
+        await task();
+        await fixture.complete(transaction.call(fixture.db, "images", "readonly"));
+        return { ...metrics };
+      }
+      async function render(items) {
+        const parent = document.body.appendChild(document.createElement("section"));
+        let timer;
+        try {
+          const sources = items.map(({ url }) => new Promise(resolve => {
+            const node = parent.appendChild(document.createElement("div"));
+            void image.loadPreviewImage(node, url, { cacheBaseUrl: fixture.base, cacheReadTimeoutMs: 0,
+              decorate: img => resolve(img.dataset.imageSource) });
+          }));
+          const expiry = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("preview did not mount")), 5000); });
+          if ((await Promise.race([Promise.all(sources), expiry])).some(source => source !== "cache")) throw new Error("preview did not use IndexedDB");
+        } finally {
+          clearTimeout(timer);
+          for (const img of parent.querySelectorAll("img[data-object-url]")) URL.revokeObjectURL(img.dataset.objectUrl);
+          parent.remove();
+        }
+      }
+      const stored = async ({ key }) => {
+        const entry = await fixture.request(get.call(transaction.call(fixture.db, "images").objectStore("images"), key));
+        return { baseUrl: entry.baseUrl, accessedAt: entry.accessedAt, updatedAt: entry.updatedAt, bytes: entry.bytes };
+      };
+      try {
+        const warm = await measure(async () => { await render(warmRows); await render(warmRows); });
+        const stale = await measure(() => render([aged, aged]));
+        const repair = await measure(() => render(repairs));
+        const explicit = await measure(() => api.readCachedImage(warmRows[0].key, { baseUrl: fixture.base }));
+        return { warm, stale, repair, explicit, stored: await Promise.all([aged, ...repairs].map(stored)),
+          baseUrl: fixture.base, recent, old, future: future.accessedAt, bytes: blob.size };
+      } finally {
+        IDBDatabase.prototype.transaction = transaction; IDBObjectStore.prototype.get = get; IDBObjectStore.prototype.put = put;
+        const remove = fixture.db.transaction("images", "readwrite"), removed = fixture.complete(remove);
+        for (const { key } of rows) remove.objectStore("images").delete(key);
+        await removed;
+      }
+    });
+    assert.deepEqual(result.warm, { transactions: 0, lookupReads: 96, touchReads: 0, puts: 0 });
+    assert.equal(result.stale.lookupReads, 2);
+    assert.equal(result.stale.puts, 1, "concurrent previews of one stale image only write recency once");
+    assert.deepEqual(result.repair, { transactions: 3, lookupReads: 3, touchReads: 3, puts: 3 });
+    assert.deepEqual(result.explicit, { transactions: 1, lookupReads: 1, touchReads: 1, puts: 1 });
+    for (const entry of result.stored) {
+      assert.equal(entry.baseUrl, result.baseUrl);
+      assert.equal(entry.updatedAt, result.recent);
+      assert.equal(entry.bytes, result.bytes);
+      assert.ok(entry.accessedAt > result.recent && entry.accessedAt > result.old && entry.accessedAt < result.future);
+    }
+  });
   if (caseFilter) assert(checks > 0, `no cache fixture case matched: ${caseFilter}`);
   assert.deepEqual(faults, []); assert.deepEqual(blocked, []);
   assert(requests.every(value => value === "/probe" || value === "/sandbox" || value === "/favicon.ico" || value.startsWith("/android/js/")));

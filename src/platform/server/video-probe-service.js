@@ -77,6 +77,8 @@ export function createVideoProbeService({
 
   function cacheValue(target, key, value) {
     target.delete(key);
+    // Failed probes only use the short-lived persistent cache.
+    if (value == null) return;
     target.set(key, value);
     while (target.size > Math.max(1, cacheLimit)) target.delete(target.keys().next().value);
   }
@@ -142,7 +144,7 @@ export function createVideoProbeService({
 
       const persisted = readPersistentProbe(file, stat);
       const result = persisted.hit ? persisted.value : probe(file);
-      if (!persisted.hit || fileSignature) writePersistentProbe(file, fileSignature || stat, result);
+      if (!persisted.hit || (fileSignature && result != null)) writePersistentProbe(file, fileSignature || stat, result);
       cacheValue(cache, fileCacheKey || cacheKey, result);
       cacheValue(resolvedProbeByFile, inflightKey(file), result);
       return result;
@@ -312,7 +314,7 @@ export function createVideoProbeService({
       catch (error) { if (String(error.code || "").startsWith("PROBE_")) throw error; return null; }
       if (!current() || diskSignature(after) !== diskSignature(stat)) return null;
     }
-    if ((!persisted.hit || signature) && current()) writePersistentProbe(file, signature || stat, result);
+    if ((!persisted.hit || (signature && result != null)) && current()) writePersistentProbe(file, signature || stat, result);
     if (current()) {
       cacheValue(cache, fileCacheKey || cacheKey, result);
       cacheValue(resolvedProbeByFile, fileKey, result);
@@ -606,6 +608,7 @@ export function createVideoProbeService({
     clearCache,
     playInfoForFile,
     playInfoForFileAsync,
+    verifyPlaybackSource,
     probe,
     probeAsync,
     probeCachedAsync,

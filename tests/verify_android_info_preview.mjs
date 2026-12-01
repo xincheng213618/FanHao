@@ -5,6 +5,9 @@ import { createNavigationFixtureDocument } from "./fixtures/android-gallery-navi
 import { captureAccountOwner, isAccountOwnerCurrent, setAccountOwner } from "../android-client/www/js/account-owner.js";
 import { createDetailSectionTitle } from "../android-client/www/js/detail-ui.js";
 import { formatBytes, formatNumber } from "../android-client/www/js/format.js";
+import { absoluteUrl } from "../android-client/www/js/image.js";
+import { createWorkDetailDataService } from "../android-client/www/modules/fanhao/features/works/detail-data-service.js";
+import { createWorkPageDataService } from "../android-client/www/modules/fanhao/features/works/page-data-service.js";
 
 // Entire current factory with real account revision guards and detail helpers.
 // DOM, frames and read completion are controlled; aborted reads deliberately
@@ -112,5 +115,191 @@ await run("current failures show an error and the same file can be retried", asy
   view.click(); f.reads[1].resolve({ content: "Retry succeeded" }); await flush();
   assert.equal(panel.querySelector("pre").textContent, "Retry succeeded");
 });
+
+const coverFactorySource = ["detail-cache.js", "preview-media.js"].map((file) => fs.readFileSync(
+  new URL(`../android-client/www/modules/fanhao/features/works/${file}`, import.meta.url), "utf8"
+).replace(/^import[^\n]*\n/gm, "").replace(/^export /gm, "")).join("\n");
+
+async function runCover(name, task) {
+  const document = createNavigationFixtureDocument();
+  const A = `https://cover-${++sequence}-a.fixture.invalid`, B = `https://cover-${sequence}-b.fixture.invalid`;
+  let base = A;
+  let heldCache = null;
+  const writes = [], cached = [], cacheReads = [], refreshes = [], messages = [];
+  const controller = new AbortController();
+  const isActive = () => !controller.signal.aborted;
+  isActive.signal = controller.signal;
+  const account = setAccountOwner(A, "account:fixtureA", { force: true });
+  setAccountOwner(B, "account:fixtureB", { force: true });
+  const request = (base, path, options) => {
+    const write = { base, path, options, ...deferred() };
+    writes.push(write);
+    return write.promise;
+  };
+  const context = vm.createContext({ document, absoluteUrl, formatNumber, createDetailSectionTitle, captureAccountOwner, isAccountOwnerCurrent,
+    putJson: (base, path, body) => request(base, path, { method: "PUT", body }), fetchJson: request,
+    captureCachedJsonFence: (base, scope = captureAccountOwner(base)) => ({ base, account: scope }),
+    readCachedJson: async (base, path) => {
+      cacheReads.push({ base, path });
+      return heldCache ? heldCache.promise : { payload: { person: { id: "person" } } };
+    },
+    writeCachedJson: async (base, path, payload, options) => cached.push({ base, path, payload, options }) });
+  const original = globalThis.document;
+  globalThis.document = document;
+  try {
+    const factory = vm.runInContext(`${coverFactorySource}\ncreateWorkPreviewMedia`, context)({
+      getActiveUrl: () => base, detailErrorMessage: (error) => error.message,
+      renderMessage: (message) => messages.push(message), renderWorkDetail: (id) => refreshes.push(id),
+      refreshDetail: () => refreshes.push("current route")
+    });
+    const work = { id: "work", coverId: "default", manualCoverId: "", images: [{ id: "one" }, { id: "two" }] };
+    const panel = factory.render(work, { isActive });
+    document.body.append(panel);
+    await task({ A, B, account, writes, cached, cacheReads, refreshes, messages, work, panel, isActive,
+      buttons: panel.querySelectorAll(".work-preview-cover-action"),
+      replaceWork(work) {
+        document.body.replaceChildren();
+        const panel = factory.render(work, { isActive });
+        if (panel) document.body.append(panel);
+        return { panel, work, buttons: panel?.querySelectorAll(".work-preview-cover-action") || [] };
+      },
+      holdCache() { heldCache = deferred(); return heldCache; },
+      switchSource() { base = B; }, switchAccount() { setAccountOwner(A, "account:other"); }, leave() { controller.abort(); } });
+    cases++;
+    console.log(`PASS ${name}`);
+  } finally { globalThis.document = original; }
+}
+
+const coverReceipt = { work: { id: "work", manualCoverId: "one" } };
+for (const boundary of ["source", "route", "detach", "account"]) await runCover(`${boundary} retires late work cover updates`, async f => {
+  f.buttons[0].click();
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].base, f.A);
+  if (boundary === "source") f.switchSource();
+  if (boundary === "route") f.leave();
+  if (boundary === "detach") f.panel.remove();
+  if (boundary === "account") f.switchAccount();
+  f.writes[0].resolve(coverReceipt);
+  await flush();
+  assert.deepEqual(f.cached, [], "a retired cover operation cannot write into another view or server cache");
+  assert.deepEqual(f.refreshes, []);
+  assert.deepEqual(f.messages, []);
+  assert.equal(f.work.manualCoverId, "");
+  f.buttons[1].click();
+  assert.equal(f.writes.length, 1, "a retired panel cannot start another cover change");
+});
+
+await runCover("navigation during the cover cache read prevents a late cache write or redraw", async f => {
+  const cache = f.holdCache();
+  f.buttons[0].click();
+  f.writes[0].resolve(coverReceipt);
+  await flush();
+  assert.deepEqual(f.cacheReads, [{ base: f.A, path: "/api/works/work" }]);
+  f.leave();
+  cache.resolve({ payload: { person: { id: "person" } } });
+  await flush();
+  assert.deepEqual(f.cached, []);
+  assert.deepEqual(f.refreshes, []);
+  assert.equal(f.work.manualCoverId, "");
+});
+
+await runCover("a current failed cover change can retry, and its retired failure stays silent", async f => {
+  f.buttons[0].click();
+  f.writes[0].reject(new Error("试验写入失败"));
+  await flush();
+  assert.deepEqual(f.messages, ["试验写入失败"]);
+  assert.deepEqual(f.buttons.map((button) => [button.disabled, button.textContent]), [[false, "设为封面"], [false, "设为封面"]]);
+  f.buttons[1].click();
+  assert.equal(f.writes[1].options.body.imageId, "two");
+  f.leave();
+  f.writes[1].reject(new Error("旧页面错误"));
+  await flush();
+  assert.deepEqual(f.messages, ["试验写入失败"]);
+  assert.deepEqual(f.refreshes, []);
+});
+
+await runCover("reopening a work online reads a cover saved after leaving its old view", async f => {
+  f.buttons[0].click();
+  f.leave();
+  f.writes[0].resolve(coverReceipt);
+  await flush();
+  assert.deepEqual(f.cached, []);
+
+  const detailsReads = [], shownCached = [], fresh = deferred();
+  const pageDataService = createWorkPageDataService({
+    fetchJson(base, path) { detailsReads.push({ base, path }); return fresh.promise; },
+    readCachedJson: async () => ({ payload: { work: f.work } }), writeCachedJson: async () => {}
+  });
+  const detail = createWorkDetailDataService({ getActiveUrl: () => f.A, pageDataService });
+  const reopened = detail.load(f.work.id, { onCached: (data) => shownCached.push(data.work.manualCoverId) });
+  await flush();
+  assert.deepEqual(detailsReads, [{ base: f.A, path: "/api/works/work" }]);
+  assert.deepEqual(shownCached, [""], "the existing cover remains available during offline/cache-first rendering");
+  fresh.resolve(coverReceipt);
+  const result = await reopened;
+  assert.equal(result.data.work.manualCoverId, "one");
+  assert.equal(result.unchanged, false, "the fresh cover causes the current route to redraw");
+});
+
+await runCover("current work cover updates its own cache and refreshes the current route", async f => {
+  f.buttons[0].click();
+  f.buttons[1].click();
+  assert.equal(f.writes.length, 1, "two cover controls cannot issue overlapping writes");
+  assert.equal(f.buttons[1].disabled, true);
+  assert.deepEqual(f.writes[0].options.accountScope, f.account);
+  f.writes[0].resolve(coverReceipt);
+  await flush();
+  assert.equal(f.work.manualCoverId, "one");
+  assert.deepEqual(f.refreshes, ["current route"]);
+  assert.deepEqual(f.messages, ["封面已更新。"]);
+  assert.equal(f.cached[0].base, f.A);
+  assert.equal(f.cached[0].payload.work.manualCoverId, "one");
+  assert.equal(f.cached[0].payload.person.id, "person");
+});
+
+await runCover("fresh detail replaces the cache mount while a valid cover save remains pending", async f => {
+  const fresh = deferred();
+  const pageDataService = createWorkPageDataService({
+    fetchJson: () => fresh.promise, readCachedJson: async () => ({ payload: { work: f.work } }), writeCachedJson: async () => {}
+  });
+  const detail = createWorkDetailDataService({ getActiveUrl: () => f.A, pageDataService });
+  const details = detail.load(f.work.id, { isActive: f.isActive, onCached: ({ work }) => assert.equal(work, f.work) });
+  await flush();
+  f.buttons[0].click();
+  fresh.resolve({ work: { ...f.work, title: "在线详情标题" } });
+  const result = await details;
+  assert.equal(result.unchanged, false);
+  const updated = f.replaceWork(result.data.work);
+  assert.equal(f.panel.isConnected, false);
+  const pendingControls = updated.buttons.map((button) => [button.disabled, button.textContent]);
+  updated.buttons[1].click();
+  f.buttons[1].click();
+  f.writes[0].resolve({ work: { ...coverReceipt.work, title: "早期封面回执标题" } });
+  await flush();
+  assert.equal(updated.work.manualCoverId, "one", "a same-route redraw cannot discard a successful cover receipt");
+  assert.equal(updated.work.title, "在线详情标题");
+  assert.deepEqual(pendingControls, [[true, "设置中"], [true, "设为封面"]]);
+  assert.equal(f.writes.length, 1, "both the retired and replacement controls share one pending change");
+  assert.deepEqual(f.refreshes, ["current route"]);
+  assert.equal(f.cached[0].payload.work.manualCoverId, "one");
+  assert.equal(f.cached[0].payload.work.title, "在线详情标题");
+});
+
+await runCover("a failed save restores cover controls on the same-route replacement mount", async f => {
+  f.buttons[0].click();
+  const updated = f.replaceWork({ ...f.work });
+  f.writes[0].reject(new Error("同页失败，可重试"));
+  await flush();
+  assert.deepEqual(f.messages, ["同页失败，可重试"]);
+  assert.deepEqual(updated.buttons.map((button) => [button.disabled, button.textContent]), [[false, "设为封面"], [false, "设为封面"]]);
+  updated.buttons[1].click();
+  assert.equal(f.writes[1].options.body.imageId, "two");
+  updated.panel.remove();
+  f.writes[1].resolve({ work: { id: "work", manualCoverId: "two" } });
+  await flush();
+  assert.deepEqual(f.cached, [], "a last mount detached without a replacement still retires its receipt");
+  assert.deepEqual(f.refreshes, []);
+});
+
 console.log(`Android info preview: ${cases} cases PASS`);
 if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage); else delete globalThis.localStorage;

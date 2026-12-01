@@ -19,22 +19,17 @@ let time = Date.now();
 const auth = createAuthServices({ authSecretPath: path.join(root, "auth-secret.txt"), accountsDbPath: dbPath,
   remoteWebPassword: legacyPassword, ensureDataDir() {}, readBodyText, sendJson, sendHtml, redirect, now: () => time });
 
-// Exercise the actual server helpers without importing server.js and starting real services.
-const serverSource = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
-const helperStart = serverSource.indexOf("function requireTrustedNetworkPage(");
-const helperEnd = serverSource.indexOf("async function routeApi(", helperStart);
-assert(helperStart >= 0 && helperEnd > helperStart, "locate the production admin and file mutation helpers");
-const loadGates = new Function("requestAuthState", "requestAccess", "isTrustedNetworkAccess", "isSameTrustedNetworkOrigin", "sendJson",
-  `${serverSource.slice(helperStart, helperEnd)}; return {requireLocalAdmin, requireTrustedFileMutation};`);
-const createGates = (services) => loadGates(services.requestAuthState, services.requestAccess,
-  services.isTrustedNetworkAccess, services.isSameTrustedNetworkOrigin, sendJson);
+const createGates = (services) => ({
+  requireAdministrator: services.requireAdministrator,
+  requireHostAdministrator: (req, res) => services.requireHostAdministrator(req, res, "Host desktop access required")
+});
 const gates = createGates(auth);
 let mediaReads = 0;
 const createApp = (services, fixtureGates) => createRequestHandler({ ...services, attachAccessAnalytics() {}, attachAccessLogger() {},
   routeApi(req, res, url) {
     if (url.pathname === "/api/protected") { sendJson(res, 200, { ok: true }); return true; }
-    if (url.pathname === "/api/admin/fixture" || url.pathname === "/api/delete/fixture") {
-      const gate = url.pathname.includes("/admin/") ? fixtureGates.requireLocalAdmin : fixtureGates.requireTrustedFileMutation;
+    if (["/api/admin/fixture", "/api/delete/fixture", "/api/open/fixture"].includes(url.pathname)) {
+      const gate = url.pathname.includes("/open/") ? fixtureGates.requireHostAdministrator : fixtureGates.requireAdministrator;
       if (gate(req, res)) sendJson(res, 200, { ok: true });
       return true;
     }
@@ -177,15 +172,16 @@ try {
     assert.equal(state({ remote, host, token: reader }).allowed, true);
     assert.equal(state({ remote, host, cookie: legacyCookie }).allowed, false);
   }
-  for (const gate of [gates.requireLocalAdmin, gates.requireTrustedFileMutation]) {
+  for (const gate of Object.values(gates)) {
     assert.deepEqual(gateResult(gate), { allowed: false, status: 403 }, "helper itself must reject strict anonymous LAN calls");
     assert.equal(gateResult(gate, { token: legacyToken }).allowed, false);
     assert.equal(gateResult(gate, { token: reader }).allowed, false);
     assert.equal(gateResult(gate, { token: admin }).allowed, true);
-    assert.equal(gateResult(gate, { token: admin, remote: "203.0.113.1", host: "public.example" }).allowed, false,
-      "an account admin still cannot remotely perform LAN-only administration");
     assert.equal(gateResult(gate, { token: admin, headers: { origin: "https://evil.example" } }).allowed, false);
   }
+  const externalAdmin = { token: admin, remote: "203.0.113.1", host: "public.example" };
+  assert.equal(gateResult(gates.requireAdministrator, externalAdmin).allowed, true);
+  assert.equal(gateResult(gates.requireHostAdministrator, externalAdmin).allowed, false);
   // Disabled and expired credentials must not become anonymous LAN visitors.
   assert.equal((await api(`/api/accounts/admin/users/${userId}`, { token: admin, method: "PATCH", body: { disabled: true } })).status, 200);
   assert.equal((await api("/api/protected", { token: reader })).status, 401);
@@ -217,11 +213,11 @@ try {
   assert.equal((await api("/auth/login", { body: { password: legacyPassword } })).status, 200);
   assert.equal((await api("/api/protected", { token: revoked })).status, 401, "turning compatibility back on does not revive revoked accounts");
   assert.equal(state({}).allowed, true); assert.equal(state({}).accountLoginRequired, false);
-  for (const gate of [gates.requireLocalAdmin, gates.requireTrustedFileMutation]) {
-    assert.equal(gateResult(gate).allowed, false, "guest access to the library does not grant administration");
+  for (const gate of Object.values(gates)) {
+    assert.equal(gateResult(gate).allowed, false, "a guest mutation requires a valid Origin");
     assert.equal(gateResult(gate, { token: admin }).allowed, true);
   }
-  await verifyLocalAdministrator({ admin, ordinaryUser: newUser.body.token, revokedUser: revoked, expiredUser: reader, legacyToken });
+  await verifyAuthenticatedAdministrator({ admin, ordinaryUser: newUser.body.token, revokedUser: revoked, expiredUser: reader, legacyToken });
   await verifyRetiredLegacyCookie({ legacyCookie, legacyToken, ordinaryUser: newUser.body.token, expiredUser: reader });
   await verifyAppProxyBoundary(admin, newUser.body.token, "compatibility mode");
 
@@ -249,20 +245,25 @@ try {
   fs.rmdirSync(root);
 }
 
-async function verifyLocalAdministrator({ admin, ordinaryUser, revokedUser, expiredUser, legacyToken }) {
+async function verifyAuthenticatedAdministrator({ admin, ordinaryUser, revokedUser, expiredUser, legacyToken }) {
   const localRequest = {
     remote: "127.0.0.1", host: "localhost:29998",
     headers: { origin: "http://localhost:29998", referer: "http://localhost:29998/short-videos", "sec-fetch-site": "same-origin" }
   };
   const localState = state(localRequest);
+  assert.equal(localState.allowed, true, "localhost can still browse in compatibility mode");
+  assert.equal(localState.user ?? null, null, "trusted library administration does not create an account identity");
   assert.equal(localState.localAdministrator, true);
-  assert.equal(localState.user ?? null, null, "localhost privilege does not create an account identity");
   const localIpv6 = { remote: "::1", host: "[::1]:29998", headers: { origin: "http://[::1]:29998" } };
-  assert.equal(state(localIpv6).localAdministrator, true);
+  const directLan = { remote: "192.168.1.50", host: "192.168.1.20:29998", headers: { origin: "http://192.168.1.20:29998" } };
+  const sameMachineLan = { ...directLan, remote: "192.168.1.20" };
+  const directLanIpv6 = { remote: "fd00::2", host: "[fd00::1]:29998", headers: { origin: "http://[fd00::1]:29998" } };
+  const directLanApp = { ...directLan, headers: { origin: "https://localhost", "x-fanhao-client": "android", "sec-fetch-site": "cross-site" } };
 
   const rejected = [
     ["LAN peer with a loopback Host", { ...localRequest, remote: "192.168.1.50" }],
     ["loopback peer with a LAN Host", { ...localRequest, host: "192.168.1.20:29998", headers: { origin: "http://192.168.1.20:29998" } }],
+    ["remote TCP peer claiming a LAN Host", { ...directLan, remote: "203.0.113.1" }],
     ["public reverse proxy Host", { ...localRequest, host: "public.example", headers: { origin: "http://public.example" } }],
     ["cross-origin port", { ...localRequest, headers: { origin: "http://localhost:29999" } }],
     ["cross-origin scheme", { ...localRequest, headers: { origin: "https://localhost:29998" } }],
@@ -270,7 +271,8 @@ async function verifyLocalAdministrator({ admin, ordinaryUser, revokedUser, expi
     ["missing Origin on a mutation", { ...localRequest, headers: { "sec-fetch-site": "same-origin" } }],
     ["cross-site fetch metadata", { ...localRequest, headers: { ...localRequest.headers, "sec-fetch-site": "cross-site" } }],
     ["same-site fetch metadata", { ...localRequest, headers: { ...localRequest.headers, "sec-fetch-site": "same-site" } }],
-    ["Android client marker", { ...localRequest, headers: { ...localRequest.headers, "x-fanhao-client": "android" } }],
+    ["app origin without Android client marker", { ...directLan, headers: { origin: "https://localhost" } }],
+    ["Android marker with arbitrary Origin", { ...directLan, headers: { origin: "https://foreign.example", "x-fanhao-client": "android" } }],
     ["explicit ordinary account", { ...localRequest, token: ordinaryUser }],
     ["explicit revoked account", { ...localRequest, token: revokedUser }],
     ["expired account cookie", { ...localRequest, cookie: `fanhao_web_auth=${expiredUser}` }],
@@ -278,15 +280,16 @@ async function verifyLocalAdministrator({ admin, ordinaryUser, revokedUser, expi
     ["legacy cookie while legacy authentication is configured", { ...localRequest, cookie: `fanhao_web_auth=${legacyToken}` }],
     ["malformed credential", { ...localRequest, headers: { ...localRequest.headers, authorization: "invalid" } }]
   ];
-  for (const header of ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]) {
+  for (const header of ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "via", "x-real-ip", "cf-connecting-ip"]) {
     rejected.push([header, { ...localRequest, headers: { ...localRequest.headers, [header]: "127.0.0.1" } }]);
+    rejected.push([`LAN ${header}`, { ...directLan, headers: { ...directLan.headers, [header]: "192.168.1.50" } }]);
   }
-  for (const [name, request] of rejected) {
-    assert.notEqual(state(request).localAdministrator, true, `${name} cannot acquire localhost administration`);
-  }
-  for (const gate of [gates.requireLocalAdmin, gates.requireTrustedFileMutation]) {
-    assert.equal(gateResult(gate, localRequest).allowed, true);
-    assert.equal(gateResult(gate, localIpv6).allowed, true);
+  for (const gate of Object.values(gates)) {
+    for (const request of [localRequest, localIpv6, directLan, sameMachineLan, directLanIpv6, directLanApp]) {
+      assert.equal(gateResult(gate, request).allowed, true, `direct trusted guest at ${request.host}`);
+      assert.equal(gateResult(gate, { ...request, token: admin }).allowed, true, `signed-in admin at ${request.host}`);
+      assert.equal(gateResult(gate, { ...request, token: ordinaryUser }).allowed, false, `explicit ordinary user at ${request.host}`);
+    }
     for (const [name, request] of rejected) {
       assert.deepEqual(gateResult(gate, request), { allowed: false, status: 403 }, `${name} fails the administration gate`);
     }
@@ -304,9 +307,10 @@ async function verifyLocalAdministrator({ admin, ordinaryUser, revokedUser, expi
   assert.equal(user.status, 200);
   assert.equal(user.headers.get("x-fanhao-library-admin"), "0");
   assert.equal((await api("/api/protected", { token: admin })).headers.get("x-fanhao-library-admin"), "1");
-  for (const route of ["/api/admin/fixture", "/api/delete/fixture"]) {
-    assert.equal((await api(route, { body: {} })).status, 403, "a localhost mutation requires Origin");
+  for (const route of ["/api/admin/fixture", "/api/delete/fixture", "/api/open/fixture"]) {
+    assert.equal((await api(route, { body: {} })).status, 403);
     assert.equal((await api(route, { body: {}, headers: { Origin: base, "X-FanHao-Account-Owner": "guest" } })).status, 200);
+    assert.equal((await api(route, { token: admin, body: {}, headers: { Origin: base } })).status, 200);
   }
   assert.equal((await api("/api/accounts/admin/settings")).status, 401, "user administration still requires a real admin account");
 }
@@ -320,13 +324,14 @@ async function verifyRetiredLegacyCookie({ legacyCookie, legacyToken, ordinaryUs
     const origin = `http://127.0.0.1:${listener.address().port}`;
     const headers = { Origin: origin, Referer: `${origin}/short-videos`, "Sec-Fetch-Site": "same-origin" };
     const post = (route, options = {}) => api(route, { cookie: legacyCookie, body: {}, headers, ...options }, origin);
+    const browsing = await api("/api/protected", { cookie: legacyCookie }, origin);
+    assert.equal(browsing.status, 200);
+    assert.equal(browsing.headers.get("x-fanhao-library-admin"), "1");
+    assert.equal(browsing.headers.get("x-fanhao-account-owner"), "guest");
+    assert.equal(browsing.headers.get("x-fanhao-account-role"), "guest");
     for (const route of ["/api/admin/fixture", "/api/delete/fixture"]) {
-      const accepted = await post(route);
-      assert.equal(accepted.status, 200, "the retired web cookie does not block direct local administration");
-      assert.equal(accepted.headers.get("x-fanhao-library-admin"), "1");
-      assert.equal(accepted.headers.get("x-fanhao-account-owner"), "guest");
-      assert.equal(accepted.headers.get("x-fanhao-account-role"), "guest");
-      assert.equal((await post(route, { token: legacyToken })).status, 403, "a retired bearer credential still blocks the fallback");
+      assert.equal((await post(route)).status, 200, "a retired web cookie does not block direct trusted guest administration");
+      assert.equal((await post(route, { token: legacyToken })).status, 403);
       assert.equal((await post(route, { headers: { ...headers, Authorization: "invalid" } })).status, 403);
       assert.equal((await post(route, { headers: { ...headers, "X-Forwarded-Host": "public.example" } })).status, 403);
       assert.equal((await post(route, { cookie: `fanhao_web_auth=${ordinaryUser}` })).status, 403);
@@ -364,18 +369,33 @@ async function startDelayedLegacyLogin() {
 async function verifyAppProxyBoundary(admin, reader, mode) {
   const appHeaders = { origin: "https://localhost", "x-fanhao-client": "android" };
   for (const remote of ["127.0.0.1", "192.168.1.50"]) {
-    for (const gate of [gates.requireLocalAdmin, gates.requireTrustedFileMutation]) {
-      assert.equal(gateResult(gate, { token: admin, remote, host: "public.example", headers: appHeaders }).allowed, false,
-        `${mode}: a public reverse proxy Host must not grant LAN administration through Android origin`);
+    const outside = { remote, host: "public.example", headers: appHeaders };
+    assert.equal(gateResult(gates.requireAdministrator, { ...outside, token: admin }).allowed, true);
+    assert.equal(gateResult(gates.requireAdministrator, { ...outside, token: reader }).allowed, false);
+    assert.equal(gateResult(gates.requireHostAdministrator, { ...outside, token: admin }).allowed, false);
+    for (const gate of Object.values(gates)) {
       assert.equal(gateResult(gate, { token: admin, remote, host: "192.168.1.20:29998", headers: appHeaders }).allowed, true,
         `${mode}: an authenticated admin keeps direct LAN app administration`);
     }
   }
-  const headers = { Host: "public.example", Origin: appHeaders.origin, "X-FanHao-Client": "android" };
+  const proxy = { Host: "public.example", "X-Forwarded-For": "203.0.113.1", "X-Forwarded-Host": "public.example", "X-Forwarded-Proto": "https" };
+  const headers = { ...proxy, Origin: appHeaders.origin, "X-FanHao-Client": "android" };
+  const webHeaders = { ...proxy, Origin: "https://public.example" };
+  const webLogin = await api("/api/accounts/login", { body: { username: "policy-admin", password }, headers: webHeaders });
+  assert.equal(webLogin.status, 200);
+  assert.equal(webLogin.body.user.role, "admin");
+  const cookie = webLogin.headers.get("set-cookie").split(";", 1)[0];
   for (const route of ["/api/admin/fixture", "/api/delete/fixture"]) {
-    assert.equal((await api(route, { token: admin, method: "POST", body: {}, headers })).status, 401,
-      `${mode}: real HTTP rejects public-host Android administration`);
+    const response = await api(route, { token: admin, body: {}, headers });
+    assert.equal(response.status, 200, `${mode}: public Android administration requires an admin token`);
+    assert.equal(response.headers.get("x-fanhao-library-admin"), "1");
+    assert.equal((await api(route, { token: reader, body: {}, headers })).status, 403);
+    assert.equal((await api(route, { body: {}, headers })).status, 401);
+    assert.equal((await api(route, { cookie, body: {}, headers: webHeaders })).status, 200);
+    assert.equal((await api(route, { cookie, body: {}, headers: { ...webHeaders, Origin: "https://foreign.example" } })).status, 403);
+    assert.equal((await api(route, { cookie, body: {}, headers: { ...proxy, "Sec-Fetch-Site": "cross-site" } })).status, 403);
   }
+  assert.equal((await api("/api/open/fixture", { cookie, body: {}, headers: webHeaders })).status, 403);
   const login = await api("/api/accounts/login", { body: account("strict-new-user"), headers });
   assert.equal(login.status, 200, `${mode}: public-host Android account login stays available`);
   assert.match(login.body.token, /^usr\./);

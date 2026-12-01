@@ -86,7 +86,7 @@ export function createMediaViewer() {
     retry.textContent = "重新加载";
     retry.addEventListener("click", (event) => {
       event.stopPropagation();
-      const item = viewerState?.items[viewerState.index];
+      const item = viewerState?.items.at(viewerState.index);
       if (item) loadCurrentImage(item, true);
     });
     feedback.append(status, retry);
@@ -148,7 +148,7 @@ export function createMediaViewer() {
         getPageCount: () => viewerState.items.length,
         isCurrent: () => Boolean(viewerState),
         onJump: page => {
-          const index = viewerState.items.findIndex(item => item.page === page);
+          const index = viewerState.items.indexOfPage(page);
           if (index < 0) throw new Error("没有找到这张图片。");
           dismissPageJump();
           return showImageAt(index, { keepControls: true });
@@ -191,18 +191,18 @@ export function createMediaViewer() {
 
   function createViewerState(imageUrl, title = "", options = {}) {
     const items = normalizeViewerItems(options.items);
-    const fallback = { url: imageUrl, title };
-    const list = items.length ? items : [fallback];
+    const list = items.length ? items : normalizeViewerItems([{ url: imageUrl, title }]);
     const requestedIndex = Number(options.index);
-    const matchedIndex = list.findIndex((item) => item.url === imageUrl);
     const index = Number.isFinite(requestedIndex) && requestedIndex >= 0
       ? Math.min(list.length - 1, requestedIndex)
-      : Math.max(0, matchedIndex);
+      : Math.max(0, list.indexOfUrl(imageUrl));
     return { items: list, index, sourceKey: String(options.sourceKey || ""), onImageReady: options.onImageReady };
   }
 
   function normalizeViewerItems(items = []) {
-    return Array.isArray(items)
+    if (!Array.isArray(items) && Number.isSafeInteger(items?.length) && items.length > 0
+      && typeof items.at === "function" && typeof items.indexOfPage === "function" && typeof items.indexOfUrl === "function") return items;
+    const list = Array.isArray(items)
       ? items
           .map((item) => ({
             url: typeof item === "string" ? item : item?.url,
@@ -211,6 +211,12 @@ export function createMediaViewer() {
           }))
           .filter((item) => item.url)
       : [];
+    return {
+      length: list.length,
+      at: index => list[index],
+      indexOfPage: page => list.findIndex(item => item.page === page),
+      indexOfUrl: url => list.findIndex(item => item.url === url)
+    };
   }
 
   function updateItems(items = [], options = {}) {
@@ -220,9 +226,9 @@ export function createMediaViewer() {
     const list = normalizeViewerItems(items);
     if (!list.length) return false;
 
-    const current = viewerState.items[viewerState.index] || {};
+    const current = viewerState.items.at(viewerState.index) || {};
     const requestedIndex = Number(options.index);
-    const matchedIndex = current.url ? list.findIndex((item) => item.url === current.url) : -1;
+    const matchedIndex = current.url ? list.indexOfUrl(current.url) : -1;
     const index = Number.isFinite(requestedIndex) && requestedIndex >= 0
       ? Math.min(list.length - 1, requestedIndex)
       : matchedIndex >= 0
@@ -252,7 +258,7 @@ export function createMediaViewer() {
 
   function renderCurrentImage() {
     if (!overlay || !viewerState) return;
-    const item = viewerState.items[viewerState.index];
+    const item = viewerState.items.at(viewerState.index);
     const img = overlay.querySelector(".media-viewer-stage img");
     const caption = overlay.querySelector(".media-viewer-head strong");
     const counter = overlay.querySelector(".media-viewer-count");
@@ -295,7 +301,7 @@ export function createMediaViewer() {
     img.onload = () => {
       if (isCurrent()) {
         setImageStatus("ready");
-        const current = viewerState?.items[viewerState.index];
+        const current = viewerState?.items.at(viewerState.index);
         if (current?.url === activeImageUrl) viewerState.onImageReady?.(current);
       }
     };
@@ -345,7 +351,7 @@ export function createMediaViewer() {
   function updateScrubPreview(index) {
     if (!overlay || !viewerState) return false;
     const previewIndex = clampViewerIndex(index);
-    const item = viewerState.items[previewIndex] || {};
+    const item = viewerState.items.at(previewIndex) || {};
     const caption = overlay.querySelector(".media-viewer-head strong");
     const counter = overlay.querySelector(".media-viewer-count");
     const progress = overlay.querySelector(".media-viewer-range");
@@ -522,7 +528,7 @@ export function createMediaViewer() {
   function preloadNearbyImages() {
     if (!viewerState) return;
     for (const offset of [1, -1]) {
-      const item = viewerState.items[viewerState.index + offset];
+      const item = viewerState.items.at(viewerState.index + offset);
       if (!item?.url) continue;
       const image = new Image();
       image.decoding = "async";

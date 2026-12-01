@@ -20,8 +20,9 @@ const owners = {
   "/modules/fanhao/android-module.js": "818ad6278af708a04de8e655896c2db6b760298913b6c9071c053529812c0c79",
   "/js/auto-load.js": "06cc19e44fdb59d9fdd559ff9690f7969a07ae0898a61f6cb9ea309a4375c6f4"
 };
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-dom-reuse"));
+assert.ok(process.argv.slice(2).every(value => ["--legacy-dom-reuse", "--work-title-sort-only"].includes(value)));
 const negative = process.argv.includes("--legacy-dom-reuse");
+const titleSortOnly = process.argv.includes("--work-title-sort-only");
 const frozen = {}, candidate = {};
 for (const [url, hash] of Object.entries(owners)) {
   const relative = `android-client/www${url}`;
@@ -56,6 +57,11 @@ function instrument(source, url) {
     const returned = "  return {\n    renderAllWorks,";
     assert.equal(source.split(returned).length, 2);
     source = source.replace(returned, "  return window.__worksAudit.api = {\n    renderAllWorks,");
+    const equality = "  function sameWorkData(left, right) {";
+    source = source.replace(equality, `${equality}
+    if (Array.isArray(left?.works) && Array.isArray(right?.works) && left.works.length !== right.works.length) {
+      window.__worksAudit.growingPrefixComparisons++;
+    }`);
   }
   if (url === "/modules/fanhao/features/works/cards.js") {
     const map = "  const cardWorks = new WeakMap();", create = "  function createWorkCard(work, options = {}) {";
@@ -63,12 +69,30 @@ function instrument(source, url) {
     source = source.replace(map, `${map}\n  window.__worksAudit.cardWorks = cardWorks;`)
       .replace(create, `${create}\n    window.__worksAudit.createdCards++;`);
   }
+  if (url === "/js/work-filtering.js") {
+    const marker = "  function visibleWorks(works, options = {}) {";
+    assert.equal(source.split(marker).length, 2);
+    source = source.replace(marker, `${marker}
+    const audit = window.__worksAudit;
+    if (!audit.titleSortSamples) return measuredVisibleWorks(works, options);
+    const sample = { rows: works.length, numericLocaleCalls: 0, collatorCreates: 0, elapsedMs: 0 };
+    audit.activeTitleSort = sample;
+    const start = performance.now();
+    try { return measuredVisibleWorks(works, options); }
+    finally {
+      sample.elapsedMs = performance.now() - start;
+      audit.titleSortSamples.push(sample);
+      audit.activeTitleSort = null;
+    }
+  }
+  function measuredVisibleWorks(works, options = {}) {`);
+  }
   return source;
 }
 function startupScript() {
   localStorage.setItem("fanhao.serverUrl", location.origin);
   localStorage.setItem("fanhao.android.lastView", JSON.stringify({ view: "works", params: {} }));
-  window.__worksAudit = { createdCards: 0, createElementCalls: 0, context: null, api: null, cardWorks: null };
+  window.__worksAudit = { createdCards: 0, createElementCalls: 0, growingPrefixComparisons: 0, context: null, api: null, cardWorks: null };
   const create = document.createElement;
   document.createElement = function (...args) { __worksAudit.createElementCalls++; return create.apply(this, args); };
   const nativeFetch = window.fetch.bind(window);
@@ -141,7 +165,7 @@ async function surface(code) {
       const target = path.resolve(www, `.${relative}`);
       assert.ok(target.startsWith(`${www}${path.sep}`), "all static files stay in the Android source root");
       let body = code[relative] ?? fs.readFileSync(target);
-      if (code[relative]) body = instrument(body, relative);
+      if (code[relative] || relative === "/js/work-filtering.js") body = instrument(body.toString(), relative);
       if (relative === "/index.html") body = body.toString().replace("<head>", `<head><script>(${startupScript.toString()})()</script>`);
       return send(body, relative.endsWith(".js") ? "text/javascript" : relative.endsWith(".css") ? "text/css" : relative.endsWith(".html") ? "text/html" : relative.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream");
     } catch (error) { failures.push(`${req.url}: ${error.message}`); send(error.message, "text/plain", 500); }
@@ -181,6 +205,7 @@ async function snapshot(page) {
     summary: document.querySelector("#viewContent .work-control-summary")?.textContent || "", more: document.querySelector("#viewContent .load-more button")?.textContent || "" }));
 }
 async function more(fixture, count) {
+  await fixture.page.bringToFront();
   await fixture.page.locator("#viewContent .load-more button").click(); await ready(fixture.page, count);
 }
 function hold(fixture, match, error = "") {
@@ -382,6 +407,67 @@ async function verifyCoverDetails(surface) {
     assert.deepEqual(layout, { stacked: true, insideFrame: true, visible: true }, "cover indicators stay visible on a narrow person grid");
   } finally { await f.context.close(); }
 }
+async function verifyWorkDetailCast(surface) {
+  const f = await surface.open(1);
+  try {
+    const count = 8000;
+    const result = await f.page.evaluate(async count => {
+      const { createDetailViews } = await import("/modules/fanhao/detail-views.js");
+      const measurements = { visits: 0, profiles: 0 };
+      const person = (id, displayName, aliases = []) => {
+        const actorProfile = { displayName, aliases };
+        return { id, name: displayName, get actorProfile() { measurements.profiles++; return actorProfile; } };
+      };
+      const rows = Array.from({ length: count }, (_, index) => person(`person-${index}`, `合成人物 ${index}`));
+      rows[0] = person("partial-first", "第一位部分匹配", ["Exact Alias Extra", "Shared Core Long"]);
+      rows[1] = person("partial-second", "第二位部分匹配", ["Shared Core Longer"]);
+      rows[count - 3] = person("exact-first", "第一位精确匹配", ["Exact Alias / Separate Alias"]);
+      rows[count - 2] = person("exact-second", "第二位精确匹配", ["Exact Alias"]);
+      rows[count - 1] = person("primary", "原关联演员");
+      const people = new Proxy(rows, {
+        get(target, key, receiver) {
+          if (typeof key === "string" && Number.isInteger(Number(key))) measurements.visits++;
+          return Reflect.get(target, key, receiver);
+        }
+      });
+      const creditNames = ["Exact Alias", "Exact.Alias", "Shared Core", "Separate Alias",
+        ...Array.from({ length: 17 }, (_, index) => `未收录演员 ${index}`)];
+      const work = { id: "fixture-cast", title: "合成作品", personId: "primary", videos: [], images: [], infos: [], infoMetadata: { actors: creditNames } };
+      const viewContent = document.body.appendChild(document.createElement("section"));
+      const routes = [];
+      const detail = createDetailViews({
+        els: { viewContent, viewKicker: {}, viewTitle: {}, viewMeta: {} },
+        getActiveUrl: () => location.origin, getLibrary: () => ({ people }), setActiveBottom() {},
+        workDetailDataService: { async load() { return { data: { work } }; } },
+        renderMessage(message) { throw new Error(message); },
+        showView(view, params) { routes.push([view, params]); }
+      });
+      const snapshot = async () => {
+        routes.length = 0;
+        await detail.renderWorkDetail(work.id);
+        const cards = [...viewContent.querySelectorAll(".work-actor-card")];
+        for (const card of cards) card.click();
+        return { labels: cards.map(card => card.querySelector("strong").textContent), routes: [...routes] };
+      };
+      const cast = await snapshot();
+      const budget = { ...measurements };
+      rows[count - 3] = person("changed", "改名演员");
+      work.infoMetadata = { fields: [{ label: "演员", value: "Exact Alias" }] };
+      const changed = await snapshot();
+      viewContent.remove();
+      return { cast, changed, budget };
+    }, count);
+    const missing = Array.from({ length: 7 }, (_, index) => `未收录演员 ${index}`);
+    const detailRoute = personId => ["personDetail", { personId, scope: "main" }];
+    assert.deepEqual(result.cast.labels, ["第一位精确匹配", "第一位部分匹配", "第一位精确匹配", ...missing]);
+    assert.deepEqual(result.cast.routes, [detailRoute("exact-first"), detailRoute("partial-first"), detailRoute("exact-first"),
+      ...missing.map(query => ["search", { query }])]);
+    assert.deepEqual(result.changed, { labels: ["第二位精确匹配", "原关联演员"], routes: [detailRoute("exact-second"), detailRoute("primary")] });
+    assert.ok(result.budget.profiles <= count + 20, `one alias normalization per library actor, got ${result.budget.profiles} profile reads`);
+    assert.ok(result.budget.visits <= count * 10, `lookup stops at the visible cast, got ${result.budget.visits} person visits`);
+  } finally { await f.context.close(); }
+}
+
 async function verifyRetirement(surface) {
   const f = await surface.open(144);
   try {
@@ -622,6 +708,80 @@ async function verifyStudioSearch(current) {
   }
 }
 
+async function verifyFilterModel(page) {
+  const result = await page.evaluate(async () => {
+    const { createWorkListState } = await import("/js/work-filtering.js");
+    const state = createWorkListState({ persist: false });
+    const reads = [];
+    const row = new Proxy({ playableCount: 1, favorite: true }, {
+      get(target, key) { reads.push(key); return Reflect.get(target, key); }
+    });
+    const facets = Object.fromEntries(state.getFilterOptions().map(({ value }) => [value, 0]));
+    facets.playable = null;
+    const complete = state.getFilterOptions([row], facets);
+    const completeReads = reads.splice(0);
+    delete facets.favorite;
+    const partial = state.getFilterOptions([row], Object.assign(Object.create({ favorite: 99 }), facets));
+    const filtered = state.visibleWorks([
+      { id: "playable", playableCount: 1 }, { id: "both", playableCount: 1, favorite: true }, { id: "favorite", favorite: true }
+    ], { filterMode: ["playable", " playable ", "favorite", "unknown", "all"] });
+    return { allZero: complete.every(({ count }) => count === 0), completeReads, partialReads: reads,
+      localFavorite: partial.find(({ value }) => value === "favorite")?.count, filtered: filtered.map(row => row.id) };
+  });
+  assert.deepEqual(result, { allZero: true, completeReads: [], partialReads: ["favorite"], localFavorite: 1, filtered: ["both"] },
+    "authoritative facet values bypass local predicates, missing keys still count, and compound filtering honors normalized options");
+}
+
+async function verifyWorkTitleSort(surface) {
+  const count = 1200;
+  const f = await surface.open(count, works => {
+    const prefixes = ["Épisode", "作品", "File", "Ｆｉｌｅ", "file", "編號"];
+    works.forEach((work, index) => {
+      work.modifiedAt = "2026-10-01";
+      work.title = index % 13 === 0 ? "" : `${prefixes[index % prefixes.length]} ${(index * 239) % 197}`;
+    });
+  });
+  try {
+    const { page } = f;
+    const cpuRate = 4;
+    const cdp = await f.context.newCDPSession(page);
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpuRate });
+    await page.evaluate(count => {
+      const audit = __worksAudit;
+      audit.context.increaseWorksLimit(count - audit.context.getWorksLimit());
+      audit.titleSortSamples = [];
+      const compare = String.prototype.localeCompare;
+      String.prototype.localeCompare = function (other, locale, options) {
+        if (audit.activeTitleSort && options?.numeric && options.sensitivity === "base") audit.activeTitleSort.numericLocaleCalls++;
+        return compare.call(this, other, locale, options);
+      };
+      Intl.Collator = new Proxy(Intl.Collator, {
+        construct(Collator, args, target) {
+          if (audit.activeTitleSort && args[1]?.numeric) audit.activeTitleSort.collatorCreates++;
+          return Reflect.construct(Collator, args, target);
+        }
+      });
+    }, count);
+    await page.locator('#moduleChrome button[aria-label^="排序"]').click();
+    await page.getByRole("button", { name: "标题", exact: true }).click();
+    await ready(page, count);
+    const sourceOrder = f.works.toSorted((a, b) => a.title.localeCompare(b.title))
+      .map(({ id, title, directoryName }) => ({ id, title, directoryName }));
+    const expected = await page.evaluate(rows => rows.toSorted((a, b) =>
+      (a.title || a.directoryName).localeCompare(b.title || b.directoryName, undefined, { numeric: true, sensitivity: "base" }))
+      .map(row => row.id), sourceOrder);
+    const found = await page.locator("#viewContent .work-card").evaluateAll(rows => rows.map(row => row.dataset.workDetailId));
+    assert.deepEqual(found, expected, "local numeric, mixed-script and stable tie order must match localeCompare");
+    const samples = await page.evaluate(count => __worksAudit.titleSortSamples.filter(sample => sample.rows === count), count);
+    console.log(JSON.stringify({ workTitleSortRows: count, cpuRate, samples }));
+    assert(samples.length > 0, "measure the work sort reached by the real Android sort sheet");
+    assert(samples.every(sample => sample.numericLocaleCalls === 0 && sample.collatorCreates <= 1),
+      "numeric work ordering must reuse a collator across comparisons");
+    assert.equal(f.requests.filter(record => record.path === "/api/works" && record.query.sort === "title").length, 1);
+    assert.deepEqual(failures, []);
+  } finally { await f.context.close(); }
+}
+
 function compare(actual, expected, label) {
   function mismatch(a, b, at = "state") {
     if (isDeepStrictEqual(a, b)) return "";
@@ -633,20 +793,23 @@ function compare(actual, expected, label) {
   assert.ok(isDeepStrictEqual(actual, expected), `${label}: ${mismatch(actual, expected)}`); comparisons++;
 }
 
-try {
-  browser = await chromium.launch({ executablePath, headless: true });
+async function verifyWorkLists() {
   const before = await surface(frozen), current = await surface(candidate);
+  if (!negative) await verifyWorkTitleSort(current);
   await verifyCoverDetails(current);
+  await verifyWorkDetailCast(current);
   await verifyStudioSearch(current);
   const old = await before.open(), next = await current.open();
   try {
     assert.deepEqual(failures, [], "actual entry has no unexpected API or browser errors");
+    await verifyFilterModel(next.page);
     compare(await snapshot(next.page), await snapshot(old.page), "actual entry initial complete DTO/DOM/header/facets");
     for (let page = 2; page <= 20; page++) {
       await more(old, page * 48); await more(next, page * 48);
       compare(await snapshot(next.page), await snapshot(old.page), `actual entry page ${page}`);
     }
     const measured = async fixture => ({ ...(await fixture.page.evaluate(() => ({ createdCards: __worksAudit.createdCards, createElementCalls: __worksAudit.createElementCalls,
+      growingPrefixComparisons: __worksAudit.growingPrefixComparisons,
       folderButtons: document.querySelectorAll("#viewContent .work-card-folder-button").length }))),
       api: fixture.requests.filter(record => record.path === "/api/works").map(({ query, rows }) => ({ query, rows })), covers: fixture.covers.length });
     const scale = { before: await measured(old), current: await measured(next) };
@@ -668,10 +831,16 @@ try {
     assert.ok(Math.abs(native.anchorTop - native.baseline.anchorTop) <= 2, "the same visible work keeps its viewport position");
     console.log(JSON.stringify({ comparisons, negativeControl: negative, scale, native }));
     assert.equal(scale.current.createdCards, 960, "twenty prefix pages create each actual card once");
+    assert.equal(scale.current.growingPrefixComparisons, 0, "larger prefixes skip serialization of both response envelopes");
     assert.equal(scale.current.folderButtons, 960, "each visible local card has exactly one folder action");
     assert.ok(scale.current.createElementCalls - scale.current.folderButtons <= 16000, "other DOM creation remains bounded by new cards and small controls");
     assert.equal(native.retainedCard, true); assert.equal(native.retainedImage, true); assert.equal(native.retainedMore, true); assert.equal(native.reboundWork, true);
   } finally { await old.context.close(); await next.context.close(); }
+}
+try {
+  browser = await chromium.launch({ executablePath, headless: true });
+  if (titleSortOnly) await verifyWorkTitleSort(await surface(candidate));
+  else await verifyWorkLists();
 } finally {
   await browser?.close();
   for (const item of surfaces) await item.close();

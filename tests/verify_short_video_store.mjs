@@ -192,15 +192,247 @@ if (process.argv.includes("--related-only")) {
   await verifyRelatedCandidates();
   process.exit(0);
 }
+if (process.argv.includes("--recommendation-only")) {
+  await verifyRecommendationDislikeSelection();
+  process.exit(0);
+}
 await verifyNavigationListOrder();
 if (process.argv.includes("--navigation-only")) {
   console.log("short-video-store: navigation-only ok");
   process.exit(0);
 }
 await verifySuggestionQueryBudget();
+verifyShortSuggestionCache();
+await verifyShortQueryEmptyPage();
 await verifyFallbackCountQueries();
+await verifyRecommendationDislikeSelection();
+await verifyFollowingAuthorSeeks();
 await verifyAuthorMentionCounts();
 await verifyRelatedCandidates();
+
+async function verifyRecommendationDislikeSelection() {
+  const nativePrepare = DatabaseSync.prototype.prepare;
+  let database, tracing = false, stamp = 0;
+  const selectedQueries = [];
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    database = this;
+    const statement = nativePrepare.call(this, sql, ...args);
+    if (!tracing || sql.startsWith("EXPLAIN") || !sql.includes("AS recommendation_group_score")) return statement;
+    return { all: (...input) => {
+      const covering = sql.includes("INDEXED BY idx_short_videos_recommendation_covering");
+      const plan = nativePrepare.call(this, `EXPLAIN QUERY PLAN ${sql}`).all(...input);
+      const videoScan = plan.find(row => /^SEARCH v USING/u.test(row.detail))?.detail || "";
+      if (covering) {
+        assert.match(videoScan, /USING COVERING INDEX idx_short_videos_recommendation_covering/u);
+        const table = nativePrepare.call(this, "SELECT rootpage FROM sqlite_schema WHERE name='short_videos'").get();
+        const operations = nativePrepare.call(this, `EXPLAIN ${sql}`).all(...input);
+        const tableCursor = operations.find(row => row.opcode === "OpenRead" && row.p2 === table.rootpage)?.p1;
+        assert(!operations.some(row => row.opcode === "Column" && row.p1 === tableCursor),
+          "ranking must avoid reading wide video table rows");
+      } else {
+        assert.doesNotMatch(videoScan, /idx_short_videos_recommendation_covering/u, "the partial index must leave legacy SQL plans alone");
+      }
+      const kind = covering ? (sql.includes("ROW_NUMBER()") ? "covering" : "coveringGroup")
+        : sql.includes("v.id NOT IN") ? "set" : "join";
+      selectedQueries.push({ kind, videoScan });
+      return statement.all(...input);
+    } };
+  };
+  const store = createShortVideoStore({ dbPath: ":memory:", roots: [], skipStartupMaintenance: true, coverGenerateLimit: 0,
+    coverDbPath: path.join(os.tmpdir(), "fanhao-recommendation-unopened-" + process.pid + ".sqlite") });
+  try {
+    store.prepareSchema();
+    database.exec(`
+      INSERT INTO short_videos(id,owner_user_id,author_sec_uid,author_name,visibility,published_at,create_time,source_path) VALUES
+        ('tie-a-123456789','tied','tie','Tied','local_only','2026-09-03',100,''),
+        ('tie-b-123456789','tied','tie','Tied','local_only','2026-09-04',100,''),
+        ('active-1','active','sec-active','Active','local_only','2026-09-03',110,''),
+        ('inactive-1','inactive','sec-inactive','Inactive','local_only','2026-09-03',90,''),
+        ('other-1','other','sec-other','Other','local_only','2026-09-03',120,''),
+        ('hidden-1','hidden','sec-hidden','Hidden','download_pending','2026-09-03',120,''),
+        (NULL,'tied','tie','Tied','local_only','2026-09-05',100,''),
+        (NULL,'only-null','sec-null','No ID','local_only','2026-09-05',100,'');
+    `);
+    const request = async (params = {}, former = false) => {
+      const url = new URL("http://fixture.invalid/api/short-videos");
+      url.search = new URLSearchParams({ source: "recommended", stats: "0", facets: "0", users: "0", limit: "30", ...params });
+      let response;
+      if (former) database.exec("BEGIN");
+      tracing = true;
+      try {
+        assert.equal(await routeShortVideoApi({ method: "GET" }, {}, url, {
+          shortVideoStore: store, sendJson(_res, status, data) { response = { status, data }; }
+        }), true);
+      } finally {
+        tracing = false;
+        if (former) database.exec("COMMIT");
+      }
+      assert.equal(response.status, 200, JSON.stringify(response.data));
+      return response.data;
+    };
+    const invalidate = () => database.prepare("INSERT OR REPLACE INTO short_video_meta(key,value) VALUES('scanned_at',?)").run(String(++stamp));
+    async function compare(params = {}, optimized = "coveringGroup", legacyIndex = "") {
+      invalidate();
+      const former = await request(params, true);
+      invalidate();
+      const current = await request(params);
+      assert.deepEqual(current, former, "public recommendation payload and ordered IDs retain old SQL semantics");
+      const scans = selectedQueries.splice(0);
+      assert.deepEqual(scans.map(query => query.kind), ["join", optimized]);
+      if (legacyIndex) assert(scans[0].videoScan.includes(legacyIndex), `expected the legacy fixture to use ${legacyIndex}`);
+      return current;
+    }
+    const distribution = await compare({}, "covering", "idx_short_videos_distribution");
+    assert.equal(distribution.total, 4, "tied scores still choose one representative per author");
+    assert(distribution.videos.some(video => video.id === "tie-a-123456789"));
+    database.exec("DELETE FROM short_videos WHERE id IS NULL");
+    const grouped = await compare({}, "coveringGroup", "idx_short_videos_distribution");
+    assert.deepEqual(grouped, distribution, "nullable-ID fallback and proven grouped scan retain the same tied winner");
+    const coveringIndex = database.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name='idx_short_videos_recommendation_covering'").get().sql;
+    const reorderedCoveringIndex = coveringIndex.replace(
+      "visibility, media_type, actual_pixels, digg_count, id,", "visibility, id, media_type, actual_pixels, digg_count,"
+    );
+    assert.notEqual(reorderedCoveringIndex, coveringIndex);
+    database.exec(`DROP INDEX idx_short_videos_recommendation_covering; ${reorderedCoveringIndex}`);
+    await compare({}, "covering", "idx_short_videos_distribution");
+    database.exec(`DROP INDEX idx_short_videos_recommendation_covering; ${coveringIndex}`);
+    database.exec(`
+      INSERT INTO short_video_user_actions(local_user_id,video_id,action_type,active) VALUES
+        ('local:self','active-1','dislike',2), ('local:self','inactive-1','dislike',0),
+        ('other-account','other-1','dislike',1), ('local:self','other-1','like',1);
+    `);
+    const sparse = await compare();
+    const ids = sparse.videos.map(video => video.id);
+    assert(!ids.includes("active-1") && !ids.includes("hidden-1"));
+    assert(ids.includes("inactive-1") && ids.includes("other-1"));
+    assert.equal(ids.filter(id => id.startsWith("tie-")).length, 1);
+    assert.deepEqual(await request(), sparse);
+    assert.equal(selectedQueries.length, 0, "the repeated page retains its existing cached rank");
+    store.setUserAction("inactive-1", "dislike", { active: true });
+    const disliked = await request();
+    assert(!disliked.videos.some(video => video.id === "inactive-1"), "a local dislike invalidates a cached ranking");
+    assert.deepEqual(selectedQueries.splice(0).map(query => query.kind), ["coveringGroup"]);
+    store.setUserAction("inactive-1", "dislike", { active: false });
+    const restored = await request();
+    assert.deepEqual(restored.videos.map(video => video.id), ids, "clearing a dislike restores the video to its original rank");
+    assert.deepEqual(selectedQueries.splice(0).map(query => query.kind), ["coveringGroup"]);
+    assert.deepEqual((await compare({ limit: "1", offset: "1" })).videos.map(video => video.id), ids.slice(1, 2));
+    assert.equal((await compare({ author: "sec-inactive" }, "join")).total, 1, "author queries keep their indexed join");
+
+    database.exec("DROP INDEX idx_short_videos_distribution; DROP INDEX idx_short_videos_summary;");
+    const size = await compare({}, "covering", "idx_short_videos_size");
+    assert(size.videos.some(video => video.id === "tie-b-123456789"), "the descending legacy traversal must retain its different tied winner");
+
+    database.exec(`
+      WITH RECURSIVE source(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM source WHERE x<8193)
+      INSERT INTO short_video_user_actions(local_user_id,video_id,action_type,active)
+      SELECT 'local:self', 'synthetic-orphan-'||x, 'dislike',1 FROM source;
+    `);
+    await compare({}, "join");
+    database.exec("DELETE FROM short_video_user_actions WHERE video_id LIKE 'synthetic-orphan-%'");
+    database.exec("CREATE TEMP TABLE short_video_user_actions AS SELECT * FROM main.short_video_user_actions");
+    await compare({}, "join");
+    database.exec("DROP TABLE temp.short_video_user_actions; DELETE FROM short_videos;");
+    assert.equal((await compare({}, "covering")).total, 0);
+    database.exec("DROP INDEX idx_short_videos_recommendation_covering");
+    await compare({}, "set", "idx_short_videos_size");
+    assert.equal(database.isTransaction, false);
+    console.log("short-video recommendation: grouped covering scan parity, tied/fallback paths, public dislike invalidation and cache reuse");
+  } finally {
+    DatabaseSync.prototype.prepare = nativePrepare;
+    store.close();
+  }
+}
+
+async function verifyFollowingAuthorSeeks() {
+  const nativePrepare = DatabaseSync.prototype.prepare;
+  let database, tracing = false, stamp = 0;
+  const statements = [];
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    database = this;
+    const statement = nativePrepare.call(this, sql, ...args);
+    if (!tracing || sql.startsWith("EXPLAIN") || !sql.includes("WITH followed AS")) return statement;
+    return { all(...input) {
+      statements.push(!sql.includes("local_video_stats"));
+      return statement.all(...input);
+    } };
+  };
+  const store = createShortVideoStore({ dbPath: ":memory:", roots: [], skipStartupMaintenance: true,
+    coverDbPath: path.join(os.tmpdir(), "fanhao-following-facet-unopened-" + process.pid + ".sqlite") });
+  try {
+    store.prepareSchema();
+    database.exec(`
+      WITH RECURSIVE fixture(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM fixture WHERE x<1200)
+      INSERT INTO short_video_users(id,sec_uid,nickname,account_status)
+      SELECT 'owner-'||x, 'sec-'||x, CASE WHEN x<4 THEN 'Tied' ELSE 'Fixture '||x END,
+        CASE WHEN x=4 THEN 'banned' ELSE 'active' END FROM fixture;
+      INSERT INTO short_videos(id,owner_user_id,aweme_id,visibility,is_liked,source_path) VALUES
+        ('video-a','owner-1','duplicate','local_only',1,''),
+        ('video-b','owner-1','duplicate','local_only',1,''),
+        ('video-c','owner-1','','local_only',1,''),
+        ('video-d','owner-1','','download_pending',1,''),
+        ('video-e','owner-1','','local_only',0,''),
+        ('video-f','owner-5','','local_only',1,'');
+    `);
+    const request = async (params = {}, former = false) => {
+      const url = new URL("http://fixture.invalid/api/short-videos/authors");
+      url.search = new URLSearchParams({ scope: "following", limit: "3", ...params });
+      let result;
+      if (former) database.exec("BEGIN");
+      tracing = true;
+      try {
+        assert.equal(await routeShortVideoApi({ method: "GET" }, {}, url, {
+          shortVideoStore: store, sendJson(_res, status, data) { result = { status, data }; }
+        }), true);
+      } finally {
+        tracing = false;
+        if (former) database.exec("COMMIT");
+      }
+      assert.equal(result.status, 200, JSON.stringify(result.data));
+      return result.data;
+    };
+    const invalidate = () => database.prepare("INSERT OR REPLACE INTO short_video_meta(key,value) VALUES('scanned_at',?)").run(String(++stamp));
+    async function compare(params = {}, optimized = true) {
+      invalidate();
+      const before = await request(params, true);
+      invalidate();
+      const after = await request(params);
+      assert.deepEqual(after, before, "following list response, including stable ties, retains its grouped-query semantics");
+      assert.deepEqual(statements.splice(0), [false, optimized]);
+      assert.deepEqual(await request(params), after);
+      assert.deepEqual(statements.splice(0), [], "warm requests still reuse the same author facet");
+      return after;
+    }
+    assert.equal((await compare({}, false)).total, 0);
+    const insert = database.prepare(`
+      INSERT INTO short_video_follows(local_user_id,target_user_id,active,followed_at)
+      SELECT 'local:self',id,1,'2026-09-01' FROM short_video_users WHERE id=?
+    `);
+    for (const id of [1, 2, 3, 4, 5]) insert.run("owner-" + id);
+    const sparse = await compare({ sort: "liked" }, false);
+    assert.deepEqual(sparse.authors.map(author => [author.id, author.count, author.likedCount]),
+      [["owner-1", 4, 2], ["owner-5", 1, 1], ["owner-4", 0, 0]]);
+    assert.equal(sparse.unlikedTotal, 3);
+    assert.equal(sparse.bannedTotal, 1);
+    assert.equal((await compare({ filter: "banned", q: "Fixture", offset: "0" }, false)).total, 1);
+    for (let id = 6; id <= 1200; id++) insert.run("owner-" + id);
+    assert.equal((await compare({ sort: "count", offset: "84" })).scopeTotal, 1200);
+
+    database.exec(`
+      CREATE TEMP TABLE short_video_follows AS SELECT * FROM main.short_video_follows;
+      INSERT INTO temp.short_video_follows SELECT * FROM main.short_video_follows WHERE target_user_id='owner-1';
+    `);
+    const duplicate = await compare({ sort: "count" }, false);
+    assert.equal(duplicate.scopeTotal, 1201);
+    assert.equal(duplicate.authors[0]?.count, 8, "noncanonical duplicate follows must retain the old multiplied count");
+    assert.equal(duplicate.authors[0]?.likedCount, 2, "liked IDs remain deduplicated even when the grouped join multiplies rows");
+    assert.equal(database.isTransaction, false);
+    console.log("short-video following authors: public parity, warm reuse, deduplication and legacy duplicate fallback passed");
+  } finally {
+    DatabaseSync.prototype.prepare = nativePrepare;
+    store.close();
+  }
+}
 
 async function verifyRelatedCandidates() {
   const moduleUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
@@ -209,6 +441,11 @@ async function verifyRelatedCandidates() {
   const oldSource = shortVideoStoreSource.replace(optimized, "")
     .replace(/from "(\.\.?\/[^"\n]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, moduleUrl).href));
   const { createShortVideoStore: previous } = await import("data:text/javascript;base64," + Buffer.from(oldSource).toString("base64"));
+  const engagementSlot = "boundedRelatedEngagementCandidates(database, current.id, fallbackLimit, candidateColumns) ?? ";
+  assert.equal(shortVideoStoreSource.split(engagementSlot).length, 2);
+  const previousEngagementSource = shortVideoStoreSource.replace(engagementSlot, "")
+    .replace(/from "(\.\.?\/[^"\n]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, moduleUrl).href));
+  const { createShortVideoStore: previousEngagement } = await import("data:text/javascript;base64," + Buffer.from(previousEngagementSource).toString("base64"));
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-short-related-"));
   const dbPath = path.join(directory, "catalog.sqlite");
   const options = { dbPath, coverDbPath: path.join(directory, "unopened.sqlite"), roots: [], skipStartupMaintenance: true };
@@ -224,6 +461,30 @@ async function verifyRelatedCandidates() {
     const prepare = owner.db.prepare.bind(owner.db);
     owner.db.prepare = sql => {
       const statement = prepare(sql);
+      const engagement = sql.includes("WITH best AS MATERIALIZED") ? "datePrefix"
+        : sql.includes("WHERE (digg_count, comment_count) = (") ? "tieProbe"
+        : sql.includes("FROM short_video_stats s INDEXED BY idx_short_video_stats_engagement") ? "originalEngagement" : null;
+      const work = owner.work?.engagement;
+      if (engagement && work) {
+        const method = engagement === "tieProbe" ? "get" : "all";
+        return { [method](...args) {
+          work.operations.push(engagement);
+          if (work.failure === engagement) throw new Error("synthetic engagement read failed");
+          if (engagement === "datePrefix") work.beforePrefix?.();
+          const plan = text => prepare("EXPLAIN QUERY PLAN " + text).all(...args).map(row => row.detail);
+          work.plans.set(engagement, plan(sql));
+          if (!work.visits || engagement === "tieProbe") return statement[method](...args);
+          owner.db.function("fixture_related_visit", column => {
+            work.visits.set(engagement, (work.visits.get(engagement) || 0) + 1);
+            return column;
+          });
+          const instrumented = engagement === "datePrefix"
+            ? sql.replace("ORDER BY v.published_at DESC LIMIT ?", "WHERE fixture_related_visit(v.published_at) IS v.published_at ORDER BY v.published_at DESC LIMIT ?")
+            : sql.replace("WHERE v.visibility =", "WHERE fixture_related_visit(s.video_id) IS s.video_id AND v.visibility =");
+          assert.deepEqual(plan(instrumented), work.plans.get(engagement), "candidate counters preserve the native scan plan");
+          return prepare(instrumented).all(...args);
+        } };
+      }
       const kind = sql.includes("WITH tag_ids AS MATERIALIZED") ? "indexed"
         : sql.includes("FROM short_videos v") && sql.includes("v.tags_text LIKE") ? "original" : null;
       if (!kind || !owner.work) return statement;
@@ -329,6 +590,72 @@ async function verifyRelatedCandidates() {
     for (const owner of [before, after]) await assert.rejects(route(owner, "v-131", 24, { operations: [], failure: "original" }),
       { name: "Error", message: "synthetic related read failed" });
     console.log(JSON.stringify({ check: "short-video-related-candidates", videos: 70000, coldMedianMs: cold.map(median), warmMedianMs: warm }));
+
+    const oldEngagement = open(previousEngagement);
+    const measureEngagement = async (owner, id, limit, extra = {}) => {
+      const engagement = { operations: [], plans: new Map(), visits: new Map(), ...extra };
+      const response = await route(owner, id, limit, { operations: [], engagement });
+      assert.equal(owner.db.isTransaction, false, "the related read releases its own snapshot");
+      return { response, ...engagement };
+    };
+    const sameEngagement = async (id, limit, operations, extra = {}) => {
+      const next = await measureEngagement(after, id, limit, extra);
+      const former = await measureEngagement(oldEngagement, id, limit);
+      assert.equal(JSON.stringify(next.response), JSON.stringify(former.response), "original engagement response bytes");
+      assert.equal(next.response.status, 200);
+      assert.equal(next.response.data.total, limit);
+      assert.deepEqual(next.operations, operations);
+      assert.deepEqual(former.operations, ["originalEngagement"]);
+      return { next, former };
+    };
+    writer.exec(`INSERT INTO short_video_stats(video_id, digg_count, comment_count, collect_count)
+        SELECT id, 0, 0, 0 FROM short_videos;
+      UPDATE short_videos SET author_sec_uid='', author_name='', tags_json='[]', tags_text='' WHERE id='v-1';
+      UPDATE short_videos SET author_sec_uid='fixture-author', author_name='Fixture Author', tags_json='["fixturetag"]', tags_text='fixturetag'
+        WHERE id IN ('v-2','v-69998','v-69999');
+      UPDATE short_videos SET published_at='00070000' WHERE id IN ('v-69998','v-69999');`);
+    const fullProbe = ["tieProbe", "datePrefix"];
+    const fullFallback = [...fullProbe, "originalEngagement"];
+    const tied = await sameEngagement("v-1", 24, fullProbe);
+    assert(tied.next.plans.get("tieProbe").some(line => /USING COVERING INDEX idx_short_video_stats_engagement \(digg_count=\? AND comment_count=\?\)/u.test(line)));
+    const datePlan = tied.next.plans.get("datePrefix");
+    const datePrefixStart = datePlan.indexOf("MATERIALIZE recent");
+    const datePrefixEnd = datePlan.findIndex((line, index) => index > datePrefixStart && line.startsWith("MATERIALIZE "));
+    assert.deepEqual(datePlan.slice(datePrefixStart, datePrefixEnd), ["MATERIALIZE recent", "SCAN v USING INDEX idx_short_videos_published"], "the raw prefix uses the existing date order with no sort");
+    assert.equal(tied.next.visits.get("datePrefix"), 960);
+    assert(tied.former.visits.get("originalEngagement") > 69000, "old engagement query scans the entire highest pair");
+    const combined = await sameEngagement("v-2", 72, fullProbe);
+    assert.equal(combined.next.visits.get("datePrefix"), 2880);
+    assert.equal(new Set(combined.next.response.data.videos.map(row => row.id)).size, 72, "affinity candidates and fallback remain deduplicated");
+    await sameEngagement("v-1", 24, fullFallback, { failure: "datePrefix" });
+
+    // A write between the schema check and the date read cannot alter the
+    // selected cutoff or rank halfway through the proof.
+    const beforeExternal = await route(oldEngagement, "v-1");
+    const snapshot = await measureEngagement(after, "v-1", 24, { beforePrefix() {
+      writer.exec("UPDATE short_video_stats SET digg_count=1000000 WHERE video_id='v-60000'");
+    } });
+    assert.equal(JSON.stringify(snapshot.response), JSON.stringify(beforeExternal));
+    const changed = await sameEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
+    assert(changed.next.response.data.videos.some(row => row.id === "v-60000"));
+
+    writer.exec(`UPDATE short_video_stats SET digg_count=0;
+      UPDATE short_videos SET published_at='z' WHERE id GLOB 'v-69*';`);
+    const cutoff = await sameEngagement("v-1", 24, fullFallback);
+    assert.equal(cutoff.next.visits.get("datePrefix"), 960, "a cutoff tie keeps the raw proof bounded");
+    writer.exec(`UPDATE short_videos SET published_at=printf('%08d',CAST(substr(id,3) AS INTEGER)) WHERE published_at='z';
+      UPDATE short_video_stats SET digg_count=CASE WHEN CAST(substr(video_id,3) AS INTEGER)<5000 THEN 10 ELSE 0 END;`);
+    await sameEngagement("v-1", 24, fullFallback);
+    writer.exec("UPDATE short_video_stats SET digg_count=CAST(substr(video_id,3) AS INTEGER) / 40");
+    await sameEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
+    writer.exec("UPDATE short_video_stats SET digg_count=CAST(substr(video_id,3) AS INTEGER)");
+    await sameEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
+    writer.exec(`UPDATE short_video_stats SET digg_count=0;
+      DROP INDEX idx_short_videos_published;
+      CREATE INDEX idx_short_videos_published ON short_videos(published_at, id);`);
+    await sameEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
+    console.log(JSON.stringify({ check: "short-video-related-engagement", videos: 70000,
+      beforeVisits: tied.former.visits.get("originalEngagement"), afterDateVisits: tied.next.visits.get("datePrefix") }));
   } finally {
     writer?.close();
     bootstrap.close();
@@ -463,7 +790,10 @@ async function verifySuggestionQueryBudget() {
   const actualFunction = normalizedSource.slice(start, end);
   const fallbackStart = actualFunction.indexOf("    const authorWhere = author ?");
   assert(fallbackStart > 0, "restore only the LIKE fallback for the old response oracle");
-  const prefix = actualFunction.slice(0, fallbackStart);
+  const prefix = actualFunction.slice(0, fallbackStart)
+    .replace(/^      let schemaVersion;\n      if \(isShortVideoTrigramLiteral\(query\)\) \{[\s\S]*?^      \}\n/mu, "")
+    .replace(/^      if \(!indexedRows\.length && Number\.isInteger\(schemaVersion\)\) \{[\s\S]*?^      \}\n/mu, "");
+  assert(!prefix.includes("schemaVersion"), "the old response oracle must execute the LIKE fallback after a trigram miss");
   let fallback = actualFunction.slice(fallbackStart);
   const guard = "    if (suggestions.length >= limit) return { query, media, author, suggestions };\n";
   assert.equal(fallback.split(guard).length, 3, "both deferred stages must be available for the old eager negative control");
@@ -490,7 +820,9 @@ async function verifySuggestionQueryBudget() {
     capturedDatabase = this;
     const statement = originalPrepare.call(this, sql);
     if (!observing) return statement;
-    const kind = sql.includes("short_video_search MATCH") ? "fts"
+    const kind = sql === "PRAGMA main.schema_version" ? "schema"
+      : sql.includes("FROM main.sqlite_schema") && sql.includes("'short_video_search_au'") ? "trigramProof"
+      : sql.includes("short_video_search MATCH") ? "fts"
       : sql.includes("SELECT tags_json") ? "tags"
       : sql.includes("SELECT title, author_name") ? "titles"
       : sql.includes("author_name AS label") ? "authors"
@@ -527,8 +859,8 @@ async function verifySuggestionQueryBudget() {
     const oldDb = capturedDatabase;
     const databases = [db, oldDb];
     const insertSql = "INSERT INTO short_videos(id,aweme_id,owner_user_id,author_sec_uid,author_name,title,tags_json,tags_text,source_path,published_at,media_type,visibility) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)";
-    function insertVideo(database, { id, author = "privateAuthor", name = "Legacy Creator", title = `美食 标题 ${id}`, tags = [], media = "video", published = "zzzzzzz", visibility = "local_only" }) {
-      database.prepare(insertSql).run(id, `aw:${id}`, "private-user", author, name, title, JSON.stringify(tags), tags.join(" "), `synthetic-${id}.mp4`, published, media, visibility);
+    function insertVideo(database, { id, owner = "private-user", author = "privateAuthor", name = "Legacy Creator", title = `美食 标题 ${id}`, tags = [], media = "video", published = "zzzzzzz", visibility = "local_only" }) {
+      database.prepare(insertSql).run(id, `aw:${id}`, owner, author, name, title, JSON.stringify(tags), tags.join(" "), `synthetic-${id}.mp4`, published, media, visibility);
     }
     const tags = ["美食烹饪", "美食家常", "美食探店", "美食甜品", "美食烧烤", "美食面食", "美食素食", "美食汤饭"];
     for (const database of databases) {
@@ -571,10 +903,39 @@ async function verifySuggestionQueryBudget() {
     compare({ search: "美食", limit: "8", type: "gallery" });
     const shortage = compare({ q: "美食", limit: "12" }, { reads: [["indexedAuthors", 0], ["authors", 0], ["tags", 160], ["titles", 24]], parses: 160 });
     assert.equal(shortage.current.response.suggestions.length, 12);
-    compare({ q: "NoSuchNeedle", limit: "8" }, { reads: [["indexedAuthors", 0], ["fts", 0], ["authors", 0], ["tags", 0], ["titles", 0]], parses: 0 });
+    const verifiedMiss = [["schema", 1], ["fts", 0], ["trigramProof", 7], ["schema", 1]];
+    for (const q of ["NoSuchNeedle", "缺字连输", "123缺字"]) {
+      const miss = compare({ q, limit: "8" }, { reads: [["indexedAuthors", 0], ...verifiedMiss], parses: 0 });
+      assert.deepEqual(miss.old.reads.slice(-3).map(row => row.kind), ["authors", "tags", "titles"]);
+    }
+    compare({ q: "No-Such-Needle" }, { reads: [["indexedAuthors", 0], ["fts", 0], ["authors", 0], ["tags", 0], ["titles", 0]], parses: 0 });
+    for (const database of databases) {
+      insertVideo(database, { id: "scope-pending", title: "UnscopedPending", visibility: "download_pending" });
+      insertVideo(database, { id: "scope-video", owner: "", title: "ScopePhrase", name: "Scope Name", author: "scope-author" });
+      database.exec("UPDATE short_videos SET description = 'DescriptionOnly' WHERE id = 'v0'");
+    }
+    compare({ q: "UnscopedPending" }, { reads: [["indexedAuthors", 0], ...verifiedMiss], parses: 0 });
+    compare({ q: "ScopePhrase", media: "gallery" }, { reads: [["indexedAuthors", 0], ...verifiedMiss], parses: 0 });
+    compare({ q: "ScopePhrase", author: "wrong-author" }, { reads: verifiedMiss, parses: 0 });
+    compare({ q: "ScopePhrase", author: "name:Wrong Name" }, { reads: verifiedMiss, parses: 0 });
+    const mixedCase = compare({ q: "scopephrase", media: "video", author: "name:Scope Name" }, { reads: [["schema", 1], ["fts", 1]], parses: 1 });
+    assert.equal(mixedCase.current.response.suggestions[0].label, "ScopePhrase");
+    compare({ q: "DescriptionOnly" }, { reads: [["indexedAuthors", 0], ["schema", 1], ["fts", 1], ["authors", 0], ["tags", 0], ["titles", 0]], parses: 1 });
+    for (const database of databases) {
+      database.exec(`CREATE VIRTUAL TABLE temp.short_video_search USING fts5(
+        video_id, media_type, visibility, published_at, author_sec_uid, tags_json, title, author_name, tags_text
+      );
+      INSERT INTO temp.short_video_search VALUES('legacy', 'video', 'local_only', 'now', '', '[]', 'prefixNeedleSuffix', '', '');`);
+    }
+    try {
+      const unverified = compare({ q: "Needle" }, { reads: [["indexedAuthors", 0], ["schema", 1], ["fts", 0], ["trigramProof", 0], ["authors", 0], ["tags", 0], ["titles", 1]], parses: 0 });
+      assert.equal(unverified.current.response.suggestions[0].label, "prefixNeedleSuffix");
+    } finally {
+      for (const database of databases) database.exec("DROP TABLE temp.short_video_search");
+    }
     compare({ q: "   ", limit: "8" }, { reads: [], parses: 0 });
-    compare({ q: "美食烹饪", limit: "8" }, { reads: [["indexedAuthors", 0], ["fts", 160]], parses: 160 });
-    compare({ q: "美食烹饪", limit: "8", author: "privateAuthor", media: "gallery" }, { reads: [["fts", 160]], parses: 160 });
+    compare({ q: "美食烹饪", limit: "8" }, { reads: [["indexedAuthors", 0], ["schema", 1], ["fts", 160]], parses: 160 });
+    compare({ q: "美食烹饪", limit: "8", author: "privateAuthor", media: "gallery" }, { reads: [["schema", 1], ["fts", 160]], parses: 160 });
     for (const database of databases) database.exec("UPDATE short_videos SET author_name='美食作者 ' || (CAST(substr(id,2) AS INTEGER)%8) WHERE id LIKE 'v%'");
     const authorFilled = compare({ q: "美食", limit: "8" }, { reads: [["indexedAuthors", 0], ["authors", 8]], parses: 0 });
     assert.equal(authorFilled.old.parses, 160);
@@ -591,7 +952,7 @@ async function verifySuggestionQueryBudget() {
       const matches = media === "all" || q === "_";
       assert.equal(literal.current.response.suggestions.length, matches ? 3 : 0, "LIKE escape must match only the literal row within its media scope");
     }
-    const longQuery = compare({ q: `  ${"长".repeat(140)}  `, limit: "8" }, { reads: [["indexedAuthors", 0], ["fts", 1]], parses: 1 });
+    const longQuery = compare({ q: `  ${"长".repeat(140)}  `, limit: "8" }, { reads: [["indexedAuthors", 0], ["schema", 1], ["fts", 1]], parses: 1 });
     assert.equal(longQuery.current.response.query.length, 120);
     assert.equal(longQuery.current.response.suggestions[0].label, `${"长".repeat(56)}…`);
     const longAuthor = compare({ q: "界面", author: `  ${"a".repeat(1005)}  `, limit: "8" }, { reads: [["authors", 0], ["tags", 1], ["titles", 1]], parses: 1 });
@@ -618,7 +979,7 @@ async function verifySuggestionQueryBudget() {
     assert.equal(indexed.current.response.suggestions.length, 1, "nonempty indexed-author results retain their existing early return even below the limit");
     assert.equal(indexed.current.response.suggestions[0].detail, `${(count + 5).toLocaleString("zh-CN")} 条作品`);
     assert(!fs.existsSync(unopenedCoverPath), "suggestion verification must never open a cover database");
-    console.log(`short-video-store: ${checks} suggestion response/query-budget cases ok (tags full: 4→3 SQL; author full: 4→2 SQL, 160→0 JSON parses)`);
+    console.log(`short-video-store: ${checks} suggestion response/query-budget cases ok (verified trigram miss: 3→0 LIKE scans)`);
   } finally {
     observing = false;
     DatabaseSync.prototype.prepare = originalPrepare;
@@ -628,6 +989,211 @@ async function verifySuggestionQueryBudget() {
   }
 }
 
+function verifyShortSuggestionCache() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-suggestion-cache-"));
+  const options = { dbPath: path.join(directory, "catalog.sqlite"), roots: [], skipStartupMaintenance: true };
+  const baseline = createShortVideoStore(options);
+  const cached = createShortVideoStore({ ...options, readOnly: true });
+  const originalPrepare = DatabaseSync.prototype.prepare;
+  let writer;
+  let observed;
+  let afterCatalogRead;
+  DatabaseSync.prototype.prepare = function(sql) {
+    const statement = originalPrepare.call(this, sql);
+    const version = sql === "PRAGMA main.data_version";
+    const catalog = sql.includes("FROM short_video_search v") || sql.includes("SUM(video_count)");
+    if (!version && !catalog) return statement;
+    return new Proxy(statement, {
+      get(target, key) {
+        const value = target[key];
+        if (typeof value !== "function") return value;
+        return (...args) => {
+          const result = value.apply(target, args);
+          if (observed && (key === "get" || key === "all")) {
+            if (version) observed.versions++;
+            if (catalog) {
+              observed.reads++;
+              afterCatalogRead?.();
+            }
+          }
+          return result;
+        };
+      }
+    });
+  };
+  try {
+    baseline.prepareSchema();
+    writer = new DatabaseSync(options.dbPath);
+    writer.exec(`
+      INSERT INTO short_video_users(id, sec_uid, nickname) VALUES ('owner', 'known-author', '明星作者');
+      WITH RECURSIVE fixture(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM fixture WHERE i<400)
+      INSERT INTO short_videos(id, aweme_id, source_path, title, author_name, author_sec_uid, owner_user_id, tags_json, tags_text,
+        media_type, visibility, published_at)
+      SELECT 'v'||i,'aw'||i,'path-'||i,'音乐标题'||i,'本地作者',
+        'known-author','owner','["音乐标签","热门"]','音乐标签 热门',
+        CASE WHEN i%5=0 THEN 'gallery' ELSE 'video' END,'local_only',printf('%04d',i) FROM fixture;
+      INSERT INTO short_videos(id, aweme_id, source_path, title, visibility, media_type, author_name, author_sec_uid, published_at)
+        VALUES ('rare','aw-rare','path-rare','罕见 Take%_\\','local_only','gallery','冷门作者','rare-author','5000'),
+          ('pending','aw-pending','path-pending','罕见 Take pending','download_pending','gallery','冷门作者','rare-author','6000'),
+          ('race','aw-race','path-race','旧标题','local_only','video','其他作者','plain-author','7000');
+    `);
+    const params = text => ({ searchParams: new URLSearchParams(text) });
+    const sample = (text, onRead) => {
+      observed = { reads: 0, versions: 0 };
+      afterCatalogRead = onRead;
+      try { return { data: cached.searchSuggestions(params(text)), ...observed }; }
+      finally { observed = afterCatalogRead = null; }
+    };
+    const compare = (text) => {
+      const expected = baseline.searchSuggestions(params(text));
+      const initial = sample(text);
+      const repeated = sample(text);
+      assert(initial.reads > 0, `fresh data must run the suggestion query: ${text}`);
+      assert.equal(initial.versions, 2, "cache fill must bracket query work with the commit clock");
+      assert.deepEqual(initial.data, expected);
+      assert.deepEqual(repeated, { data: expected, reads: 0, versions: 1 }, `cached response parity: ${text}`);
+      return repeated.data;
+    };
+    for (const text of [
+      "q=缺字", "q=音乐&media=video&limit=2", "q=音乐&media=gallery&author=known-author",
+      "q=音乐&author=name:本地作者", "q=音乐&limit=1", "q=明星", "q=罕见&author=rare-author",
+      "q=Ta", "q=ta", "q=%25", "q=%5F", "q=%5C"
+    ]) compare(text);
+    const aliased = sample("search=音乐&type=video&limit=02");
+    assert.equal(aliased.reads, 0, "aliases share a cache entry after normalization");
+    aliased.data.suggestions[0].label = "changed by caller";
+    assert.notEqual(sample("q=音乐&media=video&limit=2").data.suggestions[0].label, "changed by caller");
+
+    writer.exec(`UPDATE short_videos SET title='罕见新版', author_name='变更作者', tags_json='["罕见标签"]', tags_text='罕见标签'
+      WHERE id='rare';
+      UPDATE short_video_users SET nickname='明星新名' WHERE id='owner';`);
+    assert.equal(compare("q=罕见&author=rare-author").suggestions[0].label, "#罕见标签");
+    assert.equal(compare("q=明星").suggestions[0].label, "明星新名");
+    writer.exec("DELETE FROM short_videos WHERE id='rare'");
+    assert.deepEqual(compare("q=罕见&author=rare-author").suggestions, [], "pending rows must stay hidden after the cached hit is deleted");
+
+    let raced = false;
+    sample("q=竞态", () => {
+      if (raced) return;
+      raced = true;
+      writer.exec("UPDATE short_videos SET title='竞态新结果' WHERE id='race'");
+    });
+    assert(raced, "the external commit must land during the actual query, after reading its first version");
+    assert.equal(compare("q=竞态").suggestions[0].label, "竞态新结果", "a result crossing a commit must be read again");
+
+    writer.prepare("UPDATE short_videos SET title=? WHERE id='race'").run("超长" + "长".repeat(8200));
+    const oversized = baseline.searchSuggestions(params("q=超长"));
+    assert(oversized.suggestions[0].query.length > 8192);
+    for (let repeat = 0; repeat < 2; ++repeat) {
+      const result = sample("q=超长");
+      assert(result.reads > 0, "large results must not persist in the worker cache");
+      assert.deepEqual(result.data, oversized);
+    }
+    compare("q=无果");
+    const distinct = Array.from({ length: 64 }, (_, index) => String.fromCharCode(0x4e00 + index) + "%");
+    for (const query of distinct) sample(new URLSearchParams({ q: query }).toString());
+    assert.equal(sample(new URLSearchParams({ q: distinct.at(-1) }).toString()).reads, 0);
+    assert(sample("q=无果").reads > 0, "the oldest of 65 entries must be evicted");
+    console.log("short-video-store: cached short suggestion parity, commit/version races, size, and LRU bounds passed");
+  } finally {
+    DatabaseSync.prototype.prepare = originalPrepare;
+    writer?.close();
+    cached.close();
+    baseline.close();
+    for (const name of fs.readdirSync(directory)) fs.unlinkSync(path.join(directory, name));
+    fs.rmdirSync(directory);
+  }
+}
+
+
+async function verifyShortQueryEmptyPage() {
+  const store = createShortVideoStore({ dbPath: ":memory:", coverDbPath: ":memory:", roots: [],
+    skipStartupMaintenance: true, coverGenerateLimit: 0 });
+  const original = DatabaseSync.prototype.prepare;
+  let db, legacy = false, scans = 0, searchReads = 0, prefixRows = 0, combinedReads = 0;
+  DatabaseSync.prototype.prepare = function (sql, ...args) { db = this; return original.call(this, sql, ...args); };
+  try { store.prepareSchema(); } finally { DatabaseSync.prototype.prepare = original; }
+  try {
+    const seed = db.prepare(`INSERT INTO short_videos
+      (id, visibility, media_type, title, description, author_name, tags_text, aweme_id, source_path, published_at, liked_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+    for (let index = 0; index < 192; index++) {
+      const id = `query-fixture-${index}`;
+      const title = index === 13 ? "罕见 %" : index === 153 ? "末命" : "短词";
+      seed.run(id, index % 4 ? "local_only" : "pending", index % 3 ? "video" : "gallery",
+        title, index === 17 ? "罕见" : "描述", index === 21 ? "罕见" : "作者",
+        index === 25 ? "罕见" : "标签", String(index), `synthetic/${id}`, index % 2 ? "2026-10-01" : "", "2026-10-01");
+    }
+    db.exec(`INSERT INTO short_video_search(video_id, visibility, title)
+      VALUES ('no-local-video', 'local_only', '罕见'), ('query-fixture-13', 'local_only', '罕见')`);
+    db.prepare = function (sql, ...args) {
+      if (legacy && sql.startsWith("SELECT sql FROM main.sqlite_schema") && sql.includes("name='short_videos' COLLATE NOCASE")) {
+        throw new Error("fixture chooses the original short-query page");
+      }
+      if (!sql.includes("FROM short_video_search")) return original.call(this, sql, ...args);
+      const prefix = sql.includes("WITH short_query_prefix AS MATERIALIZED");
+      const combined = sql.includes(", page AS MATERIALIZED (");
+      if (prefix) this.function("fixture_short_query_prefix", id => { prefixRows++; return id; });
+      const measured = prefix ? sql.replace("SELECT video_id, visibility",
+        "SELECT fixture_short_query_prefix(video_id) AS video_id, visibility") : sql;
+      const statement = original.call(this, measured, ...args);
+      const countScans = args => {
+        const plan = original.call(this, `EXPLAIN QUERY PLAN ${sql}`).all(...args);
+        searchReads++;
+        if (prefix) {
+          assert.match(sql, /FROM short_video_search LIMIT 128/u);
+          assert(!plan.some(row => row.detail.includes("TEMP B-TREE")));
+          assert.deepEqual(original.call(this, `EXPLAIN QUERY PLAN ${measured}`).all(...args).map(row => row.detail),
+            plan.map(row => row.detail));
+        } else {
+          scans += plan.filter(row => row.detail.startsWith("SCAN short_video_search VIRTUAL TABLE INDEX")).length;
+          if (combined) combinedReads++;
+        }
+      };
+      return {
+        all(...args) { countScans(args); return statement.all(...args); },
+        get(...args) { countScans(args); return statement.get(...args); }
+      };
+    };
+    async function page(options) {
+      const query = new URLSearchParams({ source: "all", stats: "0", users: "0", facets: "0", limit: "12",
+        sort: "published", ...options });
+      const url = new URL(`http://fixture/api/short-videos?${query}`);
+      let wire;
+      scans = 0;
+      searchReads = 0;
+      prefixRows = 0;
+      combinedReads = 0;
+      assert(await routeShortVideoApi({ method: "GET" }, {}, url, {
+        shortVideoStore: store, sendJson(_res, status, body) { assert.equal(status, 200, body.error); wire = JSON.stringify(body); }
+      }));
+      return { wire, scans, searchReads, prefixRows, combinedReads };
+    }
+    for (const [options, oldScans, combinedReads] of [
+      [{ q: "未中" }, 2, 1], [{ q: "罕见" }, 1, 0], [{ q: "罕见", offset: "99" }, 2, 1],
+      [{ q: "罕见", offset: "99", includePending: "1" }, 2, 1],
+      [{ q: "短词" }, 1, 0], [{ q: "短词", sort: "publishedAsc", offset: "16" }, 1, 0],
+      [{ q: "短词", sort: "publishedAsc", offset: "999999" }, 2, 1], [{ q: "%" }, 1, 0], [{ q: "末命" }, 1, 1]
+    ]) {
+      legacy = true;
+      const before = await page(options);
+      legacy = false;
+      const after = await page(options);
+      assert.equal(after.wire, before.wire);
+      assert.deepEqual([before.scans, after.scans], [oldScans, 1]);
+      assert.equal(after.prefixRows, Number(options.offset || 0) < 128 ? 128 : 0);
+      assert.equal(after.combinedReads, combinedReads);
+    }
+    const first = JSON.parse((await page({ q: "罕见" })).wire);
+    const empty = JSON.parse((await page({ q: "罕见", offset: "99" })).wire);
+    assert.deepEqual([first.total, empty.total, empty.videos], [5, 6, []],
+      "the empty page keeps the raw matches, including the orphan and duplicate FTS entries");
+    db.exec("CREATE TEMP VIEW short_video_search AS SELECT * FROM main.short_video_search");
+    assert.equal((await page({ q: "未中" })).searchReads, 2, "a temporary search view keeps the original queries");
+  } finally {
+    store.close();
+  }
+}
 
 async function verifyFallbackCountQueries() {
   const moduleUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
@@ -993,6 +1559,7 @@ async function verifyNavigationListOrder() {
         ...["actor","name:actor"].flatMap(author=>["published","publishedAsc","likesAsc"].map(sort=>({source:"all",sort,author}))),
         ...["posts","local"].flatMap(source=>["published","publishedAsc","likesAsc"].map(sort=>({source,sort}))),
         ...["video","gallery"].flatMap(media=>["publishedAsc","likesAsc"].map(sort=>({source:"all",sort,media}))),
+        { source: "all", sort: "size", media: "video" }, { source: "all", sort: "size", quality: "4k" },
         ...["4k","unknown"].flatMap(quality=>["published","publishedAsc","likesAsc"].map(sort=>({source:"all",sort,quality}))),
         ...["x","xy","xyz"].flatMap(q=>["published","publishedAsc"].map(sort=>({source:"all",sort,q}))),
         {origin:"liked",sort:"publishedAsc"}, {source:"all",sort:"publishedAsc",search:"xy"},
@@ -1019,6 +1586,27 @@ async function verifyNavigationListOrder() {
         }
       }
       assert.equal(queries.filter(sql => sql === "PRAGMA table_info(short_videos)").length,1,"column metadata is checked once per connection");
+      const sizeAnchor = db.prepare(`SELECT ${columns} FROM short_video_catalog WHERE id='B'`).get();
+      for (const [extra, seek] of [
+        [{}, !nullableLegacy], [{ media: "video" }, !nullableLegacy], [{ includePending: "1" }, false],
+        [{ quality: "4k" }, false], [{ source: "liked" }, false]
+      ]) {
+        const searchParams = new URLSearchParams({ source: "all", sort: "size", ...extra });
+        const filter = videoFilter(searchParams), order = navigation.adjacentOrder({ searchParams });
+        for (const direction of [-1, 1]) {
+          queries.length = 0;
+          navigation.fastMetricAdjacentRows(observed, sizeAnchor, direction, filter, order, 6);
+          const select = queries.find(sql => /SELECT v\.id/u.test(sql));
+          const tuple = /\(v\.size_bytes, v\.liked_at, v\.id\) [<>] \(\?, \?, \?\)/u;
+          if (seek) {
+            assert.match(select, tuple);
+            const plan = db.prepare(`EXPLAIN QUERY PLAN ${select}`).all(5, "2026-01-03", "B", 6).map(row => row.detail).join("\n");
+            const operator = direction > 0 ? "<" : ">";
+            assert(plan.includes(`idx_short_videos_size (visibility=? AND (size_bytes,liked_at,id)${operator}(?,?,?))`), plan);
+            assert.doesNotMatch(plan, /TEMP B-TREE/u);
+          } else assert.doesNotMatch(select, tuple, "legacy and scoped size paths keep their established keyset");
+        }
+      }
       if (!nullableLegacy) {
         const filter = videoFilter(new URLSearchParams({ source: "all", sort: "published" }));
         const order = navigation.adjacentOrder({ searchParams: new URLSearchParams({ source: "all", sort: "published" }) });

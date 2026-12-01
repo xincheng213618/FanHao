@@ -29,7 +29,7 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
     overrides.set(sourcePath, source.replace(/^[ \t]*invalidateProgressClock\(\);[ \t]*\r?$/gm, ""));
   }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-novel-progress-browser-"));
-  const cases = [], gates = new Set(), clockGates = new Set(), faults = [], unexpected = [];
+  const cases = [], gates = new Set(), clockGates = new Set(), chapterGates = new Set(), faults = [], unexpected = [];
   let current = null, checks = 0, browser = null;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
@@ -56,7 +56,17 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
       if (url.pathname === "/left") { sendText(res, "<!doctype html><title>Left synthetic reader</title>", "text/html"); return; }
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
       const chapterMatch = /^\/api\/novels\/([^/]+)\/chapters\/(\d+)$/.exec(url.pathname);
-      if (chapterMatch) { const id = decodeURIComponent(chapterMatch[1]), test = owner(id), detail = test.store.chapterDetail(id, Number(chapterMatch[2]), { sourceRealm: url.searchParams.get("sourceRealm") || undefined, catalogRevision: url.searchParams.get("catalogRevision") || undefined, chapterId: url.searchParams.get("chapterId") || undefined }); if (test.recoveryBook === detail.book.id) { detail.book.progressRecovery = { status: "needs_review", reason: "synthetic_confirmation" }; detail.book.progress = null; } sendJson(res, detail); return; }
+      if (chapterMatch) {
+        const id = decodeURIComponent(chapterMatch[1]), index = Number(chapterMatch[2]), test = owner(id);
+        const gate = [...chapterGates].find(value => !value.used && value.bookId === id && value.index === index);
+        if (gate?.beforeRead) { gate.used = true; await gate.promise; }
+        const detail = test.store.chapterDetail(id, index, { sourceRealm: url.searchParams.get("sourceRealm") || undefined,
+          catalogRevision: url.searchParams.get("catalogRevision") || undefined, chapterId: url.searchParams.get("chapterId") || undefined });
+        if (test.recoveryBook === detail.book.id) { detail.book.progressRecovery = { status: "needs_review", reason: "synthetic_confirmation" }; detail.book.progress = null; }
+        if (gate && !gate.beforeRead) { gate.used = true; gate.detail = detail; await gate.promise; }
+        sendJson(res, detail);
+        return;
+      }
       const catalogMatch = /^\/api\/novels\/([^/]+)\/catalog$/.exec(url.pathname);
       if (catalogMatch) { const id = decodeURIComponent(catalogMatch[1]); sendJson(res, owner(id).store.catalog(id, url)); return; }
       const bookMatch = /^\/api\/novels\/([^/]+)$/.exec(url.pathname);
@@ -81,10 +91,12 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve)); const base = `http://${plainHttp ? "fanhao-novel.test" : "127.0.0.1"}:${server.address().port}`;
   const run = async (name, task) => {
     if (casePattern && !name.includes(casePattern)) return;
-    const dbPath = path.resolve(temporary, `case-${cases.length + 1}.sqlite`); assert(dbPath.startsWith(temporary + path.sep));
+    const caseNumber = cases.length + 1;
+    const dbPath = path.resolve(temporary, `case-${caseNumber}.sqlite`); assert(dbPath.startsWith(temporary + path.sep));
+    const sourceUrl = id => `https://synthetic.invalid/case-${caseNumber}/${id}`;
     const store = createNovelStore({ dbPath }), books = new Map();
-    for (const id of ["A", "B"]) books.set(id, store.importCollectedBook({ title: `Book ${id}`, sourceUrl: `https://synthetic.invalid/case-${cases.length + 1}/${id}`, chapters: [1, 2].map(index => ({ title: `${id} Chapter ${index}`, content: syntheticText(id, index) })) }).book.id);
-    current = { dbPath, store, books, received: [], committed: [], ledger: new Map(), recoveryBook: "", library: () => ({ books: [...books.values()].map(id => ({ ...store.bookDetail(id).book, coverUrl: "/synthetic.svg" })), total: 2, limit: 48, offset: 0, summary: store.summary() }) };
+    for (const id of ["A", "B"]) books.set(id, store.importCollectedBook({ title: `Book ${id}`, sourceUrl: sourceUrl(id), chapters: [1, 2].map(index => ({ title: `${id} Chapter ${index}`, content: syntheticText(id, index) })) }).book.id);
+    current = { dbPath, store, books, sourceUrl, received: [], committed: [], ledger: new Map(), recoveryBook: "", library: () => ({ books: [...books.values()].map(id => ({ ...store.bookDetail(id).book, coverUrl: "/synthetic.svg" })), total: 2, limit: 48, offset: 0, summary: store.summary() }) };
     cases.push(current); await task(current); checks++; console.log(`PASS ${name}`);
   };
   try {
@@ -152,6 +164,137 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
         assert(test.received.length <= 5, `two-book latest writes must stay bounded, received ${test.received.length}`);
       } finally { older.release(); await page.close(); }
     });
+
+    for (const mode of ["pending write", "settled write and stale read", "fresher server read", "explicit start", "account revision changed", "catalog revision changed"]) {
+      await run(`quick return: ${mode} keeps the intended chapter position`, async test => {
+        const bookA = test.books.get("A"), bookB = test.books.get("B"), page = await newPage(test);
+        let recent, chapterRead;
+        try {
+          await openChapter(page, bookA, 1);
+          await until(() => test.committed.length > 0, "initial progress must commit");
+          await stable(test);
+          await scrollRatio(page, .25);
+          await until(() => saved(test, "A")?.scrollRatio > .2, "earlier chapter position must commit");
+          await stable(test);
+          recent = hold(entry => entry.bookId === bookA && entry.body.scrollRatio > .8);
+          const intended = await scrollRatio(page, .84);
+          await requested(recent);
+          await openChapter(page, bookB, 1);
+
+          let expected = intended;
+          if (mode === "explicit start") expected = 0;
+          if (mode === "account revision changed") {
+            await page.evaluate(async () => {
+              const { publishWebAccountChange } = await import("/platform/accounts/session-context.js");
+              publishWebAccountChange();
+            });
+            expected = .25;
+          }
+          if (mode === "catalog revision changed") {
+            const updated = test.store.importCollectedBook({ title: "Book A", sourceUrl: test.sourceUrl("A"), chapters: [
+              { title: "A Chapter 1", content: syntheticText("A", 1) },
+              { title: "A Chapter 2", content: syntheticText("A", 2) + "\n\nReplacement elsewhere in the catalogue." }
+            ] });
+            assert.equal(updated.book.id, bookA);
+            assert.equal(updated.chapters[0].id, recent.entry.body.chapterId, "the same chapter ID alone is insufficient to restore old progress");
+            assert.notEqual(updated.catalogRevision, recent.entry.body.catalogRevision);
+            expected = .25;
+          }
+          if (mode === "settled write and stale read" || mode === "fresher server read") {
+            chapterRead = holdChapter(bookA, 1, mode === "fresher server read");
+          }
+          const returning = page.evaluate(async ([id, restoreProgress]) => {
+            const opened = await fixture.page.openChapter(id, 1, { skipRoute: true, restoreProgress });
+            window.__returnedBook = fixture.state.novel.book;
+            return opened;
+          }, [bookA, mode !== "explicit start"]);
+          if (chapterRead) {
+            await requested(chapterRead);
+            if (!chapterRead.beforeRead) assert(Math.abs(chapterRead.detail.book.progress.scrollRatio - .25) < .02, "chapter response captured the old SQLite row");
+            recent.release();
+            await until(() => test.committed.filter(entry => entry.bookId === bookA && entry.body.progressSequence >= recent.entry.body.progressSequence).length === 2,
+              "in-flight and queued A writes must both commit before the old chapter JSON returns");
+            const last = test.committed.filter(entry => entry.bookId === bookA).at(-1);
+            await page.waitForFunction(({ bookId, sequence }) => __progressReceipts.some(receipt => receipt.bookId === bookId && receipt.sequence === sequence),
+              { bookId: bookA, sequence: last.body.progressSequence });
+            await frames(page);
+            if (chapterRead.beforeRead) {
+              const { sourceRealm, catalogRevision, chapterId } = recent.entry.body;
+              const updated = test.store.saveProgress(bookA, { sourceRealm, catalogRevision, chapterId, chapterIndex: 1, scrollRatio: .61 });
+              assert(Date.parse(updated.updatedAt) > Date.parse(last.result.updatedAt));
+              expected = .61;
+            }
+            chapterRead.release();
+          }
+          assert.equal(await returning, true);
+          await frames(page);
+          const restored = await page.evaluate(() => {
+            const reader = document.querySelector(".novel-reader-page");
+            return Math.max(0, -reader.getBoundingClientRect().top / Math.max(1, reader.scrollHeight - innerHeight));
+          });
+          await page.waitForFunction(() => fixture.state.novel.book !== __returnedBook);
+          recent.release();
+          await stable(test);
+          assert(Math.abs(restored - expected) < .02, `${mode}: reader restored ${restored}, expected ${expected}`);
+          assert(Math.abs(saved(test, "A").scrollRatio - expected) < .02, `${mode}: a stale restore must not overwrite SQLite progress`);
+          const attempts = test.committed.filter(entry => entry.bookId === bookA && entry.body.progressSequence >= recent.entry.body.progressSequence);
+          if (mode === "catalog revision changed") {
+            assert.match(recent.entry.error, /目录版本已变化/);
+            assert(attempts.length && attempts.every(entry => entry.body.catalogRevision !== recent.entry.body.catalogRevision));
+          } else {
+            assert.equal(attempts[0], recent.entry);
+            assert(attempts.length >= 2, "the original packet and the new reader position both reach SQLite");
+          }
+          assert(attempts.slice(1).every((entry, index) => entry.body.progressSequence > attempts[index].body.progressSequence));
+          assert(attempts.every(entry => entry.result.applied !== false));
+        } finally { recent?.release(); chapterRead?.release(); await page.close(); }
+      });
+    }
+
+    for (const replaceCatalog of [false, true]) {
+      await run(`ordinary continue: ${replaceCatalog ? "fresh catalogue chooses its authoritative chapter" : "uses the pending second chapter of a new book"}`, async test => {
+        const bookId = test.books.get("A"), page = await newPage(test);
+        const firstWrite = hold(entry => entry.bookId === bookId && entry.body.chapterIndex === 2);
+        try {
+          await openChapter(page, bookId, 2);
+          await requested(firstWrite);
+          const localRatio = await scrollRatio(page, .84);
+          await page.evaluate(id => fixture.page.openBook(id, { skipRoute: true }), bookId);
+          await page.waitForFunction(() => !fixture.state.novel.catalogLoading && fixture.state.novel.chapters.length === 2);
+          assert.equal(saved(test, "A"), null, "the visible book detail has no acknowledged progress");
+
+          let expectedIndex = 2, expectedRatio = localRatio;
+          if (replaceCatalog) {
+            const fresh = test.store.importCollectedBook({ title: "Book A", sourceUrl: test.sourceUrl("A"), chapters: [
+              { title: "A Chapter 1", content: syntheticText("A", 1) },
+              { title: "A Chapter 2", content: syntheticText("A", 2) + "\n\nNew chapter version." }
+            ] });
+            assert.notEqual(fresh.catalogRevision, firstWrite.entry.body.catalogRevision);
+            expectedIndex = 1;
+            expectedRatio = .43;
+            test.store.saveProgress(bookId, { sourceRealm: fresh.sourceRealm, catalogRevision: fresh.catalogRevision,
+              chapterId: fresh.chapters[0].id, chapterIndex: expectedIndex, scrollRatio: expectedRatio });
+          }
+          await page.locator(".novel-detail-actions .novel-primary-button").click();
+          await page.locator(".novel-reader-paper h1").waitFor();
+          await frames(page);
+          const restored = await page.evaluate(() => {
+            const reader = document.querySelector(".novel-reader-page");
+            return { index: fixture.state.novel.chapter.index,
+              ratio: Math.max(0, -reader.getBoundingClientRect().top / Math.max(1, reader.scrollHeight - innerHeight)) };
+          });
+          assert.equal(restored.index, expectedIndex, "ordinary continue chooses the valid latest chapter");
+          assert(Math.abs(restored.ratio - expectedRatio) < .02);
+          await page.evaluate(() => fixture.page.resetReader());
+          firstWrite.release();
+          await until(() => test.committed.some(entry => entry.bookId === bookId && entry.body.chapterIndex === expectedIndex
+            && Math.abs(entry.body.scrollRatio - expectedRatio) < .02), "the continued chapter and position must reach SQLite");
+          await stable(test);
+          assert.equal(saved(test, "A").chapterIndex, expectedIndex);
+          assert(Math.abs(saved(test, "A").scrollRatio - expectedRatio) < .02);
+        } finally { firstWrite.release(); await page.close(); }
+      });
+    }
 
     await run("queued recovery confirmation completes and reenables reader", async test => {
       const older = hold(entry => entry.bookId === test.books.get("A")), page = await newPage(test);
@@ -353,12 +496,13 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
     assert(checks > 0, `no novel progress cases matched: ${casePattern}`); assert.deepEqual(faults, []); assert.deepEqual(unexpected, []);
     console.log(`Novel progress fixture passed (${checks} cases; Chromium + ${memoryLedger ? "memory packet ledger" : "actual private SQLite store"})`); return { checks };
   } finally {
-    for (const gate of [...gates, ...clockGates]) gate.release(); if (browser) await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+    for (const gate of [...gates, ...clockGates, ...chapterGates]) gate.release(); if (browser) await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
     for (const entry of fs.readdirSync(temporary)) { const target = path.resolve(temporary, entry); assert(target.startsWith(temporary + path.sep)); assert(fs.statSync(target).isFile()); fs.unlinkSync(target); } fs.rmdirSync(temporary);
   }
 
   function hold(match, error = "") { let release, requestedResolve; const gate = { match, error, used: false, promise: new Promise(resolve => { release = resolve; }), requested: new Promise(resolve => { requestedResolve = resolve; }), release, requestedResolve }; gates.add(gate); return gate; }
   function holdClock(bookId) { let release; const gate = { bookId, used: false, promise: new Promise(resolve => { release = resolve; }), release }; clockGates.add(gate); return gate; }
+  function holdChapter(bookId, index, beforeRead) { const { promise, resolve: release } = Promise.withResolvers(); const gate = { bookId, index, beforeRead, promise, release, used: false }; chapterGates.add(gate); return gate; }
   function owner(bookId) { const test = cases.find(value => [...value.books.values()].includes(bookId)); assert(test, "request must target a private fixture book"); return test; }
   async function requested(gate) { await until(() => gate.used, "expected controlled API request did not arrive"); }
   async function settleProgress(page, gate) {

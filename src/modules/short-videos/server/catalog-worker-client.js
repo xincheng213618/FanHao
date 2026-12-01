@@ -240,20 +240,33 @@ export function createShortVideoCatalogWorkerClient({
   }
 
   function invalidateStats() {
+    invalidateAggregateCaches();
+    if (worker) pendingReset = "reset";
+  }
+
+  function invalidateWatch() {
+    invalidateAggregateCaches();
+    if (worker && !pendingReset) pendingReset = "invalidateWatch";
+  }
+
+  function invalidateAggregateCaches() {
     generation += 1;
     statsCache.clear();
     statsFlights.clear();
     rejectQueued(staleStatsError(), "stats");
-    invalidateLikeDistribution();
-    if (worker) pendingReset = "reset";
+    clearLikeDistributionCache();
   }
 
   function invalidateLikeDistribution() {
+    clearLikeDistributionCache();
+    if (worker && pendingReset !== "reset") pendingReset = "resetLikeDistribution";
+  }
+
+  function clearLikeDistributionCache() {
     likeDistributionGeneration += 1;
     likeDistributionCache.clear();
     likeDistributionFlights.clear();
     rejectQueued(staleLikeDistributionError(), "likeDistribution");
-    if (worker && !pendingReset) pendingReset = "resetLikeDistribution";
   }
 
   function stop() {
@@ -438,6 +451,7 @@ export function createShortVideoCatalogWorkerClient({
     diagnostics,
     invalidateLikeDistribution,
     invalidateStats,
+    invalidateWatch,
     query,
     queryLikeDistribution,
     queryStats,

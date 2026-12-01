@@ -72,7 +72,9 @@ for (const method of Object.keys(originalExecutions)) StatementSync.prototype[me
     if (/\bFROM\s+manga_comics\b/i.test(statement) && !/\bWHERE\b/i.test(statement)) counts.librarySqlReads += 1;
   }
   const result = originalExecutions[method].call(this, ...args);
-  if (method === "all" && statement === "SELECT * FROM manga_chapters WHERE cache_key = ? ORDER BY chapter_index") {
+  const directoryRead = statement === "SELECT * FROM manga_chapters WHERE cache_key = ? ORDER BY chapter_index"
+    || statement.includes("AS __navigation_unsafe");
+  if (method === "all" && directoryRead) {
     if (measured) counts.chapterRows += result.length;
     const afterRead = afterChapterRowsRead;
     afterChapterRowsRead = null;

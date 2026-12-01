@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
+import { Worker } from "node:worker_threads";
 
 import { createShortVideoCatalogWorkerClient } from "../src/modules/short-videos/server/catalog-worker-client.js";
 import { createShortVideosRuntime } from "../src/modules/short-videos/server/runtime.js";
@@ -84,6 +85,7 @@ async function runFixtureVerification() {
   const fixture = createProductionShapeFixture(PRODUCTION_VIDEO_COUNT);
   try {
     const watchLibraryWork = watchRegression.verifyLibrary(fixture.dbPath);
+    const distributionSortWork = await verifyDistributionNumericSort(fixture);
     const legacyStore = createShortVideoStore({
       dbPath: fixture.dbPath,
       coverDbPath: fixture.coverDbPath,
@@ -146,6 +148,7 @@ async function runFixtureVerification() {
       check: "short-video-like-distribution-worker",
       videos: PRODUCTION_VIDEO_COUNT,
       watchWork: { ...watchRegression.metrics, actualLibrary: watchLibraryWork },
+      distributionSortWork,
       legacyMainThreadMs: round(legacyMs),
       workerColdMs: round(workerColdMs),
       workerHotMs: round(workerHotMs),
@@ -159,6 +162,78 @@ async function runFixtureVerification() {
   } finally {
     removeFixture(fixture.root);
   }
+}
+
+async function verifyDistributionNumericSort(fixture) {
+  const storeFile = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
+  const source = fs.readFileSync(storeFile, "utf8").replaceAll("\r\n", "\n");
+  const start = source.indexOf("    const sortNumeric = (values) => {");
+  const end = source.indexOf("\n    const medianValues = (values) => medianSorted(sortNumeric(values));", start);
+  assert.ok(start > 0 && end > start);
+  const currentSort = source.slice(start, end);
+  assert.equal(source.split(currentSort).length, 2, "replace just the current numerical sorter");
+  const formerSort = "    const sortNumeric = (values) => values.sort((left, right) => left - right);";
+  const formerSource = source.replace(currentSort, formerSort)
+    .replace(/from "(\.\.?\/[^"]+)"/gu, (_, specifier) => `from ${JSON.stringify(new URL(specifier, storeFile).href)}`);
+  const { createShortVideoStore: createFormer } = await import(`data:text/javascript;base64,${Buffer.from(formerSource).toString("base64")}`);
+
+  const numericSort = new Function(`${currentSort}\nreturn sortNumeric;`)();
+  const ordinary = Array.from({ length: 128 }, (_, index) => ((index * 13) % 32) / 7);
+  ordinary[6] = Infinity;
+  ordinary[52] = -Infinity;
+  assert.deepEqual(Array.from(numericSort([...ordinary])), [...ordinary].sort((left, right) => left - right));
+  assert.ok(numericSort(ordinary.slice(0, 63)) instanceof Array, "small ratios use the existing sorter");
+  for (const special of [NaN, -0]) {
+    const values = [...ordinary];
+    values[11] = special;
+    const sorted = numericSort([...values]);
+    assert.ok(Array.isArray(sorted), "legacy numerical values use the original comparator");
+    assert.deepEqual(sorted, values.sort((left, right) => left - right));
+  }
+
+  function read(create) {
+    const store = create({ dbPath: fixture.dbPath, coverDbPath: fixture.coverDbPath, roots: [fixture.root],
+      skipStartupMaintenance: true, readOnly: true });
+    const arraySort = Array.prototype.sort;
+    const nativeSort = Float64Array.prototype.sort;
+    const nativeDescriptor = Object.getOwnPropertyDescriptor(Float64Array.prototype, "sort");
+    const prepare = DatabaseSync.prototype.prepare;
+    const queries = [];
+    const work = { comparatorCalls: 0, nativeValues: 0 };
+    try {
+      store.summary();
+      Array.prototype.sort = function (compare) {
+        if (this.length < 64 || String(compare) !== "(left, right) => left - right") return arraySort.call(this, compare);
+        return arraySort.call(this, (left, right) => {
+          work.comparatorCalls++;
+          return compare(left, right);
+        });
+      };
+      Float64Array.prototype.sort = function (...args) {
+        work.nativeValues += this.length;
+        return nativeSort.apply(this, args);
+      };
+      DatabaseSync.prototype.prepare = function (sql, ...args) {
+        queries.push(sql);
+        return prepare.call(this, sql, ...args);
+      };
+      return { data: store.likeDistribution(), queries, work };
+    } finally {
+      Array.prototype.sort = arraySort;
+      if (nativeDescriptor) Object.defineProperty(Float64Array.prototype, "sort", nativeDescriptor);
+      else delete Float64Array.prototype.sort;
+      DatabaseSync.prototype.prepare = prepare;
+      store.close();
+    }
+  }
+
+  const before = read(createFormer), after = read(createShortVideoStore);
+  assert.equal(JSON.stringify({ ...after.data, generatedAt: "" }), JSON.stringify({ ...before.data, generatedAt: "" }));
+  assert.deepEqual(after.queries, before.queries, "the exact native SQL sequence is unchanged");
+  assert.ok(before.work.comparatorCalls > 1_000_000);
+  assert.ok(after.work.comparatorCalls <= before.work.comparatorCalls / 10);
+  assert.ok(after.work.nativeValues - before.work.nativeValues >= after.data.insights.valueMap.ratioComparableTotal * 6);
+  return { before: before.work, after: after.work };
 }
 
 function watchFunctionSource(source) {
@@ -320,7 +395,28 @@ async function verifyWatchSinglePass() {
 }
 
 async function verifyRuntimeRouteAndInvalidation(fixture) {
-  const runtime = fixtureRuntime(fixture);
+  const futureWatch = "2099-01-01T00:00:00.000Z";
+  const database = new DatabaseSync(fixture.dbPath);
+  try {
+    database.prepare("UPDATE short_video_watch_history SET last_watched_at = ? WHERE video_id = ?")
+      .run(futureWatch, "fixture-000026");
+  } finally {
+    database.close();
+  }
+  const catalogMessages = [];
+  const runtime = fixtureRuntime(fixture, {}, {
+    catalogWorkerOptions: {
+      workerFactory(url, options) {
+        const worker = new Worker(url, options);
+        const postMessage = worker.postMessage.bind(worker);
+        worker.postMessage = (message) => {
+          catalogMessages.push(message.type);
+          postMessage(message);
+        };
+        return worker;
+      }
+    }
+  });
   try {
     const first = await runtimeRequest(runtime, "GET", "/api/short-videos/like-distribution");
     assert.equal(first.status, 200);
@@ -355,6 +451,7 @@ async function verifyRuntimeRouteAndInvalidation(fixture) {
     assert.equal(runtime.catalogWorkerDiagnostics().likeDistributionDispatches, 4, "a user-action mutation must force a new worker aggregate");
     assert.equal(afterAction.data.insights.personal.authorEfficiency.likedVideos, first.data.insights.personal.authorEfficiency.likedVideos - 1);
 
+    const messagesBeforeWatch = catalogMessages.length;
     const watch = await runtimeRequest(runtime, "PUT", "/api/short-videos/fixture-000001/watch", {
       progressMs: 900,
       completed: true
@@ -365,6 +462,9 @@ async function verifyRuntimeRouteAndInvalidation(fixture) {
     assert.equal(afterWatch.status, 200);
     assert.equal(runtime.catalogWorkerDiagnostics().likeDistributionDispatches, 5, "a watch mutation must force a new worker aggregate");
     assert.equal(afterWatch.data.insights.personal.watch.watchedTotal, afterAction.data.insights.personal.watch.watchedTotal + 1);
+    assert.equal(afterWatch.data.insights.personal.watch.lastWatchedAt, futureWatch, "watch insights must refresh even when their latest timestamp is unchanged");
+    assert.deepEqual(catalogMessages.slice(messagesBeforeWatch), ["invalidateWatch", "likeDistribution"],
+      "watch progress invalidates computed insights without resetting the catalog store and its recommendation cache");
 
     mutateCatalogFixture(fixture.dbPath, "fixture-000002");
     runtime.clearListCache();

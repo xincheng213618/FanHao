@@ -45,6 +45,8 @@ export function createGalleryPage(deps) {
   let photoPageRequest = null;
   let photoFullRequest = null;
   let photoAdjacentRequest = null;
+  const contiguousPhotoPrefixes = new WeakSet();
+  const imageListItemPositions = new WeakMap();
 
   function enter(options = {}) {
     if (state.gallery.mode === "cache") state.gallery.mode = "photo";
@@ -421,7 +423,7 @@ export function createGalleryPage(deps) {
         if (!data || !isCurrent()) return null;
       }
       const incoming = Array.isArray(data.items) ? data.items : [];
-      const items = mergeImageLibraryListItems(offset > 0 && !rebased ? currentList?.items : [], incoming);
+      const items = rebased ? incoming : mergeImageLibraryListItems(offset > 0 ? currentList?.items : [], incoming);
       const nextRawLoaded = rebased ? data.rawLoaded : imageLibraryNextOffset(data, offset);
       const nextTotal = Number(data.total ?? currentList?.total ?? nextRawLoaded);
       state.gallery.list = {
@@ -467,15 +469,28 @@ export function createGalleryPage(deps) {
   }
 
   function mergeImageLibraryListItems(existing = [], incoming = []) {
-    const merged = new Map();
-    for (const item of [...(existing || []), ...(incoming || [])]) {
-      const id = String(item?.id || item?.collectionId || item?.routePath || "");
-      const key = `${String(item?.type || "")}:${id}`;
-      // Missing identity retains the response and uses the renderer's full fallback.
-      if (id) merged.set(key, item);
-      else merged.set(item, item);
-    }
-    return [...merged.values()];
+    const previousIndex = imageListItemPositions.get(existing);
+    const positions = previousIndex || new Map();
+    const items = previousIndex ? existing.slice() : [];
+    // Transfer the index when publishing a new array. The old snapshot can
+    // remain mounted while the renderer checks the accepted list.
+    if (previousIndex) imageListItemPositions.delete(existing);
+    const append = (rows) => {
+      for (const item of rows || []) {
+        const id = String(item?.id || item?.collectionId || item?.routePath || "");
+        // Missing identity retains the response and uses the renderer's full fallback.
+        const key = id ? `${String(item?.type || "")}:${id}` : item;
+        const position = positions.get(key);
+        if (position === undefined) {
+          positions.set(key, items.length);
+          items.push(item);
+        } else items[position] = item;
+      }
+    };
+    if (!previousIndex) append(existing);
+    append(incoming);
+    imageListItemPositions.set(items, positions);
+    return items;
   }
 
   function clearReaderState() {
@@ -730,6 +745,20 @@ export function createGalleryPage(deps) {
     return [...merged.values()].sort((a, b) => Number(a.index || 0) - Number(b.index || 0));
   }
 
+  function cachedPhotoReaderPage(album, prefix, limit, total) {
+    const revision = photoImageRevision(album);
+    const directory = album.fullImages;
+    if (!revision || revision !== album.fullImagesRevision || !Array.isArray(directory) || directory.length !== total) return null;
+    if (!contiguousPhotoPrefixes.has(prefix)) {
+      if (!prefix.every((image, index) => Number(image?.index) === index + 1)) return null;
+      contiguousPhotoPrefixes.add(prefix);
+    }
+    const offset = prefix.length;
+    const page = directory.slice(offset, offset + limit);
+    // The offset must still refer to the same contiguous version-bound member range.
+    return page.length === limit && page.every((image, index) => Number(image?.index) === offset + index + 1) ? page : null;
+  }
+
   function loadPhotoReaderImages(limit) {
     const owner = readerOwner;
     const album = state.gallery.album;
@@ -748,14 +777,26 @@ export function createGalleryPage(deps) {
       try {
         const options = { signal: owner.controller.signal, cache: "no-store" };
         if (!owner.restartPhotoArchive) {
+          const cached = cachedPhotoReaderPage(album, currentImages, nextLimit, totalCount);
+          if (cached) {
+            // Let simultaneous calls share this continuation before publishing the next prefix.
+            await Promise.resolve();
+            if (!readerRequestCurrent(owner, album.id) || state.gallery.album !== album) return null;
+            const images = currentImages.concat(cached);
+            contiguousPhotoPrefixes.add(images);
+            state.gallery.album = { ...album, images, imageOffset: 0, imageLimit: images.length, imagesTruncated: images.length < totalCount };
+            return state.gallery.album;
+          }
           const data = await api(photoSetPath(album.id, { imageLimit: nextLimit, imageOffset: currentImages.length }), options);
           if (!readerRequestCurrent(owner, album.id)) return null;
           const nextAlbum = photoReaderAlbum(data, album.id);
           if (samePhotoArchive(album, nextAlbum) && Number(nextAlbum.imageCount ?? totalCount) === totalCount) {
             const images = mergePhotoReaderImages(currentImages, nextAlbum.images);
             if (images.length <= currentImages.length) throw new Error("没有读到更多图片，点一下重试");
+            const knownRevision = state.gallery.album.fullImagesRevision;
+            const fullImagesRevision = knownRevision && knownRevision === photoImageRevision(nextAlbum) ? knownRevision : "";
             state.gallery.album = { ...state.gallery.album, ...nextAlbum, images, imageOffset: 0, imageLimit: images.length,
-              imagesTruncated: images.length < totalCount };
+              imagesTruncated: images.length < totalCount, fullImagesRevision };
             state.gallery.cache = data.cache || state.gallery.cache;
             return state.gallery.album;
           }
@@ -796,15 +837,17 @@ export function createGalleryPage(deps) {
         if (photoFullRequest !== request || !readerRequestCurrent(owner, album.id)) return [];
         const nextAlbum = photoReaderAlbum(data, album.id);
         const fullImages = nextAlbum.images;
+        const fullImagesRevision = photoImageRevision(nextAlbum);
         const count = Number(nextAlbum.imageCount ?? fullImages.length);
         if (count !== fullImages.length) throw new Error("套图完整目录响应无效");
         if (!samePhotoArchive(currentAlbum, nextAlbum) || count !== total) {
           const firstPage = fullImages.slice(0, photoReaderInitialLimit());
-          replacePhotoReaderArchive(owner, { ...nextAlbum, images: firstPage, fullImages, imageOffset: 0,
+          replacePhotoReaderArchive(owner, { ...nextAlbum, images: firstPage, fullImages, fullImagesRevision, imageOffset: 0,
             imageLimit: firstPage.length, imagesTruncated: firstPage.length < count }, data.cache);
           return [];
         }
         state.gallery.album.fullImages = fullImages;
+        state.gallery.album.fullImagesRevision = fullImagesRevision;
         return fullImages;
       } catch (error) {
         if (photoFullRequest !== request || !readerRequestCurrent(owner, album.id)) return [];

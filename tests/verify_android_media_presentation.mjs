@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { captureCachedImageFence } from "../android-client/www/js/cache.js";
-import { channelConfig, tvSeriesCardNavigation } from "../android-client/www/platform/content-index/channel-views.js";
+import { channelConfig, normalizeChannelMode, tvSeriesCardNavigation } from "../android-client/www/platform/content-index/channel-views.js";
 import { formatBytes, formatDate, formatNumber } from "../android-client/www/js/format.js";
 import { appFunction, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 
@@ -19,8 +19,8 @@ function nested(text, name) {
 }
 function harness(input = source) {
   const document = createNavigationFixtureDocument(), calls = { covers: [], destinations: [] };
-  const c = vm.createContext({ document, channelConfig, tvSeriesCardNavigation, formatBytes, formatDate, formatNumber,
-    mediaWatchlist: null,
+  const c = vm.createContext({ document, channelConfig, normalizeChannelMode, tvSeriesCardNavigation, formatBytes, formatDate, formatNumber,
+    mediaWatchlist: null, channelRenderScope: null, nextEpisodeNavigation: null,
     absoluteUrl: (base, path) => new URL(path, base).href, getActiveUrl: () => "https://synthetic.invalid/",
     loadChannelPreviewImage: (...args) => calls.covers.push(args),
     updateChannelParams: (...args) => calls.destinations.push(["channel", ...args]),
@@ -30,7 +30,7 @@ function harness(input = source) {
   const top = input.replace(/^export /gm, "");
   vm.runInContext([appFunction(top, "movieMetadataHasSeriesConflict"), appFunction(top, "normalizeMediaMetadataItem"),
     appFunction(top, "mediaCardPresentation"), appFunction(top, "channelDataSignature"),
-    ...["mediaDetailModeForItem", "createChannelCard", "thumbFallbackText", "channelCardLabel", "channelCardTitle", "channelCardSubtitle", "channelFacts"].map(name => nested(input, name))].join("\n"), c);
+    ...["mediaDetailModeForItem", "channelEpisodeHint", "createChannelCard", "thumbFallbackText", "channelCardLabel", "channelCardTitle", "channelCardSubtitle", "channelFacts"].map(name => nested(input, name))].join("\n"), c);
   return { c, calls, card: (mode, item) => c.createChannelCard(mode, item, { index: 3 }), presentation: (mode, item) => plain(c.mediaCardPresentation(mode, item)) };
 }
 const SERIES_TITLE = "合成剧集";

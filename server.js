@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ADMIN_SCRIPT_DEFINITIONS } from "./lib/admin-script-registry.js";
+import { ADMIN_SCRIPT_DEFINITIONS, JAVDB_BATCH_PACING_ARGS } from "./lib/admin-script-registry.js";
 import { normalizeWorkCode as parseNormalizedWorkCode, workCodeKey } from "./lib/code-parser.js";
 import { hasLocalWorkMarkerPrefix, stripLocalWorkMarkerPrefix } from "./lib/local-work-marker.js";
 import { decodeInfoBuffer, isSubtitleLikeInfoText, parseInfoMetadata, renderInfoMetadataText } from "./lib/info-metadata.js";
@@ -77,7 +77,7 @@ import { sendJson, sendJsonParts, sendText, sendHtml, redirect, notFound } from 
 import { createServerHost } from "./src/platform/server/server-host.js";
 import { createStaticFileServer } from "./src/platform/server/static-files.js";
 import { createVideoProbeCacheService } from "./src/platform/server/video-probe-cache-service.js";
-import { classifyIntakeAds, fetchIntakeMetadata, probeIntakeVideo } from "./src/modules/fanhao/server/workflows/intake-files.js";
+import { classifyIntakeAds, fetchIntakeMetadata, fetchIntakeMetadataBatch, probeIntakeVideo } from "./src/modules/fanhao/server/workflows/intake-files.js";
 import { createVideoProbeService } from "./src/platform/server/video-probe-service.js";
 
 const product = SERVER_CONFIG.PRODUCT;
@@ -86,10 +86,12 @@ const withGallery = product.id === "suite";
 const sharedWorkSorter = createWorkSorter({
   displayWorkTitle,
   progressForWork: (work) => playbackProgressService.getWorkProgress(work),
-  metadataForWork: (work) => {
+  metadataForWork: (work, _options, sort) => {
     const infoRow = workInfoFacetRow(work.id);
+    const releaseDate = firstPresentText(infoRow?.release_date, work.infoSummary?.releaseDate);
+    if (sort === "releaseDesc" || sort === "releaseAsc") return { releaseDate };
     return {
-      releaseDate: firstPresentText(infoRow?.release_date, work.infoSummary?.releaseDate),
+      releaseDate,
       rating: firstPresentNumber(infoRow?.rating, work.infoSummary?.rating),
       ratingCount: firstPresentNumber(infoRow?.rating_count, work.infoSummary?.ratingCount) || 0,
       duration: firstPresentNumber(infoRow?.duration_minutes, work.infoSummary?.durationMinutes) || 0,
@@ -329,7 +331,7 @@ const favoriteStateService = createFavoriteStateService({
 const playbackProgressService = createPlaybackProgressService({
   getLibrary: () => library,
   getLibraryRevision: () => libraryPeopleCacheVersion,
-  publicFavoriteFolders: () => favoriteStateService.publicFavoriteFolders(),
+  publicFavoriteSummary: favoriteStateService.publicFavoriteSummary,
   recentWatchedDays: RECENT_WATCHED_DAYS,
   getUserState: accountUserStateService.state,
   userStateService: accountUserStateService
@@ -431,7 +433,7 @@ const mediaStreamService = createMediaStreamService({
   serveFilePreview: fileServer.serveFilePreview,
   serveRangedFile
 });
-const mediaFileRelocationService = createMediaFileRelocationService({ safeStat });
+const mediaFileRelocationService = createMediaFileRelocationService();
 const galleryMediaService = withGallery ? createGalleryMediaService({
   coverBoxSize: IMAGE_GALLERY_COVER_BOX_SIZE,
   coverGeneratorVersion: GALLERY_MEDIA_COVER_GENERATOR_VERSION,
@@ -441,6 +443,7 @@ const galleryMediaService = withGallery ? createGalleryMediaService({
   ffprobePath: FFPROBE_PATH,
   getImageGalleryDb,
   getImageLibraryIndex: imageLibraryIndexService.getMediaIndex,
+  publishedMediaById: photoLibraryStore.publishedMediaById,
   getLinkedVideoById: photoPublisherStore.videoById,
   mediaStreamService,
   normalizeExt,
@@ -840,6 +843,11 @@ const adminScriptService = createAdminScriptService({
   hasPerson: (personId) => library.peopleById.has(String(personId || "")),
   nodeCommand: process.execPath
 });
+const intakeMetadataProcess = {
+  python: PYTHON_PATH, script: path.join(PROJECT_ROOT, "tools", "lookup_intake_metadata.py"),
+  profile: JAVDB_115_COOKIE_PROFILE_DIR, cwd: PROJECT_ROOT,
+  pacing: JAVDB_BATCH_PACING_ARGS
+};
 const adminTaskService = createAdminTaskService({
   prepareProcess: product.id === "fanhao" ? createFanhaoProcessAdapter(SERVER_CONFIG) : undefined,
   cwd: PROJECT_ROOT,
@@ -1060,7 +1068,6 @@ const moduleRegistry = await discoverFanHaoModules({
   context: {
     moduleDeps: {
       system: {
-        canUseLanGuestSleep,
         admin: {
           accessAnalyticsService,
           adminActorAvatarService,
@@ -1109,6 +1116,7 @@ const moduleRegistry = await discoverFanHaoModules({
         ltxCatalog: {
           snapshotPath: path.join(DATA_DIR, "ltx-catalog.json"),
           getDb: () => hasCoreDb() ? getCoreDb() : null,
+          getLibraryStamp: () => hasCoreDb() ? tableDataStamp("local_works") : "",
           incomingRoots: SERVER_CONFIG.MEDIA_INTAKE_ROOTS,
           libraryRoots: LIBRARY_ROOTS,
           videoProbeService,
@@ -1127,8 +1135,13 @@ const moduleRegistry = await discoverFanHaoModules({
           getCoreDb, onIndexChanged: refreshLibrary,
           videoProbeService, requireLocalAdmin, readJsonBody, sendJson },
         subtitles: { cacheDir: path.join(DATA_DIR, "subtitles"), roots: [...LIBRARY_ROOTS, ...WESTERN_LIBRARY_ROOTS],
-          resolveWork: resolveLibraryWorkByPublicId, resolveVideo: resolveVideoFileByPublicId,
+          resolveWork: resolveLibraryWorkByPublicId, resolveVideo: resolveSubtitleVideoFile,
           requireLocalAdmin, readJsonBody, sendJson },
+        localLtx: {
+          getDb: () => hasCoreDb() ? getCoreDb() : null,
+          roots: LIBRARY_ROOTS, videoExtensions: VIDEO_EXTS, ffprobePath: FFPROBE_PATH,
+          relativeFromRoot, onIndexChanged: refreshLibrary
+        },
         workflows: {
           requireLocalAdmin, requestAccess: (req) => requestAccess(req), readJsonBody, sendJson,
           intake: {
@@ -1140,9 +1153,8 @@ const moduleRegistry = await discoverFanHaoModules({
             markFavorite: (id) => workLocalMutationService.setWorkLocalMarker(String(id), "A", true),
             probeVideo: (file) => probeIntakeVideo(FFPROBE_PATH, file),
             classifyAds: (unnumbered, numbered) => classifyIntakeAds(PYTHON_PATH, path.join(PROJECT_ROOT, "tools", "clean.py"), unnumbered, numbered),
-            fetchMetadata: (code, detailUrl) => fetchIntakeMetadata({ python: PYTHON_PATH,
-              script: path.join(PROJECT_ROOT, "tools", "lookup_intake_metadata.py"),
-              profile: JAVDB_115_COOKIE_PROFILE_DIR, cwd: PROJECT_ROOT }, code, detailUrl)
+            fetchMetadata: (code, detailUrl) => fetchIntakeMetadata(intakeMetadataProcess, code, detailUrl),
+            fetchMetadataBatch: (codes, options) => fetchIntakeMetadataBatch(intakeMetadataProcess, codes, options)
           }
         },
         diskUsage: {
@@ -1241,6 +1253,7 @@ const moduleRegistry = await discoverFanHaoModules({
         publicPerson,
         publicWork,
         publicWorkAvailability,
+        publicWorkPeopleCountRecord: workPresenterService.publicWorkPeopleCountRecord,
         rankingMissingSearchResult: rankingService.missingSearchResult,
         rankingMissingSearchWorks,
         rankingService,
@@ -1249,7 +1262,7 @@ const moduleRegistry = await discoverFanHaoModules({
         refreshLibrary,
         requestAccess: (req) => requestAccess(req),
         requireLocalAdmin,
-        requireTrustedFileMutation,
+        requireTrustedFileMutation: requireLocalAdmin,
         resolveLibraryPersonByPublicId,
         resolveLibraryWorkByPublicId,
         resolvePlayableVideoFile,
@@ -1313,6 +1326,7 @@ const moduleRegistry = await discoverFanHaoModules({
         releasePhotoSetLookup: imageLibraryIndexService?.clearPhotoSetLookup,
         publicAppConfig: appConfigService.publicConfig,
         readJsonBody,
+        requireHostAdministrator: requireTrustedNetworkPage,
         requireLocalAdmin,
         resolvePersonId: (personId) => resolveLibraryPersonByPublicId(personId),
         serveStatic,
@@ -1338,7 +1352,8 @@ const moduleRegistry = await discoverFanHaoModules({
       },
       shortVideos: {
         config: SERVER_CONFIG,
-        requireLocalAdmin
+        requireLocalAdmin,
+        requireHostAdministrator: requireTrustedNetworkPage
       },
       music: {
         dbPath: MUSIC_DB_PATH,
@@ -1381,8 +1396,8 @@ function emptyLibrary() {
 }
 
 const {
-  isSameTrustedNetworkOrigin,
-  isTrustedNetworkAccess,
+  requireAdministrator: checkAdministrator,
+  requireHostAdministrator: checkHostAdministrator,
   requestCorsOrigin,
   requestAccess,
   requestAuthState,
@@ -1695,6 +1710,15 @@ function resolveVideoFileByPublicId(videoId) {
   return direct?.type === "video" ? mediaFileRelocationService.resolve(direct) : null;
 }
 
+async function resolveSubtitleVideoFile(videoId, signal) {
+  signal.throwIfAborted();
+  const direct = library.filesById.get(decodeURIComponent(String(videoId || "")));
+  if (direct?.type !== "video") return null;
+  const stat = await fs.promises.stat(direct.path).catch(() => null);
+  signal.throwIfAborted();
+  return stat?.isFile() ? direct : mediaFileRelocationService.resolveMissingSource(direct, signal);
+}
+
 function coreImageUrl(row) {
   return workImageService.coreImageUrl(row);
 }
@@ -1816,21 +1840,12 @@ function rankingStamp() {
   return tableDataStamp("javdb_rankings");
 }
 
-function manualCoversStamp() {
-  let stamp = "";
-  for (const record of Object.values(userState.manualCovers || {})) {
-    const updatedAt = String(record?.updatedAt || "");
-    if (updatedAt > stamp) stamp = updatedAt;
-  }
-  return stamp;
-}
-
 function libraryPeopleStamp() {
-  return `${library.scannedAt || ""}:${libraryPeopleCacheVersion}:${actorProfileStamp()}:${manualCoversStamp()}`;
+  return `${library.scannedAt || ""}:${libraryPeopleCacheVersion}:${actorProfileStamp()}:${userStateService.manualCoverRevision()}`;
 }
 
 function personFallbackAvatarStamp() {
-  return `${library.scannedAt || ""}:${workCoverStamp()}:${workInfoStamp()}:${manualCoversStamp()}`;
+  return `${library.scannedAt || ""}:${workCoverStamp()}:${workInfoStamp()}:${userStateService.manualCoverRevision()}`;
 }
 
 function searchSourceStamp() {
@@ -2402,7 +2417,7 @@ function photoSetCoverUrl(albumId, updatedAt = "") {
 function resolvePlayableVideoFile(videoId) {
   const file = library.filesById.get(String(videoId || ""));
   if (file?.type === "video") return file;
-  return galleryMediaService.videoFile(galleryMediaService.byId(videoId));
+  return galleryMediaService.videoFile(galleryMediaService.byId(videoId), { useIndexedSize: true });
 }
 
 function localImageCacheRow(file) {
@@ -2479,33 +2494,11 @@ function pagedWorksPayload(works, url, extra = {}) {
 }
 
 function requireTrustedNetworkPage(req, res, errorMessage) {
-  const auth = requestAuthState(req, new URL(req.url || "/", "http://localhost"));
-  if (auth.user?.role !== "admin" && !auth.localAdministrator) {
-    sendJson(res, 403, { error: "需要管理员权限" });
-    return false;
-  }
-  const access = requestAccess(req);
-  if (!isTrustedNetworkAccess(access) || !isSameTrustedNetworkOrigin(req, access)) {
-    sendJson(res, 403, { error: errorMessage });
-    return false;
-  }
-  return true;
+  return checkHostAdministrator(req, res, errorMessage);
 }
 
 function requireLocalAdmin(req, res) {
-  return requireTrustedNetworkPage(req, res, "后台管理只能在本机或局域网同源页面使用");
-}
-
-function canUseLanGuestSleep(req, url) {
-  const auth = requestAuthState(req, url);
-  if (auth.reason !== "app" || auth.user || !auth.access.clientIsLan || !auth.access.hostIsLan) return false;
-  if (!req.headers.origin || !isSameTrustedNetworkOrigin(req, auth.access)) return false;
-  return !Object.keys(req.headers).some(header => header.startsWith("x-forwarded-")
-    || ["forwarded", "via", "x-real-ip", "cf-connecting-ip"].includes(header));
-}
-
-function requireTrustedFileMutation(req, res) {
-  return requireTrustedNetworkPage(req, res, "删除本地文件只能在本机或局域网同源页面使用");
+  return checkAdministrator(req, res);
 }
 
 async function routeApi(req, res, url) {
@@ -2565,6 +2558,7 @@ const serverHost = createServerHost({
     imageReaderCacheService.beginStop();
     mediaBlobStore.beginStop();
     workCoverMutationService.beginStop();
+    adminTaskService.beginStop();
     return moduleRegistry.beginStop();
   },
   stop: async () => {
@@ -2578,7 +2572,7 @@ const serverHost = createServerHost({
     // Preserve the shutdown order, while one failed cleanup must not skip the
     // remaining workers, modules or account databases.
     for (const closeResource of [
-      () => accessAnalyticsService.close(), () => workMoveJobService.close(),
+      () => adminTaskService.stop(), () => accessAnalyticsService.close(), () => workMoveJobService.close(),
       () => actorProfilePublicationLifecycleService.close(), () => actorProfileOutboxService.close(),
       () => moduleRegistry.stop(), () => accountUserStateService.close(), () => closeAccounts()
     ]) {

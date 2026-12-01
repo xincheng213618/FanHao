@@ -141,6 +141,19 @@ try {
   assert.deepEqual(await discoverVideoSubtitles(video, options()), found); checks++;
   assert.deepEqual(await discoverVideoSubtitles(file("EMPTY-001.mp4"), options()), []); checks++;
 
+  const discoveryVideo = file("DISCOVERY-001.mp4");
+  const discoverySubtitle = path.join(media, "DISCOVERY-001.zh-CN.srt");
+  fs.writeFileSync(discoverySubtitle, content);
+  const discoveryRealpath = fsp.realpath;
+  try {
+    fsp.realpath = async (filePath, ...args) => {
+      const realPath = await discoveryRealpath(filePath, ...args);
+      if (filePath === discoverySubtitle) fs.appendFileSync(discoveryVideo.path, "changed during discovery");
+      return realPath;
+    };
+    await reject(discoverVideoSubtitles(discoveryVideo, options()), "SUBTITLE_VIDEO_CHANGED", 409);
+  } finally { fsp.realpath = discoveryRealpath; }
+
   const junction = path.join(media, "escape");
   fs.symlinkSync(other, junction, process.platform === "win32" ? "junction" : "dir");
   try {
@@ -227,11 +240,12 @@ try {
   const mappedVideo = file("SMB-001.mp4", mappedDirectory);
   const mappedOptions = { roots: [mappedRoot] };
   const nativeRealpath = fs.realpathSync.native;
+  const asyncRealpath = fsp.realpath;
   const canonicalRoot = process.platform === "win32" ? "\\\\fixture-smb\\media" : path.join(directory, "canonical-share");
   const otherCanonical = process.platform === "win32" ? "\\\\other-smb\\media" : path.join(directory, "other-share");
   let mapping = canonicalRoot;
   let escape = "";
-  fs.realpathSync.native = (value, ...args) => {
+  const mappedPath = (value) => {
     const absolute = path.resolve(String(value));
     const relative = path.relative(mappedRoot, absolute);
     if (relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))) {
@@ -239,8 +253,10 @@ try {
         || escape === "subtitle" && relative.endsWith(".srt");
       return path.join(escaped ? otherCanonical : mapping, relative);
     }
-    return nativeRealpath(value, ...args);
+    return null;
   };
+  fs.realpathSync.native = (value, ...args) => mappedPath(value) ?? nativeRealpath(value, ...args);
+  fsp.realpath = async (value, ...args) => mappedPath(value) ?? await asyncRealpath(value, ...args);
   try {
     const mapped = await writeSubtitleBesideVideo(mappedVideo, content, mappedOptions);
     assert.equal(mapped.path, path.join(mappedDirectory, "SMB-001.zh-CN.srt"));
@@ -266,7 +282,7 @@ try {
     } finally { fsp.open = open; mapping = canonicalRoot; }
     assert(fs.readFileSync(mapped.path).equals(content));
     assert(!fs.readdirSync(mappedDirectory).some(name => name.startsWith(".fanhao-subtitle-"))); checks++;
-  } finally { fs.realpathSync.native = nativeRealpath; }
+  } finally { fs.realpathSync.native = nativeRealpath; fsp.realpath = asyncRealpath; }
 
   const unsupported = file("NO-LINK-001.mp4");
   const link = fs.linkSync;

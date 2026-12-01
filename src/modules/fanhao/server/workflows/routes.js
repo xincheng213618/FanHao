@@ -45,12 +45,16 @@ export async function routeFileWorkflows(req, res, url, { intake, requireLocalAd
       res.once("close", abort);
       try { result = await intake[route](input, { signal: controller.signal }); }
       finally { res.off("close", abort); }
-    } else if (["scan", "metadata", "prepare", "open"].includes(route) && req.method === "POST") result = await intake[route](await readJsonBody(req));
+    } else if (["scan", "metadata", "metadata-batch", "prepare", "open"].includes(route) && req.method === "POST") result = await intake[route](await readJsonBody(req));
     else {
       const match = /^jobs\/([0-9a-f-]{36})(?:\/(run|cancel))?$/.exec(route);
-      if (match && !match[2] && req.method === "GET") result = intake.detail(match[1]);
+      if (match && !match[2] && req.method === "GET") result = intake.detail(match[1], { cancelReceipt: url.searchParams.get("cancelReceipt") === "1" });
       else if (match?.[2] === "run" && req.method === "POST") { result = intake.run(match[1], await readJsonBody(req)); status = 202; }
-      else if (match?.[2] === "cancel" && req.method === "POST") result = intake.cancel(match[1]);
+      else if (match?.[2] === "cancel" && req.method === "POST") {
+        const input = await readJsonBody(req);
+        if (res.destroyed) return true;
+        result = await intake.cancel(match[1], input || {});
+      }
       else { sendJson(res, 404, { error: "洗版接口不存在" }); return true; }
     }
     sendJson(res, status, result);

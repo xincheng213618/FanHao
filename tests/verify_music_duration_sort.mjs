@@ -64,7 +64,7 @@ const noIndexFactory = (await import(moduleUrl(storeSource, "store.js", { "./sch
 const testedFactory = negative ? noIndexFactory : createMusicStore;
 const temporary = createVerifiedTempDir("fanhao-music-duration-");
 const owners = [], savedPrepare = DatabaseSync.prototype.prepare, savedExec = DatabaseSync.prototype.exec, savedNow = Date.now;
-let opening = false, captured, work = null, fault = null, indexBuildAttempts = 0, clock = 1800000000000, comparisons = 0, policyCases = 0, errors = 0;
+let opening = false, captured, work = null, adjacentWork = null, fault = null, indexBuildAttempts = 0, clock = 1800000000000, comparisons = 0, policyCases = 0, errors = 0;
 Date.now = () => clock;
 const isPage = sql => sql.includes("FROM music_tracks t") && sql.includes("LEFT JOIN music_artists")
   && sql.includes("LIMIT ? OFFSET ?") && sql.includes("ORDER BY t.duration_ms DESC, t.title COLLATE NOCASE ASC");
@@ -76,6 +76,7 @@ DatabaseSync.prototype.exec = function(sql, ...args) {
 DatabaseSync.prototype.prepare = function(sql, ...rest) {
   if (opening) captured = this;
   const page = isPage(sql), measured = work?.db === this && page;
+  const adjacency = adjacentWork?.db === this && /^\s*SELECT t\.id\b/u.test(sql) && sql.includes("LIMIT 2000") ? adjacentWork : null;
   if (fault?.kind === "page" && page && fault.phase === "prepare") { const error = fault.error; fault = null; throw error; }
   let executable = sql;
   if (measured && work.instrument) executable = sql.replace("WHERE t.status = 'ok'", "WHERE t.status = 'ok' AND fixture_duration_visit(t.id) IS t.id")
@@ -83,11 +84,21 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
     .replace("al.id = t.album_id", "al.id = fixture_duration_album(t.album_id)")
     .replace("s.track_id = t.id", "s.track_id = fixture_duration_state(t.id)");
   const statement = savedPrepare.call(this, executable, ...rest), db = this;
-  if (!page) return statement;
+  if (!page && !adjacency) return statement;
   return new Proxy(statement, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
     return (...args) => {
+      if (adjacency && key === "iterate") {
+        return (function* () {
+          for (const row of value.apply(target, args)) { adjacency.iterated++; yield row; }
+        })();
+      }
+      if (adjacency && key === "all") {
+        const rows = value.apply(target, args);
+        adjacency.bulkRows += rows.length;
+        return rows;
+      }
       if (fault?.kind === "page" && key === fault.phase) { const error = fault.error; fault = null; throw error; }
       if (measured && key === "all") {
         const explain = text => savedPrepare.call(db, "EXPLAIN QUERY PLAN " + text).all(...args).map(row => row.detail);
@@ -321,7 +332,49 @@ function verifyScale() {
     const clean = value => { const { result: _result, sql: _sql, bindings: _bindings, ...metrics } = value; return metrics; };
     measurements.push({ query, before: clean(before), after: clean(after) });
   }
+  verifyAdjacencyScale(current);
   return measurements;
+}
+
+function verifyAdjacencyScale(owner) {
+  const { db, store } = owner;
+  // These formerly implicit NOCASE ties must retain native traversal order.
+  db.exec("UPDATE music_tracks SET title = 'Same title' WHERE id IN ('t000001','t000002');");
+  const readDetail = (id, query) => {
+    adjacentWork = { db, iterated: 0, bulkRows: 0 };
+    try {
+      const detail = store.trackDetail(id, request(query));
+      const { iterated, bulkRows } = adjacentWork;
+      return { prevId: detail.prevId, nextId: detail.nextId, iterated, bulkRows };
+    } finally { adjacentWork = null; }
+  };
+  for (const sort of ["album", "title", "artist", "duration"]) {
+    // The pre-change adjacency SQL is the native ordering and cap oracle.
+    const rows = db.prepare(`SELECT t.id FROM music_tracks t
+      LEFT JOIN music_artists a ON a.id = t.artist_id
+      LEFT JOIN music_track_state s ON s.track_id = t.id
+      WHERE t.status = 'ok' ORDER BY ${trackOrderSql(sort)} LIMIT 2000`).all();
+    for (const [position, iterated, bulkRows] of [[0,2,0], [2,4,0], [30,32,0], [31,32,2000], [1000,32,2000], [1999,32,2000]]) {
+      assert.deepEqual(readDetail(rows[position].id, `sort=${sort}`), {
+        prevId: rows[position - 1]?.id || "", nextId: rows[position + 1]?.id || "", iterated, bulkRows
+      }, `${sort} position ${position}`);
+    }
+    assert.deepEqual(readDetail("t090000", `sort=${sort}`), { prevId: "", nextId: "", iterated: 32, bulkRows: 2000 }, `${sort} outside the cap`);
+  }
+  assert.equal(db.isTransaction, false, "partial native iterators leave no active transaction");
+
+  db.exec("CREATE TEMP VIEW MUSIC_TRACKS AS SELECT * FROM main.music_tracks t");
+  try {
+    const shadow = readDetail("t000001", "sort=duration");
+    assert.deepEqual(shadow, { prevId: "", nextId: "t000002", iterated: 0, bulkRows: 2000 }, "TEMP view keeps the former bulk execution");
+  } finally { db.exec("DROP VIEW temp.MUSIC_TRACKS"); }
+  const stateSort = readDetail("t000001", "sort=played");
+  assert.equal(stateSort.iterated, 0, "state sorts do not make a second pass");
+  assert.equal(stateSort.bulkRows, 2000);
+
+  db.exec("DROP INDEX idx_music_tracks_duration_sort");
+  assert.deepEqual(readDetail("t000001", "sort=duration"),
+    { prevId: "", nextId: "t000002", iterated: 0, bulkRows: 2000 }, "duration sort without its index keeps the original full read");
 }
 
 try {

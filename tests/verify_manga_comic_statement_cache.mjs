@@ -20,9 +20,14 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-manga-comic-statement
 const files = new Set(), handles = new Set(), statementSql = new WeakMap(), stats = new Map();
 const originals = { prepare: DatabaseSync.prototype.prepare, get: StatementSync.prototype.get, stat: fs.statSync };
 const comicSql = "SELECT * FROM manga_comics WHERE cache_key = ?";
+const pointQueries = new Map([
+  ["SELECT * FROM manga_chapters WHERE cache_key = ? AND chapter_index = ?", "chapter"],
+  ["SELECT * FROM manga_images WHERE cache_key = ? AND chapter_index = ? AND image_index = ?", "image"]
+]);
 let opening = null, fault = null, measured = null, comparisons = 0;
 function counters(db) {
-  if (!stats.has(db)) stats.set(db, { comicPrepares: 0, comicReads: 0, imagePrepares: 0 });
+  if (!stats.has(db)) stats.set(db, { comicPrepares: 0, comicReads: 0, imagePrepares: 0,
+    pointPrepares: { chapter: 0, image: 0 }, pointReads: { chapter: 0, image: 0 } });
   return stats.get(db);
 }
 DatabaseSync.prototype.prepare = function (sql, ...args) {
@@ -31,7 +36,12 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
   if (sql === comicSql) {
     count.comicPrepares++;
     if (measured?.db === this) measured.prepares++;
-    if (fault?.db === this && fault.phase === "prepare") { fault.reached = true; throw fault.error; }
+    if (fault?.db === this && !fault.point && fault.phase === "prepare") { fault.reached = true; throw fault.error; }
+  }
+  const point = pointQueries.get(sql);
+  if (point) {
+    count.pointPrepares[point]++;
+    if (fault?.db === this && fault.point === point && fault.phase === "prepare") { fault.reached = true; throw fault.error; }
   }
   if (sql.includes("FROM manga_images") && sql.includes("LIMIT 1")) count.imagePrepares++;
   const statement = originals.prepare.call(this, sql, ...args); statementSql.set(statement, { db: this, sql }); return statement;
@@ -41,7 +51,12 @@ StatementSync.prototype.get = function (...args) {
   if (owner?.sql === comicSql) {
     counters(owner.db).comicReads++;
     if (measured?.db === owner.db) measured.reads++;
-    if (fault?.db === owner.db && fault.phase === "get") { fault.reached = true; throw fault.error; }
+    if (fault?.db === owner.db && !fault.point && fault.phase === "get") { fault.reached = true; throw fault.error; }
+  }
+  const point = pointQueries.get(owner?.sql);
+  if (point) {
+    counters(owner.db).pointReads[point]++;
+    if (fault?.db === owner.db && fault.point === point && fault.phase === "get") { fault.reached = true; throw fault.error; }
   }
   return originals.get.apply(this, args);
 };
@@ -79,6 +94,63 @@ function measure(owner, keys) {
   measured = { db: owner.db, file: owner.file, prepares: 0, reads: 0, sourceChecks: 0 };
   try { for (const key of keys) assert(owner.reader.comic(key)); return { ...measured, db: undefined, file: undefined }; }
   finally { measured = null; }
+}
+function addPoints(db, title, imagePath) {
+  db.prepare("INSERT INTO manga_chapters(cache_key,chapter_index,title) VALUES('key',1,?)").run(title);
+  db.prepare("INSERT INTO manga_images(cache_key,chapter_index,image_index,local_path) VALUES('key',1,1,?)").run(imagePath);
+}
+function comparePoint(pair, point, ...args) {
+  const before = pair.previous.reader[point](...args), after = pair.current.reader[point](...args);
+  assert.equal(JSON.stringify(after), JSON.stringify(before), `${point} exact native reader result`);
+  comparisons++;
+  return after;
+}
+function verifyImagePoints() {
+  const fixture = database("chapter-image-points"); add(fixture.writer, "key", "point fixture");
+  addPoints(fixture.writer, "Chapter", "image.png");
+  const readers = pair(fixture.file);
+  for (let i = 0; i < 600; i++) {
+    assert(comparePoint(readers, "chapter", "key", 1));
+    assert(comparePoint(readers, "image", "key", 1, 1));
+  }
+  const before = counters(readers.previous.db), after = counters(readers.current.db);
+  const work = { before: { ...before.pointPrepares }, after: { ...after.pointPrepares }, reads: { ...after.pointReads } };
+  assert.deepEqual(work, { before: { chapter: 600, image: 600 }, after: { chapter: 1, image: 1 }, reads: { chapter: 600, image: 600 } });
+  assert.deepEqual(before.pointReads, after.pointReads);
+
+  for (const args of [["missing", 1, 1], ["key", 2, 1], ["key", Symbol("legacy"), 1], ["key", 1, Symbol("legacy")]]) {
+    comparePoint(readers, "chapter", ...args.slice(0, 2));
+    comparePoint(readers, "image", ...args);
+  }
+  fixture.writer.exec("UPDATE manga_chapters SET title = 'Fresh Chapter'; UPDATE manga_images SET local_path='fresh.png'");
+  assert.equal(comparePoint(readers, "chapter", "key", 1).title, "Fresh Chapter");
+  const image = comparePoint(readers, "image", "key", 1, 1);
+  assert.equal(image.local_path, "fresh.png");
+  image.local_path = "caller edit";
+  assert.equal(comparePoint(readers, "image", "key", 1, 1).local_path, "fresh.png");
+  fixture.writer.exec("ALTER TABLE manga_images ADD COLUMN extra TEXT DEFAULT 'new column'");
+  assert.equal(comparePoint(readers, "image", "key", 1, 1).extra, "new column");
+  fixture.writer.exec("UPDATE manga_images SET bytes=9223372036854775807");
+  assert.equal(comparePoint(readers, "image", "key", 1, 1), null);
+  fixture.writer.exec("UPDATE manga_images SET bytes=24");
+  assert.equal(comparePoint(readers, "image", "key", 1, 1).bytes, 24);
+
+  for (const [point, args, other, otherArgs] of [
+    ["chapter", ["key", 1], "image", ["key", 1, 1]], ["image", ["key", 1, 1], "chapter", ["key", 1]]
+  ]) {
+    const unaffected = after.pointPrepares[other];
+    for (const phase of ["get", "prepare"]) {
+      fault = { db: readers.current.db, point, phase, reached: false, error: new Error(`fixture ${point} ${phase} failure`) };
+      assert.equal(readers.current.reader[point](...args), null);
+      assert(fault.reached); fault = null;
+    }
+    const prepares = after.pointPrepares[point];
+    assert(comparePoint(readers, point, ...args));
+    assert.equal(after.pointPrepares[point], prepares + 1);
+    assert(comparePoint(readers, other, ...otherArgs));
+    assert.equal(after.pointPrepares[other], unaffected);
+  }
+  return work;
 }
 let metrics;
 try {
@@ -137,11 +209,15 @@ try {
   assert.equal(compare(legacy, "KEY").title, "second");
 
   const original = database("replacement"); add(original.writer, "key", "before replacement");
+  addPoints(original.writer, "before chapter", "before.png");
   original.writer.close();
   const fixed = new Date("2026-01-01T00:00:00.000Z"); fs.utimesSync(original.file, fixed, fixed);
-  const replacement = database("next-file"); add(replacement.writer, "key", "after replacement"); replacement.writer.close();
+  const replacement = database("next-file"); add(replacement.writer, "key", "after replacement");
+  addPoints(replacement.writer, "after chapter", "after.png"); replacement.writer.close();
   fs.utimesSync(replacement.file, fixed, fixed);
   const replacing = pair(original.file); compare(replacing, "key");
+  assert.equal(comparePoint(replacing, "chapter", "key", 1).title, "before chapter");
+  assert.equal(comparePoint(replacing, "image", "key", 1, 1).local_path, "before.png");
   const oldIdentity = fs.statSync(original.file, { bigint: true });
   // Windows cannot rename SQLite's live handles. Close only captured fixture
   // connections; keep the owners and their prepared statement fields intact.
@@ -152,6 +228,8 @@ try {
   const newIdentity = fs.statSync(original.file, { bigint: true });
   assert.equal(newIdentity.mtimeNs, oldIdentity.mtimeNs); assert.notEqual(newIdentity.ino, oldIdentity.ino);
   assert.equal(compare(replacing, "key").title, "after replacement", "a new file uses a new connection and statement");
+  assert.equal(comparePoint(replacing, "chapter", "key", 1).title, "after chapter");
+  assert.equal(comparePoint(replacing, "image", "key", 1, 1).local_path, "after.png");
   const missing = database("disappearing"); add(missing.writer, "key", "returns later"); missing.writer.close();
   const missingReaders = pair(missing.file); compare(missingReaders, "key");
   for (const reader of Object.values(missingReaders)) reader.db.close();
@@ -166,6 +244,7 @@ try {
   assert.equal(metrics.current.sourceChecks, metrics.previous.sourceChecks, "every reader call retains its file-identity probe");
   assert.equal(metrics.current.sourceChecks, 600);
   assert.equal(metrics.current.prepares, 1, "comic compilation is reused within its owning native connection");
+  console.log(JSON.stringify({ check: "manga-image-point-statements", ...verifyImagePoints() }));
 } finally {
   fault = null; measured = null; opening = null;
   DatabaseSync.prototype.prepare = originals.prepare; StatementSync.prototype.get = originals.get; fs.statSync = originals.stat;

@@ -44,6 +44,8 @@ export function artistFacet(db, language = "", selectedArtistId = "") {
 
 
 export const ALBUM_FACET_COLUMNS = "al.id,al.artist_id,al.title,al.year,al.cover_path,al.track_count,al.duration_ms,al.size_bytes,al.updated_at";
+const UPDATED_ALBUM_WINDOW_ROWS = 800;
+const updatedAlbumWindows = new WeakMap();
 
 export function prepareAlbumFacet(db, sql) {
   try {
@@ -59,10 +61,62 @@ export function prepareAlbumFacet(db, sql) {
   }
 }
 
+export function readTitleOnlyAlbumSuggestions(db, original, like) {
+  if (db.isTransaction !== false || !original.sourceSQL?.includes(ALBUM_FACET_COLUMNS)) return null;
+  try {
+    // Keep small catalogues on the original query. This admission read stays
+    // on the rank index and stops after a fixed number of albums.
+    if (!db.prepare(`SELECT 1 FROM main.music_albums INDEXED BY idx_music_albums_track_count
+      LIMIT 1 OFFSET 1023`).get()) return null;
+    db.exec("BEGIN");
+    try {
+      const schema = db.prepare(`SELECT
+        (SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = 'music_artists') AS artists,
+        (SELECT sql FROM main.sqlite_schema WHERE type = 'index' AND name = 'idx_music_albums_track_count') AS rank_index,
+        EXISTS (SELECT 1 FROM pragma_table_list('music_albums') WHERE schema = 'main' AND type = 'table' AND wr = 0)
+          AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo('music_albums', 'main') WHERE name = '_rowid_' COLLATE NOCASE OR hidden <> 0)
+          AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo('music_artists', 'main') WHERE hidden <> 0)
+          AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN ('music_albums', 'music_artists'))
+          AND NOT EXISTS (SELECT 1 FROM pragma_function_list() WHERE name = 'like' AND builtin = 0)
+          AS eligible`).get();
+      if (schema?.eligible !== 1 || !/^CREATE\s+TABLE\s+music_artists\s*\(\s*id\s+TEXT\s+PRIMARY\s+KEY\s*,/iu.test(schema.artists || "")
+        || schema.rank_index !== "CREATE INDEX idx_music_albums_track_count ON music_albums(track_count DESC, title COLLATE NOCASE)") return null;
+      if (db.prepare(`SELECT 1 FROM music_artists WHERE name LIKE ? ESCAPE '\\' LIMIT 1`).get(like)) return null;
+      const [rank, join, ...rest] = db.prepare(`EXPLAIN QUERY PLAN ${original.sourceSQL}`).all(like, like);
+      if (rank?.detail !== "SEARCH al USING INDEX idx_music_albums_track_count (track_count>?)"
+        || join?.detail !== "SEARCH a USING INDEX sqlite_autoindex_music_artists_1 (id=?) LEFT-JOIN" || rest.length) return null;
+
+      // Artist names cannot match in this snapshot. Keep the original index
+      // tie order and defer the table and artist reads until the top five.
+      return db.prepare(`
+        WITH picked AS MATERIALIZED (
+          SELECT al._rowid_ AS album_rowid, al.track_count, al.title
+          FROM music_albums al INDEXED BY idx_music_albums_track_count
+          WHERE al.track_count > 0 AND al.title LIKE ? ESCAPE '\\'
+          ORDER BY al.track_count DESC, al.title COLLATE NOCASE LIMIT 5
+        )
+        SELECT ${ALBUM_FACET_COLUMNS}, a.name AS artist_name
+        FROM picked CROSS JOIN music_albums al ON al._rowid_ = picked.album_rowid
+        LEFT JOIN music_artists a ON a.id = al.artist_id
+        ORDER BY picked.track_count DESC, picked.title COLLATE NOCASE, picked.album_rowid ASC
+      `).all(like);
+    } finally {
+      db.exec("ROLLBACK");
+    }
+  } catch {
+    return null;
+  }
+}
+
 export function readUpdatedAlbumPage(db, originalSql, order, limit, offset) {
+  const allowWindow = db.isTransaction === false
+    && Number.isSafeInteger(limit) && limit > 0 && limit <= UPDATED_ALBUM_WINDOW_ROWS
+    && Number.isSafeInteger(offset) && offset >= 0 && Number.isSafeInteger(offset + limit);
   db.exec("SAVEPOINT music_updated_album_page");
+  let nextWindow;
   try {
     let statement;
+    let pageOrder;
     try {
       const schema = db.prepare(`SELECT
         (SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = 'music_artists' COLLATE NOCASE) AS artists,
@@ -86,7 +140,7 @@ export function readUpdatedAlbumPage(db, originalSql, order, limit, offset) {
 
       // The former temp sort breaks ties in album scan order. Reproduce that
       // order explicitly, using sequential reads and deferring artist lookup.
-      const pageOrder = `${order}, ${ties}`;
+      pageOrder = `${order}, ${ties}`;
       statement = db.prepare(`WITH page AS MATERIALIZED (
         SELECT al._rowid_ AS album_rowid FROM music_albums al NOT INDEXED
         ORDER BY ${pageOrder} LIMIT ? OFFSET ?
@@ -99,10 +153,82 @@ export function readUpdatedAlbumPage(db, originalSql, order, limit, offset) {
       // Unrecognized or unavailable plans retain the original preparation.
       return null;
     }
-    return statement.all(limit, offset);
+    const revision = allowWindow ? updatedAlbumWindowRevision(db) : null;
+    if (!revision) return statement.all(limit, offset);
+    const read = readSequentialAlbumPage(db, statement, pageOrder, limit, offset, revision);
+    nextWindow = read.window;
+    return read.rows;
   } finally {
     db.exec("RELEASE music_updated_album_page");
+    if (nextWindow) updatedAlbumWindows.set(db, nextWindow);
   }
+}
+
+function updatedAlbumWindowRevision(db) {
+  try {
+    // The eligibility checks already pinned this connection's main snapshot.
+    const main = db.prepare(`SELECT data_version, total_changes() AS changes,
+      (SELECT schema_version FROM pragma_schema_version) AS schema_version
+      FROM pragma_data_version`).get();
+    const temp = db.prepare("PRAGMA temp.schema_version").get()?.schema_version;
+    if ([main?.data_version, main?.changes, main?.schema_version, temp].every(Number.isSafeInteger)) {
+      return `${main.data_version}:${main.changes}:${main.schema_version}:${temp}`;
+    }
+  } catch {}
+  return null;
+}
+
+function readSequentialAlbumPage(db, fallback, pageOrder, limit, offset, revision) {
+  const cached = updatedAlbumWindows.get(db);
+  let window = cached?.revision === revision && cached.pageOrder === pageOrder ? cached : null;
+  const relativeOffset = window?.ids ? offset - window.offset : -1;
+  let ids;
+  if (window?.ids && relativeOffset >= 0 && (relativeOffset + limit <= window.ids.length
+    || window.ids.length < UPDATED_ALBUM_WINDOW_ROWS)) {
+    ids = window.ids.subarray(relativeOffset, relativeOffset + limit);
+  } else if (window?.nextOffset === offset) {
+    // A first or unrelated page keeps the existing sort. After a contiguous
+    // page request, remember only a bounded run of ordered row identities.
+    const candidates = readUpdatedAlbumRowIds(db, pageOrder, offset);
+    if (candidates) {
+      window = { offset, ids: candidates };
+      ids = candidates.subarray(0, limit);
+    }
+  }
+  const rows = ids ? hydrateUpdatedAlbumIds(db, ids) : null;
+  if (ids && rows === null) window = null;
+  return {
+    rows: rows ?? fallback.all(limit, offset),
+    window: { ...window, revision, pageOrder, nextOffset: offset + limit }
+  };
+}
+
+function readUpdatedAlbumRowIds(db, pageOrder, offset) {
+  let statement;
+  try {
+    statement = db.prepare(`SELECT al._rowid_ FROM music_albums al NOT INDEXED ORDER BY ${pageOrder} LIMIT ? OFFSET ?`);
+    statement.setReadBigInts(true);
+    statement.setReturnArrays(true);
+  } catch {
+    return null;
+  }
+  return BigInt64Array.from(statement.all(UPDATED_ALBUM_WINDOW_ROWS, offset), row => row[0]);
+}
+
+function hydrateUpdatedAlbumIds(db, ids) {
+  if (!ids.length) return [];
+  let statement;
+  try {
+    const placeholders = Array.from(ids, (_id, position) => `(${position}, ?)`).join(", ");
+    statement = db.prepare(`WITH page(position, album_rowid) AS MATERIALIZED (VALUES ${placeholders})
+      SELECT ${ALBUM_FACET_COLUMNS}, a.name AS artist_name
+      FROM page CROSS JOIN music_albums al ON al._rowid_ = page.album_rowid
+      LEFT JOIN music_artists a ON a.id = al.artist_id
+      ORDER BY page.position`);
+  } catch {
+    return null;
+  }
+  return statement.all(...ids);
 }
 
 export function albumFacet(db, artistId = "", genre = "", language = "", selectedAlbumId = "") {

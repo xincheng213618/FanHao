@@ -67,6 +67,7 @@ export function createShortVideosRuntime({
   notFound,
   readJsonBody,
   requireLocalAdmin,
+  requireHostAdministrator = requireLocalAdmin,
   sendJson,
   serveDownloadFile = null,
   sharedCache,
@@ -109,13 +110,20 @@ export function createShortVideosRuntime({
   } finally {
     store.close();
   }
-  const catalogWorker = createShortVideoCatalogWorkerClient({
+  const catalogOptions = {
     ...catalogWorkerOptions,
     dbPath,
     downloadManagerDbPath,
     ffmpegPath,
     roots
-  });
+  };
+  // Cold author aggregation and recommendation ranking can each occupy a
+  // worker for seconds. Keep ordinary feed reads independent of both.
+  const catalogWorker = createShortVideoCatalogWorkerClient(catalogOptions);
+  const authorCatalogWorker = createShortVideoCatalogWorkerClient(catalogOptions);
+  const feedCatalogWorker = createShortVideoCatalogWorkerClient(catalogOptions);
+  const suggestionCatalogWorker = createShortVideoCatalogWorkerClient({ pendingRequestLimit: 4, ...catalogOptions });
+  const catalogWorkers = [catalogWorker, authorCatalogWorker, feedCatalogWorker, suggestionCatalogWorker];
   const routeStore = new Proxy(store, {
     get(target, property, receiver) {
       if (property === "likeDistribution") {
@@ -142,9 +150,9 @@ export function createShortVideosRuntime({
       store.close();
     }
     catalogSchemaPrepared = true;
-    catalogWorker.reset();
+    for (const worker of catalogWorkers) worker.reset();
   };
-  const listStatsService = createShortVideoListStatsService({ store, catalogWorker, ensureCatalogSchema });
+  const listStatsService = createShortVideoListStatsService({ store, catalogWorker, feedCatalogWorker, ensureCatalogSchema });
   const smoothWarmupWorker = createShortVideoSmoothWarmupWorkerClient({
     ...smoothWarmupWorkerOptions,
     dbPath,
@@ -238,7 +246,7 @@ export function createShortVideosRuntime({
     if (await routeShortVideoLocalActionApi(req, res, url, {
       localActions,
       readJsonBody,
-      requireLocalAdmin,
+      requireLocalAdmin: requireHostAdministrator,
       sendJson
     })) return true;
     if (await routeShortVideoAuthorCleanup({
@@ -308,10 +316,13 @@ export function createShortVideosRuntime({
     const workerCatalogRead = req.method === "GET"
       ? {
           "/api/short-videos/authors": "authors",
-          "/api/short-videos/facets": "facets"
+          "/api/short-videos/facets": "facets",
+          "/api/short-videos/suggestions": "suggestions"
         }[url.pathname]
       : "";
     if (workerCatalogRead) {
+      const suggestionRead = workerCatalogRead === "suggestions";
+      const worker = suggestionRead ? suggestionCatalogWorker : authorCatalogWorker;
       const controller = new AbortController();
       const onAbort = () => controller.abort();
       const connected = () => !req.aborted && !controller.signal.aborted && !res.destroyed && !res.writableEnded;
@@ -319,11 +330,18 @@ export function createShortVideosRuntime({
       req.once?.("aborted", onAbort);
       res.once?.("close", onAbort);
       try {
-        const data = await catalogWorker.query(url, workerCatalogRead, { signal: controller.signal });
+        // Suggestion traffic uses the worker's read-only schema check even
+        // when preflight failed, keeping recovery work off the request thread.
+        if (!suggestionRead) ensureCatalogSchema();
+        const data = await worker.query(url, workerCatalogRead, { signal: controller.signal });
         if (connected()) sendJson(res, 200, data);
         return true;
       } catch (error) {
         if (!connected() || sendCatalogAdmissionError(res, error)) return true;
+        if (suggestionRead) {
+          sendShortVideoPublicError(res, sendJson, error, "短视频搜索建议读取失败", { defaultStatus: 503, includeRetryable: true });
+          return true;
+        }
         if (error?.name === "AbortError") {
           sendShortVideoPublicError(res, sendJson, error, "短视频目录读取失败");
           return true;
@@ -462,7 +480,7 @@ export function createShortVideosRuntime({
         onMutation: clearShortVideoListCache,
         onWatchMutation: (...args) => {
           recordShortVideoWatchCacheMutation(...args);
-          catalogWorker.invalidateStats();
+          catalogWorker.invalidateWatch();
         },
         refreshLikeDistribution
       });
@@ -1264,7 +1282,7 @@ export function createShortVideosRuntime({
       job.controller.abort();
     }
     listCacheRefreshJobs.clear();
-    const stops = [listCacheFiles?.stop(), catalogWorker.stop(), smoothWarmupWorker.stop(), watchWriter.stop()];
+    const stops = [listCacheFiles?.stop(), ...catalogWorkers.map(worker => worker.stop()), smoothWarmupWorker.stop(), watchWriter.stop()];
     if (shortVideoWatchCachePersistTimer) {
       clearTimeout(shortVideoWatchCachePersistTimer);
       shortVideoWatchCachePersistTimer = null;
@@ -1309,7 +1327,7 @@ export function createShortVideosRuntime({
       if (!runtimeStartStillCurrent(generation)) return false;
       runtimeTestHooks.beforeWritersStart?.();
       if (!runtimeStartStillCurrent(generation)) return false;
-      catalogWorker.reopen();
+      for (const worker of catalogWorkers) worker.reopen();
       smoothWarmupWorker.reopen();
       if (!runtimeStartStillCurrent(generation)) return false;
       runtimeTestHooks.beforeWatchWriterStart?.();
@@ -1490,7 +1508,7 @@ export function createShortVideosRuntime({
     shortVideoListCacheGeneration = Math.max(Date.now(), shortVideoListCacheGeneration + 1);
     startupScanPending.clear();
     try {
-      catalogWorker.reset();
+      for (const worker of catalogWorkers) worker.reset();
     } catch (error) {
       console.warn("[short-video-list-invalidate]", error.message || error);
     }

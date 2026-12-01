@@ -24,6 +24,8 @@ const deferred = () => {
 };
 const flush = async () => { for (let i = 0; i < 24; i++) await Promise.resolve(); };
 const plain = value => JSON.parse(JSON.stringify(value));
+const materializeViewerItems = items => Array.isArray(items) ? plain(items)
+  : Array.from({ length: items.length }, (_, index) => plain(items.at(index)));
 let harnessId = 0;
 const album = (tag = "current", id = "same-album", count = 3) => ({
   id, title: `Synthetic ${tag}`, imageCount: count,
@@ -66,13 +68,20 @@ function harness(input = source) {
   const calls = { cache: [], fetch: [], writes: [], updates: [], accepted: [] };
   const viewer = {
     current: null,
-    openImage(url, title, options) { this.current = { url, title, ...plain(options) }; return true; },
-    close() { this.current = null; },
+    source: null,
+    openImage(url, title, { items, ...options }) {
+      this.source = items;
+      this.current = { url, title, ...plain(options), items: materializeViewerItems(items) };
+      return true;
+    },
+    close() { this.current = this.source = null; },
     updateItems(items, options) {
-      calls.updates.push({ items: plain(items), options: plain(options) });
+      const rows = materializeViewerItems(items);
+      calls.updates.push({ items: rows, options: plain(options) });
       if (!this.current || this.current.sourceKey !== options.sourceKey) return false;
-      this.current.items = plain(items);
-      calls.accepted.push(plain(items));
+      this.source = items;
+      this.current.items = rows;
+      calls.accepted.push(rows);
       return true;
     }
   };
@@ -143,6 +152,46 @@ const photoPage = (value, imageOffset, imageLimit) => ({ album: {
 } });
 const requestOffsets = h => h.calls.fetch.map(({ path }) => Number(new URL(path, h.A).searchParams.get("imageOffset") || 0));
 const visiblePhotoUrls = h => h.document.querySelectorAll(".photo-preview-tile").map(tile => tile.querySelector("img").dataset.photoSrc);
+
+async function verifyNumberedPhotoPagination(input) {
+  const h = harness(input), pageSize = 24, pageCount = 16;
+  const value = { ...album("numbered-pages", "numbered-pages", 2 + pageSize * pageCount), archiveIdentity: "verified-numbered" };
+  let indexReads = 0;
+  for (const image of value.images) {
+    const index = image.index;
+    Object.defineProperty(image, "index", { get() { indexReads++; return index; } });
+  }
+  h.networkQueue.push(photoPage(value, 0, 2));
+  await h.factory.renderPhotoDetail(value.id);
+  const first = h.document.querySelector(".photo-preview-tile");
+  indexReads = 0;
+  for (let offset = 2; offset < value.imageCount; offset += pageSize) {
+    h.networkQueue.push(photoPage(value, offset, pageSize));
+    h.document.querySelector(".channel-more").click();
+    await flush();
+  }
+  assert.equal(h.document.querySelector(".photo-preview-tile"), first);
+  assert.deepEqual(visiblePhotoUrls(h), value.images.map(image => h.A + image.url));
+  assert.deepEqual(requestOffsets(h), [0, ...Array.from({ length: pageCount }, (_, index) => 2 + index * pageSize)]);
+  assert.ok(indexReads <= 4 * pageCount * pageSize, `ordered paging work must scale with incoming rows (${indexReads} index reads)`);
+}
+
+test("long numbered photo pagination retains its loaded tiles and only reads incoming indices", verifyNumberedPhotoPagination);
+
+test("overlapping and reordered album pages retain the compatible merge", async input => {
+  const h = harness(input), value = { ...album("irregular", "irregular", 5), archiveIdentity: "verified-irregular" };
+  const [first, second, third, fourth, fifth] = value.images;
+  h.networkQueue.push(photoPage(value, 0, 2), { album: { ...photoPage(value, 2, 2).album, images: [first, third] } },
+    { album: { ...photoPage(value, 3, 2).album, images: [fifth, fourth] } });
+  await h.factory.renderPhotoDetail(value.id);
+  const tile = h.document.querySelector(".photo-preview-tile");
+  h.document.querySelector(".channel-more").click(); await flush();
+  assert.deepEqual(visiblePhotoUrls(h), [first, second, third].map(image => h.A + image.url));
+  h.document.querySelector(".channel-more").click(); await flush();
+  assert.deepEqual(visiblePhotoUrls(h), value.images.map(image => h.A + image.url));
+  assert.equal(h.document.querySelector(".photo-preview-tile"), tile);
+  assert.deepEqual(requestOffsets(h), [0, 2, 3]);
+});
 
 test("Android photo detail rebases after an archive shrinks before the library is rescanned", async input => {
   const h = harness(input);
@@ -242,6 +291,7 @@ for (const boundary of ["navigation", "account", "server"]) {
 test("fresh numbered photo prefix opens the full viewer without cache or HTTP", async input => {
   const h = harness(input), value = indexedAlbum();
   h.verify(value); h.open(value); await flush();
+  assert.equal(Array.isArray(h.viewer.source), false, "numbered albums pass an indexed source instead of allocating all rows");
   assert.deepEqual(h.viewer.current.items.map(item => item.url), value.images.map(image => h.A + image.url));
   assert(h.viewer.current.items.every(item => item.title === value.title));
   assert.equal(h.calls.cache.length, 0); assert.equal(h.calls.fetch.length, 0);
@@ -252,6 +302,27 @@ test("fresh numbered photo prefix opens the full viewer without cache or HTTP", 
   assert.equal(options.fence.account.origin, h.A);
   h.open(value); await flush();
   assert.equal(h.calls.writes.length, 1, "reopening the same live detail does not rewrite the descriptor");
+});
+test("fresh numbered album opens a deep receipt-verified jump using exact revision URLs", async input => {
+  const h = harness(input), value = { ...indexedAlbum(), imageCount: 10000, imageRevision: "12".repeat(12) };
+  h.verify(value);
+  const account = captureAccountOwner(h.A);
+  const scope = { activeUrl: h.A, account, verified: true, isCurrent: () => isAccountOwnerCurrent(account) };
+  const trigger = h.document.createElement("button");
+  assert.equal(await h.factory.__openPhotoPage(value, value.images.slice(0, 1), scope, 10000, trigger), true);
+  const source = h.viewer.source, prefix = `${h.A}/media/gallery/${value.id}/`, suffix = `?archive=${value.imageRevision}`;
+  assert.equal(source.length, 10000);
+  assert.equal(h.viewer.current.url, `${prefix}10000${suffix}`);
+  assert.equal(h.viewer.current.index, 9999);
+  assert.equal(source.indexOfUrl(h.viewer.current.url), 9999);
+  assert.equal(source.indexOfUrl(`${prefix}10000`), -1);
+  assert.equal(source.indexOfUrl(`${prefix}010000${suffix}`), -1);
+  assert.equal(source.indexOfUrl(`${prefix}10001${suffix}`), -1);
+  assert.equal(source.at(-1), undefined);
+  assert.equal(source.at(10000), undefined);
+  assert.equal(h.document.activeElement, trigger);
+  assert.equal(h.calls.cache.length, 0);
+  assert.equal(h.calls.fetch.length, 0);
 });
 for (const mode of ["cached-only", "offline", "legacy-url", "noncontiguous", "changed-stamp", "large-count", "retired-payload"]) {
   test(`numbered photo viewer preserves hydration for ${mode}`, async input => {
@@ -282,6 +353,7 @@ for (const mode of ["descriptor", "full-legacy", "stale-descriptor"]) {
     if (mode === "stale-descriptor") h.networkQueue.push(new Error("Synthetic unavailable"));
     h.open(value); await flush();
     assert.equal(h.calls.fetch.length, mode === "stale-descriptor" ? 1 : 0);
+    assert.equal(Array.isArray(h.viewer.source), mode !== "descriptor", "only the verified cached range uses indexed access");
     assert.deepEqual(h.viewer.current.items.map(item => item.url),
       (mode === "full-legacy" ? complete.images : mode === "descriptor" ? value.images : value.images.slice(0, 1))
         .map(image => h.A + image.url));
@@ -468,4 +540,9 @@ for (const { name, run, oldFails } of tests) {
   await assert.rejects(() => run(oldInput()), { name: "AssertionError" }, `Actual pre-fix methods must fail: ${name}`);
   controls++;
 }
+const appendGuard = "const appendOnly = sequentialPrefix && photoImagesFollowOffset(nextAlbum.images, imageOffset);";
+const legacyMerge = source.replace(appendGuard, "const appendOnly = false;");
+assert.notEqual(legacyMerge, source);
+await assert.rejects(() => verifyNumberedPhotoPagination(legacyMerge), /ordered paging work must scale with incoming rows/);
+controls++;
 console.log(`android-photo-viewer-requests: ${tests.length} scenarios and ${controls} pre-fix negative controls: ok`);

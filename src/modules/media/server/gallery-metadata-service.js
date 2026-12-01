@@ -14,6 +14,8 @@ const movieListTextColumns = new Set(("media_id category movie_title douban_id d
   + "release_dates_json episode_duration durations_json imdb_id info_json json_ld_json summary cover_url cover_mime source detail_source status error fetched_at updated_at").split(" "));
 const movieListOtherColumns = { rating: "REAL", rating_count: "INTEGER", season_count: "INTEGER", episode_count: "INTEGER", cover_blob: "BLOB", cover_bytes: "INTEGER" };
 const movieListHeadColumns = new Set("media_id status movie_title douban_title aka_json year rating rating_count genres_json season_count episode_count episode_duration info_json json_ld_json updated_at cover_blob".split(" "));
+const coverResponseColumns = new Set(["status", "cover_mime", "cover_blob"]);
+const movieCoverEvidenceColumns = new Set(["season_count", "episode_count", "episode_duration", "info_json", "json_ld_json"]);
 
 function safeJsonArray(value) {
   try {
@@ -90,6 +92,7 @@ export function createGalleryMetadataService({
   notFound
 }) {
   const metadataProjections = new WeakMap();
+  const coverProjections = new WeakMap();
   const listRevisions = new WeakMap();
   const revisionRealm = randomUUID();
   let connectionSequence = 0;
@@ -248,7 +251,16 @@ export function createGalleryMetadataService({
     }
   }
 
-  function movieRowsMap() {
+  function movieRowsMap(options) {
+    if (options?.facetsOnly === true) {
+      try {
+        const read = beginMovieListRead();
+        if (read) {
+          read.release();
+          return read.rows;
+        }
+      } catch { /* A failed optional proof/read retains the complete bulk behavior below. */ }
+    }
     try {
       return metadataRowsMap("movie_metadata", "media_id");
     } catch (error) {
@@ -441,6 +453,60 @@ export function createGalleryMetadataService({
     };
   }
 
+  function metadataCoverRow(db, table, key, value) {
+    if (types.isProxy(db) || !(db instanceof DatabaseSync) || !db.isOpen) return undefined;
+    try {
+      return readWithFinalizedRecovery(db, coverProjections, () => {
+        const state = coverProjections.get(db) ?? new Map();
+        const cached = state.get(table);
+        if (cached) {
+          const row = cached.statement.get(cached.version, value);
+          if (row) return row[key] === null ? null : row;
+          state.delete(table);
+        }
+        const version = db.prepare("PRAGMA main.schema_version").get()?.schema_version;
+        const shape = db.prepare(`SELECT sql FROM main.sqlite_schema
+          WHERE type='table' AND name = ? COLLATE NOCASE
+            AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name = ? COLLATE NOCASE)`).get(table, table);
+        const keyDeclaration = new RegExp(`^CREATE\\s+TABLE\\s+${table}\\s*\\(\\s*${key}\\s+TEXT\\s+PRIMARY\\s+KEY\\s*,`, "iu");
+        if (!Number.isSafeInteger(version) || !keyDeclaration.test(shape?.sql || "")) return undefined;
+        const columns = db.prepare(`PRAGMA main.table_xinfo("${table}")`).all();
+        if (columns.some(column => column.hidden !== 0)) return undefined;
+        const projection = columns.map(({ name }) => {
+          const quoted = `"${name.replaceAll('"', '""')}"`;
+          if (name === key || coverResponseColumns.has(name)
+            || table === "movie_metadata" && movieCoverEvidenceColumns.has(name)) return `c.${quoted}`;
+          // Keep native INTEGER decoding failures for legacy values in unused columns.
+          return `CASE typeof(c.${quoted}) WHEN 'integer' THEN c.${quoted} ELSE NULL END AS ${quoted}`;
+        });
+        const statement = db.prepare(`WITH cover_schema AS (
+          SELECT 1 FROM main.pragma_schema_version WHERE schema_version = ?
+            AND NOT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name='pragma_schema_version' COLLATE NOCASE)
+            AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name='${table}' COLLATE NOCASE)
+          ) SELECT ${projection.join(", ")} FROM cover_schema LEFT JOIN main."${table}" c ON c."${key}" = ?`);
+        const row = statement.get(version, value);
+        if (!row) return undefined;
+        state.set(table, { statement, version });
+        coverProjections.set(db, state);
+        return row[key] === null ? null : row;
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  function readPosterCover(table, key, value, logPrefix) {
+    if (!value) return null;
+    try {
+      const db = getImageGalleryDb();
+      const row = metadataCoverRow(db, table, key, value);
+      return row === undefined ? db.prepare(`SELECT * FROM ${table} WHERE ${key} = ?`).get(value) || null : row;
+    } catch (error) {
+      console.warn(logPrefix, error.message || error);
+      return null;
+    }
+  }
+
   function sendCover(res, row) {
     if (!row?.cover_blob || row.status !== "ok") {
       notFound(res);
@@ -457,11 +523,11 @@ export function createGalleryMetadataService({
   }
 
   function serveTvSeriesCover(res, seriesKey) {
-    sendCover(res, tvSeriesRow(seriesKey));
+    sendCover(res, readPosterCover("tv_series_metadata", "series_key", seriesKey, "[tv-series-metadata-db]"));
   }
 
   function serveMovieCover(res, mediaId) {
-    const row = movieRow(mediaId);
+    const row = readPosterCover("movie_metadata", "media_id", mediaId, "[movie-metadata-db]");
     if (movieMetadataHasTvEvidence(row)) {
       notFound(res);
       return;

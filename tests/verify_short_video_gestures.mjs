@@ -46,6 +46,7 @@ function fixture() {
   const browser = makeNode("browser");
   const drawer = { parentElement: browser, getAttribute: name => name === "aria-modal" ? "false" : null };
   browser.matches = selector => selector === ".short-video-browser.is-clear-screen" && browser.classes.has("is-clear-screen");
+  browser.closest = selector => selector === ".short-video-browser" ? browser : null;
   function replaceStack(id = state.shortVideo.current.id) {
     currentStack = makeNode(`stack:${id}:${++handle}`);
     currentPanel = makeNode(`panel:${id}:${handle}`);

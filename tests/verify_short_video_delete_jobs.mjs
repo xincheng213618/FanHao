@@ -66,6 +66,7 @@ await verifyProtocolMigrationAndTombstones();
 await verifyCanonicalScannerTombstoneConsumption();
 await verifyAssetTransferSnapshotCas();
 await verifyRollbackAndCleanupRecovery();
+for (const stopWhileQueued of [false, true]) await verifyConcurrentExplicitRecovery(stopWhileQueued);
 await verifyPathEscapeAndBusyFailure();
 await verifyGuardNoClobberAndExclusiveFallback();
 await verifyUnsupportedIsolateLinkRollsBackCleanly();
@@ -1355,6 +1356,88 @@ async function verifyRollbackAndCleanupRecovery() {
     assertNoQuarantine(unknownCleanup.root);
   } finally {
     closeFixture(unknownCleanup);
+  }
+}
+
+async function verifyConcurrentExplicitRecovery(stopWhileQueued) {
+  const fixture = createFixture();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const tasks = [];
+  try {
+    const firstPath = writeMedia(fixture.root, "queued-recovery-a/video.mp4", "first fixture");
+    const secondPath = writeMedia(fixture.root, "queued-recovery-b/video.mp4", "second fixture");
+    seedVideo(fixture.dbPath, { id: "queued-recovery-a", sourcePath: firstPath });
+    seedVideo(fixture.dbPath, { id: "queued-recovery-b", sourcePath: secondPath });
+    fixture.hooks.beforeQuarantineCleanup = () => { throw Object.assign(new Error("fixture cleanup busy"), { code: "EBUSY" }); };
+    const first = await fixture.store.deleteVideo("queued-recovery-a");
+    const second = await fixture.store.deleteVideo("queued-recovery-b");
+    assert.equal(first.status, "cleanup_pending");
+    assert.equal(second.status, "cleanup_pending");
+    const secondItem = deleteItemRows(fixture.dbPath).find(({ original_path }) => original_path === secondPath);
+    fixture.hooks.beforeQuarantineCleanup = null;
+    const claims = [];
+    fixture.hooks.afterRecoveryClaim = ({ jobId }) => {
+      claims.push(jobId);
+      if (jobId === first.jobId) { entered.resolve(); return release.promise; }
+    };
+
+    async function recoverSecondThroughRoute() {
+      const response = {};
+      await routeShortVideoApi({ method: "POST" }, response, new URL("http://fixture/api/short-videos/delete-jobs"), {
+        shortVideoStore: fixture.store, requireLocalAdmin: () => true, readJsonBody: async () => ({ jobId: second.jobId }),
+        sendJson(res, status, payload) { Object.assign(res, { status, payload }); }
+      });
+      return response;
+    }
+
+    tasks.push(fixture.store.recoverDeleteJobs({ jobId: first.jobId }));
+    await entered.promise;
+    tasks.push(recoverSecondThroughRoute(), recoverSecondThroughRoute());
+    const outcomes = Promise.allSettled(tasks);
+    let receiptTimer;
+    const receipts = await Promise.race([
+      Promise.all(tasks.slice(1)),
+      new Promise((_, reject) => { receiptTimer = setTimeout(() => reject(new Error("queued recovery did not acknowledge promptly")), 3000); })
+    ]).finally(() => clearTimeout(receiptTimer));
+    for (const receipt of receipts) {
+      assert.equal(receipt.status, 202, "queued retries acknowledge before the previous claim is released");
+      assert.equal(receipt.payload.job.status, "cleanup_pending");
+    }
+    const duringRecovery = await fixture.store.recoverDeleteJobs();
+    assert.equal(duringRecovery.cleanupPending, 2, "overlapping background recovery reports current status without a second sweep");
+    assert.deepEqual(claims, [first.jobId], "the second physical recovery must wait for the first");
+    assert.equal(fs.readFileSync(secondItem.quarantine_path, "utf8"), "second fixture");
+
+    if (stopWhileQueued) {
+      const draining = fixture.store.beginClose();
+      release.resolve();
+      await draining;
+      assert.deepEqual(claims, [first.jobId]);
+      assert.equal(fs.readFileSync(secondItem.quarantine_path, "utf8"), "second fixture");
+      assert.equal(fixture.store.close(), true);
+      fixture.store.summary();
+      const resumed = fixture.store.recoverDeleteJobs();
+      const [stopped] = await outcomes;
+      assert.equal(stopped.status, "rejected");
+      assert.equal(stopped.reason.code, "SHORT_VIDEO_DELETE_SERVICE_CLOSING", "an old recovery pass must not read a closed database after reopen");
+      assert.equal((await resumed).cleanupPending, 0, "a new sweep must run even if the old queue is still clearing");
+    } else {
+      release.resolve();
+      assert.equal((await tasks[0]).job.status, "completed");
+      const deadline = Date.now() + 3000;
+      const readSecondJob = () => fixture.store.deleteJobStatus({ jobId: second.jobId }).job;
+      while (readSecondJob().status !== "completed" && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(readSecondJob().status, "completed", "the accepted queued job must finish without another POST");
+    }
+    assert.deepEqual(claims, [first.jobId, second.jobId], "same-ID retries must share one cleanup");
+    assert.equal(fs.existsSync(secondItem.quarantine_path), false);
+    assertNoActiveReservations(fixture.dbPath);
+  } finally {
+    release.resolve();
+    await Promise.allSettled(tasks);
+    closeFixture(fixture);
   }
 }
 

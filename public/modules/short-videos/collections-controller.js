@@ -46,6 +46,7 @@ export function createShortVideoCollectionsController(dependencies) {
   let collectionFeedReturnWindow = null;
   let collectionsReadController = null;
   let collectionVideoRequest = null;
+  let collectionPageMount = null;
   let activePicker = null;
   const collectionApi = (path, options = {}) => options.method && options.method.toUpperCase() !== "GET"
     ? retryShortVideoCollectionRequest(() => api(path, options))
@@ -62,6 +63,7 @@ export function createShortVideoCollectionsController(dependencies) {
     collectionsReadController?.abort();
     collectionsReadController = null;
     collectionsRequest = null;
+    collectionPageMount = null;
     state.shortVideo.collectionLoading = false;
     state.shortVideo.collectionsLoading = false;
   }
@@ -240,6 +242,11 @@ export function createShortVideoCollectionsController(dependencies) {
       return sidebar;
     }
 
+    sidebar.append(renderCollectionSidebarList());
+    return sidebar;
+  }
+
+  function renderCollectionSidebarList() {
     const list = document.createElement("div");
     list.className = "short-video-collection-sidebar-list";
     if (!state.shortVideo.collections.length) {
@@ -265,8 +272,7 @@ export function createShortVideoCollectionsController(dependencies) {
       button.addEventListener("click", () => openCollection(collection.id).catch((error) => showToast(error?.message || "清单读取失败")));
       list.append(button);
     }
-    sidebar.append(list);
-    return sidebar;
+    return list;
   }
 
   async function showPicker(video = null, options = {}) {
@@ -625,8 +631,9 @@ export function createShortVideoCollectionsController(dependencies) {
     shell.append(layout);
 
     const data = state.shortVideo.collectionData;
-    const mount = { shell, main, owner: captureViewOwner({ video: true }), data, videos: [], cards: new Map(),
+    const mount = { shell, main, sidebar, owner: captureViewOwner({ video: true }), data, videos: [], cards: new Map(),
       grid: null, more: null, empty: null, loading: false };
+    collectionPageMount = mount;
     const header = document.createElement("header");
     header.className = "short-video-collection-page-header";
     const back = document.createElement("button");
@@ -659,10 +666,7 @@ export function createShortVideoCollectionsController(dependencies) {
     header.append(back, copy, actions);
     main.append(header);
     Object.assign(mount, { title, meta, back });
-    const sidebarRow = [...sidebar.querySelectorAll(".short-video-collection-sidebar-item")]
-      .find(button => button.dataset.collectionId === data?.collection?.id);
-    mount.sidebarName = sidebarRow?.querySelector("span");
-    mount.sidebarCount = sidebarRow?.querySelector("small");
+    bindCollectionSidebarRow(mount);
 
     if (state.shortVideo.collectionLoading && !data) {
       const status = document.createElement("div");
@@ -714,6 +718,23 @@ export function createShortVideoCollectionsController(dependencies) {
   function ownsCollectionMount(mount) {
     return Boolean(mount.shell.isConnected && ownsView(mount.owner)
       && state.shortVideo.collectionData?.collection?.id === mount.owner.collectionId);
+  }
+
+  function bindCollectionSidebarRow(mount) {
+    const row = [...mount.sidebar.querySelectorAll(".short-video-collection-sidebar-item")]
+      .find(button => button.dataset.collectionId === mount.owner.collectionId);
+    mount.sidebarName = row?.querySelector("span");
+    mount.sidebarCount = row?.querySelector("small");
+  }
+
+  function refreshMountedCollectionSidebar() {
+    const mount = collectionPageMount;
+    if (!mount || !ownsCollectionMount(mount) || !state.shortVideo.collectionsLoaded) return false;
+    const status = mount.sidebar.querySelector(":scope > .short-video-collection-sidebar-status");
+    if (!status?.isConnected) return false;
+    status.replaceWith(renderCollectionSidebarList());
+    bindCollectionSidebarRow(mount);
+    return true;
   }
 
   function currentCollectionCard(mount, record) {
@@ -1026,7 +1047,9 @@ export function createShortVideoCollectionsController(dependencies) {
     state.shortVideo.collectionLoading = true;
     state.shortVideo.collectionError = "";
     render();
-    loadCollections().then(() => { if (ownsView(owner) && !state.shortVideo.collectionLoading) render(); }).catch(() => []);
+    loadCollections().then(() => {
+      if (ownsView(owner) && !state.shortVideo.collectionLoading && !refreshMountedCollectionSidebar()) render();
+    }).catch(() => []);
     try {
     const loaded = await loadCollection(id);
     if (!ownsView(owner) || !loaded) return false;

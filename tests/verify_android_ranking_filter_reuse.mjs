@@ -48,7 +48,7 @@ try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     page.setDefaultTimeout(10000);
     const requests = [], faults = [];
-    const allowHeld = Promise.withResolvers();
+    const allowHeld = Promise.withResolvers(), allowEqual = Promise.withResolvers();
     let phase = "initial";
     page.on("pageerror", error => faults.push(error.message));
     await page.route(url => url.origin !== origin, route => route.abort());
@@ -61,6 +61,7 @@ try {
       if (phase === "filter") await delay(150);
       if (phase === "offline") return route.fulfill({ status: 503, json: { error: "合成离线" } });
       if (phase === "held") await allowHeld.promise;
+      if (phase === "equal") await allowEqual.promise;
       await route.fulfill({ contentType: "application/json", body });
     });
     await page.addInitScript(({ resultCount }) => {
@@ -121,6 +122,30 @@ try {
       console.log(JSON.stringify({ variant: previous ? "baseline" : "current", ...stats, retainedFilteredCard,
         rows: resultCount, requests: reads.length, bytes: reads.reduce((total, request) => total + request.bytes, 0) }));
       if (!previous) {
+        phase = "equal";
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await cardCount(total);
+        assert.match(await page.locator("#viewMeta").textContent(), /缓存/u);
+        await cards.evaluateAll(nodes => { window.fixtureWarmRankingCards = nodes; });
+        await filter.focus();
+        const warmFilter = await filter.elementHandle();
+        const started = performance.now();
+        allowEqual.resolve();
+        await page.waitForFunction(() => !document.getElementById("viewMeta").textContent.includes("缓存"));
+        await cardCount(total);
+        const warmRetained = await page.evaluate(() => window.fixtureWarmRankingCards.filter(node => node.isConnected).length);
+        const keptFocus = await warmFilter.evaluate(node => document.activeElement === node);
+        const confirmations = requests.filter(entry => entry.phase === "equal").length;
+        console.log(JSON.stringify({ warmRankConfirmation: true, replacementCards: total - warmRetained, keptFocus, confirmations,
+          elapsedMs: Math.round(performance.now() - started) }));
+        assert.equal(warmRetained, total, "equal network confirmation must retain every cached card");
+        assert.equal(keptFocus, true, "equal network confirmation must preserve the mounted control focus");
+        assert.equal(confirmations, 2, "the summary and rankings still receive normal authoritative confirmation");
+        await filter.tap();
+        await cardCount(resultCount);
+        assert.equal(await filter.getAttribute("aria-pressed"), "true", "retained controls still own the confirmed ranking");
+        assert.equal(requests.filter(entry => entry.phase === "equal").length, confirmations);
+
         phase = "held";
         const freshReads = ["/api/rankings", "/api/rankings/top"].map(path =>
           page.waitForRequest(request => new URL(request.url()).pathname === path));
@@ -153,6 +178,7 @@ try {
       assert.deepEqual(faults, []);
     } finally {
       allowHeld.resolve();
+      allowEqual.resolve();
       await page.close();
     }
   }

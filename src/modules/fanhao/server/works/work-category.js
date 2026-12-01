@@ -4,6 +4,10 @@ export const WORK_CATEGORY_OPTIONS = Object.freeze([
   { value: "fc2", label: "FC2" },
   { value: "anime", label: "动漫" }
 ]);
+const ANIME_PERSON = /^\[?(?:动漫|動畫|anime)\]?$/iu;
+const ANIME_PATH = /(?:^|[\\/])\[?(?:动漫|動畫|anime)\]?(?:[\\/]|$)/iu;
+const FC2_CODE = /(?:^|[^a-z0-9])fc2(?:[-_\s]*(?:ppv)?[-_\s]*\d+)/iu;
+const NO_FILES = [];
 
 export function normalizeWorkCategory(value) {
   const normalized = String(value || "").trim().toLowerCase();
@@ -32,25 +36,28 @@ export function summarizeWorkCategories(works = [], options = {}) {
 
 export function isAnimeWork(work) {
   const person = String(work?.personName || "").trim().toLocaleLowerCase();
-  if (/^\[?(?:动漫|動畫|anime)\]?$/iu.test(person)) return true;
-  return workPaths(work).some((value) => /(?:^|[\\/])\[?(?:动漫|動畫|anime)\]?(?:[\\/]|$)/iu.test(value));
+  return ANIME_PERSON.test(person)
+    || matchesAnimePath(work?.relativePath)
+    || (work?.videos || NO_FILES).some(fileMatchesAnimePath)
+    || (work?.images || NO_FILES).some(fileMatchesAnimePath)
+    || (work?.infos || NO_FILES).some(fileMatchesAnimePath);
 }
 
 export function isFc2Work(work) {
-  const values = [
-    work?.infoSummary?.code,
-    work?.code,
-    work?.directoryName,
-    work?.title
-  ];
-  return values.some((value) => /(?:^|[^a-z0-9])fc2(?:[-_\s]*(?:ppv)?[-_\s]*\d+)/iu.test(String(value || "")));
+  return matchesFc2Code(work?.infoSummary?.code)
+    || matchesFc2Code(work?.code)
+    || matchesFc2Code(work?.directoryName)
+    || matchesFc2Code(work?.title);
 }
 
-function workPaths(work) {
-  return [
-    work?.relativePath,
-    ...(work?.videos || []).map((file) => file?.relativePath || file?.path),
-    ...(work?.images || []).map((file) => file?.relativePath || file?.path),
-    ...(work?.infos || []).map((file) => file?.relativePath || file?.path)
-  ].filter(Boolean).map(String);
+function matchesAnimePath(value) {
+  return Boolean(value) && ANIME_PATH.test(String(value));
+}
+
+function fileMatchesAnimePath(file) {
+  return matchesAnimePath(file?.relativePath || file?.path);
+}
+
+function matchesFc2Code(value) {
+  return FC2_CODE.test(String(value || ""));
 }

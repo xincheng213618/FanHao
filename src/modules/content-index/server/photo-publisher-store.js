@@ -3,6 +3,7 @@ import { PHOTO_COLLECTION_SORTS, photoSortIsReversed } from "./image-library-ser
 
 const collectionLocales = ["zh-CN", "en-US"];
 const defaultLocale = new Intl.Collator().resolvedOptions().locale;
+const publisherMatchLimit = 512;
 const collectionMembership = `
   FROM photo_publisher_members AS member
   JOIN photo_library_collections AS collection ON json_extract(collection.data_json, '$.collectionId')=member.target_id
@@ -26,6 +27,55 @@ function readSnapshot(db, read) {
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
+  }
+}
+
+function readBoundedCollections(db, args, order, limit, offset) {
+  if (!Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(offset) || offset < 0) return null;
+  try {
+    const memberCount = db.prepare(`
+      SELECT (SELECT count(*) FROM (
+        SELECT 1 FROM photo_publisher_members WHERE publisher_id=? AND kind='collection' LIMIT ${publisherMatchLimit + 1}
+      )) AS total
+      WHERE (SELECT count(*) FROM pragma_table_list
+        WHERE schema='main' AND type='table' AND wr=1
+          AND name COLLATE NOCASE IN ('photo_publisher_members', 'photo_library_collections'))=2
+        AND NOT EXISTS(SELECT 1 FROM temp.sqlite_schema
+          WHERE type IN ('table', 'view') AND name COLLATE NOCASE IN ('photo_publisher_members', 'photo_library_collections'))
+    `).get(args[0])?.total;
+    if (memberCount === undefined || memberCount > publisherMatchLimit) return null;
+
+    // Retain only a bounded set of matched collections. Both the list revision
+    // inputs and the requested page can then use the same catalog scan.
+    const pageOrder = order.replaceAll("member.position", "member_position").replaceAll("collection.position", "collection_position");
+    const [totals, ...rows] = db.prepare(`
+      WITH matched AS MATERIALIZED (
+        SELECT collection.data_json, collection.position AS collection_position,
+          member.target_id, member.label, member.position AS member_position,
+          json_extract(collection.data_json, '$.size') AS size,
+          json_extract(collection.data_json, '$.albumCount') AS albums
+        ${collectionMembership} LIMIT ${publisherMatchLimit + 1}
+      ), page AS MATERIALIZED (
+        SELECT data_json, label, collection_position, member_position
+        FROM matched ORDER BY ${pageOrder} LIMIT ? OFFSET ?
+      )
+      SELECT 0 AS kind, NULL AS data_json, NULL AS label, NULL AS collection_position, NULL AS member_position,
+        count(*) AS total, coalesce(sum(size), 0) AS totalBytes, coalesce(sum(albums), 0) AS albumCount,
+        json_group_array(json_array(target_id, label, member_position) ORDER BY target_id) AS membership,
+        count(DISTINCT collection_position)=count(*) AND count(*) FILTER (WHERE
+          typeof(collection_position)='integer' AND typeof(member_position)='integer'
+          AND (size IS NULL OR (typeof(size)='integer' AND size>=0))
+          AND (albums IS NULL OR (typeof(albums)='integer' AND albums>=0)))=count(*) AS eligible
+      FROM matched
+      UNION ALL
+      SELECT 1, data_json, label, collection_position, member_position, NULL, NULL, NULL, NULL, NULL FROM page
+      ORDER BY kind, ${pageOrder}
+    `).all(...args, limit, offset);
+    return totals.eligible && totals.total <= publisherMatchLimit ? { totals, rows } : null;
+  } catch (error) {
+    // The separate reads are also the authority for errors on legacy data.
+    if (db.isTransaction === false) throw error;
+    return null;
   }
 }
 
@@ -53,15 +103,17 @@ export function createPhotoPublisherStore({ getDb }) {
       const publisher = { ...row };
       const projectionSort = PHOTO_COLLECTION_SORTS.includes(sort) ? sort : "updated";
       const args = [id, projectionSort, projectionLocale(locale)];
-      const { total, totalBytes, albumCount, membership } = db.prepare(`SELECT count(*) AS total,
+      const order = sort === "curated" ? "member.position, collection.position"
+        : photoSortIsReversed(projectionSort, direction) ? "collection.position DESC" : "collection.position";
+      const bounded = readBoundedCollections(db, args, order, limit, offset);
+      const { total, totalBytes, albumCount, membership } = bounded?.totals ?? db.prepare(`SELECT count(*) AS total,
         coalesce(sum(json_extract(collection.data_json, '$.size')), 0) AS totalBytes,
         coalesce(sum(json_extract(collection.data_json, '$.albumCount')), 0) AS albumCount,
         json_group_array(json_array(member.target_id, member.label, member.position) ORDER BY member.target_id) AS membership
         ${collectionMembership}`).get(...args);
-      const order = sort === "curated" ? "member.position, collection.position"
-        : photoSortIsReversed(projectionSort, direction) ? "collection.position DESC" : "collection.position";
-      const items = db.prepare(`SELECT collection.data_json, member.label ${collectionMembership}
-        ORDER BY ${order} LIMIT ? OFFSET ?`).all(...args, limit, offset).map(({ data_json, label }) => {
+      const rows = bounded?.rows ?? db.prepare(`SELECT collection.data_json, member.label ${collectionMembership}
+        ORDER BY ${order} LIMIT ? OFFSET ?`).all(...args, limit, offset);
+      const items = rows.map(({ data_json, label }) => {
         const item = JSON.parse(data_json);
         return label ? { ...item, title: label, publisherLabel: label } : item;
       });

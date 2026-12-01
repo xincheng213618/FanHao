@@ -19,7 +19,9 @@ const measureQueueOrder = process.argv.includes("--measure-queue-order");
 const legacyQueueRemoval = process.argv.includes("--legacy-queue-removal");
 const legacyQueueRemovalTail = process.argv.includes("--legacy-queue-removal-tail");
 const measureQueueRemoval = process.argv.includes("--measure-queue-removal");
-const queueOrderOnly = process.argv.includes("--queue-order") || legacyQueueOrder || measureQueueOrder || legacyQueueRemoval || legacyQueueRemovalTail || measureQueueRemoval;
+const measureQueueSearchPaging = process.argv.includes("--measure-queue-search-paging");
+const queueSearchPagingOnly = measureQueueSearchPaging || process.argv.includes("--queue-search-paging-only");
+const queueOrderOnly = process.argv.includes("--queue-order") || legacyQueueOrder || measureQueueOrder || legacyQueueRemoval || legacyQueueRemovalTail || measureQueueRemoval || queueSearchPagingOnly;
 const batchQueueOnly = process.argv.includes("--batch-queue-only");
 const legacyContainment = process.argv.includes("--legacy-containment");
 const legacyCoverOrder = process.argv.includes("--legacy-cover-order");
@@ -191,6 +193,9 @@ if (legacy) {
   assert.match(paginationSource, /state\.loadingMore = true;\s+render\(\);/);
   // Retain the previous actual per-tick row scan for the diagnostic comparison.
   viewsSource = viewsSource.replace(/    const rowsKey = JSON\.stringify\(\[playbackRowsGeneration, currentId, playing\]\);\s+if \(rowsKey === playbackRowsKey\) return;\s+playbackRowsKey = rowsKey;\r?\n/, "");
+  const targetReads = "querySelectorAll(targetRows)";
+  assert.equal(viewsSource.split(targetReads).length, 2);
+  viewsSource = viewsSource.replace(targetReads, "querySelectorAll(trackRows)");
 }
 assert.match(viewsSource, /  installLifecycle\(\);/);
 if (legacyAuxiliary) {
@@ -762,6 +767,54 @@ async function verifyCollectionSearch() {
       assert.equal(requests.filter(url => url === "/api/music/playlists/manual").length, 1);
     } finally { initial.release(); await page.close(); }
   });
+  await run("collection search: the count and visible rows share one pass over a large local playlist", async () => {
+    const size = 1024, playlistId = "search-budget";
+    const tracks = Array.from({ length: size }, (_, index) => track(index + 1, {
+      title: `Synthetic search-field title ${index}`, artist: `Synthetic search-field artist ${index}`,
+      album: `Synthetic search-field album ${index}`,
+      fileName: `Synthetic search-field file ${index}${index === 17 || index === size - 1 ? " probe target" : ""}.mp3`
+    }));
+    const initial = hold(url => url.pathname === `/api/music/playlists/${playlistId}`, data(size, 0, {
+      tracks, playlist: { id: playlistId, name: "合成歌单", trackCount: size }, hasMore: false
+    }));
+    const page = await newPage({ width: 320, params: { mode: "playlist", playlistId, query: "absent at entry" }, waitReady: false });
+    try {
+      await requested(initial);
+      initial.release();
+      await page.waitForFunction(() => window.__ready);
+      const search = page.getByRole("searchbox", { name: "搜索当前歌单" });
+      const result = await search.evaluate(input => {
+        const normalize = String.prototype.normalize;
+        let fieldReads = 0;
+        String.prototype.normalize = function (...args) {
+          if (args[0] === "NFKC" && String(this).startsWith("Synthetic search-field ")) fieldReads++;
+          return normalize.apply(this, args);
+        };
+        const read = () => ({ fieldReads,
+          status: document.querySelector(".music-mobile-collection-search small").textContent,
+          rows: [...document.querySelectorAll(".music-mobile-collection-results .music-mobile-track")]
+            .map(row => [row.dataset.trackId, row.dataset.trackIndex]) });
+        try {
+          input.focus();
+          input.value = "Ｐｒｏｂｅ  Ｔａｒｇｅｔ";
+          input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+          const typed = read();
+          const retained = input === document.activeElement && input.isConnected;
+          const { state, render } = __musicListFixture;
+          state.data.tracks[17].fileName = "Synthetic search-field file 17.mp3";
+          state.data.tracks[52].fileName = "Synthetic search-field file 52 probe target.mp3";
+          fieldReads = 0;
+          render();
+          return { typed, retained, remounted: read() };
+        } finally { String.prototype.normalize = normalize; }
+      });
+      const status = "匹配 2 / 共 1,024 首";
+      assert.equal(result.retained, true);
+      assert.deepEqual(result.typed, { fieldReads: 4 * size, status, rows: [["T18", "17"], ["T1024", "1023"]] });
+      assert.deepEqual(result.remounted, { fieldReads: 4 * size, status, rows: [["T53", "52"], ["T1024", "1023"]] });
+      assert.equal(requests.filter(url => url === `/api/music/playlists/${playlistId}`).length, 1);
+    } finally { initial.release(); await page.close(); }
+  });
   await run("collection search: recent filename deep-link and Back clear without rereading", async () => {
     const initial = hold(url => url.pathname === "/api/music/history", data(2, 0, { tracks: [track(4, { fileName: "P.mp3" }), track(5)], hasMore: false }));
     const page = await newPage({ width: 320, params: { mode: "history", query: "Ｐ．ｍｐ３" }, waitReady: false });
@@ -1279,6 +1332,63 @@ async function verifyQueueOrderRendering() {
     assert.equal(result.rowsMatchQueue, true, "mounted row identities and positions match the live queue");
     assert.equal(result.time, 41); assert.equal(result.paused, false);
   };
+  if (!measureQueueOrder && !measureQueueRemoval && !legacyQueueOrder && !legacyQueueRemoval && !legacyQueueRemovalTail) {
+    await run("queue order: search continuation keeps existing matches and reads only the new result page", async () => {
+      const page = await setup(1000, false, { width: 320, height: 700 });
+      const throttle = await page.context().newCDPSession(page);
+      try {
+        await throttle.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+        await page.getByRole("button", { name: "搜索播放队列", exact: true }).click();
+        const dialog = page.getByRole("dialog", { name: "搜索播放队列", exact: true });
+        await dialog.getByRole("searchbox", { name: "搜索队列歌曲" }).fill("Synthetic Artist");
+        const before = requests.filter(path => path.startsWith("/api/")).length;
+        const summary = await dialog.evaluate(sheet => {
+          const list = sheet.querySelector("ul"), more = sheet.querySelector(".music-mobile-queue-search-more");
+          const normalize = String.prototype.normalize, samples = [];
+          let normalizations = 0, keptRows = true, focusedNewRows = true;
+          const initialCreated = window.__created;
+          String.prototype.normalize = function (...args) { normalizations++; return normalize.apply(this, args); };
+          try {
+            // Thirty-one actual clicks take the first 30 rows to 960 of 1,000.
+            for (let page = 1; page <= 31; page++) {
+              const previous = [...list.children];
+              more.focus({ preventScroll: true });
+              const start = performance.now();
+              more.click();
+              samples.push(performance.now() - start);
+              keptRows &&= previous.every((row, index) => row === list.children[index]);
+              focusedNewRows &&= document.activeElement === list.children[previous.length]?.firstElementChild;
+            }
+          } finally { String.prototype.normalize = normalize; }
+          return { values: [...list.children].map(row => row.firstElementChild.dataset.trackId),
+            created: window.__created - initialCreated, keptRows, focusedNewRows, normalizations,
+            finalThreeMs: samples.slice(-3).map(value => Number(value.toFixed(2))) };
+        });
+        const { values, ...performance } = summary;
+        assert.deepEqual(values, Array.from({ length: 960 }, (_, index) => `T${index + 1}`));
+        assert.equal(performance.focusedNewRows, true, "keyboard continuation focuses the first new result");
+        assert.equal(requests.filter(path => path.startsWith("/api/")).length, before, "search continuation makes no API requests");
+        console.log(JSON.stringify({ queueSearchPaging: measureQueueSearchPaging ? "diagnostic" : "current", ...performance }));
+        if (!measureQueueSearchPaging) {
+          assert.equal(performance.keptRows, true, "each added page keeps original result nodes");
+          assert.equal(performance.created, 31 * 30 * 5, "each added page constructs only its 30 new results");
+          assert.equal(performance.normalizations, 0, "continuation reuses full-queue search matches");
+        }
+        await page.evaluate(() => { __musicListFixture.state.current = __musicListFixture.state.queue[2]; });
+        await dialog.getByRole("button", { name: "显示更多歌曲", exact: true }).click();
+        assert.equal(await dialog.getByRole("button", { name: "当前歌曲「Synthetic Track 3」", exact: true }).isDisabled(), true);
+        assert.equal(await dialog.getByRole("button", { name: "播放「Synthetic Track 1」", exact: true }).isEnabled(), true);
+        await dialog.getByRole("searchbox").evaluate(input => input.dispatchEvent(new CompositionEvent("compositionstart")));
+        await page.locator(queueRows).first().getByRole("button", { name: "下移", exact: true }).evaluate(button => button.click());
+        assert.equal(await dialog.locator("li").first().getByRole("button", { name: /定位.*Synthetic Track 1/ }).count(), 1);
+        await dialog.getByRole("button", { name: "显示更多歌曲", exact: true }).click();
+        assert.equal(await dialog.locator("li").count(), 1000);
+        assert.equal(await dialog.locator("li").first().getByRole("button", { name: /定位.*Synthetic Track 2.*第 1 首/ }).count(), 1);
+        assert.equal(await dialog.getByRole("button", { name: "显示更多歌曲", exact: true }).count(), 0);
+      } finally { await throttle.detach(); await page.close(); }
+    });
+  }
+  if (queueSearchPagingOnly) return;
   const clickMove = async (page, id = "T31", label = "上移") => page.evaluate(({ id, label }) => {
     const list = document.querySelector(".music-mobile-queue-list"), rows = [...list.children];
     const row = rows.find(node => node.getAttribute("aria-label") === `播放 Synthetic Track ${id.slice(1)}`);
@@ -1292,7 +1402,7 @@ async function verifyQueueOrderRendering() {
       focusedAction: document.activeElement.getAttribute("aria-label"),
       beforeScroll: __queueSaved.scrollTop, scrollTop: document.querySelector(".music-mobile-queue-list").scrollTop };
   }, { id, label });
-  for (const count of measureQueueRemoval || legacyQueueRemoval || legacyQueueRemovalTail ? [] : [300, 1000]) for (const moves of [1, 10]) await run(`queue order: ${count} tracks ${moves} adjacent moves retain player and create two rows per move`, async () => {
+  for (const count of measureQueueRemoval || legacyQueueRemoval || legacyQueueRemovalTail ? [] : [300, 1000]) for (const moves of [1, 10]) await run(`queue order: ${count} tracks ${moves} adjacent moves retain every row and the player`, async () => {
     const page = await setup(count);
     try {
       const deltas = [];
@@ -1301,11 +1411,11 @@ async function verifyQueueOrderRendering() {
       const result = await identity(page);
       console.log(JSON.stringify({ queueRendering: legacyQueueOrder ? "legacy" : "current", count, moves, ...result, changedRows: deltas.map(delta => delta.changed) }));
       if (measureQueueOrder) return;
-      assert(result.created <= 80 * moves, `adjacent movement must create O(1) elements per move; got ${result.created} for ${moves} moves`);
+      assert.equal(result.created, 0, `adjacent movement must reuse its rows across ${moves} moves`);
       assertPlayer(result); assert.equal(result.shellCalls, 0);
       for (const delta of deltas) {
-        assert.equal(delta.changed, 2, "only the two affected rows are replaced");
-        assert.equal(delta.retained, count - 2, "every unaffected queue row keeps its identity");
+        assert.equal(delta.changed, 2, "only the swapped rows change positions");
+        assert.equal(delta.retained, count, "every queue row keeps its identity");
         assert.equal(delta.focusId, "T31", "focus follows the moved track's actual action");
         assert.equal(delta.scrollTop, delta.beforeScroll, "an adjacent move retains queue scrolling");
       }
@@ -1721,10 +1831,16 @@ async function verifyQueueOrderRendering() {
       assertPlayer(await identity(page));
     } finally { await page.close(); }
   });
-  await run("queue order: detached moved rows and buttons cannot replay actions", async () => {
+  await run("queue order: moved rows and buttons cannot replay actions after closing and reopening", async () => {
     const page = await setup(300);
     try {
-      await clickMove(page); const before = requests.length;
+      const moved = await clickMove(page);
+      assert.equal(moved.retained, 300);
+      await page.getByRole("button", { name: "关闭队列", exact: true }).click();
+      await page.locator(".music-mobile-full-queue").click();
+      await page.getByRole("button", { name: "整理队列", exact: true }).click();
+      assert.equal(await page.locator(`${queueRows}[data-track-id="T31"]`).count(), 1);
+      const before = requests.length;
       const result = await page.evaluate(async () => {
         const queue = __musicListFixture.state.queue, status = __musicListFixture.state.status, created = __created;
         __retiredQueueButton.click();
@@ -1735,7 +1851,13 @@ async function verifyQueueOrderRendering() {
           sameStatus: status === __musicListFixture.state.status, created: __created - created };
       });
       assert.deepEqual(result, { detached: true, sameQueue: true, sameStatus: true, created: 0 });
-      assert.equal(requests.length, before); assertPlayer(await identity(page));
+      assert.equal(requests.length, before);
+      const playback = await identity(page);
+      assert.equal(playback.rowsMatchQueue, true);
+      assert.equal(playback.audio, true);
+      assert.equal(playback.current, true);
+      assert.equal(playback.time, 41);
+      assert.equal(playback.paused, false);
     } finally { await page.close(); }
   });
   for (const failure of [false, true]) await run(`queue order: current save ${failure ? "failure rolls back" : "success acknowledges"} without replacing player or queue container`, async () => {

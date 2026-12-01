@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 import { canonicalPersonId, hasIdentityTable, personLocations, personPathKey } from "./person-identity.js";
 
 const ACTIVE_OPERATION_STATUSES = ["prepared", "filesystem_moved", "applying", "blocked"];
@@ -29,6 +30,24 @@ function pathUsesPrefix(value, prefix) {
 
 function pathsOverlap(first, second) {
   return pathUsesPrefix(first, second) || pathUsesPrefix(second, first);
+}
+
+function pathsUnderSource(columns, sourcePath) {
+  const source = sourcePath.replaceAll("\\", "/");
+  const args = [];
+  const sql = columns.map((column) => {
+    const expression = `replace(${column}, char(92), '/')`;
+    args.push(source, source, source, source, source);
+    return `(
+      lower(${expression}) = lower(?)
+      OR (
+        length(${expression}) > length(?)
+        AND lower(substr(${expression}, 1, length(?))) = lower(?)
+        AND substr(${expression}, length(?) + 1, 1) = '/'
+      )
+    )`;
+  }).join(" OR ");
+  return { sql, args };
 }
 
 function safeFolderName(value) {
@@ -164,7 +183,7 @@ export function createPersonFolderMutationService({
     if (otherOwners.length) {
       throw serviceError("这个文件夹同时登记给了其他人物，不能直接改名", 409, "PERSON_FOLDER_SHARED");
     }
-    return { localWorks, row };
+    return localWorks;
   }
 
   function assertNoActiveWorkMove(db, sourcePath, targetPath) {
@@ -204,7 +223,7 @@ export function createPersonFolderMutationService({
       .filter(Boolean);
   }
 
-  function assertRelinkContents(localWorks, sourcePath, targetPath) {
+  function assertRelinkContents(db, localWorks, sourcePath, targetPath) {
     const expected = expectedRelinkPaths(localWorks, sourcePath, targetPath);
     const missing = expected.filter((item) => !directoryState(item.expected).directory);
     if (expected.length && missing.length) {
@@ -214,6 +233,32 @@ export function createPersonFolderMutationService({
         "PERSON_FOLDER_RELINK_INCOMPLETE"
       );
     }
+    const videoPaths = pathsUnderSource(["file_path"], sourcePath);
+    const videos = db.prepare(`SELECT DISTINCT file_path, size FROM local_files WHERE file_type = 'video' AND (${videoPaths.sql})`);
+    videos.setReadBigInts(true);
+    let missingVideos = 0;
+    let differentSizes = 0;
+    for (const { file_path: file, size } of videos.iterate(...videoPaths.args)) {
+      if (!pathUsesPrefix(file, sourcePath)) continue;
+      const expectedFile = rewrittenPath(file, sourcePath, targetPath);
+      try {
+        const stat = fileSystem.lstatSync(expectedFile, { bigint: true });
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0n) {
+          ensureRealPathWithinRoots(expectedFile, [targetPath], "重新关联目标视频");
+          if (typeof size === "bigint" && size > 0n && stat.size !== size) differentSizes++;
+          continue;
+        }
+      } catch (error) {
+        if (error?.statusCode !== 400 && !["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(error?.code)) throw error;
+      }
+      missingVideos++;
+    }
+    const problems = [];
+    if (missingVideos) problems.push(`缺少或无法验证 ${missingVideos} 个已登记视频`);
+    if (differentSizes) problems.push(`有 ${differentSizes} 个已登记视频的文件大小与索引记录不符`);
+    if (problems.length) throw serviceError(
+      `目标文件夹${problems.join("，")}，已拒绝重新关联`, 409, "PERSON_FOLDER_RELINK_INCOMPLETE"
+    );
   }
 
   function createOperation(db, { mode, personId, sourcePath, targetPath }) {
@@ -260,26 +305,13 @@ export function createPersonFolderMutationService({
   }, sourcePath, targetPath, timestamp) {
     if (!tableExists(db, schema, table)) return 0;
     const selectColumns = [...new Set([...columns, relativeColumn].filter(Boolean))];
-    const pathArgs = [];
-    const pathConditions = columns.map((column) => {
-      const normalizedSource = sourcePath.replaceAll("\\", "/");
-      const expression = `replace(${column}, char(92), '/')`;
-      pathArgs.push(normalizedSource, normalizedSource, normalizedSource, normalizedSource, normalizedSource);
-      return `(
-        lower(${expression}) = lower(?)
-        OR (
-          length(${expression}) > length(?)
-          AND lower(substr(${expression}, 1, length(?))) = lower(?)
-          AND substr(${expression}, length(?) + 1, 1) = '/'
-        )
-      )`;
-    });
-    const conditions = [where ? `(${where})` : "", `(${pathConditions.join(" OR ")})`].filter(Boolean);
+    const matchingPaths = pathsUnderSource(columns, sourcePath);
+    const conditions = [where ? `(${where})` : "", `(${matchingPaths.sql})`].filter(Boolean);
     const rows = db.prepare(`
       SELECT rowid AS _rowid, ${selectColumns.join(", ")}
       FROM ${schema}.${table}
       WHERE ${conditions.join(" AND ")}
-    `).all(...whereArgs, ...pathArgs);
+    `).all(...whereArgs, ...matchingPaths.args);
     let updated = 0;
     for (const row of rows) {
       const changes = {};
@@ -365,6 +397,9 @@ export function createPersonFolderMutationService({
     try {
       updateOperation(db, operation.operation_id, "applying");
       assertNoActiveWorkMove(db, operation.source_path, operation.target_path);
+      if (operation.mode === "relink") {
+        assertRelinkContents(db, personLocalWorkRows(db, operation.person_id), operation.source_path, operation.target_path);
+      }
       const counts = rewriteMetadata(db, operation);
       updateOperation(db, operation.operation_id, "completed", "", true);
       db.exec("COMMIT");
@@ -449,7 +484,7 @@ export function createPersonFolderMutationService({
     recoverPendingOperations({ personId });
 
     const sourcePath = normalizeSourcePath(payload?.sourcePath, "源人物文件夹");
-    const { localWorks } = assertPersonSource(db, personId, sourcePath);
+    const localWorks = assertPersonSource(db, personId, sourcePath);
     let targetPath = "";
     if (mode === "rename") {
       requireRegularDirectory(sourcePath, "源人物文件夹");
@@ -467,7 +502,7 @@ export function createPersonFolderMutationService({
       }
       requireRegularDirectory(targetPath, "重新关联目标文件夹");
       if (samePath(sourcePath, targetPath)) throw serviceError("新旧文件夹路径相同");
-      assertRelinkContents(localWorks, sourcePath, targetPath);
+      assertRelinkContents(db, localWorks, sourcePath, targetPath);
     }
     assertTargetUnowned(db, personId, targetPath);
     assertNoActiveWorkMove(db, sourcePath, targetPath);

@@ -16,7 +16,7 @@ export function createWorkSorter({
   return function sortWorks(works, sort, options = {}) {
     const list = [...works];
     const metadata = metadataSorts.has(sort)
-      ? new Map(list.map((work) => [work, metadataForWork(work, options)]))
+      ? new Map(list.map((work) => [work, metadataForWork(work, options, sort)]))
       : null;
     const progress = sort === "progress"
       ? new Map(list.map((work) => [work, String(progressForWork(work)?.updatedAt || "")]))

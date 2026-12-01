@@ -8,7 +8,7 @@ export function createNovelBookTextSearch({ api, formatNumber }) {
     if (!active) return;
     const view = active;
     active = null;
-    view.request?.abort();
+    view.request?.controller.abort();
     view.dialog.close();
     view.dialog.remove();
     if (restoreFocus && view.trigger.isConnected) view.trigger.focus({ preventScroll: true });
@@ -62,9 +62,10 @@ export function createNovelBookTextSearch({ api, formatNumber }) {
 
   async function load(view, query, after = 0) {
     if (!owns(view) || !query) return;
-    if (after && view.request) return;
-    view.request?.abort();
-    const request = new AbortController();
+    const pending = view.request;
+    if (pending && (after || (pending.after === after && pending.query === query))) return;
+    pending?.controller.abort();
+    const request = { controller: new AbortController(), query, after };
     view.request = request;
     if (!after) Object.assign(session, { query, items: [], nextAfter: null, complete: false });
     session.error = "";
@@ -75,7 +76,7 @@ export function createNovelBookTextSearch({ api, formatNumber }) {
     try {
       const { id, sourceRealm, catalogRevision } = view.book;
       const params = new URLSearchParams({ q: query, after: String(after), sourceRealm, catalogRevision });
-      const data = await api(`/api/novels/${encodeURIComponent(id)}/search-text?${params}`, { signal: request.signal, cache: "no-store" });
+      const data = await api(`/api/novels/${encodeURIComponent(id)}/search-text?${params}`, { signal: request.controller.signal, cache: "no-store" });
       if (!owns(view) || view.request !== request) return;
       if (!validPage(data, view.book, query, after)) throw new Error("正文搜索结果已变化，请重新搜索");
       session.items.push(...data.matches);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { createHash } from "node:crypto";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { createMangaDatabaseReader } from "../src/modules/photos/server/manga-database.js";
 import { createMangaService } from "../src/modules/photos/server/manga-service.js";
+import { routePhotosApi } from "../src/modules/photos/server/routes.js";
 
 // Complete immutable owners supply the output oracle. Work budgets separately
 // disable only this round's bulk call, retaining the preceding file/SQL caches.
@@ -43,9 +45,10 @@ assert(schema?.includes("CREATE TABLE IF NOT EXISTS manga_images"));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-manga-detail-first-"));
 const files = new Set(), directories = new Set([root]), handles = new Set(), statements = new WeakMap();
 const native = { prepare: DatabaseSync.prototype.prepare, get: StatementSync.prototype.get, all: StatementSync.prototype.all, stat: fs.statSync };
-let measuring = null, opening = null, fault = null, afterRead = null, comparisons = 0;
+let measuring = null, opening = null, fault = null, afterRead = null, chapterWork = null, comparisons = 0;
 let latestBulk = null;
 const kindOf = sql => sql.includes("__first_image_eligible") ? "bulk"
+  : sql.includes("__navigation_unsafe") ? "navigation"
   : sql.includes("FROM manga_images WHERE cache_key") && sql.includes("chapter_index = ?") && sql.includes("LIMIT 1") ? "point"
   : sql.includes("FROM manga_chapters WHERE cache_key") ? "chapters" : "other";
 DatabaseSync.prototype.prepare = function (sql, ...args) {
@@ -60,9 +63,19 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
 for (const method of ["get", "all"]) StatementSync.prototype[method] = function (...args) {
   const owner = statements.get(this) || { sql: "", kind: "other" };
   const counted = measuring && /^(?:SELECT|WITH)\b/iu.test(owner.sql.trim());
+  const directoryRead = chapterWork && method === "all" && (owner.kind === "navigation"
+    || owner.sql === "SELECT * FROM manga_chapters WHERE cache_key = ? ORDER BY chapter_index");
+  if (directoryRead) chapterWork.queries.push(owner.kind);
   if (counted) { measuring.reads++; measuring[owner.kind]++; }
   if (fault?.phase === method && fault.kind === owner.kind) { fault.reached++; throw fault.error; }
   const result = native[method].call(this, ...args);
+  if (directoryRead) for (const row of result) {
+    chapterWork.rows++;
+    for (const value of Object.values(row)) {
+      if (typeof value === "string") chapterWork.variableBytes += Buffer.byteLength(value);
+      else if (ArrayBuffer.isView(value)) chapterWork.variableBytes += value.byteLength;
+    }
+  }
   if (owner.kind === "bulk") latestBulk = { sql: owner.sql, args, db: owner.db };
   if (counted) {
     const rows = method === "all" ? result : result ? [result] : [];
@@ -131,6 +144,7 @@ try {
   verifyLegacySchemas();
   verifyTempShadowAndTransactions();
   verifyPublicationAndIdentity();
+  await verifyChapterNavigationProjection();
   scale = verifyScale();
   console.log(JSON.stringify({ ok: true, comparisons, scale,
     scope: "complete frozen owners; actual native SQLite/collector schema; synthetic metadata only; timings exclude instrumentation" }, null, 2));
@@ -338,4 +352,81 @@ function verifyScale() {
   const median = values => values.toSorted((a, b) => a - b)[2];
   return { chapters: 1000, storedImages: 20000, previous: old.counts, current: next.counts,
     nativeDiagnosticMedianMs: { previous: median(times.previous), current: median(times.current) } };
+}
+
+async function verifyChapterNavigationProjection() {
+  const slot = "const projected = chapterCount >= MANGA_NAVIGATION_CACHE_MIN_CHAPTERS ? database.navigationChapters(cacheKey) : null;";
+  assert.equal(currentSource.split(slot).length, 2);
+  const previousFactory = await serviceFactory(currentSource.replace(slot, "const projected = null;"));
+  const f = fixture("navigation-projection", text => text, { wal: true });
+  const total = 384;
+  f.db.exec("BEGIN");
+  for (let index = 1; index <= total; index++) addChapter(f, index, 0);
+  addChapter(f, -1, 0);
+  addChapter(f, 0, 0);
+  f.db.prepare("UPDATE manga_comics SET chapter_count=?").run(total + 2);
+  const wide = "unused-目录-".repeat(256);
+  f.db.prepare("UPDATE manga_chapters SET slug=?,url=?,html_path=?,error=?").run(wide, wide, wide, wide);
+  f.db.exec("COMMIT");
+  function summary(owner) {
+    opening = owner;
+    try { return owner.api.publicSummary(f.cacheDir); } finally { opening = null; }
+  }
+  async function chapter(owner, index) {
+    const id = summary(owner).id;
+    const req = Object.assign(new EventEmitter(), { method: "GET" });
+    const res = new EventEmitter();
+    const target = new URL(`http://fixture/api/manga/${encodeURIComponent(id)}/chapters/${index}`);
+    let value;
+    chapterWork = { rows: 0, variableBytes: 0, queries: [] };
+    try {
+      assert.equal(await routePhotosApi(req, res, target, {
+        mangaService: owner.api, notFound() { assert.fail("seeded chapter has a route"); },
+        imageReaderCacheStatus: async () => null,
+        sendJson(_res, status, body) { assert.equal(status, 200); value = body; }
+      }), true);
+      return { value, ...chapterWork };
+    } finally { chapterWork = null; }
+  }
+  const before = service(f, previousFactory), after = service(f), shadow = service(f);
+  try {
+    const coldBefore = await chapter(before, 200), coldAfter = await chapter(after, 200);
+    equal(coldAfter.value, coldBefore.value, "native cold chapter response");
+    assert.deepEqual(coldBefore.queries, ["chapters"]);
+    assert.deepEqual(coldAfter.queries, ["navigation"]);
+    assert.deepEqual([coldBefore.rows, coldAfter.rows], [total + 2, total + 2]);
+    assert(coldAfter.variableBytes * 50 < coldBefore.variableBytes, "cold navigation only reads used chapter metadata");
+    for (const index of [1, 2, total]) {
+      const warm = await chapter(after, index);
+      equal(warm.value, (await chapter(before, index)).value, "warm directory and legacy ordinal normalization");
+      assert.deepEqual(warm.queries, []);
+    }
+
+    const writer = new DatabaseSync(f.file); handles.add(writer);
+    afterRead = { kind: "navigation", run() {
+      writer.exec("UPDATE manga_chapters SET title='New neighbor' WHERE chapter_index=199");
+    } };
+    f.db.exec("UPDATE manga_chapters SET title='Old neighbor' WHERE chapter_index=199");
+    const concurrent = await chapter(after, 200);
+    assert.equal(afterRead, null);
+    assert.equal(concurrent.value.chapter.navigation.previous.title, "Old neighbor");
+    assert.equal((await chapter(after, 200)).value.chapter.navigation.previous.title, "New neighbor");
+
+    f.db.exec("UPDATE manga_chapters SET skipped_count=9007199254740992 WHERE chapter_index=199");
+    const invalid = await chapter(after, 200);
+    equal(invalid.value, (await chapter(before, 200)).value, "out of range INTEGER in an omitted field keeps the full-row fallback");
+    assert.deepEqual(invalid.queries, ["navigation", "chapters"]);
+    assert.equal(invalid.value.chapter.navigation.total, 1);
+    f.db.exec("UPDATE manga_chapters SET skipped_count=0 WHERE chapter_index=199");
+
+    summary(shadow);
+    shadow.db.exec("CREATE TEMP VIEW manga_chapters AS SELECT * FROM main.manga_chapters WHERE chapter_index<>199");
+    const shadowed = await chapter(shadow, 200);
+    assert.deepEqual(shadowed.queries, ["navigation", "chapters"]);
+    assert.equal(shadowed.value.chapter.navigation.previous.index, 198);
+    console.log(JSON.stringify({ check: "manga-chapter-navigation-projection", chapters: total + 2,
+      variableBytes: [coldBefore.variableBytes, coldAfter.variableBytes] }));
+  } finally {
+    await Promise.all([before, after, shadow].map(owner => owner.api.stopChapterReads()));
+  }
 }

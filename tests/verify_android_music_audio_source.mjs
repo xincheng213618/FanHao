@@ -63,25 +63,28 @@ test("released sources revoke only their exact Blob URL", () => {
 test("the source store cancels stale loads and revokes replaced or retired URLs", async () => {
   const pending = [];
   const revoked = [];
+  const attachments = [];
   const target = {
     src: "",
     loads: 0,
     pause() {},
     removeAttribute() { this.src = ""; },
-    load() { this.loads += 1; }
+    load() { this.loads += 1; if (this.src) attachments.push(["load", this.src]); }
   };
   const store = createMusicAudioSourceStore({
     fetchImpl: (url, options) => new Promise((resolve) => pending.push({ url, options, resolve })),
     revokeObjectURL: (url) => revoked.push(url)
   });
-  const first = store.load("current", target, "http://music.test/first", { clearBefore: true });
-  const second = store.load("current", target, "http://music.test/second", { clearBefore: true });
+  const attach = url => attachments.push(["attach", url]);
+  const first = store.load("current", target, "http://music.test/first", { clearBefore: true, onAttach: attach });
+  const second = store.load("current", target, "http://music.test/second", { clearBefore: true, onAttach: attach });
   pending[0].resolve({ ok: true, status: 200, blob: async () => new Blob(["old"]) });
   pending[1].resolve({ ok: true, status: 200, blob: async () => new Blob(["new"]) });
   assert.equal(await first, false);
   assert.equal(await second, true);
   assert.match(target.src, /^blob:/);
   const active = target.src;
+  assert.deepEqual(attachments, [["attach", active], ["load", active]], "only the accepted source binds ownership, before its media events can run");
   store.release(target);
   assert.equal(target.src, "");
   assert.deepEqual(revoked, [active]);
@@ -90,7 +93,7 @@ test("the source store cancels stale loads and revokes replaced or retired URLs"
 const views = fs.readFileSync(new URL("../android-client/www/modules/music/music-views.js", import.meta.url), "utf8");
 assert.match(views, /await audioSourceStore\.load\("current", targetAudio, target,[\s\S]*?clearBefore: true/,
   "the current Android music track must use the authenticated Blob source");
-assert.match(views, /function scheduleGaplessPreload\(\)[\s\S]*?gaplessPreloadActiveUrl = currentPlaybackUrl \|\| getActiveUrl\(\);[\s\S]*?audioSourceStore\.load\("gapless", target, absoluteUrl\(gaplessPreloadActiveUrl, candidate\.streamUrl\)/,
+assert.match(views, /function scheduleGaplessPreload\(\)[\s\S]*?const \{ activeUrl, accountScope \} = playback;[\s\S]*?gaplessPreloadActiveUrl = activeUrl;[\s\S]*?audioSourceStore\.load\("gapless", target, absoluteUrl\(gaplessPreloadActiveUrl, candidate\.streamUrl\)/,
   "gapless preload must use the captured playback server and authenticated Blob source path");
 assert.doesNotMatch(views, /audio\.src\s*=\s*target/,
   "the main player must not stream the cross-origin authenticated URL directly through WebView");

@@ -25,17 +25,51 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
     progressReceivers.add(receiver);
   });
   let checks = 0;
+  let historyFixture = null;
+  const adminHeaders = { "X-FanHao-Account-Owner": "account:fixture-admin", "X-FanHao-Library-Admin": "1" };
+  const guestHeaders = { "X-FanHao-Account-Owner": "guest", "X-FanHao-Library-Admin": "0" };
   const work = { id: "fixture-work", title: "Synthetic player", relativePath: "fixture", videos: ["A", "B", "C"].map((id, index) => ({ id, name: `Video ${id}`, ext: ".mp4", playable: true, progress: { videoId: id, position: 31 + 42 * index, duration: 600 } })) };
   const info = (id, extra = {}) => ({ mode: "direct", streamUrl: `/synthetic/${id}`, fallbackStreamUrl: `/synthetic/${id}-compat`, duration: 600, label: `Direct ${id}`, ...extra });
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
-    const json = (payload, status = 200) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(payload)); };
+    const json = (payload, status = 200) => {
+      const roleHeaders = historyFixture || req.headers["x-fanhao-account-owner"] === "guest" ? guestHeaders : adminHeaders;
+      res.writeHead(status, { "content-type": "application/json", ...roleHeaders });
+      res.end(JSON.stringify(payload));
+    };
     try {
       const gate = [...held].find(value => !value.used && value.path === url.pathname);
       if (gate) {
         gate.used = true; gate.requestedResolve(); await gate.promise;
         if (res.destroyed) return;
         json(gate.payload || { error: "Synthetic play-info failure" }, gate.status); return;
+      }
+      if (historyFixture) {
+        if (url.pathname === "/api/library") { json({ people: [], totals: {}, user: {}, access: { mode: "local" } }); return; }
+        if (url.pathname === "/api/modules") { json({ modules: [] }); return; }
+        if (url.pathname === "/api/history") {
+          const fixture = historyFixture;
+          fixture.reads.push(url.searchParams);
+          const watch = url.searchParams.get("watch"), query = url.searchParams.get("q");
+          if (fixture.rejectHistoryQuery && query === fixture.rejectHistoryQuery) {
+            fixture.rejectHistoryQuery = "";
+            json({ error: "Synthetic history read unavailable" }, 503);
+            return;
+          }
+          const { progress } = fixture;
+          const finished = progress.position >= progress.duration;
+          const works = watch === "finished" && !finished || watch === "unfinished" && finished
+            ? [] : [{ ...work, progress, videoCount: work.videos.length, playableCount: work.videos.length }];
+          if (fixture.hold && watch === "unfinished") {
+            const pending = fixture.hold;
+            fixture.hold = null;
+            pending.arrived.resolve();
+            await pending.release.promise;
+            if (res.destroyed) return;
+          }
+          json({ works, total: works.length, ...(watch ? { watch } : {}), ...(query ? { query } : {}) });
+          return;
+        }
       }
       if (url.pathname === "/api/works/fixture-work") { json({ work }); return; }
       if (url.pathname === "/api/gallery-media/media-fixture") { json({ item: { id: "media-fixture", title: "Synthetic media", mediaKind: "movie", videos: work.videos } }); return; }
@@ -50,6 +84,14 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         writes.push(write);
         for (const receiver of progressReceivers) if (receiver.predicate(write)) {
           progressReceivers.delete(receiver); receiver.resolve(write);
+        }
+        if (historyFixture && url.pathname === "/api/progress/A") {
+          if (write.body.position === historyFixture.rejectedPosition) { json({ error: "Synthetic progress write rejected" }, 409); return; }
+          historyFixture.progress = {
+            workId: work.id, videoId: "A", position: write.body.position, duration: write.body.duration,
+            percent: write.body.position / write.body.duration * 100, updatedAt: new Date().toISOString()
+          };
+          json({ ok: true, progress: historyFixture.progress }); return;
         }
         json({}); return;
       }
@@ -81,7 +123,8 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
           };\n`
           + (realPlyr ? "\nwindow.__playerHostVideo = () => els.video;\n" : "")); return;
       }
-      const target = path.resolve(publicRoot, url.pathname.replace(/^\/+/, ""));
+      const pathname = historyFixture && url.pathname === "/fanhao/history" ? "/index.html" : url.pathname;
+      const target = path.resolve(publicRoot, pathname.replace(/^\/+/, ""));
       assert(target.startsWith(`${publicRoot}${path.sep}`), "fixture static paths stay in public");
       const content = await fs.promises.readFile(target);
       res.writeHead(200, { "content-type": target.endsWith(".html") ? "text/html" : target.endsWith(".js") ? "text/javascript" : target.endsWith(".css") ? "text/css" : "image/svg+xml" });
@@ -90,15 +133,16 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const browser = await chromium.launch({ executablePath, headless: true,
+    args: ["--no-proxy-server", "--host-resolver-rules=MAP fanhao.example.test 127.0.0.1"] });
   const hold = (id, payload, status = 200) => {
     let release, requestedResolve;
     const gate = { path: `/api/playinfo/${id}`, payload, status, used: false, promise: new Promise(resolve => { release = resolve; }), requested: new Promise(resolve => { requestedResolve = resolve; }), requestedResolve: () => requestedResolve(), release: () => { held.delete(gate); release(); } };
     held.add(gate); return gate;
   };
   const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
-  async function open(ignoreAbort = true, query = "", { waitForSource = true, beforeNavigate } = {}) {
-    const page = await browser.newPage();
+  async function open(ignoreAbort = true, query = "", { waitForSource = true, waitForShell = true, beforeNavigate, context = browser, origin = base } = {}) {
+    const page = await context.newPage();
     page.on("pageerror", error => faults.push(String(error)));
     await page.addInitScript(({ ignoreAbort }) => {
       const states = new WeakMap();
@@ -159,8 +203,8 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       };
     }, { ignoreAbort });
     await beforeNavigate?.(page);
-    await page.goto(`${base}/player.html?workId=fixture-work${query}`, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => !document.documentElement.classList.contains("app-module-loading"));
+    await page.goto(`${origin}/player.html?workId=fixture-work${query}`, { waitUntil: "domcontentloaded" });
+    if (waitForShell) await page.waitForFunction(() => !document.documentElement.classList.contains("app-module-loading"));
     const initialId = new URLSearchParams(query).get("videoId");
     if (waitForSource) await sourceIs(page, ["A", "B", "C"].includes(initialId) ? initialId : "A");
     if (realPlyr && waitForSource) await page.waitForFunction(() => document.querySelector("#playerVideo")?.plyr?.ready);
@@ -234,7 +278,165 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       }, { once: true });
     });
   }
+  async function withWatchHistory(task) {
+    const context = await browser.newContext();
+    const fixture = { reads: [], rejectedPosition: 315, hold: null, progress: {
+      workId: work.id, videoId: "A", position: 240, duration: 600, percent: 40, updatedAt: "2026-11-19T12:00:00Z"
+    } };
+    historyFixture = fixture;
+    try {
+      const player = await open(true, "&videoId=A", { context });
+      const historyPage = await context.newPage();
+      await historyPage.addInitScript(() => {
+        window.__historyNotices = [];
+        window.addEventListener("storage", event => {
+          if (event.key?.startsWith("fanhao.web.watchHistoryRevision.v1:")) __historyNotices.push(event.key);
+        });
+      });
+      await historyPage.goto(base + "/fanhao/history?days=7&watch=unfinished");
+      // Playwright emulates focus for every page by default.
+      for (const page of [player, historyPage]) {
+        const target = await context.newCDPSession(page);
+        await target.send("Emulation.setFocusEmulationEnabled", { enabled: false });
+      }
+      historyPage.setDefaultTimeout(8000);
+      const card = historyPage.locator('.work-card[data-work-id="fixture-work"] .work-history-playback');
+      await card.waitFor();
+      assert.equal(await card.locator("progress").evaluate(node => node.value), 40);
+      await historyPage.waitForLoadState("networkidle");
+      assert(fixture.reads.some(params => params.get("days") === "30" && params.get("watch") === "unfinished"), "another history range is warmed before playback");
+      const jump = async (time, position) => {
+        const response = player.waitForResponse(value => new URL(value.url()).pathname === "/api/progress/A"
+          && value.request().postDataJSON()?.position === position);
+        await player.locator("#playerTimeJumpButton").click();
+        const input = player.getByRole("dialog", { name: "跳到时间", exact: true }).getByLabel("播放位置", { exact: true });
+        await input.fill(time);
+        await input.press("Enter");
+        return response;
+      };
+      await task({ player, historyPage, card, fixture, jump });
+    } finally {
+      fixture.hold?.release.resolve();
+      await context.close();
+      historyFixture = null;
+    }
+  }
   try {
+    await run("watch history follows accepted player receipt after closing and drops warmed ranges", async () => {
+      await withWatchHistory(async ({ player, historyPage, card, fixture, jump }) => {
+        const search = historyPage.getByRole("searchbox", { name: "观看记录内查找" });
+        await search.fill("unsubmitted history draft");
+        await search.evaluate(node => { window.__historyDraft = node; node.setSelectionRange(5, 5); });
+        const initialReads = fixture.reads.length;
+
+        await player.bringToFront();
+        await historyPage.waitForFunction(() => document.hidden || !document.hasFocus(), null, { polling: 25 });
+        await player.evaluate(() => __emitMedia("loadedmetadata"));
+        const rejected = await jump("5:15", 315);
+        assert.equal(rejected.status(), 409);
+        await rejected.finished();
+        await historyPage.bringToFront();
+        await tick(historyPage);
+        assert.equal(fixture.progress.position, 240);
+        assert.equal(fixture.reads.length, initialReads, "rejected writes must neither invalidate history nor read it");
+        assert.equal(await historyPage.evaluate(() => __historyNotices.length), 0);
+
+        await player.evaluate(async () => {
+          const { publishWatchHistoryChange } = await import("/js/watch-history-change.js");
+          publishWatchHistoryChange({ owner: "account:other-fixture", revision: "" });
+        });
+        await historyPage.waitForFunction(() => __historyNotices.length === 1, null, { polling: 25 });
+        await tick(historyPage);
+        assert.equal(fixture.reads.length, initialReads, "another owner's invalidation cannot read the current account");
+
+        await player.bringToFront();
+        const accepted = await jump("10:00", 600);
+        assert.equal(accepted.status(), 200);
+        assert.equal((await accepted.json()).progress.position, 600);
+        await historyPage.waitForFunction(() => __historyNotices.length >= 2, null, { polling: 25 });
+        assert.equal(fixture.reads.length, initialReads, "hidden history defers its read until foreground");
+        await player.close();
+        await historyPage.bringToFront();
+        await historyPage.getByText("当前范围内暂无未看完的作品。", { exact: true }).waitFor();
+        assert.equal(await card.count(), 0, "a confirmed completion must leave the unfinished history without reloading the tab");
+        assert.equal(await search.evaluate(node => node === __historyDraft && document.activeElement === node
+          && node.value === "unsubmitted history draft" && node.selectionStart === 5), true, "refresh keeps focused draft and caret");
+        assert.equal(new URL(historyPage.url()).search, "?days=7&watch=unfinished");
+
+        const reentered = historyPage.waitForResponse(resp => {
+          const url = new URL(resp.url());
+          return url.pathname === "/api/history" && url.searchParams.get("days") === "30" && url.searchParams.get("watch") === "unfinished";
+        });
+        await historyPage.getByRole("button", { name: "30 天", exact: true }).click();
+        await (await reentered).finished();
+        await historyPage.getByText("当前范围内暂无未看完的作品。", { exact: true }).waitFor();
+      });
+    });
+    await run("watch history background read cannot overwrite a newer explicit status filter", async () => {
+      await withWatchHistory(async ({ player, historyPage, card, fixture, jump }) => {
+        await player.bringToFront();
+        await historyPage.waitForFunction(() => document.hidden || !document.hasFocus(), null, { polling: 25 });
+        await player.evaluate(() => __emitMedia("loadedmetadata"));
+        const response = await jump("10:00", 600);
+        assert.equal(response.status(), 200);
+        await historyPage.waitForFunction(() => __historyNotices.length > 0, null, { polling: 25 });
+        const hold = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+        fixture.hold = hold;
+        try {
+          await historyPage.bringToFront();
+          await hold.arrived.promise;
+          assert.equal(await card.locator("progress").evaluate(node => node.value), 40, "waiting in the background keeps old rows visible");
+          await historyPage.getByRole("button", { name: "已看完", exact: true }).click();
+          await historyPage.waitForURL(url => url.searchParams.get("watch") === "finished");
+          await historyPage.waitForFunction(() => document.querySelector(".work-history-playback progress")?.value === 100);
+          hold.release.resolve();
+          await historyPage.waitForLoadState("networkidle");
+          assert.equal(await card.locator("progress").evaluate(node => node.value), 100);
+          assert.equal(await historyPage.getByRole("button", { name: "已看完", exact: true }).getAttribute("aria-pressed"), "true");
+        } finally { hold.release.resolve(); }
+      });
+    });
+    await run("watch history queues one current-filter read behind a pending explicit search and handles its failure", async () => {
+      await withWatchHistory(async ({ player, historyPage, card, fixture, jump }) => {
+        const hold = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+        fixture.hold = hold;
+        try {
+          const search = historyPage.getByRole("searchbox", { name: "观看记录内查找" });
+          await search.fill("Synthetic");
+          await search.press("Enter");
+          await hold.arrived.promise;
+          const readStart = fixture.reads.length;
+
+          await player.bringToFront();
+          await historyPage.waitForFunction(() => document.hidden || !document.hasFocus(), null, { polling: 25 });
+          await player.evaluate(() => __emitMedia("loadedmetadata"));
+          assert.equal((await jump("10:00", 600)).status(), 200);
+          await historyPage.waitForFunction(() => __historyNotices.length > 0, null, { polling: 25 });
+          await historyPage.bringToFront();
+          await tick(historyPage);
+          assert.equal(fixture.reads.length, readStart, "a receipt should not displace the pending explicit search");
+
+          fixture.rejectHistoryQuery = "Synthetic";
+          const failure = historyPage.waitForResponse(resp => resp.status() === 503 && new URL(resp.url()).pathname === "/api/history");
+          hold.release.resolve();
+          await (await failure).finished();
+          await historyPage.waitForLoadState("networkidle");
+          assert.equal(fixture.reads.length, readStart + 1, "a failed background read must not loop");
+          assert.equal(fixture.reads.at(-1).get("q"), "Synthetic");
+          assert.equal(await card.locator("progress").evaluate(node => node.value), 40, "background failure keeps the last usable view");
+          assert.equal(await historyPage.getByText("Synthetic history read unavailable", { exact: true }).count(), 0);
+
+          const earlier = await historyPage.evaluate(() => __historyNotices.length);
+          await player.bringToFront();
+          assert.equal((await jump("9:00", 540)).status(), 200);
+          await historyPage.waitForFunction(earlier => __historyNotices.length > earlier, earlier, { polling: 25 });
+          await historyPage.bringToFront();
+          await historyPage.waitForFunction(() => document.querySelector(".work-history-playback progress")?.value === 90);
+          assert.equal(await search.inputValue(), "Synthetic");
+          assert.equal(fixture.reads.at(-1).get("q"), "Synthetic");
+        } finally { hold.release.resolve(); }
+      });
+    });
     if (realPlyr) await run("real Plyr YouTube-style playback chrome stays in sync", async () => {
       const page = await open();
       const remux = hold("B", info("B", { mode: "remux" }));
@@ -433,6 +635,73 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       } finally { await page.close(); }
     });
 
+    await run("episode picker shares a pending page and applies the latest ordinal intent", async () => {
+      const fixture = episodeFixture("tv");
+      const requested = Promise.withResolvers(), release = Promise.withResolvers(), releaseDuplicates = Promise.withResolvers();
+      const staleRequested = Promise.withResolvers(), releaseStale = Promise.withResolvers();
+      let sharedReads = 0;
+      fixture.revisionFor = async ({ offset, limit }) => {
+        if (limit !== 30) return;
+        if (offset === 60) {
+          if (++sharedReads === 1) { requested.resolve(); await release.promise; }
+          else await releaseDuplicates.promise;
+        } else if (offset === 120) { staleRequested.resolve(); await releaseStale.promise; }
+      };
+      const page = await open(true, "&mediaId=episode-240&episodePosition=240", { waitForSource: false,
+        beforeNavigate: async page => {
+          await installEpisodeCatalog(page, fixture);
+          await page.addInitScript(() => {
+            const fetch = window.fetch.bind(window);
+            window.__ordinalPicker = { aborts: [], staleSettled: false };
+            window.fetch = (url, init = {}) => {
+              const params = new URL(url, location.href).searchParams;
+              if (params.get("limit") !== "30") return fetch(url, init);
+              const offset = Number(params.get("offset"));
+              const { signal, ...options } = init;
+              signal?.addEventListener("abort", () => __ordinalPicker.aborts.push(offset), { once: true });
+              if (offset !== 120) return fetch(url, init);
+              return fetch(url, options).then(async response => {
+                await response.clone().arrayBuffer();
+                __ordinalPicker.staleSettled = true;
+                return response;
+              });
+            };
+          });
+        }
+      });
+      const dialog = page.getByRole("dialog", { name: "选集", exact: true });
+      const input = dialog.getByRole("searchbox");
+      const submit = async ordinal => { await input.fill(ordinal); await input.press("Enter"); };
+      try {
+        await sourceIs(page, "episode-240");
+        await page.waitForFunction(() => document.querySelector("[data-episode-status]")?.textContent === "第 240 / 242 集");
+        await page.getByRole("button", { name: "选集", exact: true }).click();
+        await dialog.getByRole("button", { name: /episode 240 正在播放/ }).waitFor();
+        await submit("61"); await requested.promise;
+        for (const ordinal of ["65", "68", "72", "80", "第 ８９ 集"]) { await submit(ordinal); await tick(page); }
+        assert.equal(sharedReads, 1, "changing ordinals within one pending page must keep its single read");
+        assert.deepEqual(await page.evaluate(() => __ordinalPicker.aborts), []);
+        assert.equal(await dialog.getAttribute("aria-busy"), "true");
+        release.resolve();
+        await page.waitForFunction(() => document.activeElement?.textContent === "89. Synthetic episode 89");
+        assert.equal(await dialog.getByRole("listitem").count(), 30);
+
+        await submit("121"); await staleRequested.promise;
+        await submit("151");
+        await page.waitForFunction(() => document.activeElement?.textContent === "151. Synthetic episode 151");
+        releaseStale.resolve();
+        await page.waitForFunction(() => __ordinalPicker.staleSettled);
+        await tick(page);
+        assert.deepEqual(await page.evaluate(() => __ordinalPicker.aborts), [120]);
+        assert.equal(await dialog.getByRole("status").textContent(), "第 151–180 / 242 集");
+        assert.equal(await dialog.getByRole("button", { name: "121. Synthetic episode 121", exact: true }).count(), 0);
+        assert.equal(new URL(page.url()).searchParams.get("mediaId"), "episode-240");
+        await sourceIs(page, "episode-240");
+      } finally {
+        for (const gate of [release, releaseDuplicates, releaseStale]) gate.resolve();
+        await page.close();
+      }
+    });
     await run("episode picker searches anime titles, rejects wrong responses and preserves the latest query", async () => {
       const fixture = episodeFixture("anime");
       fixture.episodes[4].title = "Obsolete Special";
@@ -935,6 +1204,8 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await video.evaluate(async node => { node.currentTime = 90; await node.play(); __emitMedia("canplay"); __emitMedia("playing"); });
         await option.uncheck();
         await choose(page, "B"); await sourceIs(page, "B");
+        await page.evaluate(() => { __media.duration = 600; __emitMedia("loadedmetadata"); });
+        assert.deepEqual(await snapshot(), [137.25, false], "returning to B uses its last watched position rather than the unwatched comparison");
         assert.equal(await page.evaluate(() => __progressSends.some(write => write.path.endsWith("/C") && write.body.position === 90)),
           true, "playing a comparison target restores normal progress reporting");
       } finally { await page.close(); }
@@ -964,6 +1235,38 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await page.evaluate(() => __emitMedia("loadedmetadata"));
         assert.equal(await page.locator("#playerVideo").evaluate(node => node.currentTime), 0.75, "generated sources retain the fractional offset once activated");
       } finally { old.release(); transcode.release(); await page.close(); }
+    });
+    await run("file list synchronized switching retries failed preparation of the current file", async () => {
+      const page = await open();
+      const failed = hold("B", null, 503);
+      const retry = hold("B", info("B"));
+      try {
+        const video = page.locator("#playerVideo");
+        await video.evaluate(node => {
+          __emitMedia("loadedmetadata");
+          node.pause();
+          node.currentTime = 211.75;
+        });
+        await page.getByRole("checkbox", { name: "按当前时间切换" }).check();
+        await choose(page, "B");
+        await failed.requested;
+        const reads = await page.evaluate(() => __readSignals.length);
+        await choose(page, "B");
+        assert.equal(await page.evaluate(() => __readSignals.length), reads, "an in-flight synchronized selection must not duplicate preparation");
+        failed.release();
+        await page.locator("#playerNotice").filter({ hasText: "Synthetic play-info failure" }).waitFor();
+
+        await choose(page, "B");
+        assert.equal(await page.evaluate(() => __readSignals.length), reads + 1, "reselecting the failed synchronized file must request preparation again");
+        await retry.requested;
+        retry.release();
+        await sourceIs(page, "B");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.deepEqual(await video.evaluate(node => [node.currentTime, node.paused]), [211.75, true], "retry must retain the original comparison timestamp and pause intent");
+        await choose(page, "B");
+        assert.equal(await page.evaluate(() => __readSignals.length), reads + 1, "a recovered synchronized file must not restart when selected again");
+        assert.equal(await page.evaluate(() => __progressSends.some(write => write.path.endsWith("/B"))), false, "a paused retry must not report an unwatched checkpoint");
+      } finally { failed.release(); retry.release(); await page.close(); }
     });
     await run("file list synchronized switching is available only for multi-file FanHao works", async () => {
       for (const query of ["&preview=1&videoId=B", "&mediaId=media-fixture", "&diskDrive=fixture&diskPath=fixture%2FA.mp4"]) {
@@ -1211,15 +1514,109 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await page.locator("#playerShortcutsDialog").evaluate(node => node.open), false, "another dialog must keep ownership of its keyboard interaction");
       } finally { await page.close(); }
     });
+    for (const { name, manualSelection, moveFails } of [
+      { name: "respects manual selection", manualSelection: true },
+      { name: "preserves the linked file and time" },
+      { name: "keeps manual playback visible after a move lookup error", manualSelection: true, moveFails: true }
+    ]) await run(`player startup ${name} during move recovery`, async () => {
+      const moveRequested = Promise.withResolvers();
+      const releaseMove = Promise.withResolvers();
+      let detailReads = 0;
+      let page;
+      try {
+        page = await open(true, "&videoId=B&t=125.75", { waitForShell: false, waitForSource: false, beforeNavigate: async page => {
+          if (!manualSelection) await page.route("**/api/works/fixture-work", async route => {
+            if (++detailReads === 1) return route.fallback();
+            return route.fulfill({ json: { work: { ...work, videos: work.videos.map(video => ({ ...video, name: `${video.name} refreshed` })) } } });
+          });
+          await page.route("**/api/works/fixture-work/move-job", async route => {
+            moveRequested.resolve();
+            await releaseMove.promise;
+            await route.fulfill(moveFails ? { status: 503, json: { error: "Synthetic move lookup unavailable" } } : {
+              json: { job: manualSelection ? null : { id: "fixture-completed-move", workId: work.id, status: "completed" } }
+            });
+          });
+        } });
+        await moveRequested.promise;
+        assert.equal(await page.locator("body").evaluate(body => getComputedStyle(body).visibility), "visible",
+          "the player shell must be usable while the secondary move lookup is held");
+        assert.equal(await page.locator("#moveToPersonButton").isDisabled(), true, "a pending startup lookup must hold the Move action");
+        assert.equal(await page.evaluate(() => __readSignals.length), 0, "the fixture must hold the initial selection until move recovery settles");
+        if (manualSelection) {
+          await choose(page, "C");
+          await sourceIs(page, "C");
+        }
+        releaseMove.resolve();
+        await page.waitForFunction(() => typeof window.__stopPlayerForFixture === "function");
+        assert.equal(await page.evaluate(() => __readSignals.length), 1, "late move recovery must not start a second file after a manual selection");
+        const expectedId = manualSelection ? "C" : "B";
+        await sourceIs(page, expectedId);
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.locator(".player-file-button[aria-current='true'] strong").textContent(), `Video ${expectedId}${manualSelection ? "" : " refreshed"}`);
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), manualSelection ? 115 : 125.75);
+        assert.equal(await page.locator("#playerVideo").isVisible(), true);
+        assert.equal(await page.locator("#moveToPersonButton").isDisabled(), false);
+        if (!manualSelection) assert.equal(detailReads, 2, "the default linked file must come from refreshed work details for a completed move");
+        if (moveFails) assert.equal(await page.locator("#moveToPersonButton").getAttribute("title"), "Synthetic move lookup unavailable");
+      } finally { releaseMove.resolve(); await page?.close(); }
+    });
+
+    await run("player startup shows a primary work detail error", async () => {
+      const page = await open(true, "", { waitForSource: false, beforeNavigate: page =>
+        page.route("**/api/works/fixture-work", route => route.fulfill({ status: 503, json: { error: "Synthetic work detail unavailable" } }))
+      });
+      try {
+        const notice = page.locator("#playerNotice").filter({ hasText: "Synthetic work detail unavailable" });
+        await notice.waitFor();
+        assert.equal(await page.evaluate(() => __readSignals.length), 0);
+      } finally { await page.close(); }
+    });
+
+    await run("player management uses the server role on public and localhost origins", async () => {
+      const remote = await open(true, "", { origin: `http://fanhao.example.test:${server.address().port}` });
+      try {
+        for (const selector of ["#correctTagsButton", "#moveToPersonButton", "#deleteLocalButton"]) {
+          assert.equal(await remote.locator(selector).isVisible(), true, `${selector} must be available to a remote administrator`);
+        }
+        assert.equal(await remote.locator("#openFileButton").isVisible(), false, "desktop file opening is still local/LAN");
+      } finally { await remote.close(); }
+
+      const guest = await open(true, "", { beforeNavigate: page =>
+        page.route("**/api/works/fixture-work", route => route.fulfill({ headers: guestHeaders, json: { work } }))
+      });
+      try {
+        for (const selector of ["#correctTagsButton", "#moveToPersonButton", "#deleteLocalButton", "#openFileButton"]) {
+          assert.equal(await guest.locator(selector).isVisible(), false, `${selector} must not be available to an anonymous localhost visitor`);
+        }
+      } finally { await guest.close(); }
+    });
+
     await run("time link starts the selected file once and leaves later selections normal", async () => {
       const page = await open(true, "&videoId=B&t=101.25");
       try {
         await page.evaluate(() => __emitMedia("loadedmetadata"));
         assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 101.25, "a URL time position must override the selected file saved progress");
         await choose(page, "C"); await sourceIs(page, "C"); await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.evaluate(() => __progressSends.some(write => write.path.endsWith("/B"))), false, "loading a linked position alone must not generate a checkpoint");
         assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 115, "a consumed URL start must not leak into another file");
         await choose(page, "B"); await sourceIs(page, "B"); await page.evaluate(() => __emitMedia("loadedmetadata"));
         assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 73, "later ordinary selection uses its saved resume position");
+      } finally { await page.close(); }
+    });
+    for (const action of ["playing", "seeking"]) await run(`time link can save progress after ${action}`, async () => {
+      const page = await open(true, "&videoId=B&t=101.25");
+      const video = page.locator("#playerVideo");
+      const ready = () => page.evaluate(() => __emitMedia("loadedmetadata"));
+      try {
+        await ready();
+        if (action === "playing") await video.evaluate(node => {
+          __emitMedia("canplay"); __emitMedia("playing"); node.currentTime = 111.25;
+        });
+        else await page.keyboard.press("ArrowRight");
+        await choose(page, "C"); await sourceIs(page, "C");
+        await choose(page, "B"); await sourceIs(page, "B"); await ready();
+        assert.equal(await video.evaluate(node => node.currentTime), 111.25, `a normal selection must resume progress after ${action} a linked file`);
+        assert.equal(await page.evaluate(() => __progressSends.some(write => write.path.endsWith("/B") && write.body.position === 111.25)), true);
       } finally { await page.close(); }
     });
     await run("time link explicit zero overrides saved progress", async () => {
@@ -1529,7 +1926,7 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       let finishRename;
       const rename = new Promise(resolve => { finishRename = resolve; });
       const page = await open(true, "&videoId=B", { beforeNavigate: async page => {
-        await page.route(url => url.pathname === workPath, route => route.fulfill({ json: { work: tagWork } }));
+        await page.route(url => url.pathname === workPath, route => route.fulfill({ headers: adminHeaders, json: { work: tagWork } }));
         await page.route(url => url.pathname === videoPath, async route => {
           const request = route.request();
           if (request.method() === "POST") {
@@ -1624,6 +2021,65 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await sourceIs(page, "A");
         assert.equal(await launch.isVisible(), false, "gallery videos do not expose FanHao tag correction");
       } finally { finishRename(); await page.close(); }
+    });
+    await run("playback progress updates only changed timeline controls", async () => {
+      const page = await open(), remux = hold("B", info("B", { mode: "remux", label: "Synthetic remux" }));
+      const measure = () => page.evaluate(() => {
+        __emitMedia("loadedmetadata");
+        __emitMedia("canplay");
+        const video = document.querySelector("#playerVideo");
+        video.currentTime = 0;
+        __emitMedia("timeupdate");
+        const observer = new MutationObserver(() => {});
+        for (const id of ["playerSeekControl", "playerSeekRange", "playerCurrentTime", "playerDurationTime", "playerModeText",
+          "playerStatusText", "playerTools", "skipBackButton", "skipForwardButton", "reloadStreamButton"]) {
+          observer.observe(document.getElementById(id), { attributes: true, childList: true });
+        }
+        for (let tick = 1; tick <= 120; tick += 1) {
+          video.currentTime = tick / 8;
+          __emitMedia("timeupdate");
+        }
+        const updates = observer.takeRecords();
+        observer.disconnect();
+        const counts = {};
+        for (const { target, attributeName } of updates) {
+          const key = `${target.id}:${attributeName || "text"}`;
+          counts[key] = (counts[key] || 0) + 1;
+        }
+        const seek = document.querySelector("#playerSeekRange");
+        return { counts, current: document.querySelector("#playerCurrentTime").textContent,
+          duration: document.querySelector("#playerDurationTime").textContent, value: seek.value, max: seek.max, disabled: seek.disabled };
+      });
+      try {
+        const direct = await measure();
+        assert.deepEqual(direct.counts, {}, "direct playback time updates must leave stable custom controls untouched");
+        assert.deepEqual([direct.current, direct.duration, direct.value, direct.max, direct.disabled], ["0:00", "10:00", "0", "0", true]);
+        await choose(page, "B");
+        await remux.requested;
+        remux.release();
+        await page.waitForFunction(() => document.querySelector("#playerVideo").src.endsWith("/synthetic/B?t=73"));
+        const compatibility = await measure();
+        assert.deepEqual(compatibility.counts, { "playerCurrentTime:text": 15, "playerDurationTime:text": 15 },
+          "compatibility playback must update labels only when their visible seconds change");
+        assert.deepEqual([compatibility.current, compatibility.duration, compatibility.value, compatibility.max, compatibility.disabled],
+          ["1:28", "1:28 / 10:00", "88", "600", false]);
+        assert.equal(await page.locator("#playerModeText").textContent(), "MP4 · Synthetic remux");
+        await page.evaluate(() => {
+          __emitMedia("waiting");
+          document.querySelector("#playerVideo").currentTime = 15.2;
+          __emitMedia("timeupdate");
+        });
+        assert.equal(await page.locator("#playerSeekRange").inputValue(), "88.2", "the range must still follow fractional playback time");
+        assert.equal(await page.locator("#playerCurrentTime").textContent(), "1:28");
+        assert.equal(await page.locator("#playerStatusText").textContent(), "缓冲中");
+        await page.evaluate(() => __emitMedia("playing"));
+        assert.equal(await page.locator("#playerStatusText").textContent(), "");
+        await choose(page, "C");
+        await sourceIs(page, "C");
+        assert.equal(await page.locator("#playerSeekRange").isDisabled(), true);
+        assert.equal(await page.locator("#playerModeText").textContent(), "MP4 · Direct C");
+        console.log("PLAYER_TIMEUPDATE_DOM", JSON.stringify({ direct: direct.counts, compatibility: compatibility.counts }));
+      } finally { remux.release(); await page.close(); }
     });
     await run("playback rate changes in place and survives compatibility stream reload and page return", async () => {
       const page = await open(), remux = hold("B", info("B", { mode: "remux" }));
@@ -2133,6 +2589,48 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await page.evaluate(() => __progressSends.at(-1).path), "/api/progress/A", "the unready new file cannot overwrite progress with its unloaded zero");
       } finally { await page.close(); }
     });
+    await run("file switching resumes the latest position for direct and generated sources", async () => {
+      const page = await open(true, "", { beforeNavigate: page => page.route(/\/api\/playinfo\/B$/, route =>
+        route.fulfill({ json: info("B", { mode: "remux" }) })) });
+      const video = page.locator("#playerVideo");
+      const resume = () => page.evaluate(() => __emitMedia("loadedmetadata"));
+      const waitForGeneratedSource = () => page.waitForFunction(() => new URL(document.querySelector("#playerVideo").src || location.href).pathname === "/synthetic/B");
+      try {
+        await resume();
+        await video.evaluate(node => { node.currentTime = 42.25; });
+        await choose(page, "B"); await waitForGeneratedSource();
+        await choose(page, "A"); await sourceIs(page, "A"); await resume();
+        assert.equal(await video.evaluate(node => node.currentTime), 42.25, "a return to the direct file must apply its latest playback position");
+
+        await choose(page, "B"); await waitForGeneratedSource();
+        assert.equal(await video.evaluate(node => new URL(node.src).searchParams.get("t")), "73", "an unready generated file cannot replace its saved checkpoint");
+        await resume();
+        await video.evaluate(node => { node.currentTime = 8.5; });
+        await choose(page, "A"); await sourceIs(page, "A");
+        await choose(page, "B"); await waitForGeneratedSource(); await resume();
+        assert.deepEqual(await video.evaluate(node => [new URL(node.src).searchParams.get("t"), node.currentTime]),
+          ["81", 0.5], "a return to the generated file must preserve its absolute position and fractional offset");
+
+        await choose(page, "A"); await sourceIs(page, "A"); await resume();
+        await video.evaluate(node => { node.currentTime = 0; });
+        await choose(page, "B"); await waitForGeneratedSource();
+        await choose(page, "A"); await sourceIs(page, "A"); await resume();
+        assert.equal(await video.evaluate(node => node.currentTime), 42.25, "an incidental zero must not replace the checkpoint");
+
+        await page.locator("#playerTimeJumpButton").click();
+        const position = page.getByRole("dialog", { name: "跳到时间", exact: true }).getByLabel("播放位置", { exact: true });
+        await position.fill("0"); await position.press("Enter");
+        assert.equal(await video.evaluate(node => node.currentTime), 0);
+        await choose(page, "B"); await waitForGeneratedSource();
+        await choose(page, "A"); await sourceIs(page, "A"); await resume();
+        assert.equal(await video.evaluate(node => node.currentTime), 0, "an explicit restart at zero must replace the checkpoint");
+
+        await page.getByRole("checkbox", { name: "播完自动播放下一个文件" }).check();
+        await video.evaluate(node => { node.currentTime = node.duration; __emitMedia("ended"); });
+        await waitForGeneratedSource();
+        assert.equal(await video.evaluate(node => new URL(node.src).searchParams.has("t")), false, "auto-next must start at zero even when the next file has a session checkpoint");
+      } finally { await page.close(); }
+    });
     await run("persisted return preserves a pending direct resume position", async () => {
       const page = await open();
       try {
@@ -2218,6 +2716,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!caseOption) {
     const source = fs.readFileSync(path.join(publicRoot, "js", "player-page.js"), "utf8").replace(/\r\n/g, "\n");
     for (const negative of [
+      { name: "player startup respects manual selection", marker: 'document.documentElement.classList.remove("app-module-loading");', replacement: "", failure: /player shell must be usable while the secondary move lookup is held/ },
+      { name: "player startup respects manual selection", marker: "if (!initialSelection.isCurrent()) return;", replacement: "", failure: /late move recovery must not start a second file after a manual selection/ },
       { name: "latest play-info ignores abort old success", marker: "if (!request.isCurrent()) return;", replacement: "", failure: /late play-info must not replace/ },
       { name: "metadata belongs to latest file", marker: "const sourceEvents = { once: true, signal: controller.signal };", replacement: "const sourceEvents = { once: true };", failure: /replaced source must not apply/ },
       { name: "old success cannot clear latest play error", marker: " && attemptId === playbackAttempt", replacement: "", failure: /earlier success must not clear/ },

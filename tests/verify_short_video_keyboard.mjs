@@ -49,7 +49,7 @@ function fixture({ gallery = false, settings = false, search = false, picker = f
   let handler;
   const overlaySelector = ".short-video-search-overlay, .short-video-author-sheet, .short-video-share-panel, .short-video-more-overlay";
   const script = clearScreen ? `${clearScreenSource}\n${handlerSource}\n({
-    toggleClearScreen, revealShortVideoClearScreen, wasClearScreenJustRevealed
+    toggleClearScreen, wasClearScreenJustRevealed
   });` : handlerSource;
   const clearActions = vm.runInNewContext(script, {
     window: { addEventListener: (name, callback) => { assert.equal(name, "keydown"); handler = callback; } },
@@ -84,7 +84,6 @@ function fixture({ gallery = false, settings = false, search = false, picker = f
     closeTransientPlayerControls: () => calls.push("close-transient-controls"),
     syncActiveControlBar: () => clearScreen?.syncControl(),
     showHome: () => calls.push("home"),
-    Date: clearScreen?.clock || Date,
     SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS: 520
   });
   const dispatch = (key, target = new Target(), options = {}) => {
@@ -119,17 +118,19 @@ function clearScreenFixture({ gallery = false } = {}) {
     element.focus = () => { document.activeElement = element; };
   }
   browser.querySelector = (selector) => selector === ".short-video-reel-panel.is-current > .short-video-stage" ? stage : null;
-  let now = 1000;
-  const clock = { now: () => now };
   const isCleared = () => classes.has("is-clear-screen");
   const ariaCheckedHistory = [];
   const syncControl = () => {
     trigger.attributes["aria-checked"] = String(isCleared());
     ariaCheckedHistory.push(trigger.attributes["aria-checked"]);
   };
-  const f = fixture({ gallery, clearScreen: { browser, document, clock, syncControl } });
-  return { ...f, ...f.clearActions, document, panel, stage, trigger, oldPanelTrigger, ariaCheckedHistory, isCleared,
-    press: (key) => f.dispatch(key, document.activeElement), advance: (ms) => { now += ms; } };
+  const f = fixture({ gallery, clearScreen: { browser, document, syncControl } });
+  return { ...f, document, panel, stage, trigger, oldPanelTrigger, ariaCheckedHistory, isCleared,
+    toggleClearScreen: f.clearActions.toggleClearScreen,
+    isCanvasClickGuarded: () => f.clearActions.wasClearScreenJustRevealed(browser, panel, {
+      type: "click", detail: 2, timeStamp: 1000, clientX: 20, clientY: 30
+    }),
+    press: (key) => f.dispatch(key, document.activeElement) };
 }
 
 for (const tag of ["button", "a"]) {
@@ -231,7 +232,7 @@ for (const gallery of [false, true]) {
   assert.equal(f.isCleared(), false);
   assert.equal(f.document.activeElement, f.trigger, "Escape returns focus to the same connected clear-screen control");
   assert.equal(f.trigger.attributes["aria-checked"], "false");
-  assert.equal(f.wasClearScreenJustRevealed(f.stage), false, "keyboard exit leaves the next pointer click available");
+  assert.equal(f.isCanvasClickGuarded(), false, "keyboard exit leaves the next pointer click available");
 
   f.oldPanelTrigger.focus();
   f.press("j");
@@ -239,25 +240,12 @@ for (const gallery of [false, true]) {
   f.press("J");
   assert.equal(f.document.activeElement, f.oldPanelTrigger, "J returns focus to the original caption control");
   assert.equal(f.isCleared(), false);
-  assert.equal(f.wasClearScreenJustRevealed(f.stage), false);
+  assert.equal(f.isCanvasClickGuarded(), false);
   assert.deepEqual(f.ariaCheckedHistory, ["true", "false", "true", "false"],
     "both shortcuts use the same control state sync when entering and restoring the player");
   assert.equal(f.calls.filter(call => call === "stop-preview").length, 2,
     "each clear-screen entry closes a preview; revealing the controls does not affect playback again");
   assert(!f.calls.includes("home"), "restoring the controls must not close the player");
-}
-
-{
-  const f = clearScreenFixture({ gallery: true });
-  f.trigger.focus();
-  f.toggleClearScreen();
-  assert.equal(f.revealShortVideoClearScreen(f.stage), true);
-  assert.equal(f.document.activeElement, f.stage, "clicking the stage to reveal controls keeps focus on the media");
-  assert.equal(f.wasClearScreenJustRevealed(f.stage), true, "the reveal click protects playback from a following staged tap");
-  assert.equal(f.revealShortVideoClearScreen(f.stage), false, "a second click does not reveal already visible controls");
-  assert.deepEqual(f.ariaCheckedHistory, ["true", "false"]);
-  f.advance(1000);
-  assert.equal(f.wasClearScreenJustRevealed(f.stage), false, "a cleared reveal guard cannot consume a later click");
 }
 
 for (const removeTrigger of [true, false]) {

@@ -10,15 +10,15 @@ const source = fs.readFileSync(new URL("../public/modules/content-index/gallery-
 for (const negative of [
   {
     name: "full-directory recovery entry",
-    marker: "catalogRetry.hidden = false;",
-    replacement: "catalogRetry.hidden = true;",
+    marker: "catalogRetry.hidden = false;\n        catalogRetry.disabled = false;",
+    replacement: "catalogRetry.hidden = true;\n        catalogRetry.disabled = false;",
     casePattern: "pager catalog recovery: failed directory retries from the toolbar entry",
     failure: /a failed full directory must offer recovery instead of silently trapping a large album at its initial loaded range/
   },
   {
     name: "complete directory application",
-    marker: "if (Array.isArray(images) && images.length) updateImages(images, { sourceKey });",
-    replacement: "if (Array.isArray(images) && images.length) {}",
+    marker: "updateImages(images, { sourceKey, index: recoveryIndex });",
+    replacement: "",
     casePattern: "pager catalog recovery: failed directory retries from the toolbar entry",
     failure: /a successful catalog retry must restore the full navigation range/
   },

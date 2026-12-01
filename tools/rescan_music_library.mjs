@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { MUSIC_SCAN_LIMIT_EXCEEDED } from "../src/modules/music/server/scan.js";
 import { createMusicStore } from "../src/modules/music/server/store.js";
 import { parseMusicRoots } from "../src/platform/server/root-config.js";
 
@@ -40,6 +41,8 @@ function printHelp() {
   console.log(`Usage: node tools/rescan_music_library.mjs [--root DIR] [--db data/music.sqlite] [--limit N] [--dry-run]
 
 Scans local audio files into FanHao's standalone music.sqlite database.
+Use --limit 0 for a full scan and --limit N --dry-run to preview up to N files.
+A capped scan publishes only when the entire library fits within the cap.
 Audio sidecars supported: album images, album intro .txt, same-name .lrc lyrics.`);
 }
 
@@ -59,6 +62,10 @@ async function main() {
     const result = await store.scan({ roots, limit: args.limit, dryRun: args.dryRun });
     console.log(JSON.stringify(result, null, 2));
     return 0;
+  } catch (error) {
+    if (error?.code !== MUSIC_SCAN_LIMIT_EXCEEDED) throw error;
+    console.error(error.message);
+    return 1;
   } finally {
     await store.stop();
   }

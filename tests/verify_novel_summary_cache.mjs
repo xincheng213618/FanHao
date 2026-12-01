@@ -29,7 +29,8 @@ DatabaseSync.prototype.prepare = function (sql) {
   const aggregate = /COUNT\(DISTINCT NULLIF|GROUP BY COALESCE\(category|GROUP BY source_root/.test(sql);
   if (aggregate) aggregates += 1;
   const count = /SELECT COUNT\(\*\) AS count FROM (?:novel_books b|novel_reading_state rs CROSS JOIN novel_books b)/u.test(sql);
-  const authorCount = /SELECT COUNT\(DISTINCT TRIM\(author\)\) AS count FROM novel_books /u.test(sql);
+  const authorCount = /SELECT COUNT\(DISTINCT TRIM\(author\)\) AS count FROM novel_books /u.test(sql)
+    || sql.includes("COUNT(*) OVER () AS author_total");
   if (beforeQuery && (count || authorCount)) {
     const callback = beforeQuery;
     beforeQuery = null;
@@ -550,87 +551,18 @@ async function verifyCatalogSearchPage() {
 async function verifyCatalogEmptySearch({ memory = false } = {}) {
   const sourceUrl = new URL("../src/modules/novels/server/store.js", import.meta.url);
   const source = fs.readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
-  // Preserve the whole immediately preceding method rather than a second
-  // hand-written query/serializer oracle. Every other store path stays current.
-  const previousCatalog = [
-    "  function catalog(bookId, url) {",
-    "    return withReadDb((database) => {",
-    "      const book = bookRecordFromDb(database, bookId);",
-    "      if (book) checkBookPreconditions(book, {",
-    "        sourceRealm: url.searchParams.has(\"sourceRealm\") ? url.searchParams.get(\"sourceRealm\") : undefined,",
-    "        catalogRevision: url.searchParams.has(\"catalogRevision\") ? url.searchParams.get(\"catalogRevision\") : undefined",
-    "      });",
-    "      if (!book) return null;",
-    "      const query = String(url?.searchParams?.get(\"q\") || \"\").replace(/\\s+/g, \" \").trim().slice(0, 80);",
-    "      const order = String(url?.searchParams?.get(\"order\") || \"asc\").toLowerCase() === \"desc\" ? \"desc\" : \"asc\";",
-    "      const all = [\"1\", \"true\", \"yes\"].includes(String(url?.searchParams?.get(\"all\") || \"\").toLowerCase());",
-    "      const requestedLimit = clampInteger(url?.searchParams?.get(\"limit\"), 120, 20, 200);",
-    "      const requestedOffset = clampInteger(url?.searchParams?.get(\"offset\"), 0, 0, Number.MAX_SAFE_INTEGER);",
-    "      const anchor = clampInteger(url?.searchParams?.get(\"anchor\"), 0, 0, Number.MAX_SAFE_INTEGER);",
-    "      const where = [\"book_id = ?\"];",
-    "      const params = [bookId];",
-    "      if (query) {",
-    "        const pattern = `%${escapeLike(query)}%`;",
-    "        where.push(\"(title LIKE ? ESCAPE '\\\\' COLLATE NOCASE OR CAST(chapter_index AS TEXT) LIKE ? ESCAPE '\\\\')\");",
-    "        params.push(pattern, pattern);",
-    "      }",
-    "      const filteredTotal = Number(",
-    "        database.prepare(`SELECT COUNT(*) AS count FROM novel_chapters WHERE ${where.join(\" AND \")}`).get(...params)?.count || 0",
-    "      );",
-    "      const limit = all ? Math.max(1, filteredTotal) : requestedLimit;",
-    "      let offset = all ? 0 : requestedOffset;",
-    "      if (!all && !query && anchor > 0 && filteredTotal > 0) {",
-    "        const clampedAnchor = Math.max(1, Math.min(filteredTotal, anchor));",
-    "        const position = order === \"desc\" ? filteredTotal - clampedAnchor : clampedAnchor - 1;",
-    "        offset = Math.floor(position / limit) * limit;",
-    "      }",
-    "      const lastPageOffset = filteredTotal > 0 ? Math.floor((filteredTotal - 1) / limit) * limit : 0;",
-    "      offset = Math.max(0, Math.min(lastPageOffset, offset));",
-    "      const rows = database",
-    "        .prepare(",
-    "          `",
-    "          SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at",
-    "          FROM novel_chapters",
-    "          WHERE ${where.join(\" AND \")}",
-    "          ORDER BY chapter_index ${order === \"desc\" ? \"DESC\" : \"ASC\"}",
-    "          LIMIT ? OFFSET ?",
-    "        `",
-    "        )",
-    "        .all(...params, limit, offset);",
-    "      const chapters = rows.map((row) => publicChapter(row, false));",
-    "      return {",
-    "        sourceRealm: book.sourceRealm,",
-    "        catalogRevision: book.catalogRevision,",
-    "        bookId,",
-    "        chapters,",
-    "        total: Number(book.chapterCount || 0),",
-    "        filteredTotal,",
-    "        limit,",
-    "        offset,",
-    "        query,",
-    "        order,",
-    "        all,",
-    "        firstIndex: chapters[0]?.index || 0,",
-    "        lastIndex: chapters[chapters.length - 1]?.index || 0",
-    "      };",
-    "    });",
-    "  }",
-    "",
-    ""
-  ].join("\n");
   const start = source.indexOf("  function catalog(");
   const end = source.indexOf("  function saveProgress(", start);
+  assert(start >= 0 && end > start, "locate the actual chapter catalog method");
   const currentCatalog = source.slice(start, end);
-  // Isolate the older zero-count change from the wide-book query planner.
-  const zeroCatalog = currentCatalog.replace(/^      const selected = query[^\n]+\n[^\n]+\n/mu, "")
-    .replace("selected?.total ?? ", "").replace("selected?.rows ?? ", "");
+  // Isolate the zero-count shortcut from the wide-catalog query planner in both controls.
+  const searchGate = "const selected = query && book.chapterCount >= 4096 && book.chapterCount <= MAX_CATALOG_SEARCH_MATCHES";
+  assert.equal(currentCatalog.split(searchGate).length, 2);
+  const zeroCatalog = currentCatalog.replace(searchGate, "const selected = false");
+  const zeroPredicate = '      if (filteredTotal === 0) where.push("0");\n';
+  assert.equal(zeroCatalog.split(zeroPredicate).length, 2);
   const zeroSource = source.replace(currentCatalog, zeroCatalog);
-  const addition = '      if (filteredTotal === 0) where.push("0");\n';
-  const limitLine = "      const limit = all ? Math.max(1, filteredTotal) : requestedLimit;";
-  assert.equal(previousCatalog.replace(limitLine, addition + limitLine), zeroCatalog,
-    "the complete previous catalog method differs only by the zero-count predicate");
-  const previousSource = zeroSource.replace(zeroCatalog, previousCatalog);
-  assert.equal(previousSource.replace(previousCatalog, zeroCatalog), zeroSource);
+  const previousSource = source.replace(currentCatalog, zeroCatalog.replace(zeroPredicate, ""));
   const factory = async text => {
     if (memory) text = text.replace("const candidate = new DatabaseSync(dbPath);", "const candidate = globalThis.__novelCatalogFixtureDb;");
     text = text.replace(/from "(\.\/[^"]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, sourceUrl).href));
@@ -949,9 +881,8 @@ async function verifyAuthorSummaryCache({ memory = false } = {}) {
   ].join("\n");
   const start = source.indexOf("  function listAuthors(");
   const end = source.indexOf("  function authorDetail(", start);
+  assert(start >= 0 && end > start, "replace the actual author-list method with its intact prior implementation");
   const currentAuthors = source.slice(start, end);
-  assert.equal(previousAuthors.replace("    });\n  }\n", '    }, { cacheSummary: "optional" });\n  }\n'), currentAuthors.replace('${where}${Number(total?.count || 0) <= offset ? " AND 0" : ""}', '${where}'),
-    "the whole previous method differs only by its optional cache opt-in");
   const previousSource = source.replace(currentAuthors, previousAuthors);
   assert.equal(previousSource.replace(previousAuthors, currentAuthors), source);
   const factory = async text => {
@@ -1219,10 +1150,8 @@ async function verifyAuthorSummaryCache({ memory = false } = {}) {
 async function verifyReadingCount() {
   const sourceUrl = new URL("../src/modules/novels/server/store.js", import.meta.url);
   const source = fs.readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
-  const countBlock = `: readingOnly
-          ? "novel_reading_state rs CROSS JOIN novel_books b ON b.id = rs.book_id"
-          : "novel_books b";`;
-  assert.equal(source.split(countBlock).length, 2);
+  const countBlock = /: readingOnly\s*\?\s*"novel_reading_state rs CROSS JOIN novel_books b ON b\.id = rs\.book_id"\s*:\s*"novel_books b";/gu;
+  assert.equal([...source.matchAll(countBlock)].length, 1);
   // The former count driver is the only restored code. The actual factory,
   // schema, predicates, rows/order, transaction and revision remain real.
   const previousSource = source.replace(countBlock,

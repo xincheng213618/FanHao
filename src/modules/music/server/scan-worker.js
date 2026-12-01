@@ -2,7 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
-import { captureMusicScanSources, MUSIC_SCAN_SOURCE_UNAVAILABLE, musicScanSourceUnavailable, scanMusicRoots, scanSummary, writeScanRecords } from "./scan.js";
+import {
+  captureMusicScanSources, MUSIC_SCAN_LIMIT_EXCEEDED, MUSIC_SCAN_SOURCE_UNAVAILABLE, musicScanSourceUnavailable,
+  scanMusicRoots, scanSummary, writeScanRecords
+} from "./scan.js";
 import { configureMusicDatabase, ensureSchema } from "./schema.js";
 
 parentPort?.postMessage({ type: "ready", ok: true });
@@ -102,6 +105,9 @@ function scheduleBestEffortCheckpoint() {
 }
 
 function publicScanError(error) {
+  if (error?.code === MUSIC_SCAN_LIMIT_EXCEEDED) {
+    return { code: error.code, message: error.message, statusCode: 400 };
+  }
   if (error?.code === MUSIC_SCAN_SOURCE_UNAVAILABLE) {
     return {
       code: error.code,

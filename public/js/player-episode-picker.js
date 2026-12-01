@@ -80,18 +80,23 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
   }
 
   async function load(spec) {
-    if (!dialog.open || !current()) return;
+    const owner = current();
+    if (!dialog.open || !owner) return;
+    const intent = { spec, focus: document.activeElement, draft: input.value };
+    if (request && request.ownerId === owner.id && request.intent.spec.offset === spec.offset && request.intent.spec.query === spec.query) {
+      request.intent = intent;
+      return;
+    }
     cancelRead();
-    const active = { controller: new AbortController(), timeout: 0 };
+    const active = { controller: new AbortController(), timeout: 0, ownerId: owner.id, intent };
     const previousPage = page;
-    const focus = document.activeElement;
-    const draft = input.value;
     request = active;
     failed = null;
     list.replaceChildren();
     status.textContent = "正在读取剧集…";
     syncControls();
     const showFailure = message => {
+      const { focus, spec } = active.intent;
       request = null;
       failed = spec;
       status.textContent = message;
@@ -115,18 +120,19 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
         if (offset >= result.total || result.items.length !== Math.min(PAGE_SIZE, result.total - offset)) throw new Error("剧集目录已变化，请重试。");
       }
       if (new Set(result.items.map(item => item.id)).size !== result.items.length) throw new Error("剧集目录包含重复项，请重试。");
+      const { spec: latest, focus, draft } = active.intent;
       request = null;
       page = { ...result, offset: result.total ? offset : 0, query: spec.query };
       const changed = previousPage && previousPage.query === spec.query && previousPage.snapshot !== page.snapshot;
-      const notice = spec.target > page.total && page.total ? `目录只有 ${formatNumber(page.total)} 集。` : changed ? "目录已更新。" : "";
+      const notice = latest.target > page.total && page.total ? `目录只有 ${formatNumber(page.total)} 集。` : changed ? "目录已更新。" : "";
       render(page, notice);
-      if (spec.revealCurrent) {
+      if (latest.revealCurrent) {
         const currentButton = list.querySelector('[aria-current="true"]');
         if (currentButton) list.scrollTop = currentButton.getBoundingClientRect().top - list.getBoundingClientRect().top
           - (list.clientHeight - currentButton.offsetHeight) / 2;
       }
-      if (spec.target >= page.offset + 1 && spec.target <= page.offset + page.items.length && document.activeElement === input && input.value === draft) {
-        const target = list.children[spec.target - page.offset - 1]?.querySelector("button");
+      if (latest.target >= page.offset + 1 && latest.target <= page.offset + page.items.length && document.activeElement === input && input.value === draft) {
+        const target = list.children[latest.target - page.offset - 1]?.querySelector("button");
         target?.focus();
       } else if ([previous, next, retry].includes(focus) && [focus, document.body, dialog].includes(document.activeElement)) {
         (list.querySelector("button") || input).focus();

@@ -19,7 +19,7 @@ function parseLookupCode(value) {
   const text = String(value || "").normalize("NFKC");
   // The general filename parser treats leading digits as site noise. Keep
   // joined numeric series prefixes such as 300MIUM distinct in exact lookup.
-  const mixedPrefix = /\b(\d{2,6})([a-z]{2,12})[-_.\s]+(\d{2,8}[a-z]?)\b/i.exec(text);
+  const mixedPrefix = /\b(\d{2,6})([a-z]{2,12})[-_.\s‐‑‒–—―]*(\d{2,8}[a-z]?)\b/i.exec(text);
   if (!mixedPrefix) return parseWorkCode(text);
   const [, prefix, letters, number] = mixedPrefix;
   const parsed = parseWorkCode(`${letters}-${number}`);

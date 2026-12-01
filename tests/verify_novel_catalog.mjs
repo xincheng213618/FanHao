@@ -19,13 +19,13 @@ assert.equal(composition.checks, 4);
 for (const control of [
   {
     name: "bounded directory DOM",
-    marker: "const pageChapters = visible.slice(offset, offset + NOVEL_CATALOG_PAGE_SIZE);",
-    replacement: "const pageChapters = visible;",
+    marker: "showChapterPage(pageChapters);",
+    replacement: "showChapterPage(visible);",
     failure: /a 10,000 chapter directory must mount only one bounded page/
   },
   {
     name: "current chapter location after sorting and filtering",
-    marker: "state.novel.catalogPage = Math.floor(Math.max(0, position) / NOVEL_CATALOG_PAGE_SIZE);",
+    marker: "state.novel.catalogPage = Math.floor(position / NOVEL_CATALOG_PAGE_SIZE);",
     replacement: "state.novel.catalogPage = 0;",
     failure: /current chapter locator must honor descending order/
   },
@@ -56,6 +56,12 @@ for (const control of [
     replacement: "",
     pattern: "catalog composition",
     failure: /a detached catalog input must not commit its old query into the new book/
+  },
+  {
+    name: "retained chapter buttons on unchanged pages",
+    marker: "(!nextButtons.has(chapter) && mountedButtons.get(chapter))",
+    replacement: "null",
+    failure: /a stable chapter page must retain its mounted buttons and keyboard focus while filtering/
   }
 ]) {
   assert.equal(source.split(control.marker).length, 2, `control must alter one production behavior: ${control.name}`);
@@ -65,4 +71,4 @@ for (const control of [
   }), { name: "AssertionError", message: control.failure });
   console.log(`PASS negative control detects missing ${control.name}`);
 }
-console.log("Novel catalog fixture passed (10 browser cases and 6 behavior negative controls; synthetic metadata/composition only)");
+console.log("Novel catalog fixture passed (10 browser cases and 7 behavior negative controls; synthetic metadata/composition only)");

@@ -37,6 +37,9 @@ const MANGA_IMAGES_TABLE_SQL = `CREATE TABLE manga_images (
             REFERENCES manga_chapters(cache_key, chapter_index) ON DELETE CASCADE
     )`;
 const MAX_DOWNLOAD_PAGE_ROWS = 20_000;
+const navigationOmittedColumns = ["cache_key", "slug", "url", "html_path", "skipped_count", "failed_count", "error"];
+const unsafeNavigationInteger = navigationOmittedColumns.map(column => `(typeof(${column}) = 'integer'
+  AND (${column} < -${Number.MAX_SAFE_INTEGER} OR ${column} > ${Number.MAX_SAFE_INTEGER}))`).join(" OR ");
 
 function closeDatabase(state) {
   if (!state.db) return;
@@ -49,6 +52,9 @@ function closeDatabase(state) {
   state.path = "";
   state.fileStamp = "";
   state.comicStatement = null;
+  state.chapterStatement = null;
+  state.navigationChaptersStatement = null;
+  state.imageStatement = null;
   state.firstImageStatements = null;
 }
 
@@ -67,7 +73,10 @@ function fileStamp(stat) {
 
 export function createMangaDatabaseReader({ dbPath } = {}) {
   const configuredPath = String(dbPath || "").trim();
-  const state = { db: null, path: "", fileStamp: "", generation: 0, comicStatement: null, firstImageStatements: null };
+  const state = {
+    db: null, path: "", fileStamp: "", generation: 0,
+    comicStatement: null, chapterStatement: null, navigationChaptersStatement: null, imageStatement: null, firstImageStatements: null
+  };
 
   function open() {
     if (!configuredPath) return null;
@@ -194,14 +203,37 @@ export function createMangaDatabaseReader({ dbPath } = {}) {
     }
   }
 
+  function navigationChapters(cacheKey) {
+    const database = open();
+    if (!database) return null;
+    try {
+      // A full native read would reject an out-of-range INTEGER even in an
+      // unused field. Guard that behavior without copying the unused values.
+      state.navigationChaptersStatement ||= database.prepare(`
+        SELECT chapter_index, title, status, image_count, downloaded_count,
+          (${unsafeNavigationInteger}) AS __navigation_unsafe
+        FROM main.manga_chapters WHERE cache_key = ?
+          AND EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'manga_chapters' AND sql = ?)
+          AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name = 'manga_chapters' COLLATE NOCASE)
+        ORDER BY chapter_index`);
+      const rows = state.navigationChaptersStatement.all(cacheKey, MANGA_CHAPTERS_TABLE_SQL);
+      return rows.length && rows.every(row => row.__navigation_unsafe === 0) ? rows : null;
+    } catch {
+      state.navigationChaptersStatement = null;
+      return null;
+    }
+  }
+
   function chapter(cacheKey, chapterIndex) {
     const database = open();
     if (!database) return null;
     try {
-      return database.prepare(
+      state.chapterStatement ||= database.prepare(
         "SELECT * FROM manga_chapters WHERE cache_key = ? AND chapter_index = ?"
-      ).get(String(cacheKey || ""), Number(chapterIndex)) || null;
+      );
+      return state.chapterStatement.get(String(cacheKey || ""), Number(chapterIndex)) || null;
     } catch {
+      state.chapterStatement = null;
       return null;
     }
   }
@@ -269,10 +301,12 @@ export function createMangaDatabaseReader({ dbPath } = {}) {
     const database = open();
     if (!database) return null;
     try {
-      return database.prepare(
+      state.imageStatement ||= database.prepare(
         "SELECT * FROM manga_images WHERE cache_key = ? AND chapter_index = ? AND image_index = ?"
-      ).get(String(cacheKey || ""), Number(chapterIndex), Number(imageIndex)) || null;
+      );
+      return state.imageStatement.get(String(cacheKey || ""), Number(chapterIndex), Number(imageIndex)) || null;
     } catch {
+      state.imageStatement = null;
       return null;
     }
   }
@@ -352,5 +386,5 @@ export function createMangaDatabaseReader({ dbPath } = {}) {
     }
   }
 
-  return { chapter, chapters, comic, comics, comicSummaries, firstImage, detailFirstImages, summaryFirstImages, image, images, downloadChapters, lookupStamp, status };
+  return { chapter, chapters, navigationChapters, comic, comics, comicSummaries, firstImage, detailFirstImages, summaryFirstImages, image, images, downloadChapters, lookupStamp, status };
 }

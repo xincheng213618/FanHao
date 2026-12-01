@@ -87,6 +87,8 @@ try {
   assert.match(disconnected.stderr, /原图库目录暂不可用/);
   assert.deepEqual(readPublication(detachedData), prior);
   verifyMediaRootAvailability({ tempDir, run });
+  verifyOverlappingMediaScopes({ tempDir, run });
+  verifyNestedDirectoryReplacement({ tempDir, run });
   verifyRootReconfiguration({ tempDir, run });
   await verifyPhotoSetLookup(photoRoot);
   verifyScanCollation({ photoRoot, movieRoot, dataDir, env, run });
@@ -109,6 +111,144 @@ function readPublication(dataDir) {
   } finally {
     db.close();
   }
+}
+
+function verifyOverlappingMediaScopes({ tempDir, run }) {
+  const data = path.join(tempDir, "overlapping-media-data");
+  const movie = path.join(tempDir, "overlapping-movies");
+  const tv = path.join(movie, "episodes");
+  const privateTv = path.join(tempDir, "separate-tv");
+  const anime = path.join(tempDir, "overlap-unrelated-anime");
+  for (const [directory, filename] of [[movie, "film.mp4"], [tv, "shared.mp4"], [privateTv, "episode.mp4"], [anime, "animation.mp4"]]) {
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, filename), "fixture");
+  }
+  const config = { FANHAO_DATA_DIR: data, FANHAO_MOVIE_ROOTS: movie, FANHAO_TV_ROOTS: `${tv};${privateTv}`, FANHAO_ANIME_ROOTS: anime };
+  function publish(scope, overrides = {}, preload = null) {
+    const next = { ...config, ...overrides };
+    const result = run(scope, next, preload);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return readPublication(next.FANHAO_DATA_DIR);
+  }
+  const full = publish("all");
+  const sharedRows = index => index.mediaItems.filter(item => item.title === "shared");
+  const [movieOwner] = sharedRows(full);
+  assert.deepEqual(sharedRows(full).map(item => item.mediaKind), ["movie"], "full scan uses configured source priority");
+  const preload = path.join(tempDir, "guard-unselected-overlap-root.mjs");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import { spawnSync } from "node:child_process";
+    const read = fs.readdirSync;
+    let published = false;
+    fs.readdirSync = function (directory, options) {
+      if (directory === process.env.FANHAO_MOVIE_ROOTS) throw new Error("a TV-only scan traversed the movie root");
+      if (directory === process.env.FANHAO_FIXTURE_OVERLAP_PARALLEL_ROOT && !published) {
+        published = true;
+        const child = spawnSync(process.execPath, ["tools/rescan_image_library.mjs", "--scope", "movie"], {
+          encoding: "utf8", windowsHide: true
+        });
+        if (child.status !== 0) throw new Error(child.stderr || child.stdout);
+      }
+      return read.call(this, directory, options);
+    };
+  `);
+  const scoped = publish("tv", {}, preload);
+  assert.notEqual(scoped.mediaRevision, full.mediaRevision);
+  assert.deepEqual({ ...scoped, mediaRevision: full.mediaRevision }, full,
+    "a TV-only refresh preserves the published movie owner, and refreshed TV-only rows remain present");
+
+  // Old scoped builds could save both kinds for the shared file.
+  const db = new DatabaseSync(path.join(data, "image-gallery.sqlite"));
+  try {
+    const duplicate = { ...movieOwner, id: "gt_legacy-overlap", mediaKind: "tv", sourceRoot: tv, relativePath: "shared.mp4" };
+    db.prepare(`INSERT INTO gallery_media_library_items (id, position, media_kind, data_json)
+      VALUES (?, (SELECT max(position) + 1 FROM gallery_media_library_items), 'tv', ?)`).run(duplicate.id, JSON.stringify(duplicate));
+  } finally { db.close(); }
+  assert.equal(sharedRows(readPublication(data)).length, 2);
+  const repaired = publish("tv", {}, preload);
+  assert.deepEqual({ ...repaired, mediaRevision: full.mediaRevision }, full, "a scoped refresh removes its legacy duplicate without rewriting other owners");
+
+  const cold = { FANHAO_DATA_DIR: path.join(tempDir, "overlapping-cold-scope-data") };
+  const tvFirst = publish("tv", cold, preload);
+  assert.deepEqual(sharedRows(tvFirst).map(item => item.mediaKind), ["tv"], "a scope can publish an overlap with no current owner");
+  const movieNext = publish("movie", cold);
+  assert.deepEqual(sharedRows(movieNext), sharedRows(tvFirst), "a selected higher-priority root may not replace an unselected owner's ID");
+  assert(movieNext.mediaItems.some(item => item.mediaKind === "movie" && item.title === "film"));
+  const fullAgain = publish("media", cold);
+  assert.deepEqual(fullAgain.mediaItems, full.mediaItems, "whole-media refresh still resolves every overlap in full source order");
+
+  const raceData = path.join(tempDir, "overlapping-parallel-scan-data");
+  const concurrent = run("tv", { ...config, FANHAO_DATA_DIR: raceData, FANHAO_FIXTURE_OVERLAP_PARALLEL_ROOT: tv }, preload);
+  assert.notEqual(concurrent.status, 0, "a scoped refresh may not commit using a stale ownership snapshot");
+  assert.match(concurrent.stderr, /图库索引已更新/);
+  assert.deepEqual(sharedRows(readPublication(raceData)), [movieOwner]);
+
+  const remaining = publish("tv", { FANHAO_MOVIE_ROOTS: path.join(tempDir, "removed-overlap-owner") });
+  assert.deepEqual(sharedRows(remaining), sharedRows(tvFirst), "a removed root cannot claim the file against a still-configured scope");
+  assert.deepEqual(remaining.mediaItems.filter(item => item.mediaKind === "anime"), full.mediaItems.filter(item => item.mediaKind === "anime"));
+}
+
+function verifyNestedDirectoryReplacement({ tempDir, run }) {
+  const photo = path.join(tempDir, "nested-photos");
+  const movie = path.join(tempDir, "nested-movies");
+  const data = path.join(tempDir, "nested-directory-replacement-data");
+  const scopes = [
+    { scope: "photo", root: photo, filename: "album.zip", error: /扫描期间图库子目录已变化/ },
+    { scope: "movie", root: movie, filename: "film.mp4", error: /扫描期间影视子目录已变化/ }
+  ];
+  for (const { root, filename } of scopes) {
+    const parent = path.join(root, "parent");
+    for (const directory of ["nested", ".ignored"]) {
+      const location = path.join(parent, directory);
+      fs.mkdirSync(location, { recursive: true });
+      fs.writeFileSync(path.join(location, filename), "fixture");
+    }
+  }
+  const config = { FANHAO_DATA_DIR: data, FANHAO_PHOTO_SET_ROOTS: photo, FANHAO_MOVIE_ROOTS: movie };
+  const preload = path.join(tempDir, "replace-nested-scan-directory.mjs");
+  fs.writeFileSync(preload, `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import path from "node:path";
+    const read = fs.readdirSync;
+    const fixture = path.resolve(process.env.FANHAO_NESTED_SCAN_FIXTURE);
+    const target = process.env.FANHAO_NESTED_SCAN_TARGET;
+    const parked = path.join(fixture, "parked-scan-directory");
+    fs.readdirSync = function (directory, options) {
+      assert.notEqual(path.basename(directory), ".ignored", "excluded folders are never scanned");
+      if (directory === target) {
+        assert(path.resolve(directory).startsWith(fixture + path.sep));
+        assert(fs.realpathSync.native(directory).toLowerCase().startsWith(fixture.toLowerCase() + path.sep));
+        assert(!fs.existsSync(parked));
+        fs.renameSync(directory, parked);
+        fs.mkdirSync(directory);
+      }
+      return read.call(this, directory, options);
+    };
+  `);
+  const fixtureEnv = { ...config, FANHAO_NESTED_SCAN_FIXTURE: tempDir };
+  const first = run("all", fixtureEnv, preload);
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const before = readPublication(data);
+  assert.deepEqual(before.photoSets.map(row => row.title), ["album"]);
+  assert(before.mediaItems.some(row => row.mediaKind === "movie" && row.title === "film"));
+  const parked = path.join(tempDir, "parked-scan-directory");
+  for (const { scope, root, filename, error } of scopes) {
+    const child = path.join(root, "parent", "nested");
+    const interrupted = run(scope, { ...fixtureEnv, FANHAO_NESTED_SCAN_TARGET: child }, preload);
+    assert.notEqual(interrupted.status, 0, "a replaced descendant must not publish a partial index");
+    assert.match(interrupted.stderr, error);
+    assert.deepEqual(readPublication(data), before);
+    assert.equal(fs.readFileSync(path.join(parked, filename), "utf8"), "fixture");
+    fs.rmdirSync(child);
+    fs.renameSync(parked, child);
+  }
+  const retry = run("all", fixtureEnv, preload);
+  assert.equal(retry.status, 0, retry.stderr || retry.stdout);
+  const after = readPublication(data);
+  assert.notEqual(after.photoRevision, before.photoRevision);
+  assert.deepEqual(after.photoSets, before.photoSets);
+  assert.deepEqual(after.mediaItems, before.mediaItems);
 }
 
 function verifyMediaRootAvailability({ tempDir, run }) {
@@ -425,6 +565,7 @@ async function verifyPhotoSetLookup(photoRoot) {
       serveArchiveMemberVideo: () => assert.fail("fixture contains no archive video"),
       appConfigService: {}, imageLibraryService: {}, mangaService: {}, cleanupImageReaderCache() {}, imageReaderCacheService: { statusAsync: async () => ({ synthetic: true }) },
       readJsonBody() {}, requireLocalAdmin() {}, serveStatic() { assert.fail("fixture uses only photo API and media routes"); },
+      requireTrustedNetworkPage() { assert.fail("photo lookup fixture must only use read routes"); },
       sendJson(res, status, value) { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); }
     };
     vm.runInNewContext(serviceAssembly.replace("const photoSetService =", "globalThis.photoSetService ="), context);

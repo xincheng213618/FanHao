@@ -1,4 +1,4 @@
-import { parseInfoMetadata, renderInfoMetadataText, scoreInfoFile } from "../lib/info-metadata.js";
+import { parseInfoMetadata, parseInfoMetadataImageUrl, renderInfoMetadataText, scoreInfoFile } from "../lib/info-metadata.js";
 
 const CASES = [
   {
@@ -354,6 +354,7 @@ Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,hello`,
 const failures = [];
 
 for (const testCase of CASES) {
+  assertEqual(`${testCase.name} projected cover`, parseInfoMetadataImageUrl(testCase.input), parseInfoMetadata(testCase.input).imageUrl);
   if (testCase.subtitleLike) {
     const parsed = parseInfoMetadata(testCase.input, { title: "fallback title" });
     assertEqual(`${testCase.name} inferred fallback title`, parsed.title, "fallback title");
@@ -378,6 +379,32 @@ for (const testCase of CASES) {
   if (!parsed.fields?.length) {
     failures.push(`${testCase.name} public fields should not be empty`);
   }
+}
+
+for (const [name, input] of [
+  ["BOM, NUL, bullet and aliases", "\uFEFFTitle: sample\r\n• cover_\0url： https://cover.example/one.jpg\r\n封面: https://cover.example/two.jpg"],
+  ["invalid first alias", "封面: invalid\nimage_url: https://cover.example/two.jpg"],
+  ["unrelated URLs without a cover", "url: https://detail.example/work\npreview_images: https://cover.example/preview.jpg"],
+  ["leading array", '[{"cover_url": ["https://cover.example/one.jpg", "https://cover.example/two.jpg"]}]'],
+  ["cover after the stored text display limit", "x".repeat(24100) + "\n封面: https://cover.example/late.jpg"],
+  ["HTML line breaks", "<p>封面: https://cover.example/one.jpg</p>"],
+]) {
+  assertEqual(`${name} projected cover`, parseInfoMetadataImageUrl(input), parseInfoMetadata(input).imageUrl);
+}
+
+const preview = "https://cover.example/unrelated-preview.jpg";
+const rawCover = `preview_images: ${preview}\nimage_url: https://cover.example/main.jpg`;
+const nativeMatch = String.prototype.match;
+let previewReads = 0;
+String.prototype.match = function (pattern) {
+  if (String(this) === preview) previewReads++;
+  return nativeMatch.call(this, pattern);
+};
+try {
+  assertEqual("cover-only text value", parseInfoMetadataImageUrl(rawCover), "https://cover.example/main.jpg");
+  assertEqual("cover-only text does not parse preview URLs", previewReads, 0);
+} finally {
+  String.prototype.match = nativeMatch;
 }
 
 assertEqual("info.nfo outranks subtitle", scoreInfoFile({ name: "movie.nfo", ext: ".nfo", size: 1000 }) > scoreInfoFile({ name: "movie.srt", ext: ".srt", size: 1000 }), true);

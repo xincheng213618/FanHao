@@ -1085,28 +1085,19 @@ function queueCanvasTap(f) {
 
 {
   let gestureClickBlocked = false;
-  let justRevealed = false;
   let likes = 0;
   const f = fixture({ canvasHandlers: {
     isShortVideoGestureClickBlocked: () => gestureClickBlocked,
-    revealShortVideoClearScreen: () => {
-      if (!f.root.classList.contains("is-clear-screen")) return false;
-      f.root.classList.remove("is-clear-screen");
-      justRevealed = true;
-      return true;
-    },
-    wasClearScreenJustRevealed: () => justRevealed,
     toggleShortVideoAction: () => { likes += 1; }
   } });
   await f.readyAll();
   geometry(f);
-  f.root.classList.add("is-clear-screen");
   assert(f.gallery.shortVideoGalleryDragStart());
   f.gallery.shortVideoGalleryDragMove(-200);
   assert(f.gallery.shortVideoGalleryDragEnd(-200));
   gestureClickBlocked = true;
   f.gallery.dispatchEvent(new Event("click"));
-  assert(f.root.classList.contains("is-clear-screen"), "the click emitted after a drag must leave the gallery in clear screen");
+  assert.equal([...f.timers.values()].some(timer => timer.delay === 200), false, "the click emitted after a drag cannot queue a playback toggle");
   assert.equal(f.stage.dispatchEvent(new Event("dblclick", { cancelable: true })), false, "the drag guard also suppresses double-click");
   assert.equal(likes, 0);
   settleDrag(f);
@@ -1114,12 +1105,10 @@ function queueCanvasTap(f) {
   assert.equal(f.gallery.dataset.galleryIndex, "1");
 
   gestureClickBlocked = false;
-  f.gallery.dispatchEvent(new Event("click"));
-  assert(!f.root.classList.contains("is-clear-screen"), "an independent click after the drag guard restores the controls");
-  f.gallery.dispatchEvent(new Event("click"));
-  assert.equal(f.stage.dispatchEvent(new Event("dblclick", { cancelable: true })), false, "a double-click that reveals controls must not also like the work");
-  assert.equal(likes, 0);
-  assert.equal([...f.timers.values()].some(timer => timer.delay === 200), false, "reveal clicks must not schedule a playback toggle");
+  const [clickTimer] = queueCanvasTap(f);
+  f.stage.dispatchEvent(new Event("dblclick"));
+  assert.equal(likes, 1, "an independent double-click after the drag guard can like the work");
+  assert.equal(f.timers.has(clickTimer), false, "the double-click cancels the queued playback toggle");
   await f.dispose();
 }
 

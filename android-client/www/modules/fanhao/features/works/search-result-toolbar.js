@@ -1,5 +1,5 @@
 import { formatNumber } from "../../../../js/format.js";
-import { openFanhaoSheet } from "../../sheet.js?v=assets-840c3df8b9e4";
+import { openFanhaoSheet } from "../../sheet.js?v=assets-7b1ec4efd8a5";
 
 export function mountSearchResultToolbar(options = {}) {
   const data = options.data || {};

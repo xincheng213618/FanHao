@@ -20,7 +20,7 @@ function fixture(factory, overrides = {}) {
   globalThis.window = { Capacitor: { Plugins: { FanHaoPlayer: plugin } } };
   const native = factory({
     listState, getActiveUrl: () => activeUrl, shortVideoApiSource: () => "all",
-    refreshVideoCards: (entry) => refreshed.push(entry.id),
+    refreshVideoCards: (entries) => refreshed.push(...entries.keys()),
     invalidateShortVideoCache: async (...args) => { invalidated.push(args); },
     shortVideoToast() {}
   });

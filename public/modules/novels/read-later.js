@@ -120,27 +120,34 @@ export function createNovelReadLater({ formatNumber, openBook }) {
     section.append(header, list, more, status);
     const current = () => section.isConnected && isCurrent(scope);
     const normalize = value => value.normalize("NFKC").trim().toLocaleLowerCase();
-    const render = () => {
-      list.replaceChildren();
+    let mounted = null;
+    const render = ({ append = false } = {}) => {
       let books;
-      try { books = [...read(scope).values()]; }
+      try { books = read(scope); }
       catch {
+        list.replaceChildren();
+        mounted = null;
         more.hidden = true;
         status.textContent = "待读清单无法读取，请检查浏览器存储。";
         return;
       }
       const query = normalize(presentation.query);
-      const matches = books.filter(book => !query || normalize(`${book.title} ${book.author}`).includes(query));
-      count.textContent = ` ${formatNumber(books.length)} 本`;
-      search.hidden = !books.length && !query;
+      const reuse = append && mounted?.books === books && mounted.query === query;
+      const matches = reuse ? mounted.matches
+        : [...books.values()].filter(book => !query || normalize(`${book.title} ${book.author}`).includes(query));
+      if (!reuse) list.replaceChildren();
+      mounted = { books, query, matches };
+      count.textContent = ` ${formatNumber(books.size)} 本`;
+      search.hidden = !books.size && !query;
       if (!matches.length) {
         more.hidden = true;
         status.textContent = query ? "没有匹配的待读小说。" : "还没有待读小说。";
         return;
       }
       status.textContent = "";
-      for (const [index, item] of matches.slice(0, presentation.limit).entries()) {
-        const book = { ...item, sourceRealm };
+      const limit = Math.min(matches.length, presentation.limit);
+      for (let index = list.childElementCount; index < limit; index += 1) {
+        const book = { ...matches[index], sourceRealm };
         const row = document.createElement("li");
         row.dataset.novelBookKey = readingLaterBookKey(book);
         const open = document.createElement("button");
@@ -189,7 +196,7 @@ export function createNovelReadLater({ formatNumber, openBook }) {
       const focused = document.activeElement === more;
       const next = presentation.limit;
       presentation.limit += PAGE_SIZE;
-      render();
+      render({ append: true });
       if (focused && more.hidden) {
         list.children[next]?.querySelector("button")?.focus({ preventScroll: true });
       }

@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
+import { createImageLibraryService } from "../src/modules/content-index/server/image-library-service.js";
 import { createPhotoBrowseCategoryStore } from "../src/modules/content-index/server/photo-browse-category-store.js";
+import { createPhotoPublisherStore } from "../src/modules/content-index/server/photo-publisher-store.js";
+import { routeContentIndexApi } from "../src/modules/content-index/server/routes.js";
 import { removeVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-photo-browse-category-"));
@@ -142,8 +146,136 @@ try {
   });
   service.close();
   assert.equal(store.byId("korean-entertainment").parentId, "korea", "legacy reparenting is idempotent");
+  await verifyPublisherCollectionPages(service.getDb());
   console.log("photo-browse-category-store: country and street scopes, legacy migration, empty entries, publisher links and paging verified");
 } finally {
   service.close();
   removeVerifiedTempDir(root);
+}
+
+async function verifyPublisherCollectionPages(db) {
+  const sourceUrl = new URL("../src/modules/content-index/server/photo-publisher-store.js", import.meta.url);
+  const source = fs.readFileSync(sourceUrl, "utf8").replace(/from "(\.\/[^"]+)"/gu,
+    (_, relative) => `from ${JSON.stringify(new URL(relative, sourceUrl).href)}`);
+  const selected = "const bounded = readBoundedCollections(db, args, order, limit, offset);";
+  assert.equal(source.split(selected).length, 2);
+  const formerSource = source.replace(selected, "const bounded = null;");
+  const { createPhotoPublisherStore: createFormer } = await import(`data:text/javascript;base64,${Buffer.from(formerSource).toString("base64")}`);
+  const current = createPhotoPublisherStore({ getDb: () => db });
+  const former = createFormer({ getDb: () => db });
+  const totalCollections = 2400;
+  const put = db.prepare("INSERT INTO photo_library_collections VALUES('all',?,?,?,?)");
+  db.exec("BEGIN");
+  for (const [sort, locale] of [["updated", "en-US"], ["updated", "zh-CN"], ["title", "en-US"]]) {
+    for (let position = 0; position < totalCollections; position++) {
+      const i = sort === "updated" && locale === "en-US" ? position : totalCollections - position - 1;
+      put.run(sort, locale, position, JSON.stringify({ id: "photo-" + i, collectionId: "photo-" + i,
+        title: "Photo " + i, size: i * 17, albumCount: i % 13, extra: "x".repeat(320) }));
+    }
+  }
+  const collections = [1800, 2100, 2200, 2399].map((i, index) =>
+    ({ kind: "collection", targetId: "photo-" + i, label: index % 2 ? "精选 \"名\"" : "" }));
+  const video = { id: "publisher-video", title: "Related", ext: ".mp4", size: 42, updatedAt: "date" };
+  current.savePublisher({ id: "sparse", name: "Sparse", code: "测试" }, [...collections,
+    { kind: "collection", targetId: "missing" }, { kind: "video", targetId: video.id, label: "推荐" }], [video]);
+  db.exec("UPDATE photo_publisher_members SET position=1 WHERE publisher_id='sparse' AND kind='collection'");
+  current.savePublisher({ id: "dense", name: "Dense" }, Array.from({ length: 700 }, (_, i) =>
+    ({ kind: "collection", targetId: "photo-" + i })));
+  current.savePublisher({ id: "empty", name: "Empty" }, [{ kind: "collection", targetId: "absent" }]);
+  db.exec("COMMIT");
+
+  const image = photoPublisherStore => createImageLibraryService({
+    photoPublisherStore, maxItemLimit: 80,
+    clampInteger: (value, fallback, min, max) => Math.min(max, Math.max(min, value === null ? fallback : Number(value))),
+    getImageLibraryIndex() { assert.fail("publisher SQL must satisfy the request"); }
+  });
+  const views = { current: image(current), former: image(former) };
+  const prepare = db.prepare;
+  let observation = null, beforeCombined = null, memberPlan = null;
+  db.function("fixture_collection_visit", { deterministic: true }, value => {
+    if (observation) observation.visits++;
+    return value;
+  });
+  db.prepare = function (sql, ...args) {
+    const combined = sql.includes("WITH matched AS MATERIALIZED");
+    if (combined && beforeCombined) beforeCombined();
+    if (!memberPlan && sql.includes("SELECT 1 FROM photo_publisher_members WHERE publisher_id=? AND kind='collection' LIMIT 513")) {
+      memberPlan = prepare.call(this, "EXPLAIN QUERY PLAN " + sql).all("sparse").map(row => row.detail);
+    }
+    if (!observation || !sql.includes("json_extract(collection.data_json, '$.collectionId')")) return prepare.call(this, sql, ...args);
+    if (combined) observation.combined++;
+    else observation.separate++;
+    const statement = prepare.call(this, sql.replace("json_extract(collection.data_json, '$.collectionId')",
+      "json_extract(fixture_collection_visit(collection.data_json), '$.collectionId')"), ...args);
+    if (!combined) return statement;
+    return { all(...parameters) {
+      const rows = statement.all(...parameters);
+      observation.candidates = rows[0].total;
+      return rows;
+    } };
+  };
+  async function page(imageLibraryService, options = {}) {
+    const route = new URL("http://fixture/api/image-library/items");
+    route.search = new URLSearchParams({ mode: "photo", photoView: "collections", category: "publisher:sparse",
+      collectionPage: "1", collectionLocale: "en-US", sort: "updated", limit: 2, offset: 0, ...options });
+    observation = { visits: 0, combined: 0, separate: 0 };
+    let response;
+    try {
+      assert.equal(await routeContentIndexApi({ method: "GET" }, {}, route, {
+        imageLibraryService, sendJson(_res, status, payload) { response = { status, body: JSON.stringify(payload) }; }
+      }), true);
+      return { ...response, ...observation };
+    } finally { observation = null; }
+  }
+  async function pair(options, { combined = 1, separate = 0 } = {}) {
+    const before = await page(views.former, options);
+    const after = await page(views.current, options);
+    assert.deepEqual([after.status, after.body], [before.status, before.body], JSON.stringify(options));
+    assert.deepEqual([after.combined, after.separate], [combined, separate]);
+    return { before, after };
+  }
+  try {
+    for (const options of [{}, { direction: "asc", offset: 1 }, { direction: "desc", offset: 3 },
+      { sort: "curated" }, { sort: "title" }, { collectionLocale: "zh-CN" }, { offset: Number.MAX_SAFE_INTEGER },
+      { category: "publisher:empty" }]) await pair(options);
+    const { before, after } = await pair({ direction: "asc", offset: 4 });
+    assert.deepEqual([before.visits, after.visits], [2 * totalCollections, totalCollections],
+      "the EOF page shares one catalog range walk with the revision and count");
+    await pair({ category: "publisher:dense" }, { combined: 0, separate: 2 });
+    assert.ok(memberPlan.some(step => /^SEARCH photo_publisher_members USING PRIMARY KEY \(publisher_id=\? AND kind=\?\)$/u.test(step)),
+      "the admission limit is applied within an indexed membership range");
+
+    db.exec("SAVEPOINT publisher_legacy_shapes");
+    try {
+      db.exec("UPDATE photo_library_collections SET data_json=json_set(data_json, '$.size', -1.5) WHERE category='all' AND sort='updated' AND locale='en-US' AND position=1800");
+      await pair({}, { combined: 1, separate: 2 });
+      db.exec("CREATE TEMP VIEW photo_library_collections AS SELECT * FROM main.photo_library_collections");
+      await pair({}, { combined: 0, separate: 2 });
+    } finally { db.exec("ROLLBACK TO publisher_legacy_shapes; RELEASE publisher_legacy_shapes"); }
+
+    db.exec("SAVEPOINT publisher_duplicate_projections");
+    try {
+      db.exec(`UPDATE photo_library_collections SET data_json=json_set(data_json,'$.collectionId','photo-1800')
+        WHERE category='all' AND sort='updated' AND locale='en-US' AND position<515`);
+      const overLimit = await pair({}, { combined: 1, separate: 2 });
+      assert.ok(JSON.parse(overLimit.after.body).total > 512);
+      assert.equal(overLimit.after.candidates, 513, "a legacy duplicate projection cannot expand materialization beyond the sentinel");
+      db.exec("UPDATE photo_library_collections SET data_json='malformed' WHERE category='all' AND sort='updated' AND locale='en-US' AND position=2399");
+      assert.equal((await pair({}, { combined: 1, separate: 1 })).after.status, 500);
+    } finally { db.exec("ROLLBACK TO publisher_duplicate_projections; RELEASE publisher_duplicate_projections"); }
+
+    const writer = new DatabaseSync(path.join(root, "gallery.sqlite"));
+    try {
+      const oldSnapshot = await page(views.former, { sort: "curated" });
+      beforeCombined = () => {
+        beforeCombined = null;
+        writer.exec("UPDATE photo_publisher_members SET label='Committed' WHERE publisher_id='sparse' AND target_id='photo-1800'");
+      };
+      assert.equal((await page(views.current, { sort: "curated" })).body, oldSnapshot.body,
+        "membership, rows, and hash share the snapshot even when a writer commits between reads");
+      const next = await pair({ sort: "curated" });
+      assert.notEqual(JSON.parse(next.after.body).listRevision, JSON.parse(oldSnapshot.body).listRevision);
+    } finally { writer.close(); }
+    console.log("photo-publisher: full route byte parity, EOF 4800 -> 2400 catalog evaluations, bounded fallback and WAL snapshot verified");
+  } finally { db.prepare = prepare; }
 }

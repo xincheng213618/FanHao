@@ -38,6 +38,7 @@ try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true });
     page.setDefaultTimeout(10000);
     const requests = [], faults = [];
+    let failRecovery = false;
     page.on("pageerror", error => faults.push(error.message));
     await page.route(url => url.origin !== origin, route => route.abort());
     if (previous) await page.route(url => url.pathname.includes("/modules/fanhao/") && legacy.has(url.pathname.split("/").at(-1)), route =>
@@ -57,6 +58,9 @@ try {
       const json = JSON.stringify(data);
       requests.push({ q, limit, category, filter: url.searchParams.get("filter"), sort: url.searchParams.get("sort"),
         offset: url.searchParams.get("offset"), rows: works.length, bytes: Buffer.byteLength(json) });
+      if (failRecovery && q === "RECOVERY" && limit > 6) {
+        return route.fulfill({ status: 503, json: { error: "搜索暂不可用测试" } });
+      }
       if (limit > 6 && latencyQueries.has(q)) await delay(150);
       return route.fulfill({ contentType: "application/json", body: json });
     });
@@ -107,6 +111,53 @@ try {
       await waitWarm("EXPANDED");
       const expandedSubmitMs = await submit("EXPANDED");
       assert.deepEqual(requests.filter(entry => entry.q === "EXPANDED" && entry.limit > 6).map(entry => entry.limit).sort((a, b) => a - b), previous ? [48, 96] : [48]);
+
+      if (!previous) {
+        const results = page.locator(".fanhao-search-results");
+        const retry = results.getByRole("button", { name: "重试搜索", exact: true });
+        const searchReads = () => requests.filter(({ q, limit }) => q === "RECOVERY" && limit > 6).map(({ limit }) => limit);
+        failRecovery = true;
+        await input.fill("RECOVERY");
+        await input.press("Enter");
+        await results.getByText("搜索暂不可用测试", { exact: true }).waitFor();
+        assert.equal(await retry.count(), 1, "a failed applied search has a visible retry action");
+        await results.getByRole("alert").getByText("搜索暂不可用测试", { exact: true }).waitFor();
+        assert.equal(await page.locator("#viewMeta").textContent(), "搜索未完成");
+        const searchHash = new URL(page.url()).hash;
+        failRecovery = false;
+        const recovered = page.waitForResponse(response => new URL(response.url()).searchParams.get("q") === "RECOVERY");
+        await retry.click();
+        const { pathname, search } = new URL((await recovered).url());
+        await cards.first().getByText("Synthetic result RECOVERY 1", { exact: true }).waitFor();
+        assert.deepEqual(searchReads(), [48, 48]);
+        assert.equal(new URL(page.url()).hash, searchHash);
+
+        await page.waitForFunction(async (path) => {
+          const { readCachedJson } = await import(new URL("./js/cache.js", location.href).href);
+          return Boolean((await readCachedJson(location.origin, path))?.payload);
+        }, pathname + search);
+        failRecovery = true;
+        await input.press("Enter");
+        await results.getByRole("status").getByText(/当前显示的是本地缓存搜索结果/).waitFor();
+        await page.waitForFunction(() => document.querySelectorAll(".fanhao-search-results .work-card").length === 48);
+        await retry.waitFor();
+        assert.match(await page.locator("#viewMeta").textContent(), /缓存/);
+        failRecovery = false;
+        const cacheRecovered = page.waitForResponse(response => new URL(response.url()).searchParams.get("q") === "RECOVERY" && response.ok());
+        await retry.click();
+        await (await cacheRecovered).finished();
+        await cards.first().getByText("Synthetic result RECOVERY 1", { exact: true }).waitFor();
+        await retry.waitFor({ state: "hidden" });
+
+        failRecovery = true;
+        await results.locator(".load-more button").click();
+        await retry.waitFor();
+        failRecovery = false;
+        await retry.click();
+        await page.waitForFunction(() => document.querySelectorAll(".fanhao-search-results .work-card").length === 96);
+        assert.deepEqual(searchReads(), [48, 48, 48, 48, 96, 96], "recovery after paging retries the failed depth instead of the first page");
+        assert.equal(new URL(page.url()).hash, searchHash);
+      }
 
       await waitSuggestion("DIRECT");
       await suggestion.click();

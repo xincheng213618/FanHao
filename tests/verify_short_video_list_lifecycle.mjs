@@ -18,7 +18,7 @@ function take(name) {
 }
 const names = ["shortVideoNavigationScope", "shortVideoFeedParams", "shortVideoListScope", "needsAuthorFirstPageRetry", "invalidateShortVideoListWork",
   "captureShortVideoListOwner", "ownsShortVideoListOwner", "shortVideoListHasViewer", "staleShortVideoListResult", "handleShortVideoListFailure",
-  "loadVideos", "startSearchUsers", "cancelSearchUsers", "publishSearchUsers", "openVideo", "refreshShortVideoHome", "renderView", "applyRouteState", "openRouteTarget"];
+  "cancelShortVideoListRead", "readShortVideoList", "loadVideos", "startSearchUsers", "cancelSearchUsers", "publishSearchUsers", "openVideo", "refreshShortVideoHome", "renderView", "applyRouteState", "openRouteTarget"];
 const implementation = names.map(take).join("\n");
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const settle = async () => { for (let turn = 0; turn < 30; turn++) await Promise.resolve(); };
@@ -46,7 +46,7 @@ function fixture({ code = implementation, authorIndex = false, authorPage = "" }
     window: { scrollY: 0, scrollTo() {}, history: { length: 1 }, requestAnimationFrame: callback => { frames.push(callback); return frames.length; } },
     // This VM has no mounted home DOM; the actual retention helper takes its null-view fallback.
     shortVideoHomePresentation: null, acceptedAuthorScope: null, failedAuthorScope: null, failedVideoSearchScope: null,
-    els: { workGrid: root }, shortVideoListRequestId: 0, searchUsersRequest: null, shortVideoOpenRequestId: 0,
+    els: { workGrid: root }, shortVideoListRequestId: 0, shortVideoListReadController: null, searchUsersRequest: null, shortVideoOpenRequestId: 0,
     shortVideoOpeningId: "", shortVideoOpenError: "", shortVideoOpenReadController: null, shortVideoListCards: {}, initialVideoLimit: 36, appendVideoLimit: 48, AUTHOR_PAGE_SIZE: 36,
     ensureState() {}, syncAuthorCollectorRouteLifecycle() {}, cancelAuthorCollectorPolling() {}, cancelShortVideoNavigation() {},
     releaseAuthorIndex() {}, // This fixture has no mounted author DOM to retire.
@@ -110,6 +110,7 @@ async function oldFeedCannotReplaceCollection(code) {
   for (const append of [false, true]) {
     const f = fixture({ code }), old = f.env.loadVideos({ append, keepCurrent: append, skipRoute: true });
     await f.openCollection(); const before = toJSON(f.state.shortVideo.data);
+    assert(f.requests[0].options?.signal?.aborted, "leaving the feed cancels the obsolete catalog read");
     f.requests[0].resolve(page(["old-feed"], { nextCursor: "wrong-feed-cursor", hasMore: true }));
     assert.equal(await old, SHORT_VIDEO_LOAD_STALE);
     assert.deepEqual(toJSON(f.state.shortVideo.data), before, "a previous feed response cannot replace or append into a collection window");
@@ -127,6 +128,7 @@ await oldFeedCannotReplaceCollection();
   f.state.shortVideo.query = "current";
   const active = f.env.loadVideos({ skipRoute: true });
   const [, , activeVideos, activeUsers] = f.requests;
+  assert(oldVideos.options.signal.aborted, "a new query must cancel the previous video read");
   assert(oldUsers.options.signal.aborted, "a new query must cancel the previous user's lookup");
   oldUsers.resolve({ authors: [{ id: "old-user" }] });
   activeUsers.resolve({ authors: [{ id: "current-user" }], total: 1 });
@@ -198,10 +200,18 @@ for (const authorIndex of [false, true]) {
     assert.deepEqual(toJSON(f.state.shortVideo.data), before, "leaving the module prevents late success/error from touching its former view");
   }
 }
-for (const authorIndex of [false, true]) {
-  const f = fixture({ authorIndex }), first = f.env.loadVideos({ skipRoute: true });
-  f.state.shortVideo.query = "new"; const newer = f.env.loadVideos({ skipRoute: true });
-  f.requests[1].resolve(authorIndex ? { authors: [{ id: "new-author" }], total: 1 } : page(["new"])); await newer;
+for (const [source, destination] of [["all", "liked"], ["all", "authors"], ["authors", "all"]]) {
+  const f = fixture({ authorIndex: source === "authors" });
+  f.state.shortVideo.source = source;
+  const first = f.env.loadVideos({ skipRoute: true });
+  f.state.shortVideo.source = destination;
+  const newer = f.env.loadVideos({ skipRoute: true });
+  assert(f.requests[0].options?.signal?.aborted, "changing tabs cancels the previous catalog read");
+  assert.equal(f.requests[1].options.signal.aborted, false, "the destination tab owns an independent read");
+  f.requests[1].resolve(destination === "authors" ? { authors: [{ id: "new" }], total: 1 } : page(["new"], { source: destination }));
+  await newer;
+  const nextRows = destination === "authors" ? f.state.shortVideo.authors : f.state.shortVideo.data.videos;
+  assert.equal(nextRows[0].id, "new");
   const before = toJSON(f.state.shortVideo); f.requests[0].reject(new Error("old request rejected"));
   assert.equal(await first, SHORT_VIDEO_LOAD_STALE); assert.deepEqual(toJSON(f.state.shortVideo), before);
 }
@@ -223,6 +233,7 @@ for (const authorIndex of [false, true]) {
 {
   const f = fixture(), first = f.env.loadVideos({ append: true, keepCurrent: true, skipRoute: true });
   await f.env.loadVideos({ append: true, keepCurrent: true, skipRoute: true }); assert.equal(f.requests.length, 1, "concurrent append entry points share the loading gate");
+  assert.equal(f.requests[0].options.signal.aborted, false, "a duplicate append keeps its existing read alive");
   assert.equal(new URL(f.requests[0].url, "http://fixture").searchParams.get("cursor"), "cursor-1");
   f.requests[0].resolve(page(["B", "C"], { nextCursor: "cursor-2", hasMore: true })); await first;
   assert.deepEqual(f.state.shortVideo.data.videos.map(item => item.id), ["A", "B", "C"]);
@@ -294,4 +305,4 @@ const unsafeOpen = implementation.replace('requestId === shortVideoOpenRequestId
 assert.notEqual(unsafeOpen, implementation);
 await assert.rejects(coldOpenCannotCrossScope(unsafeOpen), /Expected values|cold open cannot install/);
 
-console.log("short-video-list-lifecycle: passed actual list/open/collection ownership, paused player and URL retention, append windows/cursors, deleted filtering, stale errors and negative controls");
+console.log("short-video-list-lifecycle: passed catalog read cancellation, list/open/collection ownership, paused player and URL retention, append windows/cursors, deleted filtering, stale errors and negative controls");

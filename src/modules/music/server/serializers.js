@@ -7,6 +7,14 @@ import { musicSearchIndexJoin, musicSearchIndexRank, searchRankSql } from "./sea
 import { coverStampFor } from "./scan.js";
 import { readSparseFavoriteAlbumRows } from "./track-query.js";
 
+const ADJACENT_HEAD_ROWS = 32;
+const ADJACENT_ORDER_INDEXES = new Map([
+  ["album", "idx_music_tracks_album_sort"],
+  ["title", "idx_music_tracks_title_sort"],
+  ["artist", "idx_music_tracks_artist_sort"],
+  ["duration", "idx_music_tracks_duration_sort"]
+]);
+
 export function trackRow(db, trackId) {
   return (
     db
@@ -54,11 +62,7 @@ export function adjacentTracks(db, trackId, urlOrOptions = {}) {
       `
       )
       .all(playlistId);
-    const index = rows.findIndex((row) => row.id === trackId);
-    return {
-      prevId: index > 0 ? rows[index - 1].id : "",
-      nextId: index >= 0 && index < rows.length - 1 ? rows[index + 1].id : ""
-    };
+    return adjacentFromRows(rows, trackId);
   }
   const filter = catalogFilter(params);
   const smartMix = findSmartMix(params.get("smart") || params.get("smartId"));
@@ -67,7 +71,8 @@ export function adjacentTracks(db, trackId, urlOrOptions = {}) {
     : { sql: "", args: [] };
   const where = filter.trackWhere ? `WHERE ${filter.trackWhere}` : "";
   const searchJoin = musicSearchIndexJoin(filter.searchKind);
-  const order = smartMix?.order || rank.sql || trackOrderSql(normalizeTrackSort(params.get("sort")));
+  const sort = normalizeTrackSort(params.get("sort"));
+  const order = smartMix?.order || rank.sql || trackOrderSql(sort);
   const sql = `
       SELECT t.id
       FROM music_tracks t
@@ -79,7 +84,48 @@ export function adjacentTracks(db, trackId, urlOrOptions = {}) {
       LIMIT 2000
     `;
   const args = [...filter.trackArgs, ...rank.args];
-  const rows = readSparseFavoriteAlbumRows(db, filter, order, sql, args) ?? db.prepare(sql).all(...args);
+  const indexName = ADJACENT_ORDER_INDEXES.get(sort);
+  const statement = indexName && !smartMix && !rank.sql && filter.trackWhere === "t.status = 'ok'"
+    ? db.prepare(sql)
+    : null;
+  if (statement && canReadAdjacentHead(db, statement, sql, args, indexName)) {
+    const adjacent = readAdjacentHead(statement, trackId, args);
+    if (adjacent) return adjacent;
+  }
+  const rows = readSparseFavoriteAlbumRows(db, filter, order, sql, args) ?? (statement ?? db.prepare(sql)).all(...args);
+  return adjacentFromRows(rows, trackId);
+}
+
+function canReadAdjacentHead(db, statement, sql, args, indexName) {
+  try {
+    const [column] = statement.columns();
+    if (column?.database !== "main" || column.table !== "music_tracks" || column.column !== "id" || column.type !== "TEXT") return false;
+    // Partial iteration saves SQLite work only on an already ordered range.
+    // Legacy sources (including shadow views) keep their original full read.
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args);
+    return plan.length === 1 && plan[0].detail === `SEARCH t USING INDEX ${indexName} (status=?)`
+      && !db.prepare(`SELECT 1 FROM temp.sqlite_schema
+        WHERE name COLLATE NOCASE IN ('music_tracks', 'music_artists', 'music_track_state')
+          AND type IN ('view', 'table') LIMIT 1`).get();
+  } catch {
+    return false;
+  }
+}
+
+function readAdjacentHead(statement, trackId, args) {
+  let position = 0;
+  let previous = "";
+  let prevId;
+  for (const row of statement.iterate(...args)) {
+    if (prevId !== undefined) return { prevId, nextId: row.id };
+    if (++position === ADJACENT_HEAD_ROWS) return null;
+    if (row.id === trackId) prevId = previous;
+    previous = row.id;
+  }
+  return { prevId: prevId === undefined ? "" : prevId, nextId: "" };
+}
+
+function adjacentFromRows(rows, trackId) {
   const index = rows.findIndex((row) => row.id === trackId);
   return {
     prevId: index > 0 ? rows[index - 1].id : "",

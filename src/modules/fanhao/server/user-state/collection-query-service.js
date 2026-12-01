@@ -36,6 +36,8 @@ export function createCollectionQueryService({
   const historyPageWindows = new WeakMap();
   const pageBudget = createWeightedCacheBudget(COLLECTION_PAGE_WORK_BUDGET);
   let cacheStamp = "";
+  let hasUserStateStamp = false;
+  let favoriteFolders = null;
   let pageCache = new Map();
   let workPayloadCache = new Map();
 
@@ -76,9 +78,18 @@ export function createCollectionQueryService({
       works,
       traitFacets: queried.traitFacets,
       facets: queried.facets,
-      folders: favoriteStateService.publicFavoriteFolders(),
+      folders: favoriteFolderSummaries(),
       selectedFolderId: selectedFolderId || "all"
     });
+  }
+
+  function favoriteFolderSummaries() {
+    if (favoriteFolders) return favoriteFolders.map(folder => ({ ...folder }));
+    const folders = favoriteStateService.publicFavoriteFolders();
+    if (hasUserStateStamp && workInfoReadCacheable() !== false) {
+      favoriteFolders = folders.map(folder => ({ ...folder }));
+    }
+    return folders;
   }
 
   function historyPayload(url) {
@@ -250,8 +261,12 @@ export function createCollectionQueryService({
 
   function ensureCache() {
     const library = getLibrary();
-    const nextStamp = `${library.scannedAt || ""}:${library.worksById?.size || 0}:${workQueryStamp()}:${userStateStamp()}`;
+    const dataStamp = `${library.scannedAt || ""}:${library.worksById?.size || 0}:${workQueryStamp()}`;
+    const userStamp = userStateStamp();
+    const nextStamp = `${dataStamp}:${userStamp}`;
     if (cacheStamp === nextStamp) return;
+    hasUserStateStamp = typeof userStamp === "string" && userStamp.length > 0;
+    favoriteFolders = null;
     cacheStamp = nextStamp;
     pageBudget.clear();
     queryBudget.clear();

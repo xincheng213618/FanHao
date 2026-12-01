@@ -99,6 +99,35 @@ assert.equal(scopeService.personWorkMatcher("main")(westernWork), false);
 assert.equal(scopeService.personWorkMatcher("main")(regularWork), true);
 assert.equal(scopeService.personWorkMatcher("western")(westernWork), true);
 
+{
+  const normalized = [];
+  let infoReads = 0;
+  const mixed = {
+    id: "mixed-work", relativePath: "G:/main/work",
+    videos: [{ path: "R:/western/video" }],
+    images: [{ relativePath: "O:/[动漫]/cover" }],
+    get infos() { infoReads++; return [{ relativePath: "G:/main/info" }]; }
+  };
+  const source = { people: [], worksById: new Map([[mixed.id, mixed]]) };
+  const makeScope = (westernRoots, mainExcludedRoots) => createPeopleScopeService({
+    getLibrary: () => source, mergedPersonRecord: person => person,
+    westernRoots, mainExcludedRoots,
+    sourcePathToAbsolute(value) { normalized.push(value); return normalizePath(value); },
+    pathWithinRoot: (value, root) => value.startsWith(normalizePath(root))
+  });
+  const indexed = makeScope(["R:/"], ["O:/[动漫]"]).index();
+  assert.deepEqual([...indexed.westernWorkIds], [mixed.id]);
+  assert.deepEqual([...indexed.mainExcludedWorkIds], [mixed.id]);
+  assert.deepEqual(normalized, [mixed.relativePath, mixed.videos[0].path, mixed.images[0].relativePath],
+    "western and excluded roots share one normalized path walk");
+  assert.equal(infoReads, 0, "remaining files are skipped once both roots are resolved");
+  normalized.length = 0;
+  const withoutRoots = makeScope([], []).index();
+  assert.deepEqual([...withoutRoots.knownWorkIds], [mixed.id]);
+  assert.deepEqual([...withoutRoots.westernWorkIds, ...withoutRoots.mainExcludedWorkIds], []);
+  assert.deepEqual(normalized, [], "rootless libraries do not normalize unneeded paths");
+}
+
 assert.deepEqual(
   galleryMediaSources({ FANHAO_MOVIE_ROOTS: "Z:/", FANHAO_TV_ROOTS: "Y:/" }).map((item) => item.kind),
   ["movie", "tv", "anime"]

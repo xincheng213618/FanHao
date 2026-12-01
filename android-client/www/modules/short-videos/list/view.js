@@ -1,15 +1,15 @@
-import { absoluteUrl, loadPreviewImage } from "../../../js/image.js?v=assets-840c3df8b9e4";
+import { absoluteUrl, loadPreviewImage } from "../../../js/image.js?v=assets-7b1ec4efd8a5";
 import { formatCompact } from "../../../js/format.js";
-import { DEFAULT_SORT, initials } from "../shared.js?v=assets-840c3df8b9e4";
-import { appendAuthorAccountStatus, renderAuthorAccountStatusTools } from "./account-status-view.js?v=assets-840c3df8b9e4";
-import { renderFollowingAuthorTools } from "./following-view.js?v=assets-840c3df8b9e4";
-import { refreshRenderedVideoCards, syncRenderedVideoCardMetric } from "./card-action-metric.js?v=assets-840c3df8b9e4";
+import { DEFAULT_SORT, initials } from "../shared.js?v=assets-7b1ec4efd8a5";
+import { appendAuthorAccountStatus, renderAuthorAccountStatusTools } from "./account-status-view.js?v=assets-7b1ec4efd8a5";
+import { renderFollowingAuthorTools } from "./following-view.js?v=assets-7b1ec4efd8a5";
+import { refreshRenderedVideoCards, syncRenderedVideoCardMetric } from "./card-action-metric.js?v=assets-7b1ec4efd8a5";
 export function createShortVideoListView(context = {}) {
   const { els, getActiveUrl, goBack, listState, openSettings, showView } = context;
   const appendVisibleAuthors = (...args) => context.appendVisibleAuthors(...args);
   const bindReliableTap = (...args) => context.bindReliableTap(...args);
   const createIcon = (...args) => context.createIcon(...args);
-  const refreshVideoCards = (video) => refreshRenderedVideoCards(els.viewContent, video, createIcon, formatCompact);
+  const refreshVideoCards = (videosById) => refreshRenderedVideoCards(els.viewContent, videosById, createIcon, formatCompact);
   const clearSearchHistory = (...args) => context.clearSearchHistory(...args);
   const currentAuthorFacet = (...args) => context.currentAuthorFacet(...args);
   const fetchSearchSuggestions = (...args) => context.fetchSearchSuggestions(...args);

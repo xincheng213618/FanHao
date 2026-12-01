@@ -59,7 +59,7 @@ async function loadCurrentModule(view) {
   if (view === "gallery") {
     const [pageModule, rendererModule, watchlistModule] = await Promise.all([
       import("../modules/content-index/gallery-page.js?v=20261113-photo-preview-01"),
-      import("../modules/content-index/gallery-renderer.js?v=20261113-photo-slideshow-01"),
+      import("../modules/content-index/gallery-renderer.js?v=20261120-photo-resume-01"),
       import("../modules/media/watchlist.js?v=20261113-media-watchlist-01")
     ]);
     return {
@@ -74,11 +74,11 @@ async function loadCurrentModule(view) {
     return { createPage: module.createMangaPage, view };
   }
   if (view === "novels") {
-      const module = await import("../modules/novels/novel-page.js?v=20261113-novel-auto-scroll-01");
+      const module = await import("../modules/novels/novel-page.js?v=20261120-novel-resume-01");
     return { createPage: module.createNovelPage, view };
   }
   if (view === "music") {
-    const module = await import("../modules/music/music-page.js?v=20261113-music-track-sleep-01");
+    const module = await import("../modules/music/music-page.js?v=20261120-music-initial-progress-01");
     return { createPage: module.createMusicPage, view };
   }
 }

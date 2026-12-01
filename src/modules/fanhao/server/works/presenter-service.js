@@ -107,7 +107,7 @@ export function createWorkPresenterService({
       };
     }
 
-    const infoSummary = publicWorkInfoSummary(workInfoDetailRow(work.id, { includeMetadata: false }), work.infoSummary);
+    const infoSummary = workCardInfoSummary(work);
     const remoteUrl = proxiedRemoteImageUrl(work.remoteCoverUrl) || work.remoteCoverUrl || infoSummary?.imageUrl || "";
     if (!remoteUrl) return null;
     return {
@@ -184,16 +184,55 @@ export function createWorkPresenterService({
     };
   }
 
+  function workPerson(work, lightweightInfo) {
+    return lightweightInfo
+      ? getLibrary().peopleById.get(String(work.personId || "")) || null
+      : displayPersonForWork(work.personId);
+  }
+
+  function localWorkPersonLabels(work, person, lightweightInfo) {
+    const profileRow = person && !lightweightInfo ? actorProfileRow(person.id) : null;
+    const personName = person?.name || work.personName || "";
+    return {
+      personName,
+      personDisplayName: profileRow ? preferredPersonDisplayName(profileRow, personName) : personName,
+      personAliases: publicActorProfile(profileRow)?.aliases || []
+    };
+  }
+
+  function localWorkTitleFields(work) {
+    return {
+      title: displayWorkTitle(work.title || work.directoryName || ""),
+      directoryName: displayWorkTitle(work.directoryName),
+      relativePath: work.relativePath
+    };
+  }
+
+  function workCardInfoSummary(work, lightweightInfo = false) {
+    const infoRow = lightweightInfo ? null : workInfoDetailRow(work.id, { includeMetadata: false });
+    return publicWorkInfoSummary(infoRow, work.infoSummary);
+  }
+
+  function publicWorkPeopleCountRecord(work, { lightweightInfo, includeMatchFields }) {
+    const person = workPerson(work, lightweightInfo);
+    const record = { personId: person?.id || work.personId, ...localWorkTitleFields(work) };
+    if (!includeMatchFields) return record;
+    return {
+      ...record,
+      ...localWorkPersonLabels(work, person, lightweightInfo),
+      infoSummary: workCardInfoSummary(work, lightweightInfo)
+    };
+  }
+
   function publicWork(work, includeFiles = false, options = {}) {
     const markers = localWorkMarkers(work);
+    const includeTraits = options.includeTraits !== false;
     const readFacetRow = options.detailFacets === true ? workInfoDetailFacetRow : workInfoFacetRow;
     if (work.missingLocal) {
       // Missing-local works have no filesystem fallback. Their cached SQL cover is
       // list-critical data, even when the rest of the person page stays lightweight.
       const coreCover = work.cachedCover?.coverUrl ? work.cachedCover : publicCoreWorkCover(work.id);
-      const person = options.lightweightInfo
-        ? getLibrary().peopleById.get(String(work.personId || "")) || null
-        : displayPersonForWork(work.personId);
+      const person = workPerson(work, options.lightweightInfo);
       const profileRow = person && !options.lightweightInfo ? actorProfileRow(person.id) : null;
       const infoSummary = work.infoSummary || null;
       const base = {
@@ -220,7 +259,7 @@ export function createWorkPresenterService({
         canGenerateCover: false,
         modifiedAt: work.modifiedAt || "",
         infoSummary,
-        traits: deriveWorkTraits(work, { ...(infoSummary || {}), trait_tags: readFacetRow(work.id)?.trait_tags || [] }),
+        traits: includeTraits ? deriveWorkTraits(work, { ...(infoSummary || {}), trait_tags: readFacetRow(work.id)?.trait_tags || [] }) : undefined,
         availability: publicWorkAvailability(work, infoSummary),
         favorite: false,
         progress: null,
@@ -240,28 +279,21 @@ export function createWorkPresenterService({
       return base;
     }
 
-    const person = options.lightweightInfo
-      ? getLibrary().peopleById.get(String(work.personId || "")) || null
-      : displayPersonForWork(work.personId);
-    const profileRow = person && !options.lightweightInfo ? actorProfileRow(person.id) : null;
+    const person = workPerson(work, options.lightweightInfo);
     const manualCover = manualCoverStateService.manualCoverForWork(work);
     const preferCoreCover = !options.lightweightInfo || options.includeCoreCovers;
     const cachedCover = !manualCover && (preferCoreCover || !work.coverId) ? publicCoreWorkCover(work.id) : null;
     const infoRow = options.lightweightInfo ? null : workInfoDetailRow(work.id, { includeMetadata: includeFiles });
     const infoSummary = publicWorkInfoSummary(infoRow, work.infoSummary);
+    const facetRow = includeTraits ? readFacetRow(work.id) : null;
     const remoteCoverUrl = !manualCover && !work.coverId && !cachedCover ? infoSummary?.imageUrl || "" : "";
     const videos = work.videos || [];
     const favorite = options.includeUserState === false ? null : favoriteStateService.publicFavoriteForWork(work.id);
-    const personName = person?.name || work.personName || "";
     const base = {
       id: work.id,
       personId: person?.id || work.personId,
-      personName,
-      personDisplayName: profileRow ? preferredPersonDisplayName(profileRow, personName) : personName,
-      personAliases: publicActorProfile(profileRow)?.aliases || [],
-      title: displayWorkTitle(work.title || work.directoryName || ""),
-      directoryName: displayWorkTitle(work.directoryName),
-      relativePath: work.relativePath,
+      ...localWorkPersonLabels(work, person, options.lightweightInfo),
+      ...localWorkTitleFields(work),
       localMarkers: markers,
       compilation: isCompilationWork(work),
       coverId: manualCover?.image.id || (cachedCover ? null : work.coverId),
@@ -277,7 +309,7 @@ export function createWorkPresenterService({
       canGenerateCover: !manualCover && !work.coverId && !cachedCover && videos.length > 0,
       modifiedAt: work.modifiedAt,
       infoSummary,
-      traits: deriveWorkTraits(work, { ...(infoSummary || {}), trait_tags: readFacetRow(work.id)?.trait_tags || [] }),
+      traits: includeTraits ? deriveWorkTraits(work, { ...infoSummary, trait_tags: facetRow?.trait_tags, local_edition: facetRow?.local_edition }) : undefined,
       availability: publicWorkAvailability(work, infoSummary),
       favorite: Boolean(favorite),
       favoriteFolderId: favorite?.folderId || "",
@@ -302,6 +334,7 @@ export function createWorkPresenterService({
     publicPerson,
     publicPersonFallbackAvatar,
     publicWork,
+    publicWorkPeopleCountRecord,
     publicWorkAvailability,
     publicWorkCoverAvatar
   };

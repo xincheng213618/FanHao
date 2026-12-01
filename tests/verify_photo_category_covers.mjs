@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
 import { createPhotoCategoryCoverStore, PHOTO_CATEGORY_COVER_MAX_BYTES, PHOTO_CATEGORY_COVER_ROUTE } from "../src/modules/content-index/server/photo-category-cover-store.js";
 import { createPhotoLibraryStore } from "../src/modules/content-index/server/photo-library-store.js";
@@ -13,7 +14,8 @@ import { sendJson } from "../src/platform/server/responses.js";
 import { removeVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const fixtureRoot = mkdtempSync(path.join(tmpdir(), "fanhao-photo-category-cover-"));
-const galleryDb = createImageGalleryDbService({ dbPath: path.join(fixtureRoot, "gallery.sqlite"), ensureDataDir() {} });
+const dbPath = path.join(fixtureRoot, "gallery.sqlite");
+const galleryDb = createImageGalleryDbService({ dbPath, ensureDataDir() {} });
 const photoLibraryStore = createPhotoLibraryStore({ getDb: galleryDb.getDb, photoSetRoots: [fixtureRoot], archiveExts: [".zip"],
   project: snapshot => ({ archives: snapshot.photoSets.map(album => ({ album, collectionId: album.collectionId })),
     pages: [], overview: {}, facets: {}, scopes: {} }) });
@@ -23,10 +25,11 @@ const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
 const jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Af3//2Q==";
 const webp = "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAUAmJaQAA3AA/vz0AAA=";
 const admin = { "X-Fixture-Admin": "yes" };
+let formerStore;
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   const routed = await routeContentIndexApi(req, res, url, {
-    photoCategoryCoverStore: store, photoLibraryStore, sendJson,
+    photoCategoryCoverStore: req.headers["x-fixture-former"] === "yes" ? formerStore : store, photoLibraryStore, sendJson,
     requireLocalAdmin(request, response) {
       if (request.headers["x-fixture-admin"] === "yes") return true;
       sendJson(response, 403, { error: "admin required" });
@@ -180,12 +183,125 @@ try {
   await put(shelf, { source: "album", albumId: "other-folder" }, 400);
   const { settings: shelfCover } = await put(shelf, { source: "album", albumId: "rabbit-two" });
   assert.equal(shelfCover.albumId, "rabbit-two");
+  await verifyFolderChoiceRanges(endpoint);
   console.log("photo covers: category and collection scopes, authorization, image validation, persistence, revision and card counts verified");
 } finally {
   server.closeAllConnections();
   if (server.listening) await new Promise(resolve => server.close(resolve));
   galleryDb.close();
   removeVerifiedTempDir(fixtureRoot);
+}
+
+async function verifyFolderChoiceRanges(endpoint) {
+  const moduleUrl = new URL("../src/modules/content-index/server/photo-category-cover-store.js", import.meta.url);
+  const source = readFileSync(moduleUrl, "utf8").replaceAll("\r\n", "\n");
+  const slot = "const narrowed = narrowChoices && folders.length > 1 ? narrowFolderCoverScope(db, categories, folders) : null;";
+  assert.equal(source.split(slot).length, 2);
+  const formerSource = source.replace(slot, "const narrowed = null;").replace(/from "(\.\/[^"\n]+)"/gu,
+    (_, relative) => `from ${JSON.stringify(new URL(relative, moduleUrl).href)}`);
+  const { createPhotoCategoryCoverStore: createFormer } = await import(`data:text/javascript;base64,${Buffer.from(formerSource).toString("base64")}`);
+  formerStore = createFormer({ getDb: galleryDb.getDb, getPhotoRevision: photoLibraryStore.revision, photoSetCoverUrl });
+  const db = galleryDb.getDb();
+  db.exec(`BEGIN;
+    INSERT INTO photo_browse_categories(id,name,parent_id,source_category,position) VALUES
+      ('indexed-cover','Indexed',NULL,'Narrow 0',0),('indexed-one','Indexed child','indexed-cover','',1),
+      ('indexed-two','Indexed child two','indexed-cover','',2),('dense-cover','Dense',NULL,'Wide 0',1),
+      ('dense-one','Dense child','dense-cover','',1),('dense-two','Dense child two','dense-cover','',2),
+      ('folder-only-cover','Folders only',NULL,'',3),('folder-only-one','Folder one','folder-only-cover','',1),
+      ('folder-only-two','Folder two','folder-only-cover','',2);
+    INSERT INTO photo_browse_category_folders(category_id,source_category,sub_category) VALUES
+      ('indexed-one','Narrow 1','1'),('indexed-two','Narrow 2','2'),('dense-one','Wide 0','4'),('dense-two','Wide 1','3'),
+      ('folder-only-one','Narrow 1','3'),('folder-only-two','Narrow 2','4');
+    WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n<19999)
+    INSERT INTO photo_library_archives(id,position,collection_id,data_json)
+      SELECT 'opt'||n,n+1000,'opt-collection-'||(n%200), json_object('title',printf('Cover %05d',n),
+        'category',CASE WHEN n<19600 THEN 'Wide '||(n%2) ELSE 'Narrow '||(n%3) END,
+        'subCategory',CAST(n%5 AS TEXT),'updatedAt','fixture','pad',printf('%0350d',n)) FROM ids;
+    UPDATE photo_library_archives SET data_json=json_set(data_json, '$.title', '限定 TITLE late') WHERE id='opt19998';
+    COMMIT;`);
+  const writer = new DatabaseSync(dbPath);
+  const prepare = db.prepare.bind(db);
+  let work = null;
+  db.function("fixture_cover_range_visit", value => { if (work) work.rangeVisits++; return value; });
+  db.function("fixture_cover_count_visit", value => { if (work) work.countVisits++; return value; });
+  db.prepare = sql => {
+    const statement = prepare(sql);
+    const range = sql.includes("AS archive INDEXED BY idx_photo_library_archive_category") && sql.includes("LIMIT 1 OFFSET ?");
+    const count = sql.includes("SELECT count(*) AS total FROM photo_library_archives AS archive WHERE ");
+    if (!work || (!range && !count)) return statement;
+    return { get(...args) {
+      const plan = query => prepare("EXPLAIN QUERY PLAN " + query).all(...args).map(row => row.detail);
+      const kind = range ? "range" : "count";
+      work.operations.push(kind);
+      if (range && work.failure) throw new Error("optional archive range query failed");
+      const observed = range ? sql.replace("WHERE json_extract", "WHERE fixture_cover_range_visit(1)=1 AND json_extract")
+        : sql.replace("WHERE ", "WHERE fixture_cover_count_visit(archive.position) IS archive.position AND ");
+      work.plans[kind] = plan(sql);
+      assert.deepEqual(plan(observed), work.plans[kind], "the work counter preserves the original native plan");
+      const row = prepare(observed).get(...args);
+      if (range) work.afterRange?.();
+      return row;
+    } };
+  };
+  async function call(category, options, former = false, extra = {}) {
+    work = { operations: [], plans: {}, countVisits: 0, rangeVisits: 0, ...extra };
+    try {
+      const response = await fetch(endpoint(category, options), { headers: { ...admin, "X-Fixture-Former": former ? "yes" : "no" } });
+      assert.equal(response.status, 200);
+      return { body: await response.text(), ...work };
+    } finally { work = null; }
+  }
+  async function same(category, options, operations, extra) {
+    const before = await call(category, options, true);
+    const after = await call(category, options, false, extra);
+    assert.equal(after.body, before.body, "identical cover settings, choices, total and pager response bytes");
+    assert.deepEqual(before.operations, ["count"]);
+    assert.deepEqual(after.operations, operations);
+    return { before, after };
+  }
+  try {
+    const category = "catalog:indexed-cover", seek = ["range", "count"];
+    const sparse = await same(category, { limit: 16 }, seek);
+    assert(sparse.before.countVisits >= 20000);
+    assert.equal(sparse.after.countVisits, 400);
+    assert.equal(sparse.after.rangeVisits, 400);
+    assert.equal(sparse.before.plans.count[0], "SCAN archive");
+    assert.match(sparse.after.plans.count[0], /SEARCH archive USING INDEX idx_photo_library_archive_category/u);
+    assert.match(sparse.after.plans.range[0], /SEARCH archive USING COVERING INDEX idx_photo_library_archive_category/u);
+    assert(JSON.parse(sparse.after.body).settings.coverUrl.includes("opt"), "default cover uses the same first archive in position order");
+    await same(category, { limit: 7, offset: 6 }, seek);
+    await same(category, { offset: 9007199254740991 }, seek);
+    const hit = await same(category, { q: "  限定 title  " }, seek);
+    assert.deepEqual(JSON.parse(hit.after.body).choices.map(row => row.id), ["opt19998"]);
+    await same(category, { q: "missing title" }, seek);
+    await same(category, { q: "missing title" }, seek, { failure: true });
+    await same("catalog:folder-only-cover", { limit: 6 }, seek);
+    const dense = await same("catalog:dense-cover", { q: "missing title" }, seek);
+    assert.deepEqual(dense.after.plans.count, dense.before.plans.count, "dense scopes keep the native scan plan");
+    assert.equal(dense.after.rangeVisits, Math.floor(dense.before.countVisits / 8) + 1, "dense admission stops at the first row past the budget");
+    await same("catalog:indexed-one", {}, ["count"]);
+    await same("collection:opt-collection-7", {}, ["count"]);
+
+    const beforeWrite = await call(category, { q: "moved-album" }, true);
+    const pinned = await call(category, { q: "moved-album" }, false, { afterRange() {
+      writer.exec(`UPDATE photo_library_archives SET data_json=json_set(data_json, '$.category', 'Narrow 0',
+        '$.title', 'moved-album') WHERE id='opt0'`);
+    } });
+    assert.equal(pinned.body, beforeWrite.body, "the range proof and choice read share one SQLite snapshot");
+    const committed = await same(category, { q: "moved-album" }, seek);
+    assert.equal(JSON.parse(committed.after.body).total, 1);
+
+    db.exec("CREATE TEMP VIEW photo_library_archives AS SELECT * FROM main.photo_library_archives");
+    await same(category, { q: "moved-album" }, ["count"]);
+    db.exec("DROP VIEW temp.photo_library_archives");
+    db.exec("DROP INDEX idx_photo_library_archive_category");
+    await same(category, { q: "moved-album" }, ["count"]);
+    console.log(JSON.stringify({ check: "photo-cover-folder-ranges", afterRangeVisits: sparse.after.rangeVisits,
+      beforeCountVisits: sparse.before.countVisits, afterCountVisits: sparse.after.countVisits, denseRangeVisits: dense.after.rangeVisits }));
+  } finally {
+    delete db.prepare;
+    writer.close();
+  }
 }
 
 async function json(response, status) {

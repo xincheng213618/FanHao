@@ -11,25 +11,39 @@ const TREEMAP_MAX_DEPTH = 7;
 const TREEMAP_NODE_BUDGET = 12000;
 const CACHED_NODE_SQL = "SELECT * FROM nodes WHERE path = ?";
 const POINT_READER_IDLE_MS = 1500;
+const CAPACITY_READ_LIMIT = 2;
+const CAPACITY_READ_TIMEOUT_MS = 2_000;
+const ROOT_CHECK_TIMEOUT_MS = 2_000;
+const UNAVAILABLE_CAPACITY = Object.freeze({ available: false, free: 0, total: 0, used: 0 });
 
 export function createDiskUsageStore({
   cacheDir, excludedNames = [], sources = [], warn = console.warn,
-  createWorker = (file, options) => new Worker(file, options)
+  createWorker = (file, options) => new Worker(file, options),
+  statCapacity = (root) => fs.promises.statfs(root, { bigint: true }),
+  capacityTimeoutMs = CAPACITY_READ_TIMEOUT_MS,
+  statScanRoot = (root) => fs.promises.stat(root, { bigint: true }),
+  rootCheckTimeoutMs = ROOT_CHECK_TIMEOUT_MS
 } = {}) {
-  const drives = createDriveCatalog(sources);
+  const drives = createDriveCatalog(sources, excludedNames);
   const drivesById = new Map(drives.map((drive) => [drive.id, drive]));
   const lastTasks = new Map();
   const pointReaders = new Map();
+  const capacityReads = new Map();
+  let activeCapacityReads = 0;
   let active = null;
+  let rootCheck = null;
   let stopping = false;
 
   function start() {
     fs.mkdirSync(cacheDir, { recursive: true });
     cleanupInterruptedCaches();
+    stopping = false;
   }
 
   function beginStop() {
     stopping = true;
+    rootCheck?.interrupt(publicError("服务正在停止，暂时不能扫描", 503));
+    for (const request of capacityReads.values()) releaseCapacityWaiters(request);
   }
 
   async function stop() {
@@ -43,13 +57,49 @@ export function createDiskUsageStore({
     }
   }
 
-  function summary() {
+  async function summary() {
+    const capacities = await Promise.all(drives.map((drive) => readCapacity(drive.root)));
     return {
       cacheOnly: true,
-      drives: drives.map((drive) => driveSummary(drive)),
+      drives: drives.map((drive, index) => driveSummary(drive, capacities[index])),
       generatedAt: new Date().toISOString(),
       scanning: Boolean(active)
     };
+  }
+
+  function readCapacity(root) {
+    if (stopping) return Promise.resolve(UNAVAILABLE_CAPACITY);
+    const pending = capacityReads.get(root);
+    if (pending) return pending.result;
+    const { promise: result, resolve } = Promise.withResolvers();
+    const request = { root, result, resolve, started: false, timer: null };
+    capacityReads.set(root, request);
+    request.timer = setTimeout(() => releaseCapacityWaiters(request), capacityTimeoutMs);
+    drainCapacityReads();
+    return result;
+  }
+
+  function releaseCapacityWaiters(request) {
+    clearTimeout(request.timer);
+    request.resolve(UNAVAILABLE_CAPACITY);
+    if (!request.started) capacityReads.delete(request.root);
+  }
+
+  function drainCapacityReads() {
+    if (stopping) return;
+    for (const request of capacityReads.values()) {
+      if (activeCapacityReads >= CAPACITY_READ_LIMIT) break;
+      if (request.started) continue;
+      request.started = true;
+      activeCapacityReads++;
+      // A response deadline cannot cancel the underlying filesystem request.
+      diskCapacity(request.root, statCapacity).then(request.resolve).finally(() => {
+        clearTimeout(request.timer);
+        capacityReads.delete(request.root);
+        activeCapacityReads--;
+        drainCapacityReads();
+      });
+    }
   }
 
   function status() {
@@ -156,10 +206,14 @@ export function createDiskUsageStore({
       cache: publicManifest(manifest),
       drive: publicDrive(drive),
       items: database.prepare(`
-        SELECT * FROM nodes
-        WHERE name LIKE ? ESCAPE '\\'
-        ORDER BY size_bytes DESC, name COLLATE NOCASE
-        LIMIT ?
+        WITH matches AS MATERIALIZED (
+          SELECT rowid AS node_id, size_bytes, name FROM nodes
+          WHERE name LIKE ? ESCAPE '\\'
+          ORDER BY size_bytes DESC, name COLLATE NOCASE, rowid
+          LIMIT ?
+        )
+        SELECT nodes.* FROM matches JOIN nodes ON nodes.rowid = matches.node_id
+        ORDER BY matches.size_bytes DESC, matches.name COLLATE NOCASE, matches.node_id
       `).all(`%${escapeLike(query)}%`, limit).map(publicNode),
       query
     }));
@@ -213,15 +267,47 @@ export function createDiskUsageStore({
     return { drive, manifest, node: publicNode(row) };
   }
 
-  function refresh(driveId) {
+  async function refresh(driveId) {
     if (stopping) throw publicError("服务正在停止，暂时不能扫描", 503);
     if (active) throw publicError(`正在扫描 ${active.drive.name}，请完成后再刷新其他磁盘`, 409);
-    const drive = requireDrive(driveId);
-    const rootStat = fs.statSync(drive.root, { bigint: true, throwIfNoEntry: false });
-    if (!rootStat?.isDirectory()) {
-      throw publicError(`磁盘 ${drive.name} 当前不可访问`, 404);
+    if (rootCheck) {
+      throw publicError(`磁盘 ${rootCheck.drive.name} 的可用性检查尚未结束，请稍后重试`, rootCheck.requestPending ? 409 : 503);
     }
+    const drive = requireDrive(driveId);
+    const { promise: interrupted, reject } = Promise.withResolvers();
+    const check = {
+      drive, requestPending: true, statPending: true, failure: null,
+      interrupt(error) { check.failure ??= error; reject(check.failure); }
+    };
+    rootCheck = check;
+    const release = () => {
+      if (!check.requestPending && !check.statPending) rootCheck = null;
+    };
+    // A timed-out or stopped request may still occupy the filesystem slot.
+    const stat = Promise.resolve().then(() => {
+      if (check.failure) throw check.failure;
+      return statScanRoot(drive.root);
+    }).catch(error => {
+      if (["ENOENT", "ENOTDIR"].includes(error?.code)) return null;
+      throw error;
+    }).finally(() => {
+      check.statPending = false;
+      release();
+    });
+    const timer = setTimeout(() => check.interrupt(publicError(`检查磁盘 ${drive.name} 超时，请稍后重试`, 503)), rootCheckTimeoutMs);
+    try {
+      const rootStat = await Promise.race([stat, interrupted]);
+      if (check.failure) throw check.failure;
+      if (!rootStat?.isDirectory()) throw publicError(`磁盘 ${drive.name} 当前不可访问`, 404);
+      return startScan(drive, rootStat);
+    } finally {
+      clearTimeout(timer);
+      check.requestPending = false;
+      release();
+    }
+  }
 
+  function startScan(drive, rootStat) {
     fs.mkdirSync(cacheDir, { recursive: true });
     cleanupDriveCaches(drive);
     const scanId = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -313,14 +399,14 @@ export function createDiskUsageStore({
     }
   }
 
-  function driveSummary(drive) {
+  function driveSummary(drive, capacity) {
     const manifest = readManifest(drive);
     const task = active?.drive.id === drive.id ? active : lastTasks.get(drive.id);
     return {
       ...publicDrive(drive),
       cache: manifest ? publicManifest(manifest) : null,
       cacheNeedsRefresh: Boolean(manifest && !cacheCoversLinkedRoots(drive, manifest)),
-      capacity: diskCapacity(drive.root),
+      capacity,
       task: task ? publicTask(task) : null
     };
   }
@@ -463,8 +549,9 @@ export function createDiskUsageStore({
   };
 }
 
-function createDriveCatalog(sources) {
+function createDriveCatalog(sources, excludedNames) {
   const byRoot = new Map();
+  const excludedDirectories = new Set(Array.from(excludedNames, (name) => String(name).toLocaleLowerCase("en-US")));
   for (const source of sources || []) {
     const sourcePath = String(source?.path || source || "").trim();
     const root = path.parse(sourcePath).root;
@@ -481,7 +568,7 @@ function createDriveCatalog(sources) {
     if (label) record.labels.add(label);
     byRoot.set(key, record);
 
-    const linkedRoot = linkedDirectoryRoot(sourcePath, root);
+    const linkedRoot = linkedDirectoryRoot(sourcePath, root, excludedDirectories);
     if (linkedRoot) record.linkedRoots.add(linkedRoot);
   }
   return [...byRoot.values()]
@@ -493,13 +580,13 @@ function publicDrive(drive) {
   return { id: drive.id, labels: drive.labels, monitoredLinks: [...(drive.linkedRoots || [])], name: drive.name, root: drive.root };
 }
 
-function linkedDirectoryRoot(sourcePath, driveRoot) {
+function linkedDirectoryRoot(sourcePath, driveRoot, excludedDirectories) {
   const resolved = path.resolve(sourcePath);
-  if (!resolved || resolved.toLocaleLowerCase("en-US") === path.resolve(driveRoot).toLocaleLowerCase("en-US")) return "";
+  const relative = path.relative(driveRoot, resolved);
+  if (!relative || relative.split(path.sep).some((name) => excludedDirectories.has(name.toLocaleLowerCase("en-US")))) return "";
   try {
     const link = fs.lstatSync(resolved, { throwIfNoEntry: false });
-    const target = fs.statSync(resolved, { throwIfNoEntry: false });
-    return link?.isSymbolicLink() && target?.isDirectory() ? resolved : "";
+    return link?.isSymbolicLink() ? resolved : "";
   } catch {
     return "";
   }
@@ -569,15 +656,15 @@ function insertTreemapCandidate(queue, candidate) {
   queue.splice(low, 0, candidate);
 }
 
-function diskCapacity(root) {
+async function diskCapacity(root, statCapacity) {
   try {
-    const stat = fs.statfsSync(root, { bigint: true });
+    const stat = await statCapacity(root);
     const blockSize = stat.bsize || 0n;
     const total = Number(stat.blocks * blockSize);
     const free = Number(stat.bavail * blockSize);
     return { available: true, free, total, used: Math.max(0, total - free) };
   } catch {
-    return { available: false, free: 0, total: 0, used: 0 };
+    return UNAVAILABLE_CAPACITY;
   }
 }
 

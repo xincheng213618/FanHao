@@ -1,8 +1,8 @@
 import {
   appendCollectionCursorBoundary,
   removeCollectionCursorBoundaryVideo
-} from "./cursor-boundaries.js?v=assets-840c3df8b9e4";
-import { retryShortVideoCollectionRequest } from "./request.js?v=assets-840c3df8b9e4";
+} from "./cursor-boundaries.js?v=assets-7b1ec4efd8a5";
+import { retryShortVideoCollectionRequest } from "./request.js?v=assets-7b1ec4efd8a5";
 
 const COLLECTION_PAGE_LIMIT = 48;
 
@@ -404,18 +404,27 @@ export function createShortVideoCollections(context = {}) {
       target.append(empty);
       return;
     }
+    appendCollectionCards(target, status, data, videos);
+    syncCollectionMore(target, status, data);
+  }
+
+  function appendCollectionCards(target, status, data, videos) {
+    if (!videos.length) return;
     const feedPath = `/api/short-videos/collections/${encodeURIComponent(data.collection.id)}/videos`;
+    const fragment = document.createDocumentFragment();
     for (const video of videos) {
       const wrap = document.createElement("div");
       wrap.className = "short-video-mobile-collection-card";
+      const isCurrent = () => wrap.isConnected && isActiveCollectionRender(data, target);
       wrap.append(renderCard(video, {
         allowCollections: false,
-        onOpen: () => openNativeShortVideoFeed(video, {
-          videos,
+        onOpen: () => isCurrent() && openNativeShortVideoFeed(video, {
+          videos: data.videos,
           hasMore: data.hasMore,
           nextCursor: data.nextCursor,
           cursorBoundaries: data.cursorBoundaries,
-          feedUrl: new URL(feedPath, getActiveUrl()).toString()
+          feedUrl: new URL(feedPath, getActiveUrl()).toString(),
+          isCurrent
         })
       }));
       const remove = document.createElement("button");
@@ -444,19 +453,33 @@ export function createShortVideoCollections(context = {}) {
         }
       });
       wrap.append(remove);
-      target.append(wrap);
+      fragment.append(wrap);
     }
-    if (data.hasMore && data.nextCursor) {
-      const more = document.createElement("button");
+    const more = target.querySelector(".short-video-mobile-collection-more");
+    target.insertBefore(fragment, more);
+  }
+
+  function syncCollectionMore(target, status, data) {
+    let more = target.querySelector(".short-video-mobile-collection-more");
+    if (!data.videos?.length || !data.hasMore || !data.nextCursor) {
+      more?.remove();
+      return null;
+    }
+    if (!more) {
+      more = document.createElement("button");
       more.type = "button";
       more.className = "short-video-mobile-collection-more";
-      more.textContent = collectionPageRequest ? "加载中…" : "加载更多";
-      more.disabled = Boolean(collectionPageRequest);
-      more.addEventListener("click", () => loadMoreCollectionVideos(target, status).catch((error) => {
-        if (isActiveCollectionRender(data, target)) status.textContent = error?.message || "加载更多失败";
-      }));
+      more.addEventListener("click", () => {
+        if (!more.isConnected || !isActiveCollectionRender(data, target)) return;
+        loadMoreCollectionVideos(target, status).catch((error) => {
+          if (isActiveCollectionRender(data, target)) status.textContent = error?.message || "加载更多失败";
+        });
+      });
       target.append(more);
     }
+    more.textContent = collectionPageRequest ? "加载中…" : "加载更多";
+    more.disabled = Boolean(collectionPageRequest);
+    return more;
   }
 
   function loadMoreCollectionVideos(target, status) {
@@ -464,19 +487,16 @@ export function createShortVideoCollections(context = {}) {
     const active = state.active;
     const cursor = String(active?.nextCursor || "").trim();
     if (!active?.collectionId || !active.hasMore || !cursor) return Promise.resolve(active);
-    const expectedRenderId = active.renderId;
     const params = new URLSearchParams({ limit: String(COLLECTION_PAGE_LIMIT), cursor });
-    const request = { promise: null, renderId: expectedRenderId };
+    const more = target.querySelector(".short-video-mobile-collection-more");
+    const restoreFocus = more && document.activeElement === more;
+    const request = { promise: null };
     collectionPageRequest = request;
     request.promise = collectionApi(
       null,
       `/api/short-videos/collections/${encodeURIComponent(active.collectionId)}/videos?${params}`
     ).then((page) => {
-      if (
-        state.active !== active
-        || expectedRenderId !== collectionRenderId
-        || (active.renderGuard && !active.renderGuard())
-      ) return null;
+      if (!isActiveCollectionRender(active, target)) return null;
       const previousVideos = active.videos;
       active.videos = mergeUniqueVideos(previousVideos, page.videos);
       active.cursorBoundaries = appendCollectionCursorBoundary(
@@ -489,16 +509,21 @@ export function createShortVideoCollections(context = {}) {
       active.hasMore = Boolean(page.hasMore);
       active.nextCursor = page.nextCursor || null;
       active.collection = page.collection || active.collection;
-      renderCollectionVideos(target, status, active);
+      appendCollectionCards(target, status, active, active.videos.slice(previousVideos.length));
       shellMeta(active);
       return active;
     }).finally(() => {
       if (collectionPageRequest === request) collectionPageRequest = null;
-      if (isActiveCollectionRender(active, target) && expectedRenderId === collectionRenderId) {
-        renderCollectionVideos(target, status, active);
+      if (isActiveCollectionRender(active, target)) {
+        const button = syncCollectionMore(target, status, active);
+        if (restoreFocus && document.activeElement === document.body) {
+          const fallback = target.lastElementChild?.querySelector(".short-video-mobile-card");
+          (button || fallback)?.focus({ preventScroll: true });
+        }
       }
     });
-    renderCollectionVideos(target, status, active);
+    status.textContent = "";
+    syncCollectionMore(target, status, active);
     return request.promise;
   }
 

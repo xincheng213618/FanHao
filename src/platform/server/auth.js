@@ -24,7 +24,7 @@ export function createAuthServices({
   const loginFailures = new Map();
   let authSecretCache = "";
   const accounts = accountsDbPath ? createAccountServices({
-    dbPath: accountsDbPath, now, readBodyText, sendJson, sendHtml, requestAccess, requestCorsOrigin, isSameTrustedNetworkOrigin
+    dbPath: accountsDbPath, now, readBodyText, sendJson, sendHtml, requestAccess, requestCorsOrigin
   }) : null;
 
   function getAuthSecret() {
@@ -225,32 +225,6 @@ export function createAuthServices({
     return ["localhost", "127.0.0.1", "::1", "0:0:0:0:0:0:0:1"].includes(value);
   }
 
-  function isSameLocalOrigin(req) {
-    const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
-
-    const origin = req.headers.origin;
-    if (!origin && req.method !== "GET" && req.method !== "HEAD") return false;
-
-    try {
-      const scheme = req.socket.encrypted ? "https" : "http";
-      const requestUrl = new URL(`${scheme}://${req.headers.host}`);
-      const referer = req.headers.referer;
-      return isLocalHostName(requestUrl.hostname)
-        && (!origin || origin === requestUrl.origin)
-        && (!referer || new URL(referer).origin === requestUrl.origin);
-    } catch {
-      return false;
-    }
-  }
-
-  function isDirectLocalRequest(req, access) {
-    if (!access.clientIsLocal || !access.hostIsLocal) return false;
-    const forwarded = Object.keys(req.headers).some((header) => header.startsWith("x-forwarded-")
-      || ["forwarded", "via", "x-real-ip", "cf-connecting-ip"].includes(header));
-    return !forwarded && isSameLocalOrigin(req);
-  }
-
   function isLanHost(host) {
     const value = normalizeRemoteAddress(host);
     if (value.endsWith(".local")) return true;
@@ -395,6 +369,58 @@ export function createAuthServices({
     }
   }
 
+  function hasProxyHeaders(req) {
+    return Object.keys(req.headers).some((header) => header.startsWith("x-forwarded-")
+      || ["forwarded", "via", "x-real-ip", "cf-connecting-ip"].includes(header));
+  }
+
+  function isGuestAdminOrigin(req) {
+    const origin = req.headers.origin;
+    const client = String(req.headers["x-fanhao-client"] || "").toLowerCase();
+    if (origin && client === "android" && isAppClientOrigin(req) && requestCorsOrigin(req)) return true;
+    const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
+    if (!origin && req.method !== "GET" && req.method !== "HEAD") return false;
+    try {
+      const scheme = req.socket.encrypted ? "https" : "http";
+      const requestUrl = new URL(`${scheme}://${req.headers.host}`);
+      const referer = req.headers.referer;
+      return !requestUrl.username && !requestUrl.password && requestUrl.pathname === "/" && !requestUrl.search && !requestUrl.hash
+        && (!origin || origin === requestUrl.origin)
+        && (!referer || new URL(referer).origin === requestUrl.origin);
+    } catch {
+      return false;
+    }
+  }
+
+  function isGuestLibraryAdministrator(req, access, accountToken, accountLoginRequired) {
+    if (!accounts || accountLoginRequired) return false;
+    const retiredWebCookie = !remoteWebPassword && !req.headers.authorization && accountToken?.startsWith("web.");
+    if (accountToken && !retiredWebCookie) return false;
+    const directLocal = access.clientIsLocal && access.hostIsLocal;
+    const directLan = access.clientIsLan && access.hostIsLan;
+    return (directLocal || directLan) && !hasProxyHeaders(req) && isGuestAdminOrigin(req);
+  }
+
+  function requireAdministrator(req, res) {
+    const origin = req.headers.origin;
+    if ((origin && !requestCorsOrigin(req)) || (!origin && req.headers["sec-fetch-site"] === "cross-site")) {
+      sendJson(res, 403, { error: "不允许该跨源访问" });
+      return false;
+    }
+    if (accounts?.user(req)?.role === "admin") return true;
+    if (isGuestLibraryAdministrator(req, requestAccess(req), accounts?.token(req), accounts?.settings().accountLoginRequired)) return true;
+    sendJson(res, 403, { error: "需要管理员权限" });
+    return false;
+  }
+
+  function requireHostAdministrator(req, res, errorMessage) {
+    if (!requireAdministrator(req, res)) return false;
+    if (!hasProxyHeaders(req) && isSameTrustedNetworkOrigin(req)) return true;
+    sendJson(res, 403, { error: errorMessage });
+    return false;
+  }
+
   function isAppClientOrigin(req) {
     const origin = String(req.headers.origin || req.headers.referer || "").trim();
     if (!origin) return false;
@@ -433,24 +459,13 @@ export function createAuthServices({
     if (accountToken?.startsWith("usr.")) return { ...state, allowed: false, required: true, reason: "expired-account", user: null };
     if (accountLoginRequired) return { ...state, allowed: false, required: true, reason: "account-required", user: null };
 
-    if (trustedNetwork && appClient) {
-      return {
-        ...state,
-        allowed: true,
-        required: false,
-        reason: "app"
-      };
-    }
-
     if (trustedNetwork) {
-      // A cookie from the removed web-password login no longer represents a session.
-      const retiredWebCookie = !remoteWebPassword && !req.headers.authorization && accountToken?.startsWith("web.");
       return {
         ...state,
         allowed: true,
         required: false,
-        reason: "trusted-network",
-        localAdministrator: Boolean(accounts && (!accountToken || retiredWebCookie) && isDirectLocalRequest(req, access))
+        reason: appClient ? "app" : "trusted-network",
+        localAdministrator: isGuestLibraryAdministrator(req, access, accountToken, accountLoginRequired)
       };
     }
     if (webTokenValid) return { ...state, allowed: true, required: true, reason: "password" };
@@ -568,9 +583,10 @@ export function createAuthServices({
 
   return {
     closeAccounts: () => accounts?.close(),
-    isSameLocalOrigin,
     isSameTrustedNetworkOrigin,
     isTrustedNetworkAccess,
+    requireAdministrator,
+    requireHostAdministrator,
     requestCorsOrigin,
     requestAccess,
     requestAuthState,

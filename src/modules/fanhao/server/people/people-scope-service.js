@@ -16,23 +16,45 @@ export function createPeopleScopeService({
     return String(value || "").trim().toLowerCase() === "western" ? "western" : "main";
   }
 
-  function sourcePathWithinAnyRoot(sourcePath, roots) {
-    const absolutePath = sourcePathToAbsolute(sourcePath);
+  function absolutePathWithinAnyRoot(absolutePath, roots) {
     return Boolean(absolutePath && roots.some((rootPath) => pathWithinRoot(absolutePath, rootPath)));
+  }
+
+  function sourcePathWithinAnyRoot(sourcePath, roots) {
+    return roots.length > 0 && absolutePathWithinAnyRoot(sourcePathToAbsolute(sourcePath), roots);
   }
 
   function sourcePathInWesternRoots(sourcePath) {
     return sourcePathWithinAnyRoot(sourcePath, westernRoots);
   }
 
+  function someWorkPath(work, matches) {
+    if (matches(work?.relativePath)) return true;
+    const matchesFile = file => matches(file.relativePath || file.path);
+    return (work?.videos || []).some(matchesFile)
+      || (work?.images || []).some(matchesFile)
+      || (work?.infos || []).some(matchesFile);
+  }
+
   function workInRoots(work, roots) {
-    const paths = [
-      work?.relativePath,
-      ...(work?.videos || []).map((file) => file.relativePath || file.path),
-      ...(work?.images || []).map((file) => file.relativePath || file.path),
-      ...(work?.infos || []).map((file) => file.relativePath || file.path)
-    ];
-    return paths.some((sourcePath) => sourcePathWithinAnyRoot(sourcePath, roots));
+    return roots.length > 0 && someWorkPath(work, sourcePath => sourcePathWithinAnyRoot(sourcePath, roots));
+  }
+
+  function workScopeFlags(work) {
+    let western = false;
+    let excluded = Boolean(isMainExcludedWork(work));
+    const checkWestern = westernRoots.length > 0;
+    const checkExcluded = mainExcludedRoots.length > 0 && !excluded;
+    if (checkWestern || checkExcluded) {
+      // Normalize each candidate once for both root sets.
+      someWorkPath(work, sourcePath => {
+        const absolutePath = sourcePathToAbsolute(sourcePath);
+        if (!western && checkWestern) western = absolutePathWithinAnyRoot(absolutePath, westernRoots);
+        if (!excluded && checkExcluded) excluded = absolutePathWithinAnyRoot(absolutePath, mainExcludedRoots);
+        return (western || !checkWestern) && (excluded || !checkExcluded);
+      });
+    }
+    return { western, excluded };
   }
 
   function personInRoots(person, roots) {
@@ -70,12 +92,9 @@ export function createPeopleScopeService({
       const workId = String(work?.id || "");
       if (!workId) continue;
       knownWorkIds.add(workId);
-      if (workInRoots(work, westernRoots)) {
-        westernWorkIds.add(workId);
-      }
-      if (isMainExcludedWork(work) || workInRoots(work, mainExcludedRoots)) {
-        mainExcludedWorkIds.add(workId);
-      }
+      const { western, excluded } = workScopeFlags(work);
+      if (western) westernWorkIds.add(workId);
+      if (excluded) mainExcludedWorkIds.add(workId);
     }
 
     // Historical core rows may contain mojibake local paths. When a person is

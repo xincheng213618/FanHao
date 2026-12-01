@@ -22,12 +22,23 @@ const makeItem = (drive, name, size, { directory = false, parent = drive.root } 
 const reportA = makeItem(driveA, "report-a.txt", 120);
 const reportB = makeItem(driveB, "report-b.png", 310);
 const folderB = makeItem(driveB, "report-folder", 210, { directory: true });
+const previousCacheRow = makeItem(driveA, "publication-old.txt", 210);
+const publishedCacheRow = makeItem(driveA, "publication-new.txt", 210);
+const healthyCacheRow = makeItem(driveB, "publication-healthy.txt", 310);
 const requests = [];
 const firstWaveStarted = Promise.withResolvers();
 const releaseFirstWave = Promise.withResolvers();
 const outdatedStarted = Promise.withResolvers();
 const releaseOutdated = Promise.withResolvers();
+const releaseArchiveTail = Promise.withResolvers();
+const healthyPublicationRead = Promise.withResolvers();
+const releaseHealthyPublication = Promise.withResolvers();
+const releasePreviewReveal = Promise.withResolvers();
+const scanStartRequested = Promise.withResolvers();
+const releaseScanStart = Promise.withResolvers();
 let failB = true;
+let failScanStart = false;
+let holdPreviewReveal = true;
 let activeReads = 0;
 let peakReads = 0;
 
@@ -43,6 +54,18 @@ const server = createServer(async (request, response) => {
   requests.push({ url, method: request.method });
   if (url.pathname === "/api/modules") return json(response, { modules: [] });
   if (url.pathname === "/api/disk-usage/summary") return json(response, { drives });
+  if (url.pathname === "/api/disk-usage/refresh" && request.method === "POST") {
+    if (failScanStart) {
+      failScanStart = false;
+      return json(response, { error: "fixture scan could not start" }, 503);
+    }
+    scanStartRequested.resolve();
+    await releaseScanStart.promise;
+    driveA.task = { scanId: "published-A", state: "scanning" };
+    response.writeHead(202, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    response.end('{"task":');
+    return;
+  }
   if (url.pathname === "/api/disk-usage/tree") {
     const target = url.searchParams.get("path");
     const root = makeItem(drive, "", 1000, { directory: true });
@@ -70,10 +93,23 @@ const server = createServer(async (request, response) => {
         return json(response, { items: [makeItem(drive, "outdated.txt", 1000)] });
       }
       if (query === "newest" && drive === driveB) return json(response, { items: [makeItem(drive, "newest.txt", 400)] });
-      if (query === "archive" && ["A", "B"].includes(drive.id)) {
-        const count = drive === driveA ? 120 : 6;
-        const items = Array.from({ length: count }, (_, index) => makeItem(drive, `archive-${drive.id}-${index}.txt`, 500 + count - index + (drive === driveB ? 200 : 0)));
-        return json(response, { items });
+      if (query === "publication") {
+        if (drive === driveA) return json(response, { items: [driveA.cache.scanId === "published-A" ? publishedCacheRow : previousCacheRow] });
+        if (drive === driveB) return json(response, { items: [healthyCacheRow] });
+        if (drive.id === "C") {
+          healthyPublicationRead.resolve();
+          await releaseHealthyPublication.promise;
+        }
+        return json(response, { items: [] });
+      }
+      if (query === "archive") {
+        if (drive === driveA || drive === driveB) {
+          const count = drive === driveA ? 120 : 6;
+          const items = Array.from({ length: count }, (_, index) => makeItem(drive, `archive-${drive.id}-${index}.txt`, 500 + count - index + (drive === driveB ? 200 : 0)));
+          return json(response, { items });
+        }
+        await releaseArchiveTail.promise;
+        return json(response, { items: drive.id === "C" ? [makeItem(drive, "archive-under-limit.txt", 1)] : [] });
       }
       const items = query === "report" ? drive === driveA ? [reportA] : drive === driveB ? [reportB, folderB] : [] : [];
       return json(response, { items });
@@ -87,6 +123,10 @@ const server = createServer(async (request, response) => {
     return;
   }
   if (url.pathname === "/api/disk-usage/open" && request.method === "POST") {
+    if (holdPreviewReveal) {
+      holdPreviewReveal = false;
+      await releasePreviewReveal.promise;
+    }
     return json(response, { ok: true });
   }
   const target = path.resolve(publicRoot, `.${url.pathname === "/disk-usage" ? diskPath : url.pathname}`);
@@ -160,6 +200,12 @@ try {
   assert.equal(new URL((await treeRequest).url()).searchParams.get("drive"), "B");
   await page.waitForFunction((expected) => new URLSearchParams(location.hash.slice(1)).get("path") === expected, folderB.path);
   assert.equal(await search.inputValue(), "");
+  const folderStatus = await page.locator("#scanStatus").textContent();
+  const revealResponse = page.waitForResponse((response) => response.url().endsWith("/api/disk-usage/open"));
+  releasePreviewReveal.resolve();
+  assert.equal(await (await revealResponse).finished(), null);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.locator("#scanStatus").textContent(), folderStatus, "the old preview receipt must preserve the new folder's status");
   await page.goBack();
   await rowWithName(reportB.name).waitFor();
   assert.equal(await search.inputValue(), "report");
@@ -175,9 +221,37 @@ try {
   assert.equal(await rowWithName("outdated.txt").count(), 0);
   await search.fill("archive");
   await statusIncludes("最多显示 120 项");
+  await statusIncludes("2/5");
+  const firstArchive = rows.first();
+  assert.equal(await firstArchive.locator(".entry-name").textContent(), "archive-B-0.txt");
+  await firstArchive.scrollIntoViewIfNeeded();
+  const bounds = await firstArchive.boundingBox();
+  assert.ok(bounds);
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.mouse.down();
+  await page.evaluate(() => {
+    const list = document.querySelector("#entryList");
+    const probe = { rows: [...list.children], focused: document.activeElement, added: 0 };
+    probe.observer = new MutationObserver(records => {
+      for (const record of records) probe.added += record.addedNodes.length;
+    });
+    probe.observer.observe(list, { childList: true });
+    window.archiveRows = probe;
+  });
+  releaseArchiveTail.resolve();
   await statusIncludes("5/5");
   assert.equal(await rows.count(), 120);
-  assert.equal(await rows.first().locator(".entry-name").textContent(), "archive-B-0.txt");
+  assert.deepEqual(await page.evaluate(() => {
+    const list = document.querySelector("#entryList");
+    const probe = window.archiveRows;
+    probe.observer.disconnect();
+    return { retained: [...list.children].filter((row, index) => row === probe.rows[index]).length,
+      focused: document.activeElement === probe.rows[0] && document.activeElement === probe.focused, added: probe.added };
+  }), { retained: 120, focused: true, added: 0 }, "empty or below-cutoff replies leave mounted rows and their native focus intact");
+  const archiveOpenRequest = page.waitForRequest((request) => request.url().endsWith("/api/disk-usage/open"));
+  await page.mouse.up();
+  assert.deepEqual((await archiveOpenRequest).postDataJSON(), { action: "open", driveId: "B", path: "B:/archive-B-0.txt" });
+  await page.getByText("已打开：archive-B-0.txt", { exact: true }).waitFor();
 
   await page.getByRole("button", { name: /Fixture F/ }).click();
   await page.waitForFunction(() => new URLSearchParams(location.hash.slice(1)).get("drive") === "F");
@@ -186,12 +260,72 @@ try {
   assert.equal(await search.isEnabled(), false);
   await scope.selectOption("all");
   assert.equal(await search.isEnabled(), true);
-  assert.deepEqual(requests.filter(({ method }) => method !== "GET").map(({ url }) => url.pathname), ["/api/disk-usage/open"]);
+
+  await page.getByRole("button", { name: /Fixture A/ }).click();
+  await page.waitForFunction(() => new URLSearchParams(location.hash.slice(1)).get("drive") === "A");
+  const startScan = page.locator("#refreshButton");
+  failScanStart = true;
+  page.once("dialog", (dialog) => dialog.accept());
+  await startScan.click();
+  await page.getByText("fixture scan could not start", { exact: true }).waitFor();
+  assert.equal(await startScan.isEnabled(), true, "a rejected launch must release the shared scan slot");
+  page.once("dialog", (dialog) => dialog.accept());
+  await startScan.click();
+  await scanStartRequested.promise;
+  assert.equal(await startScan.isDisabled(), true, "starting a scan must reserve the refresh control before the receipt arrives");
+  assert.match(await page.locator("#scanStatus").textContent(), /正在请求启动磁盘扫描/);
+  await page.getByRole("button", { name: /Fixture E/ }).click();
+  await page.waitForFunction(() => new URLSearchParams(location.hash.slice(1)).get("drive") === "E");
+  assert.equal(await startScan.isDisabled(), true, "the pending launch reserves the shared scan slot across drives");
+  await startScan.dispatchEvent("click");
+  const driveCardA = page.getByRole("button", { name: /Fixture A/ });
+  await driveCardA.focus();
+  const beforeLostReceipt = requests.length;
+  releaseScanStart.resolve();
+  const scanningA = driveCardA.and(page.locator(".is-scanning"));
+  await page.waitForFunction(() => !document.querySelector("#refreshButton").disabled || document.querySelector(".drive-card.is-scanning"));
+  assert.equal(await scanningA.isVisible(), true, "a lost receipt must find the accepted scan in the next summary");
+  assert.equal(await scanningA.evaluate((button) => button === document.activeElement), true, "updating scan progress preserves the focused drive button");
+  assert.ok(requests.slice(beforeLostReceipt).some(({ url }) => url.pathname === "/api/disk-usage/summary"));
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("drive"), "E", "recovering the task must keep the newer drive selection");
+  assert.equal(await startScan.isDisabled(), true, "known active scans also reserve the shared scan slot");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => new URLSearchParams(location.hash.slice(1)).get("drive") === "B");
+  await search.fill("publication");
+  await healthyPublicationRead.promise;
+  await rowWithName(previousCacheRow.name).waitFor();
+  await statusIncludes("4/5");
+  const healthy = rowWithName(healthyCacheRow.name);
+  await healthy.focus();
+  const beforePublished = requests.length;
+  driveA.cache = { ...driveA.cache, scanId: "published-A" };
+  driveA.task = { ...driveA.task, state: "complete" };
+  await rowWithName(publishedCacheRow.name).waitFor({ timeout: 4000 });
+  assert.equal(await rowWithName(previousCacheRow.name).count(), 0);
+  assert.equal(await healthy.evaluate((row) => row === document.activeElement), true, "an unaffected result keeps keyboard focus");
+  assert.equal(await search.inputValue(), "publication");
+  assert.equal(await scope.inputValue(), "all");
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("drive"), "B");
+  releaseHealthyPublication.resolve();
+  await statusIncludes("5/5");
+  const publicationReads = requests.slice(beforePublished).filter(({ url }) => url.pathname === "/api/disk-usage/search");
+  assert.deepEqual(publicationReads.map(source), ["A"], "only the new cache is reread and a pending healthy cache keeps its request");
+  assert.ok(!requests.slice(beforePublished).some(({ url }) => url.pathname === "/api/disk-usage/tree"), "the selected folder has not changed");
+  await page.getByRole("button", { name: /Fixture E/ }).click();
+  await page.waitForFunction(() => new URLSearchParams(location.hash.slice(1)).get("drive") === "E");
+  assert.equal(await startScan.isEnabled(), true, "completion frees the shared scan slot");
+  assert.deepEqual(requests.filter(({ method }) => method !== "GET").map(({ url }) => url.pathname),
+    ["/api/disk-usage/open", "/api/disk-usage/open", "/api/disk-usage/refresh", "/api/disk-usage/refresh"]);
   assert.deepEqual(pageErrors, []);
   console.log("Disk cache search browser verification passed.");
 } finally {
+  releasePreviewReveal.resolve();
+  releaseScanStart.resolve();
   releaseFirstWave.resolve();
   releaseOutdated.resolve();
+  releaseArchiveTail.resolve();
+  releaseHealthyPublication.resolve();
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));
 }

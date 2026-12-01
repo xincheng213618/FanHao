@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { get } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,7 +40,10 @@ try {
     }
     const data = path.join(root, "state"), media = path.join(root, "media");
     fs.mkdirSync(data); fs.mkdirSync(media);
-    if (product !== "short-videos") createCoreFixture(path.join(data, "fanhao-core-v2.sqlite"));
+    if (product !== "short-videos") {
+      createCoreFixture(path.join(data, "fanhao-core-v2.sqlite"));
+      fs.writeFileSync(path.join(data, "ltx-catalog.json"), JSON.stringify({ schema_version: 1, items: [] }));
+    }
     const env = { ...process.env, FANHAO_PRODUCT: product, FANHAO_LOAD_ENV: "0", FANHAO_DATA_DIR: data, FANHAO_DISABLE_NVENC: "1",
       FANHAO_CORE_DB: path.join(data, "fanhao-core-v2.sqlite"), FANHAO_CORE_IMAGE_DB: path.join(data, "images.sqlite"),
       FANHAO_SHORT_VIDEO_DB: path.join(data, "short-videos.sqlite"),
@@ -62,6 +66,15 @@ try {
     });
     const base = `http://127.0.0.1:${ready.port}`;
     assert.equal((await fetch(`${base}/api/health`)).status, 200);
+    if (product !== "short-videos") {
+      const core = new DatabaseSync(env.FANHAO_CORE_DB, { readOnly: true });
+      try {
+        assert(core.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_intake_queue'").get(),
+          "the intake queue pump must open its queue at startup with eager prewarming disabled");
+      } finally {
+        core.close();
+      }
+    }
     const register = (mode, username) => fetch(`${base}/api/accounts/${mode}`, { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username, password: "Fixture-product-password", client: "android" })
@@ -74,15 +87,25 @@ try {
     const userHeaders = { Authorization: `Bearer ${(await signup.json()).token}` };
     const adminFetch = (route) => fetch(`${base}${route}`, { headers: adminHeaders });
     const maintenanceRoutes = product === "short-videos" ? ["/api/accounts/admin/settings"]
-      : ["/admin", "/api/fanhao/duplicates?limit=2", "/api/fanhao/file-workflows/intake/config",
+      : ["/admin", "/api/fanhao/ltx", "/api/fanhao/duplicates?limit=2", "/api/fanhao/file-workflows/intake/config",
         ...(product === "suite" ? ["/api/manga/jobs", "/api/novels/collection", "/api/photo-cover-warm"] : [])];
     for (const route of maintenanceRoutes) {
-      const requiresAccount = route.startsWith("/api/accounts/");
-      assert.equal((await fetch(`${base}${route}`)).status, requiresAccount ? 401 : 200, `${product} localhost: ${route}`);
+      const accountManagement = route.startsWith("/api/accounts/");
+      assert.equal((await fetch(`${base}${route}`)).status, accountManagement ? 401 : 200, `${product} localhost guest: ${route}`);
       const proxy = await fetch(`${base}${route}`, { headers: { "X-Forwarded-For": "192.168.1.50" } });
-      assert.equal(proxy.status, requiresAccount ? 401 : 403, `${product} forwarded guest: ${route}`);
+      assert.equal(proxy.status, accountManagement ? 401 : 403, `${product} forwarded guest: ${route}`);
       assert.equal((await fetch(`${base}${route}`, { headers: userHeaders })).status, 403, `${product} ordinary account: ${route}`);
-      assert.equal((await adminFetch(route)).status, 200, `${product} signed-in administrator: ${route}`);
+      assert.equal((await adminFetch(route)).status, 200, `${product} local administrator: ${route}`);
+      const proxyStatus = await new Promise((resolve, reject) => {
+        get(`${base}${route}`, { headers: {
+          ...adminHeaders, Host: "fanhao.example", Origin: "https://fanhao.example",
+          "X-Forwarded-For": "198.51.100.10", "X-Forwarded-Proto": "https"
+        } }, (response) => {
+          response.resume();
+          resolve(response.statusCode);
+        }).on("error", reject);
+      });
+      assert.equal(proxyStatus, 200, `${product} remote administrator: ${route}`);
     }
     const catalog = await (await fetch(`${base}/api/modules`)).json();
     assert.equal(catalog.product.id, product);

@@ -37,7 +37,8 @@ export function createCatalogRuntime(deps) {
   const ltxPreviews = new WeakMap();
 
   async function routeApi(req, res, url) {
-    if (ltxService && url.pathname === "/api/fanhao/ltx/sync" && req.method === "POST") {
+    const recent = url.pathname === "/api/fanhao/ltx/sync/recent";
+    if (ltxService && (recent || url.pathname === "/api/fanhao/ltx/sync") && req.method === "POST") {
       if (!deps.ltx.requireLocalAdmin(req, res)) return true;
       if (deps.ltx.requestAccess(req).mode !== "local") {
         deps.sendJson(res, 403, { error: "请在 FanHao 服务电脑上用 localhost 打开资源库，再更新目录。" });
@@ -45,7 +46,7 @@ export function createCatalogRuntime(deps) {
       }
       try {
         const catalog = await deps.readJsonBody(req, MAX_CATALOG_BYTES);
-        deps.sendJson(res, 200, await ltxService.sync(catalog));
+        deps.sendJson(res, 200, await ltxService.sync(catalog, { recent }));
       } catch (error) {
         deps.sendJson(res, error.statusCode || 503, {
           error: error.publicMessage || (error.expose ? error.message : "同步 LTX 目录失败，原有快照仍可使用。")
@@ -56,7 +57,9 @@ export function createCatalogRuntime(deps) {
     if (ltxService && url.pathname === "/api/fanhao/ltx/local-media" && req.method === "GET") {
       if (!deps.ltx.requireLocalAdmin(req, res)) return true;
       try {
-        deps.sendJson(res, 200, await ltxService.readLocalMedia(url.searchParams.get("code")));
+        deps.sendJson(res, 200, await ltxService.readLocalMedia(url.searchParams.get("code"), {
+          allowPartial: url.searchParams.get("partial") === "1"
+        }));
       } catch {
         deps.sendJson(res, 503, { error: "暂时无法读取本地视频参数。" });
       }

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 
 import { createShortVideosRuntime } from "../src/modules/short-videos/server/runtime.js";
 import { createShortVideoSmoothWarmupWorkerClient } from "../src/modules/short-videos/server/smooth-warmup-worker-client.js";
@@ -85,6 +88,8 @@ try {
   db.close();
 
   await verifyDedicatedWarmupWorkerResponsiveness();
+  await verifyIndependentCatalogReads();
+  await verifySuggestionHttpResponsiveness();
   await runtime.start();
   await new Promise((resolve) => setTimeout(resolve, 1900));
   const response = {};
@@ -239,6 +244,217 @@ async function verifyDedicatedWarmupWorkerResponsiveness() {
     assert.equal(delayedWorker.diagnostics().countDispatches, 1);
   } finally {
     await delayedWorker.stop();
+  }
+}
+
+async function verifyIndependentCatalogReads() {
+  const workers = [];
+  const authorDispatched = Promise.withResolvers();
+  const recommendationDispatched = Promise.withResolvers();
+  const suggestionDispatched = Promise.withResolvers();
+  const deadline = Promise.withResolvers();
+  const watchdog = setTimeout(() => deadline.reject(new Error("slow catalog reads blocked independent browsing requests")), 3000);
+  const within = promise => Promise.race([promise, deadline.promise]);
+  const queueRuntime = createShortVideosRuntime({
+    dbPath,
+    roots: [],
+    mediaResponseService: { serveImage() {} },
+    mediaStreamService: { serveVideo() {} },
+    sendJson(res, status, data) { res.status = status; res.data = data; },
+    sharedCache: { rootDir: path.join(tempDir, "catalog-queues"), scheduleCleanup() {}, touch() {} },
+    catalogWorkerOptions: {
+      pendingRequestLimit: 1,
+      workerFactory() {
+        const worker = new EventEmitter();
+        worker.terminations = 0;
+        worker.sources = [];
+        worker.suggestions = [];
+        workers.push(worker);
+        worker.terminate = async () => { worker.terminations++; return 0; };
+        worker.postMessage = message => {
+          if (!message.id) return;
+          const source = new URL(message.url).searchParams.get("source");
+          if (message.type === "authors") return authorDispatched.resolve(worker);
+          if (source === "recommended") return recommendationDispatched.resolve(worker);
+          if (message.type === "suggestions") {
+            worker.suggestions.push(message.id);
+            return suggestionDispatched.resolve(worker);
+          }
+          worker.sources.push(source);
+          queueMicrotask(() => worker.emit("message", { id: message.id, ok: true, data: { source, videos: [] } }));
+        };
+        return worker;
+      }
+    }
+  });
+
+  const get = async (pathname, response = {}, request = { method: "GET" }) => {
+    assert.equal(await queueRuntime.routeApi(request, response, new URL(`http://fixture${pathname}`)), true);
+    return response;
+  };
+  const pending = [];
+  try {
+    const authors = {}, recommended = {};
+    pending.push(get("/api/short-videos/authors?limit=96&offset=96&filter=all", authors));
+    const authorWorker = await within(authorDispatched.promise);
+    pending.push(get("/api/short-videos?source=recommended&sort=recommended&limit=48&stats=0&facets=0&users=0", recommended));
+    const recommendationWorker = await within(recommendationDispatched.promise);
+    assert.notEqual(recommendationWorker, authorWorker, "a cold author page must not queue recommendations behind it");
+
+    for (const [source, sort] of [["all", "published"], ["liked", "published"], ["history", "watched"]]) {
+      const response = await within(get(`/api/short-videos?source=${source}&sort=${sort}&limit=48&stats=0&facets=0&users=0`));
+      assert.equal(response.status, 200, `${source} must load while authors and recommendations are still held`);
+      assert.equal(response.data?.source, source);
+    }
+    assert.equal(authors.status, undefined);
+    assert.equal(recommended.status, undefined);
+    assert.equal(workers.length, 3, "browsing separation must use a fixed number of worker owners");
+    assert.deepEqual(workers.find(worker => worker !== authorWorker && worker !== recommendationWorker)?.sources, ["all", "liked", "history"]);
+
+    const activeRequest = Object.assign(new EventEmitter(), { method: "GET" });
+    const activeResponse = {};
+    const active = get("/api/short-videos/suggestions?q=ru", activeResponse, activeRequest);
+    pending.push(active);
+    const suggestionWorker = await within(suggestionDispatched.promise);
+    assert.equal(workers.length, 4, "search suggestions must have one dedicated worker started on demand");
+    assert.notEqual(suggestionWorker, authorWorker);
+    assert.notEqual(suggestionWorker, recommendationWorker);
+
+    const queuedResponse = new EventEmitter();
+    const queued = get("/api/short-videos/suggestions?q=un", queuedResponse);
+    pending.push(queued);
+    const overflow = await within(get("/api/short-videos/suggestions?q=nt"));
+    assert.equal(overflow.status, 503);
+    assert.equal(overflow.data.retryable, true, "suggestions must honor bounded catalog admission");
+    const feed = await within(get("/api/short-videos?source=all&sort=published&limit=48&offset=48&stats=0&facets=0&users=0"));
+    assert.equal(feed.status, 200, "feed reads must remain independent of queued suggestion reads");
+
+    queuedResponse.destroyed = true;
+    queuedResponse.emit("close");
+    await within(queued);
+    assert.equal(queuedResponse.status, undefined, "a disconnected queued request must leave without a response");
+    activeRequest.aborted = true;
+    activeRequest.emit("aborted");
+    await within(active);
+    assert.equal(activeResponse.status, undefined, "a disconnected active request must leave without a response");
+    assert.equal(activeRequest.listenerCount("aborted"), 0);
+    assert.equal(queuedResponse.listenerCount("close"), 0);
+
+    const failedResponse = {};
+    const failed = get("/api/short-videos/suggestions?q=ti", failedResponse);
+    pending.push(failed);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(suggestionWorker.suggestions.length, 1, "an abandoned SQLite read retains the physical worker slot");
+    suggestionWorker.emit("message", { ok: true, id: suggestionWorker.suggestions[0], data: { suggestions: [] } });
+    assert.equal(suggestionWorker.suggestions.length, 2, "only the remaining queued suggestion reaches the worker");
+    suggestionWorker.emit("message", { ok: false, id: suggestionWorker.suggestions[1], error: "private fixture details" });
+    await within(failed);
+    assert.deepEqual(failedResponse, { status: 503, data: { error: "短视频搜索建议读取失败" } },
+      "a failed suggestion worker must return a sanitized error instead of rerunning the lookup on the request thread");
+
+    const stoppedSuggestion = {};
+    pending.push(get("/api/short-videos/suggestions?q=me", stoppedSuggestion));
+    await new Promise(resolve => setImmediate(resolve));
+    await within(queueRuntime.stop());
+    await within(Promise.all(pending));
+    assert.deepEqual(workers.map(worker => worker.terminations), [1, 1, 1, 1], "runtime stop must retire every catalog worker");
+    assert.equal(authors.status, 503);
+    assert.equal(recommended.status, 503);
+    assert.equal(stoppedSuggestion.status, 503);
+    assert.equal(stoppedSuggestion.data.retryable, true);
+  } finally {
+    clearTimeout(watchdog);
+    await queueRuntime.stop();
+    await Promise.allSettled(pending);
+  }
+}
+
+async function verifySuggestionHttpResponsiveness() {
+  const barrier = new Int32Array(new SharedArrayBuffer(4));
+  const dispatched = Promise.withResolvers();
+  const sendJson = (res, status, data) => {
+    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify(data));
+  };
+  const suggestionsRuntime = createShortVideosRuntime({
+    dbPath,
+    roots: [],
+    sendJson,
+    catalogWorkerOptions: {
+      workerFactory(url, options) {
+        const worker = new Worker(`
+          const { workerData } = require("node:worker_threads");
+          Atomics.wait(new Int32Array(workerData.barrier), 0, 0, 3000);
+          import(workerData.entryPoint);
+        `, {
+          eval: true,
+          workerData: { ...options.workerData, barrier: barrier.buffer, entryPoint: url.href }
+        });
+        const postMessage = worker.postMessage.bind(worker);
+        worker.postMessage = message => {
+          postMessage(message);
+          if (message.type === "suggestions") dispatched.resolve();
+        };
+        return worker;
+      }
+    }
+  });
+  const expectedStore = createShortVideoStore({ dbPath, roots: [], readOnly: true, skipStartupMaintenance: true });
+  const release = () => {
+    Atomics.store(barrier, 0, 1);
+    Atomics.notify(barrier, 0);
+  };
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://fixture");
+    if (url.pathname === "/health") return sendJson(res, 200, { ok: true });
+    if (!await suggestionsRuntime.routeApi(req, res, url)) sendJson(res, 404, {});
+  });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const read = async pathname => {
+      const response = await fetch(origin + pathname, { signal: AbortSignal.timeout(4000) });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const firstPath = "/api/short-videos/suggestions?q=ru&media=video&limit=2";
+    let suggestionDone = false;
+    const suggestion = read(firstPath).finally(() => { suggestionDone = true; });
+    await Promise.race([dispatched.promise, suggestion]);
+    assert.equal(suggestionDone, false, "the HTTP lookup must reach the worker before the suggestion response completes");
+    assert.deepEqual(await read("/health"), { ok: true });
+    assert.equal(suggestionDone, false, "another HTTP request must complete while the suggestion worker is held");
+    release();
+    const expected = pathname => expectedStore.searchSuggestions(new URL(pathname, origin));
+    const first = await suggestion;
+    assert.equal(first.suggestions.length, 2, "the two-character fixture must reach the real title lookup");
+    assert.deepEqual(first, expected(firstPath));
+    for (const query of ["q=%25", "q=ru&media=gallery", "q=ru&author=unknown", "q=runtime"]) {
+      const pathname = `/api/short-videos/suggestions?${query}`;
+      assert.deepEqual(await read(pathname), expected(pathname));
+    }
+    const scope = new URLSearchParams({ q: "短词", media: "gallery", author: "fixture-suggestion" });
+    const mutationPath = `/api/short-videos/suggestions?${scope}`;
+    const writer = new DatabaseSync(dbPath);
+    try {
+      assert.deepEqual((await read(mutationPath)).suggestions, []);
+      writer.exec(`INSERT INTO short_videos(id, aweme_id, title, source_path, visibility, media_type, author_sec_uid)
+        VALUES ('fixture-suggestion','aw-fixture-suggestion','短词初稿','synthetic-scope','local_only','gallery','fixture-suggestion')`);
+      assert.equal((await read(mutationPath)).suggestions[0].label, "短词初稿");
+      writer.exec("UPDATE short_videos SET title='短词定稿' WHERE id='fixture-suggestion'");
+      assert.equal((await read(mutationPath)).suggestions[0].label, "短词定稿");
+      writer.exec("DELETE FROM short_videos WHERE id='fixture-suggestion'");
+      assert.deepEqual((await read(mutationPath)).suggestions, []);
+    } finally {
+      writer.exec("DELETE FROM short_videos WHERE id='fixture-suggestion'");
+      writer.close();
+    }
+  } finally {
+    release();
+    await suggestionsRuntime.stop();
+    expectedStore.close();
+    await new Promise(resolve => server.close(resolve));
   }
 }
 

@@ -1,6 +1,7 @@
 import { classificationQuery, EDITION_FILTERS } from "../browse-traits.js";
 import { captureWebAccount, checkWebAccountResponse } from "../../../platform/accounts/session-context.js";
 import { createLibraryPeopleFilter } from "./intake-library-people.js?v=3";
+import { createPersonWorkMatcher, isVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "./intake-work-matches.js";
 
 const classificationFilters = new Map([["ltx-local", "ltxLocal"], ...EDITION_FILTERS.map(([key, label]) => [label.toLowerCase(), key])]);
 const reviewStoragePrefix = "fanhao.subtitle-reviewed-no-chinese:";
@@ -36,24 +37,9 @@ function storedReviews() {
   return ids;
 }
 
-function isVrWork(work) {
-  const text = [work.relativePath, work.title, work.directoryName].join("\n").replaceAll("\\", "/");
-  return /v:\/|\bvr\b/i.test(text) || work.traits?.tags?.includes("VR");
-}
-
 function workCardMeta(work) {
   return [work.personDisplayName || work.personName, work.infoSummary?.releaseDate?.slice(0, 10), `${work.videoCount} 份视频`]
     .filter(Boolean).join(" · ");
-}
-
-function personWorkMatches(work, query) {
-  if (!query) return true;
-  const normalize = (value) => String(value || "").normalize("NFKC").toLowerCase();
-  const fields = [work.title, work.directoryName, work.infoSummary?.title, work.infoSummary?.code,
-    work.personName, work.personDisplayName, ...(work.personAliases || [])].map(normalize);
-  const terms = normalize(query).split(/\s+/);
-  return terms.every((term) => fields.some((field) => field.includes(term) ||
-    (/^[a-z]{2,12}[-_]?\d{2,}$/i.test(term) && field.replace(/[-_\s]/g, "").includes(term.replace(/[-_]/g, "")))));
 }
 
 async function readCatalog(url, signal) {
@@ -255,6 +241,7 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
     const owner = request = new AbortController();
     const { signal } = owner;
     selecting = selection;
+    if (selection) catalog?.onSelectionStart();
     showStatus(text);
     try { return await task(signal); }
     catch (error) { if (!signal.aborted) onError(error); }
@@ -370,6 +357,7 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
 
   async function readWorksPage(endpoint, params, offset, filters, signal, firstPage = null) {
     const { excludingChinese, excludingVr, unreviewedOnly, scopedQuery = "" } = filters;
+    const matchesScopedPerson = createPersonWorkMatcher(scopedQuery);
     const works = [], positions = [];
     let cursor = offset, total = 0;
     // Fetch enough source rows to fill the visible page without walking the entire library.
@@ -388,7 +376,7 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
         const position = cursor++;
         if (work.videoCount > 0 && !hiddenBySubtitleFilters(work, filters)
           && !(excludingVr && isVrWork(work))
-          && personWorkMatches(work, scopedQuery)) {
+          && matchesScopedPerson(work)) {
           works.push(work);
           positions.push(position);
         }
@@ -418,7 +406,7 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
     const filter = onlyMarkedA ? "localOnly,localMarkedA" : "localOnly";
     const params = new URLSearchParams({ filter, sort: catalog.sort.value, excludeWestern: "1" });
     if (q) params.set("q", q);
-    return { endpoint: q ? "/api/fanhao/search" : "/api/works", params, key: JSON.stringify([q, filter]) };
+    return { endpoint: q ? "/api/fanhao/search" : "/api/works", params, key: JSON.stringify([q, filter, query]) };
   }
 
   function showPeopleCounts(scan, keepSelection = false) {
@@ -441,32 +429,55 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
     }
   }
 
+  function countPeopleWork(scan, workId, personId, facts) {
+    if (scan.entries.has(workId)) return;
+    const embeddedChinese = Boolean(facts & peopleCountEmbeddedChinese);
+    const subtitle = subtitleChanges.get(workId);
+    const hasChinese = embeddedChinese || (subtitle ? subtitle.hasChineseSidecar : Boolean(facts & peopleCountChineseSidecar));
+    const flags = (hasChinese ? chineseBit : 0) | ((facts & peopleCountVr) ? vrBit : 0)
+      | (reviewed.has(workId) ? reviewedBit : 0);
+    if (!scan.buckets.has(personId)) scan.buckets.set(personId, Array(8).fill(0));
+    scan.buckets.get(personId)[flags]++;
+    scan.entries.set(workId, { id: personId, flags, embeddedChinese });
+  }
+
   async function readPeopleCounts(scan, source, query) {
     const params = new URLSearchParams(source.params);
     const { signal } = scan.controller;
-    params.set("limit", "1000");
+    const matchesPerson = createPersonWorkMatcher(query);
+    params.set("projection", "people-counts");
+    if (query) params.set("personQuery", query);
+    params.set("limit", "4096");
     try {
-      let offset = 0, total;
-      do {
+      let offset = 0;
+      while (offset !== null) {
         signal.throwIfAborted();
         params.set("offset", String(offset));
         const data = await readCatalog(`${source.endpoint}?${params}`, signal);
         if (scan !== peopleScan || signal.aborted) return;
+        if (Array.isArray(data.rows)) {
+          const next = data.nextOffset;
+          if (next !== null && (!Number.isSafeInteger(next) || next <= offset)) throw new Error("无效的人物统计分页。");
+          for (const [workId, personId, facts] of data.rows) countPeopleWork(scan, workId, personId, facts);
+          offset = next;
+          continue;
+        }
+        // Older servers ignore projection and return the usual works page.
+        params.delete("projection");
+        params.delete("personQuery");
+        params.set("limit", "1000");
         const works = data.works || [];
         for (const work of works) {
-          const workId = String(work.id);
-          if (scan.entries.has(workId) || !(work.videoCount > 0)) continue;
-          const id = personWorkMatches(work, query) ? String(work.personId || "") : "";
-          const flags = (hasChineseSubtitles(work) ? chineseBit : 0) | (isVrWork(work) ? vrBit : 0)
-            | (reviewed.has(workId) ? reviewedBit : 0);
-          if (!scan.buckets.has(id)) scan.buckets.set(id, Array(8).fill(0));
-          scan.buckets.get(id)[flags]++;
-          scan.entries.set(workId, { id, flags, embeddedChinese: Boolean(work.traits?.flags?.embeddedChinese) });
+          if (!(work.videoCount > 0)) continue;
+          const personId = matchesPerson(work) ? String(work.personId || "") : "";
+          const facts = (work.traits?.flags?.embeddedChinese ? peopleCountEmbeddedChinese : 0)
+            | (work.traits?.flags?.hasChineseSidecar ? peopleCountChineseSidecar : 0)
+            | (isVrWork(work) ? peopleCountVr : 0);
+          countPeopleWork(scan, String(work.id), personId, facts);
         }
-        if (!works.length) break;
         offset += works.length;
-        total = Number(data.total) || 0;
-      } while (offset < total);
+        if (!works.length || offset >= (Number(data.total) || 0)) break;
+      }
       scan.ready = true;
       showPeopleCounts(scan, scan.keepSelection);
     } catch {
@@ -780,7 +791,14 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
     isReviewed(workId) { return reviewed.has(String(workId || "")); },
     setReviewed,
     setSelectedWork(id) {
+      const previous = selectedWorkId;
       selectedWorkId = String(id || "");
+      if (catalog) {
+        if (previous === selectedWorkId) return;
+        feed?.cards.get(previous)?.card.setAttribute("aria-pressed", "false");
+        feed?.cards.get(selectedWorkId)?.card.setAttribute("aria-pressed", "true");
+        return;
+      }
       for (const card of results.querySelectorAll("[data-work-id]")) {
         card.setAttribute("aria-pressed", String(card.dataset.workId === selectedWorkId));
       }

@@ -21,6 +21,8 @@ export function createStudioPage(deps) {
   const studioPrefetches = createPrefetchCache({ limit: STUDIO_PREFETCH_LIMIT, ttlMs: STUDIO_PREFETCH_TTL_MS });
   let studioIndexRenderTimer = null;
   let studioIndexRenderSeq = 0;
+  let renderedStudios = null;
+  let studioNameCollator = null;
   let studioIndexQuery = "";
   let studioIndexSort = "count";
   let studioIndexSummary = null;
@@ -313,16 +315,14 @@ export function createStudioPage(deps) {
   }
 
   function renderIndexMatches() {
-    cancelIndexRendering();
-    const focusId = els.workGrid.contains(document.activeElement) ? document.activeElement?.dataset.studioId : null;
-    els.workGrid.innerHTML = "";
     const query = studioIndexQuery.trim().toLocaleLowerCase();
     const searched = studioIndexSearch?.data;
     const studios = searched ? [...(searched.makers || [])]
       : state.studios.filter((studio) => String(studio.name || "").toLocaleLowerCase().includes(query));
+    const compareName = (studioNameCollator ??= new Intl.Collator("zh-Hans", { numeric: true, sensitivity: "base" })).compare;
     studios.sort((a, b) => {
-      const name = String(a.name || "").localeCompare(String(b.name || ""), "zh-Hans", { numeric: true, sensitivity: "base" });
-      return studioIndexSort === "name" ? name : localStudioCount(b) - localStudioCount(a) || name;
+      const count = studioIndexSort === "name" ? 0 : localStudioCount(b) - localStudioCount(a);
+      return count || compareName(String(a.name || ""), String(b.name || ""));
     });
     const total = searched ? searched.total ?? studios.length : studioIndexTotal;
     if (studioIndexSummary) {
@@ -342,10 +342,22 @@ export function createStudioPage(deps) {
         studioIndexSummary.append(" ", retry);
       }
     }
+    // The server may confirm exactly the cards already being shown from the loaded index.
+    if (renderedStudios?.length === studios.length && studios.every((studio, index) => {
+      const rendered = renderedStudios[index];
+      return studio.id === rendered.id && studio.name === rendered.name && studio.logoUrl === rendered.logoUrl
+        && localStudioCount(studio) === localStudioCount(rendered);
+    })) return;
+
+    const focusId = els.workGrid.contains(document.activeElement) ? document.activeElement?.dataset.studioId : null;
+    cancelIndexRendering();
+    els.workGrid.innerHTML = "";
     if (!query && !state.studios.length) {
       appendEmpty("还没有片商数据。");
-    } else if (studios.length) appendIndexBatch(studios, 0, studioIndexRenderSeq);
-    else if (searched) appendEmpty("没有匹配的片商，试试其他名称。");
+    } else if (studios.length) {
+      renderedStudios = studios;
+      appendIndexBatch(studios, 0, studioIndexRenderSeq);
+    } else if (searched) appendEmpty("没有匹配的片商，试试其他名称。");
     if (focusId) {
       const card = els.workGrid.querySelector(`.studio-card[data-studio-id="${CSS.escape(focusId)}"]`);
       (card || els.statsRow.querySelector(".studio-index-search input"))?.focus({ preventScroll: true });
@@ -368,6 +380,7 @@ export function createStudioPage(deps) {
 
   function cancelIndexRendering() {
     studioIndexRenderSeq += 1;
+    renderedStudios = null;
     if (studioIndexRenderTimer) globalThis.clearTimeout(studioIndexRenderTimer);
     studioIndexRenderTimer = null;
   }

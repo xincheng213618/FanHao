@@ -7,6 +7,7 @@ import { createImageGalleryDbService } from "../src/modules/content-index/server
 import { createImageLibraryService } from "../src/modules/content-index/server/image-library-service.js";
 import { createPhotoLibraryStore } from "../src/modules/content-index/server/photo-library-store.js";
 import { archiveDiskSignature } from "../src/platform/server/archive-image-service.js";
+import { safeChildPath } from "../src/platform/server/request-io.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -168,19 +169,31 @@ function walkMatchingFiles(rootPath, predicate, label) {
   const results = [];
   const root = path.resolve(rootPath);
   if (!fs.statSync(root).isDirectory()) throw new Error(`扫描目录不可用 ${root}`);
-  const stack = [root];
+  const changedDirectory = (directory) => new Error(`扫描期间${label === "photo" ? "图库" : "影视"}子目录已变化 ${directory}`);
+  const stack = [{ directory: root, identity: null }];
   let visitedDirs = 0;
   while (stack.length) {
-    const current = stack.pop();
+    const { directory: current, identity } = stack.pop();
     visitedDirs += 1;
     const entries = fs.readdirSync(current, { withFileTypes: true });
+    if (identity) {
+      // A disconnected/replaced child can still enumerate as a valid, empty
+      // directory. Check the entry we scheduled before using its contents.
+      const stat = fs.lstatSync(current, { bigint: true });
+      if (!stat.isDirectory() || stat.dev !== identity.dev || stat.ino !== identity.ino || stat.birthtimeNs !== identity.birthtimeNs) {
+        throw changedDirectory(current);
+      }
+    }
 
     for (const entry of entries) {
       if (isExcludedDirName(entry.name)) continue;
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
-        if (fs.lstatSync(fullPath).isSymbolicLink()) continue;
-        stack.push(fullPath);
+        const stat = fs.lstatSync(fullPath, { bigint: true });
+        if (stat.isSymbolicLink()) continue;
+        if (!stat.isDirectory()) throw changedDirectory(fullPath);
+        const { dev, ino, birthtimeNs } = stat;
+        stack.push({ directory: fullPath, identity: { dev, ino, birthtimeNs } });
         continue;
       }
       if (entry.isFile() && predicate(entry.name)) results.push(fullPath);
@@ -284,7 +297,7 @@ function publicGalleryMediaFile(filePath, rootPath, source) {
 function scanPhotoSetLibrary(photoRoots, previousRoots, checkedRoots) {
   const roots = [];
   const available = new Set(previousRoots.filter(root => root?.exists && typeof root.root === "string")
-    .map(root => scanRootKey(root.root)));
+    .map(root => scanPathKey(root.root)));
   let indexed = null;
   const albums = [];
   const seen = new Set();
@@ -305,10 +318,10 @@ function scanPhotoSetLibrary(photoRoots, previousRoots, checkedRoots) {
     const identity = readScanRoot(rootPath);
     roots.push({ root: rootPath, label, exists: Boolean(identity) });
     if (!identity) {
-      const key = scanRootKey(rootPath);
+      const key = scanPathKey(rootPath);
       if (available.has(key)) throw new Error(`原图库目录暂不可用 ${rootPath}`);
       indexed ??= new Set(libraryStore.indexedPhotoRoots().filter(root => typeof root.root === "string")
-        .map(root => scanRootKey(root.root)));
+        .map(root => scanPathKey(root.root)));
       if (indexed.has(key)) throw new Error(`原图库目录暂不可用 ${rootPath}`);
       console.log(`[photo] missing ${rootPath}`);
       emitProgress({
@@ -359,21 +372,20 @@ function readScanRoot(root) {
   }
 }
 
-function scanRootKey(root) {
-  return path.resolve(root).toLowerCase();
+function scanPathKey(file) {
+  return path.resolve(file).toLowerCase();
 }
 
 function mediaRootKey(kind, root) {
-  return JSON.stringify([kind, scanRootKey(root)]);
+  return JSON.stringify([kind, scanPathKey(root)]);
 }
 
-function scanGalleryMediaLibrary(sources, previousRoots, checkedRoots) {
+function scanGalleryMediaLibrary(sources, previousRoots, checkedRoots, seen = new Set()) {
   const available = new Set(previousRoots.filter(root => root?.exists && typeof root.root === "string")
     .map(root => mediaRootKey(root.kind, root.root)));
   let indexed = null;
   const roots = [];
   const items = [];
-  const seen = new Set();
   for (const source of sources) {
     for (const rootPath of source.roots) {
       const identity = readScanRoot(rootPath);
@@ -394,7 +406,7 @@ function scanGalleryMediaLibrary(sources, previousRoots, checkedRoots) {
       const files = walkMatchingFiles(rootPath, isVideo, source.kind);
       console.log(`[${source.kind}] ${rootPath}: ${files.length.toLocaleString()} videos`);
       for (const filePath of files) {
-        const key = path.resolve(filePath).toLowerCase();
+        const key = scanPathKey(filePath);
         if (seen.has(key)) continue;
         seen.add(key);
         items.push(publicGalleryMediaFile(filePath, rootPath, source));
@@ -420,19 +432,25 @@ function compareGalleryMediaItems(a, b) {
 }
 
 function scanScopedMediaLibrary(sources, kind, previous, checkedRoots) {
-  const selectedSources = kind ? sources.filter((source) => source.kind === kind) : sources;
-  const scanned = scanGalleryMediaLibrary(selectedSources, previous.mediaRoots, checkedRoots);
-  if (!kind) return scanned;
+  if (!kind) return scanGalleryMediaLibrary(sources, previous.mediaRoots, checkedRoots);
+  const configured = new Set(sources.flatMap(source => source.roots.map(root => mediaRootKey(source.kind, root))));
+  const retained = previous.mediaItems.filter(item => item.mediaKind !== kind
+    && (typeof item.sourceRoot !== "string" || configured.has(mediaRootKey(item.mediaKind, item.sourceRoot))));
+  const ownedPaths = new Set();
+  // A single-kind scan retains published owners from the other kinds. A full
+  // scan can reassign an overlap in configured source order.
+  for (const { sourceRoot, relativePath } of retained) {
+    if (typeof sourceRoot !== "string" || typeof relativePath !== "string" || !relativePath) continue;
+    const file = safeChildPath(sourceRoot, relativePath);
+    if (file) ownedPaths.add(scanPathKey(file));
+  }
+  const selectedSources = sources.filter((source) => source.kind === kind);
+  const scanned = scanGalleryMediaLibrary(selectedSources, previous.mediaRoots, checkedRoots, ownedPaths);
   const roots = new Map([...previous.mediaRoots.filter(root => root?.kind !== kind && typeof root?.root === "string"), ...scanned.mediaRoots]
     .map(root => [mediaRootKey(root.kind, root.root), root]));
-  const configured = new Set(sources.flatMap(source => source.roots.map(root => mediaRootKey(source.kind, root))));
   return {
     mediaRoots: sources.flatMap(source => source.roots.map(root => roots.get(mediaRootKey(source.kind, root)))).filter(Boolean),
-    mediaItems: [
-      ...previous.mediaItems.filter(item => item.mediaKind !== kind
-        && (typeof item.sourceRoot !== "string" || configured.has(mediaRootKey(item.mediaKind, item.sourceRoot)))),
-      ...scanned.mediaItems
-    ].sort(compareGalleryMediaItems)
+    mediaItems: [...retained, ...scanned.mediaItems].sort(compareGalleryMediaItems)
   };
 }
 

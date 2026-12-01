@@ -1,4 +1,4 @@
-"""Read one work through the same 115Chrome-backed JavDB client as metadata backfill."""
+"""Read intake metadata through the same JavDB client as metadata backfill."""
 
 import argparse
 from copy import copy
@@ -9,7 +9,7 @@ from time import sleep
 
 from selenium.common.exceptions import SessionNotCreatedException
 
-from backfill_javdb_metadata import AccessBlockedError, JavDbClient, configure_stdout, load_scraper_config, parse_args, parse_detail_page
+from backfill_javdb_metadata import AccessBlockedError, JavDbClient, configure_stdout, load_scraper_config, parse_args, parse_detail_page, pause
 
 
 def read_metadata(client, code, detail_url):
@@ -38,48 +38,68 @@ def read_metadata(client, code, detail_url):
     }
 
 
-def lookup_in_profile(args, detail_url):
+def lookup_in_profile(args, codes, detail_url, emit, retry_login=False):
     client = JavDbClient(args)
     try:
-        return read_metadata(client, args.code[0], detail_url)
-    except AccessBlockedError as error:
-        reason = str(error)
-        return {"accessBlocked": "login" if "登录" in reason or "登入" in reason else "blocked"}
+        while codes:
+            code = codes[0]
+            try:
+                result = read_metadata(client, code, detail_url)
+            except AccessBlockedError as error:
+                reason = str(error)
+                result = {"accessBlocked": "login" if "登录" in reason or "登入" in reason else "blocked"}
+            blocked = result and result.get("accessBlocked")
+            if retry_login and blocked == "login":
+                return
+            emit(codes.pop(0), result)
+            if blocked:
+                for code in codes:
+                    emit(code, result)
+                codes.clear()
+            if codes:
+                pause(args)
     finally:
         client.close()
 
 
-def lookup_metadata(args, detail_url):
+def lookup_metadata(args, detail_url, emit):
+    codes = list(dict.fromkeys(args.code))
     # The dedicated Chrome profile can reuse its own login while 115Chrome locks its database.
     if (args.profile_dir / "Local State").is_file() and args.profile_dir.resolve() != args.cookie_profile_dir.resolve():
         shared = copy(args)
         shared.cookie_profile_dir = None
         try:
-            result = lookup_in_profile(shared, detail_url)
+            lookup_in_profile(shared, codes, detail_url, emit, retry_login=True)
         except SessionNotCreatedException:
             pass  # Another JavDB tool may already be using the shared profile.
-        else:
-            if result is None or result.get("accessBlocked") != "login":
-                return result
+        if not codes:
+            return
 
     with TemporaryDirectory(prefix="fanhao-intake-") as profile:
         temporary = copy(args)
         temporary.profile_dir = Path(profile)
-        return lookup_in_profile(temporary, detail_url)
+        lookup_in_profile(temporary, codes, detail_url, emit)
 
 
 def main():
     configure_stdout()
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--detail-url", default="")
+    parser.add_argument("--batch", action="store_true")
     options, remaining = parser.parse_known_args()
     args = parse_args(remaining)
-    if len(args.code) != 1 or not args.cookie_profile_dir:
-        raise SystemExit("Expected one code and the 115Chrome profile")
+    if not args.cookie_profile_dir or not (1 <= len(args.code) <= 120) or (
+        options.batch and options.detail_url or not options.batch and len(args.code) != 1
+    ):
+        raise SystemExit("Expected codes and the 115Chrome profile")
     args.scraper_config_data = load_scraper_config(args.scraper_config)
     args.headless = True
-    result = lookup_metadata(args, options.detail_url)
-    print("FANHAO_INTAKE_METADATA=" + json.dumps(result, ensure_ascii=False), flush=True)
+
+    def emit(code, result):
+        payload = {"code": code, "result": result} if options.batch else result
+        print("FANHAO_INTAKE_METADATA=" + json.dumps(payload, ensure_ascii=False), flush=True)
+
+    lookup_metadata(args, options.detail_url, emit)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ try {
     encoding: "utf8"
   });
   assert.equal(compiled.status, 0, `native HTTP harness must compile:\n${compiled.stderr || compiled.stdout}`);
-  const executed = spawnSync(javaExecutable("java"), ["-cp", tempRoot, "local.fanhao.library.NativeShortVideoHttpHarness"], {
+  const executed = spawnSync(javaExecutable("java"), ["-cp", tempRoot, "local.fanhao.library.NativeShortVideoHttpHarness", ...process.argv.slice(2)], {
     cwd: root,
     encoding: "utf8"
   });

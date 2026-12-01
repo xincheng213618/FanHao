@@ -21,6 +21,9 @@ const summary = { indexedFiles: 200, candidateGroups: 21, candidateFiles: 130, p
 const jobs = new Map(), requests = [];
 let failList = false, failProbe = true, failResolve = true, failProgress = true, failFolder = true, failCleanup = true;
 let sequence = 0;
+let heldHashRead = null, heldCleanup = null;
+let heldGroupResponse = null;
+let catalogDrift = null;
 function jobFiles(group, status) { return group.files.map((file, at) => ({ id: file.id, status: at === 2 ? "size_distinct" : status, ...(status === "hashed" && at < 2 ? { sha256: hash } : {}) })); }
 function snapshot(record) {
   const original = sourceGroups.find((item) => item.id === record.groupId), group = { ...original, files: record.files || original.files }, job = record.job;
@@ -41,12 +44,23 @@ const server = createServer(async (req, res) => {
     let payload = {}, status = 200;
     if (url.pathname === "/api/fanhao/duplicates") {
       const query = (url.searchParams.get("q") || "").toLowerCase(), offset = Number(url.searchParams.get("offset")) || 0, limit = Number(url.searchParams.get("limit")) || 20;
-      const selected = sourceGroups.filter((group) => `${group.code} ${group.title} ${group.files.map((file) => file.path).join(" ")}`.toLowerCase().includes(query));
-      payload = failList ? { error: "候选索引读取测试失败" } : { summary, total: selected.length, offset, hasMore: offset + limit < selected.length, groups: selected.slice(offset, offset + limit) }; status = failList ? 503 : 200;
+      const drift = query === "index-drift" ? catalogDrift : null;
+      const newer = drift && (drift.settled || offset > 0);
+      const selected = drift ? newer ? drift.current : drift.before : sourceGroups.filter((group) =>
+        `${group.code} ${group.title} ${group.files.map((file) => file.path).join(" ")}`.toLowerCase().includes(query));
+      payload = failList ? { error: "候选索引读取测试失败" } : { summary, total: selected.length, offset, hasMore: offset + limit < selected.length,
+        groups: selected.slice(offset, offset + limit), ...(drift?.versioned ? { catalogRevision: newer ? "current-fixture-index" : "older-fixture-index" } : {}) };
+      status = failList ? 503 : 200;
     } else if (url.pathname === "/api/open-folder") {
       if (failFolder) { failFolder = false; status = 400; payload = { error: "测试文件夹暂不可用" }; }
       else payload = { ok: true };
     } else if (url.pathname.endsWith("/cleanup")) {
+      if (heldCleanup) {
+        const gate = heldCleanup;
+        heldCleanup = null;
+        gate.arrived.resolve();
+        await gate.release.promise;
+      }
       if (failCleanup) { failCleanup = false; status = 503; payload = { error: "索引清理测试失败" }; }
       else payload = { removedFileIds: [], removedLocalWorkIds: [], warnings: [], uncertainFiles: 0 };
     } else if (url.pathname.endsWith("/recheck")) {
@@ -68,7 +82,23 @@ const server = createServer(async (req, res) => {
       if (!record) { status = 404; payload = { error: "校验任务已失效" }; }
       else if (url.pathname.endsWith("/cancel")) { record.job.cancelRequested = true; payload = { job: { ...record.job } }; }
       else if (record.groupId === "g4" && failProgress) { failProgress = false; status = 503; payload = { error: "测试进度暂不可读" }; }
-      else { record.reads++; record.job = snapshot(record); payload = { job: record.job }; }
+      else {
+        record.reads++;
+        record.job = snapshot(record);
+        payload = { job: record.job };
+        if (heldHashRead?.groupId === record.groupId) {
+          const gate = heldHashRead;
+          heldHashRead = null;
+          gate.arrived.resolve();
+          await gate.release.promise;
+        }
+      }
+    }
+    if (heldGroupResponse?.pathname === url.pathname && heldGroupResponse.groupId === body?.groupId) {
+      const gate = heldGroupResponse;
+      heldGroupResponse = null;
+      gate.arrived.resolve();
+      await gate.release.promise;
     }
     res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(payload)); return;
   }
@@ -104,7 +134,73 @@ try {
   }
   async function search(code, id) { await page.getByRole("searchbox", { name: "搜索候选" }).fill(code); await page.getByRole("button", { name: "搜索", exact: true }).click(); await group(id).waitFor(); }
   async function start(id) { await group(id).getByRole("button", { name: "校验文件内容", exact: true }).click(); await group(id).getByRole("progressbar", { name: "文件内容校验进度" }).waitFor(); }
+  const refreshGroup = async id => {
+    await page.getByRole("button", { name: "重新读取索引", exact: true }).click();
+    await group(id).waitFor();
+  };
+  const assertStaleCheck = async id => {
+    const row = group(id);
+    await row.getByText("文件索引已更新，请重新校验文件内容。", { exact: true }).waitFor();
+    assert.equal(await row.locator(".verified, .file-hash-state details").count(), 0, "old hashes must not appear on changed files");
+  };
   const pollCount = (id) => requests.filter(({ url, method }) => method === "GET" && url.pathname === `/api/fanhao/duplicates/checks/${id}`).length;
+
+  const beforeDrift = [...sourceGroups, ...Array.from({ length: 40 }, (_, index) => ({ ...sourceGroups[0], id: `drift-${index}` }))];
+  const replacement = { ...sourceGroups[0], id: "changed-fixture-index", code: "INDEX-NEW", totalBytes: sourceGroups[20].totalBytes + size };
+  for (const { name, current, firstId, versioned = false, sameQueryRetry = false } of [
+    { name: "same-count revision change", current: [...beforeDrift.slice(1), replacement], firstId: replacement.id, versioned: true },
+    { name: "legacy total change", current: beforeDrift.slice(1), firstId: "g20", sameQueryRetry: true },
+    { name: "legacy offset overlap", current: [replacement, ...beforeDrift.slice(0, -1)], firstId: replacement.id }
+  ]) {
+    catalogDrift = { before: beforeDrift, current, versioned, settled: false };
+    const isDriftRead = url => url.pathname === "/api/fanhao/duplicates" && url.searchParams.get("q") === "INDEX-DRIFT";
+    const laterPage = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return isDriftRead(url) && url.searchParams.get("offset") === "50";
+    });
+    await page.goto(`${address}?q=INDEX-DRIFT`);
+    await (await laterPage).finished();
+    await page.waitForFunction(() => !document.querySelector("#search").disabled);
+    assert.equal(await page.locator("#status").textContent(), "候选索引已变化，请重新读取候选。",
+      `${name} must refuse a mixed catalog`);
+    assert.equal(await page.locator(".duplicate-group").count(), 0);
+    assert.equal(await page.getByRole("button", { name: "导出审阅清单", exact: true }).isDisabled(), true);
+    const retryReads = requests.length;
+    catalogDrift.settled = true;
+    await page.getByRole("button", { name: "重新读取候选", exact: true }).click();
+    await group(firstId).waitFor();
+    assert.match(await page.locator("#resultCount").textContent(), new RegExp(`共 ${current.length} 组`));
+    assert.deepEqual(requests.slice(retryReads).filter(({ url }) => isDriftRead(url))
+      .map(({ url }) => [url.searchParams.get("offset"), url.searchParams.get("refresh")]), [["0", "1"], ["50", null]]);
+    if (versioned) {
+      const previous = page.getByRole("button", { name: "上一页", exact: true });
+      await page.getByRole("button", { name: "下一页", exact: true }).click();
+      const label = page.locator("#pageLabel");
+      assert.match(await label.textContent(), /第 2 \/ 4 页/);
+      catalogDrift.settled = false;
+      await page.getByRole("button", { name: "重新读取索引", exact: true }).click();
+      await page.locator("#status.error").waitFor();
+      assert.equal(await previous.isDisabled(), true, "rejected refresh must not expose the pre-refresh browse snapshot");
+      assert.equal(await page.getByRole("button", { name: "逐组审阅", exact: true }).isDisabled(), true);
+      catalogDrift.settled = true;
+      await page.getByRole("button", { name: "重新读取候选", exact: true }).click();
+      await page.waitForFunction(() => document.querySelector("#pageLabel").textContent.includes("第 2 / 4 页"));
+    }
+    if (sameQueryRetry) {
+      catalogDrift.settled = false;
+      await page.getByRole("button", { name: "重新读取索引", exact: true }).click();
+      await page.locator("#status.error").waitFor();
+      catalogDrift.settled = true;
+      const sameQueryReads = requests.length;
+      await page.getByRole("button", { name: "搜索", exact: true }).click();
+      await group(firstId).waitFor();
+      assert.deepEqual(requests.slice(sameQueryReads).filter(({ url }) => isDriftRead(url))
+        .map(({ url }) => url.searchParams.get("offset")), ["0", "50"], "resubmission must not restore the cache from before the failed refresh");
+    }
+    catalogDrift = null;
+  }
+  console.log("PASS duplicate metadata pagination rejects same-count index changes and legacy count or overlap drift before retrying a complete catalog");
+
   await page.goto(`http://127.0.0.1:${server.address().port}/blank`);
   await page.evaluate(file => {
     localStorage.setItem("fanhao.duplicates.references.v1", JSON.stringify({ g6: "6-b" }));
@@ -163,11 +259,101 @@ try {
   assert.equal(verifiedReport.split("\r\n").length, 72);
   assert.doesNotMatch(verifiedReport, /完整路径|NeutralFixture/);
   sourceGroups[20].files[1].modifiedAt = "2026-10-25T01:00:00Z";
-  await page.getByRole("button", { name: "重新读取索引", exact: true }).click();
-  await group("g20").waitFor();
+  await refreshGroup("g20");
+  await assertStaleCheck("g20");
   await openExport();
   assert.doesNotMatch(await exportCsv(), /本次校验内容一致/);
+  await group("g20").getByRole("button", { name: "重新校验文件内容", exact: true }).click();
+  await group("g20").locator(".group-code-row .verified").waitFor();
+  await page.reload();
+  await group("g20").locator(".group-code-row .verified").waitFor();
+  await group("g20").getByRole("button", { name: "展开其余 64 份", exact: true }).click();
+  assert.equal(await group("g20").locator(".file-badges .verified").count(), 2, "unchanged reload restores the new check's evidence");
+  await openExport();
+  assert.equal((await exportCsv()).split("本次校验内容一致 #1").length - 1, 2);
+
+  const unavailableFile = sourceGroups[20].files[1];
+  unavailableFile.availabilityStatus = "unknown";
+  unavailableFile.availabilityError = "Synthetic unavailable file";
+  await refreshGroup("g20");
+  await group("g20").getByText("Synthetic unavailable file", { exact: true }).waitFor();
+  assert.equal(await group("g20").locator(".verified").count(), 0, "unavailable files cannot form a verified match");
+  assert.equal(await group("g20").locator('[data-file-id="20-1"] .file-hash-state details').count(), 0);
+  await openExport();
+  assert.doesNotMatch(await exportCsv(), /本次校验内容一致/);
+  delete unavailableFile.availabilityStatus;
+  delete unavailableFile.availabilityError;
+  await refreshGroup("g20");
+  await group("g20").locator(".group-code-row .verified").waitFor();
+
+  const legacyJob = await page.evaluate(() => {
+    const key = "fanhao.duplicates.jobs.v1";
+    const saved = JSON.parse(sessionStorage.getItem(key));
+    saved.g20 = saved.g20.id;
+    sessionStorage.setItem(key, JSON.stringify(saved));
+    return saved.g20;
+  });
+  const legacyPolls = pollCount(legacyJob);
+  await page.reload();
+  await group("g20").getByText("校验记录缺少文件版本信息，请重新校验文件内容。", { exact: true }).waitFor();
+  assert.equal(pollCount(legacyJob), legacyPolls + 1, "legacy job IDs may still restore status");
+  assert.equal(await group("g20").locator(".verified, .file-hash-state details").count(), 0);
+  await openExport();
+  assert.doesNotMatch(await exportCsv(), /本次校验内容一致/, "current catalog metadata cannot validate a legacy job ID");
   await group("g20").locator('[data-file-id="20-0"]').getByRole("button", { name: "取消保留", exact: true }).click();
+
+  await search("TEST-015", "g14");
+  const gate = { groupId: "g14", arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  heldHashRead = gate;
+  try {
+    await start("g14");
+    await gate.arrived.promise;
+    sourceGroups[14].files[1].modifiedAt = "2026-10-25T01:00:00Z";
+    await refreshGroup("g14");
+    await assertStaleCheck("g14");
+    await group("g14").getByRole("button", { name: "取消校验", exact: true }).waitFor();
+  } finally { gate.release.resolve(); }
+  await group("g14").getByRole("button", { name: "重新校验文件内容", exact: true }).waitFor();
+  await assertStaleCheck("g14");
+  await group("g14").locator('[data-file-id="14-a"]').getByRole("button", { name: "保留", exact: true }).click();
+  await openExport();
+  assert.doesNotMatch(await exportCsv(), /本次校验内容一致/, "completion after refresh cannot rebind an old job to the new files");
+  await page.reload();
+  await assertStaleCheck("g14");
+  await group("g14").locator('[data-file-id="14-a"]').getByRole("button", { name: "取消保留", exact: true }).click();
+
+  for (const [index, operation, label] of [[12, "probe", "读取媒体参数"], [13, "recheck", "检查文件是否还在"]]) {
+    const fixture = sourceGroups[index];
+    await search(fixture.code, fixture.id);
+    if (operation === "probe") {
+      await start(fixture.id);
+      await group(fixture.id).locator(".group-code-row .verified").waitFor();
+    }
+    const gate = { pathname: `/api/fanhao/duplicates/${operation}`, groupId: fixture.id,
+      arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+    heldGroupResponse = gate;
+    const action = group(fixture.id).getByRole("button", { name: label, exact: true });
+    const warning = group(fixture.id).getByText("文件现在不可读", { exact: true });
+    const file = fixture.files[1];
+    try {
+      await action.click();
+      await gate.arrived.promise;
+      Object.assign(file, { availabilityStatus: "unknown", availabilityError: "文件现在不可读" });
+      await refreshGroup(fixture.id);
+      await warning.waitFor();
+      assert.equal(await group(fixture.id).locator(".verified").count(), 0);
+      gate.release.resolve();
+      await action.waitFor();
+      assert.equal(await warning.count(), 1, `a delayed ${operation} must not replace the current file availability`);
+      assert.equal(await group(fixture.id).locator(".file-card").count(), 3);
+      assert.equal(await group(fixture.id).locator(".verified").count(), 0, "an old group response must not revive hash evidence");
+    } finally {
+      gate.release.resolve();
+      delete file.availabilityStatus;
+      delete file.availabilityError;
+    }
+  }
+
   await search("TEST-001", "g0"); assert.equal(await page.locator(".duplicate-group").count(), 1);
   assert.equal(await group("g0").getByText("番号来自作品资料", { exact: true }).count(), 1, "metadata fallback codes remain visible for manual review");
   await group("g0").getByRole("button", { name: "加入重点对比", exact: true }).nth(0).click();
@@ -278,8 +464,38 @@ try {
   await page.getByRole("button", { name: "清理失效索引", exact: true }).click();
   await page.getByText("索引清理测试失败", { exact: true }).waitFor();
   await page.getByRole("button", { name: "清理失效索引", exact: true }).click();
-  await page.getByText("已清理 0 条失效文件索引、0 条目录索引。作品资料、收藏和观看记录保留。", { exact: true }).waitFor();
+  await page.getByText("搜索「NO-MATCH」的候选中，已清理 0 条失效文件索引、0 条目录索引。作品资料、收藏和观看记录保留。", { exact: true }).waitFor();
   assert.equal(requests.filter(({ url }) => url.pathname.endsWith("/cleanup")).at(-1).body.q, "NO-MATCH", "cleanup follows the accepted search, even with an unsent draft");
+  const cleanup = page.getByRole("button", { name: "清理失效索引", exact: true });
+  const retryCandidates = page.getByRole("button", { name: "重新读取候选", exact: true });
+  await search("TEST-001", "g0");
+  failList = true;
+  await cleanup.click();
+  await retryCandidates.waitFor();
+  await cleanup.waitFor();
+  assert.equal(await page.locator("#status.error").textContent(), "候选索引读取测试失败",
+    "a cleanup receipt must not replace the independent candidate read failure");
+  await page.getByText(/已清理 0 条失效文件索引/).waitFor();
+  const cleanupCount = () => requests.filter(({ method, url }) => method === "POST" && url.pathname.endsWith("/cleanup")).length;
+  const beforeReadRetry = cleanupCount();
+  failList = false;
+  await retryCandidates.click();
+  await group("g0").waitFor();
+  assert.equal(cleanupCount(), beforeReadRetry, "retrying the candidate list must not repeat the completed cleanup");
+
+  const pendingCleanup = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  heldCleanup = pendingCleanup;
+  try {
+    await cleanup.click();
+    await pendingCleanup.arrived.promise;
+    await search("TEST-002", "g1");
+    const latestGroup = await group("g1").elementHandle();
+    pendingCleanup.release.resolve();
+    await cleanup.waitFor();
+    assert.equal(await latestGroup.evaluate(node => node.isConnected), true, "a late cleanup must preserve the newer search results");
+    assert.match(await page.getByText(/已清理 0 条失效文件索引/).textContent(), /搜索「TEST-001」/);
+    assert.equal(new URL(page.url()).searchParams.get("q"), "TEST-002");
+  } finally { pendingCleanup.release.resolve(); }
   for (let index = 21; index <= 60; index++) {
     const extra = structuredClone(sourceGroups[0]); extra.id = `g${index}`; extra.code = `TEST-${String(index + 1).padStart(3, "0")}`;
     extra.files = extra.files.map((file, at) => ({ ...file, id: `${index}-${at}`, path: `X:\\NeutralBulk\\${extra.code}-${at}.mp4` })); sourceGroups.push(extra);
@@ -403,6 +619,7 @@ try {
   assert.ok(allReport.includes(`"'=1+2,""fixture""\nline.mp4"`), "formula prefixes and CSV punctuation must be escaped");
   assert.match(allReport, /完整路径/);
   assert.equal(requests.length, allBefore);
+
   assert.deepEqual(errors, []); assert.deepEqual(remoteImages, [], "technical comparison must not request covers or photos");
   assert(requests.filter(({ method }) => method === "POST").every(({ url }) => /\/(?:probe|resolve|check|cancel|recheck|cleanup|open-folder)$/.test(url.pathname)), "comparison does not expose media deletion mutations");
   console.log("Duplicates browser checks passed: search/pagination, single-group review, CSV export, keyboard, cross-page continuation, reload and return, two-file comparison, record-level ignore/restore, file keeps, folder choices, recheck, probe/preview/retry, full-SHA identity, cancellation, scoped layout, stopped polling and no image requests.");

@@ -825,7 +825,7 @@ export function createMangaPage(deps) {
       const libraryLink = header.querySelector(".manga-library-link");
       libraryLink.classList.toggle("active", !state.manga.query);
       libraryLink.href = nextHeader.querySelector(".manga-library-link").getAttribute("href");
-      header.querySelector(".manga-task-trigger").hidden = !canManageWebLibrary(true);
+      header.querySelector(".manga-task-trigger").hidden = !canManageWebLibrary();
       retained.set(nextHeader, header);
     }
     const add = current.querySelector(".manga-add-panel"), nextAdd = next.querySelector(".manga-add-panel");
@@ -853,7 +853,7 @@ export function createMangaPage(deps) {
     }
     const searching = next.classList.contains("manga-search-page");
     current.classList.toggle("manga-search-page", searching);
-    controls.querySelector('[data-action="add"]').hidden = searching || !canManageWebLibrary(true);
+    controls.querySelector('[data-action="add"]').hidden = searching || !canManageWebLibrary();
     controls.querySelector('[data-action="clear-search"]').hidden = !searching;
     controls.querySelector("select").value = state.manga.sort;
     syncLibraryFilters(controls, comics.length);
@@ -897,7 +897,7 @@ export function createMangaPage(deps) {
       <label class="manga-search"><span>搜索</span><input type="search" value="${escapeAttr(state.manga.query)}" placeholder="书名、作者、标签" autocomplete="off"></label>
       <label class="manga-sort"><span>排序</span><select><option value="updated">最近更新</option><option value="title">书名</option><option value="chapters">章节最多</option></select></label>
       <button type="submit">查找漫画</button>
-      <button class="manga-add-toggle" type="button" data-action="add" ${searching || !canManageWebLibrary(true) ? "hidden" : ""}>添加漫画</button>
+      <button class="manga-add-toggle" type="button" data-action="add" ${searching || !canManageWebLibrary() ? "hidden" : ""}>添加漫画</button>
       <button class="manga-search-back" type="button" data-action="clear-search" ${searching ? "" : "hidden"}>返回书库</button>
       <div class="manga-shelf-filters" role="group" aria-label="书库筛选">
         <button type="button" data-action="filter-favorites" aria-pressed="false">仅收藏</button>
@@ -974,7 +974,7 @@ export function createMangaPage(deps) {
       page.append(heading);
     }
 
-    if (canManageWebLibrary(true) && (state.manga.addOpen || state.manga.addJob)) {
+    if (canManageWebLibrary() && (state.manga.addOpen || state.manga.addJob)) {
       const addPanel = document.createElement("form");
       addPanel.className = "manga-add-panel";
       const addRunning = isUpdateRunning(state.manga.addJob);
@@ -1125,7 +1125,7 @@ export function createMangaPage(deps) {
   }
 
   function renderDetailHero(comic) {
-    const canManage = canManageWebLibrary(true);
+    const canManage = canManageWebLibrary();
     const update = comicUpdate(comic.id);
     const updateRunning = isUpdateRunning(update);
     const deleting = state.manga.deletingComicId === comic.id;
@@ -1212,35 +1212,37 @@ export function createMangaPage(deps) {
     list.className = "manga-chapter-list";
     catalog.append(empty, list);
     page.append(header, form, renderDetailHero(comic), catalog);
-    const view = { page, catalog, count, previous, next, empty, list, match: null, rows: new Map(), comicId: comic.id,
+    const view = { page, catalog, count, previous, next, empty, list, catalogRows: [], matches: [], matchIndex: -1, rows: new Map(), comicId: comic.id,
       generation: readerGeneration, query: "", composing: false, candidateSubmit: false, observer: null };
     detailView = view;
     const commit = () => {
       if (!currentDetailView(view) || view.composing) return;
       const query = normalizeChapterQuery(input.value);
       if (query === view.query) return;
+      // A longer substring containing the old query can only match its rows.
+      const candidates = query.includes(view.query) ? view.matches : view.catalogRows;
+      view.matches[view.matchIndex]?.row.classList.remove("is-search-match");
+      view.matchIndex = -1;
       view.query = query;
-      view.match?.classList.remove("is-search-match");
-      view.match = null;
-      filterChapterCatalog(view);
+      filterChapterCatalog(view, candidates);
     };
     const focusFirst = () => {
       if (!currentDetailView(view) || view.composing) return;
-      const first = [...list.children].find(row => !row.hidden && !row.querySelector("button").disabled)?.querySelector("button");
+      const first = view.matches.find(({ button }) => !button.disabled)?.button;
       if (!first) return;
       first.focus({ preventScroll: true });
       first.scrollIntoView({ block: "center", behavior: "instant" });
     };
     const moveMatch = (direction) => {
       if (!currentDetailView(view) || !view.query || view.composing) return;
-      const matches = [...list.children].filter(row => !row.hidden);
+      const { matches } = view;
       if (!matches.length) return;
-      let index = matches.indexOf(view.match);
-      if (index < 0 && direction < 0) index = 0;
-      view.match?.classList.remove("is-search-match");
-      view.match = matches[(index + direction + matches.length) % matches.length];
-      view.match.classList.add("is-search-match");
-      view.match.scrollIntoView({ block: "center", behavior: "instant" });
+      const index = view.matchIndex < 0 && direction < 0 ? 0 : view.matchIndex;
+      matches[view.matchIndex]?.row.classList.remove("is-search-match");
+      view.matchIndex = (index + direction + matches.length) % matches.length;
+      const { row } = matches[view.matchIndex];
+      row.classList.add("is-search-match");
+      row.scrollIntoView({ block: "center", behavior: "instant" });
     };
     previous.addEventListener("click", () => moveMatch(-1));
     next.addEventListener("click", () => moveMatch(1));
@@ -1323,7 +1325,7 @@ export function createMangaPage(deps) {
       ? Number(directoryReturn.chapterIndex) : null;
     // Update polling changes the job status while the chapter array remains authoritative.
     if (view.catalogChapters === chapters && view.catalogCurrentChapter === currentChapter) return;
-    const wanted = [];
+    const catalogRows = [];
     for (const chapter of chapters || []) {
       const key = String(Number(chapter.index));
       let record = view.rows.get(key);
@@ -1342,45 +1344,64 @@ export function createMangaPage(deps) {
           if (chapterAvailable(current)) void openChapter(current.index);
         });
       }
-      record.searchText = normalizeChapterQuery(`${chapter.index} ${chapter.title || ""}`);
-      const available = chapterAvailable(chapter);
       const { row, button } = record;
+      catalogRows.push(record);
+      const index = String(chapter.index), chapterTitle = chapter.title || "";
+      const available = chapterAvailable(chapter), active = Number(chapter.index) === currentChapter;
+      const imageCount = available ? chapter.imageCount : null;
+      const failed = !available && chapter.status === "failed";
+      const previous = record.display;
+      const sameLabel = previous?.index === index && previous.title === chapterTitle;
+      if (sameLabel && previous.available === available && previous.active === active && previous.failed === failed
+        && previous.imageCount === imageCount) continue;
+      record.display = { index, title: chapterTitle, available, active, failed, imageCount };
+      if (!sameLabel) record.searchText = normalizeChapterQuery(`${index} ${chapterTitle}`);
+
+      const title = chapterTitle || `第 ${index} 话`;
       row.classList.toggle("is-pending", !available);
-      row.classList.toggle("is-current", Number(chapter.index) === currentChapter);
+      row.classList.toggle("is-current", active);
       button.disabled = !available;
-      if (Number(chapter.index) === currentChapter) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
-      const texts = [`第 ${String(chapter.index).padStart(3, "0")} 话`, chapter.title || `第 ${chapter.index} 话`, available ? `${formatNumber(chapter.imageCount)} 张` : chapter.status === "failed" ? "下载失败" : "待下载"];
+      if (active) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
+      const texts = [`第 ${index.padStart(3, "0")} 话`, title, available ? `${formatNumber(imageCount)} 张` : failed ? "下载失败" : "待下载"];
       texts.forEach((text, index) => { if (button.children[index].textContent !== text) button.children[index].textContent = text; });
       let download = row.lastElementChild;
       if (available) {
         if (download.tagName !== "A") { download = document.createElement("a"); row.lastElementChild !== button && row.lastElementChild.remove(); row.append(download); }
-        download.href = `/api/manga/${encodeURIComponent(comic.id)}/chapters/${encodeURIComponent(chapter.index)}/download`;
-        download.setAttribute("aria-label", `下载${chapter.title || `第 ${chapter.index} 话`}`);
+        download.href = `/api/manga/${encodeURIComponent(comic.id)}/chapters/${encodeURIComponent(index)}/download`;
+        download.setAttribute("aria-label", `下载${title}`);
         download.textContent = "下载";
       } else if (download.tagName !== "SPAN") {
         if (download !== button) download.remove();
         const pending = document.createElement("span"); pending.className = "manga-chapter-pending"; pending.textContent = "等待"; row.append(pending);
       }
-      wanted.push(row);
     }
-    const keep = new Set(wanted);
+    const wanted = catalogRows.map(({ row }) => row), keep = new Set(wanted);
     for (const [key, record] of view.rows) if (!keep.has(record.row)) view.rows.delete(key);
     reconcileChapterNodes(view.list, wanted);
+    // Repeated chapter indices can collapse into a single mounted row.
+    view.catalogRows = keep.size === wanted.length ? catalogRows
+      : Array.from(view.list.children, row => view.rows.get(String(Number(row.dataset.chapterIndex))));
     view.catalog.querySelector(".manga-section-head > span").textContent = `${formatNumber(wanted.length)} 话`;
-    filterChapterCatalog(view);
     view.catalogChapters = chapters;
     view.catalogCurrentChapter = currentChapter;
+    filterChapterCatalog(view);
   }
 
-  function filterChapterCatalog(view) {
-    let matches = 0, currentHidden = false;
-    for (const { row, searchText, button } of view.rows.values()) {
-      const visible = !view.query || searchText.includes(view.query);
+  function filterChapterCatalog(view, candidates = view.catalogRows) {
+    const { query } = view;
+    const previousMatch = view.matches[view.matchIndex];
+    const matches = query ? [] : view.catalogRows;
+    for (const record of candidates) {
+      const { row, searchText } = record;
+      const visible = !query || searchText.includes(query);
       if (row.hidden !== !visible) row.hidden = !visible;
-      if (visible) matches++;
-      if (!visible && button.hasAttribute("aria-current")) currentHidden = true;
+      if (query && visible) matches.push(record);
     }
-    const matched = formatNumber(matches), total = formatNumber(view.rows.size);
+    view.matches = matches;
+    view.matchIndex = previousMatch ? matches.indexOf(previousMatch) : -1;
+    if (view.matchIndex < 0) previousMatch?.row.classList.remove("is-search-match");
+    const currentHidden = query && view.rows.get(String(view.catalogCurrentChapter))?.row.hidden;
+    const matched = formatNumber(matches.length), total = formatNumber(view.rows.size);
     const text = `${matched} / ${total}`;
     if (view.count.textContent !== text) view.count.textContent = text;
     const description = `匹配 ${matched} / 共 ${total} 话${currentHidden ? " · 当前阅读章节不在匹配结果中" : ""}`;
@@ -1388,13 +1409,9 @@ export function createMangaPage(deps) {
       view.count.title = description;
       view.count.setAttribute("aria-label", description);
     }
-    const disableNavigation = !view.query || matches === 0;
+    const disableNavigation = !query || matches.length === 0;
     view.previous.disabled = view.next.disabled = disableNavigation;
-    if (view.match && (view.match.hidden || view.match.parentElement !== view.list)) {
-      view.match.classList.remove("is-search-match");
-      view.match = null;
-    }
-    if (view.empty.hidden !== (matches > 0)) view.empty.hidden = matches > 0;
+    if (view.empty.hidden !== (matches.length > 0)) view.empty.hidden = matches.length > 0;
   }
 
   function reconcileChapterNodes(parent, wanted) {
@@ -1828,10 +1845,10 @@ export function createMangaPage(deps) {
     header.className = "manga-header";
     header.innerHTML = `
       <a class="manga-brand" href="/manga"><span>FH</span><strong>漫画馆<small>MANGA LIBRARY</small></strong></a>
-      <nav aria-label="漫画导航"><a class="manga-library-link${active === "library" ? " active" : ""}" href="${escapeAttr(routeUrl(libraryRoute({ mangaQuery: active === "search" ? "" : state.manga.query })))}">书库</a><a href="/photo/collections">套图</a><button class="manga-task-trigger" type="button" aria-haspopup="dialog" ${canManageWebLibrary(true) ? "" : "hidden"}>任务</button><a href="/manga/user"${active === "user" ? ' class="active" aria-current="page"' : ""}>用户</a></nav>
+      <nav aria-label="漫画导航"><a class="manga-library-link${active === "library" ? " active" : ""}" href="${escapeAttr(routeUrl(libraryRoute({ mangaQuery: active === "search" ? "" : state.manga.query })))}">书库</a><a href="/photo/collections">套图</a><button class="manga-task-trigger" type="button" aria-haspopup="dialog" ${canManageWebLibrary() ? "" : "hidden"}>任务</button><a href="/manga/user"${active === "user" ? ' class="active" aria-current="page"' : ""}>用户</a></nav>
     `;
     header.querySelector(".manga-task-trigger").addEventListener("click", event => {
-      if (canManageWebLibrary(true)) taskPanel.open(event.currentTarget);
+      if (canManageWebLibrary()) taskPanel.open(event.currentTarget);
     });
     return header;
   }

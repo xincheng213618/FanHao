@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
 import { createImageLibraryIndexService } from "../src/modules/content-index/server/image-library-index-service.js";
 import { createPhotoCatalogService } from "../src/modules/photos/server/photo-catalog-service.js";
+import { routePhotosApi } from "../src/modules/photos/server/routes.js";
 import { ARCHIVE_IMAGE_INDEXER_VERSION, archiveDiskSignature } from "../src/platform/server/archive-image-service.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
@@ -15,7 +17,8 @@ const secondFile = path.join(collectionDirectory, "Archive Second.zip");
 const thirdFile = path.join(collectionDirectory, "Archive Third.zip");
 const mergeFile = path.join(collectionDirectory, "Archive Merge.zip");
 const createLegacyId = (prefix, value) => `${prefix}_${Buffer.from(value).toString("base64url")}`;
-const gallery = createImageGalleryDbService({ dbPath: path.join(temp.tempDir, "gallery.sqlite"), ensureDataDir: () => {} });
+const dbPath = path.join(temp.tempDir, "gallery.sqlite");
+const gallery = createImageGalleryDbService({ dbPath, ensureDataDir: () => {} });
 
 try {
   fs.mkdirSync(collectionDirectory, { recursive: true });
@@ -168,6 +171,7 @@ try {
   assert.deepEqual(catalog.list({ q: "UPDATED source", person: all.facets.people[0].key, scope: "source" }).items.map(row => row.id), [id]);
   assert.equal(catalog.list({ scope: "source", offset: 50 }).total, 3);
   assert.deepEqual(catalog.list({ scope: "source", offset: 50 }).items, []);
+  await verifyListReads(db, catalog, id, manual.title);
 
   const extraArchive = catalog.preview({ workId: id, archiveIds: [thirdId] });
   assert.equal(extraArchive.archives[0].measuredImageCount, null);
@@ -335,4 +339,133 @@ try {
 } finally {
   gallery.close();
   temp.cleanup();
+}
+
+async function verifyListReads(db, catalog, editedId, originalTitle) {
+  const filter = { q: "source", scope: "source", sort: "size" };
+  const expected = catalog.list(filter);
+  const withoutFacets = { includeFacets: false };
+  async function nextPage(params) {
+    let value;
+    assert.equal(await routePhotosApi({ method: "GET" }, {},
+      new URL(`http://fixture/api/photo-catalog?${new URLSearchParams({ ...params, facets: "0" })}`), {
+        catalog, sendJson(_res, status, body) { assert.equal(status, 200); value = JSON.stringify(body); }
+      }), true);
+    return value;
+  }
+  assert.equal(expected.total, 3);
+  const prepare = db.prepare;
+  const titleMatch = "instr(lower(w.title),?)";
+  let statements = 0, titleTests = 0;
+  db.function("fixture_photo_title_match", { deterministic: true }, (title, query) => {
+    titleTests++;
+    return Number(title.includes(query));
+  });
+  db.prepare = function (sql, ...args) {
+    if (sql.includes(titleMatch)) {
+      statements++;
+      sql = sql.replaceAll(titleMatch, "fixture_photo_title_match(lower(w.title),?)");
+    }
+    return prepare.call(this, sql, ...args);
+  };
+  try {
+    assert.deepEqual(catalog.list({ q: "never matches this fixture" }), {
+      items: [], total: 0, counts: { local: 0, source: 0 }, limit: 24, offset: 0,
+      facets: { categories: [], collections: [], people: [] }
+    });
+    assert.equal(statements, 1, "zero hits need one SQL statement that evaluates the text predicate");
+    assert.equal(titleTests, 3, "each candidate work title is tested once");
+
+    assert.deepEqual(catalog.list({ ...filter, limit: 1 }), { ...expected, limit: 1, items: expected.items.slice(0, 1) });
+    statements = 0;
+    titleTests = 0;
+    assert.deepEqual(catalog.list({ ...filter, limit: 1, offset: 2 }), { ...expected, limit: 1, offset: 2, items: expected.items.slice(2) });
+    assert.equal(statements, 1, "one search evaluates the candidates for counts, all three facets, and the page");
+    assert.equal(titleTests, 3, "the facets and page must reuse the matched IDs rather than repeating the text search");
+    const { facets, ...page } = expected;
+    assert(facets.categories.length > 0);
+    statements = 0;
+    assert.equal(await nextPage({ ...filter, q: " SOURCE ", limit: 1, offset: 2 }),
+      JSON.stringify({ ...page, limit: 1, offset: 2, items: expected.items.slice(2) }));
+    assert.equal(statements, 1, "a warm page-only request uses one search for the page items");
+    statements = 0;
+    assert.equal(JSON.parse(await nextPage({ ...filter, scope: "local", offset: 100 })).total, page.counts.local);
+    assert.equal(statements, 0, "another scope reads its count from the same filter and skips the empty page");
+
+    for (let term = 0; term < 8; term++) catalog.list({ q: `No match ${term}` }, withoutFacets);
+    statements = 0;
+    assert.equal(JSON.parse(await nextPage({ ...filter, offset: 100 })).total, page.total);
+    assert.equal(statements, 1, "a cold or evicted filter still runs the original count");
+    statements = 0;
+    assert.deepEqual(catalog.list({ ...filter, limit: 1, offset: 3 }), { ...expected, limit: 1, offset: 3, items: [] });
+    assert.equal(statements, 1, "beyond the last item the same single match pass still supplies the facets");
+
+    statements = 0;
+    assert.deepEqual(catalog.list({ ...filter, category: "unmatched category" }), {
+      items: [], total: 0, counts: { local: 0, source: 0 }, limit: 24, offset: 0,
+      facets: { categories: expected.facets.categories, collections: [], people: [] }
+    });
+    assert(expected.facets.categories.length > 0, "other categories remain visible for a chosen empty category");
+    assert.equal(statements, 1, "the category facet reuses candidates from before the category filter");
+  } finally { db.prepare = prepare; }
+
+  const writer = new DatabaseSync(dbPath);
+  const updateTitle = writer.prepare("UPDATE photo_catalog_works SET title=? WHERE id=?");
+  const updateOwnTitle = db.prepare("UPDATE photo_catalog_works SET title=? WHERE id=?");
+  let changed = false;
+  let writeAfterStamp = false, countStatements = 0;
+  db.prepare = function (sql, ...args) {
+    const statement = prepare.call(this, sql, ...args);
+    if (sql === "PRAGMA main.data_version" && writeAfterStamp) return { get() {
+      const version = statement.get();
+      updateTitle.run("New concurrent title", editedId);
+      writeAfterStamp = false;
+      return version;
+    } };
+    if (!sql.includes("SELECT count(*) AS total, coalesce(sum(")) return statement;
+    countStatements++;
+    return { get(...params) {
+      const result = statement.get(...params);
+      if (!changed) {
+        updateTitle.run("New concurrent title", editedId);
+        changed = true;
+      }
+      return result;
+    } };
+  };
+  try {
+    const pinned = catalog.list({ q: originalTitle });
+    assert(changed);
+    assert.equal(pinned.total, 1);
+    assert.deepEqual(pinned.items.map(row => row.id), [editedId], "page and counts come from the same snapshot");
+    assert.equal(catalog.list({ q: originalTitle }, withoutFacets).total, 0, "the count cache sees the other connection's committed title change");
+    db.exec("BEGIN");
+    try {
+      updateOwnTitle.run(originalTitle, editedId);
+      assert.equal(catalog.list({ q: originalTitle }, withoutFacets).total, 1, "outer transaction reads its own uncommitted changes");
+      assert.equal(db.isTransaction, true, "a caller-owned transaction remains open");
+    } finally { db.exec("ROLLBACK"); }
+    assert.equal(catalog.list({ q: originalTitle }, withoutFacets).total, 0, "rolled-back counts never enter the cache");
+    updateOwnTitle.run(originalTitle, editedId);
+    assert.equal(catalog.list({ q: originalTitle }, withoutFacets).total, 1, "the same connection invalidates its own committed counts");
+    db.exec("CREATE TEMP VIEW photo_catalog_works AS SELECT * FROM main.photo_catalog_works WHERE 0");
+    assert.equal(catalog.list({ q: originalTitle }, withoutFacets).total, 0, "temporary shadow views bypass the count cache");
+    db.exec("DROP VIEW temp.photo_catalog_works");
+    assert.equal(catalog.list({ q: originalTitle }, withoutFacets).total, 1);
+    countStatements = 0;
+    writeAfterStamp = true;
+    const pinnedCacheHit = catalog.list({ q: originalTitle }, withoutFacets);
+    assert.equal(writeAfterStamp, false, "another connection committed immediately after the cache stamp's first read");
+    assert.equal(countStatements, 0, "the pinned list used the previously cached count");
+    assert.equal(pinnedCacheHit.total, 1);
+    assert.deepEqual(pinnedCacheHit.items.map(row => row.id), [editedId], "cached counts and page rows share the pinned snapshot");
+    const afterCommit = catalog.list({ q: originalTitle }, withoutFacets);
+    assert.deepEqual([afterCommit.total, afterCommit.items], [0, []]);
+    assert.equal(countStatements, 1, "the next request counts the newly committed snapshot");
+  } finally {
+    db.prepare = prepare;
+    db.exec("DROP VIEW IF EXISTS temp.photo_catalog_works");
+    updateTitle.run(originalTitle, editedId);
+    writer.close();
+  }
 }

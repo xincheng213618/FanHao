@@ -51,8 +51,10 @@ try {
   const oldRows = old.service.prewarmDetailRows(ids), newRows = next.service.prewarmDetailRows(ids);
   for (const id of ids) assert.deepEqual(newRows.get(id), oldRows.get(id), "a request larger than the retention budget still returns every complete row");
   assert.equal(old.reads, 5); assert.equal(next.reads, 5, "prewarming remains batched at 200");
+  const initialWeights = next.service.fixtureWeightReads();
   for (const id of ids) assert.deepEqual(next.service.detailRow(id), oldRows.get(id));
   assert.equal(next.reads, 5, "synchronous presentation of an oversized page must not turn into N+1 queries");
+  assert.equal(next.service.fixtureWeightReads(), initialWeights, "presenting prewarmed rows must reuse their measured sizes");
   next.service.detailRow("20000");
   for (const id of ids) next.service.detailRow(id);
   assert.equal(next.reads, 6, "an unrelated single-row miss must not displace the prewarmed batch");
@@ -65,6 +67,9 @@ try {
   assert.deepEqual(next.service.detailRow("900"), oldRows.get("900"));
   assert.deepEqual(next.service.detailRow("450"), oldRows.get("450"));
   assert.equal(next.reads, reads, "recent rows stay hot");
+  const warmWeights = next.service.fixtureWeightReads();
+  next.service.prewarmDetailRows(["900", "450"]);
+  assert.equal(next.service.fixtureWeightReads(), warmWeights, "prewarming retained rows must not measure them again");
   next.service.prewarmDetailRows(Array.from({ length: 100 }, (_, index) => String(index + 901)));
   reads = next.reads;
   next.service.detailRow("450");
@@ -226,7 +231,10 @@ function fixture(create) {
 async function factory(input) {
   const anchor = "    detailRow,";
   assert.equal(input.split(anchor).length, 2);
-  const instrumented = input.replace(anchor, `${anchor}
+  const instrumented = input
+    .replace("function detailRowWeight(row) {", "let fixtureWeightReads = 0;\nfunction detailRowWeight(row) {\n  fixtureWeightReads++;")
+    .replace(anchor, `${anchor}
+    fixtureWeightReads: () => fixtureWeightReads,
     fixtureSnapshot() {
       const entries = [...(workInfoDetailCache?.rows.values() || [])];
       return { entries: entries.length, estimatedBytes: workInfoDetailCache?.bytes || 0, stringBytes: entries.reduce((bytes, entry) => {

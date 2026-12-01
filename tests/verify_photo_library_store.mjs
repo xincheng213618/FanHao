@@ -187,6 +187,8 @@ try {
   assert.equal(owner.photoSetById("album-501").id, "album-501");
   assert.equal(owner.photoSetById("unknown"), null);
   db.prepare = prepare;
+  await verifyCollectionScopeProjection(db);
+  verifyWarmPhotoIndexHeaders(db);
 
   const first = store.revision();
   assert.throws(() => store.publish({ ...snapshot, photoSets: [snapshot.photoSets[0], snapshot.photoSets[0]] }), /UNIQUE/);
@@ -251,4 +253,95 @@ try {
 } finally {
   galleryDb.close();
   removeVerifiedTempDir(root);
+}
+
+async function verifyCollectionScopeProjection(db) {
+  const prepare = db.prepare;
+  const original = prepare("SELECT scopes_json FROM photo_library_snapshot WHERE id=1").get().scopes_json;
+  const write = prepare("UPDATE photo_library_snapshot SET scopes_json=? WHERE id=1");
+  const scopes = JSON.parse(original);
+  const quotedCategory = '人像. "目录"';
+  scopes[quotedCategory] = scopes.all;
+  for (let category = 0; category < 80; category++) {
+    scopes[`其它分类 ${category}`] = { counts: {}, subCategories: Array.from({ length: 500 }, (_, folder) => ({
+      value: `文件夹 ${category}-${folder}`, count: folder + 1
+    })) };
+  }
+  const large = JSON.stringify(scopes);
+  const bytes = value => value == null ? 0 : Buffer.byteLength(value);
+  const reads = [];
+  let useOriginal = false;
+  db.prepare = function (sql, ...args) {
+    const projection = sql.includes("AS scope_projected");
+    const originalHeader = sql.includes("facets_json, scopes_json FROM photo_library_snapshot");
+    if (projection && useOriginal) throw new Error("fixture selects the original header query");
+    const statement = prepare.call(this, sql, ...args);
+    if (!projection && !originalHeader) return statement;
+    return { get(...params) {
+      const row = statement.get(...params);
+      reads.push([row?.scope_projected ?? null, bytes(projection ? row?.scope_data : row?.scopes_json)]);
+      return row;
+    } };
+  };
+  const requests = { mode: "photo", photoView: "collections", collectionPage: 1, collectionLocale: "zh-CN",
+    sort: "updated", offset: 48, limit: 17 };
+  const page = category => api("/api/image-library/items", { ...requests, category });
+  try {
+    await page("all");
+    assert.deepEqual(reads.splice(0), [[0, bytes(original)]], "small directories complete in a single header read");
+
+    write.run(large);
+    for (const category of ["all", "__proto__", quotedCategory, "ALL"]) {
+      useOriginal = true;
+      const baseline = await page(category);
+      assert.deepEqual(reads.splice(0), [[null, bytes(large)]]);
+      useOriginal = false;
+      assert.equal(JSON.stringify(await page(category)), JSON.stringify(baseline));
+      assert.deepEqual(reads.splice(0), [[1, Object.hasOwn(scopes, category) ? bytes(JSON.stringify(scopes[category])) : 0]]);
+    }
+    assert(bytes(large) > bytes(JSON.stringify(scopes.all)) * 20, "fixture exposes the cost of unrelated categories");
+
+    const legacyScope = { counts: { updated: { total: 91 } }, subCategories: [{ value: "duplicate", count: 3 }] };
+    const duplicate = `${large.slice(0, -1)},"all":${JSON.stringify(legacyScope)}}`;
+    write.run(duplicate);
+    const pageWithDuplicate = await page("all");
+    assert.equal(pageWithDuplicate.total, 91);
+    assert.deepEqual(pageWithDuplicate.facets.subCategories, legacyScope.subCategories);
+    assert.deepEqual(reads.splice(0), [[1, 0], [null, bytes(duplicate)]]);
+
+    const invalid = `${large.slice(0, -1)},"unrelated": /* invalid JSON */ {}}`;
+    write.run(invalid);
+    assert.throws(() => store.collectionPage({ ...requests, category: "all", locale: requests.collectionLocale }), SyntaxError);
+    assert.deepEqual(reads.splice(0), [[1, 0], [null, bytes(invalid)]]);
+
+    write.run(large);
+    db.exec(`CREATE TEMP VIEW photo_library_snapshot AS SELECT identity, id, revision, scanned_at, facets_json,
+      replace(scopes_json, '"all"', '"shadowed"') AS scopes_json FROM main.photo_library_snapshot`);
+    assert.equal((await page("all")).total, 0);
+    assert.deepEqual(reads.splice(0), [[null, 0], [null, bytes(large.replaceAll('"all"', '"shadowed"'))]]);
+  } finally {
+    db.prepare = prepare;
+    db.exec("DROP VIEW IF EXISTS temp.photo_library_snapshot");
+    write.run(original);
+  }
+}
+
+function verifyWarmPhotoIndexHeaders(db) {
+  const read = [() => store.index(), () => store.indexForCategory(categories[0]), () => store.indexForPerson("人物 2")];
+  const expected = read.map(load => load());
+  const prepare = db.prepare;
+  const fields = [];
+  db.prepare = function (sql, ...args) {
+    const statement = prepare.call(this, sql, ...args);
+    if (!sql.includes("FROM photo_library_snapshot WHERE id=1 AND identity=?")) return statement;
+    return { get(...params) {
+      const row = statement.get(...params);
+      fields.push(Object.keys(row));
+      return row;
+    } };
+  };
+  try {
+    read.forEach((load, index) => assert.equal(load(), expected[index]));
+    assert.deepEqual(fields, [["revision"], ["revision"], ["revision"]], "warm index reads send only the publication revision across SQLite");
+  } finally { db.prepare = prepare; }
 }

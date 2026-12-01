@@ -40,7 +40,7 @@ async function fixture({ entry = entrySource, controller = controllerSource } = 
     return capture.factory(context);
   };`);
   const module = await importSource(instrumented, entryUrl);
-  const requests = [], writes = [];
+  const requests = [], writes = [], mounts = [];
   let baseUrl = "http://one.fixture:29998", mounted = false;
   globalThis.window = { addEventListener() {} };
   globalThis.document = { querySelector: () => null };
@@ -55,12 +55,16 @@ async function fixture({ entry = entrySource, controller = controllerSource } = 
   const views = module.createShortVideoViews({ els, getActiveUrl: () => baseUrl, setActiveBottom() {}, showView() {} });
   delete globalThis[key];
   const context = capture.context;
-  context.renderListShell = () => { writes.push("render"); mounted = true; };
+  context.renderListShell = () => {
+    writes.push("render");
+    mounts.push({ loading: context.listState.loading, cards: context.listState.data?.videos?.length || 0 });
+    mounted = true;
+  };
   // This suite replaces the DOM renderer; its mounted boundary must also
   // represent the author view used by dispatch/receipt ownership checks.
   context.isAuthorIndexMounted = () => mounted;
   context.appendListVideos = (rows) => writes.push({ append: rows.map((row) => row.id) });
-  context.refreshVideoCards = (row) => writes.push({ refresh: row.id });
+  context.refreshVideoCards = (videosById) => writes.push({ refresh: [...videosById.keys()] });
   const recordLoadingMore = (...args) => writes.push({ loadingMore: args });
   context.setListLoadingMore = recordLoadingMore;
   context.syncVideoPaging = recordLoadingMore;
@@ -72,8 +76,36 @@ async function fixture({ entry = entrySource, controller = controllerSource } = 
     await pending;
   };
   const leave = () => { views.deactivate(); mounted = false; };
-  return { views, context, state: context.listState, requests, writes, load, leave,
+  return { views, context, state: context.listState, requests, writes, mounts, load, leave,
     setBase(value) { baseUrl = value; }, snapshot: () => ({ data: clone(context.listState.data), writes: clone(writes) }) };
+}
+
+async function verifyOpeningMount(options = {}) {
+  const params = { source: "all", sort: "published" };
+  const checkLoadingMount = async (f, open, cards, message) => {
+    const mounts = f.mounts.length, reads = f.requests.length;
+    const pending = open();
+    assert.equal(f.requests.length, reads + 1);
+    assert.deepEqual(f.mounts.slice(mounts), [{ loading: true, cards }], message);
+    f.requests.at(-1).resolve({ data: page(["first"]), revalidation: null });
+    await pending;
+    assert.deepEqual(f.mounts.slice(mounts + 1), [{ loading: false, cards: 1 }]);
+  };
+  const list = await fixture(options);
+  await checkLoadingMount(list, () => list.views.renderList(params, () => true), 0, "cold list has one loading mount");
+  const tail = list.context.loadList(null, { append: true });
+  list.requests.at(-1).resolve(page(["tail"], "all", { offset: 1 }));
+  await tail;
+  list.leave();
+  await checkLoadingMount(list, () => list.views.renderList(params, () => true), 2, "returning list mounts its retained cards once");
+
+  const search = await fixture(options);
+  const searchParams = { ...params, query: "term", searchTab: "videos" };
+  await checkLoadingMount(search, () => search.views.renderSearch(searchParams, () => true), 0, "query search has one loading mount");
+  const mounts = search.mounts.length, reads = search.requests.length;
+  await search.views.renderSearch({ ...searchParams, query: "" }, () => true);
+  assert.deepEqual(search.mounts.slice(mounts), [{ loading: false, cards: 0 }]);
+  assert.equal(search.requests.length, reads, "search landing mounts without making a list request");
 }
 
 async function staleAppendCannotPublish(options = {}) {
@@ -356,9 +388,15 @@ async function verify() {
       await settle();
       assert.deepEqual(f.state.data.videos.map(row => row.id), prefix, "the staged search append accepts the changed prefix before deriving its offset");
     } else if (timing === "metrics") {
-      fresh.resolve({ ...initial, videos: [{ ...initial.videos[0], stats: { likes: 99 } }, initial.videos[1]] });
+      fresh.resolve({ ...initial, videos: [
+        { ...initial.videos[0], stats: { likes: 99 } },
+        { ...initial.videos[1], actions: { liked: true } }
+      ] });
       await settle();
       assert.equal(f.state.data.videos[0].stats.likes, 99, "compatible metrics still apply before continuation");
+      assert.equal(f.state.data.videos[1].actions.liked, true);
+      assert.deepEqual(f.writes.filter((value) => value.refresh), [{ refresh: ["A", "B"] }],
+        "compatible revalidation sends one card refresh for all changed rows");
     }
     assert.equal(f.requests.length, 2);
     assert.equal(f.state.loadingMore, true);
@@ -419,6 +457,8 @@ async function verify() {
 
 try {
   await verify();
+  await verifyOpeningMount();
+  cases += 4;
   const noGenerationCancel = controllerSource.replace("listRequestGeneration += 1;", "void 0;")
     .replace("listAppendRequestId += 1;", "void 0;");
   assert.notEqual(noGenerationCancel, controllerSource, "generation negative must change current code");
@@ -426,7 +466,17 @@ try {
   const noEntryCancel = entrySource.replace("    context.cancelShortVideoListRequests();\n", "");
   assert.notEqual(noEntryCancel, entrySource, "entry negative must remove lifecycle wiring");
   await assert.rejects(staleAppendCannotPublish({ entry: noEntryCancel }), /cannot publish data or UI/);
-  console.log(`Android short-video list lifecycle verified: ${cases} behavioral cases and 2 rejected regressions.`);
+  for (const [marker, extraMount, expected] of [
+    ["    await context.loadList(renderGuard, { preserveShell: preserveShell && scopeChanged });",
+      "    if (!preserveShell || !scopeChanged) context.renderListShell();", /cold list has one loading mount/],
+    ["    if (listState.query) await context.loadList(renderGuard);",
+      "    context.renderListShell();", /query search has one loading mount/]
+  ]) {
+    const duplicatedEntry = entrySource.replace(marker, `${extraMount}\n${marker}`);
+    assert.notEqual(duplicatedEntry, entrySource);
+    await assert.rejects(verifyOpeningMount({ entry: duplicatedEntry }), expected);
+  }
+  console.log(`Android short-video list lifecycle verified: ${cases} behavioral cases and 4 rejected regressions.`);
 } finally {
   globalThis.window = originalWindow;
   globalThis.document = originalDocument;

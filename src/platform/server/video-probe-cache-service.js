@@ -1,4 +1,5 @@
 const VIDEO_PROBE_CACHE_SCHEMA_VERSION = 1;
+const FAILED_PROBE_RETRY_MS = 30_000;
 
 export function createVideoProbeCacheService({
   getDb,
@@ -58,7 +59,7 @@ export function createVideoProbeCacheService({
           ON video_probe_cache(updated_at);
     `);
     readStatement = db.prepare(`
-        SELECT file_id, file_path, source_size, source_mtime, schema_version, status, probe_json
+        SELECT file_id, file_path, source_size, source_mtime, schema_version, status, probe_json, updated_at
         FROM video_probe_cache
         WHERE file_id = ? AND file_path = ?
     `);
@@ -87,7 +88,10 @@ export function createVideoProbeCacheService({
       if (Number(row.source_size) !== Number(stat.size) || String(row.source_mtime) !== sourceMtime(stat)) {
         return { hit: false, value: null };
       }
-      if (row.status !== "ok") return { hit: true, value: null };
+      if (row.status !== "ok") {
+        const age = Date.parse(now()) - Date.parse(row.updated_at);
+        return { hit: age >= 0 && age < FAILED_PROBE_RETRY_MS, value: null };
+      }
       const value = JSON.parse(String(row.probe_json || "null"));
       return value && typeof value === "object" ? { hit: true, value } : { hit: false, value: null };
     } catch (error) {

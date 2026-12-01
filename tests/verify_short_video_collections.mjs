@@ -118,6 +118,11 @@ function verifyStoreContract() {
   } finally {
     cascadeDb.close();
   }
+  for (const method of ["addCollectionVideo", "removeCollectionVideo"]) {
+    assert.throws(() => store[method](watchLater.id, "fixture-video-a"), {
+      statusCode: 404, message: "没有找到这个短视频"
+    });
+  }
 
   const deleted = store.deleteCollection(watchLater.id);
   assert.equal(deleted.removedItems, 2);
@@ -164,6 +169,7 @@ async function legacyCountStoreFactory() {
   const absoluteImports = (source) => source.replace(/from\s+"(\.{1,2}\/[^\"]+)"/g,
     (_match, relative) => `from ${JSON.stringify(new URL(relative, root).href)}`);
   const repository = fs.readFileSync(new URL("collections-repository.js", root), "utf8")
+    .replace("const revision = collectionReadRevision(db);", "const revision = null;")
     .replace("const total = Number(collection.item_count || 0);", `const total = Number(db.prepare(\`
         SELECT COUNT(*) AS count
         FROM short_video_collection_items item
@@ -180,6 +186,8 @@ function countedCollectionPage(work) {
   const prepare = DatabaseSync.prototype.prepare;
   let reads = 0;
   let schemaReads = 0;
+  let revisionReads = 0;
+  const queries = [];
   DatabaseSync.prototype.prepare = function(sql) {
     const statement = prepare.call(this, sql);
     return new Proxy(statement, {
@@ -188,7 +196,9 @@ function countedCollectionPage(work) {
         if ((key === "get" || key === "all") && typeof member === "function") {
           return (...values) => {
             if (/^\s*PRAGMA\s+(?:main|temp)\.schema_version\s*;?\s*$/i.test(sql)) schemaReads += 1;
+            else if (sql.includes("FROM main.pragma_data_version")) revisionReads += 1;
             else reads += 1;
+            queries.push(sql);
             return member.apply(target, values);
           };
         }
@@ -197,7 +207,7 @@ function countedCollectionPage(work) {
     });
   };
   try {
-    return { page: work(), reads, schemaReads };
+    return { page: work(), reads, schemaReads, revisionReads, queries };
   } finally {
     DatabaseSync.prototype.prepare = prepare;
   }
@@ -273,11 +283,40 @@ function verifyCollectionPageCountReuse() {
     const oldCount = countedCollectionPage(() => legacy.listCollectionVideos(mixed.id, pageUrl));
     assert.equal(oldCount.reads, 4, "legacy page count control must perform four reads");
     assert.equal(oldCount.schemaReads, 2, "warm projection keeps both schema identity probes visible");
-    store.listCollectionVideos(mixed.id, pageUrl);
     for (const collection of [mixed, empty, orphanOnly]) {
-      const actual = countedCollectionPage(() => store.listCollectionVideos(collection.id, pageUrl));
-      assert.equal(actual.reads, 3, "collection page must use three reads without a second total aggregate");
-      assert.equal(actual.schemaReads, 2, "count reuse must retain the same two schema probes");
+      const cold = countedCollectionPage(() => store.listCollectionVideos(collection.id, pageUrl));
+      const warm = countedCollectionPage(() => store.listCollectionVideos(collection.id, pageUrl));
+      assert.deepEqual(warm.page, cold.page);
+      assert.equal(cold.reads, 3, "collection page must use three reads without a second total aggregate");
+      assert.equal(warm.reads, 2, "repeated page skips the remaining aggregate");
+      assert.equal(warm.schemaReads, 2, "count reuse retains both projection schema probes");
+      assert.equal(warm.revisionReads, 1, "count reuse verifies the main revision and table sources together");
+    }
+    const duplicate = countedCollectionPage(() => store.addCollectionVideo(mixed.id, ids[0]));
+    assert.deepEqual(duplicate.page, { added: false, collectionId: mixed.id, videoId: ids[0], addedAt: "2026-02-01" });
+    const removed = countedCollectionPage(() => store.removeCollectionVideo(mixed.id, ids[0]));
+    assert.deepEqual(removed.page, { removed: true, collectionId: mixed.id, videoId: ids[0] });
+    for (const mutation of [duplicate, removed]) {
+      const ownershipReads = mutation.queries.filter(sql => /FROM short_video_collections\b/u.test(sql));
+      assert.equal(ownershipReads.length, 1, "membership writes use one collection ownership point read");
+      assert.match(ownershipReads[0], /WHERE id = \? AND local_user_id = \?/u);
+      assert.doesNotMatch(ownershipReads[0], /JOIN|COUNT|MAX/u, "membership writes never aggregate unrelated items under the writer lock");
+    }
+    assert.equal(store.listCollectionVideos(mixed.id, pageUrl).total, 23, "the original list still counts live memberships after a write");
+
+    db.exec(`INSERT INTO short_video_collections (id, local_user_id, name, normalized_name)
+      VALUES ('private-other-collection', 'local:other', 'Private Other', 'private other')`);
+    try {
+      for (const method of ["addCollectionVideo", "removeCollectionVideo"]) {
+        assert.throws(() => store[method]("private-other-collection", ids[0]), {
+          statusCode: 404, message: "没有找到这个清单"
+        });
+        assert.throws(() => store[method]("missing-collection", "missing-video"), {
+          statusCode: 404, message: "没有找到这个清单"
+        });
+      }
+    } finally {
+      db.exec("DELETE FROM short_video_collections WHERE id = 'private-other-collection'");
     }
   } finally {
     legacy.close();
@@ -636,6 +675,14 @@ async function verifyRouteContract(fixtures) {
     store
   });
   assert.equal(outsider.status, 404, "the real route must reject a non-member detail request");
+  const membershipRoute = `/api/short-videos/collections/${fixtures.busyCollection.id}/videos/${fixtures.outsiderId}`;
+  const added = await invokeRoute({ method: "PUT", pathname: membershipRoute, store });
+  assert.equal(added.status, 200);
+  assert.deepEqual(added.payload, { added: true, collectionId: fixtures.busyCollection.id,
+    videoId: fixtures.outsiderId, addedAt: added.payload.addedAt });
+  const removed = await invokeRoute({ method: "DELETE", pathname: membershipRoute, store });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.payload, { removed: true, collectionId: fixtures.busyCollection.id, videoId: fixtures.outsiderId });
   assert.equal((await invokeRoute({
     method: "GET",
     pathname: "/api/short-videos/collections/%ZZ/videos",
@@ -765,7 +812,19 @@ async function verifyInjectedBusyPhases() {
       assert.equal(phaseStore.listCollections().total, 0, `${phase} failure must roll back all collection writes`);
     }
     assert.ok(performance.now() - startedAt < 2500, "BEGIN/middle/COMMIT busy retries must have a bounded total wait budget");
-    assert.equal(phaseStore.createCollection({ name: "事务已恢复" }).collection.name, "事务已恢复");
+    const recovered = phaseStore.createCollection({ name: "事务已恢复" }).collection;
+    assert.equal(recovered.name, "事务已恢复");
+    const writer = openFixtureDatabase(phasePath);
+    try { insertFixtureVideo(writer, "fixture-busy-item", "10000101", "Fixture busy item"); }
+    finally { writer.close(); }
+    const membership = `/api/short-videos/collections/${recovered.id}/videos/fixture-busy-item`;
+    failurePhase = "commit";
+    assert.equal((await invokeRoute({ method: "PUT", pathname: membership, store: phaseStore })).status, 503);
+    assert.equal(phaseDatabase.isTransaction, false);
+    failurePhase = "";
+    assert.equal(phaseStore.listCollectionVideos(recovered.id).total, 0, "membership rollbacks leave no item");
+    assert.equal((await invokeRoute({ method: "PUT", pathname: membership, store: phaseStore })).status, 200);
+    assert.equal(phaseStore.listCollectionVideos(recovered.id).total, 1, "successful retry commits once");
   } finally {
     phaseStore.close();
   }
@@ -855,6 +914,15 @@ function verifyLegacyMigration() {
     const migrated = migratedStore.listCollections().collections;
     assert.equal(migrated.length, 2);
     assert.equal(new Set(migrated.map((collection) => collection.name.toLowerCase())).size, 2, "legacy duplicate names must migrate deterministically");
+    const migratedWriter = openFixtureDatabase(legacyPath);
+    try { insertFixtureVideo(migratedWriter, "fixture-migrated-item", "10000102", "Fixture migrated item"); }
+    finally { migratedWriter.close(); }
+    const added = migratedStore.addCollectionVideo("legacy-a", "fixture-migrated-item");
+    assert.equal(added.added, true);
+    assert.deepEqual(migratedStore.addCollectionVideo("legacy-a", "fixture-migrated-item"), { ...added, added: false });
+    assert.deepEqual(migratedStore.removeCollectionVideo("legacy-a", "fixture-migrated-item"), {
+      removed: true, collectionId: "legacy-a", videoId: "fixture-migrated-item"
+    });
   } finally {
     migratedStore.close();
   }

@@ -22,6 +22,13 @@ export async function runPersonProfileFixture({ sourceOverrides = {}, casePatter
     try {
       const body = ["PUT", "POST"].includes(req.method) ? JSON.parse(await readBody(req)) : null;
       requests.push({ path: url.pathname, method: req.method, body });
+      if (url.pathname === "/api/accounts/status" && req.method === "GET") {
+        res.setHeader("X-FanHao-Account-Owner", "guest");
+        res.setHeader("X-FanHao-Account-Role", "guest");
+        res.setHeader("X-FanHao-Library-Admin", "1");
+        json({ user: null });
+        return;
+      }
       const gate = [...held].find(item => !item.used && item.path === url.pathname && item.method === req.method && (!item.matches || item.matches(body)));
       if (gate) { gate.used = true; gate.requestedResolve(); res.once("close", () => { gate.closed = true; }); await gate.promise; if (gate.status !== 200 || gate.body) { json(gate.body || { error: "Synthetic failure" }, gate.status); return; } }
       const mapping = /^\/api\/admin\/person-mapping\/([AB])$/.exec(url.pathname);
@@ -57,9 +64,10 @@ export async function runPersonProfileFixture({ sourceOverrides = {}, casePatter
     const gate = { method, path: pathname, body, status, matches, used: false, requested: new Promise(resolve => { requestedResolve = resolve; }), promise: new Promise(resolve => { release = resolve; }), release: () => { held.delete(gate); release(); }, requestedResolve: () => requestedResolve() };
     held.add(gate); return gate;
   };
-  async function open({ waitMapping = true, ignoreAbort = true } = {}) {
+  async function open({ waitMapping = true, ignoreAbort = true, openMapping = true, emptyPerson = false } = {}) {
     const page = await browser.newPage(); page.on("pageerror", error => faults.push(error.message));
-    await page.goto(`${base}/?ignoreAbort=${ignoreAbort ? 1 : 0}`); await page.waitForFunction(() => window.fixture?.ready);
+    await page.goto(`${base}/?ignoreAbort=${ignoreAbort ? 1 : 0}${emptyPerson ? "&emptyPerson=1" : ""}`); await page.waitForFunction(() => window.fixture?.ready);
+    if (!openMapping) return page;
     await page.locator("#personProfile").getByRole("button", { name: "编辑映射", exact: true }).click();
     if (waitMapping) await page.waitForFunction(() => document.querySelector(".mapping-status")?.textContent === "映射已同步");
     return page;
@@ -69,6 +77,87 @@ export async function runPersonProfileFixture({ sourceOverrides = {}, casePatter
     gate.release(); await page.waitForFunction(before => fixture.settled > before, before); await page.waitForTimeout(30);
   }
   try {
+    const cleanupPath = "/api/people/A/empty-cleanup";
+    const cleanupPreview = { ok: true, preview: true, eligible: true, confirmationToken: "fixture-cleanup-token", person: { id: "A", name: "Person A" } };
+    await run("empty-person cleanup preview cannot prompt over a newer profile", async () => {
+      const page = await open({ openMapping: false, emptyPerson: true });
+      const preview = hold("POST", cleanupPath, cleanupPreview, 200, body => body.preview === true);
+      const dialogs = [];
+      page.on("dialog", dialog => { dialogs.push(dialog.message()); return dialog.dismiss(); });
+      try {
+        const readStart = requests.length;
+        await page.getByRole("button", { name: "清理空人物", exact: true }).click(); await preview.requested;
+        await page.evaluate(() => fixture.show("B"));
+        await settle(page, preview);
+        assert.deepEqual(dialogs, [], "an obsolete cleanup preview must not ask for confirmation over another person");
+        assert.deepEqual(requests.slice(readStart).filter(item => item.path === cleanupPath).map(item => item.body), [{ preview: true }]);
+        assert.equal(await page.evaluate(() => fixture.state.selectedPersonId), "B");
+      } finally { preview.release(); await page.close(); }
+    });
+    for (const { name, destination, selected, indexShows, indexRenders } of [
+      { name: "cannot replace a newer profile", destination: "B", selected: "B", indexShows: 0, indexRenders: 0 },
+      { name: "updates the already open index", destination: "index", selected: "", indexShows: 0, indexRenders: 1 },
+      { name: "updates the loaded index during a pending scope change", destination: "pending scope", selected: null, indexShows: 0, indexRenders: 0 },
+      { name: "returns to the index from the deleted person", destination: null, selected: "", indexShows: 1, indexRenders: 0 }
+    ]) await run(`empty-person cleanup receipt ${name}`, async () => {
+      const page = await open({ openMapping: false, emptyPerson: true });
+      const preview = hold("POST", cleanupPath, cleanupPreview, 200, body => body.preview === true);
+      const confirmed = hold("POST", cleanupPath, { ok: true, deleted: true, person: cleanupPreview.person }, 200,
+        body => body.confirmationToken === cleanupPreview.confirmationToken);
+      page.on("dialog", dialog => dialog.accept());
+      try {
+        await page.getByRole("button", { name: "清理空人物", exact: true }).click(); await preview.requested;
+        preview.release(); await confirmed.requested;
+        if (destination === "index") await page.evaluate(() => fixture.index());
+        else if (destination === "pending scope") await page.evaluate(() => fixture.beginScopeLoad("western"));
+        else if (destination) await page.evaluate(id => fixture.show(id), destination);
+        await settle(page, confirmed);
+        const result = await page.evaluate(() => [fixture.state.selectedPersonId, fixture.state.people.map(person => person.id),
+          fixture.indexShows, fixture.indexRenders, fixture.invalidated]);
+        assert.deepEqual(result, [selected, ["B"], indexShows, indexRenders, ["A"]],
+          "an accepted cleanup must reconcile its own index entry without replacing a newer profile or index route");
+      } finally { preview.release(); confirmed.release(); await page.close(); }
+    });
+
+    for (const destination of ["B", "A"]) await run(`late local refresh cannot reselect ${destination === "B" ? "its previous person" : "the same person after a newer navigation"}`, async () => {
+      const page = await open({ openMapping: false });
+      const refreshed = hold("POST", "/api/admin/rescan-person", { person: { ...person("A"), workCount: 7 }, removedWorkCount: 2 });
+      try {
+        await page.locator('[data-person-local-refresh]').click(); await refreshed.requested;
+        await page.evaluate(id => fixture.show(id), destination);
+        await settle(page, refreshed);
+        const current = await page.evaluate(() => [fixture.state.selectedPersonId, fixture.selections, fixture.state.people.find(item => item.id === "A").workCount]);
+        assert.deepEqual(current, [destination, [], 7], "an old refresh must reconcile its person without replacing newer navigation");
+        assert.deepEqual(await page.evaluate(() => fixture.invalidated), ["A"], "the accepted refresh must invalidate its person's future prefetched detail");
+        assert.equal(await page.locator('[data-person-local-refresh]').textContent(), "刷新本地");
+      } finally { refreshed.release(); await page.close(); }
+    });
+    await run("current local refresh still reloads and describes its own person", async () => {
+      const page = await open({ openMapping: false });
+      const refreshed = hold("POST", "/api/admin/rescan-person", { person: person("A"), removedWorkCount: 2 });
+      try {
+        await page.locator('[data-person-local-refresh]').click(); await refreshed.requested;
+        await settle(page, refreshed);
+        assert.deepEqual(await page.evaluate(() => fixture.selections), ["A"]);
+        assert.equal(await page.locator('[data-person-local-refresh]').textContent(), "已转未下载 2");
+        assert.equal(await page.locator('[data-person-local-refresh]').isEnabled(), true);
+      } finally { refreshed.release(); await page.close(); }
+    });
+    await run("local refresh feedback yields to navigation during its detail reread", async () => {
+      const page = await open({ openMapping: false });
+      const refreshed = hold("POST", "/api/admin/rescan-person", { person: person("A"), removedWorkCount: 2 });
+      const detail = hold("GET", "/api/people/A", { person: person("A"), works: [] });
+      try {
+        await page.evaluate(() => { fixture.readSelectedDetail = true; });
+        await page.locator('[data-person-local-refresh]').click(); await refreshed.requested;
+        refreshed.release(); await detail.requested;
+        await page.evaluate(() => fixture.show("B"));
+        await settle(page, detail);
+        assert.equal(await page.locator('[data-person-local-refresh]').textContent(), "刷新本地", "the old detail reread must not label the new person's control");
+        assert.equal(await page.evaluate(() => fixture.state.selectedPersonId), "B");
+      } finally { refreshed.release(); detail.release(); await page.close(); }
+    });
+
     await run("current profile save retains its person and idempotent request", async () => {
       const page = await open();
       try {
@@ -263,16 +352,27 @@ export async function runPersonProfileFixture({ sourceOverrides = {}, casePatter
 
   function harness() {
     return `<!doctype html><meta charset=utf-8><div id=personProfile></div><script type=module>
+      import {createApiClient} from '/js/api.js';
       import {createLazyPersonProfile} from '/modules/fanhao/lazy-person-profile.js';
       import {createPersonProfile} from '/modules/fanhao/person-profile.js';
       const people=${JSON.stringify([person("A"), person("B")])};
-      const state={activeView:'people',accessMode:'local',people,selectedPersonId:'A',selectedPerson:people[0]};
-      const fixture=window.fixture={state,selections:[],settled:0,signals:[],ready:false};
+      if(new URLSearchParams(location.search).has('emptyPerson'))Object.assign(people[0],{workCount:0,videoCount:0,actorProfile:null});
+      const state={activeView:'people',accessMode:'local',peopleScope:'main',library:{scope:'main'},people,selectedPersonId:'A',selectedPerson:people[0]};
+      const fixture=window.fixture={state,selections:[],settled:0,signals:[],ready:false,navigation:0,invalidated:[],indexShows:0,indexRenders:0};
       const api=async(path,options={})=>{const init={...options};if(options.signal)fixture.signals.push({path,signal:options.signal});if(new URLSearchParams(location.search).get('ignoreAbort')!=='0')delete init.signal;if(init.body){init.body=JSON.stringify(init.body);init.headers={'Content-Type':'application/json'};}const response=await fetch(path,init);const data=await response.json();fixture.settled++;if(!response.ok)throw Object.assign(new Error(data.error),{status:response.status});return data;};
       const els={personProfile:document.querySelector('#personProfile')};
-      const lazy=createLazyPersonProfile({els,loadPersonProfile:()=>createPersonProfile({api,els,state,coverUrl:()=>'',workCoverUrl:()=>'',formatLibraryPath:String,formatNumber:String,linesFromTextarea:value=>value.split(/\\r?\\n/).filter(Boolean),normalizeSourcePath:value=>String(value).toLowerCase(),sourcePriority:()=>0,renderPeople(){},showPeopleIndex(){lazy.hide();state.selectedPersonId='';},selectPerson:async id=>{fixture.selections.push(id);await fixture.show(id);}})});
-      fixture.show=async id=>{state.activeView='people';state.selectedPersonId=id;state.selectedPerson=state.people.find(item=>item.id===id);await lazy.render(state.selectedPerson);};
-      fixture.hide=()=>{state.activeView='works';state.selectedPersonId='';lazy.hide();};
+      const selectPerson=async id=>{
+        fixture.selections.push(id);
+        const owner=++fixture.navigation;
+        if(fixture.readSelectedDetail) await api('/api/people/'+encodeURIComponent(id));
+        if(fixture.navigation===owner) await fixture.show(id,false);
+      };
+      const lazy=createLazyPersonProfile({els,loadPersonProfile:()=>createPersonProfile({api,els,state,coverUrl:()=>'',workCoverUrl:()=>'',formatLibraryPath:String,formatNumber:String,getNavigationIntent:()=>fixture.navigation,invalidatePersonDetailPrefetches:id=>fixture.invalidated.push(id),linesFromTextarea:value=>value.split(/\\r?\\n/).filter(Boolean),normalizeSourcePath:value=>String(value).toLowerCase(),sourcePriority:()=>0,renderPeople(){fixture.indexRenders++;},showPeopleIndex(){fixture.indexShows++;fixture.index();},selectPerson})});
+      fixture.show=async (id,navigate=true)=>{if(navigate)fixture.navigation++;state.activeView='people';state.selectedPersonId=id;state.selectedPerson=state.people.find(item=>item.id===id);await lazy.render(state.selectedPerson);};
+      fixture.hide=()=>{fixture.navigation++;state.activeView='works';state.selectedPersonId='';lazy.hide();};
+      fixture.index=()=>{fixture.hide();state.activeView='people';};
+      fixture.beginScopeLoad=scope=>{fixture.navigation++;state.peopleScope=scope;state.selectedPersonId=state.selectedPerson=null;};
+      await createApiClient()('/api/accounts/status');
       await fixture.show('A');fixture.ready=true;
     </script>`;
   }
@@ -288,6 +388,39 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const lazy = readSource("modules/fanhao/lazy-person-profile.js");
     const ownership = 'const isCurrent = () => activeMapping === owner && !lifecycle.signal.aborted && overlay.isConnected\n    && state.activeView === "people" && String(state.selectedPersonId || state.selectedPerson?.id || "") === owner.personId;';
     for (const negative of [
+      {
+        name: "empty-person cleanup preview cannot prompt over a newer profile",
+        path: "/modules/fanhao/person-profile.js", source: profile,
+        marker: 'const preview = await api(endpoint, { method: "POST", body: { preview: true } });\n    if (!ownsPreview()) return;',
+        replacement: 'const preview = await api(endpoint, { method: "POST", body: { preview: true } });', occurrences: 1,
+        failure: /an obsolete cleanup preview must not ask for confirmation/
+      },
+      {
+        name: "empty-person cleanup receipt cannot replace a newer profile",
+        path: "/modules/fanhao/person-profile.js", source: profile,
+        marker: 'if (showsPerson()) showPeopleIndex({ replaceRoute: true, restoreScroll: true });\n    else if (removedFromIndex && inScope() && state.activeView === "people" && !state.selectedPersonId) renderPeople();',
+        replacement: "showPeopleIndex({ replaceRoute: true, restoreScroll: true });", occurrences: 1,
+        failure: /an accepted cleanup must reconcile its own index entry without replacing a newer profile or index route/
+      },
+      {
+        name: "empty-person cleanup receipt updates the loaded index during a pending scope change",
+        path: "/modules/fanhao/person-profile.js", source: profile,
+        marker: 'const loadedScope = state.library?.scope || state.peopleScope || "main";',
+        replacement: 'const loadedScope = state.peopleScope || "main";', occurrences: 1,
+        failure: /an accepted cleanup must reconcile its own index entry without replacing a newer profile or index route/
+      },
+      {
+        name: "late local refresh cannot reselect its previous person",
+        path: "/modules/fanhao/person-profile.js", source: profile,
+        marker: "if (!isCurrent()) {\n      invalidatePersonDetailPrefetches(person.id);\n      return;\n    }", replacement: "", occurrences: 1,
+        failure: /an old refresh must reconcile its person without replacing newer navigation/
+      },
+      {
+        name: "local refresh feedback yields to navigation during its detail reread",
+        path: "/modules/fanhao/person-profile.js", source: profile,
+        marker: "await refreshing;\n    if (!isCurrent()) return;", replacement: "await refreshing;", occurrences: 1,
+        failure: /the old detail reread must not label the new person's control/
+      },
       {
         name: "closed profile save cannot merge or navigate over another person",
         path: "/modules/fanhao/person-profile.js", source: profile,

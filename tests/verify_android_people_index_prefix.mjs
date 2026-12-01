@@ -72,8 +72,15 @@ try {
             const marker = "const rankUntil = createPeopleRanker(people, compare, validCounts ? limit + PEOPLE_PAGE_SIZE : people.length);";
             replace(marker, "people.sort(compare); const rankUntil = () => people;");
           }
+          replace("import { createFallbackCover, portraitUrlForPerson } from ",
+            "import { createFallbackCover, portraitUrlForPerson as readPersonPortrait } from ");
+          replace("const PEOPLE_SORT_STORAGE_KEY =", `function portraitUrlForPerson(person) {
+  if (window.peopleComparison) window.peopleComparison.portraitReads++;
+  return readPersonPortrait(person);
+}
+const PEOPLE_SORT_STORAGE_KEY =`);
           const render = "  function renderPeopleData(sourcePeople, scope) {";
-          replace(render, `${render}\n    const reading = { start: performance.now(), comparisons: 0 };\n    window.peopleComparison = reading;\n    try { return measuredPeopleData(sourcePeople, scope); }\n    finally { const now = performance.now(); reading.ms = now - reading.start; reading.visibleMs = now - (window.peopleActionStart || 0); window.peopleIndexSamples.push(reading); window.peopleComparison = null; }\n  }\n  function measuredPeopleData(sourcePeople, scope) {`);
+          replace(render, `${render}\n    const reading = { start: performance.now(), comparisons: 0, eligibilityChecks: 0, portraitReads: 0 };\n    window.peopleComparison = reading;\n    try { return measuredPeopleData(sourcePeople, scope); }\n    finally { const now = performance.now(); reading.ms = now - reading.start; reading.visibleMs = now - (window.peopleActionStart || 0); window.peopleIndexSamples.push(reading); window.peopleComparison = null; }\n  }\n  function measuredPeopleData(sourcePeople, scope) {`);
           const comparator = "  function comparePeople(a, b, mode, sortFields) {";
           replace(comparator, `${comparator}\n    if (window.peopleComparison) window.peopleComparison.comparisons++;\n    else if (window.peopleContinuation) window.peopleContinuation.comparisons++;`);
           const card = 'button.className = mode === "preview" ? "person-card" : "index-person-card";';
@@ -82,6 +89,11 @@ try {
         });
         await page.addInitScript(() => {
           window.peopleIndexSamples = [];
+          const lower = String.prototype.toLocaleLowerCase;
+          String.prototype.toLocaleLowerCase = function (...args) {
+            if (window.peopleComparison && String(this).startsWith("合成")) window.peopleComparison.eligibilityChecks++;
+            return lower.apply(this, args);
+          };
           document.addEventListener("click", event => {
             const button = event.target.closest?.("button");
             if (button?.closest(".people-category-strip") || button?.textContent.trim().startsWith("名称排序")) window.peopleActionStart = performance.now();
@@ -104,6 +116,13 @@ try {
         assert.equal(metrics.length, 3);
         if (iteration > 0) samples.push(metrics.map(({ ms, visibleMs, comparisons }) => ({ ms, visibleMs, comparisons })));
         if (iteration === 0 && rate === 1) {
+          const derivation = metrics.map(({ eligibilityChecks, portraitReads }) => ({ eligibilityChecks, portraitReads }));
+          console.log(JSON.stringify({ catalogueDerivation: derivation, baseline }));
+          if (!baseline) {
+            assert.equal(derivation[0].eligibilityChecks, count, "classify the snapshot once");
+            assert.deepEqual(derivation.slice(1), [{ eligibilityChecks: 0, portraitReads: 64 }, { eligibilityChecks: 0, portraitReads: 64 }],
+              "local filter and sort reuse eligibility and portrait information, apart from painting the visible cards");
+          }
           const first = await cards.first().elementHandle();
           const extension = [];
           const append = () => page.getByRole("button", { name: /^向下滑动继续加载/ }).evaluate(button => {

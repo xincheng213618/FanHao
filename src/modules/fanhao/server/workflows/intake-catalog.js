@@ -3,8 +3,8 @@ import path from "node:path";
 import { extractWorkCodes, normalizeWorkCode, workCodeKey } from "../../../../../lib/code-parser.js";
 import { applyParsedInfoToCoreWork } from "../../../../../lib/core-info-metadata.js";
 import { parseInfoMetadata } from "../../../../../lib/info-metadata.js";
-import { bindPersonLocation, findPersonByIdentity, hasIdentityTable, personLocations } from "../people/person-identity.js";
-import { checkedPath, inside, intakeError, lstat, pathKey, regular, safeName, signature } from "./intake-files.js";
+import { bindPersonLocation, canonicalPersonId, findPersonByIdentity, hasIdentityTable, personLocations } from "../people/person-identity.js";
+import { VIDEO, checkedPath, inside, intakeError, lstat, pathKey, regular, safeName, signature } from "./intake-files.js";
 
 const now = () => new Date().toISOString();
 const VIDEO_PLAYABLE = new Set([".mp4", ".m4v", ".mov", ".webm"]);
@@ -26,8 +26,16 @@ export function intakeCode(file, supplied) {
 }
 
 export function intakeNameCode(name) {
-  const codes = extractWorkCodes(name.replace(/(\d)(?=(?:restored|ltx)\b)/ig, "$1 "));
+  const stem = VIDEO.test(name) ? path.parse(name).name : name;
+  const cleanName = stem.replace(/[-_.\s]+LTX-98T$/i, "");
+  const codes = extractWorkCodes(cleanName.replace(/(\d)(?=(?:restored|ltx)\b)/ig, "$1 "));
   return codes.length === 1 ? codes[0] : "";
+}
+
+export function intakeVideoPart(stem, code) {
+  const suffix = /[-_.\s](?:cd|part|disc)?[-_.\s]*(\d{1,2})(?:[-_.\s]+(?:restored(?:[-_.\s]+wm)?|[4-9]k(?:[-_.\s]+sbs)?|ltxc?))*$/i.exec(stem);
+  if (!suffix || !code || workCodeKey(intakeNameCode(stem.slice(0, suffix.index))) !== workCodeKey(code)) return 0;
+  return Number(suffix[1]);
 }
 
 export function catalogForIntake(db, code) {
@@ -53,6 +61,7 @@ export function intakeLibraryPartGroups(videos) {
     const flat = pathKey(video.file_path) === pathKey(video.folder);
     const { name, ext } = path.parse(video.file_path.toLowerCase());
     const tagged = /^(.*[-_. ](?:cd|disc|part)[-_. ]*)(\d{1,2})([-_. ].*)?$/.exec(name);
+    const bare = /^([a-z]{2,12}[-_. ]?\d{2,8})[-_. ](\d{1,2})$/.exec(name);
     // Legacy NoDRM WMVs append hhb1, hhb2, ... to the padded work code.
     const legacy = ext === ".wmv" && /^(?:\[nodrm\][-_ ]*)?([a-z]+)0*(\d+)hhb(\d{1,2})$/.exec(name);
     const lettered = ext === ".wmv" && /^(.+?)[ ._-]*([a-z])$/.exec(name);
@@ -60,6 +69,9 @@ export function intakeLibraryPartGroups(videos) {
     if (tagged) {
       key = ["numbered", tagged[1], tagged[3] || "", ext];
       part = Number(tagged[2]);
+    } else if (bare && workCodeKey(bare[1]) === workCodeKey(video.work.code)) {
+      key = ["bare", bare[1], ext];
+      part = Number(bare[2]);
     } else if (legacy && workCodeKey(`${legacy[1]}-${legacy[2]}`) === workCodeKey(video.work.code)) {
       key = [legacy[1], legacy[2], "hhb", ext];
       part = Number(legacy[3]);
@@ -94,6 +106,58 @@ export function assertUnindexed(db, file) {
   }
 }
 
+export function findIntakePersonRelink(db, video, roots) {
+  if (!Number.isSafeInteger(video.size) || video.size <= 0) return null;
+  const file = checkedPath(video.path, roots);
+  if (lstat(file)) return null;
+
+  const actorIds = db.prepare("SELECT person_id FROM work_people WHERE work_id=? AND role='actor'").all(video.workId);
+  const personIds = new Set(actorIds.map(({ person_id }) => canonicalPersonId(db, person_id)).filter(Boolean));
+  const person = db.prepare("SELECT folder_path FROM people WHERE id=?");
+  const rootKeys = new Set(roots.map(pathKey));
+  let match = null;
+  for (const personId of personIds) {
+    const folders = new Map([person.get(Number(personId))?.folder_path, ...personLocations(db, personId).map(({ path }) => path)]
+      .filter((folder) => typeof folder === "string" && path.isAbsolute(folder) && !rootKeys.has(pathKey(folder))
+        && roots.some((root) => inside(folder, root)))
+      .map((folder) => [pathKey(folder), path.resolve(folder)]));
+    const sourcePath = [...folders.values()].filter((folder) => pathKey(folder) !== pathKey(file) && inside(file, folder))
+      .sort((a, b) => b.length - a.length)[0];
+    if (!sourcePath || lstat(checkedPath(sourcePath, roots))) continue;
+    const relative = path.relative(sourcePath, file);
+    for (const targetPath of folders.values()) {
+      if (targetPath === sourcePath) continue;
+      const targetFile = path.join(targetPath, relative);
+      try {
+        const stat = lstat(targetFile);
+        if (!stat?.isFile() || stat.size !== video.size) continue;
+        checkedPath(targetFile, roots);
+      } catch { continue; }
+      if (match) return null;
+      match = { personId, sourcePath, targetPath };
+    }
+  }
+  if (match) assertUnindexed(db, path.join(match.targetPath, path.relative(match.sourcePath, file)));
+  return match;
+}
+
+export function assertPackageUnindexed(db, folder, localId = null) {
+  const prefix = folder.replaceAll("\\", "/").toLowerCase();
+  const descendantPrefix = `${prefix}/`;
+  const afterDescendants = `${prefix}0`;
+  for (const [table, column, owner] of [["local_files", "file_path", "local_work_id"], ["local_works", "local_path", "id"]]) {
+    const normalized = `lower(replace(${column},char(92),'/'))`;
+    // '/' and '0' are consecutive. Keep the prefix check for UTF-16 byte ordering,
+    // where a sibling's first byte may also sort inside the range.
+    if (db.prepare(`SELECT 1 FROM ${table} WHERE (${normalized}=? OR
+      (${normalized}>=? AND ${normalized}<? AND instr(${normalized},?)=1))
+      AND (? IS NULL OR coalesce(${owner},-1)<>?) LIMIT 1`)
+      .get(prefix, descendantPrefix, afterDescendants, descendantPrefix, localId, localId)) {
+      throw intakeError(localId ? "馆藏目录与其他作品共用，请单独核对" : "目录包含已入库文件，请先核对目录");
+    }
+  }
+}
+
 export function assertNoIntakeConflict(db, folder, workId) {
   const overlaps = (other) => other && (inside(path.resolve(other), folder) || inside(folder, path.resolve(other)));
   if (hasIdentityTable(db, "work_move_path_reservations")) {
@@ -107,9 +171,12 @@ export function assertNoIntakeConflict(db, folder, workId) {
 }
 
 export function personIntakeTargets(db, actors, roots) {
+  const preferredNewPersonRoot = roots.find((root) => /^O:[\\/]$/i.test(root));
+  const newPersonRoots = preferredNewPersonRoot ? [preferredNewPersonRoot] : roots;
   return actors.flatMap((name) => {
     const person = findPersonByIdentity(db, { name });
-    const known = person ? [person.folder_path, ...personLocations(db, person.id).map((row) => row.path)].filter(Boolean) : [];
+    const known = person ? [person.folder_path, ...personLocations(db, person.id).map((row) => row.path)]
+      .filter((folder) => folder && roots.some((root) => inside(folder, root))) : [];
     const leaf = safeName(name, "").slice(0, 100);
     const names = person
       ? [...new Set([name, person.name, person.display_name].map((value) => safeName(value, "").slice(0, 100)).filter(Boolean))]
@@ -130,7 +197,7 @@ export function personIntakeTargets(db, actors, roots) {
     const personId = person ? Number(person.id) : null;
     if (unique.size) return [...unique.values()].map((folder) => ({ name, personId, folder }));
     if (known.length) return [];
-    const root = roots.find((value) => lstat(value)?.isDirectory());
+    const root = newPersonRoots.find((value) => lstat(value)?.isDirectory());
     if (!root) return [];
     const folder = checkedPath(path.join(root, leaf), roots);
     if (pathKey(folder) === pathKey(root)) return [];

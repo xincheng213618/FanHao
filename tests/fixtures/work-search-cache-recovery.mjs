@@ -39,8 +39,8 @@ function statusAdapter(service) {
     readCacheable: service.readCacheable || (() => true) };
 }
 
-export function createWorkSearchCacheFixture({ legacy = false, connectConsumers = true, count = 6, localCount = 2 } = {}) {
-  const base = createWorkInfoCacheFixture({ count });
+export function createWorkSearchCacheFixture({ legacy = false, connectConsumers = true, count = 6, localCount = 2, nativeWorkRows = false } = {}) {
+  const base = createWorkInfoCacheFixture({ count, nativeWorkRows });
   const state = { ...base.state, counts: { text: 0, actors: 0, makers: 0, series: 0, cover: 0, prefix: 0, hydrate: 0 },
     failure: null, warnings: [], onRead: null };
   base.state.db.exec(`DELETE FROM local_works WHERE work_id > ${localCount};
@@ -82,7 +82,7 @@ export function createWorkSearchCacheFixture({ legacy = false, connectConsumers 
     if (failure.once) state.failure = null;
     throw Object.assign(new Error(`controlled ${reader} ${phase} failure`), { code: "SQLITE_BUSY" });
   }
-  const text = statusAdapter((legacy ? legacyText : createWorkSearchIndexService)({ getCoreDb,
+  const text = statusAdapter((legacy ? legacyText : createWorkSearchIndexService)({ getCoreDb: nativeWorkRows ? () => state.db : getCoreDb,
     getLibrary: () => base.library, getSourceStamp: () => state.stamp, getWorkInfoStamp: () => state.stamp,
     normalizeSearchValue: codeKey, parseJsonArray: parseJson, parseJsonTextArray: parseJson }));
   const missingOptions = { getCoreDb,

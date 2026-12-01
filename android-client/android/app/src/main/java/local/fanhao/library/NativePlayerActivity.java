@@ -455,7 +455,8 @@ public class NativePlayerActivity extends Activity {
 
     double position = positionMs / 1000.0;
     double duration = durationMs / 1000.0;
-    progress.report(progressUrl, workId, position, duration);
+    if (force) progress.report(progressUrl, workId, position, duration);
+    else progress.reportPeriodic(progressUrl, workId, position, duration);
   }
 
   private String withFallbackSeek(String url, long positionMs) {

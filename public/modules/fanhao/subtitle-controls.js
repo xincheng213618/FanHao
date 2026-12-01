@@ -81,6 +81,7 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
   const results = node("div", "subtitle-online-results");
   panel.append(label, actions, uploadLabel, form, status, results, note); root.append(summary, panel);
   const preferences = new Map();
+  let selectionVersion = 0;
   let host = null, video = null, context = null, contextVersion = 0, tracks = [], selected = "", active = null, retryAction = null, ownedTrack = null, overlay = null, destroyed = false, queryEdited = false;
   const events = new AbortController();
   const options = { signal: events.signal };
@@ -168,7 +169,8 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
     const matched = tracks.filter((track) => track.match === "exact" || track.match === "language");
     return matched.find(chineseTrack) || matched[0];
   }
-  function acceptTracks(payload, prefer = null) {
+  function acceptTracks(payload, { prefer = null, keepApplied = false } = {}) {
+    const previous = keepApplied ? selectedTrack() : null;
     tracks = (payload.tracks || (payload.track ? [...tracks.filter((item) => item.id !== payload.track.id), payload.track] : []))
       .filter((track) => track?.id && sameOriginUrl(track.url));
     const key = context.key;
@@ -179,7 +181,16 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
     } else {
       selected = String(defaultTrack()?.id || "");
     }
-    renderSelect(); applyTrack();
+    renderSelect();
+    const next = selectedTrack();
+    if (!keepApplied || previous?.id !== next?.id || previous?.url !== next?.url
+        || previous?.label !== next?.label || previous?.language !== next?.language) applyTrack();
+  }
+  function acceptSavedTrack(payload, selectionAtStart) {
+    const keepApplied = selectionVersion !== selectionAtStart;
+    const savedId = String(payload.track?.id || "");
+    acceptTracks(payload, { prefer: keepApplied ? null : savedId, keepApplied });
+    return Boolean(savedId && !keepApplied && selected === savedId);
   }
   function refresh() {
     if (!context) return;
@@ -193,12 +204,13 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
     }, refresh);
   }
   function downloadFile(result, file) {
+    const selectionAtStart = selectionVersion;
     message("正在下载字幕…");
     return run(async (signal, current) => {
       const data = await api(endpoint("/download"), { method: "POST", signal, body: { videoId: context.videoId, resultId: result.id, fileId: file.id } });
       if (!current()) return;
-      acceptTracks(data, data.track?.id);
-      message(`字幕已保存并使用：${data.track?.label || file.name || file.language || "字幕"}`);
+      const applied = acceptSavedTrack(data, selectionAtStart);
+      message(applied ? `字幕已保存并使用：${data.track?.label || file.name || file.language || "字幕"}` : "字幕已保存，可从轨道列表选择。");
     }, () => downloadFile(result, file));
   }
   function loadFiles(result, target) {
@@ -235,6 +247,7 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
   async function uploadFile(file) {
     if (!context || !file) return;
     if (!/\.(?:srt|ass|ssa|vtt)$/i.test(file.name) || file.size > MAX_UPLOAD_BYTES || !file.size) { message("请选择不超过 2 MiB 的 SRT、ASS、SSA 或 VTT 字幕文件。", true); return; }
+    const selectionAtStart = selectionVersion;
     message("正在加载本地字幕…");
     return run(async (signal, current) => {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -243,7 +256,8 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
       for (let index = 0; index < bytes.length; index += 8192) binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
       const data = await api(endpoint("/upload"), { method: "POST", signal, body: { videoId: context.videoId, name: file.name, contentBase64: btoa(binary) } });
       if (!current()) return;
-      acceptTracks(data, data.track?.id); message("本地字幕已保存并使用。");
+      const applied = acceptSavedTrack(data, selectionAtStart);
+      message(applied ? "本地字幕已保存并使用。" : "本地字幕已保存，可从轨道列表选择。");
     }, () => uploadFile(file));
   }
   function setMedia(nextVideo, offsetSeconds = 0) {
@@ -271,7 +285,14 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
   }
   root.addEventListener("click", (event) => event.stopPropagation(), options);
   root.addEventListener("keydown", (event) => { event.stopPropagation(); if (event.key === "Escape") { root.open = false; summary.focus(); } }, options);
-  select.addEventListener("change", () => { if (!context) return; selected = select.value; preferences.set(context.key, selected); renderSelect(); applyTrack(); if (!selected) message("字幕已关闭。"); }, options);
+  select.addEventListener("change", () => {
+    if (!context) return;
+    selectionVersion += 1;
+    selected = select.value;
+    preferences.set(context.key, selected);
+    renderSelect(); applyTrack();
+    if (!selected) message("字幕已关闭。");
+  }, options);
   reload.addEventListener("click", refresh, options);
   retry.addEventListener("click", () => retryAction?.(), options);
   cancel.addEventListener("click", () => { abort(); message("请求已取消。"); }, options);

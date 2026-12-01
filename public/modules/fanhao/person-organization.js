@@ -26,6 +26,7 @@ export async function openPersonOrganizationDialog({ person, button, api, isCurr
     header.append(title, close);
     const content = make("div", "", "mapping-modal-content person-organization-content");
     const plan = response.plan;
+    let task = response.task || null;
     content.append(make("p", "按“人物目录 / 番号＋标题 / 视频、封面和 info”整理，保留视频原名和分段标记。文件夹修改日期设为发布日期；缺失时保持原样。已有目标目录或番号不明确时保留原位。"));
     if (plan) {
       content.append(make("p", `${plan.workCount} 部作品，${plan.moveCount} 个目录需要整理，${plan.skipped.length} 部跳过。`));
@@ -36,6 +37,7 @@ export async function openPersonOrganizationDialog({ person, button, api, isCurr
     const metadata = document.createElement("input");
     metadata.type = "checkbox";
     metadata.checked = true;
+    metadata.disabled = Boolean(task);
     label.append(metadata, document.createTextNode(" 从 JavDB 更新全部作品列表、本地作品资料与封面，重写 info（失败保留原资料与封面，不备份）"));
     content.append(label);
     const details = document.createElement("details");
@@ -49,9 +51,9 @@ export async function openPersonOrganizationDialog({ person, button, api, isCurr
     const status = make("p", "", "person-organization-status");
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
-    const start = make("button", response.task ? "查看运行进度" : "开始整理", "folder-button");
+    const start = make("button", task ? "查看运行进度" : "开始整理", "folder-button");
     start.type = "button";
-    start.disabled = !response.task && !plan?.workCount;
+    start.disabled = !task && !plan?.workCount;
     const footer = make("div", "", "mapping-modal-footer");
     footer.append(start);
     content.append(status, footer);
@@ -76,13 +78,15 @@ export async function openPersonOrganizationDialog({ person, button, api, isCurr
     close.addEventListener("click", dismiss);
     document.addEventListener("keydown", onKey);
     close.focus();
-    const monitor = async (task) => {
+    const monitor = async () => {
       while (!closed && ["running", "stopping"].includes(task.status)) {
         status.textContent = task.logs?.at(-1) || "整理任务正在后台运行，关闭窗口后仍会继续";
         await new Promise((resolve) => window.setTimeout(resolve, 1000));
         if (closed) return;
         const data = await api("/api/admin/tasks");
-        task = (data.tasks || []).find((item) => item.id === task.id) || task;
+        const latest = (data.tasks || []).find((item) => item.id === task.id && (!task.startedAt || item.startedAt === task.startedAt));
+        if (!latest) throw new Error("暂时找不到该整理任务，可重试读取进度或在设置与运维查看。");
+        task = latest;
       }
       if (closed) return;
       if (isCurrent()) await refreshPerson();
@@ -95,17 +99,25 @@ export async function openPersonOrganizationDialog({ person, button, api, isCurr
       start.textContent = "已结束";
     };
     start.addEventListener("click", async () => {
+      if (closed || start.disabled) return;
       start.disabled = true;
       metadata.disabled = true;
       try {
-        const data = response.task ? response : await api("/api/admin/organize-person", { method: "POST",
-          body: { personId: person.id, planId: plan.id, refreshMetadata: metadata.checked } });
-        status.textContent = `任务 ${data.task.id} 已启动；关闭窗口后会继续，可在设置与运维查看进度。`;
-        await monitor(data.task);
+        if (!task) {
+          const data = await api("/api/admin/organize-person", { method: "POST",
+            body: { personId: person.id, planId: plan.id, refreshMetadata: metadata.checked } });
+          if (!data.task?.id) throw new Error("未收到整理任务，请重新打开检查任务状态。");
+          task = data.task;
+        }
+        if (closed) return;
+        status.textContent = `任务 ${task.id} 已启动；关闭窗口后会继续，可在设置与运维查看进度。`;
+        await monitor();
       } catch (error) {
+        if (closed) return;
         status.textContent = error.message || "读取整理进度失败，可重新打开查看";
+        start.textContent = task ? "重试读取进度" : "开始整理";
         start.disabled = false;
-        metadata.disabled = false;
+        metadata.disabled = Boolean(task);
       }
     });
   } catch (error) {

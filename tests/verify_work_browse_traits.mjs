@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { deriveWorkTraits, mediaClassificationSearch } from "../lib/work-traits.js";
 import { createCoreLibraryService } from "../src/modules/fanhao/server/library/core-library-service.js";
+import { createLibraryPathServices } from "../src/modules/fanhao/server/library/library-paths.js";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
+import { createWorkPresenterService } from "../src/modules/fanhao/server/works/presenter-service.js";
 import { createWorkFilterService } from "../src/modules/fanhao/server/works/work-filter-service.js";
 import { createCollectionQueryService } from "../src/modules/fanhao/server/user-state/collection-query-service.js";
 
@@ -24,7 +27,7 @@ function editionCount(payload, key) {
   return payload.traitFacets.editions.find((item) => item.key === key)?.count || 0;
 }
 
-function fixture(count = 50, workHasCoreCover = () => true) {
+function fixture(count = 50, workHasCoreCover = () => true, reads = null) {
   const rows = new Map();
   const works = Array.from({ length: count }, (_, index) => {
     const code = `AB-${100 + index}`;
@@ -53,12 +56,35 @@ function fixture(count = 50, workHasCoreCover = () => true) {
     if (state.fail) { state.cacheable = false; return null; }
     return rows.get(id) || null;
   };
-  const favoriteStateService = { isFavoriteWork: (id) => Number(id.split("-").pop()) % 5 === 0 };
+  const favoriteStateService = { isFavoriteWork: (id) => Number(id.split("-").pop()) % 5 === 0, publicFavoriteForWork: () => null };
   const common = {
     favoriteStateService, playbackProgressService: { getWorkProgress: () => null },
     publicWorkAvailability: (work) => ({ hasMagnet: work.infoSummary?.hasMagnet }), isVrWork: () => false,
-    workHasCoreCover, workHasLocalMarker: () => false, workInfoFacetRow
+    workHasCoreCover, workHasLocalMarker: (work, marker) => work.localMarkers?.includes(marker) === true, workInfoFacetRow
   };
+  const library = {
+    worksById: new Map(works.map(work => [work.id, work])),
+    peopleById: new Map([["person-one", { id: "person-one", name: "Catalog Person" }]])
+  };
+  const presenter = reads && createWorkPresenterService({
+    ...common,
+    actorProfileRow: () => ({ aliases: ["全宽别名"] }),
+    dbBoolOrNull: () => null,
+    displayPersonForWork: () => ({ id: "person-merged", name: "Merged Person" }),
+    displayWorkTitle: value => String(value || "").replace(/^\[A\]\./, ""),
+    firstPresentValue: (...values) => values.find(value => value != null),
+    getLibrary: () => library,
+    localWorkMarkers: () => [],
+    manualCoverStateService: { manualCoverForWork: () => { reads.card += 1; return null; } },
+    preferredPersonDisplayName: (_profile, fallback) => fallback,
+    proxiedRemoteImageUrl: value => value,
+    publicActorProfile: profile => profile,
+    publicCoreWorkCover: () => null,
+    publicWorkInfoSummary: (row, fallback) => ({ ...fallback, ...row }),
+    uniqueTextArray: values => values,
+    workInfoFacetRow: (id) => { reads.presenterFacets += 1; return workInfoFacetRow(id); },
+    workInfoDetailRow: () => ({ code: "ＤＢ-９８７" })
+  });
   const service = createWorkQueryService({
     ...common,
     actorMovieStamp: () => `fixture:${state.stamp}`,
@@ -70,12 +96,15 @@ function fixture(count = 50, workHasCoreCover = () => true) {
     clampInteger: (value, fallback, min, max) => value === null || value === "" || !Number.isFinite(Number(value)) ? fallback : Math.max(min, Math.min(max, Math.trunc(Number(value)))),
     defaultWorkLimit: 2, maxWorkLimit: 64,
     enrichLocalWorksWithActorMovieIndex: (values) => values,
-    library: { worksById: new Map(works.map((work) => [work.id, work])) },
+    library,
     peopleScopeService: {
       normalize: (scope) => scope === "western" ? "western" : "main",
       workMatches: (work, scope) => scope === "main" || Boolean(work.westernFixture)
     },
-    prewarmRemoteImagesForWorks: () => {}, publicWork: (work) => ({ id: work.id, title: work.title }),
+    prewarmCoreWorkCovers: () => { if (reads) reads.prewarm += 1; },
+    prewarmRemoteImagesForWorks: () => { if (reads) reads.prewarm += 1; },
+    publicWork: presenter?.publicWork || (work => ({ id: work.id, title: work.title })),
+    publicWorkPeopleCountRecord: presenter?.publicWorkPeopleCountRecord,
     localSearchWorkByCodeKey: () => new Map(works.map((work) => [work.infoSummary.code.replace("-", "").toLowerCase(), work])),
     localWorksByCodePrefix: () => works, fastMissingCodeSearch: () => [],
     storedWorkCodeKey: (value) => String(value).replace(/[^A-Z0-9]/gi, "").toLowerCase(),
@@ -119,6 +148,55 @@ const modes = {
   favorites: (env, url) => collectionFor(env).favoritesPayload(url),
   history: (env, url) => collectionFor(env).historyPayload(url)
 };
+
+check("workbench count projection preserves membership and cursor without card reads", () => {
+  const reads = { card: 0, prewarm: 0, presenterFacets: 0 };
+  const env = fixture(75, () => true, reads);
+  const [first, noVideo, sidecar, vrTag, western, missing] = env.works;
+  first.title = "[A].AB-100";
+  noVideo.videoCount = 0;
+  sidecar.videos = [{ id: "video", name: "AB-102.mp4" }];
+  sidecar.infos = [{ id: "subtitle", name: "AB-102.zh-CN.srt" }];
+  vrTag.relativePath = "V:\\fixture\\catalog";
+  western.westernFixture = true;
+  missing.missingLocal = true;
+  const params = { sort: "updated", filter: "localOnly", excludeWestern: "1", limit: 4096 };
+  const brief = (mode, values = {}) => mode(env, request("localOnly", { ...params, projection: "people-counts", ...values }));
+  const list = brief(modes.list, { personQuery: "全宽别名 ＤＢ_９８７" });
+  assert.equal(list.rows.length, 72, "projection uses its own bounded page size and skips empty/missing/out-of-scope works");
+  assert.equal(list.nextOffset, null);
+  assert(list.rows.every(([, personId]) => personId === "person-merged"));
+  const byId = new Map(list.rows.map(row => [row[0], row.slice(1)]));
+  assert.deepEqual(byId.get(first.id), ["person-merged", 1]);
+  assert.deepEqual(byId.get(sidecar.id), ["person-merged", 2]);
+  assert.deepEqual(byId.get(vrTag.id), ["person-merged", 4]);
+  for (const unlisted of [noVideo, western, missing]) assert.equal(byId.has(unlisted.id), false);
+
+  const search = brief(modes.search, { q: "class:all", personQuery: "ＡＢ_１００" });
+  assert.deepEqual(search.rows.filter(([, personId]) => personId), [[first.id, "person-one", 1]],
+    "search uses its lightweight person fields and a separate raw person query");
+  assert.equal(search.rows.length, list.rows.length, "unmatched person IDs still count towards the all-person total");
+  const searchAlias = brief(modes.search, { q: "class:all", personQuery: "全宽别名" });
+  assert(searchAlias.rows.every(([, personId]) => !personId), "lightweight search does not acquire full profile aliases");
+  assert.deepEqual(reads, { card: 0, prewarm: 0, presenterFacets: 0 });
+
+  env.state.stampReads = 0;
+  const regular = (offset, limit = 64) => modes.list(env, request("localOnly", { ...params, limit, offset }));
+  const regularRows = [...regular(0).works, ...regular(64).works];
+  assert.deepEqual(list.rows.map(([id]) => id), regularRows.filter(work => work.videoCount > 0).map(work => work.id));
+  assert(reads.card > 0 && reads.prewarm > 0, "normal cards still use their presentation and prewarm path");
+  assert.equal(reads.presenterFacets, 0, "list cards must use the query service's existing traits without repeating the presenter read");
+  assert(env.state.stampReads < 40, "preparing a page must not re-read the trait revision for every card");
+  assert.equal(regularRows.find(work => work.id === first.id).traits.flags.embeddedChinese, true);
+  const regularSearch = modes.search(env, request("localOnly", { ...params, q: "class:all", limit: 5 }));
+  assert(regularSearch.works.every(work => work.traits?.flags));
+  assert.equal(reads.presenterFacets, 0, "lightweight search cards use the same single traits projection");
+  const emptyOffset = regularRows.findIndex(work => work.id === noVideo.id);
+  assert.deepEqual(brief(modes.list, { offset: emptyOffset, limit: 1 }), { rows: [], nextOffset: emptyOffset + 1 });
+  assert.deepEqual(brief(modes.list, { offset: regularRows.length + 1, limit: 1 }), { rows: [], nextOffset: null });
+  assert.equal(brief(modes.list, { sort: "updated", limit: 64 }).rows.length,
+    regularRows.slice(0, 64).filter(work => work.videoCount > 0).length, "ordinary page cache does not satisfy projected reads");
+});
 
 check("favorite title/code search intersects the folder and filters before pagination", () => {
   const env = fixture(130);
@@ -198,6 +276,31 @@ check("classification search is paginated, local-only, and intersects with text 
   assert.deepEqual(search("class:ltx text fixture").works.map(({ id }) => id), ["work-1"]);
 });
 
+check("classification combines A and 4K with LTX exclusion before pagination", () => {
+  const env = fixture(7);
+  const suffixes = ["-4K", "-LTX-4K", "-4K [LTX 本地]", "-4K", "-1080p", "-4K", "-4K"];
+  for (const [index, work] of env.works.entries()) {
+    work.localMarkers = index === 3 ? [] : ["A"];
+    work.videos = [{ name: `${work.title}${suffixes[index]}.mp4` }];
+  }
+  env.works[5].videos.push({ name: "AB-105-LTX-1080p.mp4" });
+  const search = (filter, offset = 0) => env.service.searchPayload(request(filter, { q: "class:all", limit: 1, offset }));
+  const filter = "localMarkedA,quality4k,not:ltx";
+  const first = search(filter);
+  assert.equal(search("localMarkedA,quality4k").total, 5);
+  assert.equal(first.total, 2);
+  assert.deepEqual(first.works.map(({ id }) => id), ["work-0"]);
+  assert.deepEqual(search(filter, 1).works.map(({ id }) => id), ["work-6"]);
+  assert.equal(first.traitFacets.total, 2);
+  assert.equal(editionCount(first, "ltx"), 0);
+  assert.equal(first.supportsFilterExclusion, true);
+  assert.equal(search("localMarkedA,quality4k,nonLtx").total, 2);
+  assert.equal(search("localMarkedA,quality4k,not:ltxLocal").total, 4);
+  assert.deepEqual(search("quality4k,not:ltx,not:localMarkedA").works.map(({ id }) => id), ["work-3"]);
+  assert.equal(search(`quality4k,not:${tagFilter("制服,眼镜")}`).total, 3);
+  assert.equal(search("ltx,not:ltx").total, 0);
+});
+
 check("classification and opt-in catalogue reads exclude Western works before pagination and facets", () => {
   const { works, rows, service } = fixture(4);
   works[0].westernFixture = true;
@@ -231,6 +334,22 @@ check("a Western exact code does not mask an eligible copy in a scoped search", 
   assert.deepEqual(service.searchPayload(request("all", { q, excludeWestern: "1" })).works.map(({ id }) => id), [eligibleWork.id]);
 });
 
+check("relative paths use the deepest configured root and observe root changes", () => {
+  const outer = path.resolve("synthetic-library");
+  const inner = path.join(outer, "nested");
+  const file = path.join(inner, "file.mp4");
+  const roots = [`${outer}${path.sep}.`];
+  const { relativeFromRoot, rootLabel } = createLibraryPathServices({ libraryRoots: roots });
+  assert.equal(relativeFromRoot(file), `${rootLabel(roots[0])}/nested/file.mp4`);
+  roots.push(inner);
+  assert.equal(relativeFromRoot(file), `${rootLabel(inner)}/file.mp4`);
+  assert.equal(relativeFromRoot(inner), rootLabel(inner));
+  roots[1] = path.join(outer, "other");
+  assert.equal(relativeFromRoot(file), `${rootLabel(roots[0])}/nested/file.mp4`);
+  const outside = path.resolve("synthetic-library-other", "outside.mp4");
+  assert.equal(relativeFromRoot(outside), outside.replaceAll(path.sep, "/"));
+});
+
 check("library hydration preserves natural person order and reads only version-matched video dimensions", () => {
   const db = new DatabaseSync(":memory:");
   try {
@@ -253,15 +372,32 @@ check("library hydration preserves natural person order and reads only version-m
       INSERT INTO local_files VALUES (1, 'stored-1', 'video', 'fixture/AB-100-4K.mp4',
         'AB-100-4K.mp4', 'AB-100', '.mp4', 'fixture/AB-100-4K.mp4', 1234, 'one', 1, 1);
     `);
+    const libraryRoots = [];
+    const { pathWithinRoot } = createLibraryPathServices({ libraryRoots });
+    const pathReads = new Map();
+    const rootChecks = new Map();
+    const relativePathReads = new Map();
     const service = createCoreLibraryService({
       chooseCover: () => null, compareNaturalName: (a, b) => a.name.localeCompare(b.name),
       emptyLibrary: () => ({ availableRoots: [], missingRoots: [], worksById: new Map(), filesById: new Map(),
         people: [], peopleById: new Map(), totals: {} }),
-      fileBase: String, getCoreDb: () => db, hasCoreDb: () => true, libraryRoots: [],
+      fileBase: String, getCoreDb: () => db, hasCoreDb: () => true, libraryRoots,
       normalizePersonSearchValue: String, parseJsonTextArray: () => [], dbBoolOrNull: () => null,
-      personRecordFromWorks: (entry) => entry, relativeFromRoot: String,
+      personRecordFromWorks: (entry) => entry, publicRemoteUrl: String,
+      relativeFromRoot(value) {
+        relativePathReads.set(value, (relativePathReads.get(value) || 0) + 1);
+        return String(value);
+      },
       registerFiles: (index, files) => files.forEach((file) => index.filesById.set(file.id, file)),
-      sourcePathToAbsolute: (value) => String(value || ""), uniquePersonNames: (values) => values
+      sourcePathToAbsolute(value) {
+        pathReads.set(value, (pathReads.get(value) || 0) + 1);
+        return String(value || "");
+      },
+      pathWithinRoot(value, root) {
+        rootChecks.set(value, (rootChecks.get(value) || 0) + 1);
+        return pathWithinRoot(value, root);
+      },
+      uniquePersonNames: (values) => values
     });
     const loadWork = () => service.loadLibrary().worksById.get("100");
     const mediaPath = "fixture/AB-100-4K.mp4";
@@ -270,6 +406,7 @@ check("library hydration preserves natural person order and reads only version-m
       "natural sorting puts 2 before 10 and retains local-path order across case and accent ties");
     assert.equal(deriveWorkTraits(uncached.worksById.get("100")).flags.quality4k, true,
       "without a cache the explicit filename remains evidence");
+    assert.equal(pathReads.get("fixture/AB-100"), 1, "an indexed work path is normalized once during projection");
     db.exec("CREATE TABLE video_probe_cache(file_id, file_path)");
     assert.equal(loadWork().videos[0].width, undefined, "a legacy optional schema does not block library loading");
     db.exec(`DROP TABLE video_probe_cache;
@@ -287,6 +424,37 @@ check("library hydration preserves natural person order and reads only version-m
     assert.equal(deriveWorkTraits(current).flags.quality4k, false);
     db.exec("UPDATE local_files SET modified_at = 'new-file-version'");
     assert.equal(loadWork().videos[0].width, undefined, "replace invalidates measurements from previous file contents");
+
+    const root = path.resolve("synthetic-library");
+    const nestedRoot = path.join(root, "nested");
+    const personPath = path.join(nestedRoot, "Echo 10");
+    const workPath = path.join(personPath, "AB-104");
+    libraryRoots.push(root, nestedRoot);
+    db.exec(`INSERT INTO work_people VALUES (104, 2, 'actor', 0), (105, 2, 'actor', 0);
+      INSERT INTO works(id,code) VALUES (104,'AB-104'), (105,'AB-105')`);
+    const insertLocalWork = db.prepare("INSERT INTO local_works VALUES(?,?,?,'one')");
+    insertLocalWork.run(5, 104, workPath);
+    insertLocalWork.run(6, 105, path.join(personPath, "AB-105"));
+    const nested = service.loadLibrary();
+    const work = nested.worksById.get("104");
+    assert.deepEqual([work.personId, work.title, work.directoryName, work.relativePath], ["1", "AB-104", "AB-104", workPath],
+      "the deepest root supplies the path-derived person ahead of the existing fallback relation");
+    assert(nested.peopleById.get("1").sourcePaths.includes(personPath));
+    assert.equal(pathReads.get(workPath), 1);
+    assert.equal(rootChecks.get(workPath), 1, "the deepest root is found once and reused for person lookup and source path");
+    assert.equal(relativePathReads.get(personPath), 1, "works in the same person directory share its display path projection");
+    assert.equal(service.localPathPersonName(workPath), "Echo 10", "management readers still accept a work path alone");
+    assert.equal(service.localPersonSourcePath(workPath), personPath);
+
+    const updateRaw = db.prepare("UPDATE works SET raw_text = ? WHERE id = 100");
+    const cover = "https://cover.example/AB-100.jpg";
+    for (const raw of [`title: Recorded work\nimage_url: ${cover}`, JSON.stringify({ cover }), `<movie><thumb>${cover}</thumb></movie>`]) {
+      updateRaw.run(raw);
+      assert.equal(loadWork().infoSummary.imageUrl, cover, "cold hydration retains the sidecar cover across metadata formats");
+    }
+    db.exec(`INSERT INTO local_files VALUES (1, 'local-cover', 'image', 'fixture/AB-100.jpg',
+      'AB-100.jpg', 'AB-100', '.jpg', 'fixture/AB-100.jpg', 128, 'one', 0, 0)`);
+    assert.equal(loadWork().infoSummary.imageUrl, "", "a local image still suppresses the sidecar cover URL");
   } finally {
     db.close();
   }

@@ -8,6 +8,7 @@ export function createPlaybackProgressService({
   getLibrary,
   getLibraryRevision = (library) => library.scannedAt,
   publicFavoriteFolders,
+  publicFavoriteSummary,
   recentWatchedDays,
   userState,
   getUserState = () => userState,
@@ -23,10 +24,12 @@ export function createPlaybackProgressService({
     return publicVideoProgress(videoId, getUserState().progress[videoId]);
   }
 
+  function validVideoProgress(progress) {
+    return progress && Number.isFinite(progress.position) && Number.isFinite(progress.duration) && progress.duration > 0;
+  }
+
   function publicVideoProgress(videoId, progress) {
-    if (!progress || !Number.isFinite(progress.position) || !Number.isFinite(progress.duration) || progress.duration <= 0) {
-      return null;
-    }
+    if (!validVideoProgress(progress)) return null;
 
     const percent = Math.max(0, Math.min(100, (progress.position / progress.duration) * 100));
     return {
@@ -76,15 +79,39 @@ export function createPlaybackProgressService({
     return Number.isFinite(timestamp) ? timestamp : 0;
   }
 
-  function recentUnfinishedVideoProgress(matchesVideo) {
+  function recentUnfinishedVideoProgress(matchesVideo, limit = 0) {
+    const source = getUserState().progress || {};
+    if (Number.isSafeInteger(limit) && limit > 0) return limitedUnfinishedVideoProgress(source, matchesVideo, limit);
     const rows = [];
-    for (const [videoId, row] of Object.entries(getUserState().progress || {})) {
+    for (const [videoId, row] of Object.entries(source)) {
       if (!(row?.position > 5 && row.position < row.duration) || !matchesVideo(videoId)) continue;
       const progress = publicVideoProgress(videoId, row);
       if (progress) rows.push({ progress, time: progressUpdatedTime(row) });
     }
     rows.sort((left, right) => right.time - left.time);
     return rows.map(row => row.progress);
+  }
+
+  function limitedUnfinishedVideoProgress(source, matchesVideo, limit) {
+    const rows = [];
+    for (const videoId of Object.keys(source)) {
+      const row = source[videoId];
+      if (!(row?.position > 5 && row.position < row.duration) || !matchesVideo(videoId) || !validVideoProgress(row)) continue;
+      const time = progressUpdatedTime(row);
+      if (rows.length === limit && rows.at(-1).time >= time) continue;
+
+      // Equal timestamps retain their original enumeration order.
+      let first = 0;
+      let end = rows.length;
+      while (first < end) {
+        const middle = Math.floor((first + end) / 2);
+        if (rows[middle].time >= time) first = middle + 1;
+        else end = middle;
+      }
+      if (rows.length === limit) rows.pop();
+      rows.splice(first, 0, { videoId, row, time });
+    }
+    return rows.map(({ videoId, row }) => publicVideoProgress(videoId, row));
   }
 
   function progressWork(videoId, progress, firstWorkForVideo) {
@@ -129,6 +156,61 @@ export function createPlaybackProgressService({
   }
 
   function cachedHistoryEntries() {
+    const cache = cachedHistory();
+    if (!cache.ordered) {
+      cache.entries.sort(compareHistoryEntries);
+      cache.ordered = true;
+    }
+    return cache.entries;
+  }
+
+  function compareHistoryEntries(left, right) {
+    return right.updatedTime - left.updatedTime
+      || String(right.updatedAt || "").localeCompare(String(left.updatedAt || ""));
+  }
+
+  function latestHistoryEntry(cache) {
+    if (cache.ordered) return cache.entries[0];
+    if (cache.latest !== undefined) return cache.latest;
+    let latest = cache.entries[0] || null;
+    for (let index = 1; index < cache.entries.length; index += 1) {
+      const entry = cache.entries[index];
+      if (compareHistoryEntries(entry, latest) < 0) latest = entry;
+    }
+    cache.latest = latest;
+    return latest;
+  }
+
+  function countRecentHistory(cache, cutoff) {
+    const { entries, recent } = cache;
+    if (!cutoff) return entries.length;
+    // Reuse the count through the oldest included timestamp, accounting for
+    // clock rollback and leaving an entry included at its exact boundary.
+    if (recent && cutoff >= recent.cutoff && cutoff <= recent.oldest) return recent.count;
+
+    let count = 0;
+    let oldest = Infinity;
+    if (cache.ordered) {
+      let end = entries.length;
+      while (count < end) {
+        const middle = count + Math.floor((end - count) / 2);
+        if (entries[middle].updatedTime >= cutoff) count = middle + 1;
+        else end = middle;
+      }
+      if (count) oldest = entries[count - 1].updatedTime;
+    } else {
+      for (const entry of entries) {
+        const time = entry.updatedTime;
+        if (!(time >= cutoff)) continue;
+        count += 1;
+        if (time < oldest) oldest = time;
+      }
+    }
+    cache.recent = { cutoff, oldest, count };
+    return count;
+  }
+
+  function cachedHistory() {
     const library = getLibrary();
     const libraryRevision = getLibraryRevision(library);
     const userState = getUserState();
@@ -140,12 +222,13 @@ export function createPlaybackProgressService({
       && historyCache.progress === progress
       && historyCache.revision === revision
     ) {
-      return historyCache.entries;
+      return historyCache;
     }
 
     const byWorkId = new Map();
-    const progressVideoIds = new Set(Object.keys(progress));
+    const progressKeys = Object.keys(progress);
     const firstOwners = new Map();
+    let progressVideoIds = null;
     let ownerIterator = null;
     let ownerWork = null;
     let ownerVideos = null;
@@ -167,7 +250,10 @@ export function createPlaybackProgressService({
       if (legacyOwnerScan) return legacyFirstWorkForVideo(videoId);
       if (firstOwners.has(videoId)) return firstOwners.get(videoId);
       if (ownerScanDone) return null;
-      if (!ownerIterator) ownerIterator = library.worksById.values();
+      if (!ownerIterator) {
+        progressVideoIds = new Set(progressKeys);
+        ownerIterator = library.worksById.values();
+      }
 
       for (;;) {
         if (!ownerVideos || ownerVideoIndex >= ownerVideoLength) {
@@ -196,6 +282,7 @@ export function createPlaybackProgressService({
       }
     }
 
+    let eagerOrder = false;
     for (const [videoId, progressRow] of Object.entries(progress)) {
       const updatedTime = progressUpdatedTime(progressRow);
       const work = progressWork(videoId, progressRow, firstWorkForVideo);
@@ -203,17 +290,22 @@ export function createPlaybackProgressService({
 
       const existing = byWorkId.get(work.id);
       if (!existing || updatedTime > existing.updatedTime) {
+        const updatedAt = progressRow?.updatedAt || "";
+        eagerOrder ||= typeof updatedAt !== "string";
         byWorkId.set(work.id, {
           work,
-          updatedAt: progressRow?.updatedAt || "",
+          updatedAt,
           updatedTime
         });
       }
     }
 
-    const entries = [...byWorkId.values()].sort((a, b) => b.updatedTime - a.updatedTime || String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-    historyCache = { entries, library, libraryRevision, progress, revision };
-    return entries;
+    // Summary requests only need scalar counts and the newest entry. Keep
+    // legacy timestamp coercion on its original sort path for non-strings.
+    const entries = [...byWorkId.values()];
+    if (eagerOrder) entries.sort(compareHistoryEntries);
+    historyCache = { entries, ordered: eagerOrder, library, libraryRevision, progress, revision };
+    return historyCache;
   }
 
   function historyWorks(options = {}) {
@@ -274,19 +366,22 @@ export function createPlaybackProgressService({
   }
 
   function userStateSummary() {
-    const userState = getUserState();
     const library = getLibrary();
-    const favoriteCount = Object.keys(userState.favorites).filter((workId) => library.worksById.has(workId)).length;
-    const allHistory = historyEntries();
-    const recentHistory = historyEntries({ days: recentWatchedDays });
+    const favorites = publicFavoriteSummary?.();
+    const favoriteCount = favorites?.favoriteCount
+      ?? Object.keys(getUserState().favorites).filter((workId) => library.worksById.has(workId)).length;
+    const allHistory = cachedHistory();
+    const latest = latestHistoryEntry(allHistory);
+    const days = Number(recentWatchedDays || 0);
+    const cutoff = days > 0 ? Date.now() - days * 24 * 60 * 60 * 1000 : 0;
 
     return {
       favoriteCount,
-      historyCount: allHistory.length,
-      recentWatchedCount: recentHistory.length,
+      historyCount: allHistory.entries.length,
+      recentWatchedCount: countRecentHistory(allHistory, cutoff),
       recentWatchedDays,
-      latestProgressAt: allHistory[0]?.updatedAt || "",
-      favoriteFolders: publicFavoriteFolders()
+      latestProgressAt: latest?.updatedAt || "",
+      favoriteFolders: favorites?.favoriteFolders ?? publicFavoriteFolders()
     };
   }
 

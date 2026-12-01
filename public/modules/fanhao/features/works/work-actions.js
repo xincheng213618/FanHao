@@ -121,34 +121,6 @@ export function createWorkActions({
     }
   }
 
-  async function saveFavoriteToFolder(workId, folderId) {
-    const key = String(workId);
-    if (isFavoritePending(key) || isFavoriteFolderPending(key)) throw new Error("作品的收藏正在更新，请稍后重试");
-    directFavoriteWrites.add(key);
-    let data;
-    let removedWorkIds = [];
-    try {
-      data = await api(`/api/favorites/${encodeURIComponent(key)}`, { method: "PUT", body: { folderId } });
-      if (data.ok !== true || data.workId !== key || data.favorite !== true || data.favoriteFolder?.folderId !== folderId) {
-        throw new Error("未收到收藏保存结果，请重试");
-      }
-      state.favoriteFolders = data.folders || state.favoriteFolders;
-      updateWorkFavorite(workId, true, data.favoriteFolder);
-      updateCurrentWorkFavorite(workId, true, data.favoriteFolder);
-      if (state.library) state.library.user = data.user;
-      if (state.activeView === "favorites" && state.selectedFavoriteFolderId !== "all" && state.selectedFavoriteFolderId !== folderId
-          && state.works.some((item) => String(item.id) === key)) {
-        removedWorkIds = [key];
-        state.works = state.works.filter((item) => String(item.id) !== key);
-      }
-    } finally {
-      directFavoriteWrites.delete(key);
-    }
-    onCollectionStateChanged({ removedWorkIds });
-    onCurrentWorkFavoriteChanged(state.currentWork);
-    return { ...data, removedWorkIds };
-  }
-
   async function removeFavorites(workIds) {
     const ids = new Set(workIds.map(String));
     for (const id of ids) {
@@ -240,7 +212,7 @@ export function createWorkActions({
     }
   }
 
-  return { isFavoriteFolderPending, isFavoritePending, moveFavoriteToFolder, removeFavorites, saveFavoriteToFolder, syncFavoriteControl, toggleFavorite, updateWorkSnapshot };
+  return { isFavoriteFolderPending, isFavoritePending, moveFavoriteToFolder, removeFavorites, syncFavoriteControl, toggleFavorite, updateWorkSnapshot };
 }
 
 function pickFavoriteState(work) {

@@ -1,5 +1,6 @@
 import { hasActorProfilePublicationReadModel } from "../people/actor-profile-publication-schema.js";
 import { personIdentityMembers } from "../people/person-identity.js";
+import { readWorkCoverMetadata } from "./work-cover-metadata-query.js";
 
 const WORK_COVER_METADATA_BATCH_SIZE = 200;
 
@@ -294,20 +295,7 @@ export function createWorkImageService({
       if (hasCoreDb()) {
         let rows;
         try {
-          const placeholders = batch.map(() => "?").join(", ");
-          rows = getCoreDb()
-            .prepare(
-              `
-              SELECT id, CAST(owner_id AS TEXT) AS work_id, owner_id, remote_url, local_path, source, updated_at,
-                     image_blob IS NOT NULL AS has_image_blob
-              FROM fanhao_images.images
-              WHERE owner_type = 'work'
-                AND owner_id IN (${placeholders})
-                AND kind = 'cover'
-              ORDER BY owner_id ASC, CASE WHEN image_blob IS NOT NULL THEN 0 ELSE 1 END, sort_order ASC, id ASC
-              `
-            )
-            .all(...batch.map(Number));
+          rows = readWorkCoverMetadata(getCoreDb(), batch.map(Number));
         } catch (error) {
           console.warn("[core-image]", error.message);
           if (scope) {

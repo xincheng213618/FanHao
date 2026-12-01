@@ -90,6 +90,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
@@ -141,6 +142,8 @@ public class NativeShortVideoActivity extends Activity {
       return Math.max(1, value.getAllocationByteCount() / 1024);
     }
   };
+  // The main thread owns thumbnail subscriptions and cache publication.
+  private final Map<String, Set<ImageView>> thumbnailTargets = new HashMap<>();
   private final NativeShortVideoFeedReader feedReader = new NativeShortVideoFeedReader(FEED_PAGE_LIMIT, FEED_CACHE_MAX_AGE_MS);
   private final NativeShortVideoFeedPaging feedPaging = new NativeShortVideoFeedPaging();
   private final NativeShortVideoFeedRequests feedRequests = new NativeShortVideoFeedRequests();
@@ -622,6 +625,7 @@ public class NativeShortVideoActivity extends Activity {
     gallerySearchAdvancePause = null;
     Log.i(TAG, "destroy");
     destroying = true;
+    thumbnailTargets.clear();
     if (screenAwake != null) screenAwake.close();
     frameLoading.close();
     releaseAudioInterruptionHandling();
@@ -6088,20 +6092,32 @@ public class NativeShortVideoActivity extends Activity {
   }
 
   private void loadImageInto(ImageView image, String url, String cacheKey) {
-    String key = cacheKey == null || cacheKey.length() == 0 ? url : cacheKey;
+    if (destroying) return;
+    String asset = cacheKey == null ? "" : cacheKey;
+    String key = "thumbnail:" + asset.length() + ":" + asset + url;
     Bitmap cached = frameCache.get(key);
     image.setTag(key);
     if (cached != null) {
       image.setImageBitmap(cached);
       return;
     }
+    Set<ImageView> targets = thumbnailTargets.get(key);
+    if (targets != null) {
+      targets.add(image);
+      return;
+    }
+    targets = Collections.newSetFromMap(new WeakHashMap<>());
+    targets.add(image);
+    thumbnailTargets.put(key, targets);
     executor.execute(() -> {
       Bitmap bitmap = loadBitmap(url, THUMBNAIL_MAX_SIZE, THUMBNAIL_MAX_SIZE);
-      if (bitmap == null) return;
-      frameCache.put(key, bitmap);
       mainHandler.post(() -> {
-        Object liveTag = image.getTag();
-        if (liveTag != null && liveTag.equals(key)) image.setImageBitmap(bitmap);
+        Set<ImageView> listeners = thumbnailTargets.remove(key);
+        if (destroying || listeners == null || bitmap == null) return;
+        frameCache.put(key, bitmap);
+        for (ImageView target : listeners) {
+          if (key.equals(target.getTag())) target.setImageBitmap(bitmap);
+        }
       });
     });
   }

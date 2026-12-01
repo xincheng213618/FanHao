@@ -1,5 +1,6 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-840c3df8b9e4";
-import { clearCachedJsonByPrefix } from "../../../../js/cache.js?v=assets-840c3df8b9e4";
+import { fetchJson } from "../../../../js/api.js?v=assets-7b1ec4efd8a5";
+import { captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
+import { clearCachedJsonByPrefix } from "../../../../js/cache.js?v=assets-7b1ec4efd8a5";
 
 const ACTIVE_STATUSES = new Set(["queued", "running", "cleanup_pending", "rollback_pending"]);
 
@@ -24,8 +25,12 @@ export function workMoveCanManualRetry(job) {
   return job?.status !== "blocked" && (job?.status === "failed" || job?.status === "rolled_back" || workMoveNeedsCleanupRetry(job));
 }
 
-export function workMoveRequestStorageKey(baseUrl, workId) {
-  return `fanhao.android.work-move.${encodeURIComponent(String(baseUrl || "").replace(/\/+$/u, ""))}.${encodeURIComponent(String(workId || ""))}`;
+export function workMoveRequestStorageKey(baseUrl, workId, owner = "guest") {
+  const source = encodeURIComponent(String(baseUrl || "").replace(/\/+$/u, ""));
+  const work = encodeURIComponent(String(workId || ""));
+  // Unowned entries from older clients stay in the local guest scope.
+  if (owner === "guest") return `fanhao.android.work-move.${source}.${work}`;
+  return `fanhao.android.work-move.account.v1:${source}:${encodeURIComponent(owner)}:${work}`;
 }
 
 export function normalizeMoveTargetCandidate(candidate) {
@@ -45,6 +50,7 @@ export function createAndroidWorkMoveController({
   let attached = null;
   let generation = 0;
   let pollController = null;
+  const pendingStarts = new Map();
   const buttons = new Set();
   const overlayClosers = new Set();
 
@@ -60,6 +66,7 @@ export function createAndroidWorkMoveController({
   function captureScope(work) {
     return {
       baseUrl: attached?.baseUrl || baseUrl(),
+      accountScope: attached?.accountScope,
       generation,
       workId: String(work?.id || "").trim()
     };
@@ -72,11 +79,13 @@ export function createAndroidWorkMoveController({
       && String(attached?.work?.id || "") === scope.workId
       && attached?.controller?.signal?.aborted !== true
       && attached?.isActive?.() !== false
+      && scope.accountScope?.owner !== "pending"
+      && isAccountOwnerCurrent(scope.accountScope)
       && baseUrl() === scope.baseUrl;
   }
 
   function storageKey(scope) {
-    return workMoveRequestStorageKey(scope?.baseUrl || "", scope?.workId || "");
+    return workMoveRequestStorageKey(scope.baseUrl, scope.workId, scope.accountScope.owner);
   }
 
   function readStored(scope) {
@@ -102,7 +111,8 @@ export function createAndroidWorkMoveController({
   }
 
   function cleanupRetryKey(scope, jobId) {
-    return `${storageKey(scope)}.cleanup.${encodeURIComponent(String(jobId || ""))}`;
+    // The server journal owns cleanup globally. Its job ID came from an authorized request.
+    return `${workMoveRequestStorageKey(scope.baseUrl, scope.workId)}.cleanup.${encodeURIComponent(String(jobId || ""))}`;
   }
 
   function cleanupAlreadyRetried(scope, jobId) {
@@ -165,12 +175,14 @@ export function createAndroidWorkMoveController({
     detach();
     const normalizedWork = work?.id && !work?.missingLocal ? work : null;
     if (!normalizedWork) return;
-    const token = ++generation;
     const controller = new AbortController();
     const unlinkActive = linkAbort(isActive.signal, controller);
-    attached = { work: normalizedWork, job: null, baseUrl: baseUrl(), controller, isActive, unlinkActive };
-    const scope = { baseUrl: attached.baseUrl, generation: token, workId: String(normalizedWork.id) };
+    const source = baseUrl();
+    attached = { work: normalizedWork, job: null, restoring: true, baseUrl: source,
+      accountScope: captureAccountOwner(source), controller, isActive, unlinkActive };
+    const scope = captureScope(normalizedWork);
     syncButtons();
+    if (!isCurrent(scope)) return;
     try {
       const job = await restoreJob(scope, controller.signal);
       if (!isCurrent(scope) || !isActive()) return;
@@ -182,6 +194,8 @@ export function createAndroidWorkMoveController({
         attached.unresolvedRecovery = true;
         renderMessage(`迁移状态暂时无法读取：${safeError(error, "请稍后重试")}`, "quiet", false);
       }
+    } finally {
+      if (isCurrent(scope)) attached.restoring = false;
     }
   }
 
@@ -204,11 +218,18 @@ export function createAndroidWorkMoveController({
   }
 
   async function restoreJob(scope, signal) {
+    const pending = pendingStarts.get(storageKey(scope));
+    if (pending && isAccountOwnerCurrent(pending.accountScope)) {
+      const { job } = await pending.promise;
+      if (!isCurrent(scope)) return null;
+      if (job) return job;
+    }
     const stored = readStored(scope);
+    const options = { signal, accountScope: scope.accountScope };
     let job = null;
     if (stored?.jobId) {
       try {
-        job = (await request(scope.baseUrl, `/api/work-move-jobs/${encodeURIComponent(stored.jobId)}`, { signal })).job || null;
+        job = (await request(scope.baseUrl, `/api/work-move-jobs/${encodeURIComponent(stored.jobId)}`, options)).job || null;
         if (!jobMatchesScope(job, scope)) job = null;
       } catch (error) {
         if (Number(error?.status || 0) !== 404) throw error;
@@ -216,10 +237,11 @@ export function createAndroidWorkMoveController({
     }
     if (!job) {
       const query = stored?.idempotencyKey ? `?idempotencyKey=${encodeURIComponent(stored.idempotencyKey)}` : "";
-      job = (await request(scope.baseUrl, `/api/works/${encodeURIComponent(scope.workId)}/move-job${query}`, { signal })).job || null;
+      job = (await request(scope.baseUrl, `/api/works/${encodeURIComponent(scope.workId)}/move-job${query}`, options)).job || null;
       if (!jobMatchesScope(job, scope)) job = null;
     }
-    if (!job && stored && isCurrent(scope)) clearStored(scope);
+    // An exact lookup can miss an unacknowledged request that is still reaching the journal.
+    if (!job && stored?.jobId && isCurrent(scope) && readStored(scope)?.jobId === stored.jobId) clearStored(scope);
     return job;
   }
 
@@ -244,13 +266,13 @@ export function createAndroidWorkMoveController({
         let job = attached.job;
         if (!jobMatchesScope(job, scope)) return;
         if (workMoveNeedsCleanupRetry(job) && !cleanupAlreadyRetried(scope, job.id)) {
-          job = (await request(scope.baseUrl, `/api/work-move-jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST", signal: controller.signal })).job || job;
+          job = (await request(scope.baseUrl, `/api/work-move-jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST", signal: controller.signal, accountScope: scope.accountScope })).job || job;
           if (!isCurrent(scope) || !jobMatchesScope(job, scope)) return;
           markCleanupRetried(scope, job.id);
           applyJob(scope, job);
         }
         await delay(850, controller.signal);
-        const payload = await request(scope.baseUrl, `/api/work-move-jobs/${encodeURIComponent(job.id)}`, { signal: controller.signal });
+        const payload = await request(scope.baseUrl, `/api/work-move-jobs/${encodeURIComponent(job.id)}`, { signal: controller.signal, accountScope: scope.accountScope });
         if (!isCurrent(scope) || !jobMatchesScope(payload.job, scope)) return;
         applyJob(scope, payload.job || null);
         if (attached?.job?.status === "completed") await completeJob(scope, attached.job);
@@ -281,6 +303,10 @@ export function createAndroidWorkMoveController({
     const job = attached?.job;
     const scope = captureScope(work);
     if (!work || !isCurrent(scope)) return;
+    if (!job && (attached.restoring || pendingStarts.has(storageKey(scope)))) {
+      renderMessage("正在确认迁移状态。", "quiet", false);
+      return;
+    }
     if (!job && attached?.unresolvedRecovery) {
       renderMessage("迁移状态尚未确认，已保留恢复标识；请先恢复连接后再操作。", "quiet", false);
       return;
@@ -388,7 +414,7 @@ export function createAndroidWorkMoveController({
 
   async function loadMoveTargets(work, scope = captureScope(work), query = "", signal = undefined) {
     if (!isCurrent(scope)) return null;
-    const payload = await request(scope.baseUrl, `/api/works/${encodeURIComponent(scope.workId)}/move-targets?query=${encodeURIComponent(String(query || "").trim())}&limit=36`, { signal });
+    const payload = await request(scope.baseUrl, `/api/works/${encodeURIComponent(scope.workId)}/move-targets?query=${encodeURIComponent(String(query || "").trim())}&limit=36`, { signal, accountScope: scope.accountScope });
     return isCurrent(scope) ? payload?.candidates || [] : null;
   }
 
@@ -443,7 +469,7 @@ export function createAndroidWorkMoveController({
       retry.addEventListener("click", async () => {
         retry.disabled = true;
         try {
-          const payload = await request(scope.baseUrl, `/api/work-move-jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST", signal: attached?.controller?.signal });
+          const payload = await request(scope.baseUrl, `/api/work-move-jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST", signal: attached?.controller?.signal, accountScope: scope.accountScope });
           if (!isCurrent(scope) || !jobMatchesScope(payload.job, scope)) return;
           applyJob(scope, payload.job || job);
           close();
@@ -465,6 +491,8 @@ export function createAndroidWorkMoveController({
   async function startMove(work, candidate, scope = captureScope(work)) {
     const target = normalizeMoveTargetCandidate(candidate);
     if (!target || !work?.id || !isCurrent(scope)) return;
+    const key = storageKey(scope);
+    if (attached.restoring || attached.job || pendingStarts.has(key)) return;
     if (attached?.unresolvedRecovery) {
       renderMessage("迁移状态尚未确认，不能创建新任务。", "quiet", false);
       return;
@@ -478,41 +506,59 @@ export function createAndroidWorkMoveController({
     }
     const idempotencyKey = previous?.idempotencyKey || createIdempotencyKey();
     writeStored(scope, { idempotencyKey, targetId: target.id });
-    const signal = attached?.controller?.signal;
+    const pending = { accountScope: scope.accountScope, promise: submitMove(scope, target.id, idempotencyKey) };
+    pendingStarts.set(key, pending);
     try {
-      const payload = await request(scope.baseUrl, `/api/works/${encodeURIComponent(scope.workId)}/move-to-person`, {
-        method: "POST",
-        body: { personId: target.id, idempotencyKey },
-        signal
-      });
-      const job = payload?.job || null;
-      if (!job?.id) throw new Error("服务没有返回迁移任务");
-      if (!isCurrent(scope) || !jobMatchesScope(job, scope)) return;
-      applyJob(scope, job);
-      renderMessage(`已创建迁移任务：${target.name}。`, "quiet", false);
-      void pollJob(scope, attached?.controller?.signal);
-    } catch (error) {
+      const { job, error, recovered, rejected, recoveryUnavailable } = await pending.promise;
       if (!isCurrent(scope)) return;
-      let confirmedNoJob = false;
-      try {
-        const recovered = await request(scope.baseUrl, `/api/works/${encodeURIComponent(scope.workId)}/move-job?idempotencyKey=${encodeURIComponent(idempotencyKey)}`, { signal });
-        if (recovered?.job && isCurrent(scope) && jobMatchesScope(recovered.job, scope)) {
-          applyJob(scope, recovered.job);
-          renderMessage("已恢复服务端迁移任务。", "quiet", false);
-          void pollJob(scope, attached?.controller?.signal);
-          return;
-        }
-        confirmedNoJob = recovered?.job === null;
-      } catch {
-        if (isCurrent(scope)) {
-          attached.unresolvedRecovery = true;
-          renderMessage("迁移请求状态暂时无法确认，已保留恢复标识。", "quiet", false);
-        }
-        return;
+      if (job) {
+        applyJob(scope, job);
+        renderMessage(recovered ? "已恢复服务端迁移任务。" : `已创建迁移任务：${target.name}。`, "quiet", false);
+        if (job.status === "completed") await completeJob(scope, job);
+        else if (ACTIVE_STATUSES.has(job.status)) void pollJob(scope, attached.controller.signal);
+      } else if (rejected) {
+        renderMessage(`迁移任务未创建：${safeError(error, "请稍后重试")}`, "error", false);
+      } else {
+        if (recoveryUnavailable) attached.unresolvedRecovery = true;
+        renderMessage("迁移请求状态暂时无法确认，已保留恢复标识。", "quiet", false);
       }
-      if (!isCurrent(scope)) return;
-      if (confirmedNoJob) clearStored(scope);
-      renderMessage(`迁移任务未创建：${safeError(error, "请稍后重试")}`, "error", false);
+    } finally {
+      pendingStarts.delete(key);
+    }
+  }
+
+  async function submitMove(scope, personId, idempotencyKey) {
+    const path = `/api/works/${encodeURIComponent(scope.workId)}`;
+    const { accountScope } = scope;
+    function storeReceipt(job) {
+      if (!job?.id || !jobMatchesScope(job, scope) || !isAccountOwnerCurrent(accountScope)) return false;
+      const stored = readStored(scope);
+      if (stored?.idempotencyKey === idempotencyKey) writeStored(scope, { ...stored, jobId: job.id });
+      return true;
+    }
+    try {
+      // A confirmed command outlives the detail view, but stays bound to its submitting account.
+      const payload = await request(scope.baseUrl, `${path}/move-to-person`, {
+        method: "POST",
+        body: { personId, idempotencyKey },
+        accountScope
+      });
+      if (!storeReceipt(payload?.job)) throw new Error("服务没有返回可确认的迁移任务");
+      return { job: payload.job };
+    } catch (error) {
+      if (!isAccountOwnerCurrent(accountScope)) return { error };
+      try {
+        const recovered = await request(scope.baseUrl, `${path}/move-job?idempotencyKey=${encodeURIComponent(idempotencyKey)}`, { accountScope });
+        if (storeReceipt(recovered?.job)) return { job: recovered.job, recovered: true };
+        const status = Number(error?.status || 0);
+        const rejected = recovered?.job === null && status >= 400 && status < 500 && status !== 408 && error?.code !== "ACCOUNT_CHANGED";
+        if (rejected && isAccountOwnerCurrent(accountScope) && readStored(scope)?.idempotencyKey === idempotencyKey) {
+          clearStored(scope);
+        }
+        return { error, rejected };
+      } catch {
+        return { error, recoveryUnavailable: true };
+      }
     }
   }
 

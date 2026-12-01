@@ -240,6 +240,32 @@ try {
     } finally { original.close.resolve(); await replacement.release(task); await original.release(); }
   });
 
+  await run("ranged relocation can reopen the same indexed path once after recovery", async () => {
+    const recovered = harness();
+    const openRecovered = fs.promises.open;
+    let attempts = 0, lookups = 0;
+    fs.promises.open = (filePath, flags) => {
+      assert.equal(filePath, sourcePath);
+      return ++attempts === 1
+        ? Promise.reject(Object.assign(new Error("temporarily missing indexed file"), { code: "ENOENT" }))
+        : openRecovered(filePath, flags);
+    };
+    const req = request("GET", { range: "bytes=2-5" }), res = response(req);
+    const task = invoke("range", req, res, { size: bytes.length + 1 }, { resolveMissingSource: async file => {
+      lookups++;
+      return file;
+    } });
+    try {
+      await task;
+      assert.deepEqual([attempts, lookups], [2, 1]);
+      assert.equal(res.status, 206);
+      assert.equal(res.headers["Content-Range"], `bytes 2-5/${bytes.length}`);
+      assert.deepEqual(res.body(), bytes.subarray(2, 6));
+      assert.equal(recovered.count.physicalCloses, 1);
+      assertDetached(req, res);
+    } finally { await recovered.release(task); }
+  });
+
   await run("ranged relocation rejects a changed replacement size and skips genuine open errors", async () => {
     const candidate = harness({ size: bytes.length + 1 });
     const openCandidate = fs.promises.open;

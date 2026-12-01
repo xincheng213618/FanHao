@@ -54,6 +54,42 @@ async function captureNativeFeedUrls() {
     assert.equal(seed.videos[0].actions.liked, true);
     assert.equal(seed.videos[0].author.name, selected.author.name);
     assert.deepEqual(JSON.parse(custom.videos), seed);
+
+    let idReads = 0;
+    const pageSize = 48;
+    const loadedPages = 30;
+    const videos = Array.from({ length: loadedPages * pageSize }, (_, index) => ({
+      get id() {
+        idReads++;
+        return `collection-${index}`;
+      },
+      streamUrl: "/media/collection-fixture"
+    }));
+    const lastIndex = videos.length - 1;
+    videos[lastIndex].streamUrl = "";
+    const cursorBoundaries = Array.from({ length: loadedPages }, (_, pageIndex) => ({
+      endVideoId: `collection-${(pageIndex + 1) * pageSize - 1}`,
+      nextCursor: `cursor-${pageIndex + 1}`,
+      hasMore: true
+    }));
+    const collectionItem = videos[lastIndex - 19];
+    assert.equal(await feed.openNativeShortVideoFeed(collectionItem, { feedUrl: explicitPath, videos, cursorBoundaries }), true);
+    assert.equal(calls.length, 3);
+    const collection = calls.at(-1);
+    assert.equal(collection.nextCursor, `cursor-${loadedPages}`, "an unavailable boundary video still identifies the exact next collection cursor");
+    assert.equal(collection.nextOffset, lastIndex, "the fallback offset still follows the final playable video");
+    assert.equal(collection.hasMore, true);
+    assert.equal(collection.startIndex, 20);
+    const collectionIds = JSON.parse(collection.videos).videos.map(({ id }) => id);
+    assert.deepEqual(collectionIds, Array.from({ length: 39 }, (_, index) => `collection-${lastIndex - 39 + index}`));
+    assert(idReads <= 4 * videos.length, `deep collection launch must scan loaded IDs at most linearly, got ${idReads} reads for ${videos.length} rows`);
+
+    idReads = 0;
+    assert.equal(await feed.openNativeShortVideoFeed(videos[0], { feedUrl: explicitPath, videos, cursorBoundaries }), true);
+    const earlyCollection = calls.at(-1);
+    assert.equal(earlyCollection.nextCursor, "", "a later boundary outside the playable window must use the fallback offset");
+    assert.equal(earlyCollection.nextOffset, 31);
+    assert(idReads <= 70, `an early selection must stop scanning IDs at the playable window, got ${idReads} reads`);
     return [standard.feedUrl, custom.feedUrl];
   } finally {
     if (originalWindow === undefined) delete globalThis.window;

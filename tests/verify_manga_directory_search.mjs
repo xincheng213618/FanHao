@@ -9,7 +9,7 @@ const negativeOnly = process.argv.includes("--negative-only");
 assert(!(negativeOnly && pattern), "--case and --negative-only cannot be combined");
 if (!negativeOnly) {
   const current = await runMangaReaderFixture({ casePattern: pattern || "directory search:" });
-  if (!pattern) assert.equal(current.checks, 7);
+  if (!pattern) assert.equal(current.checks, 8);
 }
 if (!pattern) {
   const pagePath = "/modules/photos/manga-page.js";
@@ -31,6 +31,20 @@ if (!pattern) {
       replacement: 'return String(value || "").toLocaleLowerCase().trim();',
       casePattern: "directory search: a thousand",
       failure: /directory search must match normalized titles and the real chapter index/
+    },
+    {
+      name: "reused match order",
+      marker: "const { matches } = view;",
+      replacement: "const matches = [...list.children].filter(row => !row.hidden).map(row => view.rows.get(String(Number(row.dataset.chapterIndex))));",
+      casePattern: "directory search: a large catalog",
+      failure: /match navigation must reuse queried rows without walking the chapter DOM/
+    },
+    {
+      name: "refinement candidate reuse",
+      marker: "const candidates = query.includes(view.query) ? view.matches : view.catalogRows;",
+      replacement: "const candidates = view.catalogRows;",
+      casePattern: "directory search: a large catalog",
+      failure: /query refinement must examine only prior matches/
     },
     {
       name: "composition confirmation submit ownership",
@@ -61,5 +75,5 @@ if (!pattern) {
     }), { name: "AssertionError", message: negative.failure });
     console.log(`PASS negative control detects missing ${negative.name}`);
   }
-  console.log(`Manga directory search passed (${negativeOnly ? 0 : 7} private Chromium scenarios + 5 independent behavior negative controls; synthetic metadata and composition)`);
+  console.log(`Manga directory search passed (${negativeOnly ? 0 : 8} private Chromium scenarios + 7 independent behavior negative controls; synthetic metadata and composition)`);
 }

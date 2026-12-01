@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { attachCoreImageStore } from "../src/platform/server/core-image-store.js";
 import { createPersonDetailService } from "../src/modules/fanhao/server/people/person-detail-service.js";
 import { createWorkImageService } from "../src/modules/fanhao/server/works/image-service.js";
 import { createWorkPresenterService } from "../src/modules/fanhao/server/works/presenter-service.js";
@@ -36,6 +38,110 @@ async function readWorksRoute(url, deps) {
   }));
   return payload;
 }
+
+function coverListFixture(covers, coverMetadata, connect) {
+  const coverStatus = connect(covers.info, coverMetadata);
+  const presenter = createWorkPresenterService({ ...covers.dependencies, ...coverStatus,
+    displayPersonForWork: () => covers.person, actorProfileRow: () => null, publicActorProfile: () => null,
+    localWorkMarkers: () => [], manualCoverStateService: { manualCoverForWork: () => null },
+    publicCoreWorkCover: coverMetadata.publicCoreWorkCover, workInfoDetailRow: covers.info.detailRow,
+    publicWorkInfoSummary: covers.info.publicSummary, firstPresentValue: covers.info.firstPresentValue,
+    uniqueTextArray: uniqueText, dbBoolOrNull: value => value == null ? null : Boolean(Number(value)) });
+  const coverQuery = createWorkQueryService({ ...covers.grouped.works, ...coverStatus,
+    library: covers.library, workHasCoreCover: coverMetadata.workHasCoreCover,
+    prewarmCoreWorkCovers: coverMetadata.prewarmCoreWorkCovers, publicWork: presenter.publicWork });
+  return { coverQuery, coverStatus };
+}
+
+async function verifyNativeCoverWinners(connect) {
+  const count = 120, covers = fixture({ count });
+  const db = new DatabaseSync(":memory:");
+  try {
+    attachCoreImageStore(db, { dbPath: ":memory:" });
+    db.exec("CREATE TABLE local_works(work_id INTEGER)");
+    const addWork = db.prepare("INSERT INTO local_works VALUES(?)");
+    const insert = db.prepare(`
+      INSERT INTO fanhao_images.images(owner_type, owner_id, source_type, remote_url, local_path, image_blob, sort_order, updated_at)
+      VALUES ('work', ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (let owner = 1; owner <= count; owner++) {
+      addWork.run(owner);
+      if (owner % 5 === 0) continue;
+      for (let index = 0; index < 16; index++) {
+        const blob = owner % 3 === 1 && index < 3 && index > 0 ? Buffer.alloc(index - 1, 1) : null;
+        const local = owner % 3 === 2 && index === 0;
+        insert.run(owner, local ? "local" : "remote", local ? null : `https://fixture.test/${owner}/${index}/${"x".repeat(96)}`,
+          local ? `fixture/${owner}.jpg` : null, blob, index ? 2 : -1, `fixture-v${index}`);
+      }
+    }
+    const nativePrepare = db.prepare, reads = [];
+    db.prepare = function (sql, ...args) {
+      const statement = nativePrepare.call(this, sql, ...args);
+      if (/^EXPLAIN/u.test(sql) || !sql.includes("AS has_image_blob") || !sql.includes("fanhao_images.images")) return statement;
+      return new Proxy(statement, { get(target, key) {
+        if (key === "all") return (...input) => {
+          const selected = sql.includes("WITH requested");
+          if (selected) assert.equal(db.isTransaction, true);
+          const read = { selected, rows: 0, bytes: 0 };
+          reads.push(read);
+          const rows = target.all(...input);
+          read.rows = rows.length;
+          read.bytes = Buffer.byteLength(JSON.stringify(rows));
+          return rows;
+        };
+        return Reflect.get(target, key, target);
+      } });
+    };
+    const oldOwner = { prepare: db.prepare.bind(db) };
+    const service = owner => createWorkImageService({ getCoreDb: () => owner,
+      getStamp: () => covers.state.stamp, hasCoreDb: () => true, proxiedRemoteImageUrl: String });
+    const request = workInfoUrl("all", "title", 0, count);
+    const route = image => { const { coverQuery } = coverListFixture(covers, image, connect);
+      return () => readWorksRoute(request, { workQueryService: coverQuery }); };
+    const oldPage = await route(service(oldOwner))();
+    const page = route(service(db)), newPage = await page();
+    equal(newPage, oldPage, "selected cover metadata preserves the complete /api/works payload");
+    const coverUrl = (payload, id) => payload.works.find(work => work.id === id).cachedCover?.coverUrl;
+    assert.equal(coverUrl(newPage, "1"), "/media/core-image/2?v=fixture-v1");
+    assert.equal(coverUrl(newPage, "2"), "fixture/2.jpg");
+    assert.equal(coverUrl(newPage, "5"), undefined);
+    assert.deepEqual(reads.map(read => [read.selected, read.rows]), [[false, 1536], [true, 96]]);
+    assert(reads[1].bytes < reads[0].bytes / 8, "cold metadata transfer is bounded by one selected cover per work");
+    assert.equal(await page(), newPage, "warm route reuses the cached response");
+    assert.equal(reads.length, 2);
+    console.log(JSON.stringify({ workCoverMetadata: "bounded", old: reads[0], current: reads[1] }));
+
+    db.exec("UPDATE fanhao_images.images SET updated_at='revised' WHERE id=2");
+    covers.state.stamp = "new cover revision";
+    assert.equal(coverUrl(await page(), "1"), "/media/core-image/2?v=revised");
+    assert.equal(reads.length, 3);
+
+    const thinIds = Array.from({ length: 8 }, (_, index) => count + index + 1);
+    for (const id of thinIds) insert.run(id, "remote", `https://fixture.test/${id}`, null, null, 0, "fixture-v1");
+    assert.equal(service(db).prewarmCoreWorkCoverMetadata(thinIds).size, 8);
+    assert.deepEqual([reads.at(-1).selected, reads.at(-1).rows], [false, 8]);
+
+    const ids = covers.works.map(work => work.id);
+    for (const [unsafeId, blob] of [[9007199254740992n, null], [-9007199254740992n, Buffer.alloc(0)]]) {
+      db.prepare(`INSERT INTO fanhao_images.images(id,owner_type,owner_id,source_type,remote_url,image_blob,sort_order)
+        VALUES(?,'work',1,'remote','https://fixture.test/unsafe-id',?,-5)`).run(unsafeId, blob);
+      for (const image of [service(oldOwner), service(db)]) {
+        const failed = image.withCoverStateReadStatus(() => image.prewarmCoreWorkCoverMetadata(ids));
+        assert.equal(failed.cacheable, false, "both winning and losing unsafe ROWIDs retain the original SQLite decode failure");
+        assert.equal(failed.value.size, 0);
+      }
+      assert.deepEqual(warnings.at(-1), warnings.at(-2));
+      assert.deepEqual(reads.slice(-3).map(read => read.selected), [false, true, false]);
+      db.prepare("DELETE FROM fanhao_images.images WHERE id=?").run(unsafeId);
+    }
+
+    db.exec("ALTER TABLE fanhao_images.images RENAME TO backing; CREATE VIEW fanhao_images.images AS SELECT * FROM backing");
+    assert.equal(service(db).prewarmCoreWorkCoverMetadata(ids).get("1").updated_at, "revised");
+    assert.deepEqual([reads.at(-1).selected, reads.at(-1).rows], [false, 1536]);
+    assert.equal(db.isTransaction, false);
+  } finally { db.close(); }
+}
+
 try {
   for (const phase of ["prepare", "all"]) for (const reader of ["row", "facet"]) {
     const actual = fixture(), expected = fixture();
@@ -353,16 +459,7 @@ try {
   } };
   const coverMetadata = createWorkImageService({ getCoreDb: () => metadataDb,
     getStamp: () => covers.state.stamp, hasCoreDb: () => true, proxiedRemoteImageUrl: String });
-  const coverStatus = connect(covers.info, coverMetadata);
-  const presenter = createWorkPresenterService({ ...covers.dependencies, ...coverStatus,
-    displayPersonForWork: () => covers.person, actorProfileRow: () => null, publicActorProfile: () => null,
-    localWorkMarkers: () => [], manualCoverStateService: { manualCoverForWork: () => null },
-    publicCoreWorkCover: coverMetadata.publicCoreWorkCover, workInfoDetailRow: covers.info.detailRow,
-    publicWorkInfoSummary: covers.info.publicSummary, firstPresentValue: covers.info.firstPresentValue,
-    uniqueTextArray: uniqueText, dbBoolOrNull: value => value == null ? null : Boolean(Number(value)) });
-  const coverQuery = createWorkQueryService({ ...covers.grouped.works, ...coverStatus,
-    library: covers.library, workHasCoreCover: coverMetadata.workHasCoreCover,
-    prewarmCoreWorkCovers: coverMetadata.prewarmCoreWorkCovers, publicWork: presenter.publicWork });
+  const { coverQuery, coverStatus } = coverListFixture(covers, coverMetadata, connect);
   const coverRequest = workInfoUrl("all", "title", 0, 202);
   const coverPage = url => readWorksRoute(url, { workQueryService: coverQuery });
   const degradedCovers = await coverPage(coverRequest);
@@ -396,6 +493,7 @@ try {
   assert.deepEqual(metadataBatches, [[1]], "only works on this page without indexed covers need metadata");
   assert.equal((await readWorksRoute(personRequest, { personDetailService: personWithCovers })).works, personPage.works);
   assert.deepEqual(metadataBatches, [[1]], "the cached page must reuse its cover fallback");
+  await verifyNativeCoverWinners(connect);
   console.log(JSON.stringify({ ok: true, comparisons, fallbackComparisons, warnings: warnings.length,
     privateDatabases: fixtures.length + 1, failedFacetPrewarmQueries: 1, healthyPrewarmQueries: { facet: 1, detail: 1 },
     warmPrewarmQueries: 0, normalDetailOneShotQueries: 3,

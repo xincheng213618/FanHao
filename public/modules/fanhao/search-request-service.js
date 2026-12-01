@@ -1,5 +1,6 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPrefetchCache } from "./prefetch-cache.js?v=20261004-fanhao-requests-01";
+import { baseWorkFilter } from "./work-filter-condition.js";
 
 const PREFETCH_TTL_MS = 60 * 1000;
 const PREFETCH_LIMIT = 8;
@@ -7,6 +8,7 @@ const PREFETCH_LIMIT = 8;
 export function createSearchRequestService({ api, filter, pageSize, sort, onWorkRead = () => null }) {
   const requests = createLatestRequestGate();
   const prefetchCache = createPrefetchCache({ limit: PREFETCH_LIMIT, ttlMs: PREFETCH_TTL_MS });
+  let favoriteRevision = 0;
 
   function requestFor(query, offset = 0, overrides = {}) {
     const params = new URLSearchParams({
@@ -17,7 +19,7 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
       filter: overrides.filter ?? filter()
     });
     const path = `/api/search?${params}`;
-    return { key: path, path };
+    return { key: path, path, favoriteFiltered: params.get("filter").split(",").some((item) => baseWorkFilter(item) === "favorite") };
   }
 
   function prefetch(query, overrides) {
@@ -37,11 +39,24 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
     const target = requestFor(query, offset);
     const finishWorkRead = onWorkRead(target.path, () => request.isCurrent(), refresh);
     try {
+      let readRevision = favoriteRevision;
       const warmed = Number(offset || 0) === 0 ? consumePrefetch(target.key, request.signal) : null;
       prefetchCache.clear();
-      const warmedData = warmed ? (await warmed).data : null;
+      let data = warmed ? (await warmed).data : null;
       if (!request.isCurrent()) return null;
-      const data = warmedData ?? await api(target.path, { signal: request.signal });
+      if (data == null) {
+        readRevision = favoriteRevision;
+        data = await api(target.path, { signal: request.signal });
+      }
+      while (request.isCurrent() && readRevision !== favoriteRevision) {
+        if (offset > 0 && target.favoriteFiltered && refresh) {
+          // A favorite write can shift every offset in the previous list.
+          await refresh();
+          return null;
+        }
+        readRevision = favoriteRevision;
+        data = await api(target.path, { signal: request.signal });
+      }
       return request.isCurrent() ? data : null;
     } catch (error) {
       if (!request.isCurrent()) return null;
@@ -61,5 +76,10 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
     prefetchCache.clear();
   }
 
-  return { cancel, fetchPage, invalidatePrefetches, prefetch };
+  function invalidateFavoriteSnapshots() {
+    favoriteRevision += 1;
+    invalidatePrefetches();
+  }
+
+  return { cancel, fetchPage, invalidateFavoriteSnapshots, invalidatePrefetches, prefetch };
 }

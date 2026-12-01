@@ -1,17 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { recalculateLibraryTotals } from "../library/local-library-index-service.js";
 import { sameLocalVideo } from "../library/local-video-identity.js";
-
-function recalculateLibraryTotals(library) {
-  library.scannedAt = new Date().toISOString();
-  library.totals.people = library.people.length;
-  library.totals.works = library.worksById.size;
-  const files = [...library.filesById.values()];
-  library.totals.videos = files.filter((file) => file.type === "video").length;
-  library.totals.playableVideos = files.filter((file) => file.type === "video" && file.playable).length;
-  library.totals.images = files.filter((file) => file.type === "image").length;
-  library.totals.infoFiles = files.filter((file) => file.type === "info").length;
-}
 
 function personRecordFromWorks(person, sourcePaths, works, compareNaturalTitle) {
   const sortedWorks = works.sort(compareNaturalTitle);
@@ -53,6 +43,56 @@ function disconnectedSourceError(sourcePath, cause) {
   error.statusCode = 409;
   error.code = "PERSON_FOLDER_DISCONNECTED";
   return error;
+}
+
+function reconcileRemovedWorksPeople(library, removedWorkIds, affectedPersonIds, compareNaturalTitle) {
+  const { people, peopleById, worksById } = library;
+  // A few removals can use direct lookups without building an index.
+  const positions = affectedPersonIds.size > 8 ? new Map() : null;
+  if (positions) {
+    for (let index = 0; index < people.length && positions.size < affectedPersonIds.size; index += 1) {
+      const id = String(people[index].id);
+      if (affectedPersonIds.has(id) && !positions.has(id)) positions.set(id, index);
+    }
+  }
+  const removedPositions = new Set();
+
+  try {
+    for (const personId of affectedPersonIds) {
+      const person = peopleById.get(personId);
+      if (!person) continue;
+      const remainingWorks = (person.works || [])
+        .filter((workId) => !removedWorkIds.has(String(workId)))
+        .map((workId) => worksById.get(String(workId)))
+        .filter(Boolean);
+      const index = positions ? positions.get(personId) ?? -1 : people.findIndex((item) => String(item.id) === personId);
+      if (!remainingWorks.length) {
+        if (index >= 0) {
+          if (positions) removedPositions.add(index);
+          else people.splice(index, 1);
+        }
+        peopleById.delete(personId);
+        continue;
+      }
+
+      const sourcePaths = person.sourcePaths?.length ? [...person.sourcePaths] : [person.relativePath].filter(Boolean);
+      const nextPerson = personRecordFromWorks(person, sourcePaths, remainingWorks, compareNaturalTitle);
+      if (index >= 0) people[index] = nextPerson;
+      peopleById.set(personId, nextPerson);
+    }
+  } finally {
+    // Compact in place after the indexed pass so earlier removals never shift
+    // later matches and existing holders keep the same array.
+    if (removedPositions.size) {
+      let next = 0;
+      for (let index = 0; index < people.length; index += 1) {
+        if (removedPositions.has(index)) continue;
+        if (next !== index) people[next] = people[index];
+        next += 1;
+      }
+      people.length = next;
+    }
+  }
 }
 
 export function removeLocalWorksFromLibrary(library, workIds, compareNaturalTitle) {
@@ -104,27 +144,7 @@ export function removeLocalWorksFromLibrary(library, workIds, compareNaturalTitl
     }
   }
 
-  for (const personId of affectedPersonIds) {
-    const person = library.peopleById.get(personId);
-    if (!person) continue;
-    const remainingWorks = (person.works || [])
-      .filter((workId) => !removedWorkIds.has(String(workId)))
-      .map((workId) => library.worksById.get(String(workId)))
-      .filter(Boolean);
-    const personIndex = library.people.findIndex((item) => String(item.id) === personId);
-    if (!remainingWorks.length) {
-      if (personIndex >= 0) library.people.splice(personIndex, 1);
-      library.peopleById.delete(personId);
-      continue;
-    }
-
-    const sourcePaths = person.sourcePaths?.length
-      ? [...person.sourcePaths]
-      : [person.relativePath].filter(Boolean);
-    const nextPerson = personRecordFromWorks(person, sourcePaths, remainingWorks, compareNaturalTitle);
-    if (personIndex >= 0) library.people[personIndex] = nextPerson;
-    library.peopleById.set(personId, nextPerson);
-  }
+  reconcileRemovedWorksPeople(library, removedWorkIds, affectedPersonIds, compareNaturalTitle);
 
   library.scannedAt = new Date().toISOString();
   library.totals.people = library.people.length;

@@ -120,6 +120,7 @@ try {
   if (!legacyMetadata && !legacyCatalogError) await run("detail: reading actions and catalogue load independently", verifyDetailActionTiming);
   for (const mode of ["scroll", "page"]) await run(`chapter search: ${mode} finds literal matches in the mounted reader`, () => verifyChapterSearch(mode));
   await run("chapter search: same chapter revalidation preserves input and match", () => verifyChapterSearch("scroll", { refresh: true }));
+  await run("chapter search: bounded reverse steps keep exact Unicode offsets and wrap", verifyChapterSearchCheckpoints);
   for (const mode of ["scroll", "page"]) await run(`book text search: ${mode} paginates and opens the exact match in the reader`, () => verifyBookTextSearch(mode));
   await run("book text search: stale searches, changed chapters and older services preserve the current page", verifyBookTextSearchOwnership);
   await run("book text search: phone-only books keep chapter search offline", verifyBookTextSearchLocal);
@@ -582,6 +583,70 @@ async function verifyChapterSearch(mode, { refresh = false } = {}) {
     assert(writes.every(write => write.chapterId === chapterId && write.catalogRevision === book.catalogRevision));
   } finally { releaseRefresh(); await page.close(); }
 }
+async function verifyChapterSearchCheckpoints() {
+  const bookId = "fixture-novel-detail-cn", chapterPath = `/api/novels/${bookId}/chapters/1`;
+  const query = "a.[甲]🙂", first = "首段 A.[甲]🙂。", size = 4098, offsets = [];
+  let last = "合成长段。", book;
+  for (let index = 0; index < size; index++) {
+    last += "页".repeat(index % 4 + 1);
+    offsets.push(last.length);
+    last += index % 2 ? "a.[甲]🙂。" : "A.[甲]🙂。";
+  }
+  const content = `${first}\n\n${last}`;
+  const fixtureRunId = frozenRuns.findLast(run => run.scenario === "novel-detail-layout")?.runId;
+  const page = await launch({ width: 320, height: 568 }, { detailScene: true, fixtureRunId, prepare: async page => {
+    await page.route(url => url.pathname === chapterPath, route => route.fulfill({ json: {
+      sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision, book,
+      chapter: { id: `${bookId}-chapter-1`, bookId, index: 1, title: "合成长正文", content, charCount: content.length }
+    } }));
+    await page.route(url => url.pathname === `/api/novels/${bookId}/progress`, route => route.fulfill({ json: {} }));
+  } });
+  try {
+    book = initialData.get(page).books.find(item => item.id === bookId);
+    await page.getByRole("button", { name: `查看《${book.title}》详情`, exact: true }).click();
+    await page.locator(".novel-mobile-detail-actions .primary").click();
+    await page.locator(".novel-reader-content p").first().waitFor();
+    await page.locator(".novel-reader-screen h1").click();
+    await page.getByRole("button", { name: "查找", exact: true }).click();
+    const input = page.getByRole("searchbox", { name: "查找本章正文" });
+    await input.fill(query);
+    const status = page.getByRole("search", { name: "本章正文" }).getByRole("status");
+    assert.equal(await status.textContent(), "4,099 处匹配");
+    const readsBefore = apiReads.get(page).filter(url => new URL(url).pathname === chapterPath).length;
+    const trace = await input.evaluate((node, query) => {
+      const original = RegExp.prototype.exec;
+      const escaped = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu").source;
+      let calls = 0, matchPattern;
+      RegExp.prototype.exec = function (text) {
+        if (!matchPattern && this.source === escaped && this.flags === "giu") matchPattern = this;
+        if (this === matchPattern) calls++;
+        return original.call(this, text);
+      };
+      try {
+        const status = node.closest("section").querySelector("[role='status']");
+        const [first, last] = document.querySelectorAll(".novel-reader-content p");
+        return [true, false, false, true, true, true, true, false].map(shiftKey => {
+          calls = 0;
+          node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey, bubbles: true, cancelable: true }));
+          const range = [...CSS.highlights.get("novel-reader-search-match")][0];
+          return { calls, match: { offset: range.startOffset, text: String(range).toLowerCase(), status: status.textContent,
+            paragraph: range.startContainer.parentElement === first ? "first" : range.startContainer.parentElement === last ? "last" : "" } };
+        });
+      } finally { RegExp.prototype.exec = original; }
+    }, query);
+    const hit = (paragraph, offset, ordinal) => ({ paragraph, offset, text: query, status: `第 ${ordinal.toLocaleString("zh-CN")} / 4,099 处` });
+    const firstHit = hit("first", first.indexOf("A."), 1);
+    assert.deepEqual(trace.map(row => row.match), [
+      hit("last", offsets[size - 1], size + 1), firstHit, hit("last", offsets[0], 2), firstHit,
+      hit("last", offsets[size - 1], size + 1), hit("last", offsets[size - 2], size),
+      hit("last", offsets[size - 3], size - 1), hit("last", offsets[size - 2], size)
+    ]);
+    assert.ok(trace.every(({ calls }) => calls > 0 && calls <= 64),
+      `each match navigation scans at most one checkpoint block, got ${trace.map(row => row.calls).join(", ")}`);
+    assert.equal(apiReads.get(page).filter(url => new URL(url).pathname === chapterPath).length, readsBefore);
+  } finally { await page.close(); }
+}
+
 async function assertChapterMatch(page, expectedParagraph) {
   await frames(page);
   const actual = await page.evaluate(() => {

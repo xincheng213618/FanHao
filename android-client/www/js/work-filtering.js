@@ -1,10 +1,11 @@
 import { imageUrlForWork } from "./image.js";
-import { compareWorkPopularity, compareWorkRatingCount } from "./work-sort.js?v=assets-840c3df8b9e4";
-import { isVrWork } from "./work-source.js?v=assets-840c3df8b9e4";
-import { createWorkFilterControls } from "./work-filter-controls.js?v=assets-840c3df8b9e4";
+import { compareWorkPopularity, compareWorkRatingCount } from "./work-sort.js?v=assets-7b1ec4efd8a5";
+import { isVrWork } from "./work-source.js?v=assets-7b1ec4efd8a5";
+import { createWorkFilterControls } from "./work-filter-controls.js?v=assets-7b1ec4efd8a5";
 
 const FILTER_STORAGE_KEY = "fanhao.android.workFilter";
 const SORT_STORAGE_KEY = "fanhao.android.workSort";
+let compareWorkTitles;
 
 const WORK_FILTERS = [
   { value: "all", label: "全部" },
@@ -46,11 +47,13 @@ export function createWorkListState(context) {
   let sortMode = validValue(storedSortMode ?? context.initialSortMode, WORK_SORTS, "updated");
 
   function visibleWorks(works, options = {}) {
-    const activeFilter = normalizeFilterMode(options.filterMode ?? filterMode);
+    const activeFilters = normalizeFilterList(options.filterMode ?? filterMode);
     const activeSort = validValue(options.sortMode, WORK_SORTS, sortMode);
-    return [...works]
-      .filter((work) => workMatchesFilters(work, activeFilter))
-      .sort((a, b) => compareWorks(a, b, activeSort));
+    const source = [...works];
+    const visible = activeFilters.length
+      ? source.filter((work) => activeFilters.every((filter) => workMatchesFilter(work, filter)))
+      : source;
+    return visible.sort((a, b) => compareWorks(a, b, activeSort));
   }
 
   function getServerFilterMode() {
@@ -81,8 +84,7 @@ export function createWorkListState(context) {
   }
 
   function createWorkControls(sourceWorks, _visibleList, options = {}) {
-    const activeFilter = normalizeFilterMode(options.filterMode ?? filterMode);
-    const activeFilters = new Set(normalizeFilterList(activeFilter));
+    const activeFilters = new Set(normalizeFilterList(options.filterMode ?? filterMode));
     return createWorkFilterControls({
       activeFilters,
       filterOptions: getFilterOptions(sourceWorks, options.facets),
@@ -106,22 +108,21 @@ export function createWorkListState(context) {
   }
 
   function getFilterOptions(works = [], facets = {}) {
-    const counts = { ...filterCounts(works), ...(facets || {}) };
+    const counts = { ...facets };
+    if (!Object.hasOwn(counts, "all")) counts.all = works.length;
+    const missing = WORK_FILTERS.filter(({ value }) => !Object.hasOwn(counts, value));
+    for (const { value } of missing) counts[value] = 0;
+    if (missing.length) {
+      for (const work of works) {
+        for (const { value } of missing) {
+          if (workMatchesFilter(work, value)) counts[value] += 1;
+        }
+      }
+    }
     return WORK_FILTERS.map((option) => ({
       ...option,
       count: Math.max(0, Number(counts[option.value] || 0))
     }));
-  }
-
-  function filterCounts(works) {
-    const counts = Object.fromEntries(WORK_FILTERS.map((option) => [option.value, 0]));
-    counts.all = works.length;
-    for (const work of works) {
-      for (const option of WORK_FILTERS) {
-        if (option.value !== "all" && workMatchesFilter(work, option.value)) counts[option.value] += 1;
-      }
-    }
-    return counts;
   }
 
   function workMatchesFilter(work, mode) {
@@ -140,12 +141,6 @@ export function createWorkListState(context) {
     if (mode === "missingCover") return !work.missingLocal && !imageUrlForWork(work);
     if (mode === "vr") return isVrWork(work);
     return true;
-  }
-
-  function workMatchesFilters(work, mode) {
-    const filters = normalizeFilterList(mode);
-    if (!filters.length) return true;
-    return filters.every((filter) => workMatchesFilter(work, filter));
   }
 
   function compareWorks(a, b, activeSort = sortMode) {
@@ -213,10 +208,8 @@ export function createWorkListState(context) {
   }
 
   function byTitle(a, b) {
-    return String(a.title || a.directoryName || "").localeCompare(String(b.title || b.directoryName || ""), undefined, {
-      numeric: true,
-      sensitivity: "base"
-    });
+    compareWorkTitles ||= new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+    return compareWorkTitles(String(a.title || a.directoryName || ""), String(b.title || b.directoryName || ""));
   }
 
   return {

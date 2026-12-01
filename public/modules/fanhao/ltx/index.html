@@ -22,9 +22,10 @@
   </script>
   <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/modules/fanhao/ltx/source-ui.css">
-  <link rel="stylesheet" href="/modules/fanhao/ltx/styles.css?v=20261117-ltx-scroll">
+  <link rel="stylesheet" href="/modules/fanhao/ltx/styles.css?v=20261201-ltx-card-links">
+  <link rel="stylesheet" href="/modules/fanhao/ltx/growth-chart.css?v=20261127-ltx-growth-time">
   <link rel="modulepreload" href="/modules/fanhao/ltx/filter-views.js?v=20261113-ltx-filter-views-01">
-  <script type="module" src="/modules/fanhao/ltx/page.js?v=20261117-ltx-preview-verified"></script>
+  <script type="module" src="/modules/fanhao/ltx/page.js?v=20261201-ltx-card-links"></script>
 </head>
 <body>
   <div id="app" class="ready">
@@ -95,6 +96,7 @@
             <button id="batchLinks" class="tool primary" data-v-ff5b15bf type="button" disabled>批量操作 <b id="batchCount" data-v-ff5b15bf>0</b></button>
             <span id="results" class="result" data-v-ff5b15bf role="status"></span>
             <span id="snapshot" class="updated" data-v-ff5b15bf>正在读取本地快照…</span>
+            <button id="openGrowth" class="tool" data-v-ff5b15bf type="button" aria-haspopup="dialog" aria-controls="growthDialog">目录增长</button>
             <button id="reload" class="tool" data-v-ff5b15bf type="button">重读本地状态</button>
             <button id="openFilterViews" class="tool" data-v-ff5b15bf type="button" aria-haspopup="dialog">筛选视图</button>
             <button id="displaySettings" class="tool" data-v-ff5b15bf type="button">显示设置</button>
@@ -109,17 +111,28 @@
     </div>
   </div>
 
+  <dialog id="growthDialog" class="dialog fanhao-dialog ltx-growth-dialog" data-v-942e16ed aria-labelledby="growthTitle">
+    <div class="inner" data-v-942e16ed>
+      <div class="top" data-v-942e16ed>
+        <h2 id="growthTitle" data-v-942e16ed>目录增长</h2>
+        <form method="dialog"><button class="close" data-v-942e16ed aria-label="关闭目录增长">×</button></form>
+      </div>
+      <div id="growthChart"></div>
+    </div>
+  </dialog>
+
   <dialog id="catalogImport" class="dialog fanhao-dialog" data-v-942e16ed aria-labelledby="catalogImportTitle">
     <div class="inner" data-v-942e16ed>
       <div class="top" data-v-942e16ed>
         <h2 id="catalogImportTitle" data-v-942e16ed>更新目录</h2>
         <form method="dialog"><button class="close" data-v-942e16ed aria-label="关闭目录导入">×</button></form>
       </div>
-      <p class="note" data-v-942e16ed>官网已换域名，请更新同步脚本。按官网提示完成验证，FanHao 收到可用目录后会自动导入。</p>
+      <p class="note" data-v-942e16ed>只拉新增用于追新。要同步已有条目的修改和下架，请用完整同步。按官网提示完成验证，并保持小窗打开。</p>
       <div class="fanhao-import-actions">
-        <button id="openCatalogSync" class="btn primary" data-v-942e16ed type="button">打开并同步</button>
+        <button id="openRecentSync" class="btn primary" data-v-942e16ed type="button">只拉新增</button>
+        <button id="openCatalogSync" class="btn" data-v-942e16ed type="button">完整同步</button>
         <button id="catalogImportClipboard" class="btn" data-v-942e16ed type="button">从剪贴板导入目录</button>
-        <a class="btn" data-v-942e16ed href="/modules/fanhao/ltx/fanhao-ltx-sync-v2.user.js?v=2.0.0" target="_blank" rel="noopener">安装或更新同步脚本</a>
+        <a class="btn" data-v-942e16ed href="/modules/fanhao/ltx/fanhao-ltx-sync-v2.user.js?v=2.3.5" target="_blank" rel="noopener">安装或更新同步脚本</a>
       </div>
       <details id="catalogImportManual">
         <summary>手动导入 JSON</summary>
@@ -195,6 +208,15 @@
         <button id="stopBatch" class="btn" data-v-942e16ed type="button" hidden>停止</button>
         <button id="submitBatch" class="btn primary" data-v-942e16ed type="button" disabled>逐条添加</button>
       </div>
+    </div>
+  </dialog>
+  <dialog id="resourceLinksDialog" class="dialog fanhao-dialog fanhao-resource-dialog" data-v-942e16ed aria-labelledby="resourceLinksTitle">
+    <div class="inner" data-v-942e16ed>
+      <div class="top" data-v-942e16ed>
+        <h2 id="resourceLinksTitle" data-v-942e16ed></h2>
+        <form method="dialog"><button class="close" data-v-942e16ed aria-label="关闭资源链接">×</button></form>
+      </div>
+      <ul id="resourceLinksList" class="fanhao-resource-links"></ul>
     </div>
   </dialog>
   <dialog id="coverDialog" class="dialog fanhao-dialog fanhao-cover-dialog" data-v-942e16ed aria-labelledby="coverTitle">

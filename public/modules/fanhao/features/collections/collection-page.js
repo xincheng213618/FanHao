@@ -22,6 +22,7 @@ export function createCollectionPage(deps) {
   const { api, appendLoadedWorkPage, els, formatNumber, hidePersonProfile, onWorkRead = () => null, renderEmpty, renderStatsForWorks, renderWorks, resetWorkPaging, setMainHeader, state } = deps;
   const getNavigationIntent = deps.getNavigationIntent || (() => null);
   const onHistoryFilterChange = deps.onHistoryFilterChange || (() => {});
+  const canRefreshHistory = deps.canRefreshHistory || (() => true);
   const onFavoriteFilterChange = deps.onFavoriteFilterChange || (() => {});
   const isFavoriteWritePending = deps.isFavoriteWritePending || (() => false);
   const removeFavoriteBatch = deps.removeFavoriteBatch;
@@ -32,6 +33,7 @@ export function createCollectionPage(deps) {
   const loadedShapes = { collection: null, vr: null };
   const loadedFavoriteIds = new Set();
   let pendingRead = null;
+  let historyNeedsRefresh = false;
   let readRevision = 0;
   let folderMutationPending = false;
   let favoriteBatch = null;
@@ -56,6 +58,7 @@ export function createCollectionPage(deps) {
     readRevision += 1;
     collectionRequests.cancel();
     pendingRead = null;
+    historyNeedsRefresh = false;
     resetAppendOwners();
     loadedFavoriteIds.clear();
     for (const prefix of ["collection", "vr"]) {
@@ -90,8 +93,10 @@ export function createCollectionPage(deps) {
   }
 
   function finishRead(request) {
-    if (pendingRead === request) pendingRead = null;
     request.finish();
+    if (pendingRead !== request) return;
+    pendingRead = null;
+    refreshChangedHistory();
   }
 
   function showReadRecovery(view, path, error, loader) {
@@ -123,6 +128,18 @@ export function createCollectionPage(deps) {
 
   function invalidatePrefetches() {
     collectionPrefetches.clear();
+  }
+
+  function invalidateHistoryProgress() {
+    for (const [key, entry] of collectionPrefetches) if (entry.view === "history") collectionPrefetches.delete(key);
+    historyNeedsRefresh = state.activeView === "history";
+    refreshChangedHistory();
+  }
+
+  function refreshChangedHistory() {
+    if (historyNeedsRefresh && state.activeView === "history" && !pendingRead && canRefreshHistory()) {
+      void loadHistory({ background: true });
+    }
   }
 
   function onCollectionStateChanged({ removedWorkIds = [] } = {}) {
@@ -189,14 +206,14 @@ export function createCollectionPage(deps) {
     return `/api/favorites?${params}`;
   }
 
-  function historyPath(offset = 0, range = state.selectedHistoryRange) {
+  function historyPath(offset = 0, range = state.selectedHistoryRange, limit = collectionPageSize()) {
     const params = new URLSearchParams();
     params.set("filter", state.filterMode || "all");
     params.set("sort", state.sortMode || "progress");
     if (range && range !== "all") params.set("days", range);
     if (state.selectedHistoryWatch && state.selectedHistoryWatch !== "all") params.set("watch", state.selectedHistoryWatch);
     if (state.historyQuery) params.set("q", state.historyQuery);
-    params.set("limit", String(collectionPageSize()));
+    params.set("limit", String(limit));
     params.set("offset", String(offset || 0));
     return `/api/history?${params}`;
   }
@@ -581,7 +598,9 @@ export function createCollectionPage(deps) {
       favoriteBatch.message = "";
       if (!input.checked) favoriteBatch.ids.delete(id);
       else addFavoriteBatchId(id);
-      syncFavoriteBatchControls();
+      const selected = favoriteBatch.ids.has(id);
+      if (input.checked !== selected) input.checked = selected;
+      syncFavoriteBatchControls({ syncInputs: false });
     });
     label.append(input, "选择");
     return label;
@@ -602,7 +621,7 @@ export function createCollectionPage(deps) {
     syncFavoriteBatchControls();
   }
 
-  function syncFavoriteBatchControls() {
+  function syncFavoriteBatchControls({ syncInputs = true } = {}) {
     const { open, notice, merge } = favoriteBatchControls || {};
     if (open) {
       open.hidden = Boolean(favoriteBatch);
@@ -629,9 +648,13 @@ export function createCollectionPage(deps) {
       remove.disabled = !count || Boolean(favoriteBatchWrite);
       remove.textContent = favoriteBatchWrite === "remove" ? "正在取消收藏" : "取消收藏";
     }
-    for (const input of els.workGrid.querySelectorAll("[data-favorite-batch-work]")) {
-      input.checked = favoriteBatch.ids.has(input.dataset.favoriteBatchWork);
-      input.disabled = Boolean(favoriteBatchWrite);
+    if (syncInputs) {
+      const disabled = Boolean(favoriteBatchWrite);
+      for (const input of els.workGrid.querySelectorAll("[data-favorite-batch-work]")) {
+        const selected = favoriteBatch.ids.has(input.dataset.favoriteBatchWork);
+        if (input.checked !== selected) input.checked = selected;
+        if (input.disabled !== disabled) input.disabled = disabled;
+      }
     }
   }
 
@@ -655,12 +678,24 @@ export function createCollectionPage(deps) {
     try {
       const data = action === "remove" ? await removeFavoriteBatch(workIds)
         : await api("/api/favorites/batch-move", { method: "PUT", body: { workIds, folderId: destination.id } });
-      if (action === "move" && (data.ok !== true || data.folderId !== destination.id)) throw new Error("未收到批量移动结果，请重试");
+      if (action === "move") {
+        const confirmedIds = new Set(Array.isArray(data?.workIds) ? data.workIds : []);
+        if (data?.ok !== true || data.folderId !== destination.id || data.workIds?.length !== workIds.length
+          || confirmedIds.size !== workIds.length || workIds.some(id => !confirmedIds.has(id))
+          || !Number.isSafeInteger(data.movedCount) || data.movedCount < 0 || data.movedCount > workIds.length) {
+          throw new Error("未收到完整的批量移动结果，请重试");
+        }
+      }
       invalidatePrefetches();
       if (favoriteBatch === batch && ownsFavoriteBatch(batch)) {
-        const name = destination && (data.folders?.find((folder) => folder.id === destination.id)?.name || destination.name);
-        favoriteBatchNotice = { ...favoriteBatchScope(), message: action === "remove"
-          ? `已取消收藏 ${formatNumber(workIds.length)} 部作品` : `已将 ${formatNumber(workIds.length)} 部作品归入「${name}」` };
+        let message = `已取消收藏 ${formatNumber(workIds.length)} 部作品`;
+        if (action === "move") {
+          const name = data.folders?.find((folder) => folder.id === destination.id)?.name || destination.name;
+          const alreadyInFolder = workIds.length - data.movedCount;
+          message = data.movedCount ? `已将 ${formatNumber(data.movedCount)} 部作品归入「${name}」` : `所选作品均已在「${name}」`;
+          if (data.movedCount && alreadyInFolder) message += `，${formatNumber(alreadyInFolder)} 部原已在目标收藏夹`;
+        }
+        favoriteBatchNotice = { ...favoriteBatchScope(), message };
         restoreFocus = action === "remove" && hadFocus;
         closeFavoriteBatch();
       }
@@ -701,25 +736,32 @@ export function createCollectionPage(deps) {
   async function loadHistory(options = {}) {
     if (state.activeView !== "history") return;
     const append = Boolean(options.append);
+    const background = Boolean(options.background);
+    const navigation = getNavigationIntent();
     const offset = append ? pageOffset("collection") : 0;
-    const request = beginRead("collection", append);
-    if (!append) {
+    const limit = background ? Math.max(collectionPageSize(), state.collectionRawLoaded || 0) : undefined;
+    if (!append) historyNeedsRefresh = false;
+    // Keep the painted range and cursor in place until a fresh snapshot succeeds.
+    const request = beginRead("collection", append || background);
+    if (!append && !background) {
       els.workGrid.innerHTML = `<div class="empty-state">正在加载观看记录</div>`;
       renderHistoryControls();
     }
-    const path = historyPath(offset);
+    const path = historyPath(offset, state.selectedHistoryRange, limit);
     const query = state.historyQuery || "";
-    const finishWorkRead = onWorkRead(path, () => isCurrentRead(request, "history", path));
+    const ownsRead = () => navigation === getNavigationIntent() && isCurrentRead(request, "history", path);
+    const finishWorkRead = onWorkRead(path, ownsRead);
     try {
-      const data = await fetchCollectionPage("history", path, request);
-      if (!isCurrentRead(request, "history", path)) return;
+      const data = background ? await api(path, { signal: request.signal, cache: "no-store" })
+        : await fetchCollectionPage("history", path, request);
+      if (!ownsRead()) return;
       const watch = state.selectedHistoryWatch || "all";
       if (watch !== "all" && data.watch !== watch) throw new Error("服务未返回对应的观看状态，可切回全部状态查看记录。");
       if (query && data.query !== query) throw new Error("当前服务未返回观看记录搜索结果，清除搜索可继续浏览。");
       applyCollectionWorks(data, append, offset, "collection");
       loadedShapes.collection = requestShape(path);
       state.collectionTraitFacets = data.traitFacets || null;
-      if (!append) resetWorkPaging();
+      if (!append && !background) resetWorkPaging();
       const rangeLabel = historyLabel(state.selectedHistoryRange);
       const total = state.collectionTotal;
       const statusLabel = HISTORY_WATCH_STATES.find(option => option.value === watch)?.label;
@@ -730,9 +772,9 @@ export function createCollectionPage(deps) {
       renderHistoryControls(focusedOption);
       if (append) appendLoadedWorkPage();
       else renderWorks(query ? "当前观看记录中没有匹配的作品。" : watch === "all" ? "暂无观看记录。" : `当前范围内暂无${statusLabel}的作品。`);
-      if (!append && !query) warmHistoryRanges();
+      if (!append && !background && !query) warmHistoryRanges();
     } catch (error) {
-      if (!isCurrentRead(request, "history", path)) return;
+      if (!ownsRead() || background) return;
       if (append) throw error;
       showReadRecovery("history", path, error, loadHistory);
     } finally {
@@ -922,6 +964,8 @@ export function createCollectionPage(deps) {
   }
 
   async function mutateFavoriteFolder(path, options, sourceFolderId = "", mergeTargetId = "") {
+    const origin = favoriteBatchScope();
+    const originReadRevision = readRevision;
     folderMutationPending = true;
     setFolderMutationPending();
     invalidatePrefetches();
@@ -932,8 +976,6 @@ export function createCollectionPage(deps) {
         throw new Error("未收到收藏夹合并结果，请刷新收藏夹后重试");
       }
       invalidatePrefetches();
-      // Refresh favorites without cancelling a later navigation to history or VR.
-      if (state.activeView === "favorites") collectionRequests.cancel();
       state.favoriteFolders = data.folders || state.favoriteFolders;
       if (state.library && data.user) state.library.user = data.user;
       const destination = data.deletedFolderId ? data.destinationFolder || data.defaultFolder : data.folder;
@@ -946,17 +988,23 @@ export function createCollectionPage(deps) {
           }
         }
       }
-      if (data.deletedFolderId && state.selectedFavoriteFolderId === data.deletedFolderId) {
+      const deletedSelectedFolder = data.deletedFolderId && state.selectedFavoriteFolderId === data.deletedFolderId;
+      if (deletedSelectedFolder) {
         state.selectedFavoriteFolderId = destination?.id || "default";
         if (state.activeView === "favorites") {
           onFavoriteFilterChange({ replace: true });
           if (mergeTargetId) favoriteBatchNotice = { ...favoriteBatchScope(), message: `已将 ${formatNumber(data.movedCount)} 部收藏合并到「${destination.name}」` };
         }
       }
-      await loadFavorites();
+      if (state.activeView === "favorites") {
+        const shape = requestShape(favoritesPath());
+        const unchangedRead = originReadRevision === readRevision && ownsFavoriteBatch(origin);
+        // Keep the current retry surface when a newer favorites read failed.
+        if (deletedSelectedFolder || unchangedRead || loadedShapes.collection === shape || pendingRead?.favoriteShape === shape) await loadFavorites();
+      }
     } catch (error) {
       if (mergeTargetId) throw error;
-      if (error?.code !== "ACCOUNT_CHANGED") window.alert(error.message || "收藏夹更新失败");
+      if (ownsFavoriteBatch(origin) && error?.code !== "ACCOUNT_CHANGED") window.alert(error.message || "收藏夹更新失败");
     } finally {
       folderMutationPending = false;
       setFolderMutationPending();
@@ -1015,5 +1063,7 @@ export function createCollectionPage(deps) {
     focusTarget?.focus({ preventScroll: true });
   }
 
-  return { cancelPendingRequests, createFavoriteBatchSelection, invalidatePrefetches, onCollectionStateChanged, loadFavorites, loadHistory, loadMoreCollectionWorks, loadMoreVrWorks, loadVrWorks, prefetch, refreshFavoriteFolderCounts, refreshMovedFavorite, renderFavoriteFolderControls };
+  return { cancelPendingRequests, createFavoriteBatchSelection, invalidatePrefetches, invalidateHistoryProgress, onCollectionStateChanged,
+    loadFavorites, loadHistory, loadMoreCollectionWorks, loadMoreVrWorks, loadVrWorks, prefetch, refreshChangedHistory,
+    refreshFavoriteFolderCounts, refreshMovedFavorite, renderFavoriteFolderControls };
 }

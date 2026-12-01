@@ -31,6 +31,7 @@ export function createStudioSeriesPicker({ formatNumber, selectSeries }) {
   const list = dialog.querySelector("ul");
   const status = dialog.querySelector("[role=status]");
   const more = dialog.querySelector(".studio-series-picker-more");
+  const orders = new Map();
   let owner, series = [], matches = [], shown = 0;
 
   function choose(item) {
@@ -69,13 +70,27 @@ export function createStudioSeriesPicker({ formatNumber, selectSeries }) {
 
   function filter() {
     const words = normalize(input.value).split(/\s+/).filter(Boolean);
-    const compare = sort.value === "name" ? byName : compareSeriesByLocalCount;
-    matches = series.filter(({ searchText }) => words.every((word) => searchText.includes(word)))
-      .sort((left, right) => compare(left.item, right.item));
+    const nameOrder = sort.value === "name";
+    const ordered = orders.get(nameOrder);
+    const source = ordered || series;
+    const previous = matches;
+    matches = words.length ? source.filter(({ searchText }) => words.every((word) => searchText.includes(word))) : source;
+    if (!ordered) {
+      const compare = nameOrder ? byName : compareSeriesByLocalCount;
+      if (matches === series) matches = [...series];
+      matches.sort((left, right) => compare(left.item, right.item));
+      if (matches.length === series.length) orders.set(nameOrder, matches);
+    }
+    const visible = matches.slice(0, PAGE_SIZE);
+    const summary = matches.length ? `${formatNumber(matches.length)} / ${formatNumber(series.length)} 个系列` : "没有匹配的系列。";
+    if (status.textContent !== summary) status.textContent = summary;
+    if (list.scrollTop) list.scrollTop = 0;
+    if (visible.length === shown && visible.every((entry, index) => previous[index] === entry)) {
+      more.hidden = shown >= matches.length;
+      return;
+    }
     shown = 0;
     list.replaceChildren();
-    list.scrollTop = 0;
-    status.textContent = matches.length ? `${formatNumber(matches.length)} / ${formatNumber(series.length)} 个系列` : "没有匹配的系列。";
     appendMatches();
   }
 
@@ -96,12 +111,15 @@ export function createStudioSeriesPicker({ formatNumber, selectSeries }) {
     if (dialog.open) return;
     owner = null;
     series = matches = [];
+    shown = 0;
+    orders.clear();
     list.replaceChildren();
   });
   document.body.append(dialog);
   return {
     open(studio, items, selectedId, launcher) {
       owner = { studioId: String(studio.id), selectedId: String(selectedId), launcher };
+      orders.clear();
       series = items.map((item) => {
         const prefixes = [...new Set([item.primaryPrefix, ...(item.prefixes || []).map(({ prefix }) => prefix)].filter(Boolean))];
         return { item, prefixes, searchText: normalize([item.name, ...prefixes].join(" ")) };

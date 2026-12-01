@@ -6,8 +6,8 @@
 import { ensureMusicState } from "./state.js?v=20261113-music-track-sleep-01";
 import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
 import { createMusicApi } from "./api.js?v=20261113-music-batch-remove-01";
-import { createMusicPlayer } from "./player/engine.js?v=20261113-music-track-sleep-01";
-import { createMusicActions } from "./actions.js?v=20261113-music-track-sleep-01";
+import { createMusicPlayer } from "./player/engine.js?v=20261120-music-initial-progress-01";
+import { createMusicActions } from "./actions.js?v=20261120-music-initial-progress-01";
 import { isLocalTrackSearch, matchingTrackPositions } from "./list-search.js";
 import { createComponents } from "./views/components.js";
 import { createLyricFinder } from "./views/lyric-finder.js";
@@ -81,6 +81,7 @@ export function createMusicPage(deps) {
   let trackReturnHistoryOwner = "";
   const listMoreRecords = new WeakMap();
   const listResultRecords = new WeakMap();
+  const localTrackSearchViews = new WeakMap();
   let appendFocusRestore = null;
   let pendingListAppend = null;
   let appendViewportRestore = null;
@@ -99,6 +100,7 @@ export function createMusicPage(deps) {
         actions.reportPlayedOnce();
         updatePlaybackUi();
       },
+      onPositionReady: () => actions.reportPlayedOnce({ reclaim: false }),
       onPause: () => {
         actions.saveProgressSoon(null, { immediate: true });
         updatePlaybackUi();
@@ -194,7 +196,8 @@ export function createMusicPage(deps) {
     trackSelectionPlaylistAdded,
     refreshMusicLibraryContent,
     appendLibraryTrackPage,
-    appendSearchTrackPage,
+    appendIdleLibraryTrackPage,
+    appendSearchTrackPage: appendStableLibraryTrackPage,
     appendArtistPage,
     appendAlbumPage,
     restoreMusicPanelScroll,
@@ -508,16 +511,18 @@ export function createMusicPage(deps) {
     syncFavoriteFeedback();
   }
 
-  function refreshMusicLibraryContent() {
+  function refreshMusicLibraryContent({ localSearch = false } = {}) {
     const shell = els.workGrid?.querySelector?.(".music-shell.music-library-page");
     const currentPanel = shell?.querySelector?.(".music-track-panel");
     if (!shell || !currentPanel || state.music.trackPageOpen) return false;
+    const positions = localSearch ? localTrackPositions() : undefined;
+    if (localSearch && retainLocalTrackSearchRows(currentPanel, positions)) return true;
     const mountedTrackId = shell.querySelector(".music-now-panel")?.dataset.musicTrackId || "";
     const inputFocus = captureMusicInputFocus();
     unregisterMusicTrackElements(currentPanel);
     currentTrackIndicatorMap = new Map();
     suggestionBox = null;
-    const nextPanel = renderTrackPanel();
+    const nextPanel = renderTrackPanel(positions);
     const retained = retainScopedTrackSearch(currentPanel, nextPanel) || retainMusicSortControls(currentPanel, nextPanel);
     if (!retained) currentPanel.replaceWith(nextPanel);
     refreshLibrarySidebars();
@@ -764,7 +769,7 @@ export function createMusicPage(deps) {
     close.textContent = "×";
     close.setAttribute("aria-label", "关闭音乐资料库");
     close.addEventListener("click", closeLibraryDrawer);
-    if (canManageWebLibrary(true)) drawerActions.append(scan);
+    if (canManageWebLibrary()) drawerActions.append(scan);
     if (!embedded) drawerActions.append(close);
     drawerHeader.append(drawerTitle, drawerActions);
     const libraryList = document.createElement("div");
@@ -795,7 +800,7 @@ export function createMusicPage(deps) {
     importPlaylistButton.className = "music-create-playlist";
     importPlaylistButton.textContent = "导入 M3U";
     importPlaylistButton.addEventListener("click", () => actions.importPlaylistM3uFromPrompt().catch(showError));
-    if (canManageWebLibrary(true)) playlists.append(importPlaylistButton);
+    if (canManageWebLibrary()) playlists.append(importPlaylistButton);
 
     const languageList = document.createElement("div");
     languageList.className = "music-artist-list music-language-list";
@@ -960,7 +965,7 @@ export function createMusicPage(deps) {
       state.music.artistId,
       state.music.albumId,
       state.music.rescanning,
-      canManageWebLibrary(true),
+      canManageWebLibrary(),
       Number(totals.tracks || state.music.data?.total || 0),
       Number(totals.artists || 0),
       Number(totals.albums || 0),
@@ -1193,7 +1198,7 @@ export function createMusicPage(deps) {
   }
 
   // ================= 曲目列表 =================
-  function renderTrackPanel() {
+  function renderTrackPanel(knownPositions) {
     if (state.music.mode === "home") return home.renderHomePanel();
     if (state.music.mode === "report") return home.renderReportPanel();
     if (state.music.mode === "artists") return renderArtistPanel();
@@ -1204,7 +1209,7 @@ export function createMusicPage(deps) {
     const localSearch = isLocalTrackSearch(mode);
     const scopedSearch = localSearch || mode === "smart";
     const query = state.music.query || "";
-    const positions = localSearch && query ? matchingTrackPositions(tracks, query) : null;
+    const positions = knownPositions === undefined && localSearch ? localTrackPositions() : knownPositions ?? null;
     const visibleTracks = positions ? positions.map(index => tracks[index]) : tracks;
     const selection = currentTrackSelection();
     const panel = document.createElement("section");
@@ -1220,18 +1225,19 @@ export function createMusicPage(deps) {
     const headingMeta = document.createElement("small");
     if (scopedSearch) headingMeta.setAttribute("role", "status");
     headingMeta.textContent = failure ? "列表读取失败" : positions
-      ? `匹配 ${formatNumber(visibleTracks.length)} / 共 ${formatNumber(tracks.length)} 首`
+      ? scopedTrackMatchStatus(visibleTracks.length, tracks.length)
       : mode === "smart" && query ? `匹配 ${formatNumber(state.music.data?.total || 0)} 首`
       : actions.currentMusicMeta();
     headingText.append(headingTitle, headingMeta);
     const headingActions = document.createElement("div");
     headingActions.className = "music-panel-actions";
-    if (visibleTracks.length && !failure && !selection && actions.canSelectListTracks()) {
+    const selectionAvailable = Boolean(visibleTracks.length && !failure && !selection && actions.canSelectListTracks());
+    const owner = { current: selectionAvailable || localSearch ? currentListOwner() : null };
+    if (selectionAvailable) {
       const start = trackSelectionButton("多选", "open");
-      const owner = currentListOwner();
       start.addEventListener("click", () => {
-        if (!start.isConnected || !isListOwnerCurrent(owner) || !actions.canSelectListTracks()) return;
-        trackSelection = { owner, selected: new Set(), loaded: new Set() };
+        if (!start.isConnected || !isListOwnerCurrent(owner.current) || !actions.canSelectListTracks()) return;
+        trackSelection = { owner: owner.current, selected: new Set(), loaded: new Set() };
         trackSelectionFeedback = null;
         refreshTrackSelection("all");
       });
@@ -1280,7 +1286,8 @@ export function createMusicPage(deps) {
     panel.append(heading, controls);
     if (selection) panel.append(renderTrackSelectionToolbar(selection));
     const selectionResult = trackSelectionFeedback;
-    if (selectionResult && isListOwnerCurrent(selectionResult.owner)) {
+    const showSelectionResult = selectionResult && isListOwnerCurrent(selectionResult.owner);
+    if (showSelectionResult) {
       const feedback = document.createElement("p");
       feedback.className = "music-track-selection-feedback";
       const status = document.createElement("span");
@@ -1299,7 +1306,37 @@ export function createMusicPage(deps) {
       panel.append(feedback);
     }
     panel.append(table);
+    if (localSearch && !failure && !selection && !showSelectionResult && visibleTracks.length && !more && owner.current) {
+      localTrackSearchViews.set(table, { tracks, positions, headingMeta, owner, selectionAvailable });
+    }
     return panel;
+  }
+
+  function scopedTrackMatchStatus(matches, total) {
+    return `匹配 ${formatNumber(matches)} / 共 ${formatNumber(total)} 首`;
+  }
+
+  function localTrackPositions() {
+    const { data, query } = state.music;
+    return query ? matchingTrackPositions(data?.tracks || [], query) : null;
+  }
+
+  function retainLocalTrackSearchRows(panel, positions) {
+    const view = localTrackSearchViews.get(panel.querySelector(".music-track-table"));
+    if (!view || view.tracks !== state.music.data?.tracks || state.music.loading || state.music.loadingMore
+      || state.music.hasMore || actions.getListReadFailure()) return false;
+    const owner = currentListOwner();
+    if (!owner || owner.account !== view.owner.current.account || owner.revision !== view.owner.current.revision
+      || view.selectionAvailable !== actions.canSelectListTracks()) return false;
+    const { tracks, positions: previous } = view;
+    const count = positions?.length ?? tracks.length;
+    // A full match always has the same source order as the unfiltered list.
+    if (count !== (previous?.length ?? tracks.length) || (positions && previous && positions.some((index, position) => index !== previous[position]))) return false;
+    view.positions = positions;
+    view.owner.current = owner;
+    const status = positions ? scopedTrackMatchStatus(count, tracks.length) : actions.currentMusicMeta();
+    if (view.headingMeta.textContent !== status) view.headingMeta.textContent = status;
+    return true;
   }
 
   function trackSearchScope() {
@@ -1333,7 +1370,7 @@ export function createMusicPage(deps) {
         panel.dataset.musicListQuery = query;
         panel.scrollTop = 0;
         router.replace(router.overrides());
-        if (!refreshMusicLibraryContent()) renderView();
+        if (!refreshMusicLibraryContent({ localSearch: true })) renderView();
       } else searchTimer = window.setTimeout(load, MUSIC_LIBRARY_SEARCH_DEBOUNCE_MS);
     }, { retireOnComposition: !local, ownsSearch });
     input.addEventListener("keydown", event => {
@@ -1758,14 +1795,21 @@ export function createMusicPage(deps) {
     return true;
   }
 
-  function appendSearchTrackPage(tracks, previousCount) {
+  function appendIdleLibraryTrackPage(tracks, previousCount) {
+    const nowPanel = els.workGrid?.querySelector?.(".music-shell.music-library-page .music-now-panel");
+    const previewTrackId = nowPanel?.dataset.musicTrackId;
+    if (!previewTrackId || previewTrackId !== state.music.queue[0]?.id) return false;
+    return appendStableLibraryTrackPage(tracks, previousCount);
+  }
+
+  function appendStableLibraryTrackPage(tracks, previousCount) {
     const panel = els.workGrid?.querySelector?.('.music-track-panel[data-music-list-mode="library"]');
     if (!panel || panel.dataset.musicListQuery !== state.music.query || !previousCount || tracks.length < previousCount) return false;
     const more = panel.querySelector(".music-load-more");
     const heading = panel.querySelector(".music-panel-heading > span > small");
     if (!heading || !isListOwnerCurrent(listMoreRecords.get(more)?.owner)) return false;
     const rows = musicListItems(panel);
-    // A cross-page duplicate can replace a visible group or update its metadata.
+    // Preserve mounted rows only if the accepted page kept their exact records.
     if (rows.length !== previousCount || rows.some((row, index) => listResultRecords.get(row) !== tracks[index])) return false;
     if (!appendLibraryTrackPage(tracks.slice(previousCount), previousCount)) return false;
     heading.textContent = actions.currentMusicMeta();
@@ -2175,7 +2219,7 @@ export function createMusicPage(deps) {
       const query = normalizeQueueQuery(input.value);
       if (query === model.query) return;
       model.query = query; model.limit = DESKTOP_QUEUE_PAGE_SIZE;
-      refreshQueueRows(view); list.scrollTop = 0;
+      refreshQueueRows(view, { reuseSearchPage: true }); list.scrollTop = 0;
     };
     const focusFirst = () => {
       if (!queueViewCurrent(view) || view.composing) return;
@@ -2261,23 +2305,52 @@ export function createMusicPage(deps) {
     view.result.textContent = `匹配 ${formatNumber(matches)} / 共 ${formatNumber(queue.length)} 首${query ? ` · 已显示 ${formatNumber(Math.min(matches, view.model.limit))}` : ""}`;
   }
 
-  function refreshQueueRows(view) {
+  function refreshQueueRows(view, { reuseSearchPage = false } = {}) {
     const queue = state.music.queue || [], list = view.list;
+    const query = view.model?.query;
+    const matches = query ? queueMatches(view) : [];
+    const limit = query ? Math.min(matches.length, view.model.limit) : 0;
+    if (reuseSearchPage && query && updateQueueSearchPage(view, queue, matches, limit)) return;
     unregisterMusicTrackElements(list);
     list.replaceChildren();
-    list.className = `music-queue-list${state.music.queueExpanded || view.model?.query ? " expanded" : ""}`;
-    if (view.model?.query) {
-      const matches = queueMatches(view), limit = Math.min(matches.length, view.model.limit);
-      for (const { track, index } of matches.slice(0, limit)) list.append(createQueueRow(track, index, list));
+    list.className = `music-queue-list${state.music.queueExpanded || query ? " expanded" : ""}`;
+    if (query) {
+      const page = matches.slice(0, limit);
+      for (const { track, index } of page) list.append(createQueueRow(track, index, list));
       if (!matches.length) list.append(h.emptyQueueRow("没有匹配的歌曲"));
-      appendQueueSearchTail(view, matches, limit);
+      const more = appendQueueSearchTail(view, matches, limit);
+      view.searchPage = limit <= DESKTOP_QUEUE_PAGE_SIZE ? {
+        rows: page.map(({ track, index }) => ({ track, index, id: track.id, title: track.title, artist: track.artist })),
+        queueLength: queue.length,
+        matchCount: matches.length,
+        more
+      } : null;
       updateQueueHead(view, matches.length);
     } else {
+      view.searchPage = null;
       if (!queue.length) list.append(h.emptyQueueRow("队列为空")); else appendQueueRows(list, queue);
       updateQueueHead(view);
     }
     view.renderedQueue = queue;
     view.renderedCurrentId = state.music.current?.id;
+  }
+
+  function updateQueueSearchPage(view, queue, matches, limit) {
+    const page = view.searchPage;
+    if (!page || view.renderedQueue !== queue || view.renderedCurrentId !== state.music.current?.id
+        || page.queueLength !== queue.length || page.rows.length !== limit) return false;
+    // The actions capture the track and its full queue position, and the label is rendered from its metadata.
+    if (!page.rows.every(({ track, index, id, title, artist }, row) => {
+      const match = matches[row];
+      return match.track === track && match.index === index && track.id === id && track.title === title && track.artist === artist;
+    })) return false;
+    if (page.matchCount !== matches.length) {
+      page.more?.remove();
+      page.more = appendQueueSearchTail(view, matches, limit);
+      page.matchCount = matches.length;
+      updateQueueHead(view, matches.length);
+    }
+    return true;
   }
 
   function appendQueueSearchTail(view, matches, limit) {
@@ -2293,6 +2366,7 @@ export function createMusicPage(deps) {
       const prefixCurrent = rows.length === limit && rows.every((row, index) => row.dataset.musicTrackId === current[index]?.track.id && matches[index]?.index === current[index]?.index);
       view.model.limit = limit + DESKTOP_QUEUE_PAGE_SIZE;
       if (prefixCurrent) {
+        view.searchPage = null;
         const nextLimit = Math.min(current.length, view.model.limit), fragment = document.createDocumentFragment();
         more.remove();
         for (const { track, index } of current.slice(limit, nextLimit)) fragment.append(createQueueRow(track, index, view.list));
@@ -2306,6 +2380,7 @@ export function createMusicPage(deps) {
       if (focused) document.activeElement?.scrollIntoView({ block: "nearest", behavior: "instant" });
     });
     view.list.append(more);
+    return more;
   }
 
   function refreshQueueSurface({ queueMove = null } = {}) {
@@ -2382,22 +2457,47 @@ export function createMusicPage(deps) {
     if (view.renderedQueue !== state.music.queue || view.model.query || !currentId) return false;
     const mountedRows = id => (musicTrackElementMap.get(id) || []).filter(row => row.parentElement === view.list);
     const previous = mountedRows(previousId), current = mountedRows(currentId);
-    // A current song outside the visible prefix has a separate row and label.
-    // Let the normal renderer update that tail when playback crosses the prefix.
-    if (current.length !== 1 || previous.length !== (previousId ? 1 : 0)
-        || previous[0]?.hasAttribute("data-queue-context-current")) return false;
+    if (current.length > 1 || previous.length !== (previousId ? 1 : 0)) return false;
+    const previousRow = previous[0];
+    let currentRow = current[0];
+    const previousContext = previousRow?.hasAttribute("data-queue-context-current");
+    if (currentRow !== previousRow && currentRow?.hasAttribute("data-queue-context-current")) return false;
     const remove = row => row?.querySelector('[aria-label="移出队列"]');
-    const previousRemove = remove(previous[0]), currentRemove = remove(current[0]);
-    if (!currentRemove || (previousId && !previousRemove)) return false;
+    const previousRemove = remove(previousRow), currentRemove = remove(currentRow);
+    if ((currentRow && !currentRemove) || (previousRow && !previousRemove)) return false;
     if (previousId !== currentId) {
-      previous[0]?.classList.remove("active");
-      if (previousRemove) previousRemove.disabled = false;
-      current[0].classList.add("active");
-      currentRemove.disabled = true;
+      if (previousContext || !currentRow) {
+        currentRow = updateExpandedQueueCurrentContext(view, previousContext ? previousRow : null, currentRow, currentId);
+        if (!currentRow) return false;
+      }
+      if (previousRow && !previousContext) {
+        previousRow.classList.remove("active");
+        previousRemove.disabled = false;
+      }
+      currentRow.classList.add("active");
+      if (currentRemove) currentRemove.disabled = true;
     }
     view.renderedCurrentId = currentId;
     updateQueueHead(view);
     return true;
+  }
+
+  function updateExpandedQueueCurrentContext(view, previousContext, currentRow, currentId) {
+    const { list } = view;
+    const queue = state.music.queue;
+    const more = list.lastElementChild;
+    if (!state.music.queueExpanded || more?.dataset.musicQueueAction !== "more") return null;
+    const previousMarker = previousContext?.previousElementSibling;
+    if (previousContext && (previousContext.nextElementSibling !== more
+        || !previousMarker?.classList.contains("music-queue-current-context"))) return null;
+    const index = currentRow ? -1 : queue.findIndex((track) => track.id === currentId);
+    if (!currentRow && index < expandedQueueLimit(queue)) return null;
+    if (previousContext) {
+      unregisterMusicTrackElements(previousContext);
+      previousContext.remove();
+      previousMarker.remove();
+    }
+    return currentRow || insertExpandedQueueCurrentContext(list, queue[index], index, more);
   }
 
   function refreshNowSummaryKeepingQueue(nowPanel) {
@@ -2543,20 +2643,14 @@ export function createMusicPage(deps) {
   }
 
   function appendExpandedQueueRows(list, queue) {
-    const limit = Math.min(queue.length, Math.max(DESKTOP_QUEUE_PAGE_SIZE, Number(state.music.queueVisibleLimit || 0)));
+    const limit = expandedQueueLimit(queue);
     queue.slice(0, limit).forEach((track, index) => list.append(createQueueRow(track, index, list)));
     appendExpandedQueueTail(list, queue, limit);
   }
 
   function appendExpandedQueueTail(list, queue, limit) {
     const currentIndex = queue.findIndex((track) => track.id === state.music.current?.id);
-    if (currentIndex >= limit) {
-      const marker = h.emptyQueueRow(`当前播放在第 ${formatNumber(currentIndex + 1)} 首`);
-      marker.classList.add("music-queue-current-context");
-      const currentRow = createQueueRow(queue[currentIndex], currentIndex, list);
-      currentRow.dataset.queueContextCurrent = "true";
-      list.append(marker, currentRow);
-    }
+    if (currentIndex >= limit) insertExpandedQueueCurrentContext(list, queue[currentIndex], currentIndex);
     if (limit >= queue.length) return;
     const more = document.createElement("button");
     more.type = "button";
@@ -2567,16 +2661,32 @@ export function createMusicPage(deps) {
     list.append(more);
   }
 
+  function insertExpandedQueueCurrentContext(list, track, index, before = null) {
+    const marker = h.emptyQueueRow(`当前播放在第 ${formatNumber(index + 1)} 首`);
+    marker.classList.add("music-queue-current-context");
+    const row = createQueueRow(track, index, list);
+    row.dataset.queueContextCurrent = "true";
+    list.insertBefore(marker, before);
+    list.insertBefore(row, before);
+    return row;
+  }
+
+  function expandedQueueLimit(queue) {
+    return Math.min(queue.length, Math.max(DESKTOP_QUEUE_PAGE_SIZE, Number(state.music.queueVisibleLimit || 0)));
+  }
+
   function appendNextQueuePage(list, queue, moreButton) {
     if (!queueViewCurrent(queueViews.get(list)) || !moreButton.isConnected) return;
     const panel = list.closest(".music-queue");
     const context = captureQueueContext(panel);
     const focusedMore = document.activeElement === moreButton;
-    const oldLimit = Math.min(queue.length, Math.max(DESKTOP_QUEUE_PAGE_SIZE, Number(state.music.queueVisibleLimit || 0)));
+    const oldLimit = expandedQueueLimit(queue);
     const nextLimit = Math.min(queue.length, oldLimit + DESKTOP_QUEUE_PAGE_SIZE);
     state.music.queueVisibleLimit = nextLimit;
     list.querySelector(".music-queue-current-context")?.remove();
-    list.querySelector('[data-queue-context-current="true"]')?.remove();
+    const previousContext = list.querySelector('[data-queue-context-current="true"]');
+    unregisterMusicTrackElements(previousContext);
+    previousContext?.remove();
     moreButton?.remove();
     const fragment = document.createDocumentFragment();
     for (let index = oldLimit; index < nextLimit; index += 1) fragment.append(createQueueRow(queue[index], index, list));
@@ -2591,7 +2701,7 @@ export function createMusicPage(deps) {
   function queueCountText(queue) {
     if (!queue.length) return "空队列";
     if (!state.music.queueExpanded) return `${formatNumber(queue.length)} 首`;
-    const visible = Math.min(queue.length, Math.max(DESKTOP_QUEUE_PAGE_SIZE, Number(state.music.queueVisibleLimit || 0)));
+    const visible = expandedQueueLimit(queue);
     return visible < queue.length
       ? `${formatNumber(queue.length)} 首 · 已显示 ${formatNumber(visible)}`
       : `${formatNumber(queue.length)} 首 · 全部`;
@@ -2648,7 +2758,7 @@ export function createMusicPage(deps) {
     progress.addEventListener("input", () => {
       const audio = player.getAudio();
       if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
-      audio.currentTime = (Number(progress.value || 0) / 1000) * audio.duration;
+      player.seek((Number(progress.value || 0) / 1000) * audio.duration);
       updatePlaybackUi();
       void actions.claimProgressOwner();
     });
@@ -3015,7 +3125,7 @@ export function createMusicPage(deps) {
     progress.addEventListener("input", () => {
       const audio = player.getAudio();
       if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
-      audio.currentTime = (Number(progress.value || 0) / 1000) * audio.duration;
+      player.seek((Number(progress.value || 0) / 1000) * audio.duration);
       updatePlaybackUi();
       void actions.claimProgressOwner();
     });
@@ -3402,6 +3512,7 @@ export function createMusicPage(deps) {
         .map((element) => element.dataset.musicTrackId)
         .filter(Boolean)
     );
+    if (container.dataset.musicTrackId) trackIds.add(container.dataset.musicTrackId);
     for (const trackId of trackIds) {
       const elements = (musicTrackElementMap.get(trackId) || [])
         .filter((element) => element?.isConnected && !container.contains(element));

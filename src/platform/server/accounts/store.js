@@ -127,7 +127,7 @@ export function createAccountStore({ dbPath, now = Date.now }) {
   }
   function hasAdmin() { return Boolean(database().prepare("SELECT 1 FROM account_users WHERE role='admin' LIMIT 1").get()); }
   function userById(id) { return database().prepare("SELECT * FROM account_users WHERE id=?").get(id); }
-  function session(token, { allowAdministrator = true } = {}) {
+  function session(token) {
     if (!/^usr\.[0-9]{1,12}\.[A-Za-z0-9_-]{43}$/.test(String(token || ""))) return null;
     const timestamp = Number(now());
     const tokenHash = hash(token);
@@ -135,7 +135,6 @@ export function createAccountStore({ dbPath, now = Date.now }) {
     sessionRead ??= connection.prepare(`SELECT u.*,s.last_seen_at FROM account_sessions s JOIN account_users u ON u.id=s.user_id
       WHERE s.token_hash=? AND s.expires_at>? AND u.disabled=0`);
     const row = sessionRead.get(tokenHash, timestamp);
-    if (row?.role === "admin" && !allowAdministrator) return null;
     if (row && timestamp - row.last_seen_at >= ACTIVITY_INTERVAL_MS) {
       // Recording approximate activity must never wait on a writer and stall media authentication.
       connection.exec("PRAGMA busy_timeout = 0");
@@ -221,7 +220,7 @@ export function createAccountStore({ dbPath, now = Date.now }) {
       return issueSession(id, sessionMetadata);
     });
   }
-  async function login(body, sessionMetadata, { allowAdministrator = true } = {}) {
+  async function login(body, sessionMetadata) {
     const username = typeof body.username === "string" ? body.username.trim().toLowerCase() : "";
     requireValue(typeof body.password === "string" && body.password.length <= 128, "用户名或密码不正确");
     const row = database().prepare("SELECT * FROM account_users WHERE username=?").get(username);
@@ -230,7 +229,6 @@ export function createAccountStore({ dbPath, now = Date.now }) {
     return transaction(() => {
       const fresh = userById(row.id);
       if (fresh.disabled || fresh.password_hash !== row.password_hash) throw accountError(401, "账号状态已改变，请重新登录");
-      if (fresh.role === "admin" && !allowAdministrator) throw accountError(403, "管理员账号只能在本机或局域网使用");
       return issueSession(row.id, sessionMetadata);
     });
   }
@@ -279,21 +277,20 @@ export function createAccountStore({ dbPath, now = Date.now }) {
       return { username: target.username, code, expiresAt };
     });
   }
-  async function resetPassword(body, { allowAdministrator = true } = {}) {
+  async function resetPassword(body) {
     credentials({ username: "validation", password: body.newPassword });
     const username = typeof body.username === "string" ? body.username.trim().toLowerCase() : "";
     const code = typeof body.resetCode === "string" ? body.resetCode.trim() : "";
     const invalid = () => accountError(400, "重置码无效或已过期，请向管理员重新获取");
     if (username.length > 32 || !/^FHR-[A-Za-z0-9_-]{32}$/.test(code)) throw invalid();
     const codeHash = hash(code);
-    const lookup = () => database().prepare(`SELECT u.id,u.role FROM account_password_resets r JOIN account_users u ON u.id=r.user_id
+    const lookup = () => database().prepare(`SELECT u.id FROM account_password_resets r JOIN account_users u ON u.id=r.user_id
       WHERE u.username=? AND r.code_hash=? AND r.expires_at>? AND u.disabled=0`).get(username, codeHash, Number(now()));
     if (!lookup()) throw invalid();
     const encoded = await passwordHash(body.newPassword);
     return transaction((connection) => {
       const target = lookup();
       if (!target) throw invalid();
-      if (target.role === "admin" && !allowAdministrator) throw accountError(403, "管理员账号只能在本机或局域网使用");
       connection.prepare("UPDATE account_users SET password_hash=? WHERE id=?").run(encoded, target.id);
       connection.prepare("DELETE FROM account_password_resets WHERE user_id=?").run(target.id);
       connection.prepare("DELETE FROM account_sessions WHERE user_id=?").run(target.id);

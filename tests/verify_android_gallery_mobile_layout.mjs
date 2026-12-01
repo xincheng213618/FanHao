@@ -212,6 +212,58 @@ try {
       assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).length, key), 43);
     } finally { await page.close(); }
   });
+  await run("media: watchlist search retains an unchanged result page", async () => {
+    const page = await newPage(viewports[0]);
+    try {
+      await launch(page, "影视布局压力（长片名、剧名与文件信息）", { reuseMediaFixture: true });
+      const key = await page.evaluate(() => {
+        const name = "fanhao.android.media.watchlist.v1:" + JSON.stringify([location.origin, "guest"]);
+        localStorage.setItem(name, JSON.stringify(Array.from({ length: 200 }, (_, index) => ({
+          kind: "movie", id: `watchlist-perf-${index}`, title: `Ｗａｔｃｈｌｉｓｔ 合成影视 ${index}`
+        }))));
+        return name;
+      });
+      await page.getByRole("button", { name: "待看清单", exact: true }).click();
+      const list = page.getByRole("dialog", { name: "本机待看清单" });
+      await list.getByText("200 部待看", { exact: true }).waitFor();
+      const search = list.getByRole("searchbox", { name: "搜索待看片名" });
+      const measured = await search.evaluate(input => {
+        const results = input.closest(".media-watch-panel").querySelector("ul");
+        const originalRows = [...results.children];
+        const observer = new MutationObserver(() => {});
+        observer.observe(results, { childList: true });
+        const normalize = String.prototype.normalize;
+        let titleNormalizations = 0;
+        String.prototype.normalize = function (...args) {
+          if (String(this).startsWith("Ｗａｔｃｈｌｉｓｔ")) titleNormalizations++;
+          return normalize.apply(this, args);
+        };
+        try {
+          const query = "watchlist";
+          const started = performance.now();
+          for (let length = 1; length <= query.length; length++) {
+            input.value = query.slice(0, length);
+            input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+          }
+          const elapsedMs = performance.now() - started;
+          return { titleNormalizations, elapsedMs, rowMounts: observer.takeRecords().reduce((sum, entry) => sum + entry.addedNodes.length, 0),
+            rowsRetained: originalRows.filter(node => node.isConnected).length };
+        } finally { String.prototype.normalize = normalize; observer.disconnect(); }
+      });
+      console.log(`Watchlist steady result page (200 saved movies, 9 search inputs): ${JSON.stringify(measured)}`);
+      assert.equal(measured.titleNormalizations, 200, "each stored title is folded once for the same saved snapshot");
+      assert.equal(measured.rowMounts, 0, "unchanged result rows stay mounted while typing");
+      assert.equal(measured.rowsRetained, 20);
+      await page.evaluate(key => {
+        const records = JSON.parse(localStorage.getItem(key));
+        records[0].title = "Changed externally";
+        localStorage.setItem(key, JSON.stringify(records));
+      }, key);
+      await search.fill("changed externally");
+      await list.getByRole("button", { name: "打开 · Changed externally", exact: true }).waitFor();
+      assert.equal(await list.locator("li").count(), 1, "new storage content invalidates the searchable titles");
+    } finally { await page.close(); }
+  });
   await run("media: 320px continue watching ignores a retired scope and opens the confirmed native position", async () => {
     const page = await newPage(viewports[0]);
     const id = "fixture-media-layout-episode-2";

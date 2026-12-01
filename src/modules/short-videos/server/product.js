@@ -9,7 +9,7 @@ import { localImageDiskIdentity } from "../../../platform/server/local-image-rea
 
 // Both the aggregate application and the standalone entry use this composition.
 // No FanHao catalogue, image database or user-state service is required.
-export function createShortVideoProduct({ config, requireLocalAdmin }) {
+export function createShortVideoProduct({ config, requireLocalAdmin, requireHostAdministrator }) {
   const normalizeExt = (file) => path.extname(file).toLowerCase();
   const files = createFileServer({
     defaultChunkBytes: config.DEFAULT_VIDEO_CHUNK_BYTES,
@@ -62,7 +62,7 @@ export function createShortVideoProduct({ config, requireLocalAdmin }) {
     ffmpegPath: config.FFMPEG_PATH, ffprobePath: config.FFPROBE_PATH, hasNvenc: config.HAS_NVENC,
     mediaResponseService: images, mediaStreamService: { serveVideo: files.serveRangedFile },
     serveDownloadFile: files.serveDownloadFile, sharedCache: cache,
-    notFound, readJsonBody, requireLocalAdmin, sendJson,
+    notFound, readJsonBody, requireLocalAdmin, requireHostAdministrator, sendJson,
     getTranscodeConcurrency: () => concurrency,
     setTranscodeConcurrency(value) {
       const next = normalizeConcurrency(value);

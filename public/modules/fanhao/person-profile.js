@@ -1,5 +1,6 @@
 import { openPersonOrganizationDialog } from "./person-organization.js";
 import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
+import { isTrustedNetworkFeatureAvailable } from "../../js/client-shell.js?v=20260712-project-refactor-03";
 
 export function normalizeActorMappingInput(value) {
   return String(value || "").split(/\r?\n/u)
@@ -79,6 +80,8 @@ export function createPersonProfile(deps) {
     els,
     formatLibraryPath,
     formatNumber,
+    getNavigationIntent = () => null,
+    invalidatePersonDetailPrefetches = () => {},
     linesFromTextarea,
     normalizeSourcePath,
     renderPeople,
@@ -590,7 +593,7 @@ async function openActorMappingModal(person) {
     note.className = "mapping-folder-operation-note";
     note.textContent = mode === "rename"
       ? "只修改文件夹名，不改变人物显示名；目标目录必须不存在。"
-      : "不会移动文件；系统会核对目标中的已登记作品目录后更新全部路径。";
+      : "此操作仅更新资料库路径。系统会核对已登记视频及有记录的文件大小。";
     const actionStatus = document.createElement("p");
     actionStatus.className = "mapping-status";
     actionBody.append(currentLabel, currentPath, field, note, actionStatus);
@@ -1103,18 +1106,30 @@ function updateIndexedPersonSnapshot(person) {
 }
 
 async function refreshPersonLocal(person, button) {
+  const scope = state.peopleScope || "main";
+  let navigationIntent = getNavigationIntent();
+  const isCurrent = () => state.activeView === "people" && String(state.selectedPersonId) === String(person.id)
+    && (state.peopleScope || "main") === scope && navigationIntent === getNavigationIntent();
+  if (!button.isConnected || !isCurrent()) return;
   setButtonBusy(button, true, "刷新中");
   try {
     const data = await api("/api/admin/rescan-person?limit=1&sort=releaseDesc", {
       method: "POST",
       body: { personId: person.id }
     });
-    updateIndexedPersonSnapshot(data.person);
-    await selectPerson(person.id, {
+    if ((state.peopleScope || "main") === scope) updateIndexedPersonSnapshot(data.person);
+    if (!isCurrent()) {
+      invalidatePersonDetailPrefetches(person.id);
+      return;
+    }
+    const refreshing = selectPerson(person.id, {
       resetFilter: false,
       replaceRoute: true,
       reusePrefetch: false
     });
+    navigationIntent = getNavigationIntent();
+    await refreshing;
+    if (!isCurrent()) return;
 
     const removedCount = Math.max(0, Number(data.removedWorkCount ?? data.removedLocalWorkCount ?? 0));
     const warningCount = data.bindingWarnings?.length || 0;
@@ -1132,6 +1147,7 @@ async function refreshPersonLocal(person, button) {
       nextButton.title = "重新扫描这个人物的本地文件，并把已经删除的作品标记为未下载";
     }, 1800);
   } catch (error) {
+    if (!isCurrent() || error?.code === "ACCOUNT_CHANGED") return;
     setButtonBusy(button, false);
     button.textContent = "刷新失败";
     button.title = error.message || "刷新本地文件失败";
@@ -1140,11 +1156,13 @@ async function refreshPersonLocal(person, button) {
       button.textContent = "刷新本地";
       button.title = "重新扫描这个人物的本地文件，并把已经删除的作品标记为未下载";
     }, 2200);
+  } finally {
+    if (button.isConnected && button.disabled) setButtonBusy(button, false);
   }
 }
 
 function canOfferEmptyPersonCleanup(person) {
-  return canManageWebLibrary(state.accessMode === "local")
+  return canManageWebLibrary()
     && !person?.detailPending
     && Number(person?.workCount || 0) === 0
     && Number(person?.videoCount || 0) === 0
@@ -1153,10 +1171,18 @@ function canOfferEmptyPersonCleanup(person) {
 }
 
 async function cleanupEmptyPerson(person, button) {
+  const personId = String(person.id);
+  const scope = state.peopleScope || "main";
+  const navigationIntent = getNavigationIntent();
+  const inScope = () => (state.peopleScope || "main") === scope;
+  const showsPerson = () => inScope() && state.activeView === "people" && String(state.selectedPersonId) === personId;
+  const ownsPreview = () => showsPerson() && button.isConnected && navigationIntent === getNavigationIntent();
+  if (!ownsPreview()) return;
   setButtonBusy(button, true, "检查中");
   try {
-    const endpoint = `/api/people/${encodeURIComponent(person.id)}/empty-cleanup`;
+    const endpoint = `/api/people/${encodeURIComponent(personId)}/empty-cleanup`;
     const preview = await api(endpoint, { method: "POST", body: { preview: true } });
+    if (!ownsPreview()) return;
     if (!preview.eligible || !preview.confirmationToken) {
       throw new Error(preview.blockers?.[0]?.message || "这个人物当前不能清理");
     }
@@ -1167,19 +1193,24 @@ async function cleanupEmptyPerson(person, button) {
       + `${sourceSummary ? `${sourceSummary}\n\n` : ""}`
       + "清理只会删除人物及目录绑定的数据库元数据，不会删除任何文件。是否继续？"
     );
-    if (!confirmed) {
-      setButtonBusy(button, false);
-      return;
-    }
+    if (!confirmed || !ownsPreview()) return;
 
     button.textContent = "清理中";
     await api(endpoint, {
       method: "POST",
       body: { confirmationToken: preview.confirmationToken }
     });
-    state.people = state.people.filter((item) => String(item.id) !== String(person.id));
-    showPeopleIndex({ replaceRoute: true, restoreScroll: true });
+    invalidatePersonDetailPrefetches(personId);
+    // A requested scope can change before its library replaces the loaded index.
+    const loadedScope = state.library?.scope || state.peopleScope || "main";
+    if (loadedScope !== scope) return;
+    const remaining = state.people.filter((item) => String(item.id) !== personId);
+    const removedFromIndex = remaining.length !== state.people.length;
+    if (removedFromIndex) state.people = remaining;
+    if (showsPerson()) showPeopleIndex({ replaceRoute: true, restoreScroll: true });
+    else if (removedFromIndex && inScope() && state.activeView === "people" && !state.selectedPersonId) renderPeople();
   } catch (error) {
+    if (!ownsPreview() || error?.code === "ACCOUNT_CHANGED") return;
     setButtonBusy(button, false);
     button.title = error.message || "清理空人物失败";
     button.textContent = "清理失败";
@@ -1187,28 +1218,26 @@ async function cleanupEmptyPerson(person, button) {
       if (!button.isConnected) return;
       button.textContent = "清理空人物";
     }, 2200);
+  } finally {
+    if (button.isConnected && button.disabled) setButtonBusy(button, false);
   }
 }
 
 function createPersonProfileActions(person) {
-  const canOpenLocalFolders = canManageWebLibrary(state.accessMode === "local");
-  const canRefreshLocal = canOpenLocalFolders && Boolean(person?.id);
+  if (!canManageWebLibrary()) return null;
   const paths = uniqueSourcePaths(person);
-  if (!canOpenLocalFolders && !canRefreshLocal) return null;
 
   const actions = document.createElement("div");
   actions.className = "person-profile-actions";
 
-  if (canOpenLocalFolders) {
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.className = "folder-button";
-    edit.textContent = person.actorProfile?.javdbUrl ? "编辑映射" : "配置资料页";
-    edit.addEventListener("click", () => openActorMappingModal(person));
-    actions.append(edit);
-  }
+  const edit = document.createElement("button");
+  edit.type = "button";
+  edit.className = "folder-button";
+  edit.textContent = person.actorProfile?.javdbUrl ? "编辑映射" : "配置资料页";
+  edit.addEventListener("click", () => openActorMappingModal(person));
+  actions.append(edit);
 
-  if (canRefreshLocal) {
+  if (person?.id) {
     const refreshButton = document.createElement("button");
     refreshButton.type = "button";
     refreshButton.className = "folder-button";
@@ -1242,7 +1271,7 @@ function createPersonProfileActions(person) {
     actions.append(cleanupButton);
   }
 
-  if (canOpenLocalFolders) {
+  if (isTrustedNetworkFeatureAvailable()) {
     for (const sourcePath of paths) {
       const button = document.createElement("button");
       button.type = "button";

@@ -9,9 +9,9 @@ const result = (title, id = title) => ({ title, id });
 const vtt = (body) => `WEBVTT\n\ncue-id\n00:00:01.000 --> 00:00:09.000\n${body}\n`;
 const chinese = "这是我们为你准备的中文字幕，你可以在这里看到完整的对话和故事。";
 
-check("actual filename Chinese markers and glued UC remain distinct", () => {
-  for (const name of ["AB-123-C.mp4", "AB-123C.mp4", "AB-123.chs.mkv", "AB-123.cht.mp4", "AB-123.zh_CN.mp4", "AB-123.zh-Hant.mp4", "AB-123[中文字幕].mp4"]) assert.equal(hasChineseFilename(video(name)), true, name);
-  for (const name of ["AB-123UC.mp4", "AB-123-UC.mp4", "AB-123-U.mp4", "AB-123-SUCH.mp4", "AB-123-jp.mp4"]) assert.equal(hasChineseFilename(video(name)), false, name);
+check("delimited UC marks Chinese subtitles while glued UC marks only the edition", () => {
+  for (const name of ["AB-123-C.mp4", "AB-123C.mp4", "AB-123-UC.mp4", "AB-123.chs.mkv", "AB-123.cht.mp4", "AB-123.zh_CN.mp4", "AB-123.zh-Hant.mp4", "AB-123[中文字幕].mp4"]) assert.equal(hasChineseFilename(video(name)), true, name);
+  for (const name of ["AB-123UC.mp4", "AB-123-U.mp4", "AB-123-SUCH.mp4", "AB-123-jp.mp4"]) assert.equal(hasChineseFilename(video(name)), false, name);
 });
 check("online subtitle flags and unrelated metadata never make local files Chinese", () => {
   assert.equal(hasChineseFilename(video("AB-123.mp4"), { infoSummary: { tags: ["中文字幕"] }, availability: { hasSubtitles: true }, tags: ["中字"], directoryName: "中文" }), false);

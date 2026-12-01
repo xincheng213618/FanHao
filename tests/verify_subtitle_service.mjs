@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -73,6 +74,34 @@ try {
   const oldDownloadId = "cache:" + crypto.createHash("sha256").update(Buffer.from(srt.replace("字幕验证", "Fixture"))).digest("hex");
   assert.equal((await service.content(work.id, video.id, oldDownloadId)).cueCount, 2, "cache URLs remain valid when a sidecar becomes visible"); checks++;
   assert.equal((await service.list(other.id, other.videos[0].id)).tracks.length, 0, "saved tracks are video-scoped"); checks++;
+
+  const source = other.videos[0];
+  const ltx = file("v/ltx", "ABC-002-LTX [LTX 本地].mp4", "video");
+  const inherited = file("s/source", "ABC-002.zh-CN.srt");
+  const specific = file("s/ltx", "ABC-002-LTX [LTX 本地].zh-CN.srt");
+  fs.writeFileSync(ltx.path, "synthetic LTX video");
+  fs.writeFileSync(inherited.path, raw);
+  other.videos.push(ltx);
+  // The original subtitle can be used even if it was added since the last scan.
+  const inheritedTrack = (await service.list(other.id, ltx.id)).tracks[0];
+  assert.equal(inheritedTrack.match, "source");
+  assert.equal(inheritedTrack.autoSelect, true);
+  assert.deepEqual((await service.content(other.id, ltx.id, inheritedTrack.id, { download: true })).bytes, raw);
+  fs.writeFileSync(specific.path, raw);
+  const ltxTracks = (await service.list(other.id, ltx.id)).tracks;
+  assert.deepEqual(ltxTracks.map(({ match, autoSelect }) => [match, autoSelect]), [["language", true], ["source", false]]);
+  assert.equal((await service.list(other.id, source.id)).tracks.find(({ name }) => name === inherited.name).autoSelect, true);
+  fs.unlinkSync(specific.path);
+  other.videos.shift();
+  fs.unlinkSync(source.path);
+  const afterReplacement = (await service.list(other.id, ltx.id)).tracks[0];
+  assert.equal(afterReplacement.match, "source");
+  assert.equal(afterReplacement.autoSelect, true);
+  assert.deepEqual((await service.content(other.id, ltx.id, afterReplacement.id, { download: true })).bytes, raw);
+  other.videos[0] = source;
+  fs.writeFileSync(source.path, "synthetic fixture video two");
+  fs.unlinkSync(inherited.path); fs.unlinkSync(ltx.path); checks++;
+
   await service.stop();
   await reject(service.list(work.id, video.id), "SUBTITLE_STOPPING");
   service = createSubtitleService(options);
@@ -110,10 +139,12 @@ try {
 
   let bodyReads = 0;
   runtime = createSubtitleRuntime({ ...options, sendJson,
+    async resolveVideo(id, signal) { signal.throwIfAborted(); return [video, other.videos[0]].find(item => item.id === id); },
     readJsonBody: (...args) => { bodyReads++; return readJsonBody(...args); },
     requireLocalAdmin: (req, res) => { if (req.headers["x-fixture-denied"]) { sendJson(res, 403, { error: "denied" }); return false; } return true; }
   });
   server = http.createServer(async (req, res) => {
+    if (req.url === "/health") { res.end("healthy"); return; }
     try { if (!await runtime.routeApi(req, res, new URL(req.url, "http://localhost"))) { res.writeHead(404); res.end(); } }
     catch { res.writeHead(500); res.end(); }
   });
@@ -123,6 +154,7 @@ try {
   const response = await fetch(endpoint + "?videoId=" + encodeURIComponent(video.id));
   assert.equal(response.status, 200); checks++;
   const fromApi = await response.json();
+  await verifyListingDuringMediaCheck(`${endpoint}?videoId=${encodeURIComponent(video.id)}`, origin, fromApi);
   const head = await fetch(origin + fromApi.tracks[0].url, { method: "HEAD" });
   assert.equal(head.status, 200); assert.match(head.headers.get("content-type"), /text\/vtt/);
   assert.equal((await head.arrayBuffer()).byteLength, 0); checks++;
@@ -201,4 +233,39 @@ try {
   await service.stop(); await runtime?.stop();
   if (server) await new Promise(resolve => server.close(resolve));
   temporary.cleanup();
+}
+
+async function verifyListingDuringMediaCheck(url, origin, expected) {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const nativeLstat = fs.lstatSync, asyncLstat = fsp.lstat;
+  let rootReads = 0;
+  fs.lstatSync = (filePath, ...args) => {
+    assert.notEqual(filePath, media, "subtitle discovery must not inspect a media root synchronously");
+    return nativeLstat(filePath, ...args);
+  };
+  fsp.lstat = async (filePath, ...args) => {
+    if (filePath === media && ++rootReads === 1) {
+      started.resolve();
+      await release.promise;
+    }
+    return asyncLstat(filePath, ...args);
+  };
+  try {
+    const listing = fetch(url);
+    await Promise.race([started.promise, listing.then(res => assert.fail(`listing returned HTTP ${res.status} before the asynchronous media check`))]);
+    const start = performance.now();
+    const health = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(1000) });
+    assert.equal(await health.text(), "healthy");
+    console.log(`subtitle discovery: health=${Math.round(performance.now() - start)}ms while the media check was held`);
+    release.resolve();
+    const result = await listing;
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), expected);
+    assert.equal(rootReads, 3, "additional subtitle candidates must not recheck the entire media directory chain");
+    checks++;
+  } finally {
+    release.resolve();
+    fs.lstatSync = nativeLstat;
+    fsp.lstat = asyncLstat;
+  }
 }

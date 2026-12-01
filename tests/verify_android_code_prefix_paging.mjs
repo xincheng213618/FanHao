@@ -33,6 +33,8 @@ async function fixture(factory) {
   }));
   const navigate = [];
   const warm = [];
+  let payload = prefixes;
+  let reads = 0;
   const views = factory({
     els: { viewContent, viewKicker: {}, viewTitle: {}, viewMeta: {} },
     getActiveUrl: () => base,
@@ -45,7 +47,8 @@ async function fixture(factory) {
       async load(url, path) {
         assert.equal(url, base);
         assert.equal(path, "/api/code-prefixes?sort=count");
-        return { data: { prefixes, mappedCount: size, localWorkCount: 54000 } };
+        reads++;
+        return { data: { prefixes: payload, mappedCount: payload.length, localWorkCount: 54000 } };
       },
       warm: (...args) => warm.push(args)
     }
@@ -53,6 +56,7 @@ async function fixture(factory) {
   await views.renderIndex();
   const cards = () => viewContent.querySelectorAll(".code-prefix-mobile-card");
   const more = () => viewContent.querySelector(".code-prefix-mobile-more");
+  const sort = index => viewContent.querySelector(".code-prefix-mobile-sort").children[index].click();
   function query(value) {
     const input = viewContent.querySelector("input");
     input.value = value;
@@ -63,7 +67,19 @@ async function fixture(factory) {
       summary: viewContent.querySelector(".code-prefix-mobile-summary").innerHTML,
       message: viewContent.querySelector(".message-box")?.textContent ?? "" };
   }
-  return { cards, more, query, snapshot, metrics, navigate, warm, viewContent };
+  function measure(action) {
+    const before = { ...metrics };
+    const start = performance.now();
+    action();
+    const duration = performance.now() - start;
+    const cost = Object.fromEntries(Object.entries(metrics).map(([key, value]) => [key, value - before[key]]));
+    return { duration, cost };
+  }
+  async function refresh(prefixes) {
+    payload = prefixes;
+    await views.renderIndex();
+  }
+  return { cards, more, query, sort, snapshot, measure, navigate, warm, refresh, reads: () => reads };
 }
 
 async function compare(factory, isCurrent) {
@@ -73,11 +89,7 @@ async function compare(factory, isCurrent) {
   assert.equal(view.cards().length, 960);
   const originalCards = view.cards();
   const control = view.more();
-  const before = { ...view.metrics };
-  const start = performance.now();
-  control.click();
-  const duration = performance.now() - start;
-  const cost = Object.fromEntries(Object.entries(view.metrics).map(([key, value]) => [key, value - before[key]]));
+  const paging = view.measure(() => control.click());
   const expandedCards = view.cards();
   assert.equal(expandedCards.length, 1024);
   if (isCurrent) {
@@ -88,7 +100,7 @@ async function compare(factory, isCurrent) {
   while (view.more()) view.more().click();
   assert.equal(view.cards().length, size);
   states.push(view.snapshot());
-  view.query(" 共享别名 ");
+  view.query(" 共享 ");
   const filtered = view.snapshot();
   if (isCurrent) {
     control.click();
@@ -96,7 +108,7 @@ async function compare(factory, isCurrent) {
   }
   view.more().click();
   states.push(view.snapshot());
-  view.viewContent.querySelector(".code-prefix-mobile-sort").children[1].click();
+  view.sort(1);
   view.more().click();
   states.push(view.snapshot());
   const card = view.cards()[80];
@@ -105,9 +117,22 @@ async function compare(factory, isCurrent) {
   card.click();
   assert.equal(view.warm[0][1][0].split("?")[0], `/api/code-prefixes/${prefix}`);
   assert.deepEqual(view.navigate, [["codePrefixDetail", { prefix }, { push: true }]]);
+  const filter = view.measure(() => view.query("共享别名"));
+  states.push(view.snapshot());
+  const sort = view.measure(() => view.sort(0));
+  states.push(view.snapshot());
+  view.query("别名");
+  view.sort(1);
+  states.push(view.snapshot());
+  view.query("厂商 1");
+  states.push(view.snapshot());
   view.query("缺失厂商");
   states.push(view.snapshot());
-  return { states, duration, cost };
+  assert.equal(view.reads(), 1, "local filter and sort do not reload directory data");
+  await view.refresh([{ prefix: "PFX-UPDATED", localCount: 1, makers: [{ name: "缺失厂商" }] }]);
+  assert.equal(view.reads(), 2);
+  assert.equal(view.cards()[0]?.querySelector("strong").textContent, "PFX-UPDATED", "refreshed catalog rebuilds query keys");
+  return { states, paging, filter, sort };
 }
 
 const before = [];
@@ -116,11 +141,14 @@ for (let round = 0; round < 5; round++) {
   const legacy = await compare(previousViews, false);
   const current = await compare(createCodePrefixViews, true);
   assert.deepEqual(current.states, legacy.states);
-  assert.equal(current.cost.created, 64 * 4, "More must construct only the new cards and their contents");
-  assert.equal(current.cost.prefixReads, 64, "More must not re-sort the catalog");
-  assert.equal(current.cost.makerReads, 64, "More must not reread existing card makers");
+  assert.equal(current.paging.cost.created, 64 * 4, "More must construct only the new cards and their contents");
+  for (const operation of [current.paging, current.filter, current.sort]) {
+    assert.equal(operation.cost.prefixReads, 64, "warm paging, filtering and sorting must only read names for the visible cards");
+    assert.equal(operation.cost.makerReads, 64, "warm paging, filtering and sorting must only read makers for the visible cards");
+  }
   before.push(legacy);
   after.push(current);
 }
-const median = runs => runs.map(run => run.duration).sort((a, b) => a - b)[2].toFixed(2);
-console.log(`Android code prefixes (960→1024 of ${size}): elements ${before[0].cost.created}→${after[0].cost.created}; prefix reads ${before[0].cost.prefixReads}→${after[0].cost.prefixReads}; median ${median(before)}→${median(after)} ms.`);
+const median = (runs, operation) => runs.map(run => run[operation].duration).sort((a, b) => a - b)[2].toFixed(2);
+console.log(`Android code prefixes (960→1024 of ${size}): elements ${before[0].paging.cost.created}→${after[0].paging.cost.created}; prefix reads ${before[0].paging.cost.prefixReads}→${after[0].paging.cost.prefixReads}; median ${median(before, "paging")}→${median(after, "paging")} ms.`);
+console.log(`Android code prefix input (${size}): maker reads ${before[0].filter.cost.makerReads}→${after[0].filter.cost.makerReads}; prefix reads ${before[0].filter.cost.prefixReads}→${after[0].filter.cost.prefixReads}; median ${median(before, "filter")}→${median(after, "filter")} ms.`);

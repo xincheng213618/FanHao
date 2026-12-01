@@ -190,6 +190,7 @@ export function createShortVideoPage(deps) {
   let authorPanelTileMap = null;
   let shortVideoAdjacentRequestId = 0;
   let shortVideoListRequestId = 0;
+  let shortVideoListReadController = null;
   let acceptedAuthorScope = null;
   let failedAuthorScope = null;
   let failedVideoSearchScope = null;
@@ -676,6 +677,7 @@ export function createShortVideoPage(deps) {
   function invalidateShortVideoListWork() {
     collectionsController.cancelReads?.();
     shortVideoListRequestId += 1;
+    cancelShortVideoListRead();
     failedVideoSearchScope = null;
     cancelSearchUsers();
     shortVideoOpenRequestId += 1;
@@ -729,6 +731,28 @@ export function createShortVideoPage(deps) {
     throw error;
   }
 
+  function cancelShortVideoListRead() {
+    const controller = shortVideoListReadController;
+    shortVideoListReadController = null;
+    controller?.abort();
+  }
+
+  async function readShortVideoList(url, search = false) {
+    cancelShortVideoListRead();
+    const controller = new AbortController();
+    shortVideoListReadController = controller;
+    try {
+      if (search) {
+        return await runShortVideoRead(signal => api(url, { signal }), {
+          signal: controller.signal, timeoutMessage: "搜索超时，请重试"
+        });
+      }
+      return await api(url, { signal: controller.signal });
+    } finally {
+      if (shortVideoListReadController === controller) shortVideoListReadController = null;
+    }
+  }
+
   async function loadVideos(options = {}) {
     ensureState();
     syncAuthorCollectorRouteLifecycle(state.shortVideo.current ? "" : state.shortVideo.authorPage);
@@ -753,7 +777,11 @@ export function createShortVideoPage(deps) {
       if (restoreSavedAuthorIndexWindow(state.shortVideo, append, () => {
         acceptedAuthorScope = shortVideoListScope(); failedAuthorScope = null;
         renderStats(); renderView();
-      }, () => { shortVideoListRequestId += 1; shortVideoOpenRequestId += 1; })) return;
+      }, () => {
+        shortVideoListRequestId += 1;
+        shortVideoOpenRequestId += 1;
+        cancelShortVideoListRead();
+      })) return;
       const requestId = ++shortVideoListRequestId;
       const owner = captureShortVideoListOwner(requestId, append, true);
       state.shortVideo.current = null;
@@ -790,7 +818,7 @@ export function createShortVideoPage(deps) {
         params.set("filter", state.shortVideo.authorAccountStatus);
       }
       if (state.shortVideo.query) params.set("q", state.shortVideo.query);
-      const data = await settleShortVideoLoad(api(`/api/short-videos/authors?${params}`), () => ownsShortVideoListOwner(owner))
+      const data = await settleShortVideoLoad(readShortVideoList(`/api/short-videos/authors?${params}`), () => ownsShortVideoListOwner(owner))
         .catch(error => handleShortVideoListFailure(error, owner));
       if (data === SHORT_VIDEO_LOAD_STALE) return staleShortVideoListResult(owner);
       if (data === false) return false;
@@ -889,10 +917,7 @@ export function createShortVideoPage(deps) {
       }).catch(() => {});
     }
     const search = !append && (options.search || Boolean(state.shortVideo.query));
-    const videosUrl = `/api/short-videos?${params}`;
-    const videosRead = search
-      ? runShortVideoRead(signal => api(videosUrl, { signal }), { timeoutMessage: "搜索超时，请重试" })
-      : api(videosUrl);
+    const videosRead = readShortVideoList(`/api/short-videos?${params}`, search);
     const usersRead = !append && state.shortVideo.query && !isShortVideoAuthorDetailPage()
       ? startSearchUsers(state.shortVideo.query) : null;
     const data = await settleShortVideoLoad(videosRead, currentRequest).catch(error => {
@@ -2183,7 +2208,7 @@ export function createShortVideoPage(deps) {
     const wrap = document.createElement("div");
     wrap.className = "short-video-delete-actions";
     if (isShortVideoAuthorIndexPage()) return wrap;
-    if (!canManageWebLibrary(true)) {
+    if (!canManageWebLibrary()) {
       wrap.append(renderShortVideoSortControl());
       return wrap;
     }
@@ -2854,6 +2879,7 @@ export function createShortVideoPage(deps) {
     const browser = panel.closest(".short-video-browser");
     if (wasClearScreenJustRevealed(browser, panel, event)) return true;
     if (event.type !== "click" || !browser?.classList.contains("is-clear-screen") || isShortVideoKeyboardControl(event.target)
+      || event.target?.shortVideoShouldSuppressHoldClick?.(event)
       || hasShortVideoBrowseOverlay() || isShortVideoGestureClickBlocked(browser)) return false;
     if (!revealShortVideoClearScreen(browser)) return false;
     if (event.detail === 1) {
@@ -4092,6 +4118,7 @@ export function createShortVideoPage(deps) {
       },
       onFinish: () => clearHoldSpeedFeedback(stage)
     });
+    player.shortVideoShouldSuppressHoldClick = controller.shouldSuppressClick;
     player.shortVideoCancelHoldSpeed = controller.cancel;
     player.shortVideoDisposeHoldSpeed = controller.dispose;
   }

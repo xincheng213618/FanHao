@@ -19,6 +19,8 @@ export function createShortVideoCollectionsRepository({
   runBusyRetry = (work) => work(),
   testHooks = {}
 }) {
+  let lastCollectionRead;
+
   function listCollections() {
     return withDatabaseAccess((db) => {
       const rows = db.prepare(`
@@ -106,14 +108,13 @@ export function createShortVideoCollectionsRepository({
     const offset = cursor
       ? 0
       : clampInteger(params.get("offset"), 0, 0, COLLECTION_OFFSET_FALLBACK_MAX);
-    return withDatabaseAccess((db) => readTransaction(db, () => {
-      const collection = requireCollection(db, id);
+    return withCollectionRead(id, (db, collection) => {
       const total = Number(collection.item_count || 0);
       testHooks.afterCollectionPageCount?.({ collectionId: id, cursor, total });
       const cursorSql = cursor
-        ? "AND (item.added_at < ? OR (item.added_at = ? AND item.video_id < ?))"
+        ? "AND (item.added_at, item.video_id) < (?, ?)"
         : "";
-      const cursorParams = cursor ? [cursor.addedAt, cursor.addedAt, cursor.videoId] : [];
+      const cursorParams = cursor ? [cursor.addedAt, cursor.videoId] : [];
       const projection = collectionVideoProjections(db);
       const rows = db.prepare(`
         SELECT ${projection.video}, item.added_at AS collection_added_at
@@ -142,14 +143,13 @@ export function createShortVideoCollectionsRepository({
           ? encodeCollectionCursor({ addedAt: lastRow.collection_added_at || "", videoId: lastRow.id })
           : null
       };
-    }, testHooks));
+    });
   }
 
   function collectionVideoDetail(collectionId, videoId) {
     const id = normalizeCollectionId(collectionId);
     const lookup = normalizeVideoId(videoId);
-    return withDatabaseAccess((db) => readTransaction(db, () => {
-      const collection = requireCollection(db, id);
+    return withCollectionRead(id, (db, collection) => {
       const projection = collectionVideoProjections(db);
       const video = resolveVideo(db, lookup, projection.catalog);
       if (!video?.id) throw httpError(404, "没有找到这个短视频");
@@ -160,19 +160,19 @@ export function createShortVideoCollectionsRepository({
         FROM short_video_collection_items item
         JOIN short_video_catalog candidate ON candidate.id = item.video_id
         WHERE item.collection_id = ?
-          AND (item.added_at > ? OR (item.added_at = ? AND item.video_id > ?))
+          AND (item.added_at, item.video_id) > (?, ?)
         ORDER BY item.added_at ASC, item.video_id ASC
         LIMIT 1
-      `).get(id, current.collection_added_at, current.collection_added_at, current.id);
+      `).get(id, current.collection_added_at, current.id);
       const next = db.prepare(`
         SELECT ${projection.candidate}, item.added_at AS collection_added_at
         FROM short_video_collection_items item
         JOIN short_video_catalog candidate ON candidate.id = item.video_id
         WHERE item.collection_id = ?
-          AND (item.added_at < ? OR (item.added_at = ? AND item.video_id < ?))
+          AND (item.added_at, item.video_id) < (?, ?)
         ORDER BY item.added_at DESC, item.video_id DESC
         LIMIT 1
-      `).get(id, current.collection_added_at, current.collection_added_at, current.id);
+      `).get(id, current.collection_added_at, current.id);
       return {
         collection: publicCollection(collection),
         video: publicCollectionVideo(current),
@@ -181,14 +181,14 @@ export function createShortVideoCollectionsRepository({
         prevVideo: previous ? publicCollectionVideo(previous) : null,
         nextVideo: next ? publicCollectionVideo(next) : null
       };
-    }, testHooks));
+    });
   }
 
   function addCollectionVideo(collectionId, videoId) {
     const id = normalizeCollectionId(collectionId);
     const lookup = normalizeVideoId(videoId);
     return withDatabaseAccess((db) => writeTransaction(db, () => {
-      requireCollection(db, id);
+      requireCollectionForMembership(db, id);
       const video = requireVideo(db, lookup);
       const now = new Date().toISOString();
       const inserted = db.prepare(`
@@ -217,7 +217,7 @@ export function createShortVideoCollectionsRepository({
     const id = normalizeCollectionId(collectionId);
     const lookup = normalizeVideoId(videoId);
     return withDatabaseAccess((db) => writeTransaction(db, () => {
-      requireCollection(db, id);
+      requireCollectionForMembership(db, id);
       const video = requireVideo(db, lookup);
       const result = db.prepare(`
         DELETE FROM short_video_collection_items
@@ -246,6 +246,23 @@ export function createShortVideoCollectionsRepository({
     } finally {
       db.exec(`PRAGMA busy_timeout = ${previousTimeout}`);
     }
+  }
+
+  function withCollectionRead(id, work) {
+    return withDatabaseAccess((db) => {
+      let nextCollectionRead;
+      const result = readTransaction(db, () => {
+        const revision = collectionReadRevision(db);
+        const cached = lastCollectionRead;
+        const collection = revision !== null && cached?.db === db && cached.id === id && cached.revision === revision
+          ? cached.collection
+          : requireCollection(db, id);
+        if (revision !== null) nextCollectionRead = { db, id, revision, collection };
+        return work(db, collection);
+      }, testHooks);
+      lastCollectionRead = nextCollectionRead;
+      return result;
+    });
   }
 
   function requireVideo(db, videoId) {
@@ -330,6 +347,44 @@ function normalizeVideoId(value) {
 
 function collectionById(db, id) {
   return publicCollection(requireCollection(db, id));
+}
+
+function collectionReadRevision(db) {
+  try {
+    // Only ordinary main tables share this revision. An unqualified source
+    // could otherwise resolve to a TEMP view backed by another database.
+    const main = db.prepare(`
+      WITH sources(name) AS (VALUES ('short_video_collections'), ('short_video_collection_items'), ('short_videos'))
+      SELECT data_version, total_changes() AS changes,
+             (SELECT schema_version FROM main.pragma_schema_version) AS schema_version
+      FROM main.pragma_data_version
+      WHERE (SELECT COUNT(*) FROM main.sqlite_schema
+             WHERE name COLLATE NOCASE IN (SELECT name FROM sources)
+               AND type = 'table' AND sql GLOB 'CREATE TABLE *') = 3
+        AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema
+                        WHERE name COLLATE NOCASE IN (SELECT name FROM sources) AND type IN ('table', 'view'))
+        AND NOT EXISTS (SELECT 1 FROM main.sqlite_schema
+                        WHERE name COLLATE NOCASE IN ('pragma_data_version', 'pragma_schema_version')
+                          AND type IN ('table', 'view'))
+    `).get();
+    if ([main?.data_version, main?.changes, main?.schema_version].every(Number.isSafeInteger)) {
+      return `${main.data_version}:${main.changes}:${main.schema_version}`;
+    }
+  } catch {
+    // An unavailable stamp keeps the original live aggregate.
+  }
+  return null;
+}
+
+function requireCollectionForMembership(db, id) {
+  // Membership writes return their own receipt. Checking ownership does not
+  // require counting or joining all existing items under the writer lock.
+  const row = db.prepare(`
+    SELECT id, name, sort_order, created_at, updated_at
+    FROM short_video_collections
+    WHERE id = ? AND local_user_id = ?
+  `).get(id, LOCAL_SHORT_VIDEO_USER_ID);
+  if (!row) throw httpError(404, "没有找到这个清单");
 }
 
 function requireCollection(db, id) {

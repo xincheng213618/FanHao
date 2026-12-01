@@ -1,3 +1,5 @@
+const MATCH_CHECKPOINT_INTERVAL = 64;
+
 export function createNovelChapterSearch({ page, content, trigger, formatNumber, onLocate, onBookSearch }) {
   const highlightName = "novel-chapter-match";
   let panel = null;
@@ -76,9 +78,17 @@ export function createNovelChapterSearch({ page, content, trigger, formatNumber,
         for (const paragraph of content.children) {
           const text = paragraph.textContent;
           const first = total;
-          while (pattern.exec(text)) total++;
-          // Index paragraphs rather than retaining a Range for every match.
-          if (total > first) groups.push({ paragraph, text, first, end: total });
+          let nextCheckpoint = first + MATCH_CHECKPOINT_INTERVAL;
+          let checkpoints;
+          let match;
+          while ((match = pattern.exec(text))) {
+            if (total === nextCheckpoint) {
+              (checkpoints ??= [0]).push(match.index);
+              nextCheckpoint += MATCH_CHECKPOINT_INTERVAL;
+            }
+            total++;
+          }
+          if (total > first) groups.push({ paragraph, text, first, end: total, checkpoints });
         }
       }
       updateControls();
@@ -90,11 +100,13 @@ export function createNovelChapterSearch({ page, content, trigger, formatNumber,
       let targetGroup = groupIndex;
       while (target < groups[targetGroup].first) targetGroup--;
       while (target >= groups[targetGroup].end) targetGroup++;
-      const { paragraph, text, first } = groups[targetGroup];
+      const { paragraph, text, first, checkpoints } = groups[targetGroup];
       const consecutive = cursor >= 0 && target === cursor + 1 && groupIndex === targetGroup;
-      pattern.lastIndex = consecutive ? matchEnd : 0;
+      const checkpoint = consecutive ? 0 : Math.floor((target - first) / MATCH_CHECKPOINT_INTERVAL);
+      pattern.lastIndex = consecutive ? matchEnd : checkpoints?.[checkpoint] ?? 0;
       let match;
-      for (let index = consecutive ? target : first; index <= target; index++) match = pattern.exec(text);
+      const replayStart = consecutive ? target : first + checkpoint * MATCH_CHECKPOINT_INTERVAL;
+      for (let index = replayStart; index <= target; index++) match = pattern.exec(text);
       cursor = target;
       groupIndex = targetGroup;
       matchEnd = pattern.lastIndex;

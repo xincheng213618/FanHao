@@ -49,10 +49,14 @@ function memoryServer({ kind = "movie", id = SPECIAL_ID, position = 73, duration
   const library = { filesById: new Map(), worksById: new Map() };
   const state = { progress: {}, favorites: {} };
   const writes = [];
+  let synchronousStats = 0;
   const playback = createPlaybackProgressService({ getLibrary: () => library, publicFavoriteFolders: () => [], recentWatchedDays: 7,
     userState: state, userStateService: { save() { writes.push(plain(state)); } } });
   const gallery = createGalleryMediaService({ getImageLibraryIndex: () => ({ mediaItems: [item] }),
-    safeChildPath: (_root, relative) => relative, safeStat: () => ({ size: 2048, mtimeMs: 0, isFile: () => true }),
+    safeChildPath: (_root, relative) => relative, safeStat: () => {
+      synchronousStats += 1;
+      return { size: 2048, mtimeMs: 0, isFile: () => true };
+    },
     normalizeExt: () => ".mkv", directVideoExts: new Set([".mkv"]), playbackProgressService: playback,
     publicGalleryMediaItem: value => plain(value) });
   const resolver = vm.createContext({ library, galleryMediaService: gallery });
@@ -65,12 +69,14 @@ function memoryServer({ kind = "movie", id = SPECIAL_ID, position = 73, duration
       fallbackStreamUrl: `/media/gallery-video/${encodeURIComponent(id)}/transcode?mode=transcode`, duration }),
     async post(position, duration = 240, targetId = id) {
       let response;
+      const before = synchronousStats;
       const handled = await routeUserStateApi({ method: "POST" }, {}, new URL(`${SOURCE_A}/api/progress/${encodeURIComponent(targetId)}`), {
         resolvePlayableVideoFile: resolver.resolvePlayableVideoFile, playbackProgressService: playback,
         readJsonBody: async () => ({ position, duration }), sendJson: (_res, status, body) => { response = { status, body }; },
         notFound: () => { response = { status: 404 }; }
       });
       assert.equal(handled, true, "Actual progress route must handle request");
+      assert.equal(synchronousStats, before, "gallery progress writes must use the index without touching the video path");
       return response;
     }
   };

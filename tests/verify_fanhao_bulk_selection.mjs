@@ -14,9 +14,23 @@ for (const negative of [
   {
     name: "selection DOM retention",
     casePattern: "1000-card person bulk selection",
-    marker: "function syncPersonBulkDeleteSelectionUi() {\n  if (!isPersonBulkDeleteActive()) return;",
-    replacement: "function syncPersonBulkDeleteSelectionUi() {\n  if (!isPersonBulkDeleteActive()) return;\n  renderPersonWorkStats();\n  renderWorks();\n  return;",
+    marker: 'function syncPersonBulkDeleteSelectionUi(selection = null, changedWorkId = "") {\n  if (!isPersonBulkDeleteActive()) return;',
+    replacement: 'function syncPersonBulkDeleteSelectionUi(selection = null, changedWorkId = "") {\n  if (!isPersonBulkDeleteActive()) return;\n  renderPersonWorkStats();\n  renderWorks();\n  return;',
     failure: /bulk selection must retain every original loaded work card/
+  },
+  {
+    name: "targeted card synchronization",
+    casePattern: "1000-card person bulk selection",
+    marker: 'const cardSelector = changedWorkId ? `.work-card[data-work-id="${CSS.escape(changedWorkId)}"]` : ".work-card";',
+    replacement: 'const cardSelector = ".work-card";',
+    failure: /a single bulk selection must inspect only its own card button/
+  },
+  {
+    name: "reused loaded membership evaluation",
+    casePattern: "1000-card person bulk selection",
+    marker: "const { localIds, selectedCount } = selection || personBulkDeleteSelectionState();",
+    replacement: "const { localIds, selectedCount } = personBulkDeleteSelectionState();",
+    failure: /a single bulk selection must evaluate loaded membership once/
   },
   {
     name: "retired select-all ownership",
@@ -34,5 +48,5 @@ for (const negative of [
   console.log(`PASS negative control detects missing ${negative.name}`);
 }
 console.log(negativeOnly
-  ? "FanHao bulk selection negatives passed (2 independent business assertions; read-only synthetic APIs)."
-  : "FanHao bulk selection passed (3 native profiles + 2 independent business negatives; read-only synthetic APIs).");
+  ? "FanHao bulk selection negatives passed (4 independent behavior and performance assertions; read-only synthetic APIs)."
+  : "FanHao bulk selection passed (3 native profiles + 4 independent behavior and performance negatives; read-only synthetic APIs).");

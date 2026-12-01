@@ -1,24 +1,24 @@
-import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-840c3df8b9e4";
-import { fetchJson } from "./js/api.js?v=assets-840c3df8b9e4";
+import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-7b1ec4efd8a5";
+import { fetchJson } from "./js/api.js?v=assets-7b1ec4efd8a5";
 import { installServerAuthentication, loginToServer, registerServerAuthentication } from "./js/server-auth.js";
 import { createAccountSettings } from "./js/account-settings.js";
 import { accountLoginMessage, isServerAuthenticationError, requiresUserAccount } from "./js/account-access.js";
-import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-840c3df8b9e4";
-import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-840c3df8b9e4";
-import { getElements } from "./js/dom.js?v=assets-840c3df8b9e4";
-import { installBottomLayout } from "./js/bottom-layout.js?v=assets-840c3df8b9e4";
-import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-840c3df8b9e4";
+import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-7b1ec4efd8a5";
+import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-7b1ec4efd8a5";
+import { getElements } from "./js/dom.js?v=assets-7b1ec4efd8a5";
+import { installBottomLayout } from "./js/bottom-layout.js?v=assets-7b1ec4efd8a5";
+import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-7b1ec4efd8a5";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "./js/account-owner.js";
 import { formatBytes, formatCompact, formatNumber, normalizeUrl } from "./js/format.js";
-import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-840c3df8b9e4";
-import { createMediaViewer } from "./js/media-viewer.js?v=assets-840c3df8b9e4";
-import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-840c3df8b9e4";
-import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-840c3df8b9e4";
+import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-7b1ec4efd8a5";
+import { createMediaViewer } from "./js/media-viewer.js?v=assets-7b1ec4efd8a5";
+import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-7b1ec4efd8a5";
+import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-7b1ec4efd8a5";
 import { createSearchHistory } from "./js/search-history.js";
-import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-840c3df8b9e4";
-import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-840c3df8b9e4";
-import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-840c3df8b9e4";
-import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-840c3df8b9e4";
+import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-7b1ec4efd8a5";
+import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-7b1ec4efd8a5";
+import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-7b1ec4efd8a5";
+import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-7b1ec4efd8a5";
 
 const els = getElements();
 const bottomLayout = installBottomLayout({ nav: els.bottomNavBar });
@@ -182,6 +182,7 @@ let imageLibrarySummary = null;
 let novelSummary = null;
 let musicSummary = null;
 let shortVideoSummary = null;
+let omniGridPresentation = null;
 let homeSummaryGeneration = -1;
 let androidVersionInfo = null;
 let androidUpdateInfo = null;
@@ -922,27 +923,27 @@ function loadHomeSummaries() {
 function renderOmniSummary(summary, state = {}) {
   if (!els.omniGrid) return;
   syncChannelCounts(summary);
-  syncNovelCounts();
-  syncMusicCounts();
-  syncShortVideoCounts();
-  els.omniGrid.innerHTML = "";
-
-  if (!summary && state.loading) {
-    els.omniMeta.textContent = "正在读取";
-    els.omniGrid.innerHTML = `<div class="loading-row">正在读取图像和媒体资料库</div>`;
-    return;
-  }
-
   if (!summary) {
-    els.omniMeta.textContent = state.error ? "暂不可用" : "等待数据";
-    els.omniGrid.innerHTML = `<div class="loading-row">图像和媒体资料库暂时不可用</div>`;
+    omniGridPresentation = null;
+    els.omniMeta.textContent = state.loading ? "正在读取" : state.error ? "暂不可用" : "等待数据";
+    els.omniGrid.innerHTML = state.loading
+      ? `<div class="loading-row">正在读取图像和媒体资料库</div>`
+      : `<div class="loading-row">图像和媒体资料库暂时不可用</div>`;
     return;
   }
 
   els.omniMeta.textContent = omniMetaText(summary, state);
-  for (const channel of omniChannels(summary)) {
-    els.omniGrid.append(createOmniCard(channel));
+  const channels = omniChannels(summary);
+  const mounted = omniGridPresentation;
+  if (!mounted || mounted.sourceUrl !== activeUrl || !isAccountOwnerCurrent(mounted.account)
+    || mounted.cards.length !== channels.length || els.omniGrid.children.length !== channels.length
+    || mounted.cards.some(({ card }, index) => card !== els.omniGrid.children[index])) {
+    const cards = channels.map(createOmniCard);
+    els.omniGrid.replaceChildren(...cards.map(({ card }) => card));
+    omniGridPresentation = { sourceUrl: activeUrl, account: captureAccountOwner(activeUrl), cards };
+    return;
   }
+  channels.forEach((channel, index) => updateOmniCard(mounted.cards[index], channel));
 }
 
 function omniMetaText(summary, state = {}) {
@@ -1020,36 +1021,37 @@ function createOmniCard(channel) {
   const card = document.createElement("button");
   card.type = "button";
   card.className = "omni-card";
-  card.addEventListener("click", () => {
-    if (channel.view) {
-      showView(channel.view, {}, { resetStack: true });
-      return;
-    }
-    if (channel.mode) {
-      showView("channel", { mode: channel.mode }, { resetStack: true });
-      return;
-    }
-    openInLibrary(channel.path || "/");
-  });
 
   const head = document.createElement("span");
   head.className = "omni-card-label";
-  head.textContent = channel.label;
 
   const value = document.createElement("strong");
   value.className = "omni-card-value";
-  value.textContent = channel.value || "0";
 
   const unit = document.createElement("span");
   unit.className = "omni-card-unit";
-  unit.textContent = channel.unit || "";
 
   const detail = document.createElement("span");
   detail.className = "omni-card-detail";
-  detail.textContent = channel.detail || "打开频道";
 
+  const mounted = { card, textNodes: [head, value, unit, detail] };
+  updateOmniCard(mounted, channel);
+  card.addEventListener("click", () => {
+    const { view, mode, path } = mounted.channel;
+    if (view) showView(view, {}, { resetStack: true });
+    else if (mode) showView("channel", { mode }, { resetStack: true });
+    else openInLibrary(path || "/");
+  });
   card.append(head, value, unit, detail);
-  return card;
+  return mounted;
+}
+
+function updateOmniCard(mounted, channel) {
+  mounted.channel = channel;
+  const text = [channel.label, channel.value || "0", channel.unit || "", channel.detail || "打开频道"];
+  mounted.textNodes.forEach((node, index) => {
+    if (node.textContent !== text[index]) node.textContent = text[index];
+  });
 }
 
 function rootStatusText(roots) {

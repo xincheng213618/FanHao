@@ -5,7 +5,7 @@ import { createMusicProgressSession, createMusicPlayedReport, musicProgressBody 
 import { createMusicApi } from "../public/modules/music/api.js";
 import { captureMusicProgressOwner, sendMusicProgress } from "../android-client/www/modules/music/progress-transport.js";
 import { createMusicTrackPreferences } from "../android-client/www/modules/music/music-track-preferences.js";
-import { setAccountOwner } from "../android-client/www/js/account-owner.js";
+import { captureAccountOwner, isAccountOwnerCurrent, setAccountOwner } from "../android-client/www/js/account-owner.js";
 
 test("capture ordering remains attached to the owner that measured the position", () => {
   const a = createMusicProgressSession("track", "", 1800000000000);
@@ -115,11 +115,11 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
   const events = {}, media = {};
   const base = "http://scope-a.invalid:19101";
   const deps = { claims, reads, saved, playedRecords, leave, audioAttempts, loaded, retired, fades, events, media,
-    createMusicProgressSession, createMusicPlayedReport, captureMusicProgressOwner, CLOCK, ID, modern, playId, base,
+    createMusicProgressSession, createMusicPlayedReport, captureMusicProgressOwner, captureAccountOwner, isAccountOwnerCurrent, CLOCK, ID, modern, playId, base,
     createTrackPreferences: () => createMusicTrackPreferences({ send: () => assert.fail("progress fixture must not send preference writes") }) };
   const common = `
     const {claims,reads,saved,playedRecords,leave,audioAttempts,loaded,retired,fades,events,media,
-      createMusicProgressSession,createMusicPlayedReport,captureMusicProgressOwner,CLOCK,ID,modern,playId,base}=deps;
+      createMusicProgressSession,createMusicPlayedReport,captureMusicProgressOwner,captureAccountOwner,isAccountOwnerCurrent,CLOCK,ID,modern,playId,base}=deps;
     const state={music:{current:{id:"A",durationMs:200000,streamUrl:"/A"},playReportedTrackId:""},
       current:{id:"A",durationMs:200000,streamUrl:"/A"},playReportedTrackId:"",
       queue:[{id:"A",streamUrl:"/A"},{id:"B",streamUrl:"/B"}],gapless:true,
@@ -134,7 +134,7 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
     let playedReport=null,progressClaimRequired=false,lastProgressSavedAt=0;
     const account={owner:"account:fixture",revision:"revision"};
     const captureWebAccount=()=>({...account});
-    const player={getAudio:()=>audio};
+    const player={getAudio:()=>audio,progressPosition:()=>audio.currentTime};
     const progressWriter={save(record){if(record)saved.push(record);},
       reportPlayed(record){playedRecords.push(record);},
       flushKeepalive(record){leave.push(record);},resume(){}};
@@ -149,6 +149,7 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
   const webNames = ["reportPlayedOnce", "captureProgressRecord", "cancelProgressClock", "checkProgressAccount", "refreshProgressClock",
     "flushProgressKeepalive", "resumeProgress", "saveProgressSoon"];
   const androidNames = ["transitionPreloadEnabled", "scheduleGaplessPreload", "nextQueueCandidate",
+    "createAudioPlayback", "currentAudioPlayback", "attachedAudioPlayback", "seekCurrentAudio",
     "tryPromoteGaplessPreload", "hydratePromotedTrack", "reportPlayedOnce", "saveProgressSoon", "saveProgress",
     "currentProgressRecord", "cancelProgressClock", "refreshProgressClock", "seekToLyric",
     "installMediaSessionHandlers", "setMediaAction", "seekRelative", "installLifecycle"];
@@ -168,18 +169,21 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
       renderShell=()=>{},cancelMusicPagination=()=>{},disposeMusicSearchPendingWork=()=>{},
       musicListQuery=()=>"";
     let openTrackGeneration=0,pendingTrackSelection=0;
-    let gaplessPreloadAudio=null,gaplessPreloadTrackId="",gaplessPreloadActiveUrl="",gaplessHandoffPending=false,
+    let gaplessPreloadAudio=null,gaplessPreloadTrackId="",gaplessPreloadActiveUrl="",gaplessPreloadAccount=null,gaplessHandoffPending=false,
       crossfadeOutgoingAudio=null,currentLyricIndex=-1,mediaSessionInstalled=false;
     const clearGaplessPreload=()=>{
-      gaplessPreloadAudio=null;gaplessPreloadTrackId="";gaplessPreloadActiveUrl="";
+      gaplessPreloadAudio=null;gaplessPreloadTrackId="";gaplessPreloadActiveUrl="";gaplessPreloadAccount=null;
     };
+    audio.src=base+"/A";
+    let audioPlayback=createAudioPlayback(audio,"A",base,captureAccountOwner(base));
+    audioPlayback.source=audio.src;audioPlayback.metadataReady=true;
     class Audio{
       constructor(){this.currentTime=0;this.duration=200;this.paused=true;this.readyState=3;}
       play(){this.paused=false;this.onPlay?.();
         return new Promise((resolve,reject)=>audioAttempts.push({audio:this,resolve,reject}));}
     }
     const installAudioEvents=target=>{target.onPlay=()=>reportPlayedOnce();};
-    const audioSourceStore={load(kind,target,url,options){loaded.push({kind,target,url,options});return Promise.resolve(true);}};
+    const audioSourceStore={load(kind,target,url,options){target.src=url;loaded.push({kind,target,url,options});return Promise.resolve(true);}};
     const ensureAudio=()=>{},openTrack=async()=>{},playAdjacent=async()=>{},togglePlayback=()=>{},
       pauseAudio=()=>{audio.paused=true;},playAudio=()=>{audio.paused=false;reportPlayedOnce();},
       crossfadeAudioPair=(outgoing,incoming,duration)=>new Promise((resolve,reject)=>fades.push({outgoing,incoming,duration,resolve,reject}));
@@ -192,7 +196,8 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
     inspect:()=>({progressSession,playedReport,playReportSession,currentPlaybackUrl,progressClaimRequired,
       progressClockRequest,audio}),
     move(trackId,url=base){state.current={id:trackId};state.music.current={id:trackId};
-      currentPlaybackUrl=url;playReportSession++;progressSession=createMusicProgressSession(trackId,url,CLOCK+1,ID(2));},
+      currentPlaybackUrl=url;playReportSession++;progressSession=createMusicProgressSession(trackId,url,CLOCK+1,ID(2));
+      ${platform === "Android" ? `audioPlayback=createAudioPlayback(audio,trackId,url,captureAccountOwner(url)); audioPlayback.source=audio.src;audioPlayback.metadataReady=true;` : ""}},
     setSelectedUrl(url){selectedUrl=url;},
     ${platform === "Android" ? "preload:scheduleGaplessPreload,promote:tryPromoteGaplessPreload,hydrate:hydratePromotedTrack,seekLyric:seekToLyric,seekRelative,media," : ""}
   }`;

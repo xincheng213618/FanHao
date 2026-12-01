@@ -16,16 +16,6 @@ export async function startShortVideoServer(config = SERVER_CONFIG) {
     ensureDataDir: () => fs.mkdirSync(config.DATA_DIR, { recursive: true }),
     readBodyText, sendJson, sendHtml, redirect
   });
-  function requireLocalAdmin(req, res) {
-    const state = auth.requestAuthState(req, new URL(req.url || "/", "http://localhost"));
-    const access = auth.requestAccess(req);
-    if ((state.user?.role !== "admin" && !state.localAdministrator)
-      || !auth.isTrustedNetworkAccess(access) || !auth.isSameTrustedNetworkOrigin(req, access)) {
-      sendJson(res, 403, { error: "需要本机或局域网同源的管理员权限" });
-      return false;
-    }
-    return true;
-  }
   let registry, staticFiles;
   async function stopResources() {
     const results = await Promise.allSettled([
@@ -39,7 +29,9 @@ export async function startShortVideoServer(config = SERVER_CONFIG) {
   try {
     registry = await discoverFanHaoModules({
       modulesDir: config.MODULES_DIR, enabledModules: ["short-videos"], product: config.PRODUCT, sendJson,
-      context: { moduleDeps: { shortVideos: { config, requireLocalAdmin } } }
+      context: { moduleDeps: { shortVideos: {
+        config, requireLocalAdmin: auth.requireAdministrator, requireHostAdministrator: auth.requireHostAdministrator
+      } } }
     });
     staticFiles = createStaticFileServer({ publicDir: config.PUBLIC_DIR, mimeTypes: config.MIME_TYPES,
       normalizeExt: (file) => path.extname(file).toLowerCase(), notFound });

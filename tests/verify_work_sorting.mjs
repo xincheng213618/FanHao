@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
+import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
 import { createWorkSorter } from "../src/modules/fanhao/server/works/work-sorter.js";
 
 const works = [
@@ -46,4 +47,40 @@ assert.equal(titleReads, 0, "distinct primary ratings must never require title p
 titleReads = 0;
 sorter(works, "title");
 assert.ok(titleReads <= works.length, "display titles are prepared at most once per work");
-console.log(`work-sorting: ok (19 orders, missing values/ties, immutable input, 10000 rows: ${samples.map((ms) => ms.toFixed(1)).join("/")}ms)`);
+
+for (const lightweightInfo of [false, true]) {
+  let unrelatedReads = 0;
+  let readsAtSort;
+  const source = works.map(work => ({ ...work, infoSummary: {
+    get releaseDate() { return work.releaseDate; },
+    get rating() { unrelatedReads++; return work.rating; },
+    get ratingCount() { unrelatedReads++; return work.ratingCount; },
+    get durationMinutes() { unrelatedReads++; return work.duration; },
+    get code() { unrelatedReads++; return work.code; }
+  } }));
+  const rows = new Map(works.map(work => [work.id, {
+    release_date: work.releaseDate,
+    get rating() { unrelatedReads++; return work.rating; },
+    get rating_count() { unrelatedReads++; return work.ratingCount; },
+    get duration_minutes() { unrelatedReads++; return work.duration; },
+    get code() { unrelatedReads++; return work.code; }
+  }]));
+  const query = createWorkQueryService({
+    library: { worksById: new Map(source.map(work => [work.id, work])) },
+    actorMovieStamp: () => "actors", workQueryStamp: () => "metadata",
+    clampInteger: (value, fallback) => value == null ? fallback : Number(value),
+    defaultWorkLimit: source.length, maxWorkLimit: source.length,
+    publicWork: work => ({ id: work.id }), workInfoFacetRow: id => rows.get(id),
+    prewarmRemoteImagesForWorks: () => {},
+    recordPerformanceSpan(label) { if (label === "sort") readsAtSort = unrelatedReads; }
+  });
+  for (const [sort, expected] of [["releaseDesc", "badc"], ["releaseAsc", "adbc"], ["ratingDesc", "badc"]]) {
+    unrelatedReads = 0;
+    const url = new URL(`http://fixture/api/people/sort?sort=${sort}`);
+    const response = query.listFromWorksPayload(source, url, { facets: { all: source.length } }, { lightweightInfo });
+    assert.equal(response.works.map(work => work.id).join(""), expected);
+    if (sort === "ratingDesc") assert(readsAtSort > 0, "rating-based modes still read their metadata");
+    else assert.equal(readsAtSort, 0, "release sorting reads only the release date before building the page");
+  }
+}
+console.log(`work-sorting: ok (19 orders, missing values/ties, immutable input, release-only metadata, 10000 rows: ${samples.map((ms) => ms.toFixed(1)).join("/")}ms)`);

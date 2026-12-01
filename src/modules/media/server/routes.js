@@ -18,7 +18,21 @@ export async function routeMediaApi(req, res, url, deps) {
       notFound(res);
       return true;
     }
-    sendJson(res, 200, { item: galleryMediaService.publicDetail(item) });
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    req.once?.("aborted", abort);
+    res.once?.("close", abort);
+    if (req.aborted || res.destroyed) abort();
+    try {
+      if (controller.signal.aborted || res.writableEnded) return true;
+      const detail = await galleryMediaService.readDetail(item, { signal: controller.signal });
+      if (!controller.signal.aborted && !res.destroyed && !res.writableEnded) sendJson(res, 200, { item: detail });
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      req.off?.("aborted", abort);
+      res.off?.("close", abort);
+    }
     return true;
   }
   return false;

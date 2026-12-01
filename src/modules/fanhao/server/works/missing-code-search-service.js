@@ -1,9 +1,11 @@
+import { DatabaseSync } from "node:sqlite";
 import { createWeightedCacheBudget } from "./work-cache-budget.js";
 import { parseInfoMetadata } from "../../../../../lib/info-metadata.js";
 
 const MISSING_PREFIX_CACHE_LIMIT = 128;
 const MISSING_PREFIX_WORK_BUDGET = 50_000;
 const MISSING_PREFIX_MAX_KEY_LENGTH = 128;
+const MISSING_PREFIX_SORT_LIMIT = 8_192;
 
 export function createMissingCodeSearchService({
   dbBoolOrNull,
@@ -26,7 +28,11 @@ export function createMissingCodeSearchService({
 
   function withReadStatus(callback) {
     const previous = readScope;
-    const scope = { cacheable: true, failures: previous?.failures || new Map() };
+    const scope = {
+      cacheable: true,
+      failures: previous?.failures || new Map(),
+      exactStatements: previous?.exactStatements || new Map()
+    };
     readScope = scope;
     try {
       return { value: callback(), cacheable: scope.cacheable };
@@ -120,11 +126,39 @@ export function createMissingCodeSearchService({
 
     const covers = coverWorkIds();
     const owner = getCoreDb();
+    const needle = exact ? prefix : `${prefix}%`;
+    const exactStatements = exact ? readScope.exactStatements : null;
+    let statement = exactStatements?.get(owner);
+    if (!statement) {
+      const codePredicate = exact ? "w.code_search = ?" : missingPrefixPredicate(owner, needle);
+      statement = prepareMissingWorkStatement(owner, codePredicate);
+      // An exact statement serves this connection for the batch without
+      // retaining the statement or its results beyond the read scope.
+      exactStatements?.set(owner, statement);
+    }
+    let rows;
+    try {
+      rows = statement.all(needle);
+    } catch (error) {
+      exactStatements?.delete(owner);
+      throw error;
+    }
+    const entries = rows.map((row) => ({
+      key: String(row.code_key || ""),
+      code: row.code,
+      work: lightweightMissingWork(row, covers.ids.has(String(row.work_id)))
+    }));
+    if (!exact && covers.cacheable && prefix.length <= MISSING_PREFIX_MAX_KEY_LENGTH) {
+      prefixBudget.write(missingWorkIndexCache.prefixes, prefix, entries, entries.length);
+    }
+    return entries;
+  }
+
+  function prepareMissingWorkStatement(owner, codePredicate) {
     const metadataColumns = new Set(["fields_json", "javdb_tags_json"]);
-    let statement;
-    while (!statement) {
+    while (true) {
       try {
-        statement = owner.prepare(`
+        return owner.prepare(`
         SELECT
           CAST(w.id AS TEXT) AS work_id,
           w.code_search AS code_key,
@@ -142,7 +176,7 @@ export function createMissingCodeSearchService({
           ${metadataColumns.has("fields_json") ? compactTagFieldsSql() : "NULL"} AS trait_fields_json
         FROM works w
         WHERE w.status = 'ok'
-          AND ${exact ? "w.code_search = ?" : "w.code_search LIKE ?"}
+          AND ${codePredicate}
           AND NOT EXISTS (
             SELECT 1
             FROM works local_code
@@ -156,16 +190,6 @@ export function createMissingCodeSearchService({
         if (!missing || !metadataColumns.delete(missing)) throw error;
       }
     }
-    const rows = statement.all(exact ? prefix : `${prefix}%`);
-    const entries = rows.map((row) => ({
-      key: String(row.code_key || ""),
-      code: row.code,
-      work: lightweightMissingWork(row, covers.ids.has(String(row.work_id)))
-    }));
-    if (!exact && covers.cacheable && prefix.length <= MISSING_PREFIX_MAX_KEY_LENGTH) {
-      prefixBudget.write(missingWorkIndexCache.prefixes, prefix, entries, entries.length);
-    }
-    return entries;
   }
 
   function lowerBound(entries, prefix) {
@@ -307,6 +331,19 @@ export function createMissingCodeSearchService({
   }
 
   return { hydrate, prewarm, search, withReadStatus, readCacheable };
+}
+
+function missingPrefixPredicate(db, needle) {
+  if (db instanceof DatabaseSync) {
+    try {
+      // Bound the probe to a small prefix range before sorting projected work rows.
+      const broad = db.prepare(`SELECT 1 FROM works INDEXED BY idx_works_status_code_search_nocase
+        WHERE status = 'ok' AND code_search LIKE ? LIMIT 1 OFFSET ?`).get(needle, MISSING_PREFIX_SORT_LIMIT);
+      // Unary plus keeps the LIKE test while letting the binary index deliver key order.
+      if (broad) return "+w.code_search LIKE ?";
+    } catch { /* Older schemas can still run the original query. */ }
+  }
+  return "w.code_search LIKE ?";
 }
 
 function compactLabels(values) {

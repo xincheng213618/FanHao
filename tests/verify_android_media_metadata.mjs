@@ -250,8 +250,8 @@ const mutations = [
   { name: "pure presentation bypasses item normalization", target: "pure presentation", from: "  item = normalizeMediaMetadataItem(item, mode);", to: "" },
   { name: "detail bypasses item normalization", target: "fresh detail", from: "    item = normalizeMediaMetadataItem(item);", to: "" },
   { name: "fresh launch resurrects old server metadata", target: "fresh detail", from: "const fresh = normalizeMediaMetadataItem(detail?.item);", to: "const fresh = detail?.item;" },
-  { name: "payload guard preserves contaminated array", target: "payload guard", from: "data.items.map((item) => normalizeMediaMetadataItem(item, mode))", to: "data.items" },
-  { name: "list entry loses its redundant payload guard wiring", target: "list entry", from: "    data = normalizeMediaMetadataPayload(data, mode);", to: "" }
+  { name: "payload guard preserves contaminated array", target: "payload guard", from: "data.items.map(project)", to: "data.items" },
+  { name: "list entry loses its redundant payload guard wiring", target: "list entry", from: "    data = normalizeMediaMetadataPayload(data, mode, mediaListRows[mode]);", to: "" }
 ];
 let passed = 0, failed = 0, legacyRejected = 0, mutantsRejected = 0;
 for (const item of tests) { try { await item.run(source); passed++; console.log(`PASS ${item.name}`); } catch (error) { failed++; console.error(`FAIL ${item.name}\n${error.stack}`); } }

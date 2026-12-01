@@ -300,5 +300,77 @@ try {
   pendingPaths.groups[0].done = false;
   previewMaintenance.organizePersonPayload({ personId: "1", preview: true });
   assert.deepEqual(order, ["preview"], "do not rescan while interrupted path work remains");
-  console.log("person-organization: preview, multipart, nested folders, conflicts, incomplete downloads, mixed codes, path reservations, replay, drift, no-backup replacement, safe obsolete cleanup, identities and real task executable passed (synthetic files only)");
+
+  const sharedPersonPath = path.join(root, "Shared owner fixtures étage");
+  const sharedWorkPath = path.join(sharedPersonPath, "Old folder");
+  const sharedService = createPersonOrganizationService({ getCoreDb: () => db,
+    resolvePerson: () => ({ ...person, sourcePaths: [sharedPersonPath] }), sourcePathToAbsolute: (p) => p,
+    roots: [root], stateDir: path.join(root, "shared-owner-state") });
+  const localIndex = () => ({
+    works: db.prepare("SELECT * FROM local_works ORDER BY id").all(),
+    files: db.prepare("SELECT * FROM local_files ORDER BY id").all()
+  });
+  async function assertRejectedOrganization(planId, code, conflict) {
+    const stored = sharedService.read(planId);
+    const group = stored.groups.find((entry) => entry.code === code);
+    const file = sharedService.planPath(planId);
+    reserveOrganizationPaths(db, stored);
+    try {
+      const before = localIndex();
+      const journal = fs.readFileSync(file, "utf8");
+      const files = fs.readdirSync(sharedPersonPath, { recursive: true }).sort();
+      const sources = group.items.map((item) => fs.readFileSync(item.source, "utf8"));
+      await assert.rejects(organizeGroup(db, group, stored, file), { statusCode: 409, message: conflict });
+      assert.deepEqual(localIndex(), before);
+      assert.equal(fs.readFileSync(file, "utf8"), journal);
+      assert.deepEqual(fs.readdirSync(sharedPersonPath, { recursive: true }).sort(), files);
+      assert.deepEqual(group.items.map((item) => fs.readFileSync(item.source, "utf8")), sources);
+      assert(!fs.existsSync(group.target));
+    } finally {
+      releaseOrganizationPaths(db, stored);
+    }
+  }
+  seed(90, "SHR-900", "SHR-900 Synthetic A", sharedWorkPath, ["intro scene.mp4"]);
+  const olderPlan = sharedService.preview("1");
+  assert(olderPlan.groups.some((entry) => entry.code === "SHR-900"), "a single owner can organize its folder");
+  seed(91, "SHR-901", "SHR-901 Synthetic B", sharedWorkPath, ["closing scene.mp4"]);
+  const beforeSharedPreview = localIndex();
+  const sharedPreview = sharedService.preview("1");
+  assert.deepEqual(sharedPreview.groups, [], "neither owner may organize the shared folder");
+  assert.deepEqual(sharedPreview.skipped.map((entry) => entry.code), ["SHR-900", "SHR-901"]);
+  assert(sharedPreview.skipped.every((entry) => /目录与其他本地作品共用/.test(entry.reason)));
+  assert.deepEqual(localIndex(), beforeSharedPreview);
+  await assertRejectedOrganization(olderPlan.id, "SHR-900", /目录与其他本地作品共用/);
+  assert.equal(fs.readFileSync(path.join(sharedWorkPath, "closing scene.mp4"), "utf8"), "synthetic:closing scene.mp4");
+
+  seed(92, "LSE-920", "LSE-920 Synthetic A", sharedPersonPath, ["LSE-920.mp4", "LSE-920.txt"]);
+  seed(93, "LSE-921", "LSE-921 Synthetic B", sharedPersonPath, ["LSE-921.mp4"]);
+  const loosePreview = sharedService.preview("1");
+  assert.deepEqual(loosePreview.groups.map((entry) => entry.code), ["LSE-920", "LSE-921"], "independent loose works may share the person root");
+  const looseItem = sharedService.read(loosePreview.id).groups[0].items[0];
+  for (const affectedPath of [looseItem.source, looseItem.target]) {
+    // Another catalogue entry can claim a video via an equivalent path spelling
+    // without a local-work binding.
+    const foreignId = ++fileId;
+    const alias = `${path.dirname(affectedPath)}/spelling/../${path.basename(affectedPath)}`.replaceAll("\\", "/").toUpperCase();
+    db.prepare("INSERT INTO local_files(id,local_work_id,work_id,file_path,file_type) VALUES(?,NULL,91,?,'video')")
+      .run(foreignId, alias);
+    const fileConflict = sharedService.preview("1");
+    assert.deepEqual(fileConflict.groups.map((entry) => entry.code), ["LSE-921"]);
+    assert(fileConflict.skipped.some((entry) => entry.code === "LSE-920" && /文件路径已被其他作品引用/.test(entry.reason)));
+    await assertRejectedOrganization(loosePreview.id, "LSE-920", /文件路径已被其他作品引用/);
+    db.prepare("DELETE FROM local_files WHERE id = ?").run(foreignId);
+  }
+  const infoReference = db.prepare("UPDATE local_works SET source_info_path = ? WHERE id = 91");
+  infoReference.run(path.join(sharedPersonPath, "LSE-920.txt"));
+  await assertRejectedOrganization(loosePreview.id, "LSE-920", /文件路径已被其他作品引用/);
+  infoReference.run("");
+  const looseTarget = path.dirname(looseItem.target);
+  db.prepare("INSERT INTO local_works(id,work_id,local_path) VALUES(94,91,?)").run(`${looseTarget}/./nested`.toUpperCase());
+  assert(sharedService.preview("1").skipped.some((entry) => entry.code === "LSE-920" && /目录与其他本地作品共用/.test(entry.reason)));
+  await assertRejectedOrganization(loosePreview.id, "LSE-920", /目录与其他本地作品共用/);
+  db.prepare("UPDATE local_works SET local_path = ? WHERE id = 94").run(`${looseTarget} nearby`);
+  assert(sharedService.preview("1").groups.some((entry) => entry.code === "LSE-920"), "a common path prefix alone is no conflict");
+
+  console.log("person-organization: preview, multipart, nested folders, shared ownership, incomplete downloads, mixed codes, path reservations, replay, drift, no-backup replacement, safe obsolete cleanup, identities and real task executable passed (synthetic files only)");
 } finally { db.close(); temporary.cleanup(); }

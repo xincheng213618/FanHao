@@ -258,7 +258,10 @@ async function loadDirectory(offset = 0) {
   controller = request;
   const params = new URLSearchParams(filterKey);
   params.set("limit", "40");
-  if (offset) params.set("offset", String(offset));
+  if (offset) {
+    params.set("offset", String(offset));
+    params.set("facets", "0");
+  }
   if (!offset) {
     results.replaceChildren();
     visibleLocal = visibleSource = 0;

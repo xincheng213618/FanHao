@@ -316,30 +316,34 @@
 }
 
 .work-card-facts {
-  display: grid;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   min-width: 0;
-  gap: 5px;
+  color: #707a74;
+  font-size: 12px;
+  line-height: 1.2;
 }
 
-.work-card-facts.has-favorite-folder-action {
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-}
-
-.has-favorite-folder-action .work-updated { overflow-wrap: anywhere; }
-.work-favorite-folder-button {
-  min-height: 30px;
-  padding: 0 5px;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  background: var(--panel-soft);
+.work-actor-name {
+  min-width: 0;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  background: none;
   color: var(--accent-strong);
+  cursor: pointer;
   font: inherit;
-  font-size: 11px;
+  text-align: start;
+  text-decoration: underline;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.work-favorite-folder-button:hover { border-color: var(--accent); }
-.work-favorite-folder-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.work-actor-name:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 .work-favorite-folder-picker {
   box-sizing: border-box;
@@ -400,10 +404,8 @@
 .work-history-playback progress { width: 100%; height: 4px; accent-color: var(--accent); }
 
 .work-updated {
-  color: #707a74;
-  font-size: 12px;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
-  line-height: 1.2;
 }
 
 .work-card-flags {

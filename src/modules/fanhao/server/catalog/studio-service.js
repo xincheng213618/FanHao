@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { isProxy } from "node:util/types";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "../works/work-cache-budget.js";
 import { studioMarkFields } from "../../../../../lib/studio-marks.js";
 
@@ -13,6 +15,60 @@ const STUDIO_SORT_CACHE_LIMIT = 32;
 // budget fits 256 ordinary 48-row responses while excluding oversized pages.
 const STUDIO_DERIVED_WORK_REFERENCE_BUDGET = 4_000_000;
 const STUDIO_PAGE_WORK_BUDGET = 12288;
+
+function prepareRankedMakerSummaries(db, original, args, summary, order, { limit, linkCount }) {
+  try {
+    const shape = db.prepare(`
+      SELECT COUNT(*) = 5
+        AND COUNT(*) FILTER (WHERE schema = 'main' AND type = 'table' AND wr = 0) = 5
+        AND EXISTS (SELECT 1 FROM pragma_table_xinfo('makers','main')
+                    WHERE name = 'id' AND type = 'INTEGER' AND pk = 1 AND hidden = 0)
+        AND (SELECT COUNT(*) FROM pragma_table_xinfo('work_makers','main')
+             WHERE name IN ('maker_id','work_id') AND type = 'INTEGER' AND hidden = 0) = 2
+        AND EXISTS (SELECT 1 FROM pragma_table_xinfo('local_works','main')
+                    WHERE name = 'work_id' AND type = 'INTEGER' AND hidden = 0)
+        AS eligible
+      FROM pragma_table_list()
+      WHERE name COLLATE NOCASE IN ('makers','maker_external_refs','work_makers','works','local_works')
+    `).get();
+    if (shape?.eligible !== 1) return null;
+
+    // The existing grouped query returns a bare ref.url. Keep the same
+    // reference and work traversal when multiple rows tie on release date.
+    const originalPlan = db.prepare(`EXPLAIN QUERY PLAN ${original.sourceSQL}`).all(...args).map(row => row.detail);
+    if (originalPlan[0] !== "SCAN m" || originalPlan.includes("USE TEMP B-TREE FOR GROUP BY")) return null;
+    const outerJoins = originalPlan.slice(1);
+
+    for (const seek of [true, false]) {
+      // Without a persistent reverse index, scan the link table against a
+      // small local set and retain the original maker scan and autoindexes.
+      if (!seek && db.prepare("SELECT COUNT(*) * 8 > ? AS dense FROM local_works").get(linkCount)?.dense !== 0) break;
+      const sql = `
+        WITH local_counts AS MATERIALIZED (
+          SELECT local_link.maker_id, COUNT(DISTINCT local.work_id) AS work_count
+          FROM (SELECT DISTINCT work_id FROM local_works) local
+          ${seek ? "CROSS JOIN" : "JOIN"} work_makers local_link ON local.work_id = local_link.work_id
+          GROUP BY local_link.maker_id
+        ), ranked_makers AS MATERIALIZED (
+          SELECT m.id FROM makers m LEFT JOIN local_counts local ON local.maker_id = m.id
+          ORDER BY COALESCE(local.work_count, 0) DESC, m.name, m.id
+          LIMIT ?
+        )
+        ${summary} WHERE ${seek ? "m.id" : "m.id + 0"} IN (SELECT id FROM ranked_makers) ${order}
+      `;
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(limit).map(row => row.detail);
+      const matchesRankPath = seek
+        ? plan[0] === "SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"
+          && plan.some(detail => /^SEARCH local_link USING (?:COVERING )?INDEX .+ \(work_id=\?\)$/u.test(detail))
+        : plan[0] === "SCAN m"
+          && plan.includes("SEARCH local USING AUTOMATIC COVERING INDEX (work_id=?)");
+      if (matchesRankPath && outerJoins.every((detail, index) => detail === plan.at(index - outerJoins.length))) return db.prepare(sql);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 export function createStudioService({
   clampInteger,
@@ -184,7 +240,7 @@ export function createStudioService({
     const cacheKey = JSON.stringify([q, limit, localFirst]);
     const cached = readLru(studioSummaryPayloadCache, cacheKey);
     if (cached) return cached;
-    const rows = q || localFirst ? querySummaryRows(q, limit, localFirst) : cachedSummaryRows(sync.stamp).slice(0, limit);
+    const rows = q || localFirst ? querySummaryRows(q, limit, localFirst, sync) : cachedSummaryRows(sync.stamp).slice(0, limit);
     const makers = rows.map(publicMakerSummary);
     const payload = { sync, count: makers.length, makers };
     if (localFirst) payload.total = q ? Number(rows[0]?.matched_count || 0) : sync.makerCount;
@@ -205,12 +261,11 @@ export function createStudioService({
     return rows;
   }
 
-  function querySummaryRows(q, limit, localFirst = false) {
+  function querySummaryRows(q, limit, localFirst = false, { makerCount = 0, linkCount = 0 } = {}) {
     const like = localFirst ? "LIKE ? ESCAPE '\\'" : "LIKE ?";
     const term = localFirst ? q.replace(/[\\%_]/g, "\\$&") : q;
-    return getCoreDb()
-      .prepare(
-        `
+    const db = getCoreDb();
+    const summary = `
         SELECT
           CAST(m.id AS TEXT) AS maker_id,
           m.name,
@@ -227,13 +282,23 @@ export function createStudioService({
         LEFT JOIN work_makers wm ON wm.maker_id = m.id
         LEFT JOIN works w ON w.id = wm.work_id
         LEFT JOIN local_works lw ON lw.work_id = wm.work_id
-        WHERE (? = '' OR m.name_search ${like} OR m.name ${like})
-        GROUP BY m.id
-        ORDER BY ${localFirst ? "local_work_count DESC, m.name, m.id" : "work_count DESC, name"}
-        LIMIT ?
-        `
-      )
-      .all(q, `%${term}%`, `%${term}%`, limit);
+    `;
+    const order = `GROUP BY m.id ORDER BY ${localFirst ? "local_work_count DESC, m.name, m.id" : "work_count DESC, name"}`;
+    const args = [q, `%${term}%`, `%${term}%`, limit];
+    const original = db.prepare(`${summary} WHERE (? = '' OR m.name_search ${like} OR m.name ${like}) ${order} LIMIT ?`);
+    if (!localFirst || q || limit * 2 >= makerCount || isProxy(db)
+        || Object.getPrototypeOf(db) !== DatabaseSync.prototype || db.isTransaction !== false) return original.all(...args);
+
+    db.exec("BEGIN");
+    try {
+      const ranked = prepareRankedMakerSummaries(db, original, args, summary, order, { limit, linkCount });
+      const rows = ranked ? ranked.all(limit) : original.all(...args);
+      db.exec("COMMIT");
+      return rows;
+    } catch (error) {
+      try { if (db.isTransaction) db.exec("ROLLBACK"); } catch {}
+      throw error;
+    }
   }
 
   function prewarm() {

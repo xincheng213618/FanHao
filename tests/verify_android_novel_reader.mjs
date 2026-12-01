@@ -375,6 +375,72 @@ test("prefetched next chapter cannot revive an older saved position after curren
   assertNear(h.api.__test.captureReaderRatio(), 0, "old prefetched chapter-two 80% was revived instead of starting the next chapter");
 });
 
+async function readerWaitingOnChapterCache(h) {
+  const entry = localEntry("remote-one");
+  entry.book.progress = { chapterIndex: 2, scrollRatio: 0.8 };
+  const initial = h.api.renderNovelReader("remote-one", 1);
+  await settle();
+  h.fetches[0].wait.resolve(h.ownRemotePayload({ book: entry.book, chapter: entry.chapters[0], next: entry.chapters[1] }));
+  await initial;
+  h.runFrames();
+  h.setRatio(0.3);
+  h.api.__test.saveReaderProgress();
+  await settle();
+  assert.equal(h.state.book.progress.chapterIndex, 1);
+  const path = "/api/novels/remote-one/chapters/2";
+  const cache = Promise.withResolvers();
+  h.cached.set(path, cache.promise);
+  const opening = h.api.renderNovelReader("remote-one", 2);
+  await settle();
+  const [prefetch] = h.fetches.filter(request => request.path === path);
+  assert(prefetch && h.cacheCalls.some(call => call.kind === "read" && call.path === path));
+  const body = h.ownRemotePayload({ book: entry.book, chapter: { ...entry.chapters[1], content: "合成章节正文".repeat(10000) } });
+  return { path, cache, opening, prefetch, body };
+}
+
+test("prefetch completing during chapter cache read serves the chapter without a duplicate GET", async (h) => {
+  const { path, cache, opening, prefetch, body } = await readerWaitingOnChapterCache(h);
+  prefetch.wait.resolve(body);
+  await settle();
+  cache.resolve(null);
+  await settle();
+  const requests = h.fetches.filter(request => request.path === path);
+  for (const duplicate of requests.slice(1)) duplicate.wait.resolve(body);
+  await opening;
+  assert.equal(requests.length, 1, `do not fetch the same ${Buffer.byteLength(JSON.stringify(body))}-byte chapter twice`);
+  assert.equal(h.state.chapter.content, body.chapter.content);
+  h.runFrames();
+  assertNear(h.api.__test.captureReaderRatio(), 0, "waiting on storage must not revive older prefetched progress");
+}, mutate("if (page.preferRecoveredLocal || renderCompletedPrefetch()) return;", "if (page.preferRecoveredLocal) return;"));
+
+test("failed prefetch during chapter cache read falls back to foreground loading", async (h) => {
+  const { path, cache, opening, prefetch, body } = await readerWaitingOnChapterCache(h);
+  prefetch.wait.reject(new Error("Synthetic prefetch failure"));
+  await settle();
+  cache.resolve(null);
+  await settle();
+  const requests = h.fetches.filter(request => request.path === path);
+  assert.equal(requests.length, 2, "failed speculation leaves a fresh path for explicit navigation");
+  requests[1].wait.resolve(body);
+  await opening;
+  assert.equal(h.state.chapter.content, body.chapter.content);
+});
+
+test("account change during chapter cache read does not join a previous owner's prefetch", async (h) => {
+  h.setAccount("account:old-reader");
+  const { path, cache, opening, prefetch, body } = await readerWaitingOnChapterCache(h);
+  h.setAccount("account:new-reader");
+  cache.resolve(null);
+  await settle();
+  const requests = h.fetches.filter(request => request.path === path);
+  prefetch.wait.resolve(body);
+  const fresh = h.ownRemotePayload({ ...body, chapter: { ...body.chapter, content: "Current reader fixture text" } });
+  for (const demand of requests.slice(1)) demand.wait.resolve(fresh);
+  await opening;
+  assert.equal(requests.length, 2, "a new account dispatches an independent read");
+  assert.equal(h.state.chapter.content, fresh.chapter.content);
+}, mutate("account.owner, account.revision, sourceRealm, String(bookId", "sourceRealm, String(bookId"));
+
 test("prefetched chapter progress snapshot never crosses services with matching book IDs", async (h) => {
   const entry = localEntry("remote-one");
   entry.book.progress = { chapterIndex: 2, scrollRatio: 0.8 };

@@ -49,13 +49,31 @@ try {
   }
   assert.equal(target.state.all, 1, "direct presenter paths share the same facet index");
 
+  target.db.exec("UPDATE works SET local_edition='ltx', javdb_tags_json='[\"無碼破解\"]' WHERE id=1");
+  target.state.stamp = "local-edition";
+  const ltxWork = { ...work, videos: [{ name: "AB-001-LTXC-U [LTX 本地].mp4" }] };
+  const corrected = presenter.publicWork(ltxWork).traits;
+  assert.equal(corrected.flags.ltxLocal, true);
+  assert.equal(corrected.flags.uncensored, false);
+  assert.equal(corrected.flags.uncensoredAi, false);
+  assert.equal(corrected.flags.embeddedChinese, true);
+  assert.deepEqual(target.info.facetRow("1").trait_tags, ["單體作品", "眼鏡", "恋爱", "無碼破解"]);
+  const separateU = presenter.publicWork({ ...ltxWork, videos: [...ltxWork.videos, { name: "AB-001-U.mp4" }] }).traits;
+  assert.equal(separateU.flags.ltxLocal, true);
+  assert.equal(separateU.flags.uncensored, true);
+  assert.equal(separateU.flags.uncensoredAi, false);
+  const uOnly = presenter.publicWork({ ...work, videos: [{ name: "AB-001-U.mp4" }] }).traits;
+  assert.equal(uOnly.flags.ltx, false);
+  assert.equal(uOnly.flags.uncensored, true);
+
+  const beforeRefresh = target.info.facetRow("1");
   target.db.prepare("UPDATE works SET fields_json=?,javdb_tags_json='[]' WHERE id=1")
     .run('[{"label":"类别","value":"新标签"}]');
   target.state.stamp = "refresh";
   target.state.failAll = true;
   const stale = target.info.withReadStatus(() => target.info.facetRow("1"));
   assert.equal(stale.cacheable, false);
-  assert.equal(stale.value, row, "a transient refresh error retains the previous complete source tags");
+  assert.equal(stale.value, beforeRefresh, "a transient refresh error retains the previous complete source tags");
   target.state.failAll = false;
   const recovered = target.info.withReadStatus(() => target.info.facetRow("1"));
   assert.equal(recovered.cacheable, true);
@@ -90,7 +108,7 @@ try {
 
 function parse(value) { try { const data = JSON.parse(value || "[]"); return Array.isArray(data) ? data : []; } catch { return []; } }
 function unique(value) { return [...new Set(value || [])]; }
-function fixture(columns = ["fields_json", "javdb_tags_json"]) {
+function fixture(columns = ["fields_json", "javdb_tags_json", "local_edition"]) {
   const db = new DatabaseSync(":memory:");
   catalogs.push(db);
   db.exec(`CREATE TABLE works(id INTEGER PRIMARY KEY,code TEXT,release_date TEXT,duration_minutes INTEGER,rating REAL,rating_count INTEGER,status TEXT${columns.map(name => `,${name} TEXT`).join("")});

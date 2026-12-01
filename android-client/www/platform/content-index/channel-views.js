@@ -1,6 +1,6 @@
-import { fetchJson } from "../../js/api.js?v=assets-840c3df8b9e4";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-840c3df8b9e4";
-import { cacheAgeText, captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-840c3df8b9e4";
+import { fetchJson } from "../../js/api.js?v=assets-7b1ec4efd8a5";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-7b1ec4efd8a5";
+import { cacheAgeText, captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-7b1ec4efd8a5";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../../js/account-owner.js";
 import { isChannelFavorite, toggleChannelFavorite } from "../../js/channel-favorites.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../../js/format.js";
@@ -31,6 +31,7 @@ const PLAY_OPEN_COOLDOWN_MS = 1400;
 const NATIVE_EPISODE_DIRECTORY_WAIT_MS = 800;
 let mediaPlaybackSessionSequence = 0;
 const MANGA_READING_PROGRESS_STORAGE_KEY = "fanhao.android.mangaReadingProgress.v1";
+const MANGA_READING_SCOPE_PREFIX = "fanhao.android.mangaReadingProgress.v2:";
 const MANGA_RESUME_REQUEST_STORAGE_KEY = "fanhao.android.mangaResumeRequest.v1";
 const MAX_MANGA_READING_PROGRESS = 60;
 const MANGA_LIBRARY_RESUME_LIMIT = 4;
@@ -59,10 +60,23 @@ export function mediaPlaybackUrl(sourceUrl, value) {
   }
 }
 
-function mangaReadingRecords() {
+function isMangaReadingScopeCurrent(scope) {
+  return Boolean(scope?.owner && scope.owner !== "pending" && isAccountOwnerCurrent(scope));
+}
+
+function mangaReadingScopeKey(scope) {
+  return MANGA_READING_SCOPE_PREFIX + JSON.stringify([scope.origin, scope.owner]);
+}
+
+function mangaReadingRecords(scope) {
+  if (!isMangaReadingScopeCurrent(scope)) return {};
   try {
-    const records = JSON.parse(localStorage.getItem(MANGA_READING_PROGRESS_STORAGE_KEY) || "{}");
-    return records && typeof records === "object" && !Array.isArray(records) ? records : {};
+    const current = localStorage.getItem(mangaReadingScopeKey(scope));
+    const records = JSON.parse(current ?? localStorage.getItem(MANGA_READING_PROGRESS_STORAGE_KEY) ?? "{}");
+    if (!records || typeof records !== "object" || Array.isArray(records)) return {};
+    if (current !== null) return records;
+    // Keep old records readable until the next write, when only this scope is copied.
+    return Object.fromEntries(Object.entries(records).filter(([, row]) => row?.source === scope.origin && row.owner === scope.owner));
   } catch {
     return {};
   }
@@ -73,17 +87,16 @@ function validMangaProgress(progress) {
     && Number.isSafeInteger(Number(progress.pageIndex)) && Number(progress.pageIndex) > 0;
 }
 
-function readMangaReadingProgress(mangaId) {
-  const progress = mangaReadingRecords()[String(mangaId || "").trim()];
-  return Number(progress?.chapterIndex || 0) > 0 ? progress : null;
+function readMangaReadingProgress(mangaId, scope) {
+  const progress = mangaReadingRecords(scope)[String(mangaId || "").trim()];
+  return validMangaProgress(progress) ? progress : null;
 }
 
 function writeMangaReadingProgress(mangaId, progress, comicTitle, scope) {
   const id = String(mangaId || "").trim();
-  if (!id || !validMangaProgress(progress) || scope.owner === "pending" || !isAccountOwnerCurrent(scope)) return;
+  if (!id || !validMangaProgress(progress) || !isMangaReadingScopeCurrent(scope)) return;
   try {
-    const records = mangaReadingRecords();
-    records[id] = {
+    const record = {
       chapterIndex: Number(progress.chapterIndex),
       chapterTitle: String(progress.chapterTitle || ""),
       chapterPosition: Math.max(1, Number(progress.chapterPosition || 1)),
@@ -95,32 +108,49 @@ function writeMangaReadingProgress(mangaId, progress, comicTitle, scope) {
       owner: scope.owner,
       updatedAt: new Date().toISOString()
     };
-    const entries = Object.entries(records)
+    const entries = Object.entries({ ...mangaReadingRecords(scope), [id]: record })
       .sort((a, b) => String(b[1]?.updatedAt || "").localeCompare(String(a[1]?.updatedAt || "")))
       .slice(0, MAX_MANGA_READING_PROGRESS);
-    localStorage.setItem(MANGA_READING_PROGRESS_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    localStorage.setItem(mangaReadingScopeKey(scope), JSON.stringify(Object.fromEntries(entries)));
   } catch {}
 }
 
-function requestMangaResume(mangaId, chapterIndex, pageIndex) {
+function requestMangaResume(mangaId, chapterIndex, pageIndex, scope) {
+  if (!isMangaReadingScopeCurrent(scope)) return;
   try {
     sessionStorage.setItem(MANGA_RESUME_REQUEST_STORAGE_KEY, JSON.stringify({
       mangaId: String(mangaId || ""),
       chapterIndex: Number(chapterIndex || 0),
-      pageIndex: Math.max(1, Number(pageIndex || 1))
+      pageIndex: Math.max(1, Number(pageIndex || 1)),
+      source: scope.origin,
+      owner: scope.owner,
+      revision: scope.revision
     }));
   } catch {}
 }
 
-function consumeMangaResume(mangaId, chapterIndex) {
+function consumeMangaResume(mangaId, chapterIndex, scope) {
+  if (!isMangaReadingScopeCurrent(scope)) return null;
   try {
     const request = JSON.parse(sessionStorage.getItem(MANGA_RESUME_REQUEST_STORAGE_KEY) || "null");
-    if (request?.mangaId !== String(mangaId || "") || Number(request?.chapterIndex || 0) !== Number(chapterIndex || 0)) return null;
+    if (!request) return null;
+    const matches = matchingMangaPosition(request, mangaId, chapterIndex, scope);
+    if (!matches && isMangaPositionOwner(request, scope)) return null;
     sessionStorage.removeItem(MANGA_RESUME_REQUEST_STORAGE_KEY);
-    return request;
+    return matches;
   } catch {
     return null;
   }
+}
+
+function isMangaPositionOwner(position, scope) {
+  return isMangaReadingScopeCurrent(scope) && position?.source === scope.origin
+    && position.owner === scope.owner && position.revision === scope.revision;
+}
+
+function matchingMangaPosition(position, mangaId, chapterIndex, scope) {
+  return position?.mangaId === mangaId && Number(position.chapterIndex) === Number(chapterIndex)
+    && isMangaPositionOwner(position, scope) ? position : null;
 }
 
 function channelDataSignature(data = {}) {
@@ -300,9 +330,16 @@ export function normalizeMediaMetadataItem(item = {}, mode = "") {
   };
 }
 
-export function normalizeMediaMetadataPayload(data = {}, mode = data.mode) {
+export function normalizeMediaMetadataPayload(data = {}, mode = data.mode, cachedRows = null) {
   if (!["movie", "media"].includes(mode) || !Array.isArray(data.items)) return data;
-  return { ...data, items: data.items.map((item) => normalizeMediaMetadataItem(item, mode)) };
+  const project = item => {
+    const cached = cachedRows?.get(item);
+    if (cached) return cached;
+    const normalized = normalizeMediaMetadataItem(item, mode);
+    if (cachedRows && item && typeof item === "object") cachedRows.set(item, normalized);
+    return normalized;
+  };
+  return { ...data, items: data.items.map(project) };
 }
 
 export function mediaCardPresentation(mode, item = {}) {
@@ -495,6 +532,8 @@ export function createChannelViews(context) {
   let closeOpenEpisodePicker = null;
   let nextMediaResume = null;
   let channelPageState = null;
+  // Paging reuses immutable prefix DTOs. New response objects get new projections.
+  const mediaListRows = { movie: new WeakMap(), media: new WeakMap() };
   let channelRequestGeneration = 0;
   let channelRequestController = null;
   let channelRenderingKey = "";
@@ -583,8 +622,9 @@ export function createChannelViews(context) {
     node.addEventListener("change", guard, { capture: true });
   }
 
-  function channelCardOptions(mounted, index) {
-    return { index, isCurrent: (node) => ownsChannelMount(mounted) && mounted.nodes.has(node) && mounted.list.contains(node) };
+  function channelCardOptions(mounted, index, watchMembership) {
+    return { index, watchMembership, isCurrent: mounted
+      ? (node) => ownsChannelMount(mounted) && mounted.nodes.has(node) && mounted.list.contains(node) : undefined };
   }
 
   function restoreChannelMoreFocus(mounted) {
@@ -1020,7 +1060,7 @@ export function createChannelViews(context) {
   }
 
   function renderChannelData(mode, data = {}, cacheEntry = null, paging = {}) {
-    data = normalizeMediaMetadataPayload(data, mode);
+    data = normalizeMediaMetadataPayload(data, mode, mediaListRows[mode]);
     els.viewContent.querySelectorAll(":scope > [data-channel-cache-notice]").forEach(node => node.remove());
     applyChannelHeader(mode, data, cacheEntry);
     if (refreshChannelList(mode, data, paging)) {
@@ -1056,7 +1096,8 @@ export function createChannelViews(context) {
       void ensureMangaTaskMonitor();
     }
 
-    const controls = createChannelListControls(mode, data);
+    const watchMembership = mediaWatchlist?.captureMembership(mediaWatchScope());
+    const controls = createChannelListControls(mode, data, watchMembership);
     els.viewContent.append(...controls);
 
     if (!items.length) {
@@ -1071,7 +1112,7 @@ export function createChannelViews(context) {
         restoreMoreFocus, handoff: false, nodes: new WeakSet(), list: null, controls, rows: [],
         layout: channelListLayout(mode, data), controlsSignature: channelControlsSignature(data) } : null;
     const createCard = (item, index) => {
-      const node = createChannelCard(mode, item, mounted ? channelCardOptions(mounted, index) : { index });
+      const node = createChannelCard(mode, item, channelCardOptions(mounted, index, watchMembership));
       mounted?.nodes.add(node);
       return node;
     };
@@ -1170,11 +1211,11 @@ export function createChannelViews(context) {
     const scope = channelRenderScope;
     const account = scope?.accountScope;
     if (!account || account.owner === "pending" || !isAccountOwnerCurrent(account) || !showMangaChapter) return null;
-    const records = Object.entries(mangaReadingRecords());
+    const records = Object.entries(mangaReadingRecords(account));
     if (!records.length) return null;
     const comics = new Map((data.items || []).map(item => [String(item.id), item]));
     const entries = records.flatMap(([id, progress]) => {
-      if (!validMangaProgress(progress) || progress.source && (progress.source !== account.origin || progress.owner !== account.owner)) return [];
+      if (!validMangaProgress(progress)) return [];
       const comic = comics.get(id);
       const title = comic?.title || (data.hasMore && progress.source ? progress.comicTitle : "");
       if (!title || comic?.downloadedCount === 0) return [];
@@ -1202,7 +1243,7 @@ export function createChannelViews(context) {
       button.addEventListener("click", () => {
         if (!shelf.isConnected || scope !== channelRenderScope || !scope.guard()
           || scope.activeUrl !== getActiveUrl() || !isAccountOwnerCurrent(account)) return;
-        requestMangaResume(id, progress.chapterIndex, progress.pageIndex);
+        requestMangaResume(id, progress.chapterIndex, progress.pageIndex, account);
         showMangaChapter(id, progress.chapterIndex);
       });
       item.append(button);
@@ -1212,7 +1253,7 @@ export function createChannelViews(context) {
     return shelf;
   }
 
-  function createChannelListControls(mode, data) {
+  function createChannelListControls(mode, data, watchMembership) {
     const { category = "", person = "", collection = "", seriesKey = "", seriesSummary = null, query = "", photoView = "albums", sort = "updated" } = data;
     const controls = [];
     if (mode === "photo") {
@@ -1238,7 +1279,7 @@ export function createChannelViews(context) {
         if (seriesKey) {
           const first = data.items?.[0], title = seriesSummary?.title || first?.seriesName;
           const kind = mode === "anime" || seriesSummary?.mediaKind === "anime" || first?.mediaKind === "anime" ? "anime" : "tv";
-          const toggle = mediaWatchlist.createToggle({ kind, title, seriesKey, category }, scope);
+          const toggle = mediaWatchlist.createToggle({ kind, title, seriesKey, category }, scope, watchMembership);
           if (toggle) entry.prepend(toggle);
         }
         controls.push(entry);
@@ -1272,6 +1313,7 @@ export function createChannelViews(context) {
     if (mounted.photoAlbums && mounted.list.children.length !== 2) return false;
     const keys = items.map(channelItemKey);
     if (!keys.every(Boolean) || new Set(keys).size !== keys.length || mounted.rows.some((row, index) => row.key !== keys[index])) return false;
+    const watchMembership = mediaWatchlist?.captureMembership(mediaWatchScope());
     for (let index = 0; index < items.length; index += 1) {
       const previous = mounted.rows[index];
       // Private list DTOs are read-only in this factory. Stable page merges keep
@@ -1279,7 +1321,7 @@ export function createChannelViews(context) {
       if (previous?.item === items[index]) continue;
       const signature = JSON.stringify(items[index]);
       if (previous?.signature === signature) { previous.item = items[index]; continue; }
-      const node = createChannelCard(mode, items[index], channelCardOptions(mounted, index));
+      const node = createChannelCard(mode, items[index], channelCardOptions(mounted, index, watchMembership));
       mounted.nodes.add(node);
       if (previous) {
         mounted.nodes.delete(previous.node);
@@ -1302,7 +1344,7 @@ export function createChannelViews(context) {
     if (controlsSignature !== mounted.controlsSignature) {
       const focused = document.activeElement;
       const restoreFocus = mounted.controls.some(node => node === focused || node.contains(focused));
-      const controls = createChannelListControls(mode, data);
+      const controls = createChannelListControls(mode, data, watchMembership);
       mounted.controls.forEach(node => node.remove());
       mounted.list.before(...controls);
       if (restoreFocus) {
@@ -1367,7 +1409,28 @@ export function createChannelViews(context) {
     return { ...data, items: collections.slice(0, getChannelLimit()), total: collections.length };
   }
 
+  function channelEpisodeHint(mode, item, index) {
+    const detailMode = normalizeChannelMode(item.mediaKind || item.type);
+    const scope = channelRenderScope;
+    if (!["tv", "anime"].includes(detailMode) || !scope?.guard() || scope.activeUrl !== getActiveUrl()
+      || scope.accountScope.owner === "pending" || !isAccountOwnerCurrent(scope.accountScope)
+      || channelPageState?.key !== scope.key) return null;
+    const data = channelPageState.data;
+    const filters = episodeListFilters(item);
+    const { seriesKey } = filters;
+    const position = index + 1;
+    // A consecutive catalog prefix supplies an ordinal; the detail still
+    // confirms that ordinal and its two neighbors against the server revision.
+    if (!seriesKey || data.seriesKey !== seriesKey || !data.listRevision || data.items?.[index]?.id !== item.id
+      || data.rawLoaded !== data.items.length || !Number.isSafeInteger(data.total) || position > data.total) return null;
+    const listKey = channelItemsPath(detailMode, 1, filters);
+    if (listKey !== channelItemsPath(mode, 1, scope.filters)) return null;
+    return { id: item.id, listKey, sourceUrl: scope.activeUrl, accountScope: scope.accountScope, position,
+      total: data.total, listRevision: data.listRevision, scannedAt: String(data.scannedAt || "") };
+  }
+
   function createChannelCard(mode, item, options = {}) {
+    const { index, isCurrent, watchMembership } = options;
     if (["movie", "media"].includes(mode)) item = normalizeMediaMetadataItem(item, mode);
     const channel = channelConfig(mode);
     const itemType = String(item?.type || "");
@@ -1378,7 +1441,7 @@ export function createChannelViews(context) {
     card.className = `channel-card ${mode}`;
     if (mode === "photo") card.classList.add(photoCollection ? "photo-collection-card" : "photo-album-card");
     card.addEventListener("click", () => {
-      if (options.isCurrent && !options.isCurrent(node)) return;
+      if (isCurrent && !isCurrent(node)) return;
       if (photoCollection) {
         updateChannelParams({ photoView: "albums", collection: item.collectionId || item.id, person: "", query: "", sort: "issue", direction: "" },
           { push: true, skipHistory: false, replaceHistory: false });
@@ -1401,6 +1464,7 @@ export function createChannelViews(context) {
         return;
       }
       if ((["western", "movie", "tv", "anime", "media"].includes(mode)) && item.id && showMediaDetail) {
+        nextEpisodeNavigation = channelEpisodeHint(mode, item, index);
         showMediaDetail(item.id, mediaDetailModeForItem(mode, item));
         return;
       }
@@ -1418,7 +1482,7 @@ export function createChannelViews(context) {
       thumb.textContent = item.coverUrl ? "封面加载中" : "暂无封面";
       if (item.coverUrl) thumb.dataset.imageErrorText = "封面加载失败";
       frame.append(thumb);
-      if (item.coverUrl) loadChannelPreviewImage(thumb, absoluteUrl(getActiveUrl(), item.coverUrl), mode, options.index);
+      if (item.coverUrl) loadChannelPreviewImage(thumb, absoluteUrl(getActiveUrl(), item.coverUrl), mode, index);
       if (presentation.rating) {
         const rating = document.createElement("span");
         rating.className = "media-poster-rating";
@@ -1439,7 +1503,7 @@ export function createChannelViews(context) {
       const series = tvSeriesCardNavigation(mode, item);
       const kind = series ? mode === "anime" || item.mediaKind === "anime" ? "anime" : "tv" : "movie";
       const toggle = mediaWatchlist.createToggle({ kind, id: item.id, title: presentation.title,
-        seriesKey: series?.seriesKey, category: series?.category }, mediaWatchScope(() => !options.isCurrent || options.isCurrent(node)));
+        seriesKey: series?.seriesKey, category: series?.category }, mediaWatchScope(() => !isCurrent || isCurrent(node)), watchMembership);
       if (!toggle) return card;
       node = document.createElement("article");
       node.className = "media-watch-card";
@@ -1458,7 +1522,7 @@ export function createChannelViews(context) {
       coverFrame.append(thumb);
     }
     const cover = item.coverUrl ? absoluteUrl(getActiveUrl(), item.coverUrl) : "";
-    if (cover) loadChannelPreviewImage(thumb, cover, mode, options.index);
+    if (cover) loadChannelPreviewImage(thumb, cover, mode, index);
 
     const body = document.createElement("div");
     body.className = "channel-summary";
@@ -3009,8 +3073,9 @@ export function createChannelViews(context) {
     els.viewMeta.textContent = `${formatNumber(totalImages)} 张 · ${formatBytes(album.size)}${suffix}`;
   }
 
-  function appendPhotoDetailLoadMore(album, loadedImages, grid, totalImages, scope) {
+  function appendPhotoDetailLoadMore(album, loadedImages, grid, totalImages, scope, sequentialPrefix) {
     if (!grid?.isConnected || loadedImages.length >= totalImages || !album?.id) return;
+    sequentialPrefix ??= photoImagesFollowOffset(loadedImages, 0);
     const text = `向下滑动继续显示 ${formatNumber(loadedImages.length)} / ${formatNumber(totalImages)}`;
     const isCurrent = () => grid.isConnected && scope.isCurrent();
     let imageLimit = 0;
@@ -3030,16 +3095,18 @@ export function createChannelViews(context) {
         const nextAlbum = data.album;
         if (nextAlbum?.id !== album.id || !Array.isArray(nextAlbum.images)) throw new Error("套图分页响应无效");
         if (samePhotoArchive(album, nextAlbum) && Number(nextAlbum.imageCount ?? totalImages) === totalImages) {
-          const mergedImages = mergePhotoDetailImages(loadedImages, nextAlbum.images);
-          const appendedImages = mergedImages.slice(imageOffset);
+          const appendOnly = sequentialPrefix && photoImagesFollowOffset(nextAlbum.images, imageOffset);
+          const mergedImages = appendOnly ? null : mergePhotoDetailImages(loadedImages, nextAlbum.images);
+          const appendedImages = appendOnly ? nextAlbum.images : mergedImages.slice(imageOffset);
           if (!appendedImages.length) throw new Error("套图分页未返回新图片");
-          loadedImages.splice(0, loadedImages.length, ...mergedImages);
+          if (appendOnly) loadedImages.push(...appendedImages);
+          else loadedImages.splice(0, loadedImages.length, ...mergedImages);
           Object.assign(album, nextAlbum, { images: loadedImages, imageOffset: 0, imageLimit: loadedImages.length });
           appendedImages.forEach((image, offset) => {
             grid.append(createPhotoTile(album, image, loadedImages, { index: imageOffset + offset, scope }));
           });
           more.remove();
-          appendPhotoDetailLoadMore(album, loadedImages, grid, totalImages, scope);
+          appendPhotoDetailLoadMore(album, loadedImages, grid, totalImages, scope, appendOnly);
           return;
         }
         restartPath = photoDetailPath(album.id, { imageLimit: imageOffset + imageLimit });
@@ -3056,6 +3123,13 @@ export function createChannelViews(context) {
       scope.showAlbum(fresh);
     }, { canAutoLoad: isCurrent, signal: scope.signal, requireScrollIntent: true });
     els.viewContent.append(more);
+  }
+
+  function photoImagesFollowOffset(images, offset) {
+    for (let index = 0; index < images.length; index += 1) {
+      if (Number(images[index]?.index || 0) !== offset + index + 1) return false;
+    }
+    return true;
   }
 
   function mergePhotoDetailImages(existing, incoming) {
@@ -3177,19 +3251,20 @@ export function createChannelViews(context) {
     try {
       const indexed = photoIndexedViewerItems(album, images, scope.activeUrl);
       let items = indexed || photoViewerItemsFromImages(album, images);
-      let index = items.findIndex(item => item.page === page);
+      let index = photoViewerPageIndex(items, page);
       if (index < 0) {
         items = await photoViewerItems(album, images, {
           activeUrl: scope.activeUrl, accountScope: scope.account, isCurrent, signal: controller.signal,
           cacheFence: captureCachedJsonFence(scope.activeUrl, scope.account), verifyArchive: true
         });
         if (!isCurrent()) return false;
-        index = items.findIndex(item => item.page === page);
+        index = photoViewerPageIndex(items, page);
       }
       if (!isCurrent() || viewer.isOpen?.()) return false;
       if (index < 0) throw new Error("没有找到这张图片，请重试。");
       trigger.focus({ preventScroll: true });
-      const opened = viewer.openImage(items[index].url, items[index].title, {
+      const item = items.at(index);
+      const opened = viewer.openImage(item.url, item.title, {
         items, index, sourceKey, pageJump: true, onImageReady: ({ page }) => recordPhotoLoadedPage(album, scope, page)
       });
       if (opened && !indexed && items.length < Number(album.imageCount)) hydratePhotoViewerItems(viewer, album, images, sourceKey);
@@ -3375,7 +3450,26 @@ export function createChannelViews(context) {
     const base = absoluteUrl(activeUrl, range.prefix);
     const title = album.title || album.personName || album.subCategory || album.category || "套图";
     const revision = photoViewerRevisionQuery(album);
-    return Array.from({ length: range.total }, (_, index) => ({ url: base + (index + 1) + revision, title, page: index + 1 }));
+    const indexOfPage = page => Number.isSafeInteger(page) && page >= 1 && page <= range.total ? page - 1 : -1;
+    return {
+      length: range.total,
+      at(index) {
+        const page = index + 1;
+        if (indexOfPage(page) < 0) return undefined;
+        return { url: base + page + revision, title, page };
+      },
+      indexOfPage,
+      indexOfUrl(url) {
+        if (typeof url !== "string" || !url.startsWith(base) || !url.endsWith(revision)) return -1;
+        const value = url.slice(base.length, url.length - revision.length);
+        const page = Number(value);
+        return String(page) === value ? indexOfPage(page) : -1;
+      }
+    };
+  }
+
+  function photoViewerPageIndex(items, page) {
+    return Array.isArray(items) ? items.findIndex(item => item.page === page) : items.indexOfPage(page);
   }
 
   function hydratePhotoViewerItems(viewer, album = {}, sourceImages = [], sourceKey = "") {
@@ -3628,23 +3722,34 @@ export function createChannelViews(context) {
       return;
     }
 
-    const cached = await readCachedJson(activeUrl, path).catch(() => null);
+    // A blocked response store should not delay a usable network result.
+    const cacheRead = readCachedJson(activeUrl, path).catch(() => null);
+    const freshRead = fetchJson(activeUrl, path, { timeoutMs: 16000, signal: isActive.signal,
+      ...(resume?.sourceUrl === activeUrl && isAccountOwnerCurrent(resume.accountScope)
+        ? { accountScope: resume.accountScope, cache: "no-store" } : {}) }).then(data => {
+      if (String(data?.item?.id || "") !== mediaId) throw new Error("媒体信息已变化，请返回列表刷新后重试。");
+      return { data };
+    }).catch(error => ({ error }));
+    const first = await Promise.race([cacheRead.then(cached => ({ cached })), freshRead]);
     if (!isCurrent()) return;
-    if (String(cached?.payload?.item?.id || "") === mediaId) {
-      const cachedScope = accountPayloadOwner(cached.payload) || captureAccountOwner(activeUrl);
-      if (isAccountOwnerCurrent(cachedScope)) {
-        accountScope = cachedScope;
-        renderedCache = true;
-        renderedCacheSignature = JSON.stringify(cached.payload.item);
-        renderGalleryMedia(cached.payload.item, cached, playbackContext);
+    const cacheFirst = "cached" in first;
+    if (cacheFirst || first.error) {
+      const cached = cacheFirst ? first.cached : await cacheRead;
+      if (!isCurrent()) return;
+      if (String(cached?.payload?.item?.id || "") === mediaId) {
+        const cachedScope = accountPayloadOwner(cached.payload) || captureAccountOwner(activeUrl);
+        if (isAccountOwnerCurrent(cachedScope)) {
+          accountScope = cachedScope;
+          renderedCache = true;
+          renderedCacheSignature = JSON.stringify(cached.payload.item);
+          renderGalleryMedia(cached.payload.item, cached, playbackContext);
+        }
       }
     }
 
     try {
-      const data = await fetchJson(activeUrl, path, { timeoutMs: 16000, signal: isActive.signal,
-        ...(resume?.sourceUrl === activeUrl && isAccountOwnerCurrent(resume.accountScope)
-          ? { accountScope: resume.accountScope, cache: "no-store" } : {}) });
-      if (String(data?.item?.id || "") !== mediaId) throw new Error("媒体信息已变化，请返回列表刷新后重试。");
+      const { data, error } = cacheFirst ? await freshRead : first;
+      if (error) throw error;
       const freshScope = accountPayloadOwner(data) || captureAccountOwner(activeUrl);
       if (!isAccountOwnerCurrent(freshScope)) return;
       writeCachedJson(activeUrl, path, data).catch(() => {});
@@ -4080,9 +4185,15 @@ export function createChannelViews(context) {
     return row;
   }
 
+  function episodeListFilters(item) {
+    return { tvView: "episodes", seriesKey: String(item.seriesKey || item.tvSeries?.seriesKey || "").trim(),
+      category: item.category || item.tvSeries?.category || "", sort: "title" };
+  }
+
   function createTvEpisodeNav(item = {}, playbackContext = {}) {
     const mode = normalizeChannelMode(item.mediaKind || item.type);
-    const seriesKey = String(item.seriesKey || item.tvSeries?.seriesKey || "").trim();
+    const filters = episodeListFilters(item);
+    const { seriesKey } = filters;
     if (!["tv", "anime"].includes(mode) || !seriesKey || !item.id || !showMediaDetail) return null;
 
     const row = document.createElement("div");
@@ -4109,12 +4220,6 @@ export function createChannelViews(context) {
     row.append(prev, status, picker, next);
 
     const pageSize = 240;
-    const filters = {
-      tvView: "episodes",
-      seriesKey,
-      category: item.category || item.tvSeries?.category || "",
-      sort: "title"
-    };
     const listKey = channelItemsPath(mode, 1, filters);
     let hint = playbackContext.episodeHint;
     if (!hint || hint.listKey !== listKey || hint.sourceUrl !== sourceUrl) hint = null;
@@ -4562,11 +4667,11 @@ export function createChannelViews(context) {
     }
   }
 
-  function appendMountedMangaDetail(owner, comic, signature, visible) {
+  function appendMountedMangaDetail(owner, comic, signature, visible, readingProgress) {
     if (!ownsMangaDetail(owner, true) || !signature || owner.signature !== signature
       || visible.length < owner.list.children.length || visible.length < (comic.chapters || []).length && !owner.more?.isConnected) return false;
     const start = owner.list.children.length;
-    for (let index = start; index < visible.length; index++) owner.list.append(createMangaChapterButton(comic, visible[index], owner));
+    for (let index = start; index < visible.length; index++) owner.list.append(createMangaChapterButton(comic, visible[index], owner, readingProgress));
     owner.comic = comic;
     owner.moreText = `向下滑动继续显示章节 ${formatNumber(visible.length)} / ${formatNumber(comic.chapters.length)}`;
     if (visible.length >= comic.chapters.length) { owner.moreLife?.abort(); owner.more?.remove(); owner.more = null; }
@@ -4576,24 +4681,25 @@ export function createChannelViews(context) {
 
   function renderMangaComic(comic = {}, cacheEntry = null, update = null, owner = mountedMangaDetail) {
     if (owner && !ownsMangaDetail(owner)) return;
-    ensureMangaTaskScope();
+    const scope = ensureMangaTaskScope();
     const chapters = Array.isArray(comic.chapters) ? comic.chapters : [];
     const visible = chapters.slice(0, getChannelLimit());
     const suffix = cacheEntry ? ` · 缓存 ${cacheAgeText(cacheEntry.updatedAt)}` : "";
     const currentUpdate = update
       ? rememberMangaUpdateJob({ ...update, comicId: comic.id })
       : mangaUpdateJobs.get(comic.id) || { status: "idle" };
-    const signature = mangaRenderSignature(comic, currentUpdate, readMangaReadingProgress(comic.id));
+    const readingProgress = readMangaReadingProgress(comic.id, owner?.account || scope.accountScope);
+    const signature = mangaRenderSignature(comic, currentUpdate, readingProgress);
 
     els.viewKicker.textContent = "韩漫";
     els.viewTitle.textContent = "书籍详情";
     els.viewMeta.textContent = `${formatNumber(chapters.length || comic.chapterCount || 0)} 话 · ${formatNumber(comic.imageCount || 0)} 张${suffix}`;
     recordMangaRecent(comic);
-    if (owner && appendMountedMangaDetail(owner, comic, signature, visible)) return;
+    if (owner && appendMountedMangaDetail(owner, comic, signature, visible, readingProgress)) return;
     const top = owner?.list?.isConnected ? window.scrollY : null;
     if (owner) retireMangaDetailPresentation(owner);
     els.viewContent.innerHTML = "";
-    const summary = createMangaSummary(comic, currentUpdate);
+    const summary = createMangaSummary(comic, currentUpdate, readingProgress);
     if (owner) {
       owner.summary = summary;
       summary.addEventListener("click", (event) => {
@@ -4640,7 +4746,7 @@ export function createChannelViews(context) {
       });
       section.append(search);
     }
-    visible.forEach((chapter) => list.append(createMangaChapterButton(comic, chapter, owner)));
+    visible.forEach((chapter) => list.append(createMangaChapterButton(comic, chapter, owner, readingProgress)));
     els.viewContent.append(section, list);
     owner?.catalogSearch?.refresh();
 
@@ -4659,7 +4765,7 @@ export function createChannelViews(context) {
     syncMangaDetailMore(owner);
   }
 
-  function createMangaSummary(comic = {}, update = {}) {
+  function createMangaSummary(comic = {}, update = {}, readingProgress = null) {
     const scope = ensureMangaTaskScope();
     const panel = document.createElement("div");
     panel.className = "manga-detail-summary";
@@ -4726,7 +4832,6 @@ export function createChannelViews(context) {
 
     const actions = document.createElement("div");
     actions.className = "manga-detail-actions";
-    const readingProgress = readMangaReadingProgress(comic.id);
     const progressChapter = Array.isArray(comic.chapters)
       ? comic.chapters.find((chapter) => Number(chapter.index || 0) === Number(readingProgress?.chapterIndex || 0))
       : null;
@@ -4736,7 +4841,8 @@ export function createChannelViews(context) {
       continueButton.className = "manga-continue";
       continueButton.textContent = `继续第 ${formatNumber(progressChapter.index)} 话 · 第 ${formatNumber(readingProgress.pageIndex)} 张`;
       continueButton.addEventListener("click", () => {
-        requestMangaResume(comic.id, progressChapter.index, readingProgress.pageIndex);
+        if (!isMangaTaskScopeCurrent(scope) || !continueButton.isConnected) return;
+        requestMangaResume(comic.id, progressChapter.index, readingProgress.pageIndex, scope.accountScope);
         showMangaChapter?.(comic.id, progressChapter.index);
       });
     }
@@ -4967,7 +5073,7 @@ export function createChannelViews(context) {
     return Number(chapter.downloadedCount || chapter.imageCount || 0) > 0;
   }
 
-  function createMangaChapterButton(comic, chapter = {}, owner = null) {
+  function createMangaChapterButton(comic, chapter = {}, owner = null, readingProgress = null) {
     const card = document.createElement("article");
     card.className = "manga-chapter-card";
     if (owner) owner.nodes.add(card);
@@ -4988,7 +5094,6 @@ export function createChannelViews(context) {
     title.textContent = chapter.title || `第 ${chapter.index || ""} 话`.trim();
 
     const meta = document.createElement("span");
-    const readingProgress = readMangaReadingProgress(comic.id);
     const progressText = Number(readingProgress?.chapterIndex || 0) === Number(chapter.index || 0)
       ? `上次读到 ${formatNumber(readingProgress.pageIndex)} / ${formatNumber(readingProgress.pageTotal)} 张`
       : "";
@@ -5022,12 +5127,18 @@ export function createChannelViews(context) {
     const previousPosition = resetMangaReaderProgressTracker();
     const mangaId = String(id || "").trim();
     const index = String(chapterIndex || "").trim();
-    const resumeRequest = consumeMangaResume(mangaId, index)
-      || matchingMangaPosition(previousPosition, mangaId, index);
-    const path = mangaChapterPath(mangaId, index);
     const activeUrl = getActiveUrl();
+    const account = captureAccountOwner(activeUrl);
+    const resumeRequest = consumeMangaResume(mangaId, index, account)
+      || matchingMangaPosition(previousPosition, mangaId, index, account);
+    const path = mangaChapterPath(mangaId, index);
     let renderedCache = false;
     let renderedSignature = "";
+    let cacheAccount = null;
+    const ownsRead = () => isActive() && !isActive.signal?.aborted && activeUrl === getActiveUrl()
+      && (!cacheAccount || isAccountOwnerCurrent(cacheAccount));
+    const matchesChapter = data => Number(data?.chapter?.index) === Number(index) && Array.isArray(data?.chapter?.images)
+      && (!data.comic?.id || String(data.comic.id) === mangaId);
 
     setActiveBottom("photo");
     els.viewKicker.textContent = "韩漫阅读";
@@ -5041,25 +5152,40 @@ export function createChannelViews(context) {
     }
 
     const slowTimer = window.setTimeout(() => {
-      if (renderedCache || !isActive()) return;
+      if (renderedCache || !ownsRead()) return;
       const detail = els.viewContent.querySelector("[data-manga-loading-detail]");
       if (detail) detail.textContent = "电脑端响应较慢，最多再等待 10 秒";
     }, 2200);
 
-    const cached = await readCachedJson(activeUrl, path).catch(() => null);
-    if (!isActive()) return;
-    if (cached?.payload?.chapter) {
-      renderedCache = true;
-      renderedSignature = mangaRenderSignature(cached.payload.comic, cached.payload.chapter);
-      renderMangaChapterData(mangaId, cached.payload, cached, resumeRequest, isActive.signal);
-    }
-
     try {
-      const data = await fetchJson(activeUrl, path, { timeoutMs: 10000, signal: isActive.signal });
+      const cacheRead = readCachedJson(activeUrl, path).catch(() => null);
+      const freshRead = fetchJson(activeUrl, path, { timeoutMs: 10000, signal: isActive.signal }).then(data => {
+        if (!matchesChapter(data)) throw new Error("章节资料已变化，请重新读取。");
+        return { data };
+      }).catch(error => ({ error }));
+      const first = await Promise.race([cacheRead.then(cached => ({ cached })), freshRead]);
+      if (!ownsRead()) return;
+      const cacheFirst = "cached" in first;
+      if (cacheFirst || first.error) {
+        const cached = cacheFirst ? first.cached : await cacheRead;
+        if (!ownsRead()) return;
+        if (matchesChapter(cached?.payload)) {
+          const owner = accountPayloadOwner(cached.payload) || captureAccountOwner(activeUrl);
+          if (isAccountOwnerCurrent(owner)) {
+            cacheAccount = owner;
+            renderedCache = true;
+            renderedSignature = mangaRenderSignature(cached.payload.comic, cached.payload.chapter);
+            renderMangaChapterData(mangaId, cached.payload, cached, resumeRequest, isActive.signal);
+          }
+        }
+      }
+      const { data, error } = cacheFirst ? await freshRead : first;
+      if (!ownsRead()) return;
+      if (error) throw error;
+      const freshAccount = accountPayloadOwner(data) || captureAccountOwner(activeUrl);
+      if (!isAccountOwnerCurrent(freshAccount)) return;
       writeCachedJson(activeUrl, path, data).catch(() => {});
-      if (!isActive()) return;
-      const nextSignature = mangaRenderSignature(data.comic, data.chapter);
-      if (!renderedCache || nextSignature !== renderedSignature) {
+      if (!renderedCache || mangaRenderSignature(data.comic, data.chapter) !== renderedSignature) {
         renderMangaChapterData(mangaId, data, null, resumeRequest, isActive.signal);
       } else {
         const images = Array.isArray(data.chapter?.images) ? data.chapter.images : [];
@@ -5072,11 +5198,11 @@ export function createChannelViews(context) {
         }
       }
     } catch (error) {
-      if (!isActive()) return;
+      if (!ownsRead()) return;
       if (renderedCache) {
         prependMangaCacheNotice("电脑端暂时未连接，当前章节仍可继续阅读。");
       } else {
-        if (resumeRequest) requestMangaResume(mangaId, index, resumeRequest.pageIndex);
+        if (resumeRequest) requestMangaResume(mangaId, index, resumeRequest.pageIndex, account);
         renderMangaChapterFailure(mangaId, error);
       }
     } finally {
@@ -5178,10 +5304,6 @@ export function createChannelViews(context) {
     return message || fallback;
   }
 
-  function matchingMangaPosition(position, mangaId, chapterIndex) {
-    return position?.mangaId === mangaId && Number(position.chapterIndex) === Number(chapterIndex) ? position : null;
-  }
-
   function ensureMangaPageLimit(requiredLimit) {
     // Slow connections increase the window in small steps; include the target now.
     while (getMangaImageLimit() < requiredLimit) {
@@ -5198,8 +5320,11 @@ export function createChannelViews(context) {
     const chapter = data.chapter || {};
     const images = Array.isArray(chapter.images) ? chapter.images : [];
     const navigation = chapter.navigation || {};
-    const position = matchingMangaPosition(previousPosition, mangaId, chapter.index) || requestedPosition;
-    const previousJump = matchingMangaPosition(previousPosition, mangaId, chapter.index)
+    const activeUrl = getActiveUrl();
+    const account = accountPayloadOwner(data) || captureAccountOwner(activeUrl);
+    const previousMatch = matchingMangaPosition(previousPosition, mangaId, chapter.index, account);
+    const position = previousMatch || matchingMangaPosition(requestedPosition, mangaId, chapter.index, account);
+    const previousJump = previousMatch
       ? els.viewContent.querySelector(".manga-reader-page-jump:not([hidden])") : null;
     const jumpDraft = previousJump ? {
       value: previousJump.querySelector("input").value,
@@ -5233,8 +5358,6 @@ export function createChannelViews(context) {
 
     const list = document.createElement("div");
     list.className = "manga-reader-list";
-    const activeUrl = getActiveUrl();
-    const account = accountPayloadOwner(data) || captureAccountOwner(activeUrl);
     const viewerItems = images
       .map((image) => ({
         url: absoluteUrl(getActiveUrl(), image.url),
@@ -5269,7 +5392,7 @@ export function createChannelViews(context) {
     const resumeMountedPage = (pageIndex, explicit = false) => {
       if (!ownsReader()) return false;
       if (cacheEntry && Number(pageIndex) > images.length) {
-        requestMangaResume(mangaId, chapter.index, pageIndex);
+        requestMangaResume(mangaId, chapter.index, pageIndex, account);
         renderCurrentView();
         return true;
       }
@@ -5289,7 +5412,7 @@ export function createChannelViews(context) {
       onResume: resumeMountedPage,
       onJump: page => resumeMountedPage(page, true),
       isCurrent: ownsReader,
-      jumpDraft
+      jumpDraft, account
     });
     els.viewContent.append(progress, list);
     if (visible.length < images.length) {
@@ -5301,7 +5424,7 @@ export function createChannelViews(context) {
       chapterIndex: chapter.index
     }));
     const tracker = bindMangaReaderProgress(mangaId, comic, chapter, images, navigation, list, progress, {
-      resumeRequest, signal,
+      resumeRequest, signal, account, activeUrl,
       pendingResumePage: cacheEntry && requestedPage > images.length ? requestedPage : null
     });
     bindMangaImageRetry(list, ownsReader);
@@ -5379,7 +5502,7 @@ export function createChannelViews(context) {
 
     const actions = document.createElement("div");
     actions.className = "manga-reader-progress-actions";
-    const saved = readMangaReadingProgress(mangaId);
+    const saved = readMangaReadingProgress(mangaId, options.account);
     if (!options.suppressResume && Number(saved?.chapterIndex || 0) === Number(chapter.index || 0) && Number(saved?.pageIndex || 0) > 1) {
       const resume = document.createElement("button");
       resume.type = "button";
@@ -5439,7 +5562,7 @@ export function createChannelViews(context) {
     let pendingResumePage = options.pendingResumePage;
     let restoreCleanup = () => {};
     const visiblePages = new Map();
-    const account = captureAccountOwner(getActiveUrl());
+    const { account, activeUrl } = options;
 
     const flush = () => {
       window.clearTimeout(timer);
@@ -5448,6 +5571,7 @@ export function createChannelViews(context) {
       const readingProgress = pendingProgress;
       pendingProgress = null;
       writeMangaReadingProgress(mangaId, readingProgress, comic.title, account);
+      if (activeUrl !== getActiveUrl() || !isMangaReadingScopeCurrent(account)) return;
       recordRecentContent({
         ...mangaChapterContentItem(mangaId, comic, chapter),
         meta: `第 ${formatNumber(navigation.position || chapter.index)} 话 · 读到 ${formatNumber(readingProgress.pageIndex)} / ${formatNumber(total)} 张`
@@ -5507,6 +5631,7 @@ export function createChannelViews(context) {
       setRestoreCleanup: (cleanup) => { restoreCleanup(); restoreCleanup = cleanup; },
       snapshot: () => ({
         mangaId, chapterIndex: chapter.index, pageIndex: pendingResumePage || activePage || 1,
+        source: account.origin, owner: account.owner, revision: account.revision,
         offset: !pendingResumePage && !restoring && pages[activePage - 1]?.isConnected
           ? pages[activePage - 1].getBoundingClientRect().top
           : Number(options.resumeRequest?.offset ?? 60)

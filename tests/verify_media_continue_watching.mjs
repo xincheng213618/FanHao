@@ -78,6 +78,9 @@ try {
   assert.deepEqual((await read("alpha", "tv", undefined, expanded)).body.items[0], candidate, "identical progress has a stable revision");
   assert.deepEqual((await read("beta", "movie", undefined, expanded)).body.items.map(item => item.id),
     ["more-6", "more-5", "more-4", "more-3", "more-2", "more-1", "more-0"]);
+  scoped.runForUser({ id: "beta" }, () => playback.saveVideoProgress("more-6", { position: 200, duration: 200 }));
+  assert.deepEqual((await read("beta", "movie")).body.items.map(item => item.id),
+    ["more-5", "more-4", "more-3", "more-2", "more-1", "more-0"]);
   const capped = (await read("wide", "movie", undefined, "&limit=99999&includeProgressRevision=1")).body.items;
   assert.equal(capped.length, 24);
   assert.equal(capped[0].id, "wide-29");
@@ -99,6 +102,46 @@ try {
   assert.deepEqual((await read("alpha", "tv")).body.items.map(item => item.id), ["old"]);
   index = { mediaItems: index.mediaItems.filter(item => item.id !== "old") };
   assert.deepEqual((await read("alpha", "tv")).body.items, []);
+
+  // Guest data can retain legacy timestamps and loose numeric strings.
+  const timestamps = {
+    future: { ...record(20, 1), updatedAt: "2027-01-01" },
+    blank: { ...record(30, 1), updatedAt: "" },
+    invalid: { ...record(40, 1), updatedAt: "not a date" },
+    negative: { ...record(50, 1), updatedAt: "1960-01-01" },
+    "numeric-string": { ...record(60, 1), position: "60", updatedAt: "2099-01-01" }
+  };
+  guest.progress = timestamps;
+  index = { mediaItems: Object.keys(timestamps).map(id => media(id, "movie")) };
+  const legacyTimestamps = (await read("", "movie", undefined, expanded)).body.items;
+  assert.deepEqual(legacyTimestamps.map(item => item.id), ["future", "blank", "invalid", "negative"]);
+  assert.deepEqual(JSON.parse(legacyTimestamps[1].progressRevision), [null, 30, 200]);
+  assert.deepEqual(JSON.parse(legacyTimestamps[2].progressRevision), ["not a date", 40, 200]);
+
+  let conversions = 0;
+  const bulk = Array.from({ length: 2048 }, (_, i) => {
+    const id = `bulk-${i}`;
+    return [id, { position: 100, duration: 200, updatedAt: new Date(1700000000000 + i * 103 % 400 * 1000).toISOString(),
+      get workId() { conversions++; return null; } }];
+  });
+  guest.progress = Object.assign(Object.create({ inherited: record(120, 30) }), Object.fromEntries(bulk));
+  index = { mediaItems: [...bulk.map(([id]) => media(id, "movie")), media("inherited", "movie")] };
+  const expected = bulk.toSorted(([, left], [, right]) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
+  for (const limit of [1, 6, 24]) {
+    conversions = 0;
+    const movies = (await read("", "movie", undefined, `&limit=${limit}`)).body.items;
+    assert.deepEqual(movies.map(item => item.id), expected.slice(0, limit).map(([id]) => id), "movie shelf preserves stable timestamp ties");
+    assert.equal(conversions, limit, "only returned movie progress is converted into response objects");
+  }
+
+  const singleSeries = Array.from({ length: 30 }, (_, i) => media(`episode-${i}`, "tv", "Newest series"));
+  index = { mediaItems: [...singleSeries, media("older-series", "tv", "Older series")] };
+  guest.progress = Object.fromEntries([...singleSeries.map((item, i) => [item.id, record(100, i + 1)]),
+    ["older-series", { ...record(75, 1), updatedAt: "2026-10-01" }]]);
+  for (const kind of ["tv", "all"]) {
+    const items = (await read("", kind, undefined, "&limit=2")).body.items;
+    assert.deepEqual(items.map(item => item.id), ["episode-29", "older-series"], "episodic shelves find distinct series beyond the first candidates");
+  }
   console.log("media continue watching: accounts, content scope, recent ordering, bounded results and index changes passed");
 } finally {
   scoped.close();

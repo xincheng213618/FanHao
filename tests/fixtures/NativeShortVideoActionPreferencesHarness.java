@@ -20,10 +20,58 @@ public final class NativeShortVideoActionPreferencesHarness {
     verifyServerScopesDoNotSharePendingStateOrLegacyMigration();
     verifyLegacyAliasesSurviveRestartAndClearWithoutCurrentFeedItem();
     verifyServerTrueAcknowledgesLegacyWithoutDowngrade();
+    verifyLegacyFeedReadBudget(128);
+    verifyLegacyFeedReadBudget(0);
+    verifyLegacySetsRefreshOnLaterFeedBatches();
     System.out.println(
       "native-short-video-action-preferences: ok "
         + "(server scope, restart aliases, feed-independent ack cleanup, server-true reconciliation)"
     );
+  }
+
+  private static void verifyLegacyFeedReadBudget(int aliasesPerSet) {
+    final int videoCount = 4_800;
+    FakeSharedPreferences preferences = new FakeSharedPreferences();
+    Set<String> liked = new HashSet<>(), collected = new HashSet<>();
+    for (int index = 0; index < aliasesPerSet; index++) {
+      liked.add("old-liked-" + index);
+      collected.add("old-collected-" + index);
+    }
+    preferences.edit().putStringSet(LEGACY_LIKED_KEYS, liked).putStringSet(LEGACY_COLLECTED_KEYS, collected).apply();
+    NativeShortVideoActionPreferences scoped = new NativeShortVideoActionPreferences(preferences, "https://synthetic.test");
+    List<ShortVideoItem> videos = new ArrayList<>();
+    for (int index = 0; index < videoCount; index++) {
+      videos.add(item("video-" + index, "aweme-" + index, false, false));
+    }
+
+    long start = System.nanoTime();
+    scoped.reconcile(videos);
+    double timeMs = (System.nanoTime() - start) / 1_000_000d;
+    String metrics = String.format("Legacy reconciliation: videos=%d aliasesPerSet=%d reads=%d returnedEntries=%d elapsedMs=%.2f",
+      videoCount, aliasesPerSet, preferences.legacySetReads, preferences.legacyValuesReturned, timeMs);
+    System.out.println(metrics);
+    check(preferences.legacySetReads == 2, "reconciliation must read both legacy preference sets once per feed batch: " + metrics);
+    check(preferences.legacyValuesReturned == 2 * aliasesPerSet, "reconciliation must not recopy the same aliases for each video");
+    check(scoped.state().snapshot().isEmpty(), "unmatched legacy aliases must not create a pending action");
+  }
+
+  private static void verifyLegacySetsRefreshOnLaterFeedBatches() {
+    FakeSharedPreferences preferences = new FakeSharedPreferences();
+    NativeShortVideoActionPreferences scoped = new NativeShortVideoActionPreferences(preferences, "https://synthetic.test");
+    ShortVideoItem loaded = item("new-video", "new-aweme", false, false);
+    scoped.reconcile(Collections.singletonList(loaded));
+    preferences.edit()
+      .putStringSet(LEGACY_LIKED_KEYS, setOf("aweme:new-aweme", "other-video"))
+      .putStringSet(LEGACY_COLLECTED_KEYS, setOf("new-video"))
+      .apply();
+    scoped.reconcile(Collections.singletonList(loaded));
+    check(scoped.state().pending(loaded.id, NativeShortVideoActionState.Type.LIKE), "next reconcile reads changed liked aliases");
+    check(scoped.state().pending(loaded.id, NativeShortVideoActionState.Type.COLLECT), "next reconcile reads changed collected aliases");
+
+    scoped.reconcile(Collections.singletonList(item(loaded.id, loaded.awemeId, true, true)));
+    check(scoped.state().snapshot().isEmpty(), "matching authoritative actions acknowledge both legacy entries");
+    check(preferences.getStringSet(LEGACY_LIKED_KEYS, Collections.emptySet()).equals(setOf("other-video")), "cleanup preserves unrelated aliases");
+    check(preferences.getStringSet(LEGACY_COLLECTED_KEYS, Collections.emptySet()).isEmpty(), "cleanup removes the acknowledged collect alias");
   }
 
   private static void verifyServerScopesDoNotSharePendingStateOrLegacyMigration() {
@@ -166,6 +214,8 @@ public final class NativeShortVideoActionPreferencesHarness {
   private static final class FakeSharedPreferences implements SharedPreferences {
     private final Map<String, Object> values = new HashMap<>();
     private final Set<OnSharedPreferenceChangeListener> listeners = new HashSet<>();
+    int legacySetReads;
+    long legacyValuesReturned;
 
     @Override
     public synchronized Map<String, ?> getAll() {
@@ -179,13 +229,16 @@ public final class NativeShortVideoActionPreferencesHarness {
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public synchronized Set<String> getStringSet(String key, Set<String> fallback) {
       Object value = values.get(key);
-      if (!(value instanceof Set)) return fallback;
-      Set<?> source = (Set<?>) value;
-      Set<String> copy = new HashSet<>();
-      for (Object entry : source) if (entry instanceof String) copy.add((String) entry);
-      return copy;
+      Set<String> result = value instanceof Set ? (Set<String>) value : fallback;
+      if (LEGACY_LIKED_KEYS.equals(key) || LEGACY_COLLECTED_KEYS.equals(key)) {
+        legacySetReads++;
+        legacyValuesReturned += result == null ? 0 : result.size();
+      }
+      // Android SharedPreferences owns this set and forbids modifying it.
+      return result == null ? null : Collections.unmodifiableSet(result);
     }
 
     @Override

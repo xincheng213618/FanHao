@@ -40,6 +40,61 @@ public final class NativeVideoProgressHarness {
     check("pause removes the background ticker", () -> backgroundTicker(new Fixture(false)));
     check("queued snapshot does not retain mutable Activity fields", () -> snapshotIdentity(new Fixture(false)));
     check("rapid reports retain only one bounded latest task", () -> boundedQueue(new Fixture(false)));
+    check("settled paused ticks do not resend identical committed progress", () -> {
+      Fixture f = new Fixture(false);
+      try {
+        f.host.player.paused = true;
+        f.host.onResume();
+        for (int tick = 0; tick < 60; tick++) {
+          // Deliver each scheduled five-second tick without a wall-clock sleep.
+          f.host.lastProgressAt = 0;
+          f.host.handler.runPending();
+          f.executor.runAll();
+        }
+        String counts = "Paused native playback: 60 settled ticks, " + f.sent.size() + " deliveries";
+        System.out.println(counts);
+        require(f.sent.size() == 1, "only the first paused checkpoint needs delivery: " + counts);
+        f.host.player.position += 7500;
+        f.host.lastProgressAt = 0;
+        f.host.handler.runPending(); f.executor.runAll();
+        require(f.sent.size() == 2, "a seek while paused must publish the new sampled position");
+        near(last(f.sent).position, 20, "paused seek updates absolute position");
+        f.host.onPause(); f.executor.runAll();
+        f.host.onDestroy(); f.executor.runAll();
+        require(f.sent.size() == 4, "forced pause and final snapshots must not be deduplicated");
+      } finally { f.finish(); }
+    });
+    check("periodic progress retries rejected and uncertain deliveries", () -> {
+      ManualExecutor executor = new ManualExecutor();
+      List<Double> attempts = new ArrayList<>();
+      NativePlaybackProgress progress = new NativePlaybackProgress(executor, snapshot -> {
+        attempts.add(snapshot.position);
+        if (attempts.size() == 1 || snapshot.position == 20) throw new IOException("fixture commit failed");
+      });
+      try {
+        for (double position : new double[] {15, 15, 15, 20, 15}) {
+          progress.reportPeriodic(URL_A, "work", position, 120);
+          executor.runAll();
+        }
+        require(attempts.equals(List.of(15d, 15d, 20d, 15d)), "failed samples must retry or invalidate prior confirmation: " + attempts);
+      } finally { progress.close(); }
+    });
+    check("periodic deduplication respects destination, duration and pending changes", () -> {
+      ManualExecutor executor = new ManualExecutor();
+      List<NativePlaybackProgress.Snapshot> sent = new ArrayList<>();
+      NativePlaybackProgress progress = new NativePlaybackProgress(executor, sent::add);
+      try {
+        progress.reportPeriodic(URL_A, "work", 5, 120); executor.runAll();
+        progress.reportPeriodic(URL_A, "other-work", 5, 120); executor.runAll();
+        progress.reportPeriodic(URL_A, "other-work", 5, 180); executor.runAll();
+        String otherUrl = "http://progress.test/api/other";
+        progress.reportPeriodic(otherUrl, "other-work", 5, 180); executor.runAll();
+        require(sent.size() == 4, "equal positions in different playback snapshots are unrelated");
+        progress.reportPeriodic(otherUrl, "other-work", 15, 180);
+        progress.reportPeriodic(otherUrl, "other-work", 5, 180); executor.runAll();
+        require(sent.size() == 5 && last(sent).position == 5, "returning to a committed position must replace unrelated pending work");
+      } finally { progress.close(); }
+    });
 
     check("legacy startup IDLE reports are rejected by the new safety oracle", () -> rejectLegacy("startup IDLE sample", f -> unreadySample(f, Player.STATE_IDLE, "ticker", 3500)));
     check("legacy loading BUFFERING reports are rejected by the new safety oracle", () -> rejectLegacy("loading BUFFERING sample", f -> unreadySample(f, Player.STATE_BUFFERING, "pause", 3500)));

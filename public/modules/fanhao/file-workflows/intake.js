@@ -1,20 +1,25 @@
-import { createIntakeLibrarySearch } from "./intake-library-search.js?v=3";
-import { intakeDraftJobOwns, intakeDraftPathKey, mergeIntakeQueueDraft, readIntakeQueueDraft, restoreIntakeQueueDraft, saveIntakeQueueDraft } from "./intake-queue-draft.js?v=1";
+import { createIntakeLibrarySearch } from "./intake-library-search.js?v=4";
+import { intakeDraftJobOwns, intakeDraftPathKey, intakeJobMatchesEntry, mergeIntakeQueueDraft, readIntakeQueueDraft, restoreIntakeQueueDraft, saveIntakeQueueDraft } from "./intake-queue-draft.js?v=6";
 
 const prefix = "/api/fanhao/file-workflows/intake/";
+const metadataBatchLimit = 120;
 const videoExtension = /\.(?:mp4|mkv|avi|mov|wmv|flv|m4v|ts|m2ts|webm|mpg|mpeg)$/i;
+const subtitleExtension = /\.(?:srt|ass|ssa|vtt)$/i;
 const $ = (id) => document.getElementById(id);
 const queue = new Map();
+const scanInputs = new Map(), scanResults = new Map();
+let scanGeneration = 0, scansInFlight = 0, subtitleNavigation = 0;
 const dedicatedSubtitle = new URLSearchParams(location.search).get("mode") === "subtitle";
 let queueDraft = dedicatedSubtitle ? { entries: [], selected: "" } : readIntakeQueueDraft();
 let draftRestore = null;
 let draftFailures = [];
-const draftSubmitting = new Map();
+const submittingJobs = new Map();
 const librarySearch = createIntakeLibrarySearch({ section: $("librarySearch"), form: $("librarySearchForm"),
   status: $("librarySearchStatus"), results: $("librarySearchResults"), selectVideo: selectLibrarySubtitleVideo,
   catalog: dedicatedSubtitle ? { tools: $("libraryBrowseTools"), sort: $("librarySort"), cardSize: $("libraryCardSize"),
     excludeChinese: $("excludeChineseSubtitles"), excludeVr: $("excludeLibraryVr"), onlyMarkedA: $("libraryOnlyMarkedA"), showFiles: showLibraryFiles,
     onlyUnreviewed: $("libraryOnlyUnreviewed"), onReviewChanged: renderSubtitleReviewMark,
+    onSelectionStart: () => { subtitleNavigation++; },
     more: $("libraryLoadMore"), loadStatus: $("libraryLoadStatus"), retry: $("retryLibraryLoad"),
     resume: $("resumeLibraryBrowse"), restart: $("restartLibraryBrowse"), resumeTools: $("libraryResumeTools"), resumeStatus: $("libraryResumeStatus"),
     people: { input: $("libraryPeopleQuery"), status: $("libraryPeopleStatus"), list: $("libraryPeopleList"), retry: $("retryLibraryPeople") } } : null });
@@ -24,17 +29,35 @@ const isDiscard = (action) => action === "discard" || action === "discardBoth" |
 const markFields = [["markLtx", "ltx", "ltx"], ["markU", "u", "uncensored"], ["markC", "c", "subtitled"]];
 const stateLabels = { prepared: "待确认", queued: "排队中", working: "迁移中", committed: "已入库 · 待收尾", interrupted: "执行中断", completed: "已完成", blocked: "待处理" };
 const phaseLabels = { prepare: "准备", copy: "传输文件", verify: "校验", publish: "写入馆藏", cleanup: "清理并刷新馆藏", delete: "删除" };
+const pendingCancellations = new Map();
+const cancelReceiptWait = 30_000;
 const failedStates = new Set(["committed", "interrupted", "blocked"]);
+const activeIntakeHint = "此视频或下载包已有任务在执行队列。";
+const activeNewIntakeHint = (code) => `${code} 已有入库任务，完成后可对照馆藏。`;
+const recheckSourceHint = "正在核对源视频是否仍在原路径。";
+const recheckSourceError = "源视频暂未核实，请重新匹配。";
 let selected = "", comparison = null, oldId = null, generation = 0, busyOwner = -1, confirmation = null;
+let personRelinkPending = false;
+let jobDialogRevision = 0;
 let comparisonRequest, sourceDetailsRequest;
+let batchMetadataAvailable = false, queryingQueueMetadata = false;
 let subtitleReview, advancingSubtitleWork = false;
 let automaticSubtitleQueue = Promise.resolve();
 let discardReasons = {}, discardPage = 1, discardStatsRequest = 0;
 let subtitleRemoval = false, subtitleCopy = false;
 let libraryVideoDeletion = false, libraryFileList;
 const pendingLibraryDeletes = new Map();
-let jobs = [], known = new Map(), pollTimer = 0, polling = false, doneCount = 0, toastTimer = 0;
+let jobs = [], known = new Map(), pollTimer = 0, jobsRead = null, doneCount = 0, toastTimer = 0;
+let jobsReadError = "";
+let jobsRevision = 0, jobsMutationRevision = 0, jobsReadRevision = 0;
+let newestListedJobCreatedAt = null;
+let jobsPageActive = true, jobsRefreshOnReturn = document.hidden;
+const omittedJobReads = new Map();
+const mutationReceiptReads = new Map();
 const taskRows = new Map(), taskGroups = new Map();
+const queueRows = new Map();
+let queueEmpty;
+const packageDiscardButtons = new Map();
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -52,10 +75,14 @@ function message(text, error = false) {
 }
 
 async function api(route, body, signal) {
-  const response = await fetch(prefix + route, body === undefined ? { cache: "no-store", signal }
+  const url = route.startsWith("/") ? route : prefix + route;
+  const response = await fetch(url, body === undefined ? { cache: "no-store", signal }
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "操作失败");
+  const data = await response.json().catch((error) => {
+    if (response.ok) throw error;
+    return {};
+  });
+  if (!response.ok) throw Object.assign(new Error(data.error || "操作失败"), { status: response.status });
   return data;
 }
 
@@ -84,6 +111,9 @@ async function openFile(file, folder) {
 }
 
 const isBusy = () => busyOwner === generation;
+const sourceCheckNotice = () => comparison?.checkingCompletion ? recheckSourceHint : comparison?.completionCheckFailed ? recheckSourceError : "";
+const currentSourceReady = () => comparison && !sourceCheckNotice()
+  && !comparison.source.probePending && comparison.source.available !== false;
 const trayJobs = () => jobs.filter((job) => job.active || failedStates.has(job.state));
 const nextItem = () => [...queue.values()].find((item) => !item.error && item.path !== selected);
 
@@ -94,16 +124,32 @@ function updateView() {
   if (dedicatedSubtitle) $("libraryQueue").hidden = !queue.size;
   $("tasksPanel").hidden = !tray.length;
   $("doneCount").textContent = doneCount ? `本次完成 ${doneCount}` : "";
+  for (const [path, control] of packageDiscardButtons) {
+    const disabled = (selected === path && Boolean(sourceCheckNotice())) || hasActiveIntakeJob(path) || cancellationPending(path);
+    if (control.disabled !== disabled) control.disabled = disabled;
+  }
+  updateConfirmation();
   renderDraftPrompt();
 }
 
+function pendingDraftJobs() {
+  const pending = [...submittingJobs.values(), ...pendingCancellations.values()];
+  return pending.map(({ job }) => ({ ...job, active: true }));
+}
+
 function draftJobs() {
-  return [...known.values(), ...draftSubmitting.values()];
+  return [...known.values(), ...pendingDraftJobs()];
 }
 
 function persistWashDraft() {
   if (dedicatedSubtitle) return;
-  saveIntakeQueueDraft(mergeIntakeQueueDraft(queueDraft, queue.values(), selected, draftJobs()));
+  const draft = mergeIntakeQueueDraft(queueDraft, queue.values(), selected, draftJobs());
+  for (const attempt of pendingCancellations.values()) {
+    const { job } = attempt;
+    if (!canRequeueSource(attempt) || draft.entries.some((entry) => intakeJobMatchesEntry(job, entry))) continue;
+    draft.entries.push({ path: job.source, code: job.code, packageFolder: job.package?.folder, jobId: job.id, requeueAfterCancellation: true });
+  }
+  saveIntakeQueueDraft(draft);
 }
 
 function renderDraftPrompt() {
@@ -127,54 +173,256 @@ function renderDraftPrompt() {
   }));
 }
 
+const draftWaitingHint = "原任务仍占用源视频，任务结束或取消后可重试恢复。";
+const draftCancellationHint = "取消结果尚未确认，请稍后重试恢复。";
+
+function draftWaitsForJob(entry, jobs) {
+  if (!entry.jobId) return false;
+  const owningJobs = jobs.filter((job) => job.id === entry.jobId && intakeDraftJobOwns(entry, [job]));
+  return Boolean(owningJobs.length) && !owningJobs.some((job) => job.state === "completed");
+}
+
+function draftSourceVersion({ size, error, package: bundle }) {
+  return JSON.stringify([size, error, bundle && [bundle.loose, bundle.mediaFingerprint, bundle.fingerprint,
+    bundle.videos.map(({ path }) => intakeDraftPathKey(path))]]);
+}
+
+function draftRowUnchanged(item, before) {
+  return before?.item === item && before.code === item.code && before.version === draftSourceVersion(item);
+}
+
+function foldRestoredLooseParts(restored, initialRows, applied, currentJobs) {
+  const groups = new Map();
+  for (const group of restored.values()) {
+    if (!group.package?.loose) continue;
+    const groupKey = intakeDraftPathKey(group.path);
+    for (const { path } of group.package.videos) {
+      const key = intakeDraftPathKey(path);
+      if (key !== groupKey) groups.set(key, group);
+    }
+  }
+  const folded = new Map();
+  for (const row of queue.values()) {
+    const key = intakeDraftPathKey(row.path), group = groups.get(key);
+    if (!group || row.library || row.package || intakeDraftJobOwns(row, currentJobs)) continue;
+    if (!applied.has(row) && !draftRowUnchanged(row, initialRows.get(row.path))) continue;
+    row.automaticSubtitleController?.abort();
+    queue.delete(row.path);
+    restored.delete(key);
+    folded.set(row, group);
+  }
+  return folded;
+}
+
 async function restoreWashDraft() {
   if (dedicatedSubtitle || draftRestore || !queueDraft.entries.length) return;
-  const owner = new AbortController();
+  const owner = { controller: new AbortController(), removedJobs: new Set() };
+  const { controller, removedJobs } = owner;
+  const { signal } = controller;
   const draft = queueDraft;
+  const initialRows = new Map([...queue.values()].map((item) => [item.path,
+    { item, version: draftSourceVersion(item), code: item.code }]));
   draftRestore = owner;
   renderDraftPrompt();
   try {
-    const { jobs: activeJobs } = await api("jobs", undefined, owner.signal);
+    const { jobs: activeJobs } = await api("jobs", undefined, signal);
     if (!Array.isArray(activeJobs)) throw new Error("无法确认执行队列，请重试恢复。");
+    const listedJobs = new Map(activeJobs.map((job) => [job.id, job]));
+    const receiptReads = new Map();
+    // An exact 404 supersedes older copies of this job, but local mutations still own their sources.
+    const currentDraftJobs = () => {
+      const records = [...activeJobs, ...known.values()].filter(({ id }) => !removedJobs.has(id));
+      return records.concat(pendingDraftJobs());
+    };
+    const readDraftReceipt = ({ jobId, requeueAfterCancellation }) => {
+      const key = requeueAfterCancellation ? `${jobId}:cancel` : jobId;
+      if (!receiptReads.has(key)) {
+        const readReceipt = requeueAfterCancellation ? readCancellationReceipt : readJobReceipt;
+        receiptReads.set(key, readReceipt(jobId, signal));
+      }
+      return receiptReads.get(key);
+    };
     const outcomes = await restoreIntakeQueueDraft(draft.entries, {
-      signal: owner.signal,
-      scan: (path) => api("scan", { path }, owner.signal),
-      hasJob: (entry) => intakeDraftJobOwns(entry, activeJobs)
+      signal,
+      scan: (path) => api("scan", { path }, signal),
+      async hasJob(entry) {
+        if (!entry.jobId) return intakeDraftJobOwns(entry, currentDraftJobs());
+        if (draftWaitsForJob(entry, pendingDraftJobs())) throw new Error(draftWaitingHint);
+        if (entry.requeueAfterCancellation) {
+          let receipt;
+          try { receipt = await readDraftReceipt(entry); }
+          catch { throw new Error(draftCancellationHint); }
+          if (isJobReceipt(receipt, entry.jobId) && receipt.state === "completed") return true;
+          if (receipt?.id !== entry.jobId || receipt.cancelled !== true) throw new Error(draftCancellationHint);
+          removedJobs.add(entry.jobId);
+          if (intakeDraftJobOwns(entry, currentDraftJobs())) throw new Error(draftWaitingHint);
+          return false;
+        }
+        let receipt = listedJobs.get(entry.jobId);
+        if (!receipt && !removedJobs.has(entry.jobId)) {
+          try {
+            receipt = await readDraftReceipt(entry);
+          } catch (error) {
+            if (error.status !== 404) throw new Error("原任务状态暂不可读，请重试恢复。");
+            removedJobs.add(entry.jobId);
+          }
+        }
+        const records = currentDraftJobs();
+        if (receipt && !removedJobs.has(entry.jobId)) records.push(receipt);
+        if (draftWaitsForJob(entry, records)) throw new Error(draftWaitingHint);
+        return intakeDraftJobOwns(entry, records);
+      }
     });
-    if (draftRestore !== owner || owner.signal.aborted) return;
+    if (draftRestore !== owner || signal.aborted) return;
     const existing = new Map([...queue.values()].map((item) => [intakeDraftPathKey(item.path), item]));
-    const currentJobs = [...activeJobs, ...draftJobs()];
+    const currentJobs = currentDraftJobs();
     const pending = new Set(queueDraft.entries.map(({ path }) => intakeDraftPathKey(path)));
     draftFailures = [];
-    let restored = 0, skipped = 0, first = null, previous = null;
+    const restored = new Map(), applied = new Set();
+    let skipped = 0, first = null, previous = null, refresh = null;
     for (const outcome of outcomes) {
       const { entry, item, error } = outcome;
       const key = intakeDraftPathKey(entry.path);
       if (!pending.has(key)) continue;
-      if (outcome.skipped || intakeDraftJobOwns(entry, currentJobs)) { skipped++; continue; }
+      if (outcome.skipped) { skipped++; continue; }
+      if (entry.requeueAfterCancellation && error) { draftFailures.push({ entry, error }); continue; }
+      if (draftWaitsForJob(entry, currentJobs)) { draftFailures.push({ entry, error: draftWaitingHint }); continue; }
+      if (item?.package?.loose && item.package.videos.some((part) => intakeDraftJobOwns(part, currentJobs))) {
+        draftFailures.push({ entry, error: "多段视频仍有分段被任务占用，任务结束或取消后可重试恢复。" });
+        continue;
+      }
+      if (intakeDraftJobOwns(entry, currentJobs)) { skipped++; continue; }
       if (!item) { draftFailures.push({ entry, error }); continue; }
       const itemKey = intakeDraftPathKey(item.path);
-      const value = existing.get(itemKey) || item;
-      if (value === item) {
-        queue.set(item.path, item);
-        existing.set(itemKey, item);
+      const queued = existing.get(itemKey), original = initialRows.get(queued?.path);
+      let value = queued || item;
+      if (queued && !queued.library && draftRowUnchanged(queued, original) && original.version !== draftSourceVersion(item)) {
+        queued.automaticSubtitleController?.abort();
+        value = { ...item, path: queued.path };
+        if (queued.metadataResult?.code === value.code) value.metadataResult = queued.metadataResult;
+        if (selected === queued.path) refresh = value;
       }
-      restored++;
+      if (value !== queued) {
+        queue.set(value.path, value);
+        existing.set(itemKey, value);
+        applied.add(value);
+      }
+      restored.set(itemKey, value);
       first ??= value;
       if (key === intakeDraftPathKey(draft.selected)) previous = value;
     }
+    const folded = foldRestoredLooseParts(restored, initialRows, applied, currentJobs);
+    for (const [part, group] of folded) {
+      if (part.path === selected) {
+        refresh = group;
+        if (part.metadataResult?.code === group.code) group.metadataResult = part.metadataResult;
+      }
+    }
+    first = folded.get(first) || first;
+    previous = folded.get(previous) || previous;
     queueDraft = { entries: draftFailures.map(({ entry }) => entry), selected: draft.selected };
+    const retired = new Set([...removedJobs].filter((id) => known.has(id) && !submittingJobs.has(id) && !pendingCancellations.has(id)));
+    if (retired.size) {
+      jobsRevision += 1;
+      jobs = jobs.filter(({ id }) => !retired.has(id));
+      for (const id of retired) {
+        known.delete(id);
+        const read = omittedJobReads.get(id);
+        if (read) cancelOmittedJobRead(id, read);
+      }
+    }
     renderQueue();
-    if (!selected && (previous || first)) void selectItem(previous || first);
-    message(`已恢复 ${restored} 项${skipped ? `，执行记录中已有 ${skipped} 项` : ""}${draftFailures.length ? `，${draftFailures.length} 项可重试` : ""}。`);
+    if (retired.size) renderJobViews();
+    if (refresh) void selectItem(refresh, undefined, { preserveReview: true, previousPath: selected });
+    else if (!selected && (previous || first)) void selectItem(previous || first);
+    message(`已恢复 ${restored.size} 项${skipped ? `，执行记录中已有 ${skipped} 项` : ""}${draftFailures.length ? `，${draftFailures.length} 项可重试` : ""}。`);
   } catch (error) {
-    if (draftRestore === owner && !owner.signal.aborted) message(error.message, true);
+    if (draftRestore === owner && !signal.aborted) message(error.message, true);
   } finally {
     if (draftRestore === owner) {
       draftRestore = null;
       renderDraftPrompt();
     }
   }
+}
+
+const hasQueueMetadata = (item) => item.metadataResult?.code === item.code && Boolean(item.metadataResult?.metadata);
+const queueMetadataItems = () => [...queue.values()].filter((item) => item.code && !item.error && !item.library && !hasQueueMetadata(item));
+
+function createQueueRow(host, item) {
+  const row = node("div", undefined, "queue-row");
+  const current = () => row.parentElement === host && queue.get(item.path) === item;
+  const pick = button("", () => {
+    if (current() && !item.error) void selectItem(item);
+  }, "queue-pick");
+  const remove = button("×", () => {
+    if (!current()) return;
+    if (!dedicatedSubtitle && item.package?.folder) void discardPackage(item);
+    else removeItem(item.path);
+  }, "queue-drop");
+  pick.title = item.path;
+  row.append(pick, remove);
+  return { item, row, pick, remove };
+}
+
+function renderQueueRow(parts) {
+  const { item, row, pick, remove } = parts;
+  const current = item.path === selected;
+  if (parts.current !== current) {
+    parts.current = current;
+    row.setAttribute("aria-current", String(current));
+  }
+  const bundle = item.package;
+  const discardBundle = !dedicatedSubtitle && Boolean(bundle?.folder);
+  const metadata = item.metadataResult?.code === item.code ? item.metadataResult : null;
+  const bundleLabel = bundle && (bundle.loose ? `${bundle.videos.length} 段 · 按原名入库`
+    : `下载包 · ${bundle.videos.length} 份正片 · ${bundle.ads.length} 个广告`);
+  const key = [item.code, item.name, discardBundle, Boolean(item.library), bundleLabel, Boolean(item.savedSubtitle),
+    item.subtitleError, Boolean(metadata?.metadata), metadata?.error, item.error];
+  if (parts.key?.every((value, index) => value === key[index])) return row;
+  parts.key = key;
+  const notes = [
+    [item.library && "馆藏视频"],
+    [bundleLabel],
+    [item.savedSubtitle && "已保存外挂字幕"],
+    [item.subtitleError && `自动字幕失败 · ${item.subtitleError}`, "error"],
+    metadata?.metadata ? ["资料已匹配"] : [metadata?.error, "error"],
+    [item.error, "error"]
+  ];
+  pick.disabled = Boolean(item.error);
+  pick.replaceChildren(node("strong", item.code || "待确认番号"), node("small", item.name),
+    ...notes.filter(([text]) => text).map(([text, className]) => node("small", text, className)));
+  if (discardBundle) packageDiscardButtons.set(item.path, remove);
+  else if (packageDiscardButtons.delete(item.path)) remove.disabled = false;
+  remove.title = discardBundle ? "移除并丢弃下载包" : "从待核对移除（不动文件）";
+  remove.setAttribute("aria-label", discardBundle ? `移除下载包 ${item.code}` : `从待核对移除 ${item.name}`);
+  return row;
+}
+
+function renderQueueRows() {
+  const host = $("queue");
+  for (const [path, parts] of queueRows) {
+    if (queue.get(path) === parts.item) continue;
+    parts.row.remove();
+    queueRows.delete(path);
+    packageDiscardButtons.delete(path);
+  }
+  if (!queue.size) {
+    queueEmpty ??= node("p", "没有待核对的视频。", "queue-empty");
+    if (queueEmpty.parentElement !== host) host.append(queueEmpty);
+    return;
+  }
+  if (queueEmpty?.parentElement === host) queueEmpty.remove();
+  const rows = [];
+  for (const item of queue.values()) {
+    let parts = queueRows.get(item.path);
+    if (!parts) {
+      parts = createQueueRow(host, item);
+      queueRows.set(item.path, parts);
+    }
+    rows.push(renderQueueRow(parts));
+  }
+  arrangeChildren(host, rows);
 }
 
 function renderQueue() {
@@ -185,27 +433,13 @@ function renderQueue() {
   }
   persistWashDraft();
   $("queueCount").textContent = String(queue.size);
-  $("queue").replaceChildren();
-  if (!queue.size) $("queue").append(node("p", "没有待核对的视频。", "queue-empty"));
-  for (const item of queue.values()) {
-    const row = node("div", undefined, "queue-row");
-    row.setAttribute("aria-current", String(item.path === selected));
-    const pick = button("", () => selectItem(item), "queue-pick");
-    pick.disabled = Boolean(item.error);
-    pick.title = item.path;
-    pick.append(node("strong", item.code || "待确认番号"), node("small", item.name));
-    if (item.library) pick.append(node("small", "馆藏视频"));
-    if (item.package) pick.append(node("small", `下载包 · ${item.package.videos.length} 份正片 · ${item.package.ads.length} 个广告`));
-    if (item.savedSubtitle) pick.append(node("small", "已保存外挂字幕"));
-    if (item.subtitleError) pick.append(node("small", `自动字幕失败 · ${item.subtitleError}`, "error"));
-    if (item.error) pick.append(node("small", item.error, "error"));
-    const discardBundle = !dedicatedSubtitle && item.package;
-    const remove = button("×", () => discardBundle ? discardPackage(item) : removeItem(item.path), "queue-drop");
-    remove.title = discardBundle ? "移除并丢弃下载包" : "从待核对移除（不动文件）";
-    remove.setAttribute("aria-label", discardBundle ? `移除下载包 ${item.code}` : `从待核对移除 ${item.name}`);
-    row.append(pick, remove);
-    $("queue").append(row);
+  const queryButton = $("fetchQueueMeta");
+  if (queryButton) {
+    queryButton.hidden = !batchMetadataAvailable;
+    queryButton.disabled = !batchMetadataAvailable || queryingQueueMetadata || !queueMetadataItems().length;
+    queryButton.textContent = queryingQueueMetadata ? "115 资料查询中…" : "一键查询 115 资料";
   }
+  renderQueueRows();
   updateView();
 }
 
@@ -222,19 +456,39 @@ function clearSelection(text, keepFileList = false) {
   $("compareEmpty").textContent = text;
 }
 
-// Removes a row and moves the review on, so a submitted video never blocks the next one.
 function removeItem(file, keepFileList = false) {
-  const wasSelected = selected === file;
-  const next = wasSelected && !keepFileList ? nextItem() : null;
-  queue.delete(file);
+  removeItems([file], keepFileList);
+}
+
+function intakeItemPaths(item) {
+  return [item.path, item.package?.folder, ...(item.package?.videos ?? []).map(({ path }) => path)]
+    .map(intakeDraftPathKey).filter(Boolean);
+}
+
+function removeItems(files, keepFileList = false) {
+  const wasSelected = files.includes(selected);
+  for (const file of files) {
+    const item = queue.get(file);
+    if (item && scansInFlight) {
+      // Skip these paths in pending scans while allowing the next explicit scan to add them.
+      for (const path of intakeItemPaths(item)) scanResults.set(path, scanGeneration + 1);
+    }
+    queue.delete(file);
+  }
   if (wasSelected) {
+    const next = keepFileList ? null : nextItem();
     if (next) void selectItem(next);
     else clearSelection("待办都已提交。可以继续把视频拖进窗口。", keepFileList);
   }
   renderQueue();
 }
 
-function renderMetadata() {
+function selectedActorTarget() {
+  const value = $("actorTarget").value;
+  return value === "" ? undefined : comparison?.actors?.[Number(value)];
+}
+
+function renderMetadata(previousTarget) {
   const meta = comparison?.metadata || comparison?.works?.[0];
   const host = $("workMetadata");
   host.replaceChildren();
@@ -249,18 +503,23 @@ function renderMetadata() {
       host.append(row);
     }
   }
-  $("actorTarget").replaceChildren();
+  const target = $("actorTarget");
+  target.replaceChildren();
   const actors = comparison?.actors || [];
-  if (actors.length !== 1) {
+  const selectedIndex = previousTarget
+    ? actors.findIndex(({ name, folder }) => name === previousTarget.name && folder === previousTarget.folder)
+    : -1;
+  if (actors.length !== 1 || (previousTarget && selectedIndex < 0)) {
     const option = node("option", actors.length ? "请选择人物和归档目录" : "入库时自动查询资料");
     option.value = "";
-    $("actorTarget").append(option);
+    target.append(option);
   }
   for (const [index, actor] of actors.entries()) {
     const option = node("option", `${actor.name} · ${actor.folder}`);
     option.value = String(index);
-    $("actorTarget").append(option);
+    target.append(option);
   }
+  if (selectedIndex >= 0) target.value = String(selectedIndex);
 }
 
 const bitrate = (file) => (file?.size > 0 && file.probe?.duration > 0 ? file.size * 8 / file.probe.duration / 1e6 : 0);
@@ -338,7 +597,9 @@ function renderTable() {
   const old = comparison.files.find((file) => file.id === oldId) || comparison.files.find((file) => !file.available);
   const usable = old?.available || old?.probePending ? old : null;
   const parts = old?.partIds?.map((id) => comparison.files.find((file) => file.id === id));
-  const partDuration = parts?.every((part) => part?.probe?.duration > 0)
+  const multiPartSource = comparison.package?.videos.length > 1;
+  const aggregateOld = parts && !multiPartSource;
+  const partDuration = aggregateOld && parts.every((part) => part?.probe?.duration > 0)
     ? parts.reduce((total, part) => total + part.probe.duration, 0) : 0;
   const table = $("compareTable");
   table.replaceChildren();
@@ -361,12 +622,12 @@ function renderTable() {
   const sizeTone = tone(source.size, usable?.size);
   add("大小", valueCell(sizeLabel(source.size), sizeTone, sizeTone ? `${source.size > usable.size ? "+" : "−"}${sizeLabel(Math.abs(source.size - usable.size))}` : ""),
     usable ? valueCell(sizeLabel(usable.size)) : textCell(old ? sizeLabel(old.size) : ""));
-  const oldDuration = parts ? partDuration : usable?.probe?.duration;
+  const oldDuration = aggregateOld ? partDuration : usable?.probe?.duration;
   const gap = source.probe?.duration && oldDuration ? Math.abs(source.probe.duration - oldDuration) : 0;
   const timeWarning = gap >= 60 ? "warn" : "";
   add("时长", valueCell(duration(source), timeWarning, timeWarning ? `相差 ${timeLabel(gap)}` : ""), usable
-    ? valueCell(parts ? (partDuration ? timeLabel(partDuration) : "分段总时长待核实") : duration(usable), timeWarning,
-      parts ? `${parts.length} 段合计 · 当前 ${duration(usable)}` : "") : unavailable());
+    ? valueCell(aggregateOld ? (partDuration ? timeLabel(partDuration) : "分段总时长待核实") : duration(usable), timeWarning,
+      aggregateOld ? `${parts.length} 段合计 · 当前 ${duration(usable)}` : "") : unavailable());
   add("编码", valueCell(codecs(source)), usable ? valueCell(codecs(usable)) : unavailable());
   add("标记", chipsCell(source), old ? chipsCell(old) : textCell(""));
   add("路径", textCell(source.path, "path"), textCell(old?.path || "", "path"));
@@ -375,7 +636,8 @@ function renderTable() {
     : migration?.target ? "文件存在，迁移目标也已核实"
       : migration?.state === "completed" ? "文件存在，历史迁移目标待核实"
       : migration ? `文件存在，迁移${stateLabels[migration.state] || "状态待核对"}` : "文件存在";
-  const libraryState = old?.probePending ? "核对中…" : old?.missing ? "原路径缺失" : old?.available ? "文件存在" : "读取失败";
+  const libraryState = old?.probePending ? "核对中…" : old?.personRelink ? "原路径缺失，可重新关联人物目录"
+    : old?.missing ? "原路径缺失" : old?.available ? "文件存在" : "读取失败";
   add("文件状态", textCell(sourceState), textCell(libraryState));
   const packageSubtitles = new Set(comparison.package?.subtitles || []);
   const sourceSubtitles = (source.subtitles || []).filter((name) => !packageSubtitles.has(name));
@@ -399,11 +661,16 @@ function renderTable() {
   }
   if (comparison.package) {
     const bundle = comparison.package;
-    add("下载包", textCell(bundle.folder, "path"), textCell(""));
+    if (bundle.folder) add("下载包", textCell(bundle.folder, "path"), textCell(""));
     if (bundle.videos.length > 1) {
       const cell = node("td");
       for (const part of bundle.videos) cell.append(node("div", part.name, "path"), button("打开分段", () => openFile(part, false), "small"));
-      add("正片分段", cell, textCell(""));
+      const target = node("td");
+      for (const part of parts || []) {
+        target.append(node("div", part?.name || "分段未读取", "path"));
+        if (part?.available) target.append(button("打开分段", () => openFile(part, false), "small"));
+      }
+      add("正片分段", cell, target);
     }
     const subtitles = bundle.subtitles || [];
     if (subtitles.length) {
@@ -428,7 +695,9 @@ function renderVersions() {
   const host = $("versions");
   host.replaceChildren();
   const { moreFiles } = comparison;
-  const files = comparison.files.filter((file) => !file.missing);
+  const available = comparison.files.filter((file) => !file.missing);
+  const groupedSource = comparison.package?.videos.length > 1;
+  const files = groupedSource ? available.filter((file) => !file.partIds || file.id === file.partIds[0]) : available;
   if (files.length > 1) for (const file of files) {
     const label = node("label");
     label.title = file.path;
@@ -436,49 +705,161 @@ function renderVersions() {
     control.type = "radio";
     control.name = "existingVersion";
     control.disabled = file.available === false;
-    control.checked = oldId === file.id;
+    control.checked = oldId === file.id || (groupedSource && Boolean(file.partIds?.includes(oldId)));
     control.addEventListener("change", () => { oldId = file.id; $("tagA").checked = Boolean(file.a); renderTable(); updateActions(); });
+    const partLabel = file.partIds ? (groupedSource ? `整组 ${file.partIds.length} 段 · `
+      : `${file.partIds.indexOf(file.id) + 1}/${file.partIds.length} 段 · `) : "";
     const summary = file.available === false ? "读取失败"
-      : `${file.partIds ? `${file.partIds.indexOf(file.id) + 1}/${file.partIds.length} 段 · ` : ""}${resolution(file)} · ${sizeLabel(file.size)}${file.a ? " · [A]" : ""}`;
+      : `${partLabel}${resolution(file)} · ${sizeLabel(file.size)}${file.a ? " · [A]" : ""}`;
     const name = node("span", file.name, "version-name");
     label.append(control, node("span", summary), name);
     host.append(label);
   }
-  const missing = comparison.files.length - files.length;
+  const missing = comparison.files.length - available.length;
   if (missing) host.append(node("span", `已跳过 ${missing} 条原路径缺失的馆藏记录。`, "queue-empty"));
+  const relinkPaths = new Set();
+  for (const { personRelink } of comparison.files) {
+    if (!personRelink) continue;
+    const { personId, sourcePath, targetPath } = personRelink;
+    const key = JSON.stringify([personId, intakeDraftPathKey(sourcePath), intakeDraftPathKey(targetPath)]);
+    if (relinkPaths.has(key)) continue;
+    relinkPaths.add(key);
+    const relink = button("重新关联人物目录…", () => void relinkPersonFolder(personRelink));
+    relink.dataset.personRelink = "";
+    relink.title = `${sourcePath} → ${targetPath}`;
+    host.append(relink);
+  }
   if (moreFiles) host.append(node("span", "只显示前 40 份匹配视频。", "queue-empty"));
+}
+
+async function relinkPersonFolder({ personId, sourcePath, targetPath }) {
+  const view = comparison, item = queue.get(selected);
+  if (!view || !item || personRelinkPending || isBusy() || $("code").value.trim() !== view.code
+    || submissionPending(selected, view.package) || cancellationPending(selected, view.package)
+    || hasActiveIntakeJob(selected, view.package)) return;
+  if (!window.confirm(`重新关联人物目录？\n\n原目录\n${sourcePath}\n\n新目录\n${targetPath}\n\n将更新该人物原目录下的馆藏索引。`)) return;
+  const owner = generation;
+  const isCurrent = () => owner === generation && comparison === view && queue.get(item.path) === item;
+  personRelinkPending = true;
+  busyOwner = owner;
+  updateActions();
+  try {
+    const result = await api("/api/admin/person-folder/relink", { personId, sourcePath, targetPath });
+    if (!isCurrent()) return;
+    if (result.refreshError) message(`目录索引已更新，刷新馆藏失败。${result.refreshError}`, true);
+    else message("已重新关联人物目录。");
+    await selectItem(item, undefined, { preserveReview: true });
+  } catch (error) {
+    if (isCurrent()) message(error.message, true);
+  } finally {
+    personRelinkPending = false;
+    if (busyOwner === owner) busyOwner = -1;
+    updateActions();
+  }
+}
+
+function isNewIntakeForSource(job, { source, code }) {
+  return job.action === "new" && job.code === code && intakeDraftPathKey(job.source) === intakeDraftPathKey(source.path);
+}
+
+function pendingNewIntake() {
+  const source = comparison?.source;
+  const migration = source?.migration;
+  if (!migration || migration.state === "completed") return null;
+  const candidates = jobs.filter((job) => isNewIntakeForSource(job, comparison)
+    && (job.active || failedStates.has(job.state)));
+  if (migration.jobId) return candidates.find(({ id }) => id === migration.jobId) || null;
+  const matchingState = candidates.filter(({ state }) => state === migration.state);
+  return matchingState.length === 1 ? matchingState[0] : null;
+}
+
+function unlistedNewIntakeId() {
+  const migration = comparison?.source.migration;
+  if (!migration?.jobId || !failedStates.has(migration.state) || comparison.reviewedUnlistedJobId === migration.jobId
+    || known.has(migration.jobId)) return null;
+  return migration.jobId;
+}
+
+function jobMatchesSource(job, source, bundle) {
+  return intakeJobMatchesEntry(job, { path: source, package: bundle })
+    || bundle?.videos?.some((entry) => intakeJobMatchesEntry(job, entry));
+}
+
+function submissionPending(source, bundle = queue.get(source)?.package) {
+  return [...submittingJobs.values()].some(({ job }) => jobMatchesSource(job, source, bundle));
+}
+
+function cancellationPending(source, bundle = queue.get(source)?.package) {
+  return [...pendingCancellations.values()].some(({ job }) => jobMatchesSource(job, source, bundle));
+}
+
+function hasActiveIntakeJob(source, bundle = queue.get(source)?.package) {
+  for (const job of known.values()) {
+    if (job.active && jobMatchesSource(job, source, bundle)) return true;
+  }
+  return false;
+}
+
+function hasActiveNewIntake(code) {
+  return Boolean(code && [...known.values()].some((job) => job.active && job.action === "new" && job.code === code));
+}
+
+function completionCheckHint(job) {
+  const hint = sourceCheckNotice();
+  return hint && jobMatchesSource(job, selected, comparison.package) ? hint : "";
 }
 
 function updateActions() {
   const old = comparison?.files.find((file) => file.id === oldId);
   const newWork = comparison && !comparison.files.length;
   const edited = $("code").value.trim() !== (comparison?.code || "");
-  const sourceReady = comparison && !comparison.source.probePending && comparison.source.available !== false;
-  const canMove = !isBusy() && !edited && sourceReady && Boolean(comparison.source.probe);
+  const sourceReady = currentSourceReady();
+  const submitting = submissionPending(selected);
+  const cancelling = cancellationPending(selected);
+  const active = hasActiveIntakeJob(selected, comparison?.package);
+  const activeNew = newWork && hasActiveNewIntake(comparison.code);
+  const sourceBusy = isBusy() || submitting || cancelling || active;
+  for (const relink of $("versions").querySelectorAll("[data-person-relink]")) relink.disabled = personRelinkPending || sourceBusy || edited;
+  const canMove = !sourceBusy && !edited && sourceReady && Boolean(comparison.source.probe);
+  const completeOld = !old?.partIds || old.partIds.every((id) => comparison.files.some((file) => file.id === id && file.available));
+  const pendingNew = newWork ? pendingNewIntake() : null;
+  const unlistedNew = newWork ? unlistedNewIntakeId() : null;
   if ($("manageLibrarySubtitles")) $("manageLibrarySubtitles").disabled = isBusy() || edited || !comparison?.code || !old?.available;
   for (const id of ["manageSourceSubtitles", "manageSourceSubtitleRemoval"]) {
     if ($(id)) $(id).disabled = isBusy() || edited || !sourceReady || !comparison?.code;
   }
   $("replace").hidden = $("keep").hidden = !comparison?.files.length;
   $("addNew").hidden = $("newWork").hidden = $("noExisting").hidden = !newWork;
-  $("replace").disabled = !canMove || !old?.available;
+  $("replace").disabled = !canMove || !old?.available || !completeOld;
   $("replace").textContent = old?.partIds ? `替换整组（${old.partIds.length} 段）` : "替换所选馆藏";
-  if ($("markSelected")) $("markSelected").disabled = isBusy() || edited || !sourceReady;
+  if ($("markSelected")) $("markSelected").disabled = sourceBusy || edited || !sourceReady;
   $("keep").disabled = !canMove || !old?.available;
   const recommendKeep = Boolean(old?.protected4k);
   $("keep").classList.toggle("primary", recommendKeep);
   $("replace").classList.toggle("primary", !recommendKeep);
-  $("addNew").disabled = !canMove || !comparison?.code || (comparison.actors.length > 0 && $("actorTarget").value === "");
-  $("fetchMeta").disabled = $("fetchMetaUrl").disabled = $("metadataUrl").disabled = isBusy() || !comparison?.code || edited;
-  $("discard").disabled = isBusy() || !sourceReady;
+  $("addNew").disabled = activeNew || (pendingNew || unlistedNew ? sourceBusy || edited || !sourceReady || Boolean(pendingNew?.active)
+    : !canMove || !comparison?.code || (comparison.actors.length > 0 && $("actorTarget").value === ""));
+  $("addNew").textContent = active || activeNew || pendingNew?.active ? "已在执行队列" : pendingNew || unlistedNew ? "重试原入库任务" : "作为新番号入库";
+  $("fetchMeta").disabled = $("fetchMetaUrl").disabled = $("metadataUrl").disabled = queryingQueueMetadata || isBusy() || !comparison?.code || edited;
+  $("discard").hidden = Boolean(comparison?.package?.loose);
+  $("discard").disabled = sourceBusy || !sourceReady;
   $("discard").textContent = comparison?.package ? "丢弃下载包" : "丢弃源视频";
-  $("discardBoth").hidden = !old?.available;
-  $("discardBoth").disabled = isBusy() || edited || !sourceReady;
+  $("discardBoth").hidden = !old?.available || Boolean(comparison?.package?.loose);
+  $("discardBoth").disabled = sourceBusy || edited || !sourceReady;
   $("qualityTag").hidden = !comparison?.source.flags?.quality4k;
   $("qualityTag").textContent = "实测 4K · 普通视频入库自动加 -4K";
-  const hint = edited ? "番号已编辑，请先重新匹配。"
+  const sourceCheck = sourceCheckNotice();
+  const hint = submitting ? "正在确认任务提交状态。"
+    : cancelling ? "正在确认任务取消状态。"
+    : active ? activeIntakeHint
+    : activeNew ? activeNewIntakeHint(comparison.code)
+    : sourceCheck ? sourceCheck
+    : edited ? "番号已编辑，请先重新匹配。"
     : comparison?.source.probePending ? "正在读取源视频参数，可以先核对番号和资料。"
+    : unlistedNew ? "重试前会核对原入库任务。"
+    : pendingNew ? pendingNew.active ? "此视频已有入库任务。" : "上次入库未完成，重试将沿用原任务的目标目录。"
       : old?.probePending ? "正在读取馆藏视频参数…"
+      : !completeOld ? "馆藏分段未全部就绪，无法替换整组。"
         : comparison && !comparison.source.probe ? "源视频参数无法读取，请重新匹配或打开视频核对。"
       : recommendKeep ? "馆藏是 4K 或更高分辨率，推荐两份都保留。"
         : old?.available && !old.probe ? "馆藏参数暂未读取，核对后仍可替换。" : "";
@@ -574,7 +955,7 @@ function renderLibrarySubtitleCopies(review) {
   const list = $("librarySubtitleCopies");
   const source = comparison?.source;
   const names = subtitleCopy && review.library && source?.signature && !source.probePending && source.available !== false
-    ? (source.subtitles || []).filter((name) => /\.srt$/i.test(name)) : [];
+    ? (source.subtitles || []).filter((name) => subtitleExtension.test(name)) : [];
   list.hidden = !names.length;
   list.replaceChildren(...names.map((name) => {
     const copy = button("从待迁移复制", () => void copySubtitleToLibrary(name));
@@ -587,7 +968,7 @@ function renderLibrarySubtitleCopies(review) {
 function showSubtitleResults(review) {
   const results = review.results;
   $("sourceSubtitleResults").replaceChildren(...results.map((result) =>
-    subtitleOption(result.title, button("查看中文字幕", () => void loadSubtitleFiles(result)))));
+    subtitleOption(result.title, button("查看字幕", () => void loadSubtitleFiles(result)))));
   subtitleStatus(results.length ? `找到 ${results.length} 个结果，选择版本查看字幕。` : "未找到此番号的字幕，可以继续洗版。");
 }
 
@@ -602,11 +983,11 @@ async function loadSubtitleFiles(result) {
   await withSubtitleReview("正在读取可下载的字幕…", async (review) => {
     const data = await api("subtitle-files", { ...review.body, resultId: result.id }, review.controller.signal);
     if (!subtitleReviewIsCurrent(review)) return;
-    const chinese = (data.files || []).filter((file) => /^zh(?:-|$)/i.test(file.languageCode || file.language || ""));
+    const files = data.files || [];
     $("sourceSubtitleResults").replaceChildren(button("返回搜索结果", () => showSubtitleResults(review)),
-      ...chinese.map((file) => subtitleOption(`${file.label || "中文字幕"} · ${file.name}`,
+      ...files.map((file) => subtitleOption(`${file.label || "字幕"} · ${file.name}`,
         button(review.inline ? "下载字幕" : "下载并匹配", () => void saveSourceSubtitle("subtitle-download", () => ({ resultId: result.id, fileId: file.id }))))));
-    subtitleStatus(chinese.length ? result.title : "此版本暂无可直接下载的中文字幕。");
+    subtitleStatus(files.length ? result.title : "此版本暂无可直接下载的字幕。");
   });
 }
 
@@ -620,7 +1001,7 @@ async function refreshSourceSubtitleComparison(review, name, removed = false) {
   try {
     await sourceDetailsRequest;
     if (!subtitleReviewIsCurrent(review)) return false;
-    const data = await api("compare", { ...review.body, phase: "source", packageFolder: comparison.package?.folder },
+    const data = await api("compare", { ...review.body, phase: "source", packageFolder: comparison.package?.folder, looseParts: comparison.package?.loose },
       review.controller.signal);
     if (!subtitleReviewIsCurrent(review)) return false;
     comparison.source = data.source;
@@ -712,7 +1093,6 @@ function showAutomaticSubtitle(item, review) {
   } else if (item.automaticSubtitle) subtitleStatus("正在检查 LTX 目录字幕…");
   else if (item.subtitleError) subtitleStatus(`${item.subtitleError}。可以手动查找字幕。`, true);
   else if (item.subtitleReason === "no-direct-link") subtitleStatus("本地目录没有字幕直链，可以手动查找字幕。");
-  else if (item.subtitleReason === "different-version") subtitleStatus("当前文件与 LTX 目录版本不一致，可以手动选字幕。");
   else subtitleStatus("字幕将保存到源视频旁，可先打开视频核对。");
   setSubtitleReviewPending(review, false);
 }
@@ -784,14 +1164,16 @@ function updateConfirmedCode(item, { code, subtitleCodeConfirmation }) {
 }
 
 async function readLocalSubtitle(file) {
-  if (!/\.srt$/i.test(file.name) || !file.size || file.size > 2 * 1024 * 1024) throw new Error("请选择 2 MiB 以内的 SRT 字幕。");
+  if (!subtitleExtension.test(file.name) || !file.size || file.size > 2 * 1024 * 1024) {
+    throw new Error("请选择 2 MiB 以内的 SRT、ASS、SSA 或 VTT 字幕。");
+  }
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
   for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
   return { name: file.name, contentBase64: btoa(binary) };
 }
 
-async function loadComparisonDetails(phase, request, view, item, signal) {
+async function loadComparisonDetails(phase, request, view, item, signal, { targetBeforeRefresh, preserveTags = false } = {}) {
   const initialMetadata = view.metadata;
   const automaticSubtitle = item.automaticSubtitle;
   try {
@@ -802,18 +1184,23 @@ async function loadComparisonDetails(phase, request, view, item, signal) {
       view.package = item.package = data.package;
       if (automaticSubtitle) showSavedSubtitleInComparison(view, item.savedSubtitle);
       if (view.metadata === initialMetadata) {
-        Object.assign(view, { metadata: data.metadata, actors: data.actors });
-        renderMetadata();
+        const previousTarget = selectedActorTarget() ?? targetBeforeRefresh;
+        if (data.metadata || !view.metadata) Object.assign(view, { metadata: data.metadata, actors: data.actors });
+        if (data.metadata?.title && data.metadata.actors?.length) {
+          item.metadataResult = { code: view.code, metadata: data.metadata, actors: data.actors };
+        }
+        renderMetadata(previousTarget);
       }
       renderQueue();
     } else {
       const previous = view.files.find((file) => file.id === oldId);
       view.files = data.files;
       view.moreFiles = data.moreFiles;
+      if (!preserveTags && $("tagLtx").checked === view.defaultLtx) $("tagLtx").checked = Boolean(view.source.flags.ltx || data.files.some(({ available }) => available));
       if (!view.files.some((file) => file.id === oldId && file.available)) {
         const next = view.files.find((file) => file.available);
         oldId = next?.id || null;
-        if ($("tagA").checked === Boolean(previous?.a)) $("tagA").checked = Boolean(next?.a);
+        if (!preserveTags && $("tagA").checked === Boolean(previous?.a)) $("tagA").checked = Boolean(next?.a);
       }
     }
   } catch (error) {
@@ -825,11 +1212,16 @@ async function loadComparisonDetails(phase, request, view, item, signal) {
   if (phase === "source" && subtitleReview?.library && subtitleReviewIsCurrent(subtitleReview)) {
     renderLibrarySubtitleCopies(subtitleReview);
   }
-  if (phase === "library") renderVersions();
+  renderVersions();
   renderTable(); updateActions();
 }
 
-async function selectItem(item, code) {
+async function selectItem(item, code, { preserveReview = false, previousPath = item.path } = {}) {
+  const sameWork = selected === previousPath && comparison?.code === (code ?? item.code);
+  const targetBeforeRefresh = sameWork ? selectedActorTarget() : undefined;
+  const oldBeforeRefresh = sameWork ? oldId : null;
+  const tagsBeforeRefresh = preserveReview && sameWork ? intakeTags() : null;
+  const codeBeforeRefresh = preserveReview && sameWork ? $("code").value : null;
   if (dedicatedSubtitle) $("libraryLocalFiles").open = false;
   librarySearch.setSelectedWork(item.previewWorkId);
   resetSubtitlePreview(item);
@@ -841,7 +1233,7 @@ async function selectItem(item, code) {
   const { signal } = comparisonRequest;
   selected = item.path; comparison = null; oldId = null;
   renderSubtitleReviewMark();
-  $("metadataUrl").value = "";
+  if (!sameWork) $("metadataUrl").value = "";
   renderQueue();
   $("subtitlePane").hidden = $("compareBody").hidden = true;
   $("compareEmpty").hidden = false;
@@ -871,25 +1263,30 @@ async function selectItem(item, code) {
       $("compareEmpty").textContent = "这是已入库的馆藏视频。洗版需要加入待入库的视频。";
       return;
     }
-    const request = { path: item.path, code: code ?? item.code, packageFolder: item.package?.folder };
+    const request = { path: item.path, code: code ?? item.code, packageFolder: item.package?.folder, looseParts: item.package?.loose };
     const result = await api("compare", { ...request, phase: "index", confirmSubtitleCode: code !== undefined }, signal);
     if (owner !== generation) return;
     comparison = result;
     result.package = item.package;
     updateConfirmedCode(item, result);
-    oldId = result.files[0]?.id || null;
-    $("code").value = result.code;
-    $("tagLtx").checked = true;
-    $("tagU").checked = Boolean(result.source.flags.uncensored);
-    $("tagC").checked = Boolean(result.source.flags.subtitled);
-    $("tagA").checked = Boolean(result.files.find((file) => file.id === oldId)?.a);
+    if (item.metadataResult?.code === result.code && item.metadataResult.metadata) {
+      Object.assign(result, { metadata: item.metadataResult.metadata, actors: item.metadataResult.actors });
+    }
+    oldId = result.files.some(({ id }) => id === oldBeforeRefresh) ? oldBeforeRefresh : result.files[0]?.id || null;
+    $("code").value = codeBeforeRefresh ?? result.code;
+    result.defaultLtx = Boolean(result.source.flags.ltx || result.files.length);
+    $("tagLtx").checked = tagsBeforeRefresh?.ltx ?? result.defaultLtx;
+    $("tagU").checked = tagsBeforeRefresh?.u ?? Boolean(result.source.flags.uncensored);
+    $("tagC").checked = tagsBeforeRefresh?.c ?? Boolean(result.source.flags.subtitled);
+    $("tagA").checked = tagsBeforeRefresh?.a ?? Boolean(result.files.find((file) => file.id === oldId)?.a);
     $("compareBody").hidden = false; $("compareEmpty").hidden = true;
-    renderVersions(); renderTable(); renderMetadata(); renderQueue(); updateActions();
+    renderVersions(); renderTable(); renderMetadata(targetBeforeRefresh); renderQueue(); updateActions();
     request.code = result.code;
-    sourceDetailsRequest = loadComparisonDetails("source", request, result, item, signal);
+    const pendingTarget = selectedActorTarget() ? undefined : targetBeforeRefresh;
+    sourceDetailsRequest = loadComparisonDetails("source", request, result, item, signal, { targetBeforeRefresh: pendingTarget });
     await Promise.all([
       sourceDetailsRequest,
-      result.files.length ? loadComparisonDetails("library", request, result, item, signal) : null
+      result.files.length ? loadComparisonDetails("library", request, result, item, signal, { preserveTags: Boolean(tagsBeforeRefresh) }) : null
     ]);
   } catch (error) {
     if (owner !== generation || signal.aborted) return;
@@ -922,6 +1319,7 @@ async function selectLibrarySubtitleVideo(video, workId, signal) {
 
 function setSubtitleDrawer(view) {
   if (!dedicatedSubtitle) return;
+  subtitleNavigation++;
   $("bench").dataset.subtitleDrawer = view;
   $("libraryFilePicker").hidden = view !== "files";
   if (view !== "files") libraryFileList = null;
@@ -965,12 +1363,14 @@ function updateLibraryDeleteButtons() {
 
 async function prepareLibraryVideoDelete(fileList, video, control) {
   if (!libraryVideoDeletion || fileList !== libraryFileList || control.disabled || $("confirm").open) return;
+  const dialogOwner = ++jobDialogRevision;
   fileList.preparing = true;
   updateLibraryDeleteButtons();
   try {
     const job = await api("prepare", { action: "discardLibraryVideo", workId: String(fileList.work.id),
       videoId: String(video.id), path: video.sourcePath, size: video.size, modifiedAt: video.modifiedAt || "" });
-    if (fileList !== libraryFileList || $("confirm").open) await cancelJob(job, false);
+    const superseded = dialogOwner !== jobDialogRevision;
+    if (superseded || fileList !== libraryFileList || $("confirm").open) await cancelJob(job, false, { quiet: superseded });
     else if (job.missingSource) await submitJob(job);
     else askConfirmation(job, true);
   } catch (error) { message(error.message, true); }
@@ -1083,39 +1483,106 @@ function showUnmatched(unmatched) {
   const host = $("unmatched");
   host.replaceChildren(); host.hidden = !unmatched.length;
   if (!unmatched.length) return;
-  host.append(button("关闭", () => { host.hidden = true; }));
+  const rows = node("div");
+  host.append(button("关闭", () => { host.hidden = true; }), rows);
   for (const item of unmatched) {
-    host.append(node("p", `${item.name} · ${item.candidates.length ? "匹配到多份，请点选确切路径" : "未自动定位，请粘贴完整路径"}`));
-    for (const path of item.candidates) host.append(button(path, () => addToQueue({ path })));
+    const row = node("div");
+    const choices = item.candidates.map((path) => button(path, async () => {
+      for (const choice of choices) choice.disabled = true;
+      const found = await addToQueue({ path }, { fromCandidate: true });
+      if (!row.isConnected) return;
+      if (found) {
+        row.remove();
+        if (!rows.childElementCount) host.hidden = true;
+      } else {
+        for (const choice of choices) choice.disabled = false;
+      }
+    }));
+    row.append(node("p", `${item.name} · ${choices.length ? "匹配到多份，请点选确切路径" : "未自动定位，请粘贴完整路径"}`), ...choices);
+    rows.append(row);
   }
 }
 
-async function addToQueue(input) {
+async function addToQueue(input, { fromCandidate = false } = {}) {
+  const owner = ++scanGeneration;
+  const navigation = subtitleNavigation;
+  const inputPath = intakeDraftPathKey(input.path);
+  if (inputPath) scanInputs.set(inputPath, owner);
+  scansInFlight++;
   try {
     message("正在定位本机视频…");
     const data = await api("scan", dedicatedSubtitle ? { ...input, subtitleMode: true } : input);
-    const live = new Set(jobs.filter((job) => job.active).map((job) => job.source));
-    const items = data.items.filter((item) => !live.has(item.path));
+    if (scanInputs.get(inputPath) > owner) return;
+    const freshItems = data.items.filter((item) => {
+      const paths = intakeItemPaths(item);
+      if (paths.some((path) => scanInputs.get(path) > owner || scanResults.get(path) > owner)) return false;
+      for (const path of paths) scanResults.set(path, owner);
+      return true;
+    });
+    const foundCandidate = fromCandidate && freshItems.some((item) => !item.error && intakeItemPaths(item).includes(inputPath));
+    const running = draftJobs().filter((job) => job.active);
+    const live = new Set(running.flatMap((job) => [job.source, ...(job.package?.videos ?? []).map(({ path }) => path)]).map(intakeDraftPathKey));
+    const liveFolders = new Set(running.filter((job) => job.package?.folder).map((job) => intakeDraftPathKey(job.package.folder)));
+    const items = freshItems.filter((item) => !live.has(intakeDraftPathKey(item.path))
+      && !item.package?.videos.some(({ path }) => live.has(intakeDraftPathKey(path)))
+      && !liveFolders.has(intakeDraftPathKey(item.package?.folder)));
+    if (owner !== scanGeneration && !items.length) return foundCandidate;
     let refresh = null;
     for (const item of items) {
       const previous = queue.get(item.path);
-      if (previous && !item.package) continue;
-      if (item.package && selected === item.path && !previous?.package) refresh = previous || item;
-      if (previous) Object.assign(previous, item, previous.subtitleCodeConfirmation ? { code: previous.code } : {});
+      const sameStandalone = previous && !previous.error && !previous.package && !item.error && !item.package;
+      const recheckStandalone = !dedicatedSubtitle && sameStandalone && (previous.size !== item.size
+        || (selected === item.path && inputPath && data.items.length === 1));
+      if (previous && !previous.error && !item.package && (item.error || !previous.package) && !recheckStandalone) continue;
+      const packageChanged = Boolean(item.package) !== Boolean(previous?.package)
+        || item.package?.mediaFingerprint !== previous?.package?.mediaFingerprint;
+      if (selected === item.path && (packageChanged || recheckStandalone)) refresh = previous || item;
+      if (item.package?.loose) {
+        const otherParts = new Set(item.package.videos.slice(1).map(({ path }) => intakeDraftPathKey(path)));
+        for (const path of queue.keys()) {
+          if (!otherParts.has(intakeDraftPathKey(path))) continue;
+          if (path === selected) refresh = previous || item;
+          queue.delete(path);
+        }
+      }
+      if (previous && !previous.error) {
+        const confirmedCode = previous.code && (previous.subtitleCodeConfirmation || recheckStandalone) ? { code: previous.code } : {};
+        Object.assign(previous, item, { package: item.package }, confirmedCode);
+      }
       else {
         queue.set(item.path, item);
         scheduleAutomaticSubtitle(item);
       }
     }
-    renderQueue(); showUnmatched(data.unmatched);
-    const ads = items.reduce((total, item) => total + (item.package?.ads.length || 0), data.skippedAds?.length || 0);
-    message(`识别 ${items.length} 项${ads ? `，已过滤 ${ads} 个广告` : ""}${data.unmatched.length ? `，${data.unmatched.length} 份待手动定位` : ""}。`);
-    if (refresh) void selectItem(refresh);
+    renderQueue();
+    if (owner === scanGeneration) {
+      if (!fromCandidate) showUnmatched(data.unmatched);
+      const ads = items.reduce((total, item) => total + (item.package?.ads.length || 0), data.skippedAds?.length || 0);
+      const alreadyQueued = freshItems.length - items.length;
+      const status = alreadyQueued === 1 && freshItems.length === 1 && freshItems[0].code
+        ? `${freshItems[0].code} 已在执行队列`
+        : `识别 ${freshItems.length} 项${alreadyQueued ? `，其中 ${alreadyQueued} 项已在执行队列` : ""}`;
+      message(`${status}${ads ? `，已过滤 ${ads} 个广告` : ""}${data.unmatched.length ? `，${data.unmatched.length} 份待手动定位` : ""}。`);
+    }
+    if (dedicatedSubtitle) {
+      const first = items.find((item) => !item.error);
+      if (first && owner === scanGeneration && navigation === subtitleNavigation && !subtitleReview?.saving) {
+        librarySearch.cancelSelection();
+        void selectItem(queue.get(first.path));
+      }
+    } else if (refresh) void selectItem(refresh);
     else if (!selected) {
       const first = [...queue.values()].find((item) => !item.error);
       if (first) void selectItem(first);
     }
-  } catch (error) { message(error.message, true); }
+    return foundCandidate;
+  } catch (error) { if (owner === scanGeneration) message(error.message, true); }
+  finally {
+    if (--scansInFlight === 0) {
+      scanInputs.clear();
+      scanResults.clear();
+    }
+  }
 }
 
 const fileDescriptor = (file, relative = "") => ({ name: file.name, size: file.size, modified: file.lastModified, relative });
@@ -1154,9 +1621,71 @@ function openMarkDialog(file) {
   $("markLibrary").showModal();
 }
 
-function askConfirmation(job, fresh = false) {
-  confirmation = { job, fresh };
+function historicalPlanHint(job, check = null) {
+  if (jobsReadError) return "迁移记录刷新失败，请重试后再提交。";
+  if (check?.pending) return "正在核对这条迁移记录…";
+  if (check?.error) return "这条迁移记录暂时无法读取，请重试后再提交。";
+  const latest = known.get(job.id) || check?.receipt;
+  return latest?.state === "prepared" && !latest.active ? "" : "此任务已不处于待确认状态，请返回后重新核对。";
+}
+
+function updateConfirmation() {
+  if (!confirmation) return;
+  const { job, fresh, historyCheck } = confirmation;
+  if ((known.get(job.id) || historyCheck?.receipt)?.state === "completed") confirmation.completed = true;
+  $("confirmJobsRetry").hidden = fresh || !(jobsReadError || historyCheck?.error) || confirmation.completed;
+  $("confirmJobsRetry").disabled = Boolean(jobsRead || historyCheck?.pending);
+  const hint = confirmation.completed ? "此任务已完成。"
+    : cancellationPending(job.source, job.package) ? "正在确认任务取消状态。"
+    : hasActiveIntakeJob(job.source, job.package) ? activeIntakeHint
+    : job.action === "new" && hasActiveNewIntake(job.code) ? activeNewIntakeHint(job.code)
+    : completionCheckHint(job) || (fresh ? "" : historicalPlanHint(job, historyCheck));
+  const status = $("confirmQueueHint");
+  if (status.textContent === hint) return;
+  $("confirmRun").disabled = Boolean(hint);
+  status.textContent = hint;
+  status.hidden = !hint;
+}
+
+function retireHistoricalCheck(current = confirmation) {
+  if (!current?.historyCheck) return;
+  current.historyCheck.controller.abort();
+  current.historyCheck = null;
+}
+
+async function checkOmittedHistoricalPlan({ retry = false } = {}) {
+  const current = confirmation;
+  if (!current || current.fresh || current.completed || jobsReadError || !$("confirm").open) return false;
+  if (known.has(current.job.id)) {
+    retireHistoricalCheck(current);
+    return true;
+  }
+  if (current.historyCheck && (!retry || current.historyCheck.pending)) return false;
+  const check = { controller: new AbortController(), pending: true, receipt: null, error: false };
+  current.historyCheck = check;
+  const isCurrent = () => confirmation === current && current.historyCheck === check && $("confirm").open;
+  updateConfirmation();
+  try {
+    const receipt = await readJobReceipt(current.job.id, check.controller.signal);
+    if (!isCurrent()) return false;
+    check.receipt = receipt;
+    return true;
+  } catch (error) {
+    if (!isCurrent()) return false;
+    check.error = error.status !== 404;
+    return !check.error;
+  } finally {
+    if (isCurrent()) {
+      check.pending = false;
+      updateConfirmation();
+    }
+  }
+}
+
+function askConfirmation(job, fresh = false, review = null) {
+  confirmation = { job, fresh, review, completed: false };
   const oldPaths = job.oldPaths || (job.old ? [job.old] : []);
+  const groupMove = job.package?.loose ? `按原名校验并入库 ${job.package.videos.length} 段视频和配套字幕，随后移除这些源文件` : "";
   if ($("history").open) $("history").close();
   $("confirmTitle").textContent = actionLabel(job);
   $("confirmRun").textContent = job.missingSource ? "移除记录" : job.action === "discardLibraryVideo" ? "永久删除" : "确认提交";
@@ -1167,12 +1696,12 @@ function askConfirmation(job, fresh = false) {
     : job.action === "discard" ? (job.package ? "这会永久删除整个下载包及其所有内容。" :
       job.discardSubtitles?.length ? "这会永久删除源视频和下列源外挂字幕。" : "这会永久删除这个源视频。")
     : job.action === "mark" ? "确认后立即重命名所选馆藏及同名外挂字幕，并同步馆藏索引。"
-      : job.package ? `移动 ${job.package.videos.length} 份正片和配套字幕。入库后清理已核对的下载包文件，新增或变动的文件会留在原目录。${job.replaces4k ? "所选旧馆藏为 4K 或更高分辨率，也会被移除。" : job.old ? "所选旧馆藏也会被移除。" : ""}`
+      : job.package ? `${groupMove ? `${groupMove}。` : `移动 ${job.package.videos.length} 份正片和配套字幕。入库后清理已核对的下载包文件，新增或变动的文件会留在原目录。`}${job.replaces4k ? "所选旧馆藏为 4K 或更高分辨率，也会被移除。" : job.old ? "所选旧馆藏也会被移除。" : ""}`
       : job.replaces4k ? "所选馆藏为 4K 或更高分辨率。新视频校验并写入馆藏后，会移除这份馆藏和源文件。"
       : job.action === "replace" ? "新视频校验并写入馆藏后，会移除所选旧视频和源文件。"
         : "校验并写入馆藏后，会移除源文件。";
   if (oldPaths.length > 1) {
-    const incoming = job.package ? `校验并入库 ${job.package.videos.length} 份正片及配套字幕，随后清理已核对的下载包文件` : "校验并入库新视频，随后移除源文件";
+    const incoming = groupMove || (job.package ? `校验并入库 ${job.package.videos.length} 份正片及配套字幕，随后清理已核对的下载包文件` : "校验并入库新视频，随后移除源文件");
     $("confirmText").textContent = `${incoming}，并一起移除下列 ${oldPaths.length} 段馆藏视频。${job.replaces4k ? "其中有 4K 或更高分辨率的视频。" : ""}`;
   }
   if (job.oldQualityUnknown) {
@@ -1184,7 +1713,8 @@ function askConfirmation(job, fresh = false) {
     ["将删除的馆藏文件夹", job.libraryRemoval.folder]
   ] : job.action === "discardLibraryVideo" ? [[job.missingSource ? "缺失的视频" : "将删除的视频", job.source]]
     : job.action === "mark" ? [["当前馆藏", job.source], ["新文件名", job.target]]
-    : [[job.package ? "将删除的源文件夹" : "源文件", job.package?.folder || job.source],
+    : [...(job.package?.loose ? job.package.videos.map(({ path }, index) => [`源分段 ${index + 1}`, path])
+      : [[job.package ? "将删除的源文件夹" : "源文件", job.package?.folder || job.source]]),
       ...(job.discardSubtitles || []).map((file) => ["将删除的源外挂", file]),
       ...oldPaths.map((path, index) => [oldPaths.length > 1 ? `替换的馆藏分段 ${index + 1}/${oldPaths.length}` : "替换的旧视频", path]),
       ["入库位置", job.target]];
@@ -1208,25 +1738,99 @@ function askConfirmation(job, fresh = false) {
     }));
     $("discardLtx").checked = Boolean(job.discardLtx);
   }
+  updateConfirmation();
   $("confirm").showModal();
-  (isDiscard(job.action) || oldPaths.length > 1 || job.replaces4k || job.oldQualityUnknown ? $("confirmBack") : $("confirmRun")).focus();
+  ($("confirmRun").disabled || isDiscard(job.action) || oldPaths.length > 1 || job.replaces4k || job.oldQualityUnknown ? $("confirmBack") : $("confirmRun")).focus();
 }
 
 async function loadMetadata(owner, detailUrl = "") {
   const code = comparison.code;
+  const item = queue.get(selected);
   message(detailUrl ? "正在使用 115Chrome 读取 JavDB 详情页…" : "正在使用 115Chrome 查询 JavDB 资料…");
   const data = await api("metadata", { path: selected, code, detailUrl: detailUrl || undefined });
   if (owner !== generation || $("code").value.trim() !== code) return false;
+  const previousTarget = selectedActorTarget();
   Object.assign(comparison, data);
-  renderMetadata();
+  renderMetadata(previousTarget);
+  if (item?.code === code && queue.get(selected) === item && data.metadata) {
+    item.metadataResult = { code, metadata: data.metadata, actors: data.actors };
+    renderQueue();
+  }
   return true;
 }
 
+function intakeTags() {
+  return { ltx: $("tagLtx").checked, u: $("tagU").checked, c: $("tagC").checked, a: $("tagA").checked };
+}
+
+function reviewPlanIsCurrent({ owner, input }) {
+  if (owner !== generation || !comparison || selected !== input.path) return false;
+  if (input.action !== "discard" && $("code").value.trim() !== input.code) return false;
+  if (input.action === "new") {
+    const actor = selectedActorTarget();
+    if (actor?.folder !== input.actorFolder || actor?.name !== input.actorName) return false;
+  } else if (input.action !== "discard" && oldId !== input.oldId) return false;
+  if (isDiscard(input.action) || input.action === "mark") return true;
+  const tags = intakeTags();
+  return Object.entries(input.tags).every(([tag, value]) => tags[tag] === value);
+}
+
+function discardFreshPlan(job, options) {
+  const latest = known.get(job.id);
+  if (!latest || (!latest.active && latest.state === "prepared")) return cancelJob(job, false, options);
+}
+
+function cancelReviewPlan(job, { input }) {
+  const removedNotice = selected === input.path ? "核对选项已变化，请重新预览。" : undefined;
+  return discardFreshPlan(job, { removedNotice });
+}
+
+async function retryUnlistedNewIntake(id) {
+  const view = comparison, { signal } = comparisonRequest;
+  const isCurrent = () => !signal.aborted && comparison === view && view.source.migration?.jobId === id
+    && $("code").value.trim() === view.code && currentSourceReady();
+  let job;
+  try { job = await readJobReceipt(id, signal); }
+  catch (error) {
+    if (!isCurrent()) return;
+    if (error.status !== 404) throw error;
+    view.source.migration = null;
+    renderTable();
+    message("原任务已移除，可以重新预览入库方案。");
+    return;
+  }
+  if (!isCurrent()) return;
+  if (!isNewIntakeForSource(job, view) || job.state === "prepared" && !job.active) {
+    view.reviewedUnlistedJobId = id;
+    message("原任务无法用于本次重试，可以重新预览入库方案。");
+  } else if (job.active) {
+    known.set(id, job);
+    jobsRevision += 1;
+    void refreshJobs();
+  } else if (job.state === "completed") refreshJobComparison(job);
+  else if (failedStates.has(job.state)) await submitJob(job);
+}
+
 async function prepareAction(action, tags) {
-  if (!comparison || isBusy() || comparison.source.probePending || comparison.source.available === false) return;
+  if (!currentSourceReady() || isBusy() || submissionPending(selected) || cancellationPending(selected)
+    || hasActiveIntakeJob(selected, comparison.package)) return;
+  if (action === "new" && hasActiveNewIntake(comparison.code)) return;
+  const dialogOwner = ++jobDialogRevision;
   const owner = generation, item = queue.get(selected);
   busyOwner = owner; updateActions();
   try {
+    if (action === "new") {
+      const pendingNew = pendingNewIntake();
+      if (pendingNew) {
+        if (!pendingNew.active) await submitJob(pendingNew);
+        return;
+      }
+      const unlistedId = unlistedNewIntakeId();
+      if (unlistedId) {
+        await retryUnlistedNewIntake(unlistedId);
+        return;
+      }
+    }
     if (action !== "mark" && item?.automaticSubtitle) {
       $("actionHint").textContent = "正在检查当前视频的自动字幕…";
       $("actionHint").hidden = false;
@@ -1242,77 +1846,231 @@ async function prepareAction(action, tags) {
         return;
       }
     }
-    const actor = comparison.actors[Number($("actorTarget").value)];
+    if (dialogOwner !== jobDialogRevision || !currentSourceReady() || cancellationPending(selected)
+      || hasActiveIntakeJob(selected, comparison.package)) return;
+    if (action === "new" && (hasActiveNewIntake(comparison.code) || pendingNewIntake() || unlistedNewIntakeId())) return;
+    const actor = selectedActorTarget();
     const old = comparison.files.find((file) => file.id === oldId);
     const oldParts = action === "replace" && old?.partIds?.map((id) => {
       const part = comparison.files.find((file) => file.id === id);
       if (!part?.available) throw new Error("馆藏分段未全部读取，请重新匹配后再替换。");
       return { id, signature: part.signature };
     });
-    const job = await api("prepare", { action, path: selected, code: action === "discard" ? undefined : comparison.code,
+    const input = { action, path: selected, code: action === "discard" ? undefined : comparison.code,
       packageFolder: comparison.package?.folder, packageFingerprint: comparison.package?.fingerprint,
-      packageMediaFingerprint: comparison.package?.mediaFingerprint, supportsPackageConfirmation: true,
+      packageMediaFingerprint: comparison.package?.mediaFingerprint, looseParts: comparison.package?.loose, supportsPackageConfirmation: true,
       automaticSubtitle: item?.automaticSubtitleReceipt,
       sourceSignature: comparison.source.signature, oldId, oldSignature: old?.signature, oldParts: oldParts || undefined,
-      actorFolder: actor?.folder, actorName: actor?.name,
-      tags: tags || { ltx: $("tagLtx").checked, u: $("tagU").checked, c: $("tagC").checked, a: $("tagA").checked } });
-    if (owner === generation) askConfirmation(job, true);
-    else await cancelJob(job, false);
-  } catch (error) { if (owner === generation) message(error.message, true); }
+      actorFolder: actor?.folder, actorName: actor?.name, detailUrl: action === "new" ? comparison.metadata?.detailUrl : undefined,
+      tags: tags || intakeTags() };
+    const review = { owner, input };
+    const job = await api("prepare", input);
+    if (dialogOwner !== jobDialogRevision) await discardFreshPlan(job, { quiet: true });
+    else if (reviewPlanIsCurrent(review)) askConfirmation(job, true, review);
+    else await cancelReviewPlan(job, review);
+  } catch (error) {
+    if (owner === generation) {
+      message(error.message, true);
+      if (action === "new" && error.status === 409) void refreshJobs({ afterMutation: true });
+    }
+  }
   finally { if (busyOwner === owner) busyOwner = -1; updateActions(); }
 }
 
 async function discardPackage(item) {
-  if (isBusy()) return;
+  if (isBusy() || submissionPending(item.path, item.package) || cancellationPending(item.path, item.package)
+    || hasActiveIntakeJob(item.path, item.package)) return;
   if (selected !== item.path || !comparison?.package) await selectItem(item);
   else if (comparison.source.probePending) await sourceDetailsRequest;
   if (selected === item.path && comparison?.package) await prepareAction("discard");
 }
 
-async function submitJob(job, discardDecision) {
-  known.set(job.id, { ...job, active: true });
-  const singleVideo = job.action === "discardLibraryVideo";
-  const trackDraft = !dedicatedSubtitle && !singleVideo && job.action !== "mark";
-  if (trackDraft) {
-    draftSubmitting.set(job.id, { ...job, active: true });
-    persistWashDraft();
+function updateKnownJob(job) {
+  known.set(job.id, job);
+  jobs = jobs.some(({ id }) => id === job.id) ? jobs.map((current) => current.id === job.id ? job : current) : [...jobs, job];
+}
+
+function finishSubmission(attempt, receipt, error) {
+  const { job, rows } = attempt;
+  stopMutationReceiptRead(attempt);
+  submittingJobs.delete(job.id);
+  if (!receipt?.active) pendingLibraryDeletes.delete(job.id);
+  if (error) {
+    message(error, true);
+  } else {
+    updateKnownJob(receipt);
+    const owned = rows.filter((row) => queue.get(row.path) === row).map(({ path }) => path);
+    if (owned.length && job.action !== "discardLibraryVideo") removeItems(owned);
+    if (!receipt.active) announce(receipt);
+    else message(job.missingSource ? "正在移除缺失视频的馆藏记录…" :
+      `${job.code || "视频"}${isDiscard(job.action) ? " 已提交删除。" : job.action === "mark" ? " 正在重命名馆藏。" : " 已提交到执行队列。"}`);
   }
-  if (singleVideo) {
+  persistWashDraft();
+  renderJobViews();
+  updateLibraryDeleteButtons();
+}
+
+function isJobReceipt(receipt, id) {
+  return receipt?.id === id && typeof receipt.active === "boolean" && Object.hasOwn(stateLabels, receipt.state);
+}
+
+async function readJobReceipt(id, signal) {
+  const receipt = await api(`jobs/${encodeURIComponent(id)}`, undefined, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+  if (!isJobReceipt(receipt, id)) throw new Error("未收到有效的任务回执。");
+  return receipt;
+}
+
+function readCancellationReceipt(id, signal) {
+  return api(`jobs/${encodeURIComponent(id)}?cancelReceipt=1`, undefined, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+}
+
+function isAcceptedSubmission(receipt, submitted) {
+  return receipt.active || receipt.state === "completed" || (receipt.state !== "prepared"
+    && (receipt.state !== submitted.state || receipt.updatedAt !== submitted.updatedAt));
+}
+
+async function submitJob(job, discardDecision) {
+  if (known.get(job.id)?.state === "completed" || submissionPending(job.source, job.package)
+    || submittingJobs.has(job.id) || pendingCancellations.has(job.id)
+    || cancellationPending(job.source, job.package)
+    || hasActiveIntakeJob(job.source, job.package) || completionCheckHint(job)) return;
+  if (job.action === "new" && hasActiveNewIntake(job.code)) return;
+  const rows = [...queue.values()].filter((row) => intakeJobMatchesEntry(job, row));
+  const attempt = { job, rows, checking: false };
+  submittingJobs.set(job.id, attempt);
+  persistWashDraft();
+  if (job.action === "discardLibraryVideo") {
     pendingLibraryDeletes.set(job.id, job);
     updateLibraryDeleteButtons();
   }
+  updateActions();
+  renderTasks();
+  if ($("history").open) renderHistory();
+  let receipt;
   try {
-    await api(`jobs/${job.id}/run`, { discardDecision });
-    if (!singleVideo && queue.has(job.source)) removeItem(job.source);
-    message(job.missingSource ? "正在移除缺失视频的馆藏记录…" :
-      `${job.code || "视频"}${isDiscard(job.action) ? " 已提交删除。" : job.action === "mark" ? " 正在重命名馆藏。" : " 已提交到执行队列。"}`);
-  } catch (error) {
-    known.delete(job.id);
-    pendingLibraryDeletes.delete(job.id);
-    message(error.message, true);
-  } finally {
-    if (trackDraft) {
-      draftSubmitting.delete(job.id);
-      persistWashDraft();
+    receipt = await api(`jobs/${job.id}/run`, { discardDecision }, AbortSignal.timeout(15_000));
+    if (!isJobReceipt(receipt, job.id) || (!receipt.active && receipt.state === "prepared")) {
+      throw new Error("未收到有效的任务回执。");
     }
+  } catch (error) {
+    if (error.status >= 400 && error.status < 500) finishSubmission(attempt, null, error.message);
+    else {
+      attempt.checking = true;
+      message("提交回执未收到，正在确认任务是否已接单…");
+    }
+    await refreshJobs({ afterMutation: attempt.checking });
+    return;
   }
-  await refreshJobs();
+  finishSubmission(attempt, receipt);
+  await refreshJobs({ afterMutation: true });
 }
 
-async function cancelJob(job, requeue = true) {
-  try {
-    const result = await api(`jobs/${job.id}/cancel`, {});
-    known.delete(job.id);
-    if (result.cancelled && requeue && job.action !== "mark" && job.action !== "discardLibraryVideo" && !queue.has(job.source)) {
-      queue.set(job.source, { path: job.source, name: job.source.split(/[\\/]/).pop(), code: job.code, package: job.package });
-      renderQueue();
-      if (!selected) void selectItem(queue.get(job.source));
+async function checkSubmission(attempt, owner) {
+  const { job } = attempt;
+  let receipt;
+  try { receipt = await readJobReceipt(job.id, owner.signal); }
+  catch (error) {
+    if (mutationReceiptReads.get(attempt) === owner && error.status === 404) {
+      finishSubmission(attempt, null, error.message);
+      void refreshJobs({ afterMutation: true });
     }
-  } catch (error) { message(error.message, true); }
-  await refreshJobs();
+    return;
+  }
+  if (mutationReceiptReads.get(attempt) !== owner) return;
+  if (isAcceptedSubmission(receipt, job)) finishSubmission(attempt, receipt);
+  else finishSubmission(attempt, null, receipt.state === "prepared"
+    ? "接单尚未确认，原任务仍待确认，可在迁移记录查看。" : "未确认重新接单，可在执行队列查看原任务。");
+  void refreshJobs({ afterMutation: true });
+}
+
+function canRequeueSource({ job, requeue }) {
+  return requeue && Boolean(job.source) && job.action !== "mark" && job.action !== "discardLibraryVideo";
+}
+
+function finishCancellation(attempt, result, error) {
+  const { job, requeue, removedNotice, quiet } = attempt;
+  stopMutationReceiptRead(attempt);
+  pendingCancellations.delete(job.id);
+  if (result || !attempt.confirmUntil) {
+    const wasProvisional = (entry) => entry.requeueAfterCancellation && entry.jobId === job.id;
+    queueDraft.entries = queueDraft.entries.filter((entry) => !wasProvisional(entry));
+    draftFailures = draftFailures.filter(({ entry }) => !wasProvisional(entry));
+  }
+  if (error) message(error, true);
+  else if (result.cancelled === true) {
+    draftRestore?.removedJobs.add(job.id);
+    known.delete(job.id);
+    jobs = jobs.filter(({ id }) => id !== job.id);
+    const item = { path: job.source, name: job.source.split(/[\\/]/).pop(), code: job.code, package: job.package };
+    const sourceKey = intakeDraftPathKey(item.path);
+    let sourceQueued = [...queue.values()].some((row) => intakeItemPaths(row).includes(sourceKey));
+    if (canRequeueSource(attempt) && !sourceQueued && !intakeDraftJobOwns(item, draftJobs())) {
+      queue.set(item.path, item);
+      sourceQueued = true;
+      renderQueue();
+      if (!selected) void selectItem(item);
+    }
+    if (result.retainedFiles?.length) message(`已放弃旧任务，原视频可重新核对。原目标目录保留了 ${result.retainedFiles.length} 个暂存文件。`);
+    else if (!quiet) {
+      if (!requeue) message(removedNotice || "已移除任务，源文件已保留。");
+      else message(sourceQueued ? "已取消任务，源视频已回到待核对。" : "已取消任务。");
+    }
+  } else {
+    updateKnownJob(result);
+    if (result.state === "completed") announce(result);
+    else message("任务已不在执行队列，原任务仍保留。");
+  }
+  persistWashDraft();
+  renderJobViews();
+}
+
+async function cancelJob(job, requeue = true, { removedNotice, quiet = false } = {}) {
+  if (pendingCancellations.has(job.id) || submittingJobs.has(job.id) || known.get(job.id)?.checkingOmission) return;
+  const attempt = { job, requeue, removedNotice, quiet, confirmUntil: 0 };
+  pendingCancellations.set(job.id, attempt);
+  persistWashDraft();
+  renderJobViews();
+  let result;
+  try {
+    result = await api(`jobs/${job.id}/cancel`, { remove: !requeue }, AbortSignal.timeout(15_000));
+    if (result?.id !== job.id || (result.cancelled !== true && (!isJobReceipt(result, job.id) || result.active))) {
+      throw new Error("未收到有效的取消回执。");
+    }
+  } catch (error) {
+    if (error.status >= 400 && error.status < 500 && error.status !== 404) finishCancellation(attempt, null, error.message);
+    else {
+      attempt.confirmUntil = Date.now() + cancelReceiptWait;
+      if (!quiet) message("取消回执未收到，正在核对原任务状态…");
+    }
+    await refreshJobs({ afterMutation: Boolean(attempt.confirmUntil) });
+    return;
+  }
+  finishCancellation(attempt, result);
+  await refreshJobs({ afterMutation: true });
+}
+
+async function checkCancellation(attempt, owner) {
+  const { job } = attempt;
+  let result;
+  try { result = await readCancellationReceipt(job.id, owner.signal); }
+  catch (error) {
+    if (error.status !== 404 && Date.now() < attempt.confirmUntil) return;
+  }
+  if (mutationReceiptReads.get(attempt) !== owner) return;
+  const liveRecord = isJobReceipt(result, job.id);
+  if (result?.id === job.id && result.cancelled === true) finishCancellation(attempt, result);
+  else if (liveRecord && !result.active && (job.state === "queued" || result.state === "completed")) {
+    finishCancellation(attempt, result);
+  } else if (!liveRecord || !result.active || Date.now() >= attempt.confirmUntil) {
+    finishCancellation(attempt, null, "未查到取消回执，请核对执行记录和源视频。");
+  } else return;
+  void refreshJobs({ afterMutation: true });
 }
 
 function taskDetail(job) {
+  if (submittingJobs.has(job.id)) return "正在确认任务提交状态…";
+  if (job.cancelling || pendingCancellations.has(job.id)) return "正在停止任务并清理暂存文件…";
+  if (job.checkingOmission) return "正在核对任务状态…";
   if (job.state === "queued") return `第 ${job.position} 位`;
   if (!job.active) return job.error || "可重试，或放弃后重新核对。";
   const progress = job.progress;
@@ -1334,10 +2092,12 @@ function stepPercent(progress) {
 }
 
 function taskActions(job) {
-  if (job.state === "queued") return [button("取消", () => cancelJob(job))];
+  if (job.cancelling || job.checkingOmission || pendingCancellations.has(job.id) || submittingJobs.has(job.id)) return [];
+  const remove = () => button("移除", () => cancelJob(job, false));
+  if (job.state === "queued" || job.canCancel) return [button("取消", () => cancelJob(job)), ...(job.canRemove ? [remove()] : [])];
   if (job.active) return [];
   if (job.state === "committed") return [button("重试收尾", () => submitJob(job))];
-  return [button("重试", () => submitJob(job)), button("放弃并重新核对", () => cancelJob(job))];
+  return [button("重试", () => submitJob(job)), button("放弃并重新核对", () => cancelJob(job)), remove()];
 }
 
 function arrangeChildren(host, children) {
@@ -1374,7 +2134,7 @@ function renderTasks() {
     if (Number.isFinite(percent)) parts.bar.value = percent;
     else parts.bar.removeAttribute("value");
     parts.detail.textContent = taskDetail(job);
-    const key = `${job.state}:${job.active}`;
+    const key = `${job.state}:${job.active}:${job.canCancel}:${job.canRemove}:${job.cancelling}:${job.checkingOmission}:${pendingCancellations.has(job.id)}:${submittingJobs.has(job.id)}`;
     if (key !== parts.key) { parts.key = key; parts.actions.replaceChildren(...taskActions(job)); }
     const label = job.action === "mark" || isDiscard(job.action) ? "即时操作" : job.targetVolume || "馆藏任务";
     if (!grouped.has(label)) grouped.set(label, []);
@@ -1405,11 +2165,29 @@ function renderHistory() {
     title.append(node("strong", `${job.code || "未标番号"} · ${actionLabel(job)} · ${stateLabels[job.state]}`), node("small", job.target || job.libraryRemoval?.folder || job.package?.folder || job.source));
     if (job.error) title.append(node("small", job.error));
     const actions = node("div", undefined, "job-actions");
-    if (job.state === "prepared" && !job.active) actions.append(button("查看确认", () => askConfirmation(job)), button("放弃", () => cancelJob(job, false)));
+    if (job.state === "prepared" && !job.active && !submittingJobs.has(job.id) && !pendingCancellations.has(job.id)) {
+      const change = (label, apply) => {
+        const control = button(label, () => {
+          if (!control.isConnected || !$("history").open || known.get(job.id) !== job || historicalPlanHint(job)) return;
+          apply();
+        });
+        control.dataset.historyChange = "";
+        return control;
+      };
+      actions.append(change("查看确认", () => askConfirmation(job)), change("放弃", () => cancelJob(job, false)));
+    }
     if (job.state === "completed" && job.target) actions.append(button("打开目录", () => openFile({ path: job.target }, true)));
     line.append(title, actions);
     host.append(line);
   }
+  updateHistoryReadStatus();
+}
+
+function updateHistoryReadStatus() {
+  $("historyReadStatus").hidden = !jobsReadError || $("jobs").hidden;
+  $("historyReadError").textContent = jobsReadError ? `迁移记录刷新失败，当前保留上次读取的记录。${jobsReadError}` : "";
+  $("historyJobsRetry").disabled = Boolean(jobsRead);
+  for (const control of $("jobs").querySelectorAll("[data-history-change]")) control.disabled = Boolean(jobsReadError);
 }
 
 async function refreshDiscardStats(page = 1) {
@@ -1454,6 +2232,7 @@ function showDiscardStats(show) {
   $("jobs").hidden = show;
   $("discardStatsToggle").textContent = show ? "返回迁移记录" : "丢弃统计";
   $("discardStatsToggle").setAttribute("aria-expanded", String(show));
+  updateHistoryReadStatus();
   if (show) void refreshDiscardStats();
   else discardStatsRequest += 1;
 }
@@ -1464,7 +2243,7 @@ async function refreshMarkedComparison(job) {
   const owner = generation;
   if (previous?.code !== job.code || $("code").value.trim() !== job.code) return;
   try {
-    const result = await api("compare", { path: selected, code: previous.code, packageFolder: previous.package?.folder });
+    const result = await api("compare", { path: selected, code: previous.code, packageFolder: previous.package?.folder, looseParts: previous.package?.loose });
     if (owner !== generation || comparison !== previous || $("code").value.trim() !== job.code) return;
     if (previous.source !== previousSource) {
       result.source = previous.source;
@@ -1476,6 +2255,55 @@ async function refreshMarkedComparison(job) {
   } catch { /* The incoming video can be removed while this job is running. */ }
 }
 
+function refreshJobComparison(job) {
+  const completedNew = job.action === "new" && job.state === "completed";
+  if ($("confirm").open && confirmation && (jobMatchesSource(job, confirmation.job.source, confirmation.job.package)
+    || (completedNew && confirmation.job.action === "new" && confirmation.job.code === job.code))) {
+    $("confirm").close("cancel");
+  }
+  const item = queue.get(selected);
+  if (item && (jobMatchesSource(job, item.path, item.package)
+    || (completedNew && comparison?.code === job.code && $("code").value.trim() === job.code))) {
+    void selectItem(item, undefined, { preserveReview: true });
+  }
+}
+
+async function verifySourceAfterJobChange(job) {
+  const view = comparison;
+  if (!view || view.checkingCompletion || !jobMatchesSource(job, selected, view.package)
+    || job.action === "mark" || job.action === "discardLibraryVideo") return;
+  const { signal } = comparisonRequest;
+  view.checkingCompletion = true;
+  const isCurrent = () => comparison === view && !signal.aborted;
+  try {
+    // Initial source details can still contain the migration state from before this job changed.
+    await sourceDetailsRequest;
+    if (!isCurrent()) return;
+    const latest = await api("compare", { path: selected, code: view.code, packageFolder: view.package?.folder,
+      looseParts: view.package?.loose, phase: "source" }, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
+    if (!isCurrent()) return;
+    view.completionCheckFailed = false;
+    if (JSON.stringify(latest.source.signature) !== JSON.stringify(view.source.signature)
+      || latest.package?.mediaFingerprint !== view.package?.mediaFingerprint) refreshJobComparison(job);
+    else {
+      view.source.migration = latest.source.migration;
+      renderTable();
+    }
+  } catch (error) {
+    if (!isCurrent()) return;
+    if (error.status === 404 || error.status === 409) refreshJobComparison(job);
+    else {
+      view.completionCheckFailed = true;
+      message(error.message, true);
+    }
+  } finally {
+    if (isCurrent()) {
+      view.checkingCompletion = false;
+      updateView(); updateActions();
+    }
+  }
+}
+
 function announce(job) {
   if (job.state === "completed") {
     doneCount += 1;
@@ -1483,42 +2311,176 @@ function announce(job) {
     message(job.result?.missingSource ? "原文件已不存在，已移除馆藏记录。" :
       `${actionLabel(job)}完成${job.target ? ` · ${job.target}` : ""}。${retained ? ` 下载包仍有保留文件：${retained}` : ""}`);
     if (job.action === "mark") void refreshMarkedComparison(job);
-    if (job.action === "discardLibraryVideo") {
+    else if (job.action === "discardLibraryVideo") {
       const files = String(libraryFileList?.work.id) === job.workId ? libraryFileList : null;
       if (queue.has(job.source)) removeItem(job.source, Boolean(files));
       files?.reload();
-    }
+    } else if (!dedicatedSubtitle) refreshJobComparison(job);
     if (job.action === "discard" && $("history").open && !$("discardStats").hidden) void refreshDiscardStats(discardPage);
   } else if (job.state !== "prepared") {
     const retry = job.action === "discardLibraryVideo" && dedicatedSubtitle ? " 可在视频洗版的迁移记录里重试。" : "";
     message((job.error || "任务已中断。") + retry, true);
+    if (!dedicatedSubtitle && job.action === "new" && failedStates.has(job.state)) void verifySourceAfterJobChange(job);
   }
 }
 
-async function refreshJobs() {
+function refreshJobs({ afterMutation = false } = {}) {
+  if (afterMutation) jobsMutationRevision = ++jobsRevision;
+  if (!jobsPageActive) return Promise.resolve(false);
+  for (const attempt of submittingJobs.values()) if (attempt.checking) startMutationReceiptRead(attempt, checkSubmission);
+  for (const attempt of pendingCancellations.values()) if (attempt.confirmUntil) startMutationReceiptRead(attempt, checkCancellation);
+  if (jobsRead) return jobsRead.promise;
   clearTimeout(pollTimer);
-  if (polling) return;
-  polling = true;
-  let live = false;
-  try {
-    ({ jobs } = await api("jobs"));
-    for (const job of jobs) {
-      if (job.active) continue;
-      if (job.state !== "prepared" && pendingLibraryDeletes.delete(job.id)) announce(job);
-      else if (!dedicatedSubtitle && known.get(job.id)?.active) announce(job);
-    }
-    known = new Map(jobs.map((job) => [job.id, job]));
-    renderTasks(); updateView();
-    if ($("history").open) renderHistory();
-    live = jobs.some((job) => job.active);
-  } catch (error) {
-    live = [...known.values()].some((job) => job.active);
-    message(error.message, true);
-  } finally {
-    polling = false;
-    updateLibraryDeleteButtons();
-    if (live || pendingLibraryDeletes.size) pollTimer = setTimeout(refreshJobs, 1000);
+  const owner = { controller: new AbortController(), promise: null };
+  jobsRead = owner;
+  if (jobsReadError) {
+    if ($("history").open) updateHistoryReadStatus();
+    updateConfirmation();
   }
+  owner.promise = readJobs(owner);
+  return owner.promise;
+}
+
+function startMutationReceiptRead(attempt, check) {
+  if (mutationReceiptReads.has(attempt)) return;
+  const owner = new AbortController();
+  mutationReceiptReads.set(attempt, owner);
+  void check(attempt, owner).finally(() => {
+    if (mutationReceiptReads.get(attempt) === owner) mutationReceiptReads.delete(attempt);
+  });
+}
+
+function stopMutationReceiptRead(attempt) {
+  const owner = mutationReceiptReads.get(attempt);
+  mutationReceiptReads.delete(attempt);
+  owner?.abort();
+}
+
+function observeJob(job, previousNewest = null) {
+  const attempt = submittingJobs.get(job.id);
+  if (attempt?.checking && isJobReceipt(job, job.id) && isAcceptedSubmission(job, attempt.job)) {
+    finishSubmission(attempt, job);
+    return;
+  }
+  if (job.active || attempt || pendingCancellations.has(job.id)) return;
+  const previous = known.get(job.id);
+  if (job.state !== "prepared" && pendingLibraryDeletes.delete(job.id)) announce(job);
+  else if (!dedicatedSubtitle && previous?.active) announce(job);
+  // A missing ID might be old history resurfacing from outside the recent list.
+  else if (!dedicatedSubtitle && previousNewest !== null
+    && (job.state === "completed" || job.action === "new" && failedStates.has(job.state))
+    && (previous ? previous.state !== job.state : typeof job.createdAt === "string" && job.createdAt > previousNewest)) {
+    void verifySourceAfterJobChange(job);
+  }
+}
+
+function renderJobViews() {
+  renderTasks(); updateView();
+  if (!dedicatedSubtitle && comparison) updateActions();
+  if ($("history").open) renderHistory();
+}
+
+function shouldPollJobs() {
+  return jobsReadRevision < jobsMutationRevision || [...known.values()].some((job) => job.active) || pendingLibraryDeletes.size
+    || [...submittingJobs.values()].some((attempt) => attempt.checking)
+    || [...pendingCancellations.values()].some((attempt) => attempt.confirmUntil);
+}
+
+function cancelOmittedJobRead(id, owner) {
+  omittedJobReads.delete(id);
+  owner.abort();
+}
+
+async function checkOmittedActiveJob(id) {
+  if (omittedJobReads.has(id) || submittingJobs.has(id) || pendingCancellations.has(id)) return;
+  const owner = new AbortController();
+  omittedJobReads.set(id, owner);
+  try {
+    let job;
+    try { job = await readJobReceipt(id, owner.signal); }
+    catch (error) { if (error.status !== 404) return; }
+    if (omittedJobReads.get(id) !== owner || !known.get(id)?.checkingOmission) return;
+    // A list already in flight could have captured the state before this exact receipt.
+    jobsRevision += 1;
+    if (job) {
+      jobs = jobs.map((current) => current.id === id ? job : current);
+      observeJob(job);
+      known.set(id, job);
+    } else {
+      jobs = jobs.filter((current) => current.id !== id);
+      known.delete(id);
+      pendingLibraryDeletes.delete(id);
+      draftRestore?.removedJobs.add(id);
+    }
+    renderJobViews();
+    updateLibraryDeleteButtons();
+    if (!shouldPollJobs()) clearTimeout(pollTimer);
+  } finally {
+    if (omittedJobReads.get(id) === owner) omittedJobReads.delete(id);
+  }
+}
+
+async function readJobs(owner) {
+  try {
+    while (jobsRead === owner) {
+      const revision = jobsRevision;
+      try {
+        const signal = AbortSignal.any([owner.controller.signal, AbortSignal.timeout(10_000)]);
+        const result = await api("jobs", undefined, signal);
+        if (jobsRead !== owner) return false;
+        // A list requested before a mutation or a foreground return is stale.
+        if (revision !== jobsRevision) continue;
+        if (!Array.isArray(result.jobs)) throw new Error("无法确认执行队列，请重试。");
+        // A completed old task can fall out of the recent list as soon as it stops being active.
+        const listedIds = new Set(result.jobs.map(({ id }) => id));
+        const omitted = [...known.values()].filter((job) => (job.active || pendingCancellations.has(job.id)) && !listedIds.has(job.id));
+        const omittedIds = new Set(omitted.map(({ id }) => id));
+        for (const [id, read] of omittedJobReads) if (!omittedIds.has(id)) cancelOmittedJobRead(id, read);
+        jobs = [...result.jobs, ...omitted.map((job) => ({ ...job, checkingOmission: true }))];
+        jobsReadRevision = revision;
+        if (jobsReadError && $("notice").textContent === jobsReadError) $("notice").hidden = true;
+        jobsReadError = "";
+        const previousNewest = newestListedJobCreatedAt;
+        newestListedJobCreatedAt ??= "";
+        for (const job of result.jobs) {
+          if (typeof job.createdAt === "string" && job.createdAt > newestListedJobCreatedAt) newestListedJobCreatedAt = job.createdAt;
+          observeJob(job, previousNewest);
+        }
+        known = new Map(jobs.map((job) => [job.id, job]));
+        void checkOmittedHistoricalPlan();
+        renderJobViews();
+        for (const { id } of omitted) void checkOmittedActiveJob(id);
+      } catch (error) {
+        if (jobsRead !== owner) return false;
+        if (revision !== jobsRevision) continue;
+        jobsReadError = error.message || "暂时无法读取执行队列，请重试。";
+        retireHistoricalCheck();
+        if ($("history").open) updateHistoryReadStatus();
+        updateConfirmation();
+        message(jobsReadError, true);
+        return false;
+      }
+      return true;
+    }
+    return false;
+  } finally {
+    if (jobsRead === owner) {
+      jobsRead = null;
+      if (jobsReadError && $("history").open) updateHistoryReadStatus();
+      updateConfirmation();
+      updateLibraryDeleteButtons();
+      if (shouldPollJobs()) pollTimer = setTimeout(refreshJobs, 1000);
+    }
+  }
+}
+
+function refreshReturnedJobs() {
+  if (!jobsPageActive || !jobsRefreshOnReturn || document.visibilityState !== "visible") return;
+  jobsRefreshOnReturn = false;
+  jobsRevision += 1;
+  retireHistoricalCheck();
+  updateConfirmation();
+  void refreshJobs();
 }
 
 for (const form of document.querySelectorAll(".path-form:not(#librarySearchForm)")) {
@@ -1537,9 +2499,31 @@ $("clearQueueDraft").addEventListener("click", () => {
   persistWashDraft();
   renderDraftPrompt();
 });
-window.addEventListener("pagehide", () => draftRestore?.abort());
-for (const [triggers, picker] of [[["pickFiles", "addFiles"], "filePicker"], [["pickFolder", "addFolder"], "folderPicker"]]) {
-  for (const trigger of triggers) $(trigger).addEventListener("click", () => $(picker).click());
+window.addEventListener("pagehide", () => {
+  draftRestore?.controller.abort();
+  retireHistoricalCheck();
+  jobsPageActive = false;
+  clearTimeout(pollTimer);
+  const owner = jobsRead;
+  jobsRead = null;
+  owner?.controller.abort();
+  for (const [id, read] of omittedJobReads) cancelOmittedJobRead(id, read);
+  for (const attempt of mutationReceiptReads.keys()) stopMutationReceiptRead(attempt);
+});
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+  jobsPageActive = true;
+  jobsRefreshOnReturn = document.hidden;
+  void refreshJobs();
+});
+window.addEventListener("blur", () => { jobsRefreshOnReturn = true; });
+window.addEventListener("focus", refreshReturnedJobs);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) jobsRefreshOnReturn = true;
+  else refreshReturnedJobs();
+});
+for (const [trigger, picker] of [["pickFiles", "filePicker"], ["pickFolder", "folderPicker"]]) {
+  $(trigger).addEventListener("click", () => $(picker).click());
   $(picker).addEventListener("change", (event) => {
     const files = [...event.target.files].filter((file) => videoExtension.test(file.name)).map((file) => fileDescriptor(file, file.webkitRelativePath));
     event.target.value = "";
@@ -1598,6 +2582,55 @@ async function fetchMetadataForSelection(detailUrl) {
   finally { if (busyOwner === owner) busyOwner = -1; updateActions(); }
 }
 $("fetchMeta").addEventListener("click", () => fetchMetadataForSelection());
+$("fetchQueueMeta")?.addEventListener("click", async () => {
+  if (queryingQueueMetadata) return;
+  const requested = queueMetadataItems().map((item) => ({ item, code: item.code }));
+  if (!requested.length) return;
+  const isCurrent = ({ item, code }) => queue.get(item.path) === item && item.code === code && !hasQueueMetadata(item);
+  const matchedCodes = new Set();
+  const batches = Math.ceil(requested.length / metadataBatchLimit);
+  let failed = 0;
+  queryingQueueMetadata = true;
+  renderQueue();
+  updateActions();
+  try {
+    for (let batch = 0; batch < batches; batch++) {
+      const start = batch * metadataBatchLimit;
+      const items = requested.slice(start, start + metadataBatchLimit).filter(isCurrent);
+      if (!items.length) continue;
+      const progress = batches > 1 ? `（第 ${batch + 1} 批，共 ${batches} 批）` : "";
+      message(`正在用 115Chrome 查询 ${items.length} 项资料${progress}…`);
+      const { results } = await api("metadata-batch", { items: items.map(({ item, code }) => ({ path: item.path, code })) });
+      const byCode = new Map(results.filter(({ code, path }) => code && !path).map((result) => [result.code, result]));
+      const byPath = new Map(results.filter(({ path }) => path).map((result) => [result.path, result]));
+      for (const entry of items.filter(isCurrent)) {
+        const { item, code } = entry;
+        const result = byPath.get(item.path) || byCode.get(code) || { error: "未收到查询结果，请重试。" };
+        item.metadataResult = { ...result, code };
+        if (!result.metadata) { failed++; continue; }
+        matchedCodes.add(code);
+        if (selected === item.path && comparison?.code === code && $("code").value.trim() === code) {
+          const previousTarget = selectedActorTarget();
+          Object.assign(comparison, { metadata: result.metadata, actors: result.actors });
+          renderMetadata(previousTarget);
+        }
+      }
+      if (batch + 1 < batches) {
+        renderQueue();
+        updateActions();
+      }
+    }
+    message(`已找到 ${matchedCodes.size} 个番号的资料${failed ? `，${failed} 项未查到，详情见待核对列表` : ""}。`, failed > 0);
+  } catch (error) {
+    const saved = matchedCodes.size ? `已找到 ${matchedCodes.size} 个番号的资料。` : "";
+    message(`${saved}查询中断，重试将继续查询未匹配项。${error.message}`, true);
+  }
+  finally {
+    queryingQueueMetadata = false;
+    renderQueue();
+    updateActions();
+  }
+});
 $("metadataUrlForm").addEventListener("submit", (event) => {
   event.preventDefault();
   const detailUrl = $("metadataUrl").value.trim();
@@ -1613,22 +2646,51 @@ $("markLibrary").addEventListener("close", () => {
 $("confirm").addEventListener("close", () => {
   const current = confirmation;
   confirmation = null;
-  if (current && $("confirm").returnValue === "run") {
+  const run = $("confirm").returnValue === "run";
+  $("confirm").returnValue = "";
+  const historyCheck = current?.historyCheck;
+  retireHistoricalCheck(current);
+  if (current?.completed) return;
+  if (current && run) {
+    if (!current.fresh && historicalPlanHint(current.job, historyCheck)) return;
+    if (hasActiveIntakeJob(current.job.source, current.job.package) || cancellationPending(current.job.source, current.job.package)
+      || completionCheckHint(current.job)) return;
+    if (current.review && !reviewPlanIsCurrent(current.review)) {
+      void cancelReviewPlan(current.job, current.review);
+      return;
+    }
     const decision = current.job.action === "discard" ? {
       reasons: [...$("discardChoices").querySelectorAll("input:checked")].map((input) => input.value),
       ltx: $("discardLtx").checked
     } : undefined;
     void submitJob(current.job, decision);
   }
-  else if (current?.fresh) void cancelJob(current.job, false);
-  $("confirm").returnValue = "";
+  else if (current?.fresh) void discardFreshPlan(current.job);
 });
 for (const trigger of document.querySelectorAll(".open-history")) {
   trigger.addEventListener("click", async () => {
-    await refreshJobs();
+    if ($("confirm").open || $("history").open) return;
+    const dialogOwner = ++jobDialogRevision;
+    if (!await refreshJobs() || dialogOwner !== jobDialogRevision) return;
     renderHistory();
     showDiscardStats(false);
     $("history").showModal();
+  });
+}
+for (const [retryId, dialogId, fallback] of [
+  ["historyJobsRetry", "history", $("history").querySelector("form button")], ["confirmJobsRetry", "confirm", $("confirmBack")]
+]) {
+  const retry = $(retryId), dialog = $(dialogId);
+  retry.addEventListener("click", async () => {
+    const current = dialogId === "confirm" ? confirmation : null;
+    const retryExactPlan = !jobsReadError && current?.historyCheck?.error;
+    if (!dialog.open || retry.disabled || !(jobsReadError || retryExactPlan)) return;
+    const hadFocus = document.activeElement === retry;
+    const succeeded = await (retryExactPlan ? checkOmittedHistoricalPlan({ retry: true }) : refreshJobs());
+    if (hadFocus && dialog.open && (!current || confirmation === current)
+      && (document.activeElement === document.body || document.activeElement === retry)) {
+      (succeeded ? fallback : retry).focus({ preventScroll: true });
+    }
   });
 }
 $("discardStatsToggle").addEventListener("click", () => showDiscardStats($("discardStats").hidden));
@@ -1669,6 +2731,8 @@ try {
   subtitleRemoval = config.subtitleRemoval === true;
   subtitleCopy = config.subtitleCopy === true;
   libraryVideoDeletion = config.libraryVideoDeletion === true;
+  batchMetadataAvailable = !dedicatedSubtitle && config.metadataBatch === true;
+  if (batchMetadataAvailable) renderQueue();
   updateLibraryDeleteButtons();
   for (const [key, label] of [["", "全部原因"], ...Object.entries(discardReasons), ["unrecorded", "未记录原因"]]) {
     const option = node("option", label);

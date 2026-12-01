@@ -34,6 +34,11 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
     const url = new URL(req.url, "http://fixture"), key = `${url.pathname}${url.search}`;
     const requestId = ++requestSequence;
     const apiRequest = url.pathname.startsWith("/api/") ? { id: requestId, method: req.method, url: key } : null;
+    if (apiRequest && /(?:^|; )fixtureNovelLibraryAdmin=1(?:;|$)/.test(req.headers.cookie || "")) {
+      res.setHeader("X-FanHao-Account-Owner", "guest");
+      res.setHeader("X-FanHao-Account-Role", "guest");
+      res.setHeader("X-FanHao-Library-Admin", "1");
+    }
     if (apiRequest) { recentApiRequests.push(apiRequest); if (recentApiRequests.length > 12) recentApiRequests.shift(); }
     requests.set(key, (requests.get(key) || 0) + 1);
     if (url.pathname === "/api/novels") libraryReads.push({ offset: Number(url.searchParams.get("offset") || 0), limit: Number(url.searchParams.get("limit") || 0) });
@@ -259,6 +264,71 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         assert.equal(await page.locator(".novel-reader-page").count(), 0, "a changed catalogue must reject the bookmark even when the old chapter is cached");
       } finally { await page.close(); }
     });
+    await run("reader bookmarks shelf reuses search text and matches across large shelf interactions", async () => {
+      const page = await newPage({ real: true });
+      try {
+        await mockEmptyReadingHistory(page, () => "server:fixture");
+        await page.evaluate(() => {
+          for (let index = 0; index < 160; index++) {
+            const id = `fixture-${String(index * 53 % 160).padStart(3, "0")}`;
+            const items = Array.from({ length: 50 }, (_, mark) => ({
+              id: `mark-${mark}`, chapterId: `${id}-1`, catalogRevision: `rev-${id}`,
+              chapterIndex: 1, ratio: .25, title: `Synthetic Mark ${String(mark + 1).padStart(2, "0")}`
+            }));
+            localStorage.setItem(`fanhao.novel.bookmarks.v1:${JSON.stringify(["guest", "server:fixture", id])}`,
+              JSON.stringify({ version: 1, items }));
+          }
+        });
+        await navigateRoute(page, "/novels/mine");
+        const shelf = page.locator(".novel-bookmark-shelf");
+        await shelf.locator("summary").click();
+        await shelf.getByText("8,000 个书签", { exact: true }).waitFor();
+        await shelf.getByRole("searchbox").fill("ｍ");
+        const result = await shelf.evaluate(panel => {
+          const input = panel.querySelector("input"), next = panel.querySelector("[data-next]"), previous = panel.querySelector("[data-prev]");
+          const normalize = String.prototype.normalize, compare = String.prototype.localeCompare, includes = String.prototype.includes;
+          let normalized = 0, sorted = 0, filtered = 0;
+          String.prototype.normalize = function (...args) {
+            if (includes.call(this, "Synthetic Mark ")) normalized++;
+            return normalize.apply(this, args);
+          };
+          String.prototype.localeCompare = function (...args) {
+            if (this.startsWith("Book fixture-")) sorted++;
+            return compare.apply(this, args);
+          };
+          String.prototype.includes = function (...args) {
+            if (this.startsWith("book fixture-")) filtered++;
+            return includes.apply(this, args);
+          };
+          try {
+            const searchCounts = [];
+            for (const query of ["Ｍａｒｋ", " ｍａｒｋ ０ ", "ｍａｒｋ ０１", "ｍａｒｋ"]) {
+              input.value = query;
+              input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+              searchCounts.push(panel.querySelector("[role=status]").textContent);
+            }
+            const filteredBeforePaging = filtered;
+            const visitedPages = [];
+            for (const button of [next, next, previous, next, previous, previous]) {
+              button.click();
+              visitedPages.push(panel.querySelector("nav span").textContent);
+            }
+            return { normalized, sorted, filteredDuringPaging: filtered - filteredBeforePaging, searchCounts, visitedPages };
+          } finally {
+            String.prototype.normalize = normalize;
+            String.prototype.localeCompare = compare;
+            String.prototype.includes = includes;
+          }
+        });
+        assert.equal(result.normalized, 0, "a warmed shelf must reuse normalized bookmark text");
+        assert.equal(result.sorted, 0, "an unchanged shelf must retain its book order");
+        assert.equal(result.filteredDuringPaging, 0, "paging must reuse the current search matches");
+        assert.deepEqual(result.searchCounts, ["8,000 个书签", "1,440 个书签", "160 个书签", "8,000 个书签"]);
+        assert.deepEqual(result.visitedPages, [2, 3, 2, 3, 2, 1].map(page => `${page} / 500`));
+        assert.equal(await shelf.locator("li").count(), 16);
+        assert.match(await shelf.locator("li button").first().getAttribute("aria-label"), /^Book fixture-000 .*Synthetic Mark 01/);
+      } finally { await page.close(); }
+    });
     await run("reader bookmarks shelf retries failed reads and limits batches to this account and realm", async () => {
       const page = await newPage({ real: true });
       const metadata = url => url.pathname === "/api/novels/bookmarks/books";
@@ -311,11 +381,42 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         await page.locator(".novel-section-menu").getByRole("button", { name: "我的", exact: true }).click();
         await shelf.waitFor();
         assert.equal(await saved.count(), 8);
+        await shelf.evaluate(section => {
+          const list = section.querySelector("ul"), initial = [...list.children];
+          const create = document.createElement;
+          let created = 0;
+          document.createElement = function (...args) { created += 1; return create.apply(this, args); };
+          window.__finishReadLaterMeasurement = () => {
+            document.createElement = create;
+            return { created, retained: initial.filter((row, index) => row === list.children[index]).length };
+          };
+        });
         await more.press("Enter");
         assert.equal(await saved.count(), 16);
         assert.equal(await more.evaluate(node => document.activeElement === node), true);
-        await shelf.getByRole("searchbox").fill("writer 99");
+        for (let expected = 24; expected <= 104; expected += 8) {
+          await more.press("Enter");
+          assert.equal(await saved.count(), Math.min(expected, 100));
+        }
+        const paging = await page.evaluate(() => window.__finishReadLaterMeasurement());
+        console.log("READ_LATER_PAGING", JSON.stringify(paging));
+        assert.deepEqual(paging, { created: 460, retained: 8 }, "loading the full shelf must only mount the new saved-book rows");
+        assert.equal(await saved.nth(96).evaluate(node => document.activeElement === node), true,
+          "the final page must move keyboard focus to its first new book");
+        const search = shelf.getByRole("searchbox");
+        await search.fill("writer");
+        assert.equal(await saved.count(), 8);
+        await search.fill("writer 99");
         assert.deepEqual(await saved.allTextContents(), ["Saved book 99"]);
+        await search.fill("");
+        await page.evaluate(() => {
+          const key = 'fanhao.novel.readLater.v1:["guest","server:fixture"]';
+          const persisted = JSON.parse(localStorage.getItem(key));
+          persisted.books[0].title = "Updated saved book";
+          localStorage.setItem(key, JSON.stringify(persisted));
+        });
+        await more.press("Enter");
+        assert.equal(await saved.first().textContent(), "Updated saved book", "pagination must re-read a changed shelf snapshot");
       } finally { await page.close(); }
     });
     for (const ignoreAbort of [true, false]) {
@@ -2584,7 +2685,9 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         const search = url => url.pathname === "/api/novels/A/search-text" && url.searchParams.get("q") === query;
         const data = (index, nextAfter) => ({ bookId: "A", sourceRealm: "server:fixture", catalogRevision: "rev-A", query,
           matches: [{ id: `A-${index}`, index, title: `A Chapter ${index}`, before: "命中前文 ", match: query, after: " 后文" }], nextAfter });
-        const first = hold(url => search(url) && url.searchParams.get("after") === "0", "", data(1, 1));
+        const firstPage = url => search(url) && url.searchParams.get("after") === "0";
+        const first = hold(firstPage, "", data(1, 1));
+        const duplicates = Array.from({ length: 5 }, () => hold(firstPage, "", data(1, 1)));
         const more = hold(url => search(url) && url.searchParams.get("after") === "1", "", data(2, null));
         const target = chapterResponse("A", 2);
         target.chapter.content = Array.from({ length: 80 }, (_, index) => index === 45 ? `这是定位目标 ${query}。` : `这是合成段落 ${index + 1}，用于验证正文滚动位置。`).join("\n\n");
@@ -2596,7 +2699,17 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           const dialog = page.getByRole("dialog", { name: "搜索全书正文" });
           const input = dialog.getByRole("searchbox", { name: "全书正文关键词" });
           assert(await dialog.evaluate(node => { const box = node.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth; }));
-          await input.fill(query); await input.press("Enter"); await requested(first); await settle(page, first);
+          const reads = countRequests(firstPage);
+          await input.fill(query); await input.press("Enter"); await requested(first);
+          const submit = dialog.getByRole("button", { name: "搜索", exact: true });
+          for (const [index] of duplicates.entries()) {
+            if (index % 2 === 0) await submit.click(); else await input.press("Enter");
+            await tick(page);
+          }
+          assert.equal(countRequests(firstPage) - reads, 1, "repeated submissions must keep the identical pending first-page read");
+          assert.equal(await dialog.getAttribute("aria-busy"), "true");
+          assert.equal(await page.evaluate(url => __transport.aborted.includes(url), first.url), false);
+          await settle(page, first);
           assert.equal(new URL(first.url, base).searchParams.get("sourceRealm"), "server:fixture");
           assert.equal(new URL(first.url, base).searchParams.get("catalogRevision"), "rev-A");
           assert.equal(await dialog.locator("mark").first().textContent(), query);
@@ -2623,7 +2736,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await input.press("Escape");
           assert.equal(await dialog.count(), 0);
           assert(await page.getByRole("button", { name: "查找", exact: true }).evaluate(node => node === document.activeElement));
-        } finally { for (const gate of [first, more, chapterRead]) { gate.release(); held.delete(gate); } await page.close(); }
+        } finally { for (const gate of [first, ...duplicates, more, chapterRead]) { gate.release(); held.delete(gate); } await page.close(); }
       });
 
       await run(`whole-book text search drops stale reads on query replacement and dismissal ${transport}`, async () => {
@@ -2750,6 +2863,75 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => CSS.highlights?.has("novel-chapter-match") || Boolean(document.querySelector(".novel-chapter-match"))), false);
           await trigger.click();
           assert.equal(await input.inputValue(), "");
+        } finally { read.release(); await page.close(); }
+      });
+
+      await run(`chapter text search bounds reverse work in a dense paragraph ${transport}`, async () => {
+        const matchCount = 4107, steps = 24, query = "[Ａ😀]+";
+        const opening = `导读 ${query}。`;
+        const positions = [];
+        let dense = "";
+        for (let index = 0; index < matchCount; index++) {
+          const variant = index % 2 ? "[ａ😀]+" : query;
+          dense += `同章测试语句 ${index} 在这里 `;
+          positions.push({ paragraph: 1, start: dense.length, text: variant });
+          dense += `${variant}。`;
+        }
+        const reply = chapterResponse("A", 1);
+        reply.chapter.content = `${opening}\n\n${dense}`;
+        const read = hold(url => url.pathname === "/api/novels/A/chapters/1", "", reply);
+        const page = await newPage({ real: true, ignoreAbort, plainHttp: ignoreAbort, route: "/novels/A/1", waitReady: false });
+        try {
+          await requested(read); await settle(page, read); await readerTitle(page, "A", 1); await ready(page);
+          if (ignoreAbort) await page.evaluate(() => Object.defineProperty(window, "Highlight", { configurable: true, value: undefined }));
+          const initialReads = countRequests(read.match);
+          await page.getByRole("button", { name: "查找", exact: true }).click();
+          const finder = page.getByRole("search", { name: "本章正文" });
+          const input = finder.getByRole("searchbox", { name: "查找本章正文" });
+          await input.fill(query);
+          const number = new Intl.NumberFormat("zh-CN"), total = number.format(matchCount + 1);
+          const status = finder.getByRole("status");
+          assert.equal(await status.textContent(), `${total} 处匹配`);
+          const measured = await input.evaluate((node, steps) => {
+            const exec = RegExp.prototype.exec;
+            let reads = 0;
+            RegExp.prototype.exec = function (text) {
+              if (this.source === "\\[Ａ😀\\]\\+" && this.flags === "giu") reads++;
+              return exec.call(this, text);
+            };
+            const paragraphs = [...document.querySelectorAll(".novel-reader-content p")];
+            const locate = shiftKey => {
+              const before = reads;
+              node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey, bubbles: true, cancelable: true }));
+              const mark = document.querySelector("mark.novel-chapter-match");
+              const range = [...(CSS.highlights?.get("novel-chapter-match") || [])][0];
+              return { match: { paragraph: paragraphs.indexOf(mark?.parentElement || range?.startContainer.parentElement),
+                start: mark ? (mark.previousSibling?.textContent || "").length : range?.startOffset,
+                text: mark?.textContent || range?.toString(), status: node.parentElement.querySelector("[role=status]").textContent }, reads: reads - before };
+            };
+            try {
+              const started = performance.now();
+              const reverse = Array.from({ length: steps }, () => locate(true));
+              const elapsedMs = performance.now() - started;
+              const forward = Array.from({ length: steps }, () => locate(false));
+              return { reverse, forward, wrappedReverse: locate(true), elapsedMs, focused: node === document.activeElement };
+            } finally { RegExp.prototype.exec = exec; }
+          }, steps);
+          const reverseReads = measured.reverse.reduce((sum, step) => sum + step.reads, 0);
+          const maxPerStep = Math.max(...measured.reverse.map(step => step.reads), measured.wrappedReverse.reads);
+          console.log("MEASURE novel dense backward match", JSON.stringify({ transport, matchCount, steps, reverseReads, maxPerStep, elapsedMs: measured.elapsedMs }));
+          assert(maxPerStep <= 64, `reverse lookup must replay at most one checkpoint interval, received ${maxPerStep} regex reads`);
+          assert(measured.forward.every(step => step.reads <= 1), "forward lookup must keep its one-match advance");
+          const at = (match, ordinal) => ({ ...match, status: `第 ${number.format(ordinal)} / ${total} 处` });
+          const expectedReverse = positions.slice(-steps).reverse().map((match, index) => at(match, matchCount + 1 - index));
+          const first = at({ paragraph: 0, start: opening.indexOf(query), text: query }, 1);
+          assert.deepEqual(measured.reverse.map(step => step.match), expectedReverse);
+          assert.deepEqual(measured.forward.map(step => step.match), [...expectedReverse.slice(0, -1).reverse(), first]);
+          assert.deepEqual(measured.wrappedReverse.match, expectedReverse[0]);
+          assert.equal(measured.focused, true);
+          await input.fill("导读"); await input.press("Enter");
+          assert.equal(await status.textContent(), "第 1 / 1 处", "a new query must discard the old paragraph checkpoints");
+          assert.equal(countRequests(read.match), initialReads);
         } finally { read.release(); await page.close(); }
       });
 
@@ -2982,6 +3164,11 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           const pageInput = page.getByRole("spinbutton", { name: "目录页码", exact: true });
           assert.equal(await pageInput.inputValue(), "75", "opening a deep reader must start on the current chapter's page");
           assert.equal(await pageInput.getAttribute("max"), "84");
+          await pageInput.fill("1"); await pageInput.press("Enter");
+          const stable = await measureCatalogButtons(page, ".novel-reader-catalog-list", ["c", "ch", "cha", "chap", "chapt", "chapte", "chapter"]);
+          assert.deepEqual(stable, { created: 0, retained: 120, focused: true, rows: 120 },
+            "a stable chapter page must retain its mounted buttons and keyboard focus while filtering");
+          await page.locator('[data-reader-focus="catalog-search"]').fill("");
           await pageInput.fill("84"); await pageInput.press("Enter");
           assert.equal(await buttons.count(), 40);
           assert.match(await buttons.first().textContent(), /9,961 · A Chapter 9961/);
@@ -3048,6 +3235,15 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           const pageInput = page.getByRole("spinbutton", { name: "目录页码", exact: true });
           assert.equal(await buttons.count(), 120);
           assert.equal(await pageInput.inputValue(), "1");
+          const stable = await measureCatalogButtons(page, ".novel-catalog-grid", ["c", "ch", "cha", "chap", "chapt", "chapte", "chapter"]);
+          const narrowed = await measureCatalogButtons(page, ".novel-catalog-grid", ["a chapter"]);
+          console.log("NOVEL_CATALOG_TYPING_MEASUREMENT " + JSON.stringify({ stable, narrowed }));
+          assert.deepEqual(stable, { created: 0, retained: 120, focused: true, rows: 120 },
+            "a stable chapter page must retain its mounted buttons and keyboard focus while filtering");
+          assert.deepEqual(narrowed, { created: 1, retained: 119, focused: true, rows: 120 });
+          assert.equal(await page.locator('.novel-catalog-grid [data-chapter-index="100"]').count(), 0);
+          assert.equal(await buttons.last().getAttribute("data-chapter-index"), "121");
+          await page.getByRole("searchbox", { name: "搜索章节", exact: true }).fill("");
           await page.getByRole("button", { name: "下一页目录", exact: true }).click();
           assert.match(await buttons.first().textContent(), /121 · A Chapter 121/);
           await pageInput.fill("999"); await pageInput.press("Enter");
@@ -3115,7 +3311,10 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
             input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); input.value = "目标章节";
             input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "目标章节" }));
           }));
-          assert.deepEqual(committed, { roots: 0, elements: size / 100 }, "the completed Chinese query renders its bounded matches exactly once");
+          assert.deepEqual(committed, { roots: 0, elements: size / 100 - 1 },
+            "the completed Chinese query builds each new match exactly once while retaining the match on the previously mounted page");
+          assert.equal(await page.evaluate(() => fixture.composingButtons.find(node => node.dataset.chapterIndex === "200")
+            === document.querySelector('.novel-chapter-button[data-chapter-index="200"]')), true);
           assert.equal(await buttons.count(), size / 100); assert.equal(await page.evaluate(() => fixture.state.novel.catalogQuery), "目标章节");
           const duplicate = await measureReaderRender(page, () => search.evaluate(input => input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: false }))));
           assert.deepEqual(duplicate, { roots: 0, elements: 0 }, "the trailing composition input must not render the same query twice");
@@ -4109,6 +4308,9 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
       if (initialBack && location.pathname === "/novels/A") { const deepLink = `${location.pathname}${location.search}`; history.replaceState(null, "", "/novels"); history.pushState(null, "", deepLink); }
     }, { ignoreAbort, initialBack, manualFrames, manualObservers });
     const origin = plainHttp ? plainHttpBase : base;
+    if (real && route === "/novels/manage") {
+      await page.context().addCookies([{ name: "fixtureNovelLibraryAdmin", value: "1", url: origin }]);
+    }
     await page.goto(real ? `${origin}${route}` : `${origin}/probe`, { waitUntil: waitReady ? "load" : "commit" });
     if (waitReady) {
       try { if (real) await ready(page); else await page.waitForFunction(() => Boolean(window.fixture?.ready)); }
@@ -4153,6 +4355,25 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
 
 async function ready(page) { await page.waitForFunction(() => !document.documentElement.classList.contains("app-module-loading"), null, { timeout: 5000 }); }
 async function tick(page) { await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
+async function measureCatalogButtons(page, selector, queries) {
+  return page.locator(selector).evaluate((list, values) => {
+    const input = list.closest(".novel-catalog-browser-inner").querySelector('input[type="search"]');
+    const buttons = [...list.querySelectorAll(".novel-chapter-button")];
+    const focused = buttons[0];
+    focused.focus({ preventScroll: true });
+    const original = Document.prototype.createElement;
+    let created = 0;
+    Document.prototype.createElement = function (...args) { created++; return original.apply(this, args); };
+    try {
+      for (const query of values) {
+        input.value = query;
+        input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      }
+      return { created, retained: buttons.filter(button => button.isConnected).length,
+        focused: document.activeElement === focused, rows: list.querySelectorAll(".novel-chapter-button").length };
+    } finally { Document.prototype.createElement = original; }
+  }, queries);
+}
 async function measureCatalogSearch(input, value) {
   return input.evaluate((search, query) => {
     const lower = String.prototype.toLowerCase, lowerLocale = String.prototype.toLocaleLowerCase;

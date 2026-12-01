@@ -18,7 +18,6 @@ const controller = fs.readFileSync(sourcePath, "utf8");
 let java = harness.replaceAll("CoverOwnerProbe", "FrameLoadingProbe");
 java = java.replace("boolean gallery;", "boolean gallery;final List<GalleryMedia> galleryItems=new ArrayList<>();")
   .replace("final int index;final ImageView", "final int index;int galleryIndex;NativeShortVideoGalleryImageReadiness galleryImageReadiness;final ImageView")
-  .replace("Bitmap bitmap;void setImageBitmap", "Bitmap bitmap;Object tag;Object getDrawable(){return bitmap;}void setTag(Object value){tag=value;}Object getTag(){return tag;}void setImageDrawable(Object value){if(value==null)bitmap=null;}void setImageBitmap")
   .replace("static final class ShortVideoItem {", "static final class GalleryMedia {final String url,posterUrl;final boolean video;GalleryMedia(String url,String poster,boolean video){this.url=url;posterUrl=poster;this.video=video;}boolean isVideo(){return video;}}\n    static final class ShortVideoItem {");
 const windowStart = java.indexOf("    volatile FrameLoadingWindow frameLoadingWindow=");
 const windowEnd = java.indexOf("    final UiQueue mainHandler=", windowStart);

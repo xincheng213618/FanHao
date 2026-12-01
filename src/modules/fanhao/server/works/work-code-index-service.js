@@ -1,3 +1,8 @@
+const LOCAL_CODE_TEXT_LIMIT = 512;
+const MAX_LOCAL_CODE_TEXT_LENGTH = 96;
+const LOCAL_CODE_SAMPLE_WORKS = 32;
+const MIN_REPEATED_FILE_NAMES = 8;
+
 export function createWorkCodeIndexService({
   getLibrary,
   getStamp,
@@ -20,10 +25,14 @@ export function createWorkCodeIndexService({
   }
 
   function workCodeKeys(work) {
+    return readWorkCodeKeys(work, looseWorkCodeKey);
+  }
+
+  function readWorkCodeKeys(work, readKey) {
     const cache = currentWorkCodeKeysCache();
     const cached = cache.get(work);
     if (cached) return cached;
-    const result = readWorkInfo(() => buildWorkCodeKeys(work));
+    const result = readWorkInfo(() => buildWorkCodeKeys(work, readKey));
     if (result.cacheable !== false) cache.set(work, result.value);
     return result.value;
   }
@@ -32,7 +41,7 @@ export function createWorkCodeIndexService({
     return withWorkInfoReadStatus ? withWorkInfoReadStatus(callback) : { value: callback(), cacheable: true };
   }
 
-  function buildWorkCodeKeys(work) {
+  function buildWorkCodeKeys(work, readKey) {
     const info = work.infoSummary?.code ? null : workInfoRow(work.id);
     const values = [
       info?.code,
@@ -48,7 +57,7 @@ export function createWorkCodeIndexService({
     const keys = [];
     const seen = new Set();
     for (const value of new Set(values)) {
-      const key = looseWorkCodeKey(value);
+      const key = readKey(value);
       if (!key || seen.has(key)) continue;
       seen.add(key);
       keys.push(key);
@@ -82,8 +91,18 @@ export function createWorkCodeIndexService({
     const rows = new Map();
     const searchRows = new Map();
     const prefixRows = [];
+    const parsed = hasRepeatedFileNames(library) ? new Map() : null;
+    const readKey = parsed ? readReusedKey : looseWorkCodeKey;
+    function readReusedKey(value) {
+      if (typeof value !== "string" || value.length > MAX_LOCAL_CODE_TEXT_LENGTH) return looseWorkCodeKey(value);
+      const previous = parsed.get(value);
+      if (previous !== undefined) return previous;
+      const code = looseWorkCodeKey(value);
+      if (code !== undefined && parsed.size < LOCAL_CODE_TEXT_LIMIT) parsed.set(value, code);
+      return code;
+    }
     for (const work of library.worksById.values()) {
-      for (const key of workCodeKeys(work)) {
+      for (const key of readWorkCodeKeys(work, readKey)) {
         keys.add(key);
         if (!rows.has(key)) rows.set(key, work);
       }
@@ -161,4 +180,21 @@ export function createWorkCodeIndexService({
     localWorksByCodePrefix,
     workCodeKeys
   };
+}
+
+function hasRepeatedFileNames(library) {
+  const names = new Set();
+  let examined = 0;
+  let reused = 0;
+  for (const work of library.worksById.values()) {
+    for (const files of [work.videos, work.images, work.infos]) {
+      const name = files?.[0]?.name;
+      // Sample names that pass the parser's initial digit check.
+      if (typeof name !== "string" || name.length > MAX_LOCAL_CODE_TEXT_LENGTH || !/\d/u.test(name)) continue;
+      if (names.has(name) && ++reused === MIN_REPEATED_FILE_NAMES) return true;
+      names.add(name);
+    }
+    if (++examined === LOCAL_CODE_SAMPLE_WORKS) break;
+  }
+  return false;
 }

@@ -4,7 +4,8 @@ import { extractWorkCodes, normalizeWorkCode, workCodeKey } from "../../../../..
 const ORIGIN = "https://www.subtitlecat.com";
 const LANGUAGE_LABELS = { "zh-CN": "简体中文", "zh-TW": "繁体中文", ja: "日语", en: "英语" };
 const LANGUAGE_ORDER = ["zh-CN", "zh-TW", "ja", "en"];
-const CHINESE_SUFFIX = /-(zh-(?:CN|TW))\.srt$/i;
+const SUBTITLE_EXTENSIONS = "(?:srt|ass|ssa|vtt)";
+const LANGUAGE_SUFFIX = new RegExp(`-([a-z]{2,3}(?:-[a-z0-9]{2,8})?)\\.(${SUBTITLE_EXTENSIONS})$`, "i");
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const NONE_AVAILABLE = "此结果暂无可直接下载的字幕；仅提供在线翻译的语言不会自动生成。";
 
@@ -71,11 +72,13 @@ function languageCode(value) {
   try { return Intl.getCanonicalLocales(value)[0] || ""; } catch { return ""; }
 }
 function safeName(url) {
-  return decodeURIComponent(url.pathname.split("/").at(-1)).replace(/[<>:"/\\|?*\x00-\x1f\x7f]/gu, "_").slice(0, 176).replace(/\.srt$/i, "") + ".srt";
+  const name = decodeURIComponent(url.pathname.split("/").at(-1)).replace(/[<>:"/\\|?*\x00-\x1f\x7f]/gu, "_");
+  const extension = name.slice(name.lastIndexOf("."));
+  return name.slice(0, -extension.length).slice(0, 176) + extension.toLowerCase();
 }
 function publicFile(file) {
   return { id: file.id, name: file.name, language: file.language, languageCode: file.language,
-    label: file.label, format: "srt", source: "SubtitleCat" };
+    label: file.label, format: file.name.split(".").at(-1), source: "SubtitleCat" };
 }
 function exactQueryCode(query) {
   const code = normalizeWorkCode(query);
@@ -169,7 +172,7 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
     for (let redirects = 0; redirects <= 3; redirects++) {
       cancelled(signal);
       const response = await fetchImpl(url.href, { method: "GET", redirect: "manual", credentials: "omit", signal,
-        headers: { "User-Agent": "FanHao-LocalLibrary/1.0", Accept: kind === "srt" ? "text/plain,application/octet-stream;q=0.9" : "text/html,application/xhtml+xml" } });
+        headers: { "User-Agent": "FanHao-LocalLibrary/1.0", Accept: kind === "subtitle" ? "text/plain,application/octet-stream;q=0.9" : "text/html,application/xhtml+xml" } });
       if (signal.aborted) { await response.body?.cancel().catch(() => {}); cancelled(signal); }
       if (response.redirected || (response.url && response.url !== url.href)) {
         await response.body?.cancel().catch(() => {});
@@ -186,7 +189,7 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
             throw issue("REDIRECT", "字幕来源跳转地址不受支持", 502);
           }
           url = next;
-        } else url = resourceUrl(location, kind === "srt" ? "srt" : "html", url.href);
+        } else url = resourceUrl(location, kind === "subtitle" ? SUBTITLE_EXTENSIONS : "html", url.href);
         continue;
       }
       if (!response.ok) {
@@ -194,7 +197,7 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
         if (response.status === 429) throw issue("RATE_LIMIT", "SubtitleCat 请求受限，请稍后重试", 503, true);
         throw issue("HTTP", `SubtitleCat 返回错误（${response.status}），请稍后重试`, 502, response.status >= 500 || response.status === 408);
       }
-      const content = await bytes(response, kind === "srt" ? limits.download : limits.html, signal);
+      const content = await bytes(response, kind === "subtitle" ? limits.download : limits.html, signal);
       return { content, url, type: response.headers.get("content-type") || "" };
     }
     throw issue("REDIRECT", "字幕来源跳转次数过多，请稍后重试", 502, true);
@@ -234,9 +237,9 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
       const available = new Map();
       for (const link of links(page)) {
         if (!/^download_[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i.test(link.elementId)) continue;
-        let download; try { download = resourceUrl(link.href, "srt", response.url.href); } catch { continue; }
+        let download; try { download = resourceUrl(link.href, SUBTITLE_EXTENSIONS, response.url.href); } catch { continue; }
         const language = languageCode(link.elementId.slice(9));
-        const suffix = decodeURIComponent(download.pathname).match(/-([a-z]{2,3}(?:-[a-z0-9]{2,8})?)\.srt$/i)?.[1];
+        const suffix = LANGUAGE_SUFFIX.exec(decodeURIComponent(download.pathname))?.[1];
         if (!language || languageCode(suffix || "") !== language || available.has(download.href)) continue;
         const file = { id: "scf_" + createHash("sha256").update(download.href).digest("hex").slice(0, 24),
           name: safeName(download), language, label: LANGUAGE_LABELS[language] || language, url: download.href };
@@ -262,26 +265,25 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
     }
     const file = typeof fileId === "string" ? selected.files.get(fileId) : null;
     if (!file) return Promise.reject(issue("FILE", "请选择语言列表中已有的字幕文件", 400));
-    return downloadSrt(resourceUrl(file.url, "srt"), file.language, signal);
+    return downloadSubtitle(resourceUrl(file.url, SUBTITLE_EXTENSIONS), file.language, signal);
   }
 
   async function downloadDirect(value, { signal } = {}) {
     let url;
     try { url = new URL(value); } catch { throw issue("INVALID_URL", "字幕来源地址无效", 400); }
     if (url.origin === "https://subtitlecat.com") url.hostname = new URL(ORIGIN).hostname;
-    url = resourceUrl(url.href, "srt");
-    const language = languageCode(CHINESE_SUFFIX.exec(decodeURIComponent(url.pathname))?.[1] || "");
-    if (!language) throw issue("FILE", "直链未标明中文字幕，请手动选择版本", 422);
-    const file = await downloadSrt(url, language, signal);
+    url = resourceUrl(url.href, SUBTITLE_EXTENSIONS);
+    const language = languageCode(LANGUAGE_SUFFIX.exec(decodeURIComponent(url.pathname))?.[1] || "") || "und";
+    const file = await downloadSubtitle(url, language, signal);
     if (safeName(new URL(file.sourceUrl)) !== file.name) {
       throw issue("REDIRECT", "字幕直链已跳转到其他文件，请手动选择版本", 422);
     }
     return file;
   }
 
-  function downloadSrt(url, language, signal) {
+  function downloadSubtitle(url, language, signal) {
     return enqueue(async operationSignal => {
-      const result = await request(url, "srt", operationSignal);
+      const result = await request(url, "subtitle", operationSignal);
       if (!result.content.length || /(?:text\/html|application\/xhtml)/i.test(result.type)
         || /^\s*<(?:!doctype|html|head|body)\b/i.test(result.content.subarray(0, 512).toString("utf8"))) {
         throw issue("CONTENT", "SubtitleCat 未返回有效的字幕文件，请稍后重试", 502, true);

@@ -1,7 +1,7 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { convertSubtitle, isSubtitleFile, matchSubtitleCandidates } from "../../../../../lib/subtitles.js";
+import { convertSubtitle, findLocalLtxSubtitleSource, isSubtitleFile, matchSubtitleCandidates, preferredChineseSubtitle } from "../../../../../lib/subtitles.js";
 import { extractWorkCodes } from "../../../../../lib/code-parser.js";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 import { createSubtitlecatProvider } from "./subtitlecat-provider.js";
@@ -23,12 +23,13 @@ export function createSubtitleService({ cacheDir, roots, resolveWork, resolveVid
   const writes = new Map();
   let closing = false;
 
-  function context(workId, videoId) {
+  async function context(workId, videoId, signal) {
     const work = resolveWork(String(workId));
     if (!work || work.missingLocal) throw failure("找不到本地作品", 404, "SUBTITLE_WORK_MISSING");
     const indexed = (work.videos || []).find((file) => String(file.id) === String(videoId));
     if (!indexed) throw failure("视频不属于当前作品", 404, "SUBTITLE_VIDEO_MISSING");
-    const video = resolveVideo ? resolveVideo(String(indexed.id)) : indexed;
+    const video = resolveVideo ? await resolveVideo(String(indexed.id), signal) : indexed;
+    signal.throwIfAborted();
     if (!video || video.type && video.type !== "video") throw failure("视频记录不可用", 404, "SUBTITLE_VIDEO_MISSING");
     // Public video ids contain a sort index and can change after a rescan.
     const videoIdentity = digest(JSON.stringify([path.resolve(indexed.path || ""), indexed.name || "", Number(indexed.size || 0), indexed.modifiedAt || ""]));
@@ -122,7 +123,8 @@ export function createSubtitleService({ cacheDir, roots, resolveWork, resolveVid
 
   async function tracksFor(ctx, signal) {
     const indexed = (ctx.work.infos || []).filter((file) => isSubtitleFile(file.name || file.path || ""));
-    const discovered = await discoverVideoSubtitles(ctx.video, { roots, signal });
+    const sourceVideo = findLocalLtxSubtitleSource(ctx.video, ctx.work.videos);
+    const discovered = await discoverVideoSubtitles(ctx.video, { roots, signal, sourceVideo });
     const subtitles = [...new Map([...indexed, ...discovered].map(file => [subtitlePathKey(file.path), file])).values()];
     const local = matchSubtitleCandidates(ctx.video, ctx.work.videos || [], subtitles)
       .map((item) => {
@@ -130,16 +132,16 @@ export function createSubtitleService({ cacheDir, roots, resolveWork, resolveVid
         const track = { ...item, ...file, id: `local:${Buffer.from(String(file.id)).toString("base64url")}`, source: "local", language: item.language || "und" };
         if (file.sidecarLanguage && (track.language !== file.sidecarLanguage || track.match === "manual")) {
           track.language = file.sidecarLanguage;
-          track.match = "language";
-          track.label = `${languageNames.of(track.language)} · 匹配文件名`;
+          track.match = file.fromSource ? "source" : "language";
+          track.label = `${languageNames.of(track.language)} · ${file.fromSource ? "原片字幕" : "匹配文件名"}`;
         }
         return track;
       });
     const localPaths = new Set(local.map(file => subtitlePathKey(file.path)));
     const cached = (await savedTracks(ctx, signal)).filter(track => !track.sidecarName || !localPaths.has(subtitlePathKey(path.join(path.dirname(ctx.video.path), track.sidecarName))));
     const tracks = [...local, ...cached];
-    const preferred = tracks.filter((track) => /^zh(?:-|$)/i.test(track.language) && track.match !== "manual");
-    return tracks.map((track) => ({ ...track, autoSelect: preferred.length === 1 && preferred[0] === track }));
+    const preferred = preferredChineseSubtitle(tracks);
+    return tracks.map((track) => ({ ...track, autoSelect: preferred === track }));
   }
 
   function publicTrack(track, ctx) {
@@ -168,11 +170,11 @@ export function createSubtitleService({ cacheDir, roots, resolveWork, resolveVid
     return { ...result, track, ...(sidecar ? { sidecarName: sidecar.name, savedBesideVideo: true } : {}) };
   }
 
-  function list(workId, videoId, { signal } = {}) { return run((abort) => listValue(context(workId, videoId), abort), signal); }
+  function list(workId, videoId, { signal } = {}) { return run(async (abort) => listValue(await context(workId, videoId, abort), abort), signal); }
 
   function content(workId, videoId, trackId, { signal, offsetSeconds = 0, download = false } = {}) {
     return run(async (abort) => {
-      const ctx = context(workId, videoId);
+      const ctx = await context(workId, videoId, abort);
       let track = (await tracksFor(ctx, abort)).find((item) => item.id === trackId);
       // A newly published sidecar can become visible between two SMB reads.
       // Keep previously returned cache URLs usable after the list deduplicates it.
@@ -201,10 +203,10 @@ export function createSubtitleService({ cacheDir, roots, resolveWork, resolveVid
   }
 
   function search(workId, videoId, query, { signal } = {}) {
-    return run((abort) => { const ctx = context(workId, videoId); return provider.search(queryFor(ctx, query), { signal: abort }); }, signal);
+    return run(async (abort) => { const ctx = await context(workId, videoId, abort); return provider.search(queryFor(ctx, query), { signal: abort }); }, signal);
   }
   function files(workId, videoId, resultId, { signal } = {}) {
-    return run((abort) => { context(workId, videoId); return provider.files(resultId, { signal: abort }); }, signal);
+    return run(async (abort) => { await context(workId, videoId, abort); return provider.files(resultId, { signal: abort }); }, signal);
   }
 
   async function save(ctx, bytes, { name, source, language = "und", sourceUrl = "", sidecar = null }, signal) {
@@ -265,9 +267,9 @@ export function createSubtitleService({ cacheDir, roots, resolveWork, resolveVid
   }
 
   function upload(workId, body, { signal } = {}) {
-    return run((abort) => {
+    return run(async (abort) => {
       if (!body || typeof body !== "object" || Array.isArray(body)) throw failure("字幕请求格式无效");
-      const ctx = context(workId, body.videoId);
+      const ctx = await context(workId, body.videoId, abort);
       let bytes;
       if (typeof body.contentBase64 === "string") {
         if (body.contentBase64.length > Math.ceil(MAX_BYTES / 3) * 4 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(body.contentBase64)) throw failure("字幕文件编码无效或过大");
@@ -281,7 +283,7 @@ export function createSubtitleService({ cacheDir, roots, resolveWork, resolveVid
   function download(workId, body, { signal } = {}) {
     return run(async (abort) => {
       if (!body || typeof body !== "object" || Array.isArray(body)) throw failure("字幕请求格式无效");
-      const ctx = context(workId, body.videoId);
+      const ctx = await context(workId, body.videoId, abort);
       const file = await provider.download(body.resultId, body.fileId, { signal: abort });
       const bytes = Buffer.from(file.bytes), language = file.languageCode || file.language || "und";
       convertSubtitle(bytes, { name: file.name });

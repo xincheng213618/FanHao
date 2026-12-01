@@ -40,6 +40,7 @@ AD_INDICATORS = [
 ]
 INTAKE_AD_INDICATORS = [word for word in AD_INDICATORS if word not in {"直播", "1024", "2048"}] + [
     "信誉保证服务全球", "社區最新情報", "社区最新情报", "xuu62.com", "美女直播", "妹妹直播",
+    "三上悠亚想要跟你决胜负.mp4",
 ]
 INTAKE_PROMO_INDICATORS = [
     "22hy.cc", "gm85.cc", "369hg.cc", "uuf39.com", "uus75.com", "注册免费送", "註冊免費送",

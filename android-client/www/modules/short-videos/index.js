@@ -1,11 +1,11 @@
-import { createShortVideoApi } from "./api.js?v=assets-840c3df8b9e4";
-import { createShortVideoListController } from "./list/controller.js?v=assets-840c3df8b9e4";
-import { createShortVideoListView } from "./list/view.js?v=assets-840c3df8b9e4";
-import { createShortVideoNativeFeed } from "./player/native-feed.js?v=assets-840c3df8b9e4";
-import { createShortVideoSearch } from "./search.js?v=assets-840c3df8b9e4";
-import { DEFAULT_SORT, DEFAULT_SOURCE } from "./shared.js?v=assets-840c3df8b9e4";
-import { createShortVideoIcons } from "./ui/icons.js?v=assets-840c3df8b9e4";
-import { createShortVideoInteractions } from "./ui/interactions.js?v=assets-840c3df8b9e4";
+import { createShortVideoApi } from "./api.js?v=assets-7b1ec4efd8a5";
+import { createShortVideoListController } from "./list/controller.js?v=assets-7b1ec4efd8a5";
+import { createShortVideoListView } from "./list/view.js?v=assets-7b1ec4efd8a5";
+import { createShortVideoNativeFeed } from "./player/native-feed.js?v=assets-7b1ec4efd8a5";
+import { createShortVideoSearch } from "./search.js?v=assets-7b1ec4efd8a5";
+import { DEFAULT_SORT, DEFAULT_SOURCE } from "./shared.js?v=assets-7b1ec4efd8a5";
+import { createShortVideoIcons } from "./ui/icons.js?v=assets-7b1ec4efd8a5";
+import { createShortVideoInteractions } from "./ui/interactions.js?v=assets-7b1ec4efd8a5";
 
 export function createShortVideoViews(deps) {
   const { els, getActiveUrl, setActiveBottom } = deps;
@@ -46,7 +46,6 @@ export function createShortVideoViews(deps) {
     els.viewTitle.textContent = "短视频";
     els.viewMeta.textContent = "";
     els.viewContent.className = "content-list short-video-mobile-content";
-    if (!preserveShell || !scopeChanged) context.renderListShell();
     await context.loadList(renderGuard, { preserveShell: preserveShell && scopeChanged });
   }
 
@@ -65,8 +64,8 @@ export function createShortVideoViews(deps) {
     els.viewTitle.textContent = "搜索";
     els.viewMeta.textContent = "";
     els.viewContent.className = "content-list short-video-mobile-content short-video-search-page-content";
-    context.renderListShell();
     if (listState.query) await context.loadList(renderGuard);
+    else context.renderListShell();
   }
 
   function deactivateTransientUi() {

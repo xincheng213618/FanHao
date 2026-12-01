@@ -20,6 +20,63 @@ function equal(actual, expectedValue, message, fallback = false) {
 }
 function fault(target, reader, phase, extra = {}) { target.state.failure = { reader, phase, ...extra }; }
 function matches(target, query) { const matcher = target.text.createMatcher(query); return target.works.map(work => matcher(work)); }
+function verifyLocalWorkCatalogSeeks() {
+  function open(nativeWorkRows, { shadowed = false, selective = false, analyzed = false } = {}) {
+    const owner = expected({ count: 512, localCount: 4, nativeWorkRows });
+    owner.state.db.exec(`
+      CREATE INDEX work_status_code ON works(status, code_search, id);
+      CREATE INDEX local_work_id ON local_works(work_id);
+      INSERT INTO local_works SELECT 200,work_id,source_info_id,source_name,source_info_path,source_size,source_mtime
+      FROM local_works WHERE work_id=1;
+      UPDATE works SET raw_text='synthetic search marker',release_date='2026-02-02' WHERE id IN (1, 3, 8);
+      UPDATE works SET status='pending',raw_text='synthetic search marker' WHERE id=4;
+      ${selective ? "UPDATE works SET status='pending' WHERE id>4;" : ""}
+      ${analyzed ? "ANALYZE;" : ""}
+      ${shadowed ? "CREATE TEMP TABLE local_works AS SELECT * FROM main.local_works;" : ""}
+    `);
+    return owner;
+  }
+  for (const scenario of [{}, { analyzed: true }, { shadowed: true }, { selective: true }]) {
+    const original = open(false, scenario);
+    const owner = open(true, scenario);
+    const db = owner.state.db;
+    const before = db.prepare;
+    const nativeReads = [];
+    db.prepare = function (sql, ...args) {
+      const statement = before.call(this, sql, ...args);
+      if (/^EXPLAIN/u.test(sql) || !/FROM works(?: w)?(?: NOT INDEXED)?\s+WHERE (?:w\.)?status = 'ok'/u.test(sql)
+        || !sql.includes("FROM local_works lw")) return statement;
+      return new Proxy(statement, { get(target, key) {
+        if (key === "all") return (...parameters) => {
+          assert.equal(db.isTransaction, true, "schema proof and rows use one snapshot");
+          nativeReads.push(sql.includes(".id IN (SELECT lw.work_id"));
+          return target.all(...parameters);
+        };
+        return Reflect.get(target, key, target);
+      } });
+    };
+    try {
+      equal(owner.info.row("1"), original.info.row("1"), "summary metadata keeps the same local work row");
+      assert.equal(owner.info.row("8"), null, "remote-only rows stay outside the local index");
+      assert.equal(owner.info.row("4"), null, "inactive local rows stay outside the local index");
+      const seen = [];
+      for (const offset of [0, 1, 2]) {
+        const list = new URL(`http://fixture.test/api/works?sort=releaseDesc&limit=1&offset=${offset}`);
+        equal(owner.query.listPayload(list), original.query.listPayload(list), "browse order and facets remain identical");
+        const search = searchUrl("synthetic search marker", "all", "releaseDesc", 1, offset);
+        const page = owner.query.searchPayload(search);
+        equal(page, original.query.searchPayload(search), "work text search preserves full response, order and pagination");
+        seen.push(...page.works.map(row => row.id));
+      }
+      assert.deepEqual(seen.toSorted(), ["1", "3"], "duplicate file links emit each active local match once");
+      const usesSeeks = !scenario.shadowed && !scenario.selective;
+      assert.deepEqual(nativeReads, Array(3).fill(usesSeeks), "each primary metadata read uses only the verified rowid plan");
+      assert.equal(db.isTransaction, false);
+    } finally {
+      delete db.prepare;
+    }
+  }
+}
 function verifySearchSourceCategories() {
   const target = expected();
   target.works[1].personName = "Anime";
@@ -282,6 +339,7 @@ function verifyConsumerNegativeControl() {
   assert.fail("consumer-only negative control must expose an upper cache recovery DTO failure");
 }
 try {
+  if (!legacy && !legacyConsumersOnly) verifyLocalWorkCatalogSeeks();
   if (legacyConsumersOnly) {
     verifyConsumerNegativeControl();
   } else {

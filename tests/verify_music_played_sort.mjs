@@ -112,6 +112,7 @@ async function verifyFixture() {
     assert(plan.some((detail) => detail.includes("idx_music_track_state_played")), "recent pages must start from the playback-time index");
     assert(plan.some((detail) => detail.includes("SEARCH t")), "recent pages must look up catalogue rows by ID");
     console.log(JSON.stringify({ ok: true, cases: cases.length, tracks: 30000, baselineMs: baseline.ms, optimizedMs: optimized.ms, plan }));
+    verifySparseFirstPage(db, store);
   } finally {
     await store?.stop();
     db.close();
@@ -123,6 +124,108 @@ async function verifyFixture() {
       if (fs.existsSync(file)) fs.unlinkSync(file);
     }
     fs.rmdirSync(root);
+  }
+}
+
+function verifySparseFirstPage(writer, store) {
+  writer.exec(`
+    DELETE FROM music_track_state;
+    UPDATE music_tracks SET
+      album_title = CASE WHEN id = 'track-00002' THEN 'album 000' ELSE 'Album 000' END,
+      track_no = 1, title = CASE WHEN id = 'track-00002' THEN 'tie' ELSE 'Tie' END,
+      duration_ms = CASE WHEN id = 'track-00001' THEN 100 ELSE 300 END
+    WHERE id IN ('track-00001', 'track-00002', 'track-00003', 'track-00004');
+  `);
+  writer.prepare("UPDATE music_tracks SET rowid = ? WHERE id = 'track-00003'").run(9223372036854774000n);
+  const params = new URLSearchParams("sort=played&limit=80");
+  const filter = catalogFilter(params);
+  const limit = Number(params.get("limit"));
+  const originalPrepare = DatabaseSync.prototype.prepare;
+  let work;
+  let afterRank;
+  DatabaseSync.prototype.prepare = function(sql) {
+    const isFullPage = !sql.startsWith("EXPLAIN") && sql.includes("ORDER BY s.last_played_at IS NULL");
+    const legacy = this === writer && isFullPage;
+    const fullRead = this !== writer && isFullPage;
+    const tail = !sql.startsWith("EXPLAIN") && sql.includes("SELECT t._rowid_ FROM music_tracks t INDEXED BY idx_music_tracks_album_sort");
+    const boundary = sql.startsWith("WITH needed AS MATERIALIZED");
+    if (work && (legacy || tail)) {
+      this.function("fixture_played_visit", (_trackId) => { work[legacy ? "legacyVisits" : "tailVisits"]++; return 1; });
+      sql = sql.replace("t.status = 'ok'", "t.status = 'ok' AND fixture_played_visit(t.id)");
+    }
+    if (work && boundary) {
+      this.function("fixture_album_boundary_visit", (_albumTitle) => { work.boundaryVisits++; return 1; });
+      sql = sql.replaceAll("t.status = 'ok'", "t.status = 'ok' AND fixture_album_boundary_visit(t.album_title)");
+    }
+    const statement = originalPrepare.call(this, sql);
+    const stateRank = this !== writer && !sql.startsWith("EXPLAIN") && sql.includes("SELECT t._rowid_ FROM music_track_state s");
+    if (!stateRank && !fullRead) return statement;
+    return new Proxy(statement, {
+      get(target, key) {
+        const value = target[key];
+        if (typeof value !== "function") return value;
+        return (...args) => {
+          const result = value.apply(target, args);
+          if (key === "all") {
+            if (work && fullRead) work.fullReads++;
+            if (stateRank && afterRank) { const write = afterRank; afterRank = null; write(); }
+          }
+          return result;
+        };
+      }
+    });
+  };
+  const measuredPage = () => {
+    work = { legacyVisits: 0, tailVisits: 0, boundaryVisits: 0, fullReads: 0 };
+    try {
+      const expected = legacyRows(writer, filter, limit, 0).map(publicTrack);
+      const actual = store.listTracks({ searchParams: params });
+      assert.deepEqual(actual.tracks, expected, "the unfiltered first page preserves legacy rows and ties");
+      return { tracks: actual.tracks, ...work };
+    } finally { work = null; }
+  };
+  const visits = [];
+  try {
+    const empty = measuredPage();
+    assert(empty.tracks.some(track => track.id === "track-00003"), "64-bit track rowids must hydrate without rounding");
+    assert.equal(empty.fullReads, 0);
+    visits.push([empty.legacyVisits, empty.tailVisits]);
+    writer.exec(`INSERT INTO music_track_state (track_id, last_played_at, updated_at)
+      VALUES ('track-00001','2026-10-01','2026'), ('track-00002','2026-10-01','2026'),
+        ('track-00004','','2026'), ('track-00005',NULL,'2026'), ('missing','2099','2026')`);
+    const sparse = measuredPage();
+    assert.deepEqual(sparse.tracks.slice(0, 3).map(track => track.id), ["track-00002", "track-00001", "track-00004"],
+      "played ties follow the legacy index and an empty timestamp still belongs to the played prefix");
+    visits.push([sparse.legacyVisits, sparse.tailVisits]);
+    assert.equal(sparse.fullReads, 0);
+    assert(visits.every(([before, after]) => before > 20000 && after > 0 && after < 300), "normal album prefixes must bound the first-page candidate reads");
+    assert([empty, sparse].every(page => page.boundaryVisits > 0 && page.boundaryVisits <= 593));
+
+    afterRank = () => writer.prepare("UPDATE music_track_state SET last_played_at='2099-01-01' WHERE track_id='track-00005'").run();
+    const earlier = store.listTracks({ searchParams: params });
+    assert.equal(afterRank, null, "the external commit crosses the two rank reads in the actual store");
+    assert.deepEqual(earlier.tracks, sparse.tracks, "the two halves of the page and hydration share one snapshot");
+    assert.equal(measuredPage().tracks[0].id, "track-00005", "a later request sees the new play timestamp");
+
+    const giantAlbums = [];
+    for (const album of [
+      "CASE WHEN id = 'track-00001' THEN 'AAA' WHEN track_no % 2 = 0 THEN 'Huge Album' ELSE 'huge album' END",
+      "NULL"
+    ]) {
+      writer.exec(`UPDATE music_tracks SET album_title = ${album}`);
+      const page = measuredPage();
+      assert.equal(page.fullReads, 1, "an incomplete album group at the bound uses the original scan");
+      assert.equal(page.tailVisits, 0, "the expensive album-index scan must never start");
+      assert(page.boundaryVisits > 0 && page.boundaryVisits <= 593, "the covering boundary comparison is bounded");
+      giantAlbums.push(page.boundaryVisits);
+    }
+    writer.exec("DROP INDEX idx_music_tracks_duration_sort");
+    assert.equal(measuredPage().tailVisits, 0, "an alternate legacy traversal keeps the full query");
+    console.log(JSON.stringify({ check: "sparse-played-first-page", tracks: 30000, nativeVisits: visits,
+      coveringBoundaryVisits: [empty.boundaryVisits, sparse.boundaryVisits], giantAlbumBoundaryVisits: giantAlbums }));
+  } finally {
+    afterRank = work = null;
+    DatabaseSync.prototype.prepare = originalPrepare;
   }
 }
 

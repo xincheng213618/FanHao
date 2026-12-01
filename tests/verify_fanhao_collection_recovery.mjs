@@ -17,10 +17,33 @@ export async function runCollectionRecovery({ casePattern = "", sourceOverrides 
   assert(executablePath, "private Chromium required");
   let runtime, checks = 0;
   const faults = [], held = new Set();
+  const defaultFolder = { id: "default", name: "默认", count: 3 };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture"), current = runtime;
     try {
       if (url.pathname === "/api/library") { await current.libraryWait; json(res, { people: [{ id: "recovery-person", name: "Synthetic recovery person", workCount: 3 }], works: [], totals: {}, user: {}, access: { mode: "local" } }); return; }
+      if (url.pathname === "/api/favorite-folders" && req.method === "POST") {
+        const mutation = current.folderMutation;
+        assert(mutation);
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const { name } = JSON.parse(body);
+        assert.equal(name, "迟到的新收藏夹");
+        mutation.arrived();
+        await mutation.wait;
+        if (mutation.error) { json(res, { error: mutation.error }, 503); return; }
+        const folder = { id: "created-fixture-folder", name, count: 0 };
+        current.folders = [defaultFolder, folder];
+        json(res, { ok: true, folder, folders: current.folders, user: {} }); return;
+      }
+      if (url.pathname === "/api/favorite-folders/created-fixture-folder" && req.method === "DELETE") {
+        const mutation = current.folderMutation;
+        assert(mutation);
+        mutation.arrived();
+        await mutation.wait;
+        current.folders = [defaultFolder];
+        json(res, { ok: true, deletedFolderId: "created-fixture-folder", defaultFolder, folders: current.folders, user: {} }); return;
+      }
       const view = views.find(view => view.path === url.pathname);
       if (view) {
         current.reads.push({ view: view.id, query: Object.fromEntries(url.searchParams) });
@@ -29,7 +52,7 @@ export async function runCollectionRecovery({ casePattern = "", sourceOverrides 
         plan?.arrived?.(); if (plan?.wait) await plan.wait;
         if (plan?.error) { json(res, { error: plan.error }, 503); return; }
         json(res, { works: [0, 1, 2].map(index => ({ id: `${view.id}-${index}`, title: `${view.id} Synthetic ${index}`, videoCount: 1, playableCount: 1, vr: true, favorite: view.id === "favorites" })), total: 3, count: 3,
-          folders: [{ id: "default", name: "默认", count: 3 }], selectedFolderId: url.searchParams.get("folder") || "all" }); return;
+          folders: current.folders || [defaultFolder], selectedFolderId: url.searchParams.get("folder") || "all", query: url.searchParams.get("q") || "" }); return;
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
@@ -45,6 +68,94 @@ export async function runCollectionRecovery({ casePattern = "", sourceOverrides 
   const browser = await chromium.launch({ executablePath, headless: true });
   const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
   try {
+    for (const failed of [false, true]) await run(`favorites folder creation ${failed ? "failure" : "receipt"} preserves a newer query recovery`, async () => {
+      const folderMutation = gate();
+      const page = await open(views[0], [{}]);
+      const alerts = [];
+      runtime.folderMutation = folderMutation;
+      if (failed) folderMutation.error = "Synthetic old create failure";
+      page.on("dialog", async dialog => {
+        if (dialog.type() === "prompt") await dialog.accept("迟到的新收藏夹");
+        else { alerts.push(dialog.message()); await dialog.dismiss(); }
+      });
+      try {
+        await page.locator("#workGrid .work-card").first().waitFor();
+        await page.getByRole("button", { name: "新建", exact: true }).click();
+        await folderMutation.requested;
+        const queryError = "Synthetic newer favorite search failure";
+        runtime.plans.favorites = [{ error: queryError }];
+        const search = page.getByRole("searchbox", { name: "收藏内查找" });
+        await search.fill("要保留的查询");
+        await search.press("Enter");
+        await errorVisible(page, queryError);
+        const before = await surface(page);
+        const readCount = runtime.reads.length;
+        runtime.plans.favorites = [{}];
+        const response = page.waitForResponse(response => new URL(response.url()).pathname === "/api/favorite-folders" && response.request().method() === "POST");
+        folderMutation.release();
+        await (await response).finished();
+        await page.waitForFunction(() => document.querySelector('[data-folder-mutation="create"]')?.disabled === false);
+        await frames(page);
+        assert.equal(runtime.reads.length, readCount, "a folder creation receipt must not retry a newer failed search");
+        assert.deepEqual(alerts, [], "a folder creation failure must not open a blocking alert over a newer search");
+        assert.deepEqual(await surface(page), before, "the newer search recovery must retain its route and focus");
+        await page.locator(".collection-retry-button").click();
+        await page.locator("#workGrid .work-card").first().waitFor();
+        assert.equal(await page.locator('[data-favorite-folder="created-fixture-folder"]').count(), failed ? 0 : 1);
+        assert.equal(new URL(page.url()).searchParams.get("q"), "要保留的查询");
+        if (failed) {
+          const currentMutation = gate();
+          runtime.folderMutation = currentMutation;
+          currentMutation.error = "Synthetic current create failure";
+          currentMutation.release();
+          await page.getByRole("button", { name: "新建", exact: true }).click();
+          await currentMutation.requested;
+          await page.waitForFunction(() => document.querySelector('[data-folder-mutation="create"]')?.disabled === false);
+          assert.deepEqual(alerts, [currentMutation.error], "a folder creation failure in its own scope still shows feedback");
+        }
+      } finally { folderMutation.release(); await page.close(); }
+    });
+    await run("favorites folder deletion redirects a newer failed query of the deleted folder", async () => {
+      const creation = gate(), deletion = gate();
+      const page = await open(views[0], [{}]);
+      page.on("dialog", async dialog => {
+        if (dialog.type() === "prompt") await dialog.accept("迟到的新收藏夹");
+        else await dialog.accept();
+      });
+      try {
+        await page.locator("#workGrid .work-card").first().waitFor();
+        const search = page.getByRole("searchbox", { name: "收藏内查找" });
+        const priorError = "Synthetic error already visible before folder creation";
+        runtime.plans.favorites = [{ error: priorError }];
+        await search.fill("新建收藏夹时的查询");
+        await search.press("Enter");
+        await errorVisible(page, priorError);
+        runtime.plans.favorites = [{}];
+        runtime.folderMutation = creation;
+        creation.release();
+        await page.getByRole("button", { name: "新建", exact: true }).click();
+        const createdFolder = page.locator('[data-favorite-folder="created-fixture-folder"]');
+        await createdFolder.click();
+        const deleteFolder = page.locator('[data-folder-mutation="delete"]');
+        await deleteFolder.waitFor();
+        runtime.folderMutation = deletion;
+        await deleteFolder.click();
+        await deletion.requested;
+
+        const queryError = "Synthetic deleted-folder query failure";
+        runtime.plans.favorites = [{ error: queryError }];
+        await search.fill("应保留的删除后查询");
+        await search.press("Enter");
+        await errorVisible(page, queryError);
+        runtime.plans.favorites = [{}];
+        deletion.release();
+        await page.waitForURL(url => url.searchParams.get("folder") === "default");
+        await page.locator("#workGrid .work-card").first().waitFor();
+        assert.equal(new URL(page.url()).searchParams.get("q"), "应保留的删除后查询");
+        assert.equal(runtime.reads.at(-1).query.folder, "default");
+        assert.equal(await createdFolder.count(), 0);
+      } finally { creation.release(); deletion.release(); await page.close(); }
+    });
     for (const view of views) {
       for (const failed of [false, true]) {
         await run(`${view.id} startup consumes the settled ${failed ? "failed" : "successful"} first read once`, async () => {
@@ -173,6 +284,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!negativeOnly) await runCollectionRecovery({ casePattern: caseOption?.slice(7) || "" });
   if (!caseOption) {
     for (const negative of [
+      { name: "folder receipt preserves recovery", path: "/modules/fanhao/features/collections/collection-page.js", file: "modules/fanhao/features/collections/collection-page.js",
+        marker: "if (deletedSelectedFolder || unchangedRead || loadedShapes.collection === shape || pendingRead?.favoriteShape === shape) await loadFavorites();", replacement: "await loadFavorites();",
+        pattern: "favorites folder creation receipt", failure: /a folder creation receipt must not retry a newer failed search/ },
+      { name: "folder failure feedback ownership", path: "/modules/fanhao/features/collections/collection-page.js", file: "modules/fanhao/features/collections/collection-page.js",
+        marker: 'if (ownsFavoriteBatch(origin) && error?.code !== "ACCOUNT_CHANGED") window.alert', replacement: 'if (error?.code !== "ACCOUNT_CHANGED") window.alert',
+        pattern: "favorites folder creation failure", failure: /a folder creation failure must not open a blocking alert over a newer search/ },
       { name: "boot read failure reuse", path: "/app.js", file: "app.js", marker: "collectionPage.prefetch(initialRoute.view, { retainFailureForActivation: true });", replacement: "collectionPage.prefetch(initialRoute.view);", pattern: "favorites startup consumes the settled failed", failure: /activation must consume the settled boot result without a duplicate collection read/ },
       { name: "collection recovery action", path: "/app.js", file: "app.js", marker: "renderReadError: renderCollectionReadError,", replacement: "", pattern: "favorites recovery keeps", failure: /a failed collection read must provide a reachable retry action/ },
       { name: "same-retry focus ownership", path: "/modules/fanhao/features/collections/collection-page.js", file: "modules/fanhao/features/collections/collection-page.js", marker: "owner.revision = readRevision;", replacement: "", pattern: "favorites recovery keeps", failure: /repeated failure must return keyboard focus to the replacement retry/ },

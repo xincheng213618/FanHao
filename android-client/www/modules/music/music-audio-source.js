@@ -75,6 +75,7 @@ export function createMusicAudioSourceStore(options = {}) {
       const previous = sources.get(target);
       target.src = source.objectUrl;
       sources.set(target, source.objectUrl);
+      loadOptions.onAttach?.(source.objectUrl);
       target.load();
       if (previous && previous !== source.objectUrl) releaseMusicAudioSource(previous, { revokeObjectURL });
       return true;

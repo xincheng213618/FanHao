@@ -1,6 +1,6 @@
 import { formatNumber } from "../../../../js/format.js";
-import { imageUrlForWork } from "../../../../js/image.js?v=assets-840c3df8b9e4";
-import { getWorkSource } from "../../../../js/work-source.js?v=assets-840c3df8b9e4";
+import { imageUrlForWork } from "../../../../js/image.js?v=assets-7b1ec4efd8a5";
+import { getWorkSource } from "../../../../js/work-source.js?v=assets-7b1ec4efd8a5";
 import {
   compactWorkCardTitle,
   compactWorkCode,
@@ -14,8 +14,8 @@ import {
   workGridMeta,
   workGridPerson,
   workGridRankBadge
-} from "./card-presentation.js?v=assets-840c3df8b9e4";
-import { createWorkCoverLoader } from "./cover-loader.js?v=assets-840c3df8b9e4";
+} from "./card-presentation.js?v=assets-7b1ec4efd8a5";
+import { createWorkCoverLoader } from "./cover-loader.js?v=assets-7b1ec4efd8a5";
 
 const compactRatingCount = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 

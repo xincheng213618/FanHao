@@ -37,7 +37,7 @@ if (!global.gc) {
 async function verifyMissingPrefixCache() {
   const source = readFileSync(new URL("../src/modules/fanhao/server/works/missing-code-search-service.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
   const changes = [
-    ['import { createWeightedCacheBudget } ' + 'from ' + '"./work-cache-budget.js";\nimport { parseInfoMetadata } ' + 'from ' + '"../../../../../lib/info-metadata.js";\n\nconst MISSING_PREFIX_CACHE_LIMIT = 128;\nconst MISSING_PREFIX_WORK_BUDGET = 50_000;\nconst MISSING_PREFIX_MAX_KEY_LENGTH = 128;\n\nexport function', 'import { parseInfoMetadata } ' + 'from ' + '"../../../../../lib/info-metadata.js";\n\nexport function'],
+    ['const MISSING_PREFIX_CACHE_LIMIT = 128;\nconst MISSING_PREFIX_WORK_BUDGET = 50_000;\nconst MISSING_PREFIX_MAX_KEY_LENGTH = 128;\nconst MISSING_PREFIX_SORT_LIMIT', 'const MISSING_PREFIX_SORT_LIMIT'],
     ['  // These buckets own missing-work DTOs, rather than references to the local\n  // library. Limit both their record count and request-derived metadata.\n  const prefixBudget = createWeightedCacheBudget(MISSING_PREFIX_WORK_BUDGET, MISSING_PREFIX_CACHE_LIMIT);\n  let coverWorkIdsCache', '  let coverWorkIdsCache'],
     ['    if (missingWorkIndexCache.stamp !== stamp) {\n      prefixBudget.clear();', '    if (missingWorkIndexCache.stamp !== stamp) {'],
     ['for (let length = Math.min(prefix.length, MISSING_PREFIX_MAX_KEY_LENGTH);', 'for (let length = prefix.length;'],
@@ -69,10 +69,10 @@ async function verifyMissingPrefixCache() {
     assert.equal(text.split(slot).length, 2);
     // Private test-only read access; no production API or mock database.
     let capturedBudget;
-    const create = new Function("createWeightedCacheBudget", "parseInfoMetadata", text.replace(/^import .*;\n/gmu, "")
+    const create = new Function("DatabaseSync", "createWeightedCacheBudget", "parseInfoMetadata", text.replace(/^import .*;\n/gmu, "")
       .replace("export function createMissingCodeSearchService", "function createMissingCodeSearchService")
       .replace(slot, "  return { hydrate, prewarm, search, cacheState: () => missingWorkIndexCache };")
-      + "\nreturn createMissingCodeSearchService;")((...args) => {
+      + "\nreturn createMissingCodeSearchService;")(DatabaseSync, (...args) => {
         capturedBudget = createWeightedCacheBudget(...args); return capturedBudget;
       }, parseInfoMetadata);
     return dependencies => {

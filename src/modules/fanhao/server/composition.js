@@ -5,6 +5,7 @@ export function createFanhaoDependencies(deps) {
   return {
     workflows: deps.workflows,
     subtitles: deps.subtitles,
+    localLtx: deps.localLtx,
     duplicates: deps.duplicates,
     diskUsage: deps.diskUsage,
     catalog: { ...pick(deps, ["codePrefixService", "notFound", "rankingService", "readJsonBody", "sendJson", "studioService"]), ltx: deps.ltxCatalog },
@@ -101,6 +102,7 @@ export function createFanhaoDependencies(deps) {
       "publicPerson",
       "publicWork",
       "publicWorkAvailability",
+      "publicWorkPeopleCountRecord",
       "rankingMissingSearchWorks",
       "readJsonBody",
       "requireLocalAdmin",

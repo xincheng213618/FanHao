@@ -67,13 +67,21 @@ try {
   const beforeForged = log.length;
   await assert.rejects(provider.download(id, "https://127.0.0.1/secret.srt"), failure("FILE", false));
   await assert.rejects(provider.downloadDirect("https://127.0.0.1/subs/1/ABC-001-zh-CN.srt"), failure("INVALID_URL", false));
-  await assert.rejects(provider.downloadDirect(origin + "/subs/1/ABC-001-en.srt"), failure("FILE", false));
+  await assert.rejects(provider.downloadDirect(origin + "/subs/1/ABC-001-en.exe"), failure("INVALID_URL", false));
   assert.equal(log.length, beforeForged);
   const direct = await provider.downloadDirect("https://subtitlecat.com/subs/123/ABC-001-zh-TW.srt");
   assert.equal(log.length, beforeForged + 1, "one click uses only the file request");
   assert.equal(direct.sourceUrl, origin + "/subs/123/ABC-001-zh-TW.srt");
   assert.equal(direct.language, "zh-TW");
   assert.deepEqual(direct.bytes, subtitle);
+  const styledProvider = make(standardFetch([], (url) => url.endsWith(".html")
+    ? html(detailHtml.replace("ABC-001-en.srt", "ABC-001-en.ass")) : null));
+  const styled = await styledProvider.downloadDirect(origin + "/subs/1/ABC-001-en.ass");
+  assert.equal(styled.language, "en");
+  assert.equal(styled.name, "ABC-001-en.ass");
+  const styledChoice = (await styledProvider.files(id)).files.find((file) => file.language === "en");
+  assert.equal(styledChoice.format, "ass");
+  assert.equal((await styledProvider.download(id, styledChoice.id)).name, styledChoice.name);
   const redirected = make(standardFetch([], (url) => url.includes("ABC-001") ? new Response(null, {
     status: 302, headers: { Location: "/subs/124/ABC-002-zh-CN.srt" }
   }) : null));

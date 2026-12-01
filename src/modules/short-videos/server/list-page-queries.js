@@ -1,12 +1,14 @@
 import {
   actualVideoQualityWhere,
   escapeLike,
+  isShortVideoTrigramLiteral,
   shortVideoFtsMatchQuery,
   shortVideoMediaWhere
 } from "./query-contract.js";
 import { hasCanonicalShortVideoCatalogViews, hasCanonicalShortVideoSearchIndex } from "./schema.js";
 
 const RELATED_TAG_CANDIDATE_LIMIT = 1024;
+const SHORT_QUERY_PREFIX_ROWS = 128;
 const LIKED_FEED_INDEX = "idx_short_videos_liked_sort_all";
 
 export function indexedAuthorVideoScope(authorValue) {
@@ -46,7 +48,7 @@ export function shortQueryVideoPageEligible(filter, sort) {
 
 export function indexedRelatedCandidates(database, { currentTags, authorSecUid, id, candidateLimit, candidateColumns, affinity, affinityArgs }) {
   if (!authorSecUid || !currentTags.length) return null;
-  const phrases = currentTags.map(tag => /^[A-Za-z0-9\p{Script=Han}]+$/u.test(tag) ? shortVideoFtsMatchQuery(tag) : "");
+  const phrases = currentTags.map(tag => isShortVideoTrigramLiteral(tag) ? shortVideoFtsMatchQuery(tag) : "");
   if (phrases.some(phrase => !phrase)) return null;
   try {
     const schemaVersion = database.prepare("PRAGMA main.schema_version");
@@ -82,6 +84,74 @@ export function indexedRelatedCandidates(database, { currentTags, authorSecUid, 
     // Another connection may change the index or triggers after the proof.
     if (schemaVersion.get()?.schema_version !== verifiedVersion) return null;
     return rows[0].id === null ? [] : rows;
+  } catch {
+    return null;
+  }
+}
+
+function hasCanonicalRelatedEngagementSchema(database) {
+  const rows = database.prepare(`SELECT name, sql FROM main.sqlite_schema
+    WHERE name IN ('short_videos', 'short_video_stats', 'idx_short_videos_published', 'idx_short_video_stats_engagement')
+      AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema
+        WHERE name COLLATE NOCASE IN ('short_videos', 'short_video_stats'))`).all();
+  const definitions = new Map(rows.map(({ name, sql }) => [name, sql?.replace(/\s+/gu, " ").trim()]));
+  const videos = definitions.get("short_videos") || "";
+  const stats = definitions.get("short_video_stats") || "";
+  return /^CREATE TABLE short_videos \( id TEXT PRIMARY KEY,/u.test(videos)
+    && videos.includes(" published_at TEXT NOT NULL DEFAULT '',")
+    && videos.includes(" visibility TEXT NOT NULL DEFAULT 'local_only',")
+    && /^CREATE TABLE short_video_stats \( video_id TEXT PRIMARY KEY, digg_count INTEGER NOT NULL DEFAULT 0, comment_count INTEGER NOT NULL DEFAULT 0,/u.test(stats)
+    && definitions.get("idx_short_videos_published") === "CREATE INDEX idx_short_videos_published ON short_videos(published_at)"
+    && definitions.get("idx_short_video_stats_engagement") === "CREATE INDEX idx_short_video_stats_engagement ON short_video_stats(digg_count DESC, comment_count DESC, video_id)";
+}
+
+export function boundedRelatedEngagementCandidates(database, id, limit, candidateColumns) {
+  if (database.isTransaction !== false) return null;
+  try {
+    // An ordinary engagement ranking stops early. Probe only the leading
+    // pair's covering index range before attempting a publication prefix.
+    const largeTopTie = database.prepare(`
+      SELECT 1 FROM short_video_stats INDEXED BY idx_short_video_stats_engagement
+      WHERE (digg_count, comment_count) = (
+        SELECT digg_count, comment_count FROM short_video_stats INDEXED BY idx_short_video_stats_engagement
+        ORDER BY digg_count DESC, comment_count DESC LIMIT 1
+      ) LIMIT 1 OFFSET ?
+    `).get(limit * 4);
+    if (!largeTopTie) return null;
+
+    const sampleLimit = limit * 8;
+    database.exec("BEGIN");
+    try {
+      if (!hasCanonicalRelatedEngagementSchema(database)) return null;
+      // A full page drawn from the global best pair outranks all other
+      // pairs. Exclude the frontier timestamp unless the scan exhausted the
+      // index so that no unseen ID can win a tie within the page.
+      const rows = database.prepare(`
+        WITH best AS MATERIALIZED (
+          SELECT digg_count, comment_count FROM short_video_stats INDEXED BY idx_short_video_stats_engagement
+          ORDER BY digg_count DESC, comment_count DESC LIMIT 1
+        ), recent AS MATERIALIZED (
+          SELECT v.id, v.published_at, v.visibility FROM short_videos v INDEXED BY idx_short_videos_published
+          ORDER BY v.published_at DESC LIMIT ?
+        ), boundary AS MATERIALIZED (
+          SELECT COUNT(*) AS count, MIN(published_at) AS oldest FROM recent
+        ), picked AS MATERIALIZED (
+          SELECT r.id, r.published_at FROM recent r CROSS JOIN boundary CROSS JOIN best
+          CROSS JOIN short_video_stats s ON r.id = s.video_id
+          WHERE r.visibility = 'local_only' AND r.id <> ?
+            AND (boundary.count < ? OR r.published_at > boundary.oldest)
+            AND (s.digg_count, s.comment_count) = (best.digg_count, best.comment_count)
+          ORDER BY r.published_at DESC, r.id DESC LIMIT ?
+        )
+        SELECT ${candidateColumns} FROM picked
+        CROSS JOIN short_videos v ON v.id = picked.id
+        CROSS JOIN short_video_stats s ON v.id = s.video_id
+        ORDER BY picked.published_at DESC, picked.id DESC
+      `).all(sampleLimit, id, sampleLimit, limit);
+      return rows.length === limit ? rows : null;
+    } finally {
+      database.exec("ROLLBACK");
+    }
   } catch {
     return null;
   }
@@ -216,18 +286,21 @@ export function createShortVideoListPageQueries({ listVideoColumns }) {
     const orderBy = sort === "publishedAsc"
       ? "video.published_at ASC, video.liked_at ASC, video.id DESC"
       : "video.published_at DESC, video.liked_at DESC, video.id DESC";
-    const page = database.prepare(`
+    const matches = `
       WITH matched_video_ids AS MATERIALIZED (
         SELECT video_id
         FROM short_video_search
         WHERE ${searchWhere}
-      )
+      )`;
+    const ranked = `
       SELECT video.id, COUNT(*) OVER() AS match_total
       FROM matched_video_ids matched
       JOIN short_videos video ON video.id = matched.video_id
       ORDER BY ${orderBy}
-      LIMIT ? OFFSET ?
-    `).all(...args, limit, offset);
+      LIMIT ? OFFSET ?`;
+    const pageArgs = [...args, limit, offset];
+    const page = readShortQueryPage(database, matches, ranked, orderBy, searchWhere, pageArgs)
+      ?? database.prepare(`${matches}${ranked}`).all(...pageArgs);
     const total = page.length
       ? Number(page[0].match_total || 0)
       : Number(database.prepare(`
@@ -240,6 +313,49 @@ export function createShortVideoListPageQueries({ listVideoColumns }) {
       total,
       rows: ids.length ? orderedCatalogRows(database, ids) : []
     };
+  }
+
+  function readShortQueryPage(database, matches, ranked, orderBy, searchWhere, args) {
+    try { database.exec("SAVEPOINT short_video_short_query_page"); }
+    catch { return null; }
+    let readFailed = false;
+    try {
+      let statement;
+      try {
+        const schema = database.prepare(`SELECT sql FROM main.sqlite_schema
+          WHERE type='table' AND name='short_videos' COLLATE NOCASE
+            AND EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='short_video_search' COLLATE NOCASE
+              AND sql GLOB 'CREATE VIRTUAL TABLE short_video_search USING fts5*')
+            AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN ('short_videos','short_video_search'))`).get();
+        if (!/^CREATE\s+TABLE\s+short_videos\s*\(\s*id\s+TEXT\s+PRIMARY\s+KEY\s*,/iu.test(schema?.sql || "")) return null;
+        const offset = args.at(-1);
+        // For an early hit, keep the original ranking statement. Only the
+        // bounded prefix is examined here, even if it contains no matches.
+        const earlyHit = offset < SHORT_QUERY_PREFIX_ROWS && database.prepare(`
+          WITH short_query_prefix AS MATERIALIZED (
+            SELECT video_id, visibility, title, description, author_name, aweme_id, tags_text
+            FROM short_video_search LIMIT ${SHORT_QUERY_PREFIX_ROWS}
+          )
+          SELECT 1 FROM (SELECT video_id FROM short_query_prefix WHERE ${searchWhere}) matched
+          CROSS JOIN short_videos video ON video.id = matched.video_id
+          LIMIT 1 OFFSET ?`).get(...args.slice(0, -2), offset);
+        // The empty ranked page kept the raw match count, including index rows
+        // without a video. Count the materialized matches in that branch.
+        statement = database.prepare(earlyHit ? `${matches}${ranked}` : `
+          ${matches}, page AS MATERIALIZED (${ranked})
+          SELECT page.id, COALESCE(page.match_total, (SELECT COUNT(*) FROM matched_video_ids)) AS match_total
+          FROM (SELECT 1) LEFT JOIN page ON TRUE
+          LEFT JOIN short_videos video ON video.id = page.id
+          ORDER BY ${orderBy}`);
+      } catch { return null; }
+      return statement.all(...args);
+    } catch (error) {
+      readFailed = true;
+      throw error;
+    } finally {
+      try { database.exec("RELEASE short_video_short_query_page"); }
+      catch (error) { if (!readFailed) throw error; }
+    }
   }
 
   function fastFtsPublishedRows(database, filter, sort, total, limit, offset) {

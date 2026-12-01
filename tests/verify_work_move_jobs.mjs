@@ -1590,11 +1590,16 @@ async function verifyIncrementalMemoryReconciliation() {
   };
   const sourcePerson = { id: "source", name: "Source", sourcePaths: [fixture.sourcePerson], relativePath: fixture.sourcePerson, works: ["1"] };
   const targetPerson = { id: "target", name: "Target", sourcePaths: [fixture.targetPerson], relativePath: fixture.targetPerson, works: [] };
+  let fileTypeReads = 0;
+  const backgroundFiles = ["video", "image", "info", "unknown"].map((type) => [`background-${type}`, {
+    get type() { fileTypeReads += 1; return type; },
+    playable: false
+  }]);
   const library = {
     people: [sourcePerson, targetPerson],
     peopleById: new Map([["source", sourcePerson], ["target", targetPerson]]),
     worksById: new Map([["1", work]]),
-    filesById: new Map([["video-1", work.videos[0]]]),
+    filesById: new Map([["video-1", work.videos[0]], ...backgroundFiles]),
     fileRefCounts: new Map([["video-1", 1]]),
     totals: { people: 2, works: 1, videos: 1, playableVideos: 1, images: 0, infoFiles: 0 }
   };
@@ -1626,6 +1631,8 @@ async function verifyIncrementalMemoryReconciliation() {
   assert.equal(path.resolve(library.filesById.get("video-1").path), path.resolve(path.join(fixture.target, "part-0", "fixture-0.bin")));
   assert.equal(library.peopleById.has("source"), false);
   assert.deepEqual(library.peopleById.get("target").works, ["1"]);
+  assert.deepEqual(library.totals, { people: 1, works: 1, videos: 2, playableVideos: 1, images: 1, infoFiles: 1 });
+  assert.equal(fileTypeReads, backgroundFiles.length, "moving a work must classify each indexed file in one pass");
   assert.equal(invalidated, 1);
 }
 
@@ -2187,6 +2194,80 @@ function runMoveWorker(workerData, onProgress = () => {}) {
       if (!settled && code !== 0) reject(new Error(`worker exited ${code}`));
     });
   });
+}
+
+async function verifyOffSampleCorruptionPreservesBothCopies() {
+  const fixture = await createFixture("off-sample-corruption", 0);
+  await fs.promises.mkdir(fixture.target);
+  const original = Buffer.alloc(2 * 1024 * 1024 + 13, 65);
+  const corrupted = Buffer.from(original);
+  corrupted[128 * 1024] = 66;
+  const sourceFile = path.join(fixture.source, "media.bin"), targetFile = path.join(fixture.target, "media.bin");
+  await fs.promises.writeFile(sourceFile, original);
+  await fs.promises.writeFile(targetFile, corrupted);
+  const paths = { jobId: "off-sample", allowedRoots: [fixture.root], sourcePath: fixture.source, targetPath: fixture.target,
+    stagingPath: `${fixture.target}.staging`, quarantinePath: `${fixture.source}.quarantine` };
+  for (const operation of ["stage", "rollback", "cleanup"]) {
+    await assert.rejects(runMoveWorker({ ...paths, operation }), /不一致|未覆盖/);
+    assert.deepEqual(await fs.promises.readFile(sourceFile), original, `${operation} must retain the original bytes`);
+    assert.deepEqual(await fs.promises.readFile(targetFile), corrupted, `${operation} must retain the unproven copy`);
+  }
+
+  await fs.promises.writeFile(targetFile, original);
+  let passes = 0;
+  const aside = path.join(fixture.root, "temporarily-unreadable.bin");
+  await assert.rejects(runMoveWorker({ ...paths, operation: "cleanup", delayBeforeVerificationMs: 100 }, (progress) => {
+    if (progress.phase === "verifying" && progress.completedFiles === 0 && ++passes === 2) fs.renameSync(targetFile, aside);
+  }), /ENOENT/);
+  const quarantinedFile = path.join(paths.quarantinePath, "media.bin");
+  assert.deepEqual(await fs.promises.readFile(quarantinedFile), original, "read errors must retain the recoverable quarantine");
+  await fs.promises.rename(aside, targetFile);
+  assert.equal((await runMoveWorker({ ...paths, operation: "cleanup" })).cleaned, true);
+  assert.equal(fs.existsSync(paths.quarantinePath), false);
+  assert.deepEqual(await fs.promises.readFile(targetFile), original);
+}
+
+async function verifyExactCopyPublishAndCrossVolumeRollback() {
+  const fixture = await createFixture("verified-copy-cross-volume-rollback", 0);
+  const fileName = "media.bin", original = Buffer.alloc(2 * 1024 * 1024 + 13, 83);
+  const sourceFile = path.join(fixture.source, fileName), targetFile = path.join(fixture.target, fileName);
+  await fs.promises.writeFile(sourceFile, original);
+  const paths = { jobId: "verified-copy", allowedRoots: [fixture.root], sourcePath: fixture.source, targetPath: fixture.target,
+    stagingPath: `${fixture.target}.staging`, quarantinePath: `${fixture.source}.quarantine`, forceCopy: true };
+  const occupied = path.join(fixture.target, "unrelated.bin");
+  await assert.rejects(runMoveWorker({ ...paths, operation: "stage", delayBeforePublishMs: 100 }, (progress) => {
+    if (progress.phase !== "publishing") return;
+    fs.mkdirSync(fixture.target);
+    fs.writeFileSync(occupied, "late user file");
+  }), /发布路径已被其他内容占用/);
+  assert.equal(await fs.promises.readFile(occupied, "utf8"), "late user file");
+  assert.deepEqual(await fs.promises.readFile(path.join(paths.stagingPath, fileName)), original);
+  await fs.promises.rename(fixture.target, path.join(fixture.root, "preserved-occupant"));
+
+  assert.equal((await runMoveWorker({ ...paths, operation: "stage" })).mode, "copy");
+  assert.deepEqual(await fs.promises.readFile(targetFile), original);
+  await fs.promises.rename(fixture.source, path.join(fixture.root, "original-preserved"));
+  assert.deepEqual(await runMoveWorker({ ...paths, operation: "rollback" }), { rolledBack: true, mode: "copy" });
+  assert.equal(fs.existsSync(fixture.target), false);
+  assert.deepEqual(await fs.promises.readFile(sourceFile), original);
+}
+
+async function verifyRollbackRetainsOnlyStagingCopy() {
+  const fixture = await createFixture("rollback-only-staging", 0);
+  const sourceFile = path.join(fixture.source, "media.bin");
+  await fs.promises.writeFile(sourceFile, "the only verified bytes");
+  const stagingPath = `${fixture.target}.staging`;
+  await fs.promises.rename(fixture.source, stagingPath);
+  const paths = { jobId: "only-staging", operation: "rollback", allowedRoots: [fixture.root],
+    sourcePath: fixture.source, targetPath: fixture.target, stagingPath };
+  await assert.rejects(runMoveWorker(paths), /暂存副本已保留/);
+  const stagedFile = path.join(stagingPath, "media.bin");
+  assert.equal(await fs.promises.readFile(stagedFile, "utf8"), "the only verified bytes");
+  await fs.promises.mkdir(fixture.source);
+  await fs.promises.copyFile(stagedFile, sourceFile);
+  assert.deepEqual(await runMoveWorker(paths), { rolledBack: true, mode: "already-source" });
+  assert.equal(fs.existsSync(stagingPath), false);
+  assert.equal(await fs.promises.readFile(sourceFile, "utf8"), "the only verified bytes");
 }
 
 async function verifyCleanupQuarantineClosesLateFileRace() {
@@ -3352,6 +3433,9 @@ try {
   await verifySharedOwnerBeforeCleanupRetainsSource();
   await verifySilentWorkerExitFails();
   await verifySameSizeCorruptionBlocksDeletion();
+  await verifyOffSampleCorruptionPreservesBothCopies();
+  await verifyExactCopyPublishAndCrossVolumeRollback();
+  await verifyRollbackRetainsOnlyStagingCopy();
   await verifyCleanupQuarantineClosesLateFileRace();
   await verifySecondVerificationSourceRebuildFailsClosed();
   await verifyLeaseSchemaMigratesExistingJournal();

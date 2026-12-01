@@ -8,8 +8,8 @@ import { routeAdminApi } from "../src/modules/system/server/admin/routes.js";
 
 const preview = { id: "synthetic-plan", workCount: 2, moveCount: 1, skipped: [{ code: "BAD-123", reason: "目标目录已存在" }],
   groups: [{ code: "ABC-123", target: `R:/synthetic/${"long".repeat(70)}` }], obsolete: ["R:/synthetic/cover.jpg", "R:/synthetic/javdb-info.txt"] };
-let starts = 0, polls = 0, active = false, deny = false, bodyReads = 0, lastBody, failTask = false;
-const task = () => ({ id: "synthetic-task", status: polls > 0 ? (failTask ? "error" : "done") : "running",
+let starts = 0, polls = 0, active = false, deny = false, bodyReads = 0, lastBody, failTask = false, nextPollIssue = "";
+const task = () => ({ id: "synthetic-task", startedAt: "2026-11-27T09:00:00.000Z", status: polls > 0 ? (failTask ? "error" : "done") : "running",
   logs: failTask ? ["ERROR 部分作品资料或封面未更新，请重新整理继续失败项"] : ["整理结果：2 部"] });
 const html = `<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/modules/fanhao/styles.css">
 <main><div id="profile"></div><p id="refreshes">0</p></main><script type="module">
@@ -24,7 +24,15 @@ renderPeople:()=>{},selectPerson:async()=>{document.getElementById('refreshes').
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   if (url.pathname === "/fixture") { res.setHeader("Content-Type", "text/html; charset=utf-8"); res.end(html); return; }
-  if (url.pathname === "/api/admin/tasks") { polls += 1; res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify({ tasks: [task()] })); return; }
+  if (url.pathname === "/api/admin/tasks") {
+    polls += 1;
+    res.setHeader("Content-Type", "application/json");
+    const issue = nextPollIssue;
+    nextPollIssue = "";
+    if (issue === "unavailable") { res.statusCode = 503; res.end(JSON.stringify({ error: "Synthetic progress read failure" })); }
+    else res.end(JSON.stringify({ tasks: issue === "missing" ? [] : [issue === "replaced" ? { ...task(), startedAt: "2026-11-27T09:01:00.000Z" } : task()] }));
+    return;
+  }
   if (await routeAdminApi(req, res, url, {
     requireLocalAdmin: (_req, response) => { if (!deny) return true; response.statusCode = 403; response.end(JSON.stringify({error:"forbidden"})); return false; },
     readJsonBody: async (request) => { bodyReads++; let body=""; for await (const chunk of request) body+=chunk; return JSON.parse(body); },
@@ -94,9 +102,27 @@ try {
   await dialog.getByRole("button",{name:"开始整理"}).click();
   await dialog.locator('[role="status"]').filter({hasText:"ERROR 部分作品资料或封面未更新"}).waitFor();
   assert(!(await dialog.locator('[role="status"]').textContent()).includes("整理完成"));
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  for (const issue of ["unavailable", "missing", "replaced"]) {
+    active = false; polls = 0; nextPollIssue = issue; failTask = issue === "unavailable";
+    const startsBeforeRecovery = starts;
+    await page.getByRole("button", { name: "重新整理", exact: true }).click();
+    const metadata = dialog.getByRole("checkbox"), progress = dialog.getByRole("status");
+    await metadata.uncheck();
+    await dialog.getByRole("button", { name: "开始整理", exact: true }).click();
+    await progress.filter({ hasText: failTask ? "Synthetic progress read failure" : "暂时找不到该整理任务" }).waitFor();
+    assert.equal(await metadata.isDisabled(), true, "monitor retry retains the accepted start options");
+    assert.equal(await metadata.isChecked(), false);
+    await dialog.getByRole("button", { name: "重试读取进度", exact: true }).click();
+    await dialog.getByRole("button", { name: "已结束", exact: true }).waitFor();
+    assert((await progress.textContent()).includes(failTask ? "ERROR 部分作品资料或封面未更新" : "整理完成，目录和本地索引已同步。"));
+    assert.equal(starts, startsBeforeRecovery + 1, "reattaching progress for an accepted task must not send a second organization start");
+    assert.equal(polls, 2, "progress retry must fetch the matching existing task again");
+    await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  }
   deny=true;const reads=bodyReads;
   const denied = await fetch(`${base}/api/admin/organize-person`, {method:"POST",body:'{"personId":"1"}'});
   assert.equal(denied.status,403);assert.equal(bodyReads,reads);
   assert.deepEqual(errors,[]);
-  console.log("person-organization-ui: actual profile button, preview/cancel, default direct refresh, no backups, mobile wrapping, focus, completion, existing task, route ownership and local-admin rejection passed (synthetic API only)");
+  console.log("person-organization-ui: preview/cancel, metadata choice, mobile wrapping, focus, completion, route ownership, progress retry with no repeated start, and local-admin rejection passed (synthetic API only)");
 } finally { await browser?.close(); await new Promise((resolve)=>server.close(resolve)); }

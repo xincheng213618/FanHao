@@ -149,7 +149,40 @@ async function run(browser, previous, earlyHome = false) {
     const warmStarted = performance.now();
     await go("home"); await waitForValues(cachedGroup);
     const warmHomeMs = Math.round(performance.now() - warmStarted);
+    if (!previous) {
+      await page.evaluate(() => {
+        const grid = document.getElementById("omniGrid");
+        const cards = [...grid.querySelectorAll(".omni-card")];
+        const music = cards.find(card => card.querySelector(".omni-card-label").textContent === "音乐");
+        music.focus();
+        const sample = window.__homeRefreshObservation = { cards, music, mounts: 0 };
+        const count = records => {
+          for (const record of records) for (const node of record.addedNodes) {
+            if (node.classList?.contains("omni-card")) sample.mounts++;
+          }
+        };
+        const observer = new MutationObserver(count);
+        observer.observe(grid, { childList: true });
+        sample.finish = () => { count(observer.takeRecords()); observer.disconnect(); };
+      });
+    }
     holdFresh.resolve(); await waitForValues(5); assert.equal(requestCount(5), 4);
+    if (!previous) {
+      const observation = await page.evaluate(() => {
+        const { cards, music, finish } = window.__homeRefreshObservation;
+        finish();
+        const { mounts } = window.__homeRefreshObservation;
+        const currentMusic = [...document.querySelectorAll("#omniGrid .omni-card")]
+          .find(card => card.querySelector(".omni-card-label").textContent === "音乐");
+        return { mounts, retained: cards.filter(card => card.isConnected).length,
+          keptFocus: music === document.activeElement, musicCount: currentMusic.querySelector(".omni-card-value").textContent };
+      });
+      console.log(JSON.stringify({ homeWarmRefresh: observation }));
+      assert.deepEqual(observation, { mounts: 0, retained: 7, keptFocus: true, musicCount: "54" },
+        "fresh independent summaries update the cache-mounted cards without losing keyboard focus");
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.querySelector("#contentPanel")?.dataset.view === "music");
+    }
 
     await go("people");
     stage = 6;
@@ -157,6 +190,8 @@ async function run(browser, previous, earlyHome = false) {
     if (previous) await waitForValues(6);
     else assert.equal(requestCount(6), 0, "a same-source reconnect while hidden defers summary work");
     await go("home"); await waitForValues(6); assert.equal(requestCount(6), 4);
+    if (!previous) assert.equal(await page.evaluate(() => __homeRefreshObservation.cards.some(card => card.isConnected)), false,
+      "an explicit reconnect retires the earlier Home presentation");
     await go("people"); await go("home"); assert.equal(requestCount(6), 4, "reopening after a reconnect does not refetch the same batch");
     return { startupRequests, firstHomeRequests: 4 - startupRequests, firstHomeMs, warmHomeMs };
   } finally {

@@ -141,7 +141,110 @@ async function verifyInPlaceLibraryRemoval(monotonicLibraryRevision) {
   assert.equal(summary.latestProgressAt, retainedProgress["video-1"].updatedAt);
 }
 
+async function verifyProgressSummaryOrdering() {
+  clock = fixedNow;
+  const count = 10_000;
+  const timestamps = Array.from({ length: count }, (_, index) => fixedNow - 1 - (Math.imul(index, 1812433253) >>> 0));
+  timestamps[1] = "2026-11-04T11:00:00-01:00";
+  timestamps[2] = "2026-11-04T12:00:00Z";
+  timestamps[3] = "invalid";
+  timestamps[4] = fixedNow - 7 * DAY;
+  const owner = fixture(subject, timestamps);
+  const nativeSort = Array.prototype.sort;
+  let sorts = 0, comparisons = 0, response;
+  Array.prototype.sort = function (compare) {
+    if (this.length !== count || !this[0]?.work) return nativeSort.call(this, compare);
+    sorts++;
+    return nativeSort.call(this, (left, right) => { comparisons++; return compare(left, right); });
+  };
+  try {
+    const url = new URL("http://fixture.invalid/api/progress/video-0");
+    assert.equal(await routeUserStateApi({ method: "POST" }, {}, url, {
+      library: owner.library,
+      playbackProgressService: owner.progress,
+      resolvePlayableVideoFile: () => ({ type: "video" }),
+      readJsonBody: async () => ({ position: 42, duration: 100, workId: "0" }),
+      sendJson(_res, status, payload) { response = { status, payload }; }
+    }), true);
+    assert.equal(response.status, 200);
+    assert.equal(response.payload.progress.position, 42);
+    assert.equal(sorts, 0, "a progress write summary must leave ordering to a history request");
+    const history = owner.progress.historyEntries();
+    assert.equal(sorts, 1);
+    assert(comparisons > count, "history sorting still processes the full unordered source once");
+    const recent = owner.progress.historySnapshot({ days: 7 });
+    assert.equal(sorts, 1, "timed history must reuse the ordered result");
+    assert.deepEqual(recent.entries, history.filter(entry => entry.updatedTime >= fixedNow - 7 * DAY));
+    assert.equal(recent.expiresAt, fixedNow, "exact boundary entries still drive page expiry");
+    assert.deepEqual(response.payload.user, { favoriteCount: 0, historyCount: count, recentWatchedCount: recent.entries.length,
+      recentWatchedDays: 7, latestProgressAt: history[0].updatedAt, favoriteFolders: [] });
+    clock++;
+    assert.equal(owner.progress.userStateSummary().recentWatchedCount, recent.entries.length - 1);
+    owner.switchUser();
+    owner.userState.favorites = {};
+    assert.deepEqual(owner.progress.userStateSummary(), { favoriteCount: 0, historyCount: 0, recentWatchedCount: 0,
+      recentWatchedDays: 7, latestProgressAt: "", favoriteFolders: [] });
+  } finally {
+    Array.prototype.sort = nativeSort;
+  }
+
+  const malformedTime = new Error("legacy timestamp conversion failure after parsing");
+  let conversions = 0;
+  const legacyTime = { [Symbol.toPrimitive]() {
+    if (++conversions > 1) throw malformedTime;
+    return "2026-11-04T12:00:00Z";
+  } };
+  const legacy = fixture(subject, [legacyTime, "2026-11-04T12:00:00Z"]);
+  assert.throws(() => legacy.progress.userStateSummary(), error => error === malformedTime);
+}
+
+function verifyRecentCountReuse() {
+  const previousClock = clock;
+  try {
+    clock = fixedNow;
+    const base = fixedNow - 7 * DAY;
+    const timestamps = Array.from({ length: 10_000 }, (_, index) => base + (index % 2 ? DAY : -DAY));
+    timestamps[0] = base + 10;
+    timestamps[1] = base + 10;
+    timestamps[2] = base - 100;
+    const { progress } = fixture(subject, timestamps);
+    const expected = () => timestamps.filter(time => time >= clock - 7 * DAY).length;
+    assert.equal(progress.userStateSummary().recentWatchedCount, expected());
+
+    let timeReads = 0;
+    for (const entry of progress.historyEntries()) {
+      const time = entry.updatedTime;
+      Object.defineProperty(entry, "updatedTime", { get() { timeReads++; return time; } });
+    }
+    for (let offset = 0; offset <= 10; offset++) {
+      clock = fixedNow + offset;
+      assert.equal(progress.userStateSummary().recentWatchedCount, expected());
+    }
+    assert.equal(timeReads, 0, "unchanged summary windows must not revisit history rows, including the exact expiry boundary");
+    for (const time of [fixedNow + 11, fixedNow - 100, fixedNow - 101]) {
+      clock = time;
+      const before = timeReads;
+      assert.equal(progress.userStateSummary().recentWatchedCount, expected());
+      assert(timeReads - before < 20, "an ordered history must find a new boundary without scanning all rows");
+    }
+    clock = fixedNow;
+    assert.equal(progress.userStateSummary().recentWatchedCount, expected());
+    progress.saveVideoProgress("video-2", { workId: "2", position: 50, duration: 100 });
+    assert.equal(progress.userStateSummary().recentWatchedCount, expected() + 1, "writing progress replaces the cached count");
+
+    const { progress: aroundZero } = fixture(subject, [-999, -1, 0, 1, "invalid date"]);
+    for (const [time, expectedCount] of [[7 * DAY - 1, 4], [7 * DAY, 5], [7 * DAY + 1, 1], [7 * DAY - 1, 4]]) {
+      clock = time;
+      assert.equal(aroundZero.userStateSummary().recentWatchedCount, expectedCount);
+    }
+  } finally {
+    clock = previousClock;
+  }
+}
+
 try {
+  await verifyProgressSummaryOrdering();
+  verifyRecentCountReuse();
   const scale = pair(Array.from({ length: 5000 }, (_, index) => fixedNow - 3 * DAY - index * 1000));
   for (let page = 0; page < 10; page++) { clock++; compare(scale, { offset: page * 48, sort: "title" }); }
   const visits = { previous: { ...scale.oracle.state.calls }, current: { ...scale.current.state.calls } };

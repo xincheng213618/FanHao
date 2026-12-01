@@ -152,6 +152,7 @@ try {
   equal(exclusions.service.missingWorksResultForPerson(exclusions.library.people[0], supplied, excluded).works,
     oldExclusions.service.missingWorksForPerson(oldExclusions.library.people[0], formerSupplied, excluded), "person result preserves explicit rows and exclusions");
 
+  verifyRepeatedSearchExclusions();
   verifyEmptyAndOwnership();
   verifyPersonListRecovery();
   await verifyActorOnlyMembershipRevision();
@@ -244,7 +245,7 @@ function seed(count = 3, local = false) {
   if (local && count) db.exec("INSERT INTO local_works VALUES(1)");
   return db;
 }
-function fixture(create, { count = 3, local = false, members = null } = {}) {
+function fixture(create, { count = 3, local = false, members = null, readCodeKey = key } = {}) {
   const state = { db: seed(count, local), stamp: "v1", user: "u1", failure: null,
     counts: { rows: 0, person: 0, ids: 0, local: 0, profiles: 0, profileSchema: 0 } };
   owners.set(state.db, state);
@@ -258,11 +259,47 @@ function fixture(create, { count = 3, local = false, members = null } = {}) {
     getCoreDb: () => state.db, getStamp: () => state.stamp, getSearchStamp: () => state.stamp, getInfoStamp: () => state.stamp,
     getLibrary: () => library, localWorkCodeKeys: () => state.localKeys || new Set(prepare.call(state.db,
       "SELECT w.code_search FROM works w JOIN local_works lw ON lw.work_id=w.id").all().map(row => row.code_search)),
-    looseWorkCodeKey: key, storedWorkCodeKey: key, normalizeWorkCode: value => String(value || ""), workCodeKeys: workKeys,
+    looseWorkCodeKey: key, storedWorkCodeKey: readCodeKey, normalizeWorkCode: value => String(value || ""), workCodeKeys: workKeys,
     mergedPersonMembers: members || (id => [{ id: String(id) }]), parseJsonTextArray: value => JSON.parse(value || "[]"),
     proxiedRemoteImageUrl: value => value || "", publicRemoteUrl: value => value || "" });
   return { state, library, service, local, workKeys };
 }
+function verifyRepeatedSearchExclusions() {
+  let codeReads = 0;
+  const owner = fixture(createActorMovieService, { count: 8, readCodeKey: value => { codeReads++; return key(value); } });
+  const ranked = [{ id: "ranking", title: "Ranked fixture", missingLocal: true, infoSummary: { code: "ABC-002" } }];
+  const search = chain(owner, { ranked }).search;
+  assert.equal(owner.service.missingSearchWorks().length, 8);
+  codeReads = 0;
+  assert.equal(search("Actor title 1").works[0]?.title, "Actor title 1");
+  assert.equal(codeReads, 8);
+  assert.equal(search("Actor title 2").total, 0, "the duplicate still belongs to the rankings source");
+  assert.equal(search("Actor title 3").works[0]?.title, "Actor title 3");
+  assert.equal(codeReads, 8, "distinct title queries with equal ranking keys reuse the exclusion pass");
+
+  const keys = new Set(["abc002"]);
+  owner.service.missingSearchWorks(keys).pop();
+  assert.equal(owner.service.missingSearchWorks(keys).length, 7, "filtered responses are independent arrays");
+  keys.delete("abc002");
+  keys.add("abc003");
+  const changed = owner.service.missingSearchWorks(keys);
+  assert(changed.some(work => work.infoSummary.code === "ABC-002"));
+  assert(!changed.some(work => work.infoSummary.code === "ABC-003"));
+
+  keys.add("abc004");
+  const twoKeys = owner.service.missingSearchWorks(keys);
+  const beforeReverse = codeReads;
+  assert.deepEqual(owner.service.missingSearchWorks(new Set(["abc004", "abc003"])), twoKeys);
+  assert.equal(codeReads, beforeReverse, "set order does not identify a distinct selection");
+
+  owner.state.stamp = "v2";
+  owner.state.db.prepare("UPDATE works SET title='Fresh catalog row' WHERE id=1").run();
+  fail(owner, "rows", "all");
+  assert.equal(owner.service.missingSearchResult(keys).cacheable, false, "a failed catalog refresh stays retryable");
+  owner.state.failure = null;
+  assert.equal(owner.service.missingSearchResult(keys).works[0]?.title, "Fresh catalog row");
+}
+
 function verifyEmptyAndOwnership() {
   const empty = fixture(factory, { count: 0 });
   const result = empty.service.missingSearchResult(); assert.deepEqual(result, { works: [], cacheable: true });
@@ -578,7 +615,7 @@ async function verifyActorProfileCatalogueRecovery() {
   assert.equal(staged.state.counts.profiles, 1);
 }
 
-function chain(target, { exact = false } = {}) {
+function chain(target, { exact = false, ranked = [] } = {}) {
   const service = target.service, person = target.library.people[0];
   const dependencies = { library: target.library, getLibrary: () => target.library, diskUsage: {},
     actorMovieStamp: () => target.state.stamp, actorMovieInfoStamp: () => target.state.stamp,
@@ -587,7 +624,7 @@ function chain(target, { exact = false } = {}) {
     actorMissingSearchResult: service.missingSearchResult, actorMissingSearchResultForPeople: service.missingSearchResultForPeople,
     mergedActorMovieRows: service.mergedRows, mergedActorMovieRowsResult: service.mergedRowsResult,
     missingActorWorksForPerson: service.missingWorksForPerson, missingActorWorksResultForPerson: service.missingWorksResultForPerson,
-    rankingMissingSearchWorks: () => [], rankingMissingSearchResult: () => ({ works: [], cacheable: true }),
+    rankingMissingSearchWorks: () => ranked, rankingMissingSearchResult: () => ({ works: ranked, cacheable: true }),
     withWorkInfoReadStatus: undefined, workInfoReadCacheable: undefined,
     withWorkSearchReadStatus: undefined, workSearchReadCacheable: undefined,
     createWorkSearchMatcher: text => work => work.title.toLowerCase().includes(text),
@@ -615,7 +652,7 @@ function chain(target, { exact = false } = {}) {
   const query = createWorkQueryService({ ...grouped.works, library: target.library });
   const detail = createPersonDetailService({ ...grouped.works, library: target.library, workQueryService: query });
   return {
-    search: () => query.searchPayload(new URL("http://fixture.invalid/?q=" + encodeURIComponent(exact ? "Person 1" : "Actor title") + "&limit=48")),
+    search: (text = exact ? "Person 1" : "Actor title") => query.searchPayload(new URL("http://fixture.invalid/?q=" + encodeURIComponent(text) + "&limit=48")),
     detail: () => detail.detailPayload("1", new URL("http://fixture.invalid/?limit=48"))
   };
 }

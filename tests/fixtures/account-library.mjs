@@ -41,7 +41,7 @@ export function createAccountLibraryFixture() {
     peopleById: new Map([[person.id, person]]), filesById: new Map(works.flatMap((work) => work.videos.map((video) => [video.id, video]))) };
   const favorite = createFavoriteStateService({ createId: (prefix, name) => `${prefix}-${name}`, defaultFavoriteFolderId: "default",
     defaultFavoriteFolderName: "默认收藏", getLibrary: () => library, maxFavoriteFolders: 40, getUserState: scoped.state, userStateService: scoped });
-  const progress = createPlaybackProgressService({ getLibrary: () => library, publicFavoriteFolders: favorite.publicFavoriteFolders,
+  const progress = createPlaybackProgressService({ getLibrary: () => library, publicFavoriteSummary: favorite.publicFavoriteSummary,
     recentWatchedDays: 30, getUserState: scoped.state, userStateService: scoped });
   const presenter = createWorkPresenterService({ actorProfileRow: () => null, publicActorProfile: () => null,
     displayPersonForWork: () => person, displayWorkTitle: (title) => title || "", getLibrary: () => library,

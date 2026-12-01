@@ -666,17 +666,42 @@ try {
       const original = owner.payload({ limit: '1000' });
       if (mutation === 'cover') owner.coverWrite(); else if (mutation === 'other-kind') owner.otherKindWrite(); else owner.reorder(original.items[7].id);
       const latest = owner.payload({ limit: '1080' }), changed = mutation === 'metadata';
+      const reorderedTv = changed && mode === 'tv';
       if (!changed) { assert.deepEqual(latest.items.slice(0, 1000), original.items); assert.equal(latest.listRevision, original.listRevision, 'unrelated table writes must retain this channel revision'); }
       else assert.notEqual(latest.listRevision, original.listRevision);
       const start = requests.length, gate = hold(url => url.pathname === '/api/image-library/items' && url.searchParams.get('offset') === '1000');
-      await snapshot(page); await page.evaluate(() => document.querySelector('.gallery-more').click()); await requested(gate);
+      await snapshot(page);
+      if (reorderedTv) await page.evaluate(ids => {
+        const grid = document.querySelector('.gallery-tv-series-grid');
+        window.__tvRevisionCards = new Map(ids.map((id, index) => [id, grid.children[index]]));
+      }, original.items.map(item => item.id));
+      await page.evaluate(() => document.querySelector('.gallery-more').click()); await requested(gate);
       const pending = await read(page); if (legacy) console.log(JSON.stringify({ kind: 'legacy-tv-shelf', mode, pending })); assert(pending.row && pending.image && pending.focused && pending.observer, 'loading must retain actual media/TV shelf resources'); assert.equal(pending.created, 0); assert(await page.locator('.gallery-more').isDisabled());
       gate.release(); await settled(page, gate); await page.waitForFunction(() => !fixture.page.isImageLibraryListLoading()); await frames(page);
       const urls = requests.slice(start).filter(value => value.startsWith('/api/image-library/items')), result = await read(page);
       assert.equal(urls.length, changed ? 2 : 1); assert.equal(new URL(urls[0], base).searchParams.get('limit'), '80');
-      if (changed) { assert.equal(new URL(urls[1], base).searchParams.get('offset'), '0'); assert.equal(new URL(urls[1], base).searchParams.get('limit'), '1080'); assert.deepEqual(await page.evaluate(() => fixture.state.gallery.list.items.map(value => value.id)), latest.items.map(value => value.id)); assert.equal(result.row, false, 'reordered prefix uses the complete fallback'); }
+      let revisionCards;
+      if (changed) {
+        assert.equal(new URL(urls[1], base).searchParams.get('offset'), '0'); assert.equal(new URL(urls[1], base).searchParams.get('limit'), '1080');
+        const ids = latest.items.map(value => value.id);
+        assert.deepEqual(await page.evaluate(() => fixture.state.gallery.list.items.map(value => value.id)), ids);
+        assert.equal(result.row, false, 'the altered metadata card must be replaced');
+        if (reorderedTv) {
+          revisionCards = await page.evaluate(({ ids, altered }) => {
+            const cards = [...document.querySelector('.gallery-tv-series-grid').children];
+            const current = cards[ids.indexOf(altered)];
+            return { retained: cards.filter((card, index) => card === __tvRevisionCards.get(ids[index])).length,
+              focused: document.activeElement === current, rating: current.querySelector('.gallery-card-badges span').textContent };
+          }, { ids, altered: original.items[7].id });
+          assert.deepEqual(revisionCards, { retained: 999, focused: true, rating: '豆瓣 0.1' }, 'a revised TV ranking must retain untouched cards in server order and move focus to its updated card');
+          assert.deepEqual(await page.locator('.gallery-tv-series-card strong').allTextContents(), latest.items.map(item => item.tvSeries.title));
+          assert.equal(result.rows, 1080); assert.equal(result.observer, true); assert.equal(result.scroll, pending.scroll);
+          assert(result.created < 1500, 'TV revision work must be proportional to changed and appended cards');
+          assert.equal(result.renders.length, 0);
+        } else assert(result.renders.length > 0, 'other reorder surfaces retain the complete fallback');
+      }
       else { assert(result.row && result.image && result.focused && result.observer); assert.equal(result.rows, 1080); assert(result.created < 1500); assert.equal(result.renders.length, 0); }
-      console.log(JSON.stringify({ kind: 'metadata-write-boundary', client: 'web', mode, mutation, urls, pending, result }));
+      console.log(JSON.stringify({ kind: 'metadata-write-boundary', client: 'web', mode, mutation, urls, pending, result, revisionCards }));
     } finally { await page?.close(); oracle = null; owner.close(); }
   });
   await run('TV 1000: error/retry retains shelf and original request range', async () => {
@@ -705,6 +730,53 @@ try {
       await page.evaluate(() => { void fixture.page.loadImageLibraryItems({ force: true }); }); await page.waitForFunction(() => !fixture.page.isImageLibraryListLoading()); await frames(page);
       assert.equal((await read(page)).row, false); assert.deepEqual(await page.evaluate(() => fixture.state.gallery.list.items.map(value => value.id)), expected); assert.equal(await page.locator('.gallery-tv-series-card').count(), 80);
     } finally { await page?.close(); oracle = null; owner.close(); }
+  });
+  for (const shape of ['unchanged card permutation', 'duplicate key', 'missing key']) await run(`TV revised ${shape} uses the full fallback`, async () => {
+    const owner = createMetadataChannelOracle({ mode: 'tv', count: 80 }); oracle = owner; let page, gate;
+    try {
+      const original = owner.payload(), items = [...original.items];
+      if (shape === 'unchanged card permutation') items.reverse();
+      else if (shape === 'duplicate key') items[79] = { ...items[0], tvSeries: { ...items[0].tvSeries, title: 'Latest duplicate title' } };
+      else items[79] = { ...items[79], id: '', routePath: '', tvSeries: { ...items[79].tvSeries, title: 'Unkeyed TV title' } };
+      gate = hold(url => url.pathname === '/api/image-library/items', { ...original, items, listRevision: 'incompatible-tv-revision' });
+      page = await newPage({ mode: 'tv', oracleSeed: true }); await snapshot(page);
+      await page.evaluate(() => { window.__forcedTv = fixture.page.loadImageLibraryItems({ force: true }); }); await requested(gate);
+      assert((await read(page)).row, 'incompatible revision is not rendered while its request is pending');
+      gate.release(); await page.evaluate(() => __forcedTv); await frames(page);
+      const result = await read(page);
+      assert.equal(result.row, false); assert(result.renders.length > 0);
+      const expected = shape === 'duplicate key' ? ['Latest duplicate title', ...items.slice(1, 79).map(item => item.tvSeries.title)]
+        : items.map(item => item.tvSeries.title);
+      assert.deepEqual(await page.locator('.gallery-tv-series-card strong').allTextContents(), expected);
+    } finally { gate?.release(); await page?.close(); oracle = null; owner.close(); }
+  });
+  for (const ignoreAbort of [false, true]) await run(`TV reordered prefix ignores a superseded append ${ignoreAbort ? 'ignore abort' : 'normal'}`, async () => {
+    const owner = createMetadataChannelOracle({ mode: 'tv', count: 160, sort: 'rating' }); oracle = owner; let page, stale, fresh;
+    try {
+      page = await newPage({ mode: 'tv', oracleSeed: true, ignoreAbort }); await snapshot(page);
+      const oldTail = owner.payload({ limit: '80', offset: '80' });
+      stale = hold(url => url.pathname === '/api/image-library/items' && url.searchParams.get('offset') === '80', oldTail);
+      await page.evaluate(keepFocus => {
+        window.__tvRetained = document.querySelector('.gallery-tv-series-card');
+        if (keepFocus) __tvRetained.focus({ preventScroll: true });
+        document.querySelector('.gallery-more').click();
+      }, ignoreAbort);
+      await requested(stale);
+      const altered = owner.payload({ limit: '80' }).items[7].id;
+      owner.reorder(altered);
+      const expected = owner.payload({ limit: '160' });
+      fresh = hold(url => url.pathname === '/api/image-library/items' && url.searchParams.get('offset') === '0', expected);
+      await page.evaluate(() => { window.__forcedTv = fixture.page.loadImageLibraryItems({ force: true }); }); await requested(fresh);
+      assert.equal(await page.evaluate(url => __transport.aborted.includes(url), stale.url), true);
+      assert((await read(page)).row); assert(await page.locator('.gallery-more').isDisabled());
+      fresh.release(); await page.evaluate(() => __forcedTv);
+      stale.release(); if (ignoreAbort) await settled(page, stale); await frames(page);
+      assert.equal((await read(page)).observer, true);
+      const retainedFocus = await page.evaluate(keepFocus => __tvRetained.isConnected && !fixture.page.isImageLibraryListLoading()
+        && (keepFocus ? document.activeElement === __tvRetained : document.activeElement.textContent.includes('豆瓣 0.1')), ignoreAbort);
+      assert.equal(retainedFocus, true);
+      assert.deepEqual(await page.locator('.gallery-tv-series-card strong').allTextContents(), expected.items.map(item => item.tvSeries.title));
+    } finally { stale?.release(); fresh?.release(); await page?.close(); oracle = null; owner.close(); }
   });
   for (const mode of ["photo", "tv"]) await run(`actual backend 100 ${mode}: rescan/metadata reorder matches complete EOF oracle`, async () => {
     oracle = createChannelOracle({ mode, maxItemLimit: 30 });

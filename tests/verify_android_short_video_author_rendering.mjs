@@ -207,6 +207,71 @@ async function duplicateAndRevalidation(f) {
   assert.equal(f.state.data.authors.find(row => row.secUid === "uid-24").name, "Fresh duplicate wins");
   return snapshots;
 }
+async function verifyIdenticalAuthorRevalidation() {
+  async function cacheFirst(f, source, first, search = false) {
+    const fresh = deferred();
+    const route = f.module.routes.find(route => route.view === (search ? "shortVideoSearch" : "shortVideos"));
+    const pending = route.render({ source, ...(search ? { query: "作者", tab: "authors" } : {}) }, () => true);
+    await f.respond(f.requests.length - 1, copy(first), fresh.promise);
+    await pending;
+    return fresh;
+  }
+  for (const { source, search, pages } of [
+    { source: "authors", search: false, pages: 0 },
+    { source: "following", search: false, pages: 20 },
+    { source: "authors", search: true, pages: 0 }
+  ]) await run(tested, async f => {
+    const first = envelope(range(0, 24));
+    const fresh = await cacheFirst(f, source, first, search);
+    for (let page = 0; page < pages; page++) await f.append(envelope(range(24 + page * 18, 18)));
+    const data = f.state.data, cards = f.cards();
+    const more = f.content.querySelector(".short-video-mobile-author-index-more");
+    more.focus();
+    const append = pages ? f.context.loadList(null, { append: true }) : null;
+    f.resetMetrics();
+    fresh.resolve(copy(first));
+    await flush();
+    assert.deepEqual(f.metrics(), { cards: 0, createElementCalls: 0, sortedCalls: 0 },
+      "identical author revalidation must not rebuild or sort the mounted grid");
+    assert.equal(f.state.data, data, "mounted cards keep the same author objects");
+    assert.equal(cards.length, 24 + pages * 18);
+    assert.equal(f.cards().length, cards.length);
+    assert(f.cards().every((card, index) => card === cards[index]), "all accepted pages retain their exact cards");
+    assert.equal(f.document.activeElement, more);
+    assert.equal(f.content.querySelector(".short-video-mobile-author-index-more"), more);
+    assert.equal(more.disabled, Boolean(append));
+    assert.equal(f.requests.length, 1 + pages + Number(Boolean(append)));
+    if (append) {
+      await f.respond(f.requests.length - 1, envelope(range(24 + pages * 18, 18)));
+      await append;
+      assert.equal(f.cards().length, cards.length + 18, "the owned append can still settle on the retained grid");
+      assert.equal(f.cards()[0], cards[0]);
+      assert.equal(more.disabled, false);
+    }
+    cards[0].querySelector("button").click();
+    assert.equal(new URL(f.requests.at(-1).path, f.requests.at(-1).base).searchParams.get("author"), "uid-0");
+  });
+  await run(tested, async f => {
+    const first = envelope([author(0), author(0), author(1)]);
+    const fresh = await cacheFirst(f, "following", first);
+    await f.append(envelope([author(2)]));
+    assert.equal(f.cards().length, 4);
+    fresh.resolve(copy(first));
+    await flush();
+    assert.deepEqual(f.state.data.authors.map(row => row.secUid), ["uid-0", "uid-1", "uid-2"]);
+    assert.equal(f.cards().length, 3, "an identical raw prefix can still change the reconciled grid");
+  });
+  await run(tested, async f => {
+    const first = envelope(range(0, 24));
+    const fresh = await cacheFirst(f, "following", first);
+    fresh.resolve({ ...copy(first), unlikedTotal: 72 });
+    await flush();
+    assert.equal(f.state.data.unlikedTotal, 72);
+    assert.equal(f.content.querySelector(".short-video-mobile-following-summary").querySelector("small").textContent, "未点赞 72");
+  });
+  console.log("Author revalidation: retained three unchanged grids and a pending append, rebuilt for duplicate or changed metadata.");
+}
+
 async function toolsAndClicks(f) {
   const snapshots = [];
   await f.load("following");
@@ -458,6 +523,7 @@ try {
   await compare("authors/following sorting, duplicates and EOF", ordinary);
   await compare("failure/retry, duplicate request, scope/server/deactivation races", errorsAndRaces);
   await compare("initial duplicate keys and revalidation after append", duplicateAndRevalidation);
+  await verifyIdenticalAuthorRevalidation();
   await compare("following/account tools and actual native author click", toolsAndClicks);
   await compare("search-author metadata and initial empty tabs", searchAndEmpty);
   await verifyMountedOwners();

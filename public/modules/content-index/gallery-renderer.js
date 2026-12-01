@@ -8,6 +8,7 @@ import {
 import { createPhotoReadingPositions } from "./photo-reading-positions.js";
 import { createGalleryImageOverview } from "./gallery-image-overview.js?v=20261113-photo-preview-01";
 import { routeUrl } from "../../js/router.js?v=20261113-series-episode-search-01";
+import { isTrustedNetworkFeatureAvailable } from "../../js/client-shell.js?v=20260712-project-refactor-03";
 import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
 
 const DEFAULT_GALLERY_PHOTO_CATEGORY = "all";
@@ -111,6 +112,7 @@ export function createGalleryRenderer(deps) {
   let galleryMoreGestureConsumed = false;
   let galleryMoreGestureReleaseTimer = 0;
   let galleryPagerCleanup = null;
+  let galleryPagerGeneration = 0;
   let galleryScrollRestoreGeneration = 0;
   let galleryListReturnRestore = null;
   let photoHistoryScrollY = null;
@@ -118,6 +120,7 @@ export function createGalleryRenderer(deps) {
   const photoCategoryStrips = new WeakMap();
   let photoCategoryResizeObserver = null;
   let photoCategoryMeasure = null;
+  let galleryStats = [];
   let mediaLayout = "posters";
   try {
     if (window.localStorage.getItem("fanhao.media.layout") === "list") mediaLayout = "list";
@@ -136,16 +139,24 @@ function renderGalleryStats() {
     ["影视", (data.totals?.movies || 0) + (data.totals?.tv || 0) + (data.totals?.anime || 0)]
   ];
 
-  els.statsRow.innerHTML = "";
-  for (const [label, value] of stats) {
-    const stat = document.createElement("div");
-    stat.className = "stat";
-    const strong = document.createElement("strong");
-    strong.textContent = String(value);
-    const span = document.createElement("span");
-    span.textContent = label;
-    stat.append(strong, span);
-    els.statsRow.append(stat);
+  if (galleryStats.length !== stats.length || els.statsRow.children.length !== stats.length
+      || galleryStats.some(({ card, number }, index) => els.statsRow.children[index] !== card || number.parentElement !== card)) {
+    els.statsRow.innerHTML = "";
+    galleryStats = stats.map(([label]) => {
+      const card = document.createElement("div");
+      card.className = "stat";
+      const number = document.createElement("strong");
+      const caption = document.createElement("span");
+      caption.textContent = label;
+      card.append(number, caption);
+      els.statsRow.append(card);
+      return { card, number };
+    });
+  }
+  for (const [index, [, value]] of stats.entries()) {
+    const { number } = galleryStats[index];
+    const text = String(value);
+    if (number.textContent !== text) number.textContent = text;
   }
 }
 
@@ -962,7 +973,7 @@ function renderGalleryControls(options = {}) {
     hierarchy.dataset.galleryControlRow = "facets";
     const maintenance = document.createElement("div");
     maintenance.className = "gallery-maintenance";
-    if (canManageWebLibrary(true)) maintenance.append(refresh);
+    if (canManageWebLibrary()) maintenance.append(refresh);
     maintenance.append(status);
 
     if (state.gallery.mode === "photo") {
@@ -1075,7 +1086,7 @@ function renderGalleryControls(options = {}) {
   }
   const maintenance = document.createElement("div");
   maintenance.className = "gallery-maintenance gallery-media-maintenance";
-  if (canManageWebLibrary(true)) maintenance.append(refresh);
+  if (canManageWebLibrary()) maintenance.append(refresh);
   maintenance.append(status);
   filterRow.append(maintenance);
   controls.append(searchRow);
@@ -1639,11 +1650,6 @@ function hasSelectedTvSeries() {
   return Boolean(state.gallery.seriesKey || state.gallery.person !== "all");
 }
 
-function selectedTvSeriesMetadata() {
-  if (!["tv", "media"].includes(state.gallery.mode) || !hasSelectedTvSeries()) return null;
-  return filteredMediaItems().find((item) => item.tvSeries)?.tvSeries || null;
-}
-
 function tvSeriesDisplayTitle(seriesName, metadata = null) {
   const title = metadata?.title || seriesName || "电视剧";
   return metadata?.year ? `${title}（${metadata.year}）` : title;
@@ -1810,9 +1816,7 @@ async function openMovieDoubanCalibration(media, metadata = null) {
   }
 }
 
-function renderTvSeriesBar(container, total) {
-  if (!["tv", "media"].includes(state.gallery.mode) || !hasSelectedTvSeries()) return;
-  const metadata = selectedTvSeriesMetadata();
+function createTvSeriesHero(total, metadata) {
   const bar = document.createElement("div");
   bar.className = "gallery-person-bar gallery-series-hero";
 
@@ -1835,6 +1839,7 @@ function renderTvSeriesBar(container, total) {
   title.textContent = tvSeriesDisplayTitle(state.gallery.person, metadata);
   const stats = document.createElement("div");
   stats.className = "gallery-series-stats";
+  let episodeCount;
   const statItems = [
     metadata?.rating ? [Number(metadata.rating).toFixed(1), metadata?.ratingCount ? `${formatNumber(metadata.ratingCount)} 人评分` : "豆瓣评分"] : null,
     [formatNumber(metadata?.episodeCount || total), "集"],
@@ -1847,6 +1852,7 @@ function renderTvSeriesBar(container, total) {
     const small = document.createElement("small");
     strong.textContent = value;
     small.textContent = label;
+    if (label === "集") episodeCount = strong;
     stat.append(strong, small);
     stats.append(stat);
   }
@@ -1907,7 +1913,7 @@ function renderTvSeriesBar(container, total) {
   if (save) actions.append(save);
   if (watchlist) actions.append(watchlist.trigger());
   bar.append(text, actions);
-  container.append(bar);
+  return { bar, episodeCount };
 }
 
 function createTvSeriesCard(group) {
@@ -1949,7 +1955,11 @@ function renderTvSeriesShelf(container) {
     registerGalleryList(grid, list, item => createTvSeriesCard(tvSeriesListGroup(item)), {
       items: (list.items || []).slice(0, state.gallery.visibleLimit),
       visible: next => (next.items || []).slice(0, state.gallery.visibleLimit),
-      label: "作品", moreParent: container
+      label: "作品", moreParent: container, reorderMetadata: true,
+      focusTarget(node, previous) {
+        const watch = previous.classList.contains("gallery-watch-toggle") && node.querySelector(".gallery-watch-toggle");
+        return watch || (node.matches(".gallery-tv-series-card") ? node : node.querySelector(".gallery-tv-series-card"));
+      }
     });
     if (galleryListRegistration?.grid === grid) {
       updateGalleryListMore();
@@ -2320,11 +2330,6 @@ function showMoreGalleryList(label = "") {
 
 function refreshGalleryList(options = {}) {
   if (state.activeView !== "gallery" || state.gallery.album || state.gallery.comic || state.gallery.media) return false;
-  if (!options.readerActive && ["media", "tv"].includes(state.gallery.mode) && hasSelectedTvSeries()
-      && els.workGrid.querySelector(".gallery-series-shell > .gallery-episode-filter")) {
-    renderGalleryResults({ preserveScroll: true });
-    return true;
-  }
   if (!options.readerActive && refreshGallerySummaryContent(options)) return true;
   const registration = galleryListRegistration, list = currentImageLibraryList();
   const registered = registration?.grid.isConnected && list && registration.key === list.key;
@@ -2341,29 +2346,32 @@ function refreshGalleryList(options = {}) {
       return true;
     }
   }
-  if (!registered) return false;
+  if (!registered) return refreshUnregisteredEpisodeShelf(options);
   if (options.loading !== undefined) { updateGalleryListMore(); return true; }
   const visible = registration.options.visible ? registration.options.visible(list) : list.items || [];
   const keys = visible.map(galleryListItemKey);
   const previousKeys = [...registration.entries.keys()];
-  // A changed ordering/removal requires the existing complete render contract.
-  if (keys.some(key => !key) || new Set(keys).size !== keys.length || previousKeys.some((key, index) => keys[index] !== key)) return false;
+  if (keys.some(key => !key) || new Set(keys).size !== keys.length) return refreshUnregisteredEpisodeShelf(options);
   const scroll = captureGalleryScrollPosition();
-  for (const [index, item] of visible.entries()) {
-    const key = keys[index], previous = registration.entries.get(key);
-    if (previous && (previous.item === item || JSON.stringify(previous.item) === JSON.stringify(item))) { previous.item = item; continue; }
-    const node = registration.createItem(item, index);
-    if (previous) {
-      const focused = previous.node.contains(document.activeElement) ? document.activeElement : null;
-      for (const image of previous.node.querySelectorAll("img")) {
-        galleryCoverObserver?.unobserve(image);
-        cancelGalleryPhotoCover(image);
-      }
-      previous.node.replaceWith(node);
-      if (focused) (registration.options.focusTarget?.(node, focused) || node).focus({ preventScroll: true });
-    } else registration.grid.append(node);
-    registration.entries.set(key, { item, node });
-    activateGalleryLazyImages(node, { append: true });
+  if (previousKeys.some((key, index) => keys[index] !== key)) {
+    const revision = registration.list.listRevision;
+    if (!registration.options.reorderMetadata || !options.listChanged || options.readerActive || registration.list !== options.previousList
+      || !revision || !list.listRevision || revision === list.listRevision
+      || !reconcileGalleryMetadataOrder(registration, visible, keys, previousKeys)) return refreshUnregisteredEpisodeShelf(options);
+  } else {
+    for (const [index, item] of visible.entries()) {
+      const key = keys[index], previous = registration.entries.get(key);
+      if (previous && sameGalleryListItem(previous.item, item)) { previous.item = item; continue; }
+      const node = registration.createItem(item, index);
+      if (previous) {
+        const focused = previous.node.contains(document.activeElement) ? document.activeElement : null;
+        releaseGalleryListImages(previous.node);
+        previous.node.replaceWith(node);
+        if (focused) (registration.options.focusTarget?.(node, focused) || node).focus({ preventScroll: true });
+      } else registration.grid.append(node);
+      registration.entries.set(key, { item, node });
+      activateGalleryLazyImages(node, { append: true });
+    }
   }
   registration.list = list;
   if (options.listChanged) {
@@ -2379,6 +2387,68 @@ function refreshGalleryList(options = {}) {
   updateGalleryListMore();
   // Existing rows retain geometry; avoid a full-tree synchronous scrollHeight read.
   if (window.scrollX !== scroll.left || window.scrollY !== scroll.top) window.scrollTo({ left: scroll.left, top: scroll.top, behavior: "auto" });
+  return true;
+}
+
+function sameGalleryListItem(previous, item) {
+  return previous === item || JSON.stringify(previous) === JSON.stringify(item);
+}
+
+function releaseGalleryListImages(node) {
+  for (const image of node.querySelectorAll("img")) {
+    galleryCoverObserver?.unobserve(image);
+    cancelGalleryPhotoCover(image);
+  }
+}
+
+function reconcileGalleryMetadataOrder(registration, items, keys, previousKeys) {
+  const { grid, entries } = registration;
+  const changed = new Set(), retained = [];
+  for (const [index, key] of keys.entries()) {
+    const previous = entries.get(key);
+    if (!previous) continue;
+    if (sameGalleryListItem(previous.item, items[index])) retained.push(key);
+    else changed.add(key);
+  }
+  const survivors = previousKeys.filter(key => !changed.has(key));
+  // Changed cards may move while their unchanged siblings stay mounted in order.
+  if (!retained.length || retained.length !== survivors.length || retained.some((key, index) => key !== survivors[index])
+    || grid.children.length !== entries.size || previousKeys.some((key, index) => entries.get(key).node !== grid.children[index])) return false;
+
+  const focused = document.activeElement;
+  let focusedKey = null;
+  for (const key of changed) {
+    const { node } = entries.get(key);
+    if (node.contains(focused)) focusedKey = key;
+    releaseGalleryListImages(node);
+    node.remove();
+  }
+  const next = new Map();
+  let before = grid.firstElementChild;
+  for (const [index, key] of keys.entries()) {
+    const item = items[index], previous = entries.get(key);
+    if (previous && !changed.has(key)) {
+      next.set(key, { item, node: previous.node });
+      before = previous.node.nextElementSibling;
+    } else {
+      const node = registration.createItem(item, index);
+      grid.insertBefore(node, before);
+      next.set(key, { item, node });
+      activateGalleryLazyImages(node, { append: true });
+    }
+  }
+  registration.entries = next;
+  if (focusedKey && document.activeElement === document.body) {
+    const { node } = next.get(focusedKey);
+    (registration.options.focusTarget?.(node, focused) || node).focus({ preventScroll: true });
+  }
+  return true;
+}
+
+function refreshUnregisteredEpisodeShelf(options) {
+  if (options.readerActive || !["media", "tv"].includes(state.gallery.mode) || !hasSelectedTvSeries()
+      || !els.workGrid.querySelector(".gallery-series-shell > .gallery-episode-filter")) return false;
+  renderGalleryResults({ preserveScroll: true });
   return true;
 }
 
@@ -3202,18 +3272,20 @@ function renderPagedPhotoShelf(container, list) {
     header.append(createPhotoSortControls(PHOTO_ALBUM_SORT_OPTIONS, "updated", list));
     container.append(header);
   }
-  renderPhotoPersonBar(container, Number(list.total || items.length));
+  const personCount = renderPhotoPersonBar(container, Number(list.total || items.length));
   const grid = renderPagedPhotoCards(items);
   grid.classList.add("gallery-photo-catalog-grid", "gallery-photo-albums-grid");
   container.append(grid);
   activateGalleryLazyImages(grid);
   if (!items.length) renderPagedImageLibraryMessage(container, "没有匹配的套图");
   appendPagedGalleryMore(container, list, "套图");
-  // A person-specific bar contains aggregate metadata; preserve its full fallback.
-  if (state.gallery.person === "all") registerGalleryList(grid, list, item => createPagedPhotoCard(item), {
+  registerGalleryList(grid, list, item => createPagedPhotoCard(item), {
     label: "套图", moreParent: container,
     focusTarget: photoCardFocusTarget,
-    refreshMetadata: next => { if (header) header.querySelector("span").textContent = `${formatNumber(next.total || 0)} 期`; }
+    refreshMetadata: next => {
+      if (header) header.querySelector("span").textContent = `${formatNumber(next.total || 0)} 期`;
+      if (personCount) personCount.textContent = `${formatNumber(Number(next.total || next.items.length))} 套图`;
+    }
   });
 }
 
@@ -3788,6 +3860,7 @@ function renderPhotoPersonBar(container, total) {
   actions.append(allButton, peopleButton);
   bar.append(text, actions);
   container.append(bar);
+  return meta;
 }
 
 function createMovieExploreItem(item, index) {
@@ -4045,6 +4118,54 @@ function renderSeriesEpisodeFilter() {
   return form;
 }
 
+function renderSelectedTvEpisodeShelf(container, list) {
+  const heading = document.createElement("div");
+  heading.className = "gallery-episode-section-head";
+  const title = document.createElement("h2");
+  title.textContent = "选集播放";
+  const summary = document.createElement("span");
+  heading.append(title, summary);
+
+  let hero = null, metadata = null;
+  const refreshMetadata = (data) => {
+    const items = data.items || [];
+    const nextMetadata = items.find((item) => item.tvSeries)?.tvSeries || null;
+    if (!hero || (nextMetadata !== metadata && JSON.stringify(nextMetadata) !== JSON.stringify(metadata))) {
+      const nextHero = createTvSeriesHero(items.length, nextMetadata);
+      if (hero) hero.bar.replaceWith(nextHero.bar);
+      else container.append(nextHero.bar);
+      hero = nextHero;
+    }
+    metadata = nextMetadata;
+    const count = formatNumber(metadata?.episodeCount || items.length);
+    if (hero.episodeCount.textContent !== count) hero.episodeCount.textContent = count;
+    const total = formatNumber(Number(data.total ?? items.length));
+    const text = state.gallery.episodeQuery ? `匹配 ${total} 集` : `${total} 集 · 点击卡片直接播放`;
+    if (summary.textContent !== text) summary.textContent = text;
+  };
+  refreshMetadata(list);
+  container.append(heading);
+
+  const visible = (data) => (data.items || []).slice(0, state.gallery.visibleLimit);
+  const createCard = (item, index) => createTvEpisodeCard(item,
+    !state.gallery.episodeQuery && item.seriesKey === state.gallery.seriesKey ? index + 1 : 0);
+  const items = visible(list);
+  const grid = document.createElement("div");
+  grid.className = "gallery-grid media-grid gallery-episode-grid";
+  for (const [index, item] of items.entries()) grid.append(createCard(item, index));
+  container.append(grid);
+  activateGalleryLazyImages(grid);
+  registerGalleryList(grid, list, createCard, { items, visible, moreParent: container, refreshMetadata });
+  if (galleryListRegistration?.grid === grid) updateGalleryListMore();
+  else if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = state.gallery.episodeQuery ? "本剧没有匹配的分集。"
+      : state.gallery.data ? `没有匹配的${galleryModeLabel(state.gallery.mode)}` : "正在等待图像资料库索引";
+    container.append(empty);
+  } else appendPagedGalleryMore(container, list, "");
+}
+
 function renderMediaShelf(container) {
   const page = getGalleryPage();
   const list = currentImageLibraryList();
@@ -4072,29 +4193,17 @@ function renderMediaShelf(container) {
     renderTvSeriesShelf(container);
     return;
   }
+  if (["media", "tv"].includes(state.gallery.mode) && hasSelectedTvSeries()) {
+    renderSelectedTvEpisodeShelf(container, list);
+    return;
+  }
   const items = filteredMediaItems();
   const visible = items.slice(0, state.gallery.visibleLimit);
   const total = Number(list.total ?? items.length);
-  const selectedSeries = ["media", "tv"].includes(state.gallery.mode) && hasSelectedTvSeries();
   renderWesternPersonBar(container, items.length);
-  renderTvSeriesBar(container, items.length);
-  if (selectedSeries) {
-    const heading = document.createElement("div");
-    heading.className = "gallery-episode-section-head";
-    const title = document.createElement("h2");
-    title.textContent = "选集播放";
-    const meta = document.createElement("span");
-    meta.textContent = state.gallery.episodeQuery ? `匹配 ${formatNumber(total)} 集` : `${formatNumber(total)} 集 · 点击卡片直接播放`;
-    heading.append(title, meta);
-    container.append(heading);
-  }
   const grid = document.createElement("div");
-  grid.className = `gallery-grid media-grid${selectedSeries ? " gallery-episode-grid" : ""}`;
-  for (const [index, item] of visible.entries()) {
-    if (selectedSeries) {
-      grid.append(createTvEpisodeCard(item, !state.gallery.episodeQuery && item.seriesKey === state.gallery.seriesKey ? index + 1 : 0));
-      continue;
-    }
+  grid.className = "gallery-grid media-grid";
+  for (const item of visible) {
     const doubanMetadata = item.mediaKind === "movie" ? item.movieMetadata : item.tvSeries;
     const cardItem = item.mediaKind === "movie"
       ? { ...item, title: movieDisplayTitle(item), coverUrl: item.movieMetadata?.coverUrl || item.coverUrl }
@@ -4123,8 +4232,7 @@ function renderMediaShelf(container) {
   if (!items.length) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
-    empty.textContent = selectedSeries && state.gallery.episodeQuery ? "本剧没有匹配的分集。"
-      : state.gallery.data ? `没有匹配的${galleryModeLabel(state.gallery.mode)}` : "正在等待图像资料库索引";
+    empty.textContent = state.gallery.data ? `没有匹配的${galleryModeLabel(state.gallery.mode)}` : "正在等待图像资料库索引";
     container.append(empty);
   } else if (visible.length < total) {
     const more = document.createElement("button");
@@ -4363,7 +4471,7 @@ function readerToolbar(title, meta, onBack, options = {}) {
   const navigation = options.albumId ? createPhotoReaderNavigation(options.albumId) : null;
   if (navigation) actions.append(navigation.group);
   if (options.markAlbum) actions.append(createPhotoAlbumMarkButton(options.markAlbum));
-  if (options.albumId && canManageWebLibrary(["local", "lan"].includes(state.accessMode))) actions.append(createPhotoRevealButton(options.albumId));
+  if (options.albumId && canManageWebLibrary() && isTrustedNetworkFeatureAvailable()) actions.append(createPhotoRevealButton(options.albumId));
   const setFitWidth = (fitWidth) => {
     if (!bar.isConnected || state.activeView !== "gallery" || state.gallery.fitWidth === fitWidth) return;
     const viewer = bar.parentElement?.querySelector(".gallery-reader-images");
@@ -4431,6 +4539,7 @@ function closeGalleryImagePager() {
 function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "", options = {}) {
   let list = (images || []).filter((image) => image?.url);
   if (!list.length) return;
+  galleryPagerGeneration += 1;
   closeGalleryImagePager();
   const opener = document.activeElement;
 
@@ -5558,7 +5667,7 @@ function photoReaderOptions(album) {
     sourceKey: albumId ? `photo:${albumId}` : "", previewUrl: album.coverUrl, fullImages: () => fullPhotoReaderImages({ id: albumId }),
     rememberPosition: photoPositionRecorder(album),
     refreshArchive: album.imageRevision ? (isCurrent, beforeReplace) => getGalleryPage().refreshPhotoReaderArchive(albumId, album.imageRevision, isCurrent, beforeReplace) : null,
-    saveCover: album.coverEditable && canManageWebLibrary(["local", "lan"].includes(state.accessMode)) ? (image, signal) => savePhotoReaderCover(albumId, image, signal) : null };
+    saveCover: album.coverEditable && canManageWebLibrary() ? (image, signal) => savePhotoReaderCover(albumId, image, signal) : null };
 }
 
 function photoPositionRecorder(album) {
@@ -5597,6 +5706,12 @@ function createPhotoResumeControl(album) {
     if (pending || !isCurrent()) return;
     const saved = photoReadingPositions.positionFor(album);
     if (!saved || saved.expired) { status.textContent = "阅读位置已更新"; return; }
+    const generation = galleryPagerGeneration;
+    const ownsResume = () => {
+      if (generation !== galleryPagerGeneration || !isCurrent()) return false;
+      const current = photoReadingPositions.recent().find(record => record.id === album.id);
+      return current?.archive === saved.archive && current.page === saved.page;
+    };
     pending = true;
     button.setAttribute("aria-disabled", "true");
     status.textContent = "";
@@ -5607,13 +5722,13 @@ function createPhotoResumeControl(album) {
         status.textContent = "正在读取阅读位置…";
         images = await options.fullImages();
       }
-      if (!isCurrent()) return;
+      if (!ownsResume()) return;
       const index = images.findIndex(image => Number(image?.index) === saved.page && image.url);
       if (index < 0) throw new Error("无法定位到上次阅读的图片");
       status.textContent = "";
       openGalleryImagePager(images, index, options.title, options.meta, options);
     } catch (error) {
-      if (isCurrent()) status.textContent = error.message || "阅读位置读取失败，请重试";
+      if (ownsResume()) status.textContent = error.message || "阅读位置读取失败，请重试";
     } finally {
       pending = false;
       button.removeAttribute("aria-disabled");
@@ -6130,7 +6245,7 @@ function createMovieInfoPanel(media, metadata = null, onBack = null) {
     doubanLink.textContent = "豆瓣";
     actions.append(doubanLink);
   }
-  if (!isTv && canManageWebLibrary(state.accessMode === "local") && openAdminScript) {
+  if (!isTv && canManageWebLibrary() && openAdminScript) {
     const calibrate = document.createElement("button");
     calibrate.type = "button";
     calibrate.className = "text-button";

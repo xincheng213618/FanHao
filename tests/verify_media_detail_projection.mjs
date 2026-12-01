@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
 import { createGalleryMetadataService } from "../src/modules/media/server/gallery-metadata-service.js";
 import { createImageLibraryService } from "../src/modules/content-index/server/image-library-service.js";
 import { createGalleryMediaService } from "../src/modules/media/server/gallery-media-service.js";
+import { createMediaRuntime } from "../src/modules/media/server/runtime.js";
 
 // Real publication/detail services and private SQLite only. The former path
 // ignores the new publication option and retains the original raw point reads.
@@ -78,6 +80,110 @@ function pair(initialize = true) { return { before: open(true, initialize), afte
 function exec(pair, statement) { pair.before.db.exec(statement); pair.after.db.exec(statement); }
 function response() { return { status: null, headers: null, body: null,
   writeHead(status, headers) { this.status = status; this.headers = headers; }, end(body) { this.body = body; } }; }
+
+async function verifyNativeCoverProjection() {
+  const gallery = createImageGalleryDbService({ dbPath: ":memory:", ensureDataDir() {} });
+  const db = gallery.getDb();
+  const prepare = db.prepare.bind(db);
+  const notFound = res => { res.writeHead(404); res.end(); };
+  const metadata = createGalleryMetadataService({ getImageGalleryDb: gallery.getDb, notFound });
+  const runtime = createMediaRuntime({ galleryMetadataService: metadata, notFound });
+  const cover = Buffer.alloc(128 * 1024, 44);
+  const metadataText = JSON.stringify({ description: "x".repeat(128 * 1024) });
+  const movieTable = "movie_metadata", tvTable = "tv_series_metadata";
+  let forceRaw = false, observed;
+  try {
+    prepare(`INSERT INTO movie_metadata(media_id,movie_title,cover_blob,actors_json,summary,info_json,json_ld_json,updated_at)
+      VALUES('movie','Fixture',?,?,?,'{}','{"@type":"Movie"}','fixture')`).run(cover, metadataText, metadataText);
+    prepare(`INSERT INTO tv_series_metadata(series_key,series_name,cover_blob,actors_json,summary,json_ld_json,updated_at)
+      VALUES('series','Fixture',?,?,?,?,'fixture')`).run(cover, metadataText, metadataText, metadataText);
+    const declarations = prepare(`SELECT sql FROM main.sqlite_schema WHERE type='table'
+      AND name IN ('movie_metadata','tv_series_metadata')`).all().map(row => row.sql);
+    db.prepare = function (query, ...args) {
+      const projected = query.includes("WITH cover_schema AS");
+      const raw = Object.values(sql).includes(query);
+      if (projected && forceRaw) throw new Error("fixture selects the original cover query");
+      const statement = prepare(query, ...args);
+      if (!projected && !raw) return statement;
+      return { get(...parameters) {
+        if (projected && forceRaw) throw new Error("fixture selects the original cover query");
+        const row = statement.get(...parameters);
+        observed.reads.push(projected ? "projection" : "raw");
+        observed.bodyBytes += row?.cover_blob?.byteLength || 0;
+        for (const [name, value] of Object.entries(row ?? {})) if (name !== "cover_blob") {
+          if (typeof value === "string") observed.metadataBytes += Buffer.byteLength(value);
+          else if (ArrayBuffer.isView(value)) observed.metadataBytes += value.byteLength;
+        }
+        return row;
+      } };
+    };
+    async function route(segment, old = false) {
+      forceRaw = old;
+      observed = { reads: [], bodyBytes: 0, metadataBytes: 0 };
+      const res = response();
+      try {
+        assert.equal(await runtime.routeMedia({ method: "GET" }, res, new URL(`http://fixture/media/${segment}`)), true);
+        return { result: { status: res.status, headers: res.headers, body: res.body }, observed };
+      } catch (error) {
+        return { result: { code: error.code, error: error.message }, observed };
+      }
+    }
+    async function compareCover(segment) {
+      const before = await route(segment, true);
+      const after = await route(segment);
+      assert.deepEqual(after.result, before.result);
+      return [before, after];
+    }
+    for (const segment of ["movie-cover/movie", "tv-series-cover/series"]) {
+      const [before, after] = await compareCover(segment);
+      assert.equal(after.result.status, 200);
+      assert.deepEqual(after.result.body, cover);
+      assert.deepEqual(before.observed.reads, ["raw"]);
+      assert.deepEqual(after.observed.reads, ["projection"]);
+      assert.deepEqual([before.observed.bodyBytes, after.observed.bodyBytes], [cover.length, cover.length]);
+      assert(before.observed.metadataBytes > 256 * 1024 && after.observed.metadataBytes < 100);
+    }
+    assert.equal((await compareCover("tv-series-cover/missing"))[1].result.status, 404);
+    for (const evidence of ["episode_count=7", "episode_duration='PT15M'", "info_json='{\"集数\":\"7\"}'",
+      "json_ld_json='{\"@graph\":[{\"@type\":\"TVEpisode\"}]}'"]) {
+      db.exec(`UPDATE movie_metadata SET episode_count=NULL,episode_duration=NULL,info_json='{}',json_ld_json='{}'; UPDATE movie_metadata SET ${evidence}`);
+      assert.equal((await compareCover("movie-cover/movie"))[1].result.status, 404);
+    }
+    db.exec("UPDATE movie_metadata SET json_ld_json='{}'");
+    for (const [value, expected] of [[Buffer.alloc(0), 200], ["legacy text", 200], ["head\0tail", 200],
+      ["\0tail", 404], ["", 404], [null, 404], [0, 404], [5, "ERR_INVALID_ARG_TYPE"]]) {
+      for (const [table, endpoint] of [[movieTable, "movie-cover/movie"], [tvTable, "tv-series-cover/series"]]) {
+        prepare(`UPDATE ${table} SET cover_blob=?`).run(value);
+        const { result } = (await compareCover(endpoint))[1];
+        assert.equal(result.status ?? result.code, expected);
+      }
+    }
+    prepare("UPDATE tv_series_metadata SET cover_blob=?").run(cover);
+    db.exec("ALTER TABLE tv_series_metadata ADD COLUMN extra INTEGER; UPDATE tv_series_metadata SET extra=9007199254740992");
+    const warn = console.warn, logs = [];
+    console.warn = (...args) => logs.push(args);
+    try { assert.equal((await compareCover("tv-series-cover/series"))[1].result.status, 404); }
+    finally { console.warn = warn; }
+    assert.equal(logs.length, 2, "native INTEGER decoding failures still reach the raw error path");
+    db.exec("UPDATE tv_series_metadata SET extra=NULL; CREATE TEMP VIEW tv_series_metadata AS SELECT series_key, cover_blob, cover_mime, 'error' AS status FROM main.tv_series_metadata");
+    const shadow = await route("tv-series-cover/series");
+    assert.equal(shadow.result.status, 404);
+    assert.deepEqual(shadow.observed.reads, ["raw"]);
+    db.exec("DROP VIEW temp.tv_series_metadata");
+    assert.deepEqual((await route("tv-series-cover/series")).observed.reads, ["projection"]);
+
+    // A reopen finalizes both native statements without changing the DB object.
+    db.close(); db.open();
+    db.exec(declarations.join("; "));
+    prepare("INSERT INTO tv_series_metadata(series_key,series_name,cover_blob,updated_at) VALUES ('series','Fresh',x'4142','fixture')").run();
+    const reopened = await route("tv-series-cover/series");
+    assert.deepEqual(reopened.result.body, Buffer.from("AB"));
+    assert.deepEqual(reopened.observed.reads, ["projection"]);
+  } finally {
+    db.prepare = prepare;
+    gallery.close();
+  }
+}
 
 function verifyMutableConnections() {
   for (const kind of ["facade", "facade-isOpen", "native-proxy"]) {
@@ -173,5 +279,6 @@ try {
     compare(missing.before, missing.after);
   } finally { console.warn = originalWarn; }
   verifyMutableConnections();
+  await verifyNativeCoverProjection();
   console.log(JSON.stringify({ ok: true, requests: 40, before: measured.before.metrics, current: measured.after.metrics }));
 } finally { for (const db of owners) if (db.isOpen) db.close(); }

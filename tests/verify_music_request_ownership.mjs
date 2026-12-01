@@ -39,6 +39,7 @@ function fixture(t, { mode = "library", saved = null } = {}) {
   let plays = 0;
   const player = {
     getAudio: () => audio,
+    progressPosition: () => audio.currentTime,
     load(track, autoplay) { loads.push({ track, autoplay }); audio.src = track.streamUrl || `/fixture/${track.id}`; audio.paused = !autoplay; },
     play() { plays += 1; audio.paused = false; }
   };

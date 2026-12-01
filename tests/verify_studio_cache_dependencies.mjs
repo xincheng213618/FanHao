@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import * as contracts from "../src/modules/fanhao/server/library/cache-contracts.js";
-import { readTableStampRow, tableStampValue } from "../src/modules/fanhao/server/library/table-stamp-query.js";
+import { createReadOnlyTableStampReader, readTableStampRow, tableStampValue } from "../src/modules/fanhao/server/library/table-stamp-query.js";
 import { createTableStampWorkerClient } from "../src/modules/fanhao/server/library/table-stamp-worker-client.js";
 import { createStudioService } from "../src/modules/fanhao/server/catalog/studio-service.js";
 import { createCodePrefixService } from "../src/modules/fanhao/server/catalog/code-prefix-service.js";
@@ -69,14 +69,14 @@ async function withDatabase(run, { legacyRefs = false, legacyAll = false } = {})
     assert(path.basename(resolved).startsWith("fanhao-studio-cache-"));
     for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
       assert(entry.isFile() && !entry.isSymbolicLink(), "fixture cleanup accepts only its generated files");
-      assert(["catalog.sqlite", "catalog.sqlite-journal", "catalog.sqlite-wal", "catalog.sqlite-shm"].includes(entry.name));
+      assert(/^(?:catalog|images)\.sqlite(?:-journal|-wal|-shm)?$/.test(entry.name));
       fs.unlinkSync(path.join(resolved, entry.name));
     }
     fs.rmdirSync(resolved);
   }
 }
 
-function harness(reader, { legacyStamp = false } = {}) {
+function harness(reader, { legacyStamp = false, catalogDb = reader } = {}) {
   const versions = new Map();
   const stampedTables = new Set();
   let stampRows = null;
@@ -110,7 +110,7 @@ function harness(reader, { legacyStamp = false } = {}) {
   };
   const composition = new Function(...Object.keys(bindings), `${functions}\nreturn {studioCatalogStamp,sortWorkList,workFacets,pagedWorksPayload};`)(...Object.values(bindings));
   const common = {
-    clampInteger, filterWorkList: workFilterService.filter, getCoreDb: () => reader,
+    clampInteger, filterWorkList: workFilterService.filter, getCoreDb: () => catalogDb,
     getLibrary: () => library, getStamp: composition.studioCatalogStamp,
     pagedWorksPayload: composition.pagedWorksPayload, publicRemoteUrl: (url) => url || "",
     sortWorkList: composition.sortWorkList, workFacets: composition.workFacets, workClassificationService,
@@ -197,6 +197,69 @@ function verifyLargeCatalogStamps() {
 }
 
 const cases = [
+  { name: "ranked-local-count-summary", async run({ reader, writer }, options) {
+    writer.exec(`
+      INSERT INTO makers
+      WITH RECURSIVE ids(id) AS (VALUES(1000) UNION ALL SELECT id+1 FROM ids WHERE id<2200)
+      SELECT id, CASE WHEN id=1500 THEN NULL ELSE printf('Remote %04d',id/2) END, 'remote', 'fixture', '2026' FROM ids;
+      INSERT INTO works
+      WITH RECURSIVE ids(id) AS (VALUES(3) UNION ALL SELECT id+1 FROM ids WHERE id<12000)
+      SELECT id, 'FIX-'||id, 'ok', CASE WHEN id%101>90 THEN '2025-03-01' END, '2026' FROM ids;
+      UPDATE works SET release_date=NULL WHERE id%1200=3;
+      INSERT INTO work_makers(work_id,maker_id,role,updated_at)
+      SELECT id, id%1200+1000, 'maker', '2026' FROM works WHERE id>2;
+      INSERT INTO work_makers(work_id,maker_id,role,updated_at)
+      VALUES (1,10,'label','2026'),(2,20,'maker','2026'),(3,20,'maker','2026'),(123,1800,'maker','2026');
+      INSERT INTO local_works(work_id,updated_at) VALUES (1,'2026'),(3,'2026'),(123,'2026');
+      INSERT INTO maker_external_refs(maker_id,url,updated_at) VALUES
+        (10,'https://fixture.invalid/a-tied','2026'),(10,'https://fixture.invalid/z-tied','2026'),
+        (1003,'https://fixture.invalid/z-null','2026'),(1003,'https://fixture.invalid/a-null','2026');
+    `);
+    const prepare = reader.prepare.bind(reader);
+    const rankedSql = [];
+    reader.prepare = (sql) => {
+      if (sql.trimStart().startsWith("WITH local_counts AS")) rankedSql.push(sql);
+      return prepare(sql);
+    };
+    const oldDb = { prepare };
+    const withoutClock = ({ sync, ...payload }) => ({ ...payload, sync: { ...sync, syncedAt: "" } });
+    const url = "/api/studios?limit=500&sort=localCount";
+    async function compare(path, expected) {
+      const standard = harness(reader, { ...options, catalogDb: oldDb });
+      const native = harness(reader, options);
+      rankedSql.length = 0;
+      const actual = await native.request(path);
+      assert.deepEqual(withoutClock(actual), withoutClock(await standard.request(path)));
+      assert.equal(rankedSql.length, expected ? 1 : 0, "only an eligible cold response can execute ranked SQL");
+      if (expected) assert(rankedSql[0].includes(`WHERE m.id${expected === "scan" ? " + 0" : ""} IN`));
+      assert.strictEqual(await native.request(path), actual);
+      assert.equal(rankedSql.length, expected ? 1 : 0, "the warm route must reuse its payload");
+      return actual;
+    }
+    const stock = await compare(url, "scan");
+    assert.equal(stock.total, 1203);
+    assert.deepEqual(stock.makers.slice(0, 2).map(row => [row.id, row.workCount, row.localWorkCount]), [["10", 2, 2], ["20", 2, 2]]);
+    await compare("/api/studios?limit=1000&sort=localCount");
+    await compare("/api/studios?limit=500&sort=localCount&q=remote");
+    await compare("/api/studios?limit=500");
+    writer.exec("INSERT INTO local_works(work_id,updated_at) SELECT id,'2027' FROM works WHERE id>3");
+    await compare(url);
+    writer.exec("DELETE FROM local_works WHERE updated_at='2027'");
+    writer.exec(`
+      CREATE INDEX fixture_ref_maker ON maker_external_refs(maker_id);
+      CREATE INDEX fixture_link_work ON work_makers(work_id);
+      CREATE INDEX fixture_link_maker ON work_makers(maker_id);
+      CREATE INDEX fixture_local_work ON local_works(work_id);
+    `);
+    await compare(url, "seek");
+    await compare("/api/studios?limit=3&sort=localCount", "seek");
+    reader.exec("CREATE TEMP TABLE local_works(id INTEGER PRIMARY KEY, work_id INTEGER, updated_at TEXT)");
+    await compare(url);
+    reader.exec("DROP TABLE temp.local_works");
+    writer.exec("DROP INDEX fixture_link_work; DELETE FROM local_works;");
+    const empty = await compare(url, "scan");
+    assert.equal(empty.makers.every(({ localWorkCount }) => localWorkCount === 0), true);
+  } },
   { name: "local-count-index", async run({ reader, writer }, options) {
     writer.exec(`
       INSERT INTO makers
@@ -313,6 +376,59 @@ const cases = [
       assert.notEqual(h.stamp(), next, "persistent actual worker must observe the next external UPDATE");
       assert.equal(maker(await h.snapshot()).url, "https://fixture.invalid/worker-update");
     } finally { await worker?.terminate(); }
+  } },
+  { name: "worker-stable-aggregate", async run({ reader, writer, databasePath }) {
+    let aggregateReads = 0;
+    let afterAggregateRead;
+    const read = createReadOnlyTableStampReader({
+      prepare(sql) {
+        const statement = reader.prepare(sql);
+        if (!sql.includes("AS row_count")) return statement;
+        return {
+          get() {
+            aggregateReads += 1;
+            const row = statement.get();
+            afterAggregateRead?.();
+            return row;
+          }
+        };
+      }
+    });
+    assert.equal(read("works").max_updated_at, "2026");
+    assert.equal(read("works").max_updated_at, "2026");
+    assert.equal(aggregateReads, 1, "the read-only reader must reuse a stable aggregate");
+    writer.exec("UPDATE works SET updated_at='2027' WHERE id=1");
+    afterAggregateRead = () => writer.exec("UPDATE works SET updated_at='2028' WHERE id=1");
+    assert.equal(read("works").max_updated_at, "2027");
+    afterAggregateRead = undefined;
+    assert.equal(read("works").max_updated_at, "2028", "a commit during a read must prevent reuse of its old snapshot");
+    assert.equal(read("works").max_updated_at, "2028");
+    assert.equal(aggregateReads, 3);
+
+    writer.exec("CREATE TABLE actor_profile_publications(person_id INTEGER PRIMARY KEY, operation_id TEXT, updated_at TEXT)");
+    writer.exec("INSERT INTO actor_profile_publications VALUES (1, 'before', '2026')");
+    const imageDbPath = path.join(path.dirname(databasePath), "images.sqlite");
+    const imageWriter = new DatabaseSync(imageDbPath);
+    let worker;
+    class FixtureWorker extends Worker {
+      constructor(url, options) { super(url, options); worker = this; }
+    }
+    try {
+      imageWriter.exec("CREATE TABLE images(id INTEGER PRIMARY KEY, updated_at TEXT); INSERT INTO images VALUES (1, '2026')");
+      const { refresh } = createTableStampWorkerClient({ dbPath: databasePath, imageDbPath, WorkerCtor: FixtureWorker });
+      const initialImage = await refresh("images");
+      assert.deepEqual(await refresh("work_covers"), initialImage);
+      assert.equal((await refresh("actor_profile_publications")).content_revision, "1:before");
+      writer.exec("UPDATE actor_profile_publications SET operation_id='after' WHERE person_id=1");
+      assert.equal((await refresh("actor_profile_publications")).content_revision, "1:after");
+      assert.deepEqual(await refresh("images"), initialImage);
+      imageWriter.exec("UPDATE images SET updated_at='2027' WHERE id=1");
+      assert.equal((await refresh("images")).max_updated_at, "2027");
+      assert.equal((await refresh("work_covers")).max_updated_at, "2027");
+    } finally {
+      await worker?.terminate();
+      imageWriter.close();
+    }
   } },
   { name: "worker-timeout-recovery", async run({ databasePath }) {
     const workers = [];

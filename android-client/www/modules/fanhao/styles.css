@@ -499,7 +499,8 @@ body.fanhao-work-detail-view .bottom-nav {
 }
 
 .person-detail-work-search,
-.person-detail-work-error {
+.person-detail-work-error,
+.fanhao-search-result-error {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -507,7 +508,8 @@ body.fanhao-work-detail-view .bottom-nav {
 
 .person-detail-work-search input,
 .person-detail-work-search button,
-.person-detail-work-error button {
+.person-detail-work-error button,
+.fanhao-search-result-error button {
   min-height: 44px;
   padding: 6px 10px;
   border: 1px solid var(--line);
@@ -519,12 +521,15 @@ body.fanhao-work-detail-view .bottom-nav {
 
 .person-detail-work-search input { flex: 1 1 auto; width: 100%; min-width: 0; }
 .person-detail-work-search button,
-.person-detail-work-error button { flex: 0 0 auto; color: var(--blue); font-weight: 800; }
+.person-detail-work-error button,
+.fanhao-search-result-error button { flex: 0 0 auto; color: var(--blue); font-weight: 800; }
 .person-detail-work-search :is(input, button):focus-visible,
-.person-detail-work-error button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.person-detail-work-error button:focus-visible,
+.fanhao-search-result-error button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
 .person-detail-work-results { display: grid; min-width: 0; gap: 8px; }
 .person-detail-work-count { margin: 0; color: var(--muted); font-size: 12px; }
-.person-detail-work-error { justify-content: space-between; }
+.person-detail-work-error,
+.fanhao-search-result-error { justify-content: space-between; }
 
 .person-detail-work-toolbar,
 .work-detail-toolbar,

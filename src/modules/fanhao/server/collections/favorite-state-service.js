@@ -40,10 +40,10 @@ export function createFavoriteStateService({
     return counts;
   }
 
-  function publicFavoriteFolders() {
+  function publicFavoriteSummary() {
     const userState = getUserState();
     const counts = favoriteFolderCounts();
-    return Object.entries(userState.favoriteFolders || userStateService.defaultFavoriteFolders())
+    const favoriteFolders = Object.entries(userState.favoriteFolders || userStateService.defaultFavoriteFolders())
       .map(([id, folder]) => ({
         id,
         name: userStateService.cleanFavoriteFolderName(folder?.name) || defaultFavoriteFolderName,
@@ -55,6 +55,13 @@ export function createFavoriteStateService({
         if (b.id === defaultFavoriteFolderId) return 1;
         return String(a.createdAt || "").localeCompare(String(b.createdAt || "")) || a.name.localeCompare(b.name, "zh-Hans-CN");
       });
+    let favoriteCount = 0;
+    for (const count of counts.values()) favoriteCount += count;
+    return { favoriteCount, favoriteFolders };
+  }
+
+  function publicFavoriteFolders() {
+    return publicFavoriteSummary().favoriteFolders;
   }
 
   function publicFavoriteForWork(workId) {
@@ -292,6 +299,7 @@ export function createFavoriteStateService({
     moveFavoritesToFolder,
     normalizeFavoriteFolderId,
     publicFavoriteFolders,
+    publicFavoriteSummary,
     publicFavoriteForWork,
     removeFavorites,
     renameFavoriteFolder,

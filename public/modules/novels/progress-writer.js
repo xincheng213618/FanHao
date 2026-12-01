@@ -115,14 +115,21 @@ export function createNovelProgressWriter({
     drain();
   }
 
-  return { save, flushKeepalive, resume };
+  function pendingAutomatic(identity) {
+    const key = recordKey(identity);
+    const writing = active?.record;
+    return automatic.get(key)?.record
+      || (writing && !writing.explicit && recordKey(writing) === key ? writing : null);
+  }
+
+  return { save, flushKeepalive, resume, pendingAutomatic };
 }
 
 function recordKey(record) {
   return JSON.stringify([
     record.bookId,
-    record.sourceRealm ?? record.body.sourceRealm ?? "",
-    record.catalogRevision ?? record.body.catalogRevision ?? ""
+    record.sourceRealm ?? record.body?.sourceRealm ?? "",
+    record.catalogRevision ?? record.body?.catalogRevision ?? ""
   ]);
 }
 

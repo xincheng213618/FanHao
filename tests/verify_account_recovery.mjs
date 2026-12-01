@@ -21,8 +21,8 @@ async function create(username, setup = false) {
   const response = await api(setup ? "/setup" : "/register", { body: { username, password, client: "android" } });
   assert.equal(response.status, 201); secrets.push(response.body.token); return response.body;
 }
-async function issue(admin, target) {
-  const response = await api(`/admin/users/${target.user.id}/password-reset`, { token: admin.token, body: { currentPassword: password } });
+async function issue(admin, target, headers) {
+  const response = await api(`/admin/users/${target.user.id}/password-reset`, { token: admin.token, body: { currentPassword: password }, headers });
   assert.equal(response.status, 201); assert.equal(response.body.reset.username, target.user.username);
   assert.equal(response.body.reset.expiresAt, time + 30 * 60000); assert.match(response.body.reset.code, /^FHR-[A-Za-z0-9_-]{32}$/);
   secrets.push(response.body.reset.code); return response.body.reset.code;
@@ -124,6 +124,15 @@ try {
   store.updateSettings({ registrationEnabled: true, invitationRequired: false }, admin.user.id);
   assert.equal(store.listAudit().total, 10000); assert.equal(store.listAudit().events[0].action, "registration.changed");
   assert.equal(store.listAudit({ offset: 9950 }).events.length, 50);
+
+  const remote = { Origin: base, "X-Forwarded-For": "203.0.113.10" };
+  const adminCode = await issue(admin, admin, remote);
+  const resetAdmin = await reset(admin.user.username, adminCode, { token: admin.token, headers: remote });
+  assert.equal(resetAdmin.status, 200);
+  assert.equal(await valid(admin.token), 401);
+  const loginAdmin = await api("/login", { body: { username: admin.user.username, password: newPassword }, headers: remote });
+  assert.equal(loginAdmin.status, 200);
+  assert.equal(loginAdmin.body.user.role, "admin");
 
   time += 900001;
   for (let i = 0; i < 20; i++) assert.equal((await reset("unknown", "FHR-" + "x".repeat(32), { headers: { "X-Forwarded-For": `203.0.113.${i + 1}` } })).status, 400);

@@ -1,30 +1,30 @@
-import { deleteJson as deleteMusicApiJson, fetchJson as fetchMusicApiJson, postJson as postMusicApiJson, putJson as putMusicApiJson } from "../../js/api.js?v=assets-840c3df8b9e4";
+import { deleteJson as deleteMusicApiJson, fetchJson as fetchMusicApiJson, postJson as postMusicApiJson, putJson as putMusicApiJson } from "../../js/api.js?v=assets-7b1ec4efd8a5";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../../js/account-owner.js";
-import { absoluteUrl } from "../../js/image.js?v=assets-840c3df8b9e4";
+import { absoluteUrl } from "../../js/image.js?v=assets-7b1ec4efd8a5";
 import { formatBytes, formatCompact, formatNumber } from "../../js/format.js";
-import { buildTrackVersionGroups, findTrackVersionGroup, getTrackVersionInfo } from "./track-versions.js?v=assets-840c3df8b9e4";
-import { createMusicSearchController } from "./music-search-controller.js?v=assets-840c3df8b9e4";
-import { createMusicSheets } from "./music-sheets.js?v=assets-840c3df8b9e4";
-import { createMusicHomeView } from "./music-home-view.js?v=assets-840c3df8b9e4";
-import { createMusicPlaylistView } from "./music-playlist-view.js?v=assets-840c3df8b9e4";
-import { createMusicAutoCollectionView } from "./music-auto-collection-view.js?v=assets-840c3df8b9e4";
-import { createMusicHistoryActionsView } from "./music-history-actions-view.js?v=assets-840c3df8b9e4";
-import { createMusicListRequestBuilder } from "./music-list-request.js?v=assets-840c3df8b9e4";
-import { createMusicListPagination } from "./music-list-pagination.js?v=assets-840c3df8b9e4";
-import { createMusicBatchQueue } from "./music-batch-queue.js?v=assets-840c3df8b9e4";
-import { openMusicQueueSearch } from "./music-queue-search.js?v=assets-840c3df8b9e4";
-import { openMusicQueuePosition } from "./music-queue-position.js?v=assets-840c3df8b9e4";
-import { createMusicCatalogueRequests } from "./music-catalogue-requests.js?v=assets-840c3df8b9e4";
-import { createMusicCatalogueRefresh } from "./music-catalogue-refresh.js?v=assets-840c3df8b9e4";
-import { createMusicLibraryView } from "./music-library-view.js?v=assets-840c3df8b9e4";
-import { createMusicLibrarySort } from "./music-library-sort.js?v=assets-840c3df8b9e4";
+import { buildTrackVersionGroups, findTrackVersionGroup, getTrackVersionInfo } from "./track-versions.js?v=assets-7b1ec4efd8a5";
+import { createMusicSearchController } from "./music-search-controller.js?v=assets-7b1ec4efd8a5";
+import { createMusicSheets } from "./music-sheets.js?v=assets-7b1ec4efd8a5";
+import { createMusicHomeView } from "./music-home-view.js?v=assets-7b1ec4efd8a5";
+import { createMusicPlaylistView } from "./music-playlist-view.js?v=assets-7b1ec4efd8a5";
+import { createMusicAutoCollectionView } from "./music-auto-collection-view.js?v=assets-7b1ec4efd8a5";
+import { createMusicHistoryActionsView } from "./music-history-actions-view.js?v=assets-7b1ec4efd8a5";
+import { createMusicListRequestBuilder } from "./music-list-request.js?v=assets-7b1ec4efd8a5";
+import { createMusicListPagination } from "./music-list-pagination.js?v=assets-7b1ec4efd8a5";
+import { createMusicBatchQueue } from "./music-batch-queue.js?v=assets-7b1ec4efd8a5";
+import { openMusicQueueSearch } from "./music-queue-search.js?v=assets-7b1ec4efd8a5";
+import { openMusicQueuePosition } from "./music-queue-position.js?v=assets-7b1ec4efd8a5";
+import { createMusicCatalogueRequests } from "./music-catalogue-requests.js?v=assets-7b1ec4efd8a5";
+import { createMusicCatalogueRefresh } from "./music-catalogue-refresh.js?v=assets-7b1ec4efd8a5";
+import { createMusicLibraryView } from "./music-library-view.js?v=assets-7b1ec4efd8a5";
+import { createMusicLibrarySort } from "./music-library-sort.js?v=assets-7b1ec4efd8a5";
 import { createMusicControlFocus } from "./music-control-focus.js";
-import { createMusicTrackPreferences } from "./music-track-preferences.js?v=assets-840c3df8b9e4";
-import { createMusicCollectionView } from "./music-collection-view.js?v=assets-840c3df8b9e4";
-import { createMusicProgressWriter } from "./music-progress-writer.js?v=assets-840c3df8b9e4";
-import { createMusicProgressSession, createMusicPlayedReport } from "./progress-session.js?v=assets-840c3df8b9e4";
-import { captureMusicProgressOwner, sendMusicProgress } from "./progress-transport.js?v=assets-840c3df8b9e4";
-import { createMusicAudioSourceStore } from "./music-audio-source.js?v=assets-840c3df8b9e4";
+import { createMusicTrackPreferences } from "./music-track-preferences.js?v=assets-7b1ec4efd8a5";
+import { createMusicCollectionView } from "./music-collection-view.js?v=assets-7b1ec4efd8a5";
+import { createMusicProgressWriter } from "./music-progress-writer.js?v=assets-7b1ec4efd8a5";
+import { createMusicProgressSession, createMusicPlayedReport } from "./progress-session.js?v=assets-7b1ec4efd8a5";
+import { captureMusicProgressOwner, sendMusicProgress } from "./progress-transport.js?v=assets-7b1ec4efd8a5";
+import { createMusicAudioSourceStore } from "./music-audio-source.js?v=assets-7b1ec4efd8a5";
 import {
   DEFAULT_MODE,
   DEFAULT_SORT,
@@ -83,9 +83,9 @@ import {
   clearPlaybackQueuePreference,
   readLastTrackPreference,
   writeLastTrackPreference
-} from "./music-state.js?v=assets-840c3df8b9e4";
+} from "./music-state.js?v=assets-7b1ec4efd8a5";
 
-export { selectTrackByVersionStrategy, shuffleTrackQueue } from "./music-state.js?v=assets-840c3df8b9e4";
+export { selectTrackByVersionStrategy, shuffleTrackQueue } from "./music-state.js?v=assets-7b1ec4efd8a5";
 
 const DEFAULT_LIMIT = 80;
 const AUTO_COLLECTION_LIMIT = 300;
@@ -193,6 +193,7 @@ export function createMusicViews(deps) {
   });
 
   let audio = null;
+  let audioPlayback = null;
   const audioEventTargets = new WeakSet();
   const audioSourceStore = createMusicAudioSourceStore({ fetchImpl: (...args) => window.fetch(...args) });
   let playReportSession = 0;
@@ -219,6 +220,8 @@ export function createMusicViews(deps) {
     }
   });
   let lyricRaf = 0;
+  let lyricForcePending = false;
+  const lyricTimesByLines = new WeakMap();
   let progressBindings = [];
   const mountedTrackLists = new WeakMap();
   let mountedQueueList = null;
@@ -243,6 +246,7 @@ export function createMusicViews(deps) {
   let gaplessPreloadAudio = null;
   let gaplessPreloadTrackId = "";
   let gaplessPreloadActiveUrl = "";
+  let gaplessPreloadAccount = null;
   let gaplessHandoffPending = false;
   let moduleActive = false;
   let musicRenderGeneration = 0;
@@ -1104,10 +1108,12 @@ export function createMusicViews(deps) {
       if (!isCurrent()) return;
       accountScope = accountPayloadOwner(data) || accountScope;
       if (!isCurrent()) return;
+      saveProgress();
       cancelCrossfade();
       gaplessHandoffPending = false;
       const hasRequestedSeek = Object.prototype.hasOwnProperty.call(options, "seekMs");
-      const requestedSeekMs = Math.max(0, Number(options.seekMs || 0));
+      const requestedSeek = Number(options.seekMs);
+      const requestedSeekMs = Number.isFinite(requestedSeek) ? Math.max(0, requestedSeek) : 0;
       state.current = hasRequestedSeek ? trackPreferences.clone(data.track, { positionMs: requestedSeekMs }) : data.track;
       state.lyrics = data.lyrics || { lines: [], raw: "" };
       state.prevId = data.prevId || "";
@@ -1133,10 +1139,10 @@ export function createMusicViews(deps) {
       }
       const prepared = preparation?.source;
       if (prepared && prepared.url !== absoluteUrl(activeUrl, state.current?.streamUrl)) preparation.controller.abort();
-      const loaded = await loadAudioTrack(state.current, options.autoplay !== false, isCurrent, activeUrl, prepared);
+      const loaded = await loadAudioTrack(state.current, options.autoplay !== false, isCurrent, activeUrl, prepared,
+        hasRequestedSeek ? requestedSeekMs / 1000 : null, accountScope);
       if (!loaded || !isCurrent() || state.current?.id !== id) return;
       state.loading = false;
-      if (hasRequestedSeek && audio.readyState >= 1) audio.currentTime = requestedSeekMs / 1000;
       scheduleGaplessPreload();
       renderShell();
       if (options.openLyrics && hasLyrics()) window.requestAnimationFrame(() => updateLyricHighlight(true));
@@ -1171,19 +1177,48 @@ export function createMusicViews(deps) {
     state.queue = [track, ...queue];
   }
 
-  async function loadAudioTrack(track, autoplay, guard = () => true, activeUrl = getActiveUrl(), prepared = null) {
+  async function loadAudioTrack(track, autoplay, guard = () => true, activeUrl = getActiveUrl(), prepared = null, start = null, accountScope = null) {
     if (!track?.streamUrl || !guard()) return false;
     ensureAudio();
     const target = absoluteUrl(activeUrl, track.streamUrl);
     const targetAudio = audio;
+    const playback = createAudioPlayback(targetAudio, track.id, activeUrl, accountScope || captureAccountOwner(activeUrl));
+    playback.pendingSeek = start;
+    audioPlayback = playback;
     const loaded = await audioSourceStore.load("current", targetAudio, target, {
       clearBefore: true,
       prepared,
-      guard: () => targetAudio === audio && state.current?.id === track.id && guard()
+      guard: () => currentAudioPlayback(targetAudio) === playback && guard(),
+      onAttach: source => { playback.source = source; }
     });
-    if (!loaded || !guard()) return false;
+    if (!loaded || !guard() || attachedAudioPlayback(targetAudio) !== playback) return false;
+    if (!playback.metadataReady && playback.pendingSeek !== null) targetAudio.currentTime = playback.pendingSeek;
     targetAudio.playbackRate = state.playbackSpeed;
     if (autoplay) playAudio();
+    return true;
+  }
+
+  function createAudioPlayback(target, trackId, activeUrl, accountScope) {
+    return { target, trackId, activeUrl, accountScope, session: playReportSession, source: "", metadataReady: false, pendingSeek: null };
+  }
+
+  function currentAudioPlayback(target = audio) {
+    const playback = audioPlayback;
+    return playback && target === audio && target === playback.target && playback.trackId === state.current?.id
+      && playback.activeUrl === currentPlaybackUrl && playback.session === playReportSession
+      && isAccountOwnerCurrent(playback.accountScope) ? playback : null;
+  }
+
+  function attachedAudioPlayback(target = audio) {
+    const playback = currentAudioPlayback(target);
+    return playback?.source && target.src === playback.source ? playback : null;
+  }
+
+  function seekCurrentAudio(seconds) {
+    const playback = currentAudioPlayback();
+    if (!playback || !Number.isFinite(seconds)) return false;
+    if (!playback.metadataReady) playback.pendingSeek = seconds;
+    if (attachedAudioPlayback() === playback) audio.currentTime = seconds;
     return true;
   }
 
@@ -1202,34 +1237,39 @@ export function createMusicViews(deps) {
     if (!target || audioEventTargets.has(target)) return;
     audioEventTargets.add(target);
     target.addEventListener("play", () => {
-      if (target !== audio) return;
+      if (!attachedAudioPlayback(target) || target.paused) return;
       state.playing = true;
       reportPlayedOnce();
       updatePlaybackUi();
     });
     target.addEventListener("pause", () => {
-      if (target !== audio) return;
+      if (!attachedAudioPlayback(target) || !target.paused) return;
       state.playing = false;
       saveProgressSoon();
       updatePlaybackUi();
     });
     target.addEventListener("loadedmetadata", () => {
-      if (target !== audio) return;
-      const position = Number(state.current?.positionMs || 0);
-      if (position > 0 && Number.isFinite(target.duration) && position / 1000 < target.duration - 3) {
-        target.currentTime = position / 1000;
-      }
+      const playback = attachedAudioPlayback(target);
+      if (!playback || playback.metadataReady || target.readyState < 1 || (target.currentSrc && target.currentSrc !== playback.source)) return;
+      const pendingSeek = playback.pendingSeek;
+      const saved = Number(state.current?.positionMs || 0) / 1000;
+      playback.metadataReady = true;
+      playback.pendingSeek = null;
+      if (pendingSeek !== null) target.currentTime = Number.isFinite(target.duration) ? Math.min(pendingSeek, target.duration) : pendingSeek;
+      else if (saved > 0 && Number.isFinite(target.duration) && saved < target.duration - 3) target.currentTime = saved;
+      if (!target.paused) reportPlayedOnce({ claim: false });
       updatePlaybackUi();
     });
     target.addEventListener("timeupdate", () => {
-      if (target !== audio) return;
+      const playback = attachedAudioPlayback(target);
+      if (!playback) return;
       updatePlaybackUi();
       if (state.fullscreen) updateLyricHighlight();
       saveProgressSoon();
-      maybePromoteGaplessPreload(target);
+      if (playback.metadataReady) maybePromoteGaplessPreload(target);
     });
     target.addEventListener("ended", () => {
-      if (target !== audio) return;
+      if (!attachedAudioPlayback(target)?.metadataReady || target.ended === false) return;
       saveProgressSoon(0);
       if (sleepAfterCurrentTimerActive()) {
         expireSleepTimer();
@@ -1245,7 +1285,7 @@ export function createMusicViews(deps) {
       playAdjacent(1, { wrap: state.repeat === "all" }).catch(() => {});
     });
     target.addEventListener("error", () => {
-      if (target !== audio) return;
+      if (!attachedAudioPlayback(target)) return;
       state.status = "音频播放失败";
       state.playing = false;
       renderMusicUiPreservingSearch();
@@ -1269,8 +1309,7 @@ export function createMusicViews(deps) {
     playbackSettingsSession = null;
     progressBindings = [];
     currentLyricIndex = -1;
-    if (lyricRaf) window.cancelAnimationFrame(lyricRaf);
-    lyricRaf = 0;
+    cancelLyricHighlight();
     mountedQueueList = null;
     mountedMusicShell = mountedFullPlayer = null;
     els.viewContent.innerHTML = "";
@@ -1294,12 +1333,11 @@ export function createMusicViews(deps) {
           collectionView.renderBrowserToolbar(),
           collectionView.renderBrowserContent()
         );
-      } else if (playlistDetail) {
-        shell.append(renderPlaylistHero(), renderPlaylistListHeader());
-        shell.append(renderCollectionSearch(), renderCollectionSearchResults());
-      } else if (autoCollectionDetail) {
-        shell.append(renderAutoCollectionHero(), renderAutoCollectionListHeader());
-        shell.append(renderCollectionSearch(), renderCollectionSearchResults());
+      } else if (playlistDetail || autoCollectionDetail) {
+        if (playlistDetail) shell.append(renderPlaylistHero(), renderPlaylistListHeader());
+        else shell.append(renderAutoCollectionHero(), renderAutoCollectionListHeader());
+        const search = collectionSearchSnapshot();
+        shell.append(renderCollectionSearch(search), renderCollectionSearchResults(search));
       } else if (focusedLibrary) {
         const tracks = Array.isArray(state.data?.tracks) ? state.data.tracks : [];
         shell.append(focusedLibraryView.renderHeader(openMusicSearch), focusedLibraryView.renderToolbar());
@@ -1379,7 +1417,7 @@ export function createMusicViews(deps) {
   }
 
   function bindMountedFullPlayer(full, owner) {
-    const mounted = { full, owner };
+    const mounted = { full, owner, lyricLines: full.querySelector(".music-mobile-full-lyric-lines"), activeLyricRow: null };
     mountedFullPlayer = mounted;
     guardMusicSurface(full, () => mountedFullPlayer === mounted && ownsMusicShell(owner)
       && state.fullscreen && full.isConnected && full.parentElement === owner.shell);
@@ -1397,8 +1435,7 @@ export function createMusicViews(deps) {
       : !mounted || mounted.owner !== owner || !mounted.full.isConnected || mounted.full.parentElement !== owner.shell) return false;
     playbackSettingsSession = null;
     currentLyricIndex = -1;
-    if (lyricRaf) window.cancelAnimationFrame(lyricRaf);
-    lyricRaf = 0;
+    cancelLyricHighlight();
     mountedQueueList = null;
     if (state.fullscreen) {
       const full = renderFullPlayer();
@@ -3162,7 +3199,7 @@ export function createMusicViews(deps) {
       || (!collectionDataCurrent() && !collectionSearchRequest && !collectionSearchError);
   }
 
-  function renderCollectionSearch() {
+  function renderCollectionSearch({ status: matchStatus }) {
     const form = document.createElement("form");
     form.className = "music-mobile-collection-search";
     form.setAttribute("role", "search");
@@ -3204,7 +3241,7 @@ export function createMusicViews(deps) {
     });
     const status = document.createElement("small");
     status.setAttribute("role", "status");
-    status.textContent = collectionSearchStatus();
+    status.textContent = matchStatus;
     form.append(input, clear, status);
     return form;
   }
@@ -3215,19 +3252,27 @@ export function createMusicViews(deps) {
       .some(value => normalizeSearchComparison(value).includes(needle)) ? [index] : []);
   }
 
-  function collectionSearchStatus() {
-    if (collectionSearchRequest) return "正在搜索歌单";
-    if (!state.collectionQuery || !collectionDataCurrent()) return "";
-    const tracks = state.data?.tracks || [];
-    return state.mode === "smart" ? `匹配 ${formatNumber(state.data?.total ?? tracks.length)} 首`
-      : `匹配 ${formatNumber(localCollectionPositions(tracks).length)} / 共 ${formatNumber(tracks.length)} 首`;
+  function collectionSearchSnapshot() {
+    const tracks = Array.isArray(state.data?.tracks) ? state.data.tracks : [];
+    const current = !state.collectionQuery || (!collectionSearchRequest && collectionDataCurrent());
+    const search = { tracks, current, indices: null, status: "" };
+    if (collectionSearchRequest) {
+      search.status = "正在搜索歌单";
+    } else if (state.collectionQuery && current) {
+      if (state.mode === "smart") {
+        search.status = `匹配 ${formatNumber(state.data?.total ?? tracks.length)} 首`;
+      } else {
+        search.indices = localCollectionPositions(tracks);
+        search.status = `匹配 ${formatNumber(search.indices.length)} / 共 ${formatNumber(tracks.length)} 首`;
+      }
+    }
+    return search;
   }
 
-  function renderCollectionSearchResults() {
+  function renderCollectionSearchResults({ tracks, current, indices }) {
     const playlist = state.mode === "playlist";
-    const tracks = Array.isArray(state.data?.tracks) ? state.data.tracks : [];
     let content;
-    if (collectionSearchRequest || collectionSearchError || (state.collectionQuery && !collectionDataCurrent())) {
+    if (collectionSearchRequest || collectionSearchError || !current) {
       content = document.createElement("div");
       content.className = "music-mobile-list";
       const message = messageBox(collectionSearchError || (collectionSearchRequest ? "正在搜索歌单" : state.status || "正在读取音乐库"));
@@ -3246,8 +3291,7 @@ export function createMusicViews(deps) {
         });
         content.append(retry);
       }
-    } else if (state.collectionQuery && state.mode !== "smart") {
-      const indices = localCollectionPositions(tracks);
+    } else if (indices) {
       content = renderTrackList({ tracks: indices.map(index => tracks[index]), indices, showLoadMore: false, empty: "没有匹配的歌曲" });
     } else if (state.collectionQuery || state.loading || tracks.length) {
       content = renderTrackList({ showLoadMore: !playlist, empty: state.collectionQuery ? "没有匹配的歌曲" : "" });
@@ -3266,8 +3310,9 @@ export function createMusicViews(deps) {
     input.dataset.query = state.collectionQuery;
     input.disabled = collectionSearchDisabled();
     form.querySelector("button").disabled = input.disabled || !state.collectionQuery;
-    form.querySelector("small").textContent = collectionSearchStatus();
-    previous.replaceWith(renderCollectionSearchResults());
+    const search = collectionSearchSnapshot();
+    form.querySelector("small").textContent = search.status;
+    previous.replaceWith(renderCollectionSearchResults(search));
     els.viewMeta.textContent = state.status || musicMeta(state.data);
     updatePlaybackUi();
   }
@@ -3603,23 +3648,21 @@ export function createMusicViews(deps) {
 
   function miniPlayerTrackKey(track) {
     if (!track) return "";
-    return [track.id || "", track.coverUrl || "", track.album || "", track.title || "", track.artist || ""].join("\u0001");
+    return JSON.stringify([track.id || "", track.coverUrl || "", track.album || "", track.title || "", track.artist || ""]);
   }
 
-  function updateMountedMiniPlayerTrack() {
-    const player = els.viewContent?.querySelector(".music-mobile-mini-player");
+  function updateMountedMiniPlayerTrack(player) {
     if (!player) return;
     const track = state.current || state.queue[0] || null;
     const nextKey = miniPlayerTrackKey(track);
+    if (player.dataset.trackKey === nextKey) return;
     const open = player.querySelector(".music-mobile-mini-open");
     if (open) {
       open.disabled = !track;
       open.setAttribute("aria-label", miniPlayerOpenLabel(track));
+      open.querySelector(".music-mobile-cover")?.replaceWith(renderCover(track || { title: "音乐" }, "bar"));
     }
-    if (player.dataset.trackKey !== nextKey) {
-      open?.querySelector(".music-mobile-cover")?.replaceWith(renderCover(track || { title: "音乐" }, "bar"));
-      player.dataset.trackKey = nextKey;
-    }
+    player.dataset.trackKey = nextKey;
     const text = player.querySelector(".music-mobile-mini-text");
     const title = text?.querySelector("strong");
     const meta = text?.querySelector("small");
@@ -4076,7 +4119,7 @@ export function createMusicViews(deps) {
         trigger: () => current() ? (mountedQueueList.search.disabled ? mountedQueueList.close : mountedQueueList.search) : null,
         isCurrent: current,
         readQueue: () => mountedQueueList.queue,
-        isCurrentTrack: track => state.current?.id === track.id,
+        readCurrentTrackId: () => state.current?.id,
         resolveRow: track => {
           if (!current() || mountedQueueList.queue !== state.queue) return null;
           const index = state.queue.findIndex(item => item.id === track.id);
@@ -4259,7 +4302,7 @@ export function createMusicViews(deps) {
     progress.addEventListener("input", () => {
       if (!isCurrent()) return;
       if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
-      audio.currentTime = (Number(progress.value || 0) / 1000) * audio.duration;
+      if (!seekCurrentAudio((Number(progress.value || 0) / 1000) * audio.duration)) return;
       updatePlaybackUi();
       void refreshProgressClock();
     });
@@ -4914,6 +4957,8 @@ export function createMusicViews(deps) {
 
   function playAudio() {
     ensureAudio();
+    const playback = attachedAudioPlayback();
+    if (!playback) return;
     const target = audio;
     const trackId = state.current?.id;
     const playbackUrl = currentPlaybackUrl;
@@ -4921,7 +4966,7 @@ export function createMusicViews(deps) {
     const selection = openTrackGeneration;
     const isCurrent = () => target === audio && state.current?.id === trackId
       && currentPlaybackUrl === playbackUrl && playReportSession === session
-      && openTrackGeneration === selection;
+      && openTrackGeneration === selection && attachedAudioPlayback(target) === playback;
     const shouldFade = state.fadeSeconds > 0 && target.paused;
     cancelAudioFade();
     target.volume = shouldFade ? 0 : state.volume;
@@ -5106,7 +5151,8 @@ export function createMusicViews(deps) {
   }
 
   function scheduleGaplessPreload() {
-    if (!transitionPreloadEnabled() || !state.current || !state.queue.length || gaplessHandoffPending) {
+    const playback = attachedAudioPlayback();
+    if (!playback || !transitionPreloadEnabled() || !state.queue.length || gaplessHandoffPending) {
       clearGaplessPreload();
       return;
     }
@@ -5115,18 +5161,21 @@ export function createMusicViews(deps) {
       clearGaplessPreload();
       return;
     }
+    const { activeUrl, accountScope } = playback;
     if (gaplessPreloadAudio && gaplessPreloadTrackId === candidate.id
-        && gaplessPreloadActiveUrl === (currentPlaybackUrl || getActiveUrl())) return;
+        && gaplessPreloadActiveUrl === activeUrl && isAccountOwnerCurrent(gaplessPreloadAccount)) return;
     clearGaplessPreload();
+    if (accountScope.owner === "pending") return;
     gaplessPreloadTrackId = candidate.id;
-    gaplessPreloadActiveUrl = currentPlaybackUrl || getActiveUrl();
+    gaplessPreloadActiveUrl = activeUrl;
+    gaplessPreloadAccount = accountScope;
     gaplessPreloadAudio = new Audio();
     gaplessPreloadAudio.preload = "auto";
     gaplessPreloadAudio.volume = 0;
     gaplessPreloadAudio.playbackRate = state.playbackSpeed;
     const target = gaplessPreloadAudio;
     audioSourceStore.load("gapless", target, absoluteUrl(gaplessPreloadActiveUrl, candidate.streamUrl), {
-      guard: () => target === gaplessPreloadAudio && candidate.id === gaplessPreloadTrackId
+      guard: () => target === gaplessPreloadAudio && candidate.id === gaplessPreloadTrackId && isAccountOwnerCurrent(accountScope)
     }).catch(() => {
       if (target === gaplessPreloadAudio) clearGaplessPreload();
     });
@@ -5154,6 +5203,9 @@ export function createMusicViews(deps) {
     if (!candidate?.id || candidate.id !== gaplessPreloadTrackId) return false;
     if (currentPlaybackUrl && gaplessPreloadActiveUrl !== currentPlaybackUrl) return false;
     if (options.candidateId && candidate.id !== options.candidateId) return false;
+    const preloadAccount = gaplessPreloadAccount;
+    const outgoingAudioPlayback = attachedAudioPlayback();
+    if (!outgoingAudioPlayback || !isAccountOwnerCurrent(preloadAccount)) return false;
     const minimumReadyState = options.force ? 2 : 3;
     if (gaplessPreloadAudio.readyState < minimumReadyState) return false;
 
@@ -5174,6 +5226,7 @@ export function createMusicViews(deps) {
     gaplessPreloadAudio = null;
     gaplessPreloadTrackId = "";
     gaplessPreloadActiveUrl = "";
+    gaplessPreloadAccount = null;
     cancelAudioFade();
     audio = incoming;
     installAudioEvents(incoming);
@@ -5182,6 +5235,9 @@ export function createMusicViews(deps) {
     state.current = trackPreferences.clone(candidate, { positionMs: 0 });
     state.lyrics = { lines: [], raw: "" };
     playReportSession += 1;
+    audioPlayback = createAudioPlayback(incoming, candidate.id, currentPlaybackUrl, preloadAccount);
+    audioPlayback.source = incoming.src;
+    audioPlayback.metadataReady = true;
     cancelProgressClock();
     progressSession = createMusicProgressSession(candidate.id, currentPlaybackUrl, outgoingProgressSession?.startedAt);
     // The inherited server clock fences early positions. A fresh claim supplies
@@ -5201,7 +5257,7 @@ export function createMusicViews(deps) {
     const handoffSelection = openTrackGeneration;
     const isCurrentHandoff = () => audio === incoming && state.current?.id === candidate.id
       && playReportSession === handoffSession && currentPlaybackUrl === handoffUrl
-      && openTrackGeneration === handoffSelection;
+      && isAccountOwnerCurrent(preloadAccount) && openTrackGeneration === handoffSelection;
     const discardHandoff = () => {
       if (audio !== outgoing) retireAudioElement(outgoing);
       if (audio === incoming && playReportSession === handoffSession && currentPlaybackUrl === handoffUrl) {
@@ -5227,6 +5283,7 @@ export function createMusicViews(deps) {
       if (!isCurrentHandoff()) { discardHandoff(); return; }
       cancelCrossfade();
       audio = outgoing;
+      audioPlayback = outgoingAudioPlayback;
       state.current = outgoingTrack;
       currentPlaybackUrl = outgoingPlaybackUrl;
       cancelProgressClock();
@@ -5300,6 +5357,7 @@ export function createMusicViews(deps) {
     gaplessPreloadAudio = null;
     gaplessPreloadTrackId = "";
     gaplessPreloadActiveUrl = "";
+    gaplessPreloadAccount = null;
     retireAudioElement(target);
   }
 
@@ -5496,7 +5554,7 @@ export function createMusicViews(deps) {
     if (!Number.isFinite(nextTime)) return;
     state.lyricFollowPaused = false;
     els.viewContent.querySelector(".music-mobile-lyric-follow")?.classList.remove("visible");
-    audio.currentTime = nextTime;
+    if (!seekCurrentAudio(nextTime)) return;
     void refreshProgressClock();
     updatePlaybackUi();
     updateLyricHighlight(true);
@@ -5694,12 +5752,8 @@ export function createMusicViews(deps) {
     if (!mounted?.isCurrent() || mounted.queue !== previousQueue
       || previousQueue.length !== queue.length || mounted.list.children.length !== queue.length) return false;
     if (!state.current && previousQueue[0] !== queue[0]) return false;
-    if (move && Math.abs(move.fromIndex - move.toIndex) > 1) return moveMountedQueueRow(mounted, previousQueue, move);
-    const indices = move ? [move.fromIndex, move.toIndex]
-      : queue.flatMap((track, index) => track !== previousQueue[index] ? [index] : []);
-    if (move && (!Number.isInteger(move.fromIndex) || !Number.isInteger(move.toIndex)
-      || Math.abs(move.fromIndex - move.toIndex) !== 1
-      || queue[move.fromIndex] !== previousQueue[move.toIndex] || queue[move.toIndex] !== previousQueue[move.fromIndex])) return false;
+    if (move) return moveMountedQueueRow(mounted, previousQueue, move);
+    const indices = queue.flatMap((track, index) => track !== previousQueue[index] ? [index] : []);
     for (const index of indices) {
       const row = mounted.list.children[index];
       if (!row?.classList.contains("music-mobile-queue-item") || row.dataset.trackId !== String(previousQueue[index]?.id || "")) return false;
@@ -5716,29 +5770,38 @@ export function createMusicViews(deps) {
       mounted.list.children[index].replaceWith(row);
       if (row.dataset.trackId === focusId) targetRow = row;
     }
-    if (targetRow) {
-      const requested = action ? targetRow.querySelector(`[aria-label="${action}"]`) : null;
-      const fallback = action ? targetRow.querySelector(action === "上移" ? '[aria-label="下移"]' : '[aria-label="上移"]') : null;
-      (requested && !requested.disabled ? requested : fallback && !fallback.disabled ? fallback : targetRow).focus({ preventScroll: true });
-    }
+    if (targetRow) focusQueueOrderControl(targetRow, action);
     mounted.list.scrollTop = top;
     queueSearch?.refresh();
     return true;
   }
 
+  function focusQueueOrderControl(row, action) {
+    const requested = action ? row.querySelector(`[aria-label="${action}"]`) : null;
+    const fallback = action ? row.querySelector(action === "上移" ? '[aria-label="下移"]' : '[aria-label="上移"]') : null;
+    (requested && !requested.disabled ? requested : fallback && !fallback.disabled ? fallback : row).focus({ preventScroll: true });
+  }
+
   function moveMountedQueueRow(mounted, previousQueue, { fromIndex, toIndex }) {
     const list = mounted.list, queue = state.queue;
     const row = list.children[fromIndex], destination = list.children[toIndex];
-    if (!row || !destination || queue[toIndex] !== previousQueue[fromIndex]
+    if (!row?.classList.contains("music-mobile-queue-item") || !destination?.classList.contains("music-mobile-queue-item")
+      || row === destination || queue[toIndex] !== previousQueue[fromIndex]
       || row.dataset.trackId !== String(previousQueue[fromIndex]?.id)
       || destination.dataset.trackId !== String(previousQueue[toIndex]?.id)) return false;
     const previousEdges = [list.firstElementChild, list.lastElementChild];
     const top = list.scrollTop;
-    const focused = row.contains(document.activeElement) ? document.activeElement : null;
+    const focused = document.activeElement;
+    const focusedRow = focused?.closest(".music-mobile-queue-item");
+    const wasEnabled = !focused?.disabled;
     mounted.queue = queue;
     list.insertBefore(row, fromIndex < toIndex ? destination.nextElementSibling : destination);
     refreshQueueMovementButtons(list, queue.length, previousEdges);
-    focused?.focus({ preventScroll: true });
+    if (focusedRow?.parentElement === list && (focusedRow === row || (wasEnabled && focused.disabled))
+      && (document.activeElement === focused || document.activeElement === document.body)) {
+      if (focused.disabled) focusQueueOrderControl(focusedRow, focused.getAttribute("aria-label"));
+      else if (document.activeElement !== focused) focused.focus({ preventScroll: true });
+    }
     list.scrollTop = top;
     queueSearch?.refresh();
     return true;
@@ -6355,13 +6418,16 @@ export function createMusicViews(deps) {
 
   function currentProgressRecord(positionOverride = null) {
     const track = state.current;
-    if (!track || !audio) return null;
-    const activeUrl = currentPlaybackUrl || getActiveUrl();
+    const playback = currentAudioPlayback();
+    if (!playback || (attachedAudioPlayback() !== playback && playback.pendingSeek === null)) return null;
+    if (positionOverride === null && !playback.metadataReady && playback.pendingSeek === null) return null;
+    const { activeUrl } = playback;
+    const current = playback.pendingSeek ?? audio.currentTime;
     const record = {
       ...captureMusicProgressOwner(activeUrl),
       trackId: track.id,
-      positionMs: positionOverride === null ? Math.round((Number.isFinite(audio.currentTime) ? audio.currentTime : 0) * 1000) : Number(positionOverride || 0),
-      durationMs: Math.round((Number.isFinite(audio.duration) ? audio.duration : 0) * 1000) || track.durationMs || 0
+      positionMs: positionOverride === null ? Math.round((Number.isFinite(current) ? current : 0) * 1000) : Number(positionOverride || 0),
+      durationMs: Math.round((playback.metadataReady && Number.isFinite(audio.duration) ? audio.duration : 0) * 1000) || track.durationMs || 0
     };
     return progressSession?.trackId === track.id && progressSession.activeUrl === activeUrl ? progressSession.capture(record) : record;
   }
@@ -6372,8 +6438,9 @@ export function createMusicViews(deps) {
   }
 
   async function refreshProgressClock() {
-    const trackId = state.current?.id, activeUrl = currentPlaybackUrl || getActiveUrl();
-    if (!trackId || !activeUrl || progressHidden) return;
+    const playback = currentAudioPlayback();
+    if (!playback || progressHidden) return;
+    const { trackId, activeUrl, accountScope } = playback;
     if (progressClockRequest?.trackId === trackId && progressClockRequest.activeUrl === activeUrl
         && progressClockRequest.session === playReportSession) return;
     cancelProgressClock();
@@ -6381,10 +6448,10 @@ export function createMusicViews(deps) {
     progressClockRequest = request;
     try {
       const data = await fetchJson(activeUrl, `/api/music/tracks/${encodeURIComponent(trackId)}/progress-session`, {
-        method: "POST", body: progressSession?.id ? { previousSessionId: progressSession.id } : {}, signal: request.controller.signal
+        method: "POST", body: progressSession?.id ? { previousSessionId: progressSession.id } : {}, signal: request.controller.signal, accountScope
       });
       if (progressClockRequest !== request || request.controller.signal.aborted || progressHidden
-          || request.session !== playReportSession || state.current?.id !== trackId || currentPlaybackUrl !== activeUrl) return;
+          || currentAudioPlayback() !== playback) return;
       const next = createMusicProgressSession(trackId, activeUrl, data?.progressSessionStartedAt, data?.progressSessionId);
       if (!next) return;
       if (next.id !== progressSession?.id) progressSession = next;
@@ -6405,19 +6472,28 @@ export function createMusicViews(deps) {
     const current = Number(audio.currentTime || 0);
     const playing = Boolean(state.current && !audio.paused);
     state.playing = playing;
-    updateMountedMiniPlayerTrack();
-    els.viewContent?.querySelector(".music-mobile-mini-player")?.classList.toggle("is-playing", playing);
-    for (const binding of progressBindings) {
-      if (binding.current) binding.current.textContent = formatSeconds(current);
-      if (binding.total) binding.total.textContent = formatSeconds(duration);
-      if (binding.progress) {
-        binding.progress.value = duration > 0 ? String(Math.round((current / duration) * 1000)) : "0";
-        binding.progress.disabled = !state.current;
-      }
-      if (binding.playButton) {
-        setMusicSymbol(binding.playButton, playing ? "pause" : "play");
-        binding.playButton.setAttribute("aria-label", playLabel(playing));
-        binding.playButton.title = playLabel(playing);
+    const miniPlayer = els.viewContent?.querySelector(".music-mobile-mini-player");
+    updateMountedMiniPlayerTrack(miniPlayer);
+    miniPlayer?.classList.toggle("is-playing", playing);
+    if (progressBindings.length) {
+      const currentLabel = formatSeconds(current);
+      const totalLabel = formatSeconds(duration);
+      const progressValue = duration > 0 ? String(Math.round((current / duration) * 1000)) : "0";
+      const progressDisabled = !state.current;
+      const symbol = playing ? "pause" : "play";
+      const label = playLabel(playing);
+      for (const binding of progressBindings) {
+        if (binding.current && binding.current.textContent !== currentLabel) binding.current.textContent = currentLabel;
+        if (binding.total && binding.total.textContent !== totalLabel) binding.total.textContent = totalLabel;
+        if (binding.progress) {
+          if (binding.progress.value !== progressValue) binding.progress.value = progressValue;
+          if (binding.progress.disabled !== progressDisabled) binding.progress.disabled = progressDisabled;
+        }
+        if (binding.playButton) {
+          if (binding.playButton.dataset.musicSymbol !== symbol) setMusicSymbol(binding.playButton, symbol);
+          if (binding.playButton.getAttribute("aria-label") !== label) binding.playButton.setAttribute("aria-label", label);
+          if (binding.playButton.title !== label) binding.playButton.title = label;
+        }
       }
     }
     updateStaticPlaybackControls(playing);
@@ -6435,7 +6511,12 @@ export function createMusicViews(deps) {
     const rowsKey = JSON.stringify([playbackRowsGeneration, currentId, playing]);
     if (rowsKey === playbackRowsKey) return;
     playbackRowsKey = rowsKey;
-    for (const row of els.viewContent?.querySelectorAll(".music-mobile-list .music-mobile-track") || []) {
+    const trackRows = ".music-mobile-list .music-mobile-track";
+    const markedRows = `${trackRows}[data-current]`;
+    const escapedId = currentId && globalThis.CSS?.escape?.(currentId);
+    let targetRows = currentId ? trackRows : markedRows;
+    if (escapedId) targetRows = `${markedRows}, ${trackRows}[data-track-id="${escapedId}"]`;
+    for (const row of els.viewContent?.querySelectorAll(targetRows) || []) {
       const isCurrent = Boolean(currentId && row.dataset.trackId === currentId);
       const isPlaying = isCurrent && playing;
       row.classList.toggle("active", isCurrent);
@@ -6501,7 +6582,7 @@ export function createMusicViews(deps) {
     setMediaAction("seekforward", (details = {}) => seekRelative(Number(details.seekOffset || 10)));
     setMediaAction("seekto", (details = {}) => {
       if (!audio || typeof details.seekTime !== "number") return;
-      audio.currentTime = Math.max(0, details.seekTime);
+      if (!seekCurrentAudio(Math.max(0, details.seekTime))) return;
       void refreshProgressClock();
       updatePlaybackUi();
       if (state.fullscreen) updateLyricHighlight(true);
@@ -6515,10 +6596,12 @@ export function createMusicViews(deps) {
   }
 
   function seekRelative(offsetSeconds) {
-    if (!audio) return;
-    const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(state.current?.durationMs || 0) / 1000;
-    const target = Math.max(0, Math.min(duration || Number.MAX_SAFE_INTEGER, Number(audio.currentTime || 0) + Number(offsetSeconds || 0)));
-    audio.currentTime = target;
+    const playback = currentAudioPlayback();
+    if (!playback) return;
+    const duration = playback.metadataReady && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(state.current?.durationMs || 0) / 1000;
+    const current = playback.pendingSeek ?? (playback.metadataReady ? Number(audio.currentTime || 0) : 0);
+    const target = Math.max(0, Math.min(duration || Number.MAX_SAFE_INTEGER, current + Number(offsetSeconds || 0)));
+    if (!seekCurrentAudio(target)) return;
     void refreshProgressClock();
     updatePlaybackUi();
     if (state.fullscreen) updateLyricHighlight(true);
@@ -6558,29 +6641,63 @@ export function createMusicViews(deps) {
     }
   }
 
+  function cancelLyricHighlight() {
+    if (lyricRaf) window.cancelAnimationFrame(lyricRaf);
+    lyricRaf = 0;
+    lyricForcePending = false;
+  }
+
   function updateLyricHighlight(force = false) {
-    if (!state.fullscreen || lyricRaf) return;
+    if (!state.fullscreen) return;
+    lyricForcePending ||= force;
+    if (lyricRaf) return;
     lyricRaf = window.requestAnimationFrame(() => {
       lyricRaf = 0;
+      const forceFollow = lyricForcePending;
+      lyricForcePending = false;
       const lines = state.lyrics?.lines || [];
-      if (!lines.length || !audio) return;
+      if (!state.fullscreen || !lines.length || !audio) return;
       const timeMs = Math.round((audio.currentTime || 0) * 1000);
-      let index = 0;
-      for (let i = 0; i < lines.length; i += 1) {
-        if (Number(lines[i].timeMs || 0) <= timeMs + 180) index = i;
-        else break;
-      }
-      if (!force && index === currentLyricIndex) return;
+      const index = lyricIndexAt(lines, timeMs + 180);
+      if (!forceFollow && index === currentLyricIndex) return;
       currentLyricIndex = index;
-      updateCoverLyricPeek(index);
-      if (state.fullPanel === "lyrics") {
-        for (const item of els.viewContent.querySelectorAll(".music-mobile-full-lyric-lines [data-index]")) {
-          const active = Number(item.dataset.index || -1) === index;
-          item.classList.toggle("active", active);
-          if (active && (!state.lyricFollowPaused || force)) centerLyricLine(item, { smooth: !force });
-        }
+      if (state.fullPanel !== "lyrics") {
+        updateCoverLyricPeek(index);
+        return;
       }
+      const mounted = mountedFullPlayer;
+      if (!mounted?.lyricLines?.isConnected) return;
+      const child = mounted.lyricLines.children[index];
+      const row = child?.dataset.index === String(index) ? child : null;
+      if (row !== mounted.activeLyricRow) {
+        mounted.activeLyricRow?.classList.remove("active");
+        row?.classList.add("active");
+        mounted.activeLyricRow = row;
+      }
+      if (row && (!state.lyricFollowPaused || forceFollow)) centerLyricLine(row, { smooth: !forceFollow });
     });
+  }
+
+  function lyricIndexAt(lines, timeMs) {
+    let times = lyricTimesByLines.get(lines);
+    if (!times) {
+      times = new Float64Array(lines.length);
+      let latest = -Infinity;
+      for (let index = 0; index < lines.length; index += 1) {
+        // Match the original scan even when a later line has an earlier timestamp.
+        latest = Math.max(latest, Number(lines[index].timeMs || 0));
+        times[index] = latest;
+      }
+      lyricTimesByLines.set(lines, times);
+    }
+    let low = 0;
+    let high = times.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (times[middle] <= timeMs) low = middle + 1;
+      else high = middle;
+    }
+    return Math.max(0, low - 1);
   }
 
   function centerLyricLine(item, options = {}) {
@@ -6595,7 +6712,7 @@ export function createMusicViews(deps) {
   }
 
   function updateCoverLyricPeek(index) {
-    const peek = els.viewContent.querySelector(".music-mobile-cover-lyric");
+    const peek = mountedFullPlayer?.full.querySelector(".music-mobile-cover-lyric");
     if (!peek) return;
     const pair = lyricPair(index);
     const current = peek.querySelector("strong");
@@ -6609,11 +6726,11 @@ export function createMusicViews(deps) {
     if (!lines.length) return { current: "", next: "" };
     const safeIndex = Math.max(0, Math.min(lines.length - 1, Number(index || 0)));
     const current = String(lines[safeIndex]?.text || "").trim();
-    const nextLine = lines.slice(safeIndex + 1).find((line) => String(line?.text || "").trim());
-    return {
-      current,
-      next: String(nextLine?.text || "").trim()
-    };
+    for (let nextIndex = safeIndex + 1; nextIndex < lines.length; nextIndex += 1) {
+      const next = String(lines[nextIndex]?.text || "").trim();
+      if (next) return { current, next };
+    }
+    return { current, next: "" };
   }
 
   function pauseLyricFollow(button = null) {
@@ -6897,6 +7014,7 @@ export function createMusicViews(deps) {
 
   function deactivate() {
     controlFocus.cancel();
+    cancelLyricHighlight();
     closeQueuePosition(false);
     closeQueueSearch(false);
     retireBatchList();

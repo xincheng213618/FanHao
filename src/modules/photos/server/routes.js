@@ -19,6 +19,7 @@ export async function routePhotosApi(req, res, url, deps) {
     publicAppConfig,
     readJsonBody,
     requireLocalAdmin,
+    requireHostAdministrator = requireLocalAdmin,
     schedulePathAction = scheduleLocalPathAction,
     sendJson,
     startPhotoIndexScan
@@ -52,7 +53,7 @@ export async function routePhotosApi(req, res, url, deps) {
   if (catalog && url.pathname === "/api/photo-catalog" && req.method === "GET") {
     const filters = Object.fromEntries(["q", "category", "collection", "person", "scope", "sort", "limit", "offset"]
       .map((key) => [key, url.searchParams.get(key)]));
-    sendJson(res, 200, catalog.list(filters));
+    sendJson(res, 200, catalog.list(filters, { includeFacets: url.searchParams.get("facets") !== "0" }));
     return true;
   }
 
@@ -334,7 +335,7 @@ export async function routePhotosApi(req, res, url, deps) {
 
   const photoRevealMatch = /^\/api\/photo-sets\/([^/]+)\/reveal$/.exec(url.pathname);
   if (photoRevealMatch && req.method === "POST") {
-    if (!requireLocalAdmin(req, res)) return true;
+    if (!requireHostAdministrator(req, res, "只能在本机或局域网同源页面定位套图文件")) return true;
     try {
       const album = photoSetService.byId(decodeURIComponent(photoRevealMatch[1]));
       const archive = album && photoSetService.archivePath(album);

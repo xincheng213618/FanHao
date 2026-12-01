@@ -16,15 +16,18 @@ const playerSource = read("android-client/www/js/android-player.js").replace(/^i
 const detailSource = read("android-client/www/modules/fanhao/detail-views.js");
 const toolbarSource = read("android-client/www/modules/fanhao/features/works/detail-toolbar.js")
   .replace(/^import[^\n]*\n/gm, "").replace(/^export /gm, "");
+const detailUiSource = read("android-client/www/js/detail-ui.js").replace(/^export /gm, "");
 const sheetSource = read("android-client/www/js/mobile-action-sheet.js").replace(/^export /gm, "");
-function take(name) {
-  const start = new RegExp(`^  async function ${name}\\(`, "m").exec(detailSource)?.index;
+function take(name, { indent = "  ", async = true } = {}) {
+  const start = new RegExp(`^${indent}${async ? "async " : ""}function ${name}\\(`, "m").exec(detailSource)?.index;
   assert(start != null, `actual detail entry ${name}`);
-  const end = detailSource.indexOf("\n  }", start);
+  const closing = `\n${indent}}`;
+  const end = detailSource.indexOf(closing, start);
   assert(end > start, `complete detail entry ${name}`);
-  return detailSource.slice(start, end + 4);
+  return detailSource.slice(start, end + closing.length);
 }
-const detailMethods = ["renderWorkDetail", "renderPersonDetail"].map(take).join("\n");
+const detailMethods = ["renderWorkDetail", "renderPersonDetail"].map(name => take(name)).join("\n");
+const personWorkSearchSource = take("createPersonWorkSearch", { indent: "", async: false });
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -133,7 +136,8 @@ function fixture({ player = playerSource, details = detailMethods, native = fals
     getWorkListRequestState: () => ({}), getWorksLimit: () => 18, findPersonInLibrary: () => null,
     pageDataService: { load(url, path, options) { const request = { url, path, options, ...deferred() }; detailsReads.push(request); return request.promise; } }
   });
-  vm.runInContext(toolbarSource + "\n" + details + "\nthis.detailEntries = { renderWorkDetail, renderPersonDetail };", detailContext);
+  vm.runInContext([toolbarSource, detailUiSource, personWorkSearchSource, details,
+    "this.detailEntries = { renderWorkDetail, renderPersonDetail };"].join("\n"), detailContext);
   const guard = () => {
     const controller = new AbortController();
     const active = () => !controller.signal.aborted;

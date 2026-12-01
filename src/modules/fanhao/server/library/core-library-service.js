@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { parseInfoMetadata } from "../../../../../lib/info-metadata.js";
+import { parseInfoMetadataImageUrl } from "../../../../../lib/info-metadata.js";
 import { canonicalPersonId, createCanonicalPersonReader, hasIdentityTable, personLocations, personPathKey } from "../people/person-identity.js";
+import { recalculateLibraryTotals } from "./local-library-index-service.js";
 
 const personNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const FOLDER_NAME_BUCKET_INDEX_THRESHOLD = 16;
 
 export function linkedLocalWorkIdsForPeople(db, personIds = []) {
   const ids = [...new Set((personIds || [])
@@ -170,12 +172,13 @@ export function createCoreLibraryService({
     };
   }
 
-  function localPathPersonName(localPath) {
-    const fullPath = sourcePathToAbsolute(localPath);
+  function createMatchingRootFinder() {
+    const rootsByLength = [...libraryRoots].sort((a, b) => b.length - a.length);
+    return (fullPath) => fullPath && rootsByLength.find((rootPath) => pathWithinRoot(fullPath, rootPath));
+  }
+
+  function personNameFromAbsolutePath(fullPath, matchingRoot) {
     if (!fullPath) return "";
-    const matchingRoot = [...libraryRoots]
-      .sort((a, b) => b.length - a.length)
-      .find((rootPath) => pathWithinRoot(fullPath, rootPath));
     if (!matchingRoot) {
       return path.basename(path.dirname(fullPath)) || path.basename(fullPath);
     }
@@ -183,18 +186,25 @@ export function createCoreLibraryService({
     return relative.split(/[\\/]+/).filter(Boolean)[0] || path.basename(fullPath);
   }
 
+  function absolutePersonSourcePath(fullPath, matchingRoot) {
+    const personName = personNameFromAbsolutePath(fullPath, matchingRoot);
+    if (!personName) return fullPath;
+    return matchingRoot ? path.join(matchingRoot, personName) : path.dirname(fullPath);
+  }
+
+  function localPathPersonName(localPath) {
+    const fullPath = sourcePathToAbsolute(localPath);
+    return personNameFromAbsolutePath(fullPath, createMatchingRootFinder()(fullPath));
+  }
+
   function localPersonSourcePath(localPath) {
     const fullPath = sourcePathToAbsolute(localPath);
-    const personName = localPathPersonName(fullPath);
-    if (!fullPath || !personName) return relativeFromRoot(fullPath);
-    const matchingRoot = [...libraryRoots]
-      .sort((a, b) => b.length - a.length)
-      .find((rootPath) => pathWithinRoot(fullPath, rootPath));
-    return matchingRoot ? relativeFromRoot(path.join(matchingRoot, personName)) : relativeFromRoot(path.dirname(fullPath));
+    return relativeFromRoot(absolutePersonSourcePath(fullPath, createMatchingRootFinder()(fullPath)));
   }
 
   function peopleByFolderName(db) {
     const people = new Map();
+    const largeBuckets = new WeakMap();
     const rows = db.prepare("SELECT id, name, display_name, folder_path FROM people").all();
     people.locations = [];
     people.locationOwners = new Map();
@@ -203,7 +213,8 @@ export function createCoreLibraryService({
     const locationsByPerson = folderLocationsByPerson(db);
     for (const row of rows) {
       if (resolvePersonId(row.id) !== String(row.id)) continue;
-      const locations = locationsByPerson ? locationsByPerson.get(Number(row.id)) || [] : personLocations(db, row.id);
+      const personId = Number(row.id);
+      const locations = locationsByPerson ? locationsByPerson.get(personId) || [] : personLocations(db, row.id);
       if (!locations.length && row.folder_path) locations.push({ path: row.folder_path });
       for (const location of locations) {
         const entry = { id: row.id, name: row.name, displayName: row.display_name || row.name,
@@ -223,28 +234,37 @@ export function createCoreLibraryService({
         const name = candidate.name;
         const key = normalizePersonSearchValue(name);
         if (!key) continue;
-        if (!people.has(key)) people.set(key, []);
-        const entries = people.get(key);
-        const existing = entries.find((entry) => Number(entry.id) === Number(row.id));
+        let entries = people.get(key);
+        if (!entries) people.set(key, entries = []);
+        let byId;
+        if (entries.length >= FOLDER_NAME_BUCKET_INDEX_THRESHOLD) {
+          byId = largeBuckets.get(entries);
+          if (!byId) {
+            byId = new Map(entries.map((entry) => [Number(entry.id), entry]));
+            largeBuckets.set(entries, byId);
+          }
+        }
+        const existing = byId ? byId.get(personId) : entries.find((entry) => Number(entry.id) === personId);
         if (existing) {
           if (candidate.declaredFolderPath && !existing.declaredFolderPaths.includes(candidate.declaredFolderPath)) {
             existing.declaredFolderPaths.push(candidate.declaredFolderPath);
           }
         } else {
-          entries.push({
+          const entry = {
             id: row.id,
             name: row.name || "",
             displayName: row.display_name || row.name || "",
             declaredFolderPaths: candidate.declaredFolderPath ? [candidate.declaredFolderPath] : []
-          });
+          };
+          entries.push(entry);
+          byId?.set(personId, entry);
         }
       }
     }
     return people;
   }
 
-  function personFromLocalPath(peopleByFolderNameMap, localPath) {
-    const absolutePath = sourcePathToAbsolute(localPath);
+  function personFromAbsolutePath(peopleByFolderNameMap, absolutePath, rootForPath) {
     const bound = [];
     // O(path depth), not O(all directories) for each of tens of thousands of works.
     for (let key = personPathKey(absolutePath); key; ) {
@@ -256,7 +276,7 @@ export function createCoreLibraryService({
     const owners = new Set(bound.map((location) => location.id));
     if (owners.size === 1) return bound[0];
     if (owners.size > 1) return null;
-    const folderName = localPathPersonName(localPath);
+    const folderName = personNameFromAbsolutePath(absolutePath, rootForPath());
     const matches = peopleByFolderNameMap.get(normalizePersonSearchValue(folderName)) || [];
     const declaredMatches = matches.filter((person) => (person.declaredFolderPaths || [])
       .some((folderPath) => pathWithinRoot(absolutePath, folderPath)));
@@ -265,7 +285,12 @@ export function createCoreLibraryService({
     return matches.length === 1 ? matches[0] : null;
   }
 
-  function backfillLocalWorkPeopleFromFolders(db) {
+  function personFromLocalPath(peopleByFolderNameMap, localPath) {
+    const absolutePath = sourcePathToAbsolute(localPath);
+    return personFromAbsolutePath(peopleByFolderNameMap, absolutePath, () => createMatchingRootFinder()(absolutePath));
+  }
+
+  function backfillLocalWorkPeopleFromFolders(db, findMatchingRoot = createMatchingRootFinder()) {
     const people = peopleByFolderName(db);
     const rows = db
       .prepare(
@@ -297,7 +322,8 @@ export function createCoreLibraryService({
     db.exec("BEGIN");
     try {
       for (const row of rows) {
-        const person = personFromLocalPath(people, row.local_path);
+        const absolutePath = sourcePathToAbsolute(row.local_path);
+        const person = personFromAbsolutePath(people, absolutePath, () => findMatchingRoot(absolutePath));
         if (!person?.id) continue;
         insert.run(Number(row.work_id), Number(person.id), now, now);
       }
@@ -352,7 +378,8 @@ export function createCoreLibraryService({
     if (!hasCoreDb()) return null;
 
     const db = getCoreDb();
-    const peopleByFolderNameMap = backfillLocalWorkPeopleFromFolders(db);
+    const findMatchingRoot = createMatchingRootFinder();
+    const peopleByFolderNameMap = backfillLocalWorkPeopleFromFolders(db, findMatchingRoot);
     const index = emptyLibrary();
     for (const rootPath of libraryRoots) {
       if (fs.existsSync(rootPath)) {
@@ -392,6 +419,11 @@ export function createCoreLibraryService({
 
     const hasMatchMethod = db.prepare("SELECT 1 FROM pragma_table_info('local_works') WHERE name='matched_by'").get();
     const personBuckets = new Map();
+    const relativeSources = new Map();
+    const relativePersonSource = (absolutePath) => {
+      if (!relativeSources.has(absolutePath)) relativeSources.set(absolutePath, relativeFromRoot(absolutePath));
+      return relativeSources.get(absolutePath);
+    };
     const localRows = db
       .prepare(
         `
@@ -440,7 +472,13 @@ export function createCoreLibraryService({
       .all();
 
     for (const row of localRows) {
-      const folderPerson = personFromLocalPath(peopleByFolderNameMap, row.local_path);
+      const absolutePath = sourcePathToAbsolute(row.local_path);
+      let matchingRoot;
+      const rootForPath = () => {
+        if (matchingRoot === undefined) matchingRoot = findMatchingRoot(absolutePath) || null;
+        return matchingRoot;
+      };
+      const folderPerson = personFromAbsolutePath(peopleByFolderNameMap, absolutePath, rootForPath);
       const fallbackPerson = row.fallback_person_id
         ? {
             id: row.fallback_person_id,
@@ -454,7 +492,7 @@ export function createCoreLibraryService({
       const personName = displayPerson.displayName || displayPerson.name || "";
       if (!personName) continue;
       const personId = corePersonId;
-      const sourcePath = folderPerson?.path ? relativeFromRoot(folderPerson.path) : localPersonSourcePath(row.local_path);
+      const sourcePath = relativePersonSource(folderPerson?.path || absolutePersonSourcePath(absolutePath, rootForPath()));
       if (!personBuckets.has(personId)) {
         personBuckets.set(personId, {
           id: personId,
@@ -475,10 +513,11 @@ export function createCoreLibraryService({
       videos.forEach((video, index) => {
         video.id = playbackIds ? playbackIds.get(video.id) || `${row.core_work_id}-file-${video.id}` : `${row.core_work_id}-${index + 1}`;
       });
-      const title = row.work_title || path.basename(sourcePathToAbsolute(row.local_path)) || row.code || "";
-      const cover = chooseCover(images, fileBase(title), sourcePathToAbsolute(row.local_path));
+      const directoryName = path.basename(absolutePath);
+      const title = row.work_title || directoryName || row.code || "";
+      const cover = chooseCover(images, fileBase(title), absolutePath);
       // The intake sidecar's cover can be displayed even if there is no local image file.
-      const imageUrl = row.info_raw_text ? publicRemoteUrl(parseInfoMetadata(row.info_raw_text).imageUrl) : "";
+      const imageUrl = row.info_raw_text ? publicRemoteUrl(parseInfoMetadataImageUrl(row.info_raw_text)) : "";
       const modifiedAt = [...videos, ...images, ...infos]
         .map((file) => file.modifiedAt)
         .filter(Boolean)
@@ -488,8 +527,8 @@ export function createCoreLibraryService({
         id: String(row.core_work_id),
         personId,
         title,
-        directoryName: path.basename(sourcePathToAbsolute(row.local_path)),
-        relativePath: relativeFromRoot(sourcePathToAbsolute(row.local_path)),
+        directoryName,
+        relativePath: relativeFromRoot(absolutePath),
         coverId: cover?.id || null,
         videoCount: videos.length,
         playableCount: videos.filter((video) => video.playable).length,
@@ -512,7 +551,7 @@ export function createCoreLibraryService({
         const id = String(location.id);
         if (!personBuckets.has(id)) personBuckets.set(id, { id, name: location.displayName, sourcePaths: [], works: [] });
         const bucket = personBuckets.get(id);
-        const sourcePath = relativeFromRoot(location.path);
+        const sourcePath = relativePersonSource(location.path);
         if (!bucket.sourcePaths.includes(sourcePath)) bucket.sourcePaths.push(sourcePath);
       }
     }
@@ -523,14 +562,7 @@ export function createCoreLibraryService({
     }
 
     index.people.sort((a, b) => personNameCollator.compare(a.name, b.name));
-    index.scannedAt = new Date().toISOString();
-    index.totals.people = index.people.length;
-    index.totals.works = index.worksById.size;
-    const files = [...index.filesById.values()];
-    index.totals.videos = files.filter((file) => file.type === "video").length;
-    index.totals.playableVideos = files.filter((file) => file.type === "video" && file.playable).length;
-    index.totals.images = files.filter((file) => file.type === "image").length;
-    index.totals.infoFiles = files.filter((file) => file.type === "info").length;
+    recalculateLibraryTotals(index);
     return index;
   }
 

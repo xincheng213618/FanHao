@@ -447,19 +447,24 @@ export function createShortVideoNavigationQueries({
         : order.column === "digg_count" && filter.media === "video"
           ? "INDEXED BY idx_short_videos_media_digg"
           : "";
+    // Match the covering size index and keep the timestamp and ID tie breaks.
+    const sizeCursor = ordinaryDescending && order.column === "size_bytes"
+      && filter.source === "all" && !filter.includePending && !qualityWhere;
     const ids = database.prepare(`
       SELECT v.id
       FROM short_videos v ${indexHint}
       WHERE ${whereParts.length ? `${whereParts.join(" AND ")} AND ` : ""}(
-        ${ordinaryDescending ? `${metricExpression} ${operator} ?
-        OR (${metricExpression} = ? AND v.liked_at ${operator} ?)
-        OR (${metricExpression} = ? AND v.liked_at = ? AND v.id ${operator} ?)` : cursor.where}
+        ${sizeCursor ? `(v.size_bytes, v.liked_at, v.id) ${operator} (?, ?, ?)`
+          : ordinaryDescending ? `${metricExpression} ${operator} ?
+          OR (${metricExpression} = ? AND v.liked_at ${operator} ?)
+          OR (${metricExpression} = ? AND v.liked_at = ? AND v.id ${operator} ?)` : cursor.where}
       )
       ORDER BY ${ordinaryDescending ? `${metricExpression} ${sortDirection}, v.liked_at ${sortDirection}, v.id ${sortDirection}` : cursor.orderBy}
       LIMIT ?
     `).all(
       ...args,
-      ...(ordinaryDescending ? [metricValue, metricValue, likedAt, metricValue, likedAt, row.id || ""] : cursor.args),
+      ...(sizeCursor ? [metricValue, likedAt, row.id || ""]
+        : ordinaryDescending ? [metricValue, metricValue, likedAt, metricValue, likedAt, row.id || ""] : cursor.args),
       Math.max(1, Number(limit || 1))
     ).map((item) => String(item.id || "")).filter(Boolean);
     if (!ids.length) return [];

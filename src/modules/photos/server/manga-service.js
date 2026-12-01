@@ -1808,9 +1808,8 @@ export function createMangaService({
       ({ chapters, positions } = chapterNavigationCache);
     } else if (found.fromDatabase) {
       if (chapterNavigationCache?.cacheKey === cacheKey) chapterNavigationCache = null;
-      // Keep the full-row read as the fallback authority and retain only the
-      // scalar fields publicChapterNavigationItem needs for the two neighbors.
-      chapters = database.chapters(cacheKey).map(row => ({
+      const projected = chapterCount >= MANGA_NAVIGATION_CACHE_MIN_CHAPTERS ? database.navigationChapters(cacheKey) : null;
+      chapters = (projected ?? database.chapters(cacheKey)).map(row => ({
         index: Number(row.chapter_index || 0),
         title: String(row.title || ""),
         status: String(row.status || ""),

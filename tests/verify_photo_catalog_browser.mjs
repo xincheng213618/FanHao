@@ -199,8 +199,18 @@ try {
   assert(!requests.includes("/api/photo-catalog/intake/options"), "browsing does not read the local scan index");
   assert.equal(await page.locator("#local-count").textContent(), "1");
   assert.equal(await page.locator("#source-count").textContent(), "42");
+  const categoryOptions = page.getByLabel("按分类").locator("option");
+  const firstPageCategories = await categoryOptions.allTextContents();
+  const nextPageResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/photo-catalog" && url.searchParams.get("offset") === "40";
+  });
   await more.click();
   await directory.getByText("已显示 42 / 42 部作品").waitFor();
+  const nextPage = await nextPageResponse;
+  assert.equal(new URL(nextPage.url()).searchParams.get("facets"), "0");
+  assert.equal(Object.hasOwn(await nextPage.json(), "facets"), false);
+  assert.deepEqual(await categoryOptions.allTextContents(), firstPageCategories);
   assert.equal(await rows.count(), 42);
   assert.equal(await more.isVisible(), false);
   await page.getByText("查看各分类统计（1）", { exact: true }).click();

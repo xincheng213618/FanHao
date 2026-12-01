@@ -98,7 +98,7 @@ function fixture({ metadata = {}, timeout = 60, holdProcess = false, probe = nul
     listCacheFiles: null, listCacheAccepting: true,
     runtimeTestHooks: {}, imageAccepting: true, beginStopImageRequests: async () => {}, stopVideoCacheQueue() {},
     downloadManagerSync: { start() {}, stop: async () => {} }, stopListServices: async () => {}, autoSmoothWarmup: false,
-    catalogWorker: { reopen() {} }, smoothWarmupWorker: { reopen() {} }, watchWriter: { start: async () => {} }
+    catalogWorkers: [{ reopen() {} }], smoothWarmupWorker: { reopen() {} }, watchWriter: { start: async () => {} }
   });
   vm.runInContext(`${names.map(take).join("\n")}\nglobalThis.api={${names.join(", ")}};`, context);
   const descriptor = context.api.smoothVideoCacheDescriptor("A", file), startup = context.api.startupVideoCacheDescriptor("A", file);

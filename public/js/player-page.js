@@ -1,9 +1,11 @@
 import { createApiClient, addQueryParam } from "./api.js?v=20260701-gallery-merge-01";
+import { isTrustedNetworkFeatureAvailable } from "./client-shell.js?v=20260712-project-refactor-03";
 import { createLatestRequestGate } from "../modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPlaybackTimeLink, createPlaybackTimeLinkControl, parsePlaybackStart } from "./player-time-link.js";
 import { createPlaybackTimeJumpControl } from "./player-time-jump.js";
 import { createPlayerBookmarks } from "./player-bookmarks.js?v=20261113-player-bookmarks-01";
-import { captureWebAccount } from "../platform/accounts/session-context.js";
+import { canManageWebLibrary, captureWebAccount } from "../platform/accounts/session-context.js";
+import { publishWatchHistoryChange } from "./watch-history-change.js";
 import { createPlayerEpisodeNavigation } from "./player-episode-navigation.js?v=20261113-episode-picker-01";
 import {
   createWorkMoveCleanupRetryGuard,
@@ -100,13 +102,15 @@ const renderedFileIndices = new Map();
 let activeFileRow = null;
 let fileSearchTerms = [];
 let composingFileSearch = false;
-let waitingForComparisonPlayback = false;
+let progressDeferredUntilPlayback = false;
 let currentVideo = null;
 let tagCorrection = null;
 let currentPlayInfo = null;
+let playbackPreparationFailed = false;
 let progressTimer = null;
 let lastProgressReport = 0;
 let lastKeepaliveProgress = null;
+const sessionResumePositions = new Map();
 const progressSessionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 let progressSequence = 0;
 let playbackOffset = 0;
@@ -123,6 +127,8 @@ let streamNeedsActivation = false;
 let pendingMoveJob = null;
 let pendingMoveRequestKey = "";
 let movePollController = null;
+let startupMoveRecoveryPending = false;
+let moveRecoveryNotice = "";
 let playbackSourceController = null;
 let replayedSource = null;
 let playbackAttempt = 0;
@@ -157,7 +163,7 @@ const completedMoveReloader = createCompletedWorkMoveReloader({
   api,
   getCurrentWork: () => currentWork,
   applyWork: applyCurrentWorkDetails,
-  showReloadFailure: () => showNotice("迁移已完成，但刷新作品资料失败。请手动刷新页面后重试。")
+  showReloadFailure: () => showMoveRecoveryNotice("迁移已完成，但刷新作品资料失败。请手动刷新页面后重试。")
 });
 
 const PLYR_DIRECT_CONTROLS = ["play-large", "play", "mute", "volume", "current-time", "duration", "progress", "fullscreen"];
@@ -350,7 +356,7 @@ function installPlayerVideoEvents() {
   listen("timeupdate", () => updateSeekControl());
   listen("waiting", () => setPlaybackStatus("缓冲中", { transient: true }));
   listen("playing", () => {
-    if (playbackSourceController && els.video.readyState >= 2 && !els.video.paused) waitingForComparisonPlayback = false;
+    if (playbackSourceController && els.video.readyState >= 2 && !els.video.paused) progressDeferredUntilPlayback = false;
     streamNeedsActivation = false;
     setPlaybackStatus(els.video.dataset.autoplayMuted === "1" ? "已静音自动播放，点击页面恢复声音" : "");
     hideFrameHold();
@@ -542,8 +548,19 @@ async function load() {
       return;
     }
     const data = await api(`/api/works/${encodeURIComponent(workId)}`);
+    startupMoveRecoveryPending = true;
     applyCurrentWorkDetails(data.work);
-    await restoreMoveJobEntry();
+    const initialSelection = playInfoRequests.begin();
+    showNotice("正在准备播放");
+    document.documentElement.classList.remove("app-module-loading");
+    try {
+      await restoreMoveJobEntry();
+      if (!initialSelection.isCurrent()) return;
+    } finally {
+      initialSelection.finish();
+      startupMoveRecoveryPending = false;
+      updateMoveToPersonButton();
+    }
     const video = selectInitialVideo(currentWork);
     if (!video) {
       showNotice("这个作品没有可播放的视频");
@@ -825,12 +842,12 @@ function useCurrentTimeForFileSwitch() {
 
 function playSelectedFile(video) {
   if (useCurrentTimeForFileSwitch()) {
-    if (video.id === currentVideo?.id) return;
+    if (video.id === currentVideo?.id && !playbackPreparationFailed) return;
     if (currentPlayInfo || pendingSourcePosition !== null) {
       void playVideo(video, {
         resumePosition: mediaPosition(),
         autoPlay: pendingSourceAutoPlay ?? (!els.video.paused && !els.video.ended),
-        compareFile: true
+        deferProgress: true
       });
       return;
     }
@@ -858,7 +875,6 @@ function handlePlayerEnded() {
 
 async function playVideo(video, options = {}) {
   reportProgress(null, { force: true });
-  waitingForComparisonPlayback = options.compareFile === true;
   timeLinkControl.invalidate();
   timeJumpControl.invalidate();
   bookmarks.setAvailable(false);
@@ -868,6 +884,9 @@ async function playVideo(video, options = {}) {
       else pendingLinkVideoId = video.id;
     } else if (pendingLinkVideoId !== video.id) pendingLinkStart = null;
   }
+  const linkPosition = pendingLinkVideoId === video.id ? pendingLinkStart : null;
+  progressDeferredUntilPlayback = options.deferProgress === true
+    || (options.resumePosition === undefined && linkPosition > 0);
   const request = playInfoRequests.begin();
   resetPlaybackSource();
   stopProgressTimer();
@@ -886,11 +905,12 @@ async function playVideo(video, options = {}) {
   playbackOffset = 0;
   isSeeking = false;
   const savedProgress = video.progress || (currentWork.progress?.videoId === video.id ? currentWork.progress : null);
+  const savedPosition = sessionResumePositions.get(video.id) ?? Number(savedProgress?.position);
   const requestedResumePosition = Number(options.resumePosition !== undefined ? options.resumePosition
-    : pendingLinkStart !== null && pendingLinkVideoId === video.id ? pendingLinkStart : undefined);
+    : (linkPosition ?? undefined));
   const resumePosition = Number.isFinite(requestedResumePosition)
     ? Math.max(0, requestedResumePosition)
-    : (savedProgress?.position > 5 ? Number(savedProgress.position) : 0);
+    : (savedPosition > 5 ? savedPosition : 0);
   pendingSourcePosition = resumePosition;
   pendingSourceAutoPlay = options.autoPlay !== false;
   setPlyrLayoutMode(false);
@@ -907,6 +927,7 @@ async function playVideo(video, options = {}) {
     startProgressTimer();
   } catch (error) {
     if (!request.isCurrent()) return;
+    playbackPreparationFailed = true;
     showNotice(error.message || "播放失败");
   } finally {
     request.finish();
@@ -916,6 +937,7 @@ async function playVideo(video, options = {}) {
 function resetPlaybackSource() {
   playbackSourceController?.abort();
   playbackSourceController = null;
+  playbackPreparationFailed = false;
   if (els.playbackRate) els.playbackRate.hidden = true;
   replayedSource = null;
   playbackAttempt += 1;
@@ -1249,7 +1271,7 @@ function reloadCurrentStream() {
 
 function seekTo(position) {
   if (!currentVideo || !currentPlayInfo || !els.video) return;
-  waitingForComparisonPlayback = false;
+  progressDeferredUntilPlayback = false;
   const target = clampSeekTime(position);
   const progressOptions = { force: true, resetAtStart: target === 0 };
   if (pendingLinkStart !== null && pendingLinkVideoId === currentVideo.id) pendingLinkStart = target;
@@ -1308,25 +1330,25 @@ function updateSeekControl(position = mediaPosition()) {
   const duration = mediaDuration();
   const available = Boolean(currentVideo && currentPlayInfo);
   if (!els.seekControl || !els.seekRange || !available || !usesCustomControls()) {
-    hidePlaybackControls();
+    hidePlaybackControls({ clearMode: false });
     updatePlaybackToolState();
     return;
   }
 
-  els.seekControl.hidden = false;
+  if (els.seekControl.hidden) els.seekControl.hidden = false;
   if (!duration) {
-    els.seekRange.disabled = true;
-    els.seekRange.value = "0";
-    els.seekRange.max = "0";
+    resetSeekRange();
     updateSeekDisplay(0);
     updatePlaybackToolState();
     return;
   }
 
-  els.seekRange.disabled = false;
-  els.seekRange.max = String(duration);
+  if (els.seekRange.disabled) els.seekRange.disabled = false;
+  const maximum = String(duration);
+  if (els.seekRange.max !== maximum) els.seekRange.max = maximum;
   if (!isSeeking) {
-    els.seekRange.value = String(clampSeekTime(position));
+    const value = String(clampSeekTime(position));
+    if (els.seekRange.value !== value) els.seekRange.value = value;
   }
   updateSeekDisplay(isSeeking ? Number(els.seekRange.value || 0) : position);
   updatePlaybackToolState();
@@ -1335,51 +1357,49 @@ function updateSeekControl(position = mediaPosition()) {
 function updateSeekDisplay(position) {
   const duration = mediaDuration();
   const safePosition = duration > 0 ? Math.min(Math.max(0, Number(position || 0) || 0), duration) : 0;
-  if (els.currentTime) els.currentTime.textContent = formatPlaybackTime(safePosition);
-  if (els.durationTime) {
-    els.durationTime.textContent = usesCustomControls()
-      ? `${formatPlaybackTime(safePosition)} / ${formatPlaybackTime(duration)}`
-      : formatPlaybackTime(duration);
-  }
+  const elapsed = formatPlaybackTime(safePosition), total = formatPlaybackTime(duration);
+  updatePlayerText(els.currentTime, elapsed);
+  updatePlayerText(els.durationTime, usesCustomControls() ? `${elapsed} / ${total}` : total);
+}
+
+function resetSeekRange() {
+  const range = els.seekRange;
+  if (!range) return;
+  if (!range.disabled) range.disabled = true;
+  if (range.value !== "0") range.value = "0";
+  if (range.max !== "0") range.max = "0";
 }
 
 function hideSeekControlOnly() {
-  if (els.seekControl) els.seekControl.hidden = true;
-  if (els.seekRange) {
-    els.seekRange.disabled = true;
-    els.seekRange.value = "0";
-    els.seekRange.max = "0";
-  }
+  if (els.seekControl?.hidden === false) els.seekControl.hidden = true;
+  resetSeekRange();
   updateSeekDisplay(0);
 }
 
-function hidePlaybackControls() {
-  els.stage?.classList.remove("stream-switching");
+function hidePlaybackControls({ clearMode = true } = {}) {
+  if (els.stage?.classList.contains("stream-switching")) els.stage.classList.remove("stream-switching");
   hideSeekControlOnly();
-  if (els.tools) els.tools.hidden = true;
-  if (els.modeText) els.modeText.textContent = "";
-  if (els.statusText) els.statusText.textContent = "";
+  if (els.tools?.hidden === false) els.tools.hidden = true;
+  if (clearMode) updatePlayerText(els.modeText, "");
+  updatePlayerText(els.statusText, "");
 }
 
 function updatePlaybackToolState() {
   const available = Boolean(currentVideo && currentPlayInfo && usesCustomControls());
-  if (els.tools) els.tools.hidden = !available;
-  if (els.skipBack) els.skipBack.disabled = !available;
-  if (els.skipForward) els.skipForward.disabled = !available;
-  if (els.reloadStream) els.reloadStream.disabled = !available;
-  updateModeText();
+  if (els.tools?.hidden === available) els.tools.hidden = !available;
+  if (els.skipBack?.disabled === available) els.skipBack.disabled = !available;
+  if (els.skipForward?.disabled === available) els.skipForward.disabled = !available;
+  if (els.reloadStream?.disabled === available) els.reloadStream.disabled = !available;
+  updatePlayerText(els.modeText, playbackModeText());
 }
 
 function setPlaybackStatus(message) {
-  if (els.statusText) {
-    els.statusText.textContent = String(message || "").trim();
-  }
+  updatePlayerText(els.statusText, String(message || "").trim());
   updatePlaybackToolState();
 }
 
-function updateModeText() {
-  if (!els.modeText) return;
-  els.modeText.textContent = playbackModeText();
+function updatePlayerText(element, text) {
+  if (element && element.textContent !== text) element.textContent = text;
 }
 
 function playbackModeText() {
@@ -1815,7 +1835,7 @@ function capturePlaybackSnapshot() {
     videoId: currentVideo.id,
     position: pendingSourcePosition ?? (hasPreparedPlayback ? mediaPosition() : Number(currentVideo.progress?.position || 0)),
     autoPlay: pendingSourceAutoPlay ?? (hasPreparedPlayback ? (!els.video.paused && !els.video.ended) : true),
-    compareFile: waitingForComparisonPlayback,
+    deferProgress: progressDeferredUntilPlayback,
     muted: Boolean(els.video.muted),
     volume: Number(els.video.volume)
   };
@@ -1830,12 +1850,12 @@ async function restorePlaybackSnapshot(snapshot) {
   await playVideo(video, {
     resumePosition: snapshot.position,
     autoPlay: snapshot.autoPlay,
-    compareFile: snapshot.compareFile && video.id === snapshot.videoId
+    deferProgress: snapshot.deferProgress && video.id === snapshot.videoId
   });
 }
 
 function updateTagsButton() {
-  els.correctTags.hidden = !isTrustedNetworkFeatureAvailable() || !currentWork
+  els.correctTags.hidden = !canManageWebLibrary() || !currentWork
     || Boolean(currentWork.missingLocal || currentWork.galleryMedia || currentWork.diskUsage);
 }
 
@@ -1880,7 +1900,7 @@ function updateOpenFileButton() {
 
 function updateDeleteLocalButton() {
   if (!els.deleteLocal) return;
-  const available = isTrustedNetworkFeatureAvailable() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
+  const available = canManageWebLibrary() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
   els.deleteLocal.hidden = !available;
   els.deleteLocal.disabled = !available;
   els.deleteLocal.textContent = "删除本地文件";
@@ -1889,7 +1909,7 @@ function updateDeleteLocalButton() {
 
 function updateCorrectActorButton() {
   if (!els.correctActor) return;
-  const available = isTrustedNetworkFeatureAvailable() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
+  const available = canManageWebLibrary() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
   els.correctActor.hidden = !available;
   els.correctActor.disabled = !available;
   els.correctActor.textContent = "订正演员";
@@ -1898,15 +1918,24 @@ function updateCorrectActorButton() {
 
 function updateMoveToPersonButton() {
   if (!els.moveToPerson) return;
-  const available = isTrustedNetworkFeatureAvailable() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
+  const available = canManageWebLibrary() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
   els.moveToPerson.hidden = !available;
-  els.moveToPerson.disabled = !available;
+  els.moveToPerson.disabled = !available || startupMoveRecoveryPending;
   els.moveToPerson.textContent = pendingMoveJob?.status === "blocked" ? "迁移需处理" : pendingMoveJob?.id ? "恢复迁移" : "迁移演员";
   els.moveToPerson.title = available
-    ? pendingMoveJob?.id
+    ? moveRecoveryNotice || (pendingMoveJob?.id
       ? pendingMoveJob.status === "blocked" ? `任务 ${pendingMoveJob.id} 已阻断，需要人工检查` : `继续任务 ${pendingMoveJob.id}`
-      : "移动作品文件夹，并把作品分配给指定人物"
+      : "移动作品文件夹，并把作品分配给指定人物")
     : "";
+}
+
+function showMoveRecoveryNotice(message) {
+  if (playbackSourceController || pendingSourcePosition !== null) {
+    moveRecoveryNotice = message;
+    updateMoveToPersonButton();
+    return;
+  }
+  showNotice(message);
 }
 
 function parsePersonIdInput(value) {
@@ -2323,7 +2352,7 @@ function createMoveField(labelText, control) {
 }
 
 async function moveCurrentWorkToPerson() {
-  if (!els.moveToPerson || !currentWork?.id || currentWork.missingLocal || !isTrustedNetworkFeatureAvailable()) return;
+  if (!els.moveToPerson || !currentWork?.id || currentWork.missingLocal || !canManageWebLibrary()) return;
   let target = null;
   try {
     target = await openMovePersonDialog();
@@ -2496,7 +2525,8 @@ async function findMoveJobForWork(idempotencyKey = "", signal = undefined) {
 }
 
 async function restoreMoveJobEntry() {
-  if (!ACTIVE_MOVE_STORAGE_KEY) return;
+  if (!ACTIVE_MOVE_STORAGE_KEY || !canManageWebLibrary()) return;
+  moveRecoveryNotice = "";
   let jobId = "";
   try {
     jobId = window.localStorage.getItem(ACTIVE_MOVE_STORAGE_KEY) || "";
@@ -2526,14 +2556,14 @@ async function restoreMoveJobEntry() {
     if (workMoveCleanupRetryRequired(job)) {
       rememberMoveJob(job);
       const completed = await waitForWorkMoveJob(job);
-      if (await applyCompletedMoveJob(completed)) showNotice("迁移任务已恢复并完成");
+      if (await applyCompletedMoveJob(completed)) showMoveRecoveryNotice("迁移任务已恢复并完成");
       return;
     }
     rememberMoveJob(job);
   } catch (error) {
     if (error?.statusCode === 404) clearRememberedMoveJob();
     else {
-      showNotice(error.message || "恢复迁移任务失败");
+      showMoveRecoveryNotice(error.message || "恢复迁移任务失败");
       updateMoveToPersonButton();
     }
   }
@@ -2575,7 +2605,7 @@ async function applyCompletedMoveJob(job) {
 }
 
 async function correctCurrentActorFromFolder() {
-  if (!els.correctActor || !currentWork?.id || currentWork.missingLocal || !isTrustedNetworkFeatureAvailable()) return;
+  if (!els.correctActor || !currentWork?.id || currentWork.missingLocal || !canManageWebLibrary()) return;
   const pathText = formatLibraryPath(currentWork.relativePath || "");
   const message = [
     "按本地文件夹订正演员？",
@@ -2622,7 +2652,7 @@ async function correctCurrentActorFromFolder() {
 }
 
 async function deleteCurrentLocalFiles() {
-  if (!els.deleteLocal || !currentWork?.id || currentWork.missingLocal || currentWork.galleryMedia || currentWork.diskUsage || !isTrustedNetworkFeatureAvailable()) return;
+  if (!els.deleteLocal || !currentWork?.id || currentWork.missingLocal || currentWork.galleryMedia || currentWork.diskUsage || !canManageWebLibrary()) return;
   const title = currentWork.title || currentWork.directoryName || currentWork.id;
   const pathText = formatLibraryPath(currentWork.relativePath || "");
   const message = [
@@ -2699,32 +2729,7 @@ function delay(ms) {
 }
 
 function isLocalFileOpenAvailable() {
-  return isTrustedNetworkFeatureAvailable();
-}
-
-function isTrustedNetworkFeatureAvailable() {
-  const host = normalizeHostname(window.location.hostname);
-  return isLocalHostName(host) || isPrivateLanHost(host);
-}
-
-function normalizeHostname(host) {
-  return String(host || "").trim().toLowerCase().replace(/^\[(.*)\]$/, "$1");
-}
-
-function isLocalHostName(host) {
-  return ["127.0.0.1", "localhost", "::1"].includes(normalizeHostname(host));
-}
-
-function isPrivateLanHost(host) {
-  const value = normalizeHostname(host);
-  if (value.endsWith(".local")) return true;
-  if (value.startsWith("fe80:") || (value.includes(":") && (value.startsWith("fc") || value.startsWith("fd")))) return true;
-
-  const match = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(value);
-  if (!match) return false;
-  const first = Number(match[1]);
-  const second = Number(match[2]);
-  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168) || (first === 169 && second === 254);
+  return canManageWebLibrary() && isTrustedNetworkFeatureAvailable();
 }
 
 function showNotice(message) {
@@ -2747,7 +2752,7 @@ function stopProgressTimer() {
 }
 
 function reportProgress(positionOverride = null, options = {}) {
-  if (subtitlePreview || waitingForComparisonPlayback) return;
+  if (subtitlePreview || progressDeferredUntilPlayback) return;
   const duration = mediaDuration();
   if (!currentVideo || !currentPlayInfo || !playbackSourceController || !els.video || !duration || currentWork?.diskUsage) return;
   if (positionOverride == null && els.video.readyState < 1) return;
@@ -2766,11 +2771,19 @@ function reportProgress(positionOverride = null, options = {}) {
   lastProgressReport = now;
   const attempt = options.keepalive ? { source: playbackSourceController, key, at: now } : null;
   if (attempt) lastKeepaliveProgress = attempt;
+  // Use the same eligible checkpoint on an immediate return to this file.
+  if (body.position > 0 || body.resetAtStart) sessionResumePositions.set(currentVideo.id, body.position);
   body.progressOrder = { sessionId: progressSessionId, sequence: ++progressSequence };
-  api(`/api/progress/${encodeURIComponent(currentVideo.id)}`, {
+  const videoId = currentVideo.id;
+  api(`/api/progress/${encodeURIComponent(videoId)}`, {
     method: "POST",
     ...(options.keepalive ? { keepalive: true } : {}),
     body
+  }).then(({ ok, progress }) => {
+    if (workId && !mediaId && body.workId === workId && ok === true && progress?.workId === workId && progress.videoId === videoId
+        && progress.position === body.position && progress.duration === body.duration) {
+      publishWatchHistoryChange(captureWebAccount());
+    }
   }).catch(() => {
     if (attempt && lastKeepaliveProgress === attempt) lastKeepaliveProgress = null;
   });

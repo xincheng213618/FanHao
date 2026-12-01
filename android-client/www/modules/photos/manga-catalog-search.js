@@ -1,5 +1,5 @@
 import { formatNumber } from "../../js/format.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-840c3df8b9e4";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-7b1ec4efd8a5";
 
 const PAGE_SIZE = 40;
 
@@ -27,21 +27,29 @@ export function openMangaCatalogSearch({ trigger, isCurrent, readChapters, canOp
   const normalize = value => String(value || "").normalize("NFKC").trim().toLocaleLowerCase();
   let composing = false;
   let limit = PAGE_SIZE;
+  let searchResults = null;
 
-  function refresh() {
+  function refresh(previousLimit = 0) {
     if (!current()) { sheet.close(false); return; }
     if (composing) return;
     const query = normalize(input.value);
-    const number = /^(?:第\s*)?(\d+)(?:\s*[话話章节集])?$/u.exec(query);
     const chapters = readChapters();
-    const matches = query ? chapters.filter(chapter => number ? Number(chapter.index) === Number(number[1])
-      : normalize(chapter.title).includes(query)) : [];
+    // Reuse matches only for a continuation of the displayed catalog and query.
+    const append = previousLimit > 0 && list.children.length === previousLimit
+      && searchResults?.chapters === chapters && searchResults?.query === query;
+    if (!append) {
+      const number = /^(?:第\s*)?(\d+)(?:\s*[话話章节集])?$/u.exec(query);
+      const matches = query ? chapters.filter(chapter => number ? Number(chapter.index) === Number(number[1])
+        : normalize(chapter.title).includes(query)) : [];
+      searchResults = { chapters, query, matches };
+    }
+    const { matches } = searchResults;
     status.textContent = !query ? `可搜索全部 ${formatNumber(chapters.length)} 话`
       : matches.length ? `匹配 ${formatNumber(matches.length)} 话` : "没有匹配的章节";
     const previousFocus = document.activeElement?.dataset?.chapterIndex;
     let focus = null;
     const fragment = document.createDocumentFragment();
-    for (const chapter of matches.slice(0, limit)) {
+    for (const chapter of matches.slice(append ? previousLimit : 0, limit)) {
       const row = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
@@ -68,9 +76,10 @@ export function openMangaCatalogSearch({ trigger, isCurrent, readChapters, canOp
       fragment.append(row);
       if (previousFocus === button.dataset.chapterIndex && !button.disabled) focus = button;
     }
-    list.replaceChildren(fragment);
+    if (append) list.append(fragment);
+    else list.replaceChildren(fragment);
     more.hidden = matches.length <= limit;
-    if (previousFocus !== undefined) (focus || input).focus({ preventScroll: true });
+    if (!append && previousFocus !== undefined) (focus || input).focus({ preventScroll: true });
   }
 
   const applySearch = () => {
@@ -87,9 +96,13 @@ export function openMangaCatalogSearch({ trigger, isCurrent, readChapters, canOp
     const focused = document.activeElement === more;
     const firstNew = limit;
     limit += PAGE_SIZE;
-    refresh();
+    refresh(firstNew);
     if (focused) {
-      const next = [...list.children].slice(firstNew).find(row => !row.firstElementChild.disabled)?.firstElementChild;
+      let next;
+      for (let index = firstNew; index < list.children.length; index++) {
+        const button = list.children[index].firstElementChild;
+        if (!button.disabled) { next = button; break; }
+      }
       (next || (!more.hidden ? more : input)).focus();
     }
   });

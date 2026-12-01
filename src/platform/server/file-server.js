@@ -485,7 +485,8 @@ export function createFileServer({ defaultChunkBytes = 0, mimeTypes, normalizeEx
     const { resolveMissingSource } = options;
     const resolveAlternate = resolveMissingSource && (async (signal) => {
       const candidate = await resolveMissingSource(file, signal);
-      return candidate?.path && candidate.path !== file.path ? { path: candidate.path, size: Number(file.size) } : null;
+      if (!candidate?.path) return null;
+      return { path: candidate.path, size: candidate.path === file.path ? undefined : Number(file.size) };
     });
     return withOpenedFile(req, res, file?.path, async (stat, pipe) => {
       // A short-video startup cache may contain only the first chunk while still

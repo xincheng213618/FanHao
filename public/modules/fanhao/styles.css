@@ -1411,7 +1411,7 @@
 }
 
 .favorite-batch-selection,
-.favorite-batch-active :is(.favorite-folder-select, .favorite-button, .work-favorite-folder-button) {
+.favorite-batch-active :is(.favorite-folder-select, .favorite-button) {
   display: none;
 }
 

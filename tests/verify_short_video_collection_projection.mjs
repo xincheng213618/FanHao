@@ -52,6 +52,8 @@ try {
   verifySchemaProbeFailures(before);
   verifyFailures(before, actual);
   verifyWalSnapshot();
+  verifyCollectionReadWork(before, actual);
+  verifyUnsupportedCountSources(before, actual);
   const scale = verifyScale(before, actual);
   console.log(JSON.stringify({ fixture: "short-video-collection-projection", comparisons, errorComparisons, scale }, null, 2));
 } finally {
@@ -105,7 +107,10 @@ function installSchema(database) {
   database.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=777");
 }
 
-function emptyMetrics() { return { returnedMetadataBytes: 0, parsedMetadataBytes: 0, returnedMetadataRows: 0, parsedMetadataRows: 0, reads: 0, businessReads: 0, schemaProbes: 0, columnInspections: 0 }; }
+function emptyMetrics() {
+  return { returnedMetadataBytes: 0, parsedMetadataBytes: 0, returnedMetadataRows: 0, parsedMetadataRows: 0,
+    reads: 0, businessReads: 0, schemaProbes: 0, columnInspections: 0, collectionCounts: 0, revisionReads: 0 };
+}
 function byteLength(value) {
   return typeof value === "string" ? Buffer.byteLength(value, "utf8") : value instanceof Uint8Array ? value.byteLength : 0;
 }
@@ -114,6 +119,7 @@ function repository(factory, hooks = {}) {
   let metrics = emptyMetrics();
   let failure = null;
   let resultOverride = null;
+  let seekPlans;
   const observed = new Proxy(db, {
     get(target, key) {
       if (key !== "prepare") {
@@ -141,10 +147,19 @@ function repository(factory, hooks = {}) {
                 result = transform(result);
               }
               metrics.reads++;
-              if (/^\s*PRAGMA\b/i.test(sql)) {
+              if (sql.includes("FROM main.pragma_data_version")) {
+                metrics.revisionReads++;
+              } else if (/sqlite_schema/i.test(sql)) {
+                metrics.schemaProbes++;
+              } else if (/^\s*PRAGMA\b/i.test(sql)) {
                 if (/schema_version|table_x?info/i.test(sql)) metrics.schemaProbes++;
                 if (/table_x?info/i.test(sql)) metrics.columnInspections++;
               } else metrics.businessReads++;
+              if (sql.includes("COUNT(video.id) AS item_count")) metrics.collectionCounts++;
+              if (seekPlans && sql.includes("ORDER BY item.added_at")) {
+                seekPlans.push(target.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...values)
+                  .map(row => row.detail).find(detail => detail.includes("idx_short_video_collection_items_page")));
+              }
               for (const row of method === "all" ? result : result ? [result] : []) {
                 if (!Object.hasOwn(row, "metadata_json")) continue;
                 metrics.returnedMetadataRows++;
@@ -170,6 +185,7 @@ function repository(factory, hooks = {}) {
     owner,
     reset() { metrics = emptyMetrics(); },
     metrics() { return { ...metrics }; },
+    captureSeeks() { seekPlans = []; return seekPlans; },
     inject(phase, predicate, error) { failure = { phase, predicate, error }; },
     hasPendingFailure() { return failure !== null; },
     overrideResult(phase, predicate, transform) { resultOverride = { phase, predicate, transform }; },
@@ -385,12 +401,12 @@ function verifySchemaProbeFailures(before) {
   db.prepare("UPDATE short_videos SET metadata_json=? WHERE id=?")
     .run(JSON.stringify({ cover_url: "https://probe/", unused: "p".repeat(32768) }), "page-008");
   for (const [name, phase, predicate] of [
-    ["version prepare", "prepare", sql => /schema_version/i.test(sql)],
-    ["version get", "get", sql => /schema_version/i.test(sql)],
-    ["temp schema prepare", "prepare", sql => /temp\.sqlite_schema/i.test(sql)],
-    ["temp schema get", "get", sql => /temp\.sqlite_schema/i.test(sql)],
-    ["main schema prepare", "prepare", sql => /main\.sqlite_schema/i.test(sql)],
-    ["main schema get", "get", sql => /main\.sqlite_schema/i.test(sql)],
+    ["version prepare", "prepare", sql => sql === "PRAGMA main.schema_version"],
+    ["version get", "get", sql => sql === "PRAGMA main.schema_version"],
+    ["temp schema prepare", "prepare", sql => /temp\.sqlite_schema WHERE name = 'short_video_catalog'/i.test(sql)],
+    ["temp schema get", "get", sql => /temp\.sqlite_schema WHERE name = 'short_video_catalog'/i.test(sql)],
+    ["main schema prepare", "prepare", sql => /main\.sqlite_schema WHERE name = 'short_video_catalog'/i.test(sql)],
+    ["main schema get", "get", sql => /main\.sqlite_schema WHERE name = 'short_video_catalog'/i.test(sql)],
     ["columns prepare", "prepare", sql => /table_x?info/i.test(sql)],
     ["columns all", "all", sql => /table_x?info/i.test(sql)]
   ]) {
@@ -435,22 +451,131 @@ function verifyWalSnapshot() {
       insertVideo("wal-a", { fields: { metadata_json: '{"coverUrl":"https://old/"}' } });
       insertVideo("wal-b");
       let commits = 0;
+      let allowCommit = false;
       const observed = repository(factory, { afterCollectionPageCount() {
+        if (!allowCommit) return;
+        allowCommit = false;
         writer.prepare("UPDATE short_videos SET title=?, metadata_json=? WHERE id=?").run("new title", '{"coverUrl":"https://new/"}', "wal-a");
         writer.prepare("DELETE FROM short_video_collection_items WHERE video_id=?").run("wal-b");
         commits++;
       } });
+      assert.equal(observed.owner.listCollectionVideos("fixture", url("limit=10")).total, 2);
+      observed.reset();
+      allowCommit = true;
       const page = observed.owner.listCollectionVideos("fixture", url("limit=10"));
       assert.equal(commits, 1); assert.equal(page.total, 2); assert.equal(page.count, 2);
       assert.equal(page.videos.find(row => row.id === "wal-a").coverUrl, "https://old/");
       assert.equal(db.isTransaction, false);
-      const next = repository(factory).owner.listCollectionVideos("fixture", url("limit=10"));
+      assert.equal(observed.metrics().collectionCounts, factory === beforeFactory ? 1 : 0);
+      const next = observed.owner.listCollectionVideos("fixture", url("limit=10"));
       assert.equal(next.total, 1); assert.equal(next.count, 1); assert.equal(next.videos[0].title, "new title");
       assert.equal(next.videos[0].coverUrl, "https://new/");
       results.push({ page, next });
     }
     assert.deepEqual(results[1], results[0]); comparisons += 2;
   } finally { writer.close(); }
+}
+
+function verifyCollectionReadWork(before, actual) {
+  resetRows();
+  for (const [id, addedAt] of [["seek-a", ""], ["seek-z", "2026-06-01"], ["seek-M", "2026-06-01"], ["seek-中", "2026-06-01"], ["seek-top", "2026-06-02"]]) {
+    insertVideo(id, { addedAt });
+  }
+  db.exec("PRAGMA foreign_keys=OFF");
+  try {
+    const orphan = db.prepare("INSERT INTO short_video_collection_items VALUES ('fixture', ?, ?)");
+    orphan.run("seek-orphan", "2026-06-01");
+    orphan.run("seek-latest-orphan", "2099-01-01");
+  } finally { db.exec("PRAGMA foreign_keys=ON"); }
+
+  const pageOptions = url("limit=2");
+  actual.reset();
+  const first = compare(before, actual, "listCollectionVideos", ["fixture", pageOptions], "cold collection with orphans");
+  assert.equal(first.total, 5);
+  assert.equal(first.collection.latestAddedAt, "2026-06-02");
+  assert.deepEqual(first.videos.map(video => video.id), ["seek-top", "seek-中"]);
+
+  const onlySeekReads = repository(testedFactory);
+  // Capture only the keyset and two neighbor statements on the real schema.
+  const plans = onlySeekReads.captureSeeks();
+  const page = compare(before, onlySeekReads, "listCollectionVideos", ["fixture", url(`limit=2&cursor=${first.nextCursor}`)], "tied tuple cursor");
+  assert.deepEqual(page.videos.map(video => video.id), ["seek-z", "seek-M"]);
+  const detail = compare(before, onlySeekReads, "collectionVideoDetail", ["fixture", "seek-z"], "tied neighbors skip orphan");
+  assert.equal(detail.prevId, "seek-中");
+  assert.equal(detail.nextId, "seek-M");
+  assert.equal(plans.length, 3);
+  for (const [index, operator] of ["<", ">", "<"].entries()) {
+    assert(plans[index]?.includes(`collection_id=? AND (added_at,video_id)${operator}(?,?)`), plans[index]);
+  }
+  assert.equal(onlySeekReads.metrics().collectionCounts, 1, "page and detail share one live aggregate");
+
+  db.prepare("UPDATE short_video_collections SET name = ? WHERE id='fixture'").run("New name");
+  assert.equal(compare(before, actual, "listCollectionVideos", ["fixture", pageOptions], "local collection rename").collection.name, "New name");
+  db.prepare("DELETE FROM short_videos WHERE id = ?").run("seek-top");
+  const deleted = compare(before, actual, "listCollectionVideos", ["fixture", pageOptions], "local cascading video delete");
+  assert.equal(deleted.total, 4);
+  assert.equal(deleted.collection.latestAddedAt, "2026-06-01");
+
+  db.exec(`CREATE TEMP VIEW short_video_collection_items AS
+    SELECT * FROM main.short_video_collection_items WHERE video_id <> 'seek-z'`);
+  try {
+    const shadowed = compare(before, actual, "listCollectionVideos", ["fixture", pageOptions], "temp schema revision");
+    assert.equal(shadowed.total, 3);
+  } finally { db.exec("DROP VIEW temp.short_video_collection_items"); }
+  assert.equal(compare(before, actual, "listCollectionVideos", ["fixture", pageOptions], "temp membership removed").total, 4);
+
+  actual.overrideResult("get", sql => sql.includes("FROM main.pragma_data_version"), () => undefined);
+  assert.equal(compare(before, actual, "listCollectionVideos", ["fixture", pageOptions], "unavailable collection stamp falls back").total, 4);
+  assert.equal(actual.hasPendingOverride(), false);
+  assert.equal(actual.metrics().collectionCounts, 6, "fresh aggregate follows each read revision change and unavailable stamp");
+}
+
+function verifyUnsupportedCountSources(before, actual) {
+  resetRows();
+  insertVideo("shadow-a");
+  insertVideo("shadow-b");
+  const attachedPath = path.join(tempRoot, "attached.sqlite");
+  const writer = new DatabaseSync(attachedPath);
+  try {
+    writer.exec(`PRAGMA journal_mode = WAL;
+      CREATE TABLE membership(collection_id TEXT, video_id TEXT, added_at TEXT);
+      INSERT INTO membership VALUES ('fixture', 'shadow-a', '2026-04-10')`);
+    db.prepare("ATTACH DATABASE ? AS attached_fixture").run(attachedPath);
+    try {
+      // The aggregate and page resolve this case-insensitive TEMP name.
+      db.exec(`CREATE TEMP VIEW SHORT_VIDEO_COLLECTION_ITEMS AS SELECT * FROM attached_fixture.membership`);
+      try {
+        actual.reset();
+        assert.equal(compare(before, actual, "listCollectionVideos", ["fixture"], "attached membership count").total, 1);
+        const mainVersion = db.prepare("PRAGMA main.data_version").get().data_version;
+        writer.exec("INSERT INTO membership VALUES ('fixture', 'shadow-b', '2026-04-20')");
+        assert.equal(db.prepare("PRAGMA main.data_version").get().data_version, mainVersion);
+        const changed = compare(before, actual, "listCollectionVideos", ["fixture"], "attached commit remains visible without main revision");
+        assert.equal(changed.total, 2);
+        assert.equal(changed.collection.latestAddedAt, "2026-04-20");
+        assert.equal(actual.metrics().collectionCounts, 2, "TEMP shadow never reuses a summary");
+      } finally { db.exec("DROP VIEW temp.SHORT_VIDEO_COLLECTION_ITEMS"); }
+    } finally { db.exec("DETACH DATABASE attached_fixture"); }
+  } finally {
+    writer.close();
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const file = `${attachedPath}${suffix}`;
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+  }
+
+  db.exec(`ALTER TABLE short_video_collection_items RENAME TO fixture_memberships;
+    CREATE VIEW short_video_collection_items AS SELECT * FROM fixture_memberships WHERE video_id = 'shadow-a'`);
+  try {
+    actual.reset();
+    for (let i = 0; i < 2; i++) {
+      assert.equal(compare(before, actual, "listCollectionVideos", ["fixture"], "main membership view").total, 1);
+    }
+    assert.equal(actual.metrics().collectionCounts, 2, "main view never reuses a summary");
+  } finally {
+    db.exec(`DROP VIEW short_video_collection_items;
+      ALTER TABLE fixture_memberships RENAME TO short_video_collection_items`);
+  }
 }
 
 function verifyScale(before, actual) {
@@ -504,8 +629,10 @@ function verifyScale(before, actual) {
     `page JSON.parse metadata-input budget <98304 bytes for ten pages; actual ${next.metrics.parsedMetadataBytes}`);
   assert(nextDetail.metrics.returnedMetadataBytes < 1024, "detail SQL includes resolver and all three rows: <1KiB metadata");
   assert(nextDetail.metrics.parsedMetadataBytes < 1024, "detail JSON.parse metadata-input budget <1KiB");
-  assert.equal(next.metrics.businessReads, old.metrics.businessReads, "projection adds no per-page business SELECT reads");
-  assert(next.metrics.schemaProbes <= 22, "bounded main/temp schema probes per page, plus initial column inspection");
+  assert.equal(old.metrics.collectionCounts, 10);
+  assert.equal(next.metrics.collectionCounts, 1, "unchanged collection aggregates once during ten consecutive pages");
+  assert.equal(next.metrics.businessReads, old.metrics.businessReads - 9, "avoid nine repeated collection aggregates");
+  assert(next.metrics.schemaProbes <= 23, "two schema probes per page and at most three initial catalog inspections");
   return { pages: { before: old.metrics, after: next.metrics, beforeMs: old.milliseconds, afterMs: next.milliseconds },
     detail: { before: oldDetail.metrics, after: nextDetail.metrics, beforeMs: oldDetail.milliseconds, afterMs: nextDetail.milliseconds } };
 }

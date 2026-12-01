@@ -175,18 +175,32 @@ function pageFunction(name) {
   globalThis.window = Object.assign(f.windowTarget, { setTimeout: f.options.setTimer, clearTimeout: f.options.clearTimer });
   globalThis.document = f.documentTarget;
   try {
+    const classes = new Set(["is-clear-screen"]);
+    const browser = { classList: { contains: name => classes.has(name), remove: name => classes.delete(name) } };
+    browser.closest = () => browser;
+    const panel = { classList: { contains: name => name === "is-current" }, closest: () => browser,
+      contains: target => target === f.player, querySelector: () => f.stage };
     const context = vm.createContext({ createShortVideoHoldSpeedController, state: f.state, activePlayer: () => f.player,
       normalizePlaybackRate: Number, pendingPlayerTap: null, clearPendingPlayerClick() {}, snapStackBack() {},
       SHORT_VIDEO_HOLD_ARM_MOVE_TOLERANCE: 12, SHORT_VIDEO_HOLD_ACTIVE_MOVE_TOLERANCE: 32,
       holdSpeedGestureConsumed: false, suppressNextPlayerClick: false, window: globalThis.window,
-      showHoldSpeedFeedback() {}, clearHoldSpeedFeedback() {} });
-    vm.runInContext(`${pageFunction("bindHoldToSpeed")}\nglobalThis.bind = bindHoldToSpeed;`, context);
+      SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS: 520, isShortVideoKeyboardControl: () => false,
+      hasShortVideoBrowseOverlay: () => false, isShortVideoGestureClickBlocked: () => false,
+      syncActiveControlBar() {}, showBrowserToast() {}, showHoldSpeedFeedback() {}, clearHoldSpeedFeedback() {} });
+    const functions = ["bindHoldToSpeed", "handleShortVideoClearScreenCanvasEvent",
+      "revealShortVideoClearScreen", "wasClearScreenJustRevealed"].map(pageFunction).join("\n");
+    vm.runInContext(`${functions}\nglobalThis.bind = bindHoldToSpeed;\n` +
+      "globalThis.captureCanvasClick = handleShortVideoClearScreenCanvasEvent;", context);
     context.bind(f.stage, f.player);
     const previousRateButton = new Target();
     f.stage.focus = () => f.windowTarget.emit("blur", { target: previousRateButton });
     f.stage.addEventListener("pointerdown", () => f.stage.focus());
     let nativeClicks = 0;
     f.player.addEventListener("click", () => { if (!context.suppressNextPlayerClick) nativeClicks += 1; });
+    const clickCanvas = () => {
+      const event = { type: "click", target: f.player, detail: 1, timeStamp: Date.now(), clientX: 20, clientY: 30 };
+      if (!context.captureCanvasClick(panel, event)) f.player.emit("click", { detail: event.detail });
+    };
     f.arm();
     // Native pointerdown bubbles from video to stage; stage.focus() blurs the
     // previously focused rate button. Window capture sees that child blur,
@@ -195,7 +209,13 @@ function pageFunction(name) {
     assert.equal(f.timers.size, 1);
     f.tick(); assert.equal(f.player.playbackRate, 2, "first hold still activates after focus moves from the rate button to the stage");
     f.pointer(f.windowTarget, "pointerup");
-    f.player.emit("click", { detail: 1 }); assert.equal(nativeClicks, 0, "the long hold's tail click is consumed");
+    clickCanvas();
+    assert(classes.has("is-clear-screen"), "the ancestor capture listener must preserve clear screen when a hold ends");
+    assert.equal(nativeClicks, 0, "the long hold's tail click is consumed");
+    f.arm({ pointerId: 2 }); f.pointer(f.windowTarget, "pointerup", { pointerId: 2 });
+    clickCanvas();
+    assert(!classes.has("is-clear-screen"), "a new tap releases clear screen without changing playback");
+    assert.equal(nativeClicks, 0);
     f.arm({ pointerId: 2 }); f.pointer(f.windowTarget, "pointerup", { pointerId: 2 });
     f.player.emit("click", { detail: 1 });
     assert.equal(nativeClicks, 1, "an immediate new tap can pause without a global click-suppression delay");
@@ -204,6 +224,7 @@ function pageFunction(name) {
     f.windowTarget.emit("blur");
     assert.equal(f.player.playbackRate, 1.5, "actual window deactivation must still cancel the hold");
     f.player.shortVideoDisposeHoldSpeed();
+    assert.equal(f.player.shortVideoShouldSuppressHoldClick, undefined);
     assert.equal(f.windowTarget.count, 0); assert.equal(f.documentTarget.count, 0); assert.equal(f.timers.size, 0);
   } finally { globalThis.window = oldWindow; globalThis.document = oldDocument; }
 }

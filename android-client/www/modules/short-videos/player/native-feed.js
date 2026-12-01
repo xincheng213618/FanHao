@@ -1,9 +1,11 @@
 import { DEFAULT_SORT } from "../shared.js";
-import { clearCachedJsonByPrefix } from "../../../js/cache.js?v=assets-840c3df8b9e4";
-import { stringifyNativeShortVideoFeed } from "./native-feed-contract.js?v=assets-840c3df8b9e4";
+import { clearCachedJsonByPrefix } from "../../../js/cache.js?v=assets-7b1ec4efd8a5";
+import { stringifyNativeShortVideoFeed } from "./native-feed-contract.js?v=assets-7b1ec4efd8a5";
 
 const MAX_ACTION_RESULT_SNAPSHOTS = 512;
 const MAX_ACTION_RESULT_VIDEO_ID_CHARS = 512;
+const FEED_ITEMS_BEFORE_SELECTION = 20;
+const FEED_ITEMS_FROM_SELECTION = 31;
 
 export function createShortVideoNativeFeed(context = {}) {
   const { getActiveUrl, listState } = context;
@@ -39,7 +41,7 @@ export function createShortVideoNativeFeed(context = {}) {
         const changedVideos = new Map();
         mergeActionSnapshots(listState.data?.videos, snapshots, changedVideos);
         mergeActionSnapshots(options.videos, snapshots, changedVideos);
-        for (const changed of changedVideos.values()) refreshVideoCards(changed);
+        if (changedVideos.size) refreshVideoCards(changedVideos);
       }
       await invalidateShortVideoCache(launchServerBase, "/api/short-videos").catch(() => {});
     }
@@ -63,8 +65,8 @@ export function createShortVideoNativeFeed(context = {}) {
     const index = playableEntries.findIndex(({ item }) => item === video || item.id === video.id);
     if (index < 0) return false;
     const boundary = nextCollectionCursorBoundary(videos, playableEntries, index, options.cursorBoundaries);
-    const end = boundary?.playableEnd ?? Math.min(playableEntries.length, index + 31);
-    const start = Math.max(0, index - 20);
+    const end = boundary?.playableEnd ?? Math.min(playableEntries.length, index + FEED_ITEMS_FROM_SELECTION);
+    const start = Math.max(0, index - FEED_ITEMS_BEFORE_SELECTION);
     const feedEntries = playableEntries.slice(start, end);
     const lastEntry = feedEntries.at(-1);
     const listOffset = !Array.isArray(options.videos) && lastEntry
@@ -100,26 +102,29 @@ export function createShortVideoNativeFeed(context = {}) {
     if (!Array.isArray(boundaries) || !boundaries.length) return null;
     const selectedApiIndex = playableEntries[selectedIndex]?.apiIndex;
     if (!Number.isInteger(selectedApiIndex)) return null;
-    return boundaries
-      .map((boundary) => {
-        const endVideoId = String(boundary?.endVideoId || "").trim();
-        const apiEnd = videos.findIndex((item) => String(item?.id || "") === endVideoId);
-        if (apiEnd < selectedApiIndex) return null;
-        const playableEnd = playableEntries.filter(({ apiIndex }) => apiIndex <= apiEnd).length;
-        if (playableEnd <= selectedIndex) return null;
-        const windowStart = Math.max(0, selectedIndex - 20);
-        if (playableEnd - selectedIndex > 31 || playableEnd - windowStart > 51) return null;
-        const nextCursor = String(boundary?.nextCursor || "").trim();
-        if (!nextCursor) return null;
-        return {
-          apiEnd,
-          playableEnd,
-          hasMore: Boolean(boundary?.hasMore),
-          nextCursor
-        };
-      })
-      .filter(Boolean)
-      .sort((left, right) => left.apiEnd - right.apiEnd)[0] || null;
+    const boundariesById = new Map();
+    for (const boundary of boundaries) {
+      const endVideoId = String(boundary?.endVideoId || "").trim();
+      const nextCursor = String(boundary?.nextCursor || "").trim();
+      if (nextCursor && !boundariesById.has(endVideoId)) {
+        boundariesById.set(endVideoId, { nextCursor, boundary });
+      }
+    }
+    const apiLimit = playableEntries[selectedIndex + FEED_ITEMS_FROM_SELECTION]?.apiIndex ?? videos.length;
+    for (let apiIndex = 0; apiIndex < apiLimit && boundariesById.size; apiIndex++) {
+      const id = String(videos[apiIndex]?.id || "");
+      const match = boundariesById.get(id);
+      if (!match) continue;
+      // A boundary belongs to the first occurrence of its ID, even before the selected video.
+      if (apiIndex < selectedApiIndex) {
+        boundariesById.delete(id);
+        continue;
+      }
+      let playableEnd = selectedIndex + 1;
+      while (playableEnd < playableEntries.length && playableEntries[playableEnd].apiIndex <= apiIndex) playableEnd++;
+      return { playableEnd, hasMore: Boolean(match.boundary?.hasMore), nextCursor: match.nextCursor };
+    }
+    return null;
   }
 
   function isNativePlayableItem(item) {

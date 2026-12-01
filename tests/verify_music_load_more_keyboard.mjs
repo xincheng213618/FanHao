@@ -9,7 +9,7 @@ const negativeOnly = process.argv.includes("--negative-only");
 assert(!(caseOption && negativeOnly), "--case and --negative-only cannot be combined");
 if (!negativeOnly) {
   const current = await runMusicReaderFixture({ casePattern: caseOption?.slice(7) || "list more keyboard " });
-  if (!caseOption) assert.equal(current.checks, 13, "the default load-more gate must exercise all 13 current behavior cases");
+  if (!caseOption) assert.equal(current.checks, 15, "the default load-more gate must exercise all 15 current behavior cases");
 }
 if (!caseOption) {
   const source = fs.readFileSync(new URL("../public/modules/music/music-page.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
@@ -32,5 +32,12 @@ if (!caseOption) {
     await assert.rejects(() => runMusicReaderFixture({ casePattern: control.casePattern, sourceOverrides: { "/modules/music/music-page.js": changed } }), { name: "AssertionError", message: control.failure });
     console.log(`PASS negative control detects missing ${control.name}`);
   }
-  console.log(`Music load-more keyboard gate passed (${negativeOnly ? "5 negative controls" : "13 positive cases + 5 negative controls"})`);
+  const actions = fs.readFileSync(new URL("../public/modules/music/actions.js", import.meta.url), "utf8");
+  const idleAppend = "view.appendIdleLibraryTrackPage?.(mergedTracks, previousRawTracks.length)";
+  assert.equal(actions.split(idleAppend).length - 1, 1, "negative must force a full idle library refresh");
+  await assert.rejects(() => runMusicReaderFixture({ casePattern: "list more keyboard idle library keeps a large mounted track prefix",
+    sourceOverrides: { "/modules/music/actions.js": actions.replace(idleAppend, "false") } }),
+  { name: "AssertionError", message: /only the appended page and its controls should allocate elements/ });
+  console.log("PASS negative control detects an idle library prefix rebuild");
+  console.log(`Music load-more keyboard gate passed (${negativeOnly ? "6 negative controls" : "15 positive cases + 6 negative controls"})`);
 }

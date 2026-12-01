@@ -192,12 +192,30 @@ try {
     assert(projected.videos.every((video) => video.progress === null), "Shared job projection persisted per-video progress");
     assert.equal(projected.coverId, "next-shared-cover");
   });
+  const stampSource = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
+  const stampStart = stampSource.indexOf("function rankingStamp()");
+  const stampEnd = stampSource.indexOf("function searchSourceStamp()", stampStart);
+  assert(stampStart >= 0 && stampEnd > stampStart);
+  const buildStamps = new Function("library", "libraryPeopleCacheVersion", "actorProfileStamp", "workCoverStamp", "workInfoStamp",
+    "userState", "userStateService", stampSource.slice(stampStart, stampEnd) + "\nreturn [libraryPeopleStamp, personFallbackAvatarStamp];");
+  let coverCollectionReads = 0;
+  const stampReaders = buildStamps({ scannedAt: "synthetic-scan" }, 1, () => "profiles", () => "covers", () => "info", {
+    get manualCovers() { coverCollectionReads++; return fixture.legacy.state.manualCovers; }
+  }, fixture.legacy);
+  const readStamps = () => stampReaders.map(read => read());
+  const warmStamps = readStamps();
+  for (let i = 0; i < 100; i++) assert.deepEqual(readStamps(), warmStamps);
+  assert.equal(coverCollectionReads, 0, "person cache stamps must not traverse the manual cover catalogue");
+
   for (const nextCover of ["same-time-shared-cover", null, "next-shared-cover"]) {
     const coverRevision = fixture.legacy.manualCoverRevision();
+    const beforeStamps = readStamps();
     if (nextCover) fixture.legacy.state.manualCovers["101"] = { imageId: nextCover, updatedAt: "2026-09-01" };
     else delete fixture.legacy.state.manualCovers["101"];
     fixture.legacy.save();
     assert.equal(fixture.legacy.manualCoverRevision(), coverRevision + 1, "Cover counter missed same-time replacement/removal");
+    const afterStamps = readStamps();
+    for (const [index, stamp] of beforeStamps.entries()) assert.notEqual(afterStamps[index], stamp, "person cache sees same-time cover updates");
     for (const account of [alice, bob, null]) {
       const work = item((await good("/api/works?sort=title", options(account))).body, "101");
       assert.equal(work.coverId || null, nextCover, "Same-time replacement/removal retained an old manual cover");
@@ -206,10 +224,12 @@ try {
 
   // Legacy clients may omit the owner assertion; they still write only their own scope.
   const beforeGuestCoverRevision = fixture.legacy.manualCoverRevision();
+  const beforeGuestStamps = readStamps();
   const guestFolder = (await good("/api/favorite-folders", { body: { name: "Guest folder" } })).body.folder.id;
   await good("/api/favorites/102", { body: { folderId: guestFolder } });
   await good("/api/progress/v101", { body: { workId: "101", position: 25, duration: 120 } });
   assert.equal(fixture.legacy.manualCoverRevision(), beforeGuestCoverRevision, "Guest favorite/progress saves invalidated shared cover metadata");
+  assert.deepEqual(readStamps(), beforeGuestStamps, "unrelated guest state writes preserve the person cache stamps");
   assert.equal((await good("/api/works/102")).body.work.favoriteFolderId, guestFolder);
   assert.equal((await good("/api/works/101", options(alice))).body.work.progress.position, 41);
   assert(!(await good("/api/favorite-folders", options(bob))).body.folders.some((folder) => folder.id === guestFolder));

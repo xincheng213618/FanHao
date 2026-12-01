@@ -286,6 +286,8 @@ dialog form .actions { justify-content: flex-end; margin-top: 16px; }
 .history-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .history-head h2 { margin: 0; }
 .history-head button { padding: 5px 10px; font-size: 12px; }
+.history-read-status:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.history-read-status p { margin: 0; color: #a12e2e; font-size: 12px; overflow-wrap: anywhere; }
 .job-list { display: grid; gap: 6px; font-size: 12px; }
 .job-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 10px; border: 1px solid #e0e7df; border-radius: 8px; overflow-wrap: anywhere; }
 .job-row > span { min-width: 0; }

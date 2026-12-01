@@ -24,7 +24,7 @@ import {
 } from "./search.js";
 import { createM3uTrackMatcher, formatM3uPlaylist, parseM3u, playlistTrackIdsFromInput, readM3uInput, safePlaylistFileName } from "./m3u.js";
 import { adjacentTracks, lyricsForTrack, publicAlbum, publicArtist, publicPlaylist, publicReportArtist, publicSmartPlaylist, publicTrack, trackRow } from "./serializers.js";
-import { ARTIST_FACET_COLUMNS, prepareArtistFacet, ALBUM_FACET_COLUMNS, prepareAlbumFacet, readUpdatedAlbumPage, albumFacet, artistFacet, cachedMusicFacet, genreFacet, languageFacet, smartMixCount, smartMixListCounts } from "./facets.js";
+import { ARTIST_FACET_COLUMNS, prepareArtistFacet, ALBUM_FACET_COLUMNS, prepareAlbumFacet, readTitleOnlyAlbumSuggestions, readUpdatedAlbumPage, albumFacet, artistFacet, cachedMusicFacet, genreFacet, languageFacet, smartMixCount, smartMixListCounts } from "./facets.js";
 import { catalogFilter } from "./query.js";
 import { listLyricMatches } from "./lyrics-search.js";
 import { normalizeRoots, rootStatus, safeStoredFile, safeStoredFileAsync } from "./scan.js";
@@ -33,8 +33,8 @@ import { ensureSchema } from "./schema.js";
 import { isMusicDatabaseBusyError, musicSchemaBusyError, runMusicWriteTransaction } from "./write-transaction.js";
 import { acceptMusicProgress, musicProgressClock, musicProgressIdentity, musicProgressPreviousSession, reserveMusicProgressSession } from "./progress-receipts.js";
 import { artistNameForSort, buildLetterCondition, clampInt, escapeLike, hashText, httpError, metaValue, normalizeAlbumSort, normalizeTrackSort, trackOrderSql } from "./helpers.js";
-import { playedTrackPageIds } from "./played-track-page.js";
-import { TRACK_LIST_COLUMNS, prepareTrackList, readSparseFavoriteAlbumRows } from "./track-query.js";
+import { playedTrackPageIds, readSparsePlayedFirstPage } from "./played-track-page.js";
+import { TRACK_LIST_COLUMNS, prepareTrackList, readDenseNewestMixPage, readSparseFavoriteAlbumRows } from "./track-query.js";
 import { sparseMusicReportRankings } from "./report-rankings.js";
 
 const artistNameCollator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
@@ -52,6 +52,147 @@ function prepareArtistBrowserRows(database, conditions, query) {
       && /^no such column: (?:language|album_count|duration_ms|size_bytes)$/u.test(error.message)) {
       return database.prepare(`SELECT * FROM music_artists WHERE ${where}`);
     }
+    throw error;
+  }
+}
+
+function hasOrdinaryAlbumSearchTables(database) {
+  try {
+    const schema = database.prepare(`
+      SELECT COUNT(*) = 4 AND COUNT(*) FILTER (WHERE schema = 'main' AND (
+        (name COLLATE NOCASE = 'music_search_phonetic' AND type = 'virtual')
+        OR (name COLLATE NOCASE <> 'music_search_phonetic' AND type = 'table'
+          AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo(tables.name, 'main') WHERE hidden <> 0))
+      )) = 4
+        AND NOT EXISTS (SELECT 1 FROM pragma_function_list()
+          WHERE name IN ('like','glob','substr','upper','coalesce') AND builtin = 0)
+        AND NOT EXISTS (SELECT 1 FROM pragma_collation_list() WHERE name NOT IN ('BINARY','NOCASE','RTRIM'))
+        AS eligible,
+        (SELECT sql FROM main.sqlite_schema WHERE name = 'music_search_phonetic' COLLATE NOCASE
+          AND type = 'table') AS phonetic_ddl
+      FROM pragma_table_list() tables
+      WHERE name COLLATE NOCASE IN ('music_albums','music_artists','music_tracks','music_search_phonetic')
+    `).get();
+    return schema?.eligible === 1 && /\bUSING\s+fts5\s*\(/iu.test(schema.phonetic_ddl || "");
+  } catch {
+    return false;
+  }
+}
+
+function readAlbumSearchPage(database, countSql, pageSql, args, limit, offset) {
+  const ownsSnapshot = database.isTransaction === false;
+  if (ownsSnapshot) {
+    try { database.exec("BEGIN"); }
+    catch { return null; }
+  } else if (database.isTransaction !== true) return null;
+  try {
+    const total = Number(database.prepare(countSql).get(...args)?.count || 0);
+    // Search count and page use the same join and filters. Prepare the page
+    // even at EOF, so missing columns still report the existing error.
+    const page = prepareAlbumFacet(database, pageSql);
+    const rows = offset >= total && hasOrdinaryAlbumSearchTables(database) ? [] : page.all(...args, limit, offset);
+    if (ownsSnapshot) database.exec("COMMIT");
+    return { total, rows };
+  } catch (error) {
+    try { if (ownsSnapshot && database.isTransaction) database.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
+}
+
+function canSeekPlayedHistory(database) {
+  try {
+    // The bound uses the same binary comparison as the original COALESCE.
+    // Legacy storage with a value below the empty text key retains the scan.
+    return Boolean(database.prepare(`
+      SELECT 1 FROM main.sqlite_schema
+      WHERE type = 'table' AND name = 'music_track_state' AND sql GLOB 'CREATE TABLE *'
+        AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name = 'music_track_state' COLLATE NOCASE)
+        AND EXISTS (SELECT 1 FROM pragma_table_xinfo('music_track_state', 'main')
+          WHERE name = 'last_played_at' AND type = 'TEXT' COLLATE NOCASE AND hidden = 0)
+        AND EXISTS (SELECT 1 FROM pragma_index_xinfo('idx_music_track_state_played', 'main')
+          WHERE seqno = 0 AND name = 'last_played_at' AND coll = 'BINARY' AND "key" = 1)
+        AND NOT EXISTS (SELECT 1 FROM main.music_track_state INDEXED BY idx_music_track_state_played
+          WHERE last_played_at COLLATE BINARY < '' LIMIT 1)
+    `).get());
+  } catch {
+    return false;
+  }
+}
+
+function readSummaryRecentRows(database, original) {
+  if (database.isTransaction !== false) return original.all();
+  try { database.exec("BEGIN"); }
+  catch { return original.all(); }
+  try {
+    let bounded;
+    try {
+      if (canSeekPlayedHistory(database)) {
+        const played = "COALESCE(s.last_played_at, '') <> ''";
+        const sql = original.sourceSQL.replace(played, `s.last_played_at COLLATE BINARY > '' AND ${played}`);
+        const plan = text => database.prepare(`EXPLAIN QUERY PLAN ${text}`).all().map(row => row.detail);
+        const before = plan(original.sourceSQL);
+        const after = plan(sql);
+        // The original query leaves equal timestamps in index traversal order.
+        // Keep that index and every join step when adding the lower bound.
+        if (before[0] === "SCAN s USING INDEX idx_music_track_state_played"
+          && after[0] === "SEARCH s USING INDEX idx_music_track_state_played (last_played_at>?)"
+          && before.length === after.length
+          && before.every((detail, index) => !detail.includes("TEMP B-TREE") && (index === 0 || detail === after[index]))) {
+          bounded = database.prepare(sql);
+        }
+      }
+    } catch { /* Unavailable bounds keep the original statement. */ }
+    const rows = (bounded ?? original).all();
+    database.exec("COMMIT");
+    return rows;
+  } catch (error) {
+    try { if (database.isTransaction) database.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
+}
+
+function readMusicHistoryRows(database, limit) {
+  const playedCondition = "COALESCE(s.last_played_at, '') <> ''";
+  const joinedTracks = `
+    JOIN music_tracks t ON t.id = s.track_id
+    LEFT JOIN music_artists a ON a.id = t.artist_id
+    LEFT JOIN music_albums al ON al.id = t.album_id
+    WHERE t.status = 'ok' AND ${playedCondition}
+    ORDER BY s.last_played_at DESC
+    LIMIT ?
+  `;
+  const from = "FROM music_track_state s";
+  const original = prepareTrackList(database, `
+    SELECT ${TRACK_LIST_COLUMNS}, a.name AS artist_name, al.title AS album_name, al.cover_path,
+           s.favorite, s.rating, s.position_ms, s.duration_ms AS state_duration_ms,
+           s.play_count, s.last_played_at
+    ${from} ${joinedTracks}
+  `);
+  if (database.isTransaction !== false) return original.all(limit);
+
+  try { database.exec("BEGIN"); }
+  catch { return original.all(limit); }
+  try {
+    const stateFirst = `${from} INDEXED BY idx_music_track_state_played CROSS`;
+    let statePage;
+    try {
+      const boundedCondition = canSeekPlayedHistory(database)
+        ? `s.last_played_at COLLATE BINARY > '' AND ${playedCondition}` : playedCondition;
+      const stateTracks = joinedTracks.replace(playedCondition, boundedCondition);
+      // Check all joined rows, including one past the page, before changing
+      // traversal. The original order leaves equal timestamps implicit.
+      const prefix = database.prepare(`
+        SELECT COUNT(*) = COUNT(DISTINCT last_played_at) AS unique_order
+        FROM (SELECT s.last_played_at ${stateFirst} ${stateTracks})
+      `).get(limit + 1);
+      if (prefix?.unique_order === 1) statePage = database.prepare(original.sourceSQL.replace(from, stateFirst)
+        .replace(playedCondition, boundedCondition));
+    } catch { /* An unavailable optional plan leaves the original read in charge. */ }
+    const rows = (statePage || original).all(limit);
+    database.exec("COMMIT");
+    return rows;
+  } catch (error) {
+    try { if (database.isTransaction) database.exec("ROLLBACK"); } catch {}
     throw error;
   }
 }
@@ -155,7 +296,7 @@ export function createMusicStore(options = {}) {
         `
         )
         .get() || {};
-    const recent = prepareTrackList(database,
+    const recent = readSummaryRecentRows(database, prepareTrackList(database,
         `
         SELECT ${TRACK_LIST_COLUMNS}, a.name AS artist_name, al.title AS album_name, al.cover_path,
                s.favorite, s.rating, s.position_ms, s.duration_ms AS state_duration_ms,
@@ -168,8 +309,7 @@ export function createMusicStore(options = {}) {
         ORDER BY s.last_played_at DESC
         LIMIT 8
       `
-      )
-      .all()
+      ))
       .map(publicTrack);
     const topPlayed = prepareTrackList(database,
         `
@@ -376,7 +516,7 @@ export function createMusicStore(options = {}) {
       )
       .all(like)
       .map(publicArtist);
-    const directAlbums = prepareAlbumFacet(database,
+    const directAlbumStatement = prepareAlbumFacet(database,
         `
         SELECT ${ALBUM_FACET_COLUMNS}, a.name AS artist_name
         FROM music_albums al
@@ -388,9 +528,9 @@ export function createMusicStore(options = {}) {
         ORDER BY al.track_count DESC, al.title COLLATE NOCASE
         LIMIT 5
       `
-      )
-      .all(like, like)
-      .map(publicAlbum);
+      );
+    const titleOnly = directArtists.length ? null : readTitleOnlyAlbumSuggestions(database, directAlbumStatement, like);
+    const directAlbums = (titleOnly ?? directAlbumStatement.all(like, like)).map(publicAlbum);
     const artistLookup = prepareArtistFacet(database, `SELECT ${ARTIST_FACET_COLUMNS} FROM music_artists WHERE id = ? AND track_count > 0`);
     const albumLookup = prepareAlbumFacet(database, `
       SELECT ${ALBUM_FACET_COLUMNS}, a.name AS artist_name
@@ -575,16 +715,12 @@ export function createMusicStore(options = {}) {
     const countArtistJoin = filter.q || filter.language || letter === "待"
       ? "LEFT JOIN music_artists a ON a.id = al.artist_id"
       : "";
-    const total = Number(database
-      .prepare(
-        `
+    const countSql = `
         SELECT COUNT(*) AS count
         FROM music_albums al
         ${countArtistJoin}
         ${where}
-      `
-      )
-      .get(...albumArgs)?.count || 0);
+      `;
     const pageSql = `
         SELECT ${ALBUM_FACET_COLUMNS}, a.name AS artist_name
         FROM music_albums al
@@ -593,9 +729,11 @@ export function createMusicStore(options = {}) {
         ORDER BY ${order}
         LIMIT ? OFFSET ?
       `;
+    const searchPage = filter.q ? readAlbumSearchPage(database, countSql, pageSql, albumArgs, limit, offset) : null;
+    const total = searchPage?.total ?? Number(database.prepare(countSql).get(...albumArgs)?.count || 0);
     const rankedPage = !where && sort === "updated" && total >= 4096
       ? readUpdatedAlbumPage(database, pageSql, order, limit, offset) : null;
-    const rows = rankedPage ?? prepareAlbumFacet(database, pageSql).all(...albumArgs, limit, offset);
+    const rows = searchPage?.rows ?? rankedPage ?? prepareAlbumFacet(database, pageSql).all(...albumArgs, limit, offset);
     const matchQuery = filter.searchTerm || filter.q;
     const matchContext = matchQuery && rows.length ? createMusicSearchMatchContext(matchQuery) : null;
     return {
@@ -661,7 +799,10 @@ export function createMusicStore(options = {}) {
         LIMIT ? OFFSET ?
       `;
       const pageArgs = [...(playedIds || [...filter.trackArgs, ...rank.args]), limit, playedIds ? 0 : offset];
-      if (offset < total && !playedIds) rows = readSparseFavoriteAlbumRows(database, filter, order, pageSql, pageArgs, prepareTrackList);
+      if (indexedPlayedPage && !playedIds && !emptyPage && offset === 0 && filter.trackWhere === "t.status = 'ok'") {
+        rows = readSparsePlayedFirstPage(database, pageSql, limit, trackCountBoundsPageRows);
+      }
+      if (rows == null && offset < total && !playedIds) rows = readSparseFavoriteAlbumRows(database, filter, order, pageSql, pageArgs, prepareTrackList);
       if (rows == null) rows = prepareTrackList(database, pageSql).all(...pageArgs);
       if (playedIds) {
         const positions = new Map(playedIds.map((id, index) => [id, index]));
@@ -922,21 +1063,7 @@ export function createMusicStore(options = {}) {
     const params = urlOrOptions?.searchParams || new URLSearchParams();
     const limit = clampInt(params.get("limit"), 100, 1, MAX_LIMIT);
     const database = dbOrOpen();
-    const rows = prepareTrackList(database,
-        `
-        SELECT ${TRACK_LIST_COLUMNS}, a.name AS artist_name, al.title AS album_name, al.cover_path,
-               s.favorite, s.rating, s.position_ms, s.duration_ms AS state_duration_ms,
-               s.play_count, s.last_played_at
-        FROM music_track_state s
-        JOIN music_tracks t ON t.id = s.track_id
-        LEFT JOIN music_artists a ON a.id = t.artist_id
-        LEFT JOIN music_albums al ON al.id = t.album_id
-        WHERE t.status = 'ok' AND COALESCE(s.last_played_at, '') <> ''
-        ORDER BY s.last_played_at DESC
-        LIMIT ?
-      `
-      )
-      .all(limit);
+    const rows = readMusicHistoryRows(database, limit);
     return {
       tracks: rows.map(publicTrack),
       total: rows.length,
@@ -962,12 +1089,17 @@ export function createMusicStore(options = {}) {
 
   function listPlaylists() {
     const database = dbOrOpen();
+    // Count each membership range before grouping so the outer aggregate
+    // only processes playlist rows. SUM preserves the original group count.
     const rows = database
       .prepare(
         `
-        SELECT p.*, COUNT(i.track_id) AS track_count
+        SELECT p.*, SUM((
+          SELECT COUNT(i.track_id)
+          FROM music_playlist_items i
+          WHERE i.playlist_id = p.id
+        )) AS track_count
         FROM music_playlists p
-        LEFT JOIN music_playlist_items i ON i.playlist_id = p.id
         GROUP BY p.id
         ORDER BY p.updated_at DESC, p.created_at DESC
       `
@@ -1028,24 +1160,13 @@ export function createMusicStore(options = {}) {
       : isMetadataOnlySmartMix(mix)
         ? "music_tracks t"
         : "music_tracks t LEFT JOIN music_track_state s ON s.track_id = t.id";
-    const total = database.prepare(`SELECT COUNT(*) AS count FROM ${countFrom} ${where}`).get(...condition.args)?.count || 0;
+    const newestPage = mix.id === "newest" && countFrom === "music_tracks t" && !condition.args.length
+      ? readDenseNewestMixPage(database, where, mix.order, limit, offset,
+        () => prepareSmartPlaylistPage(database, where, mix.order, false), trackCountBoundsPageRows)
+      : null;
+    const total = newestPage?.total ?? (database.prepare(`SELECT COUNT(*) AS count FROM ${countFrom} ${where}`).get(...condition.args)?.count || 0);
     const sparseState = qualifyState && canDriveSmartPlaylistFromState(database, mix, condition);
-    const pageFrom = sparseState ? "music_track_state s CROSS JOIN music_tracks t ON t.id = s.track_id" : "music_tracks t";
-    const stateJoin = sparseState ? "" : "LEFT JOIN music_track_state s ON s.track_id = t.id";
-    const rows = prepareTrackList(database,
-        `
-        SELECT ${TRACK_LIST_COLUMNS}, a.name AS artist_name, al.title AS album_name, al.cover_path,
-               s.favorite, s.rating, s.position_ms, s.duration_ms AS state_duration_ms,
-               s.play_count, s.last_played_at
-        FROM ${pageFrom}
-        LEFT JOIN music_artists a ON a.id = t.artist_id
-        LEFT JOIN music_albums al ON al.id = t.album_id
-        ${stateJoin}
-        ${where}
-        ORDER BY ${mix.order}
-        LIMIT ? OFFSET ?
-      `
-      )
+    const rows = newestPage?.rows ?? (newestPage?.original ?? prepareSmartPlaylistPage(database, where, mix.order, sparseState))
       .all(...condition.args, limit, offset);
     return {
       smartPlaylist: publicSmartPlaylist(mix, total),
@@ -1059,6 +1180,23 @@ export function createMusicStore(options = {}) {
       albums: albumFacet(database),
       genres: genreFacet(database)
     };
+  }
+
+  function prepareSmartPlaylistPage(database, where, order, sparseState) {
+    const pageFrom = sparseState ? "music_track_state s CROSS JOIN music_tracks t ON t.id = s.track_id" : "music_tracks t";
+    const stateJoin = sparseState ? "" : "LEFT JOIN music_track_state s ON s.track_id = t.id";
+    return prepareTrackList(database, `
+      SELECT ${TRACK_LIST_COLUMNS}, a.name AS artist_name, al.title AS album_name, al.cover_path,
+             s.favorite, s.rating, s.position_ms, s.duration_ms AS state_duration_ms,
+             s.play_count, s.last_played_at
+      FROM ${pageFrom}
+      LEFT JOIN music_artists a ON a.id = t.artist_id
+      LEFT JOIN music_albums al ON al.id = t.album_id
+      ${stateJoin}
+      ${where}
+      ORDER BY ${order}
+      LIMIT ? OFFSET ?
+    `);
   }
 
   function createPlaylist(input = {}) {

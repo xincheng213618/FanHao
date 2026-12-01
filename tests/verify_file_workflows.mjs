@@ -65,6 +65,8 @@ try {
   await assert.rejects(service.preview({ kind: "migrate", source: {}, target }), /完整路径/);
   for (const phase of ["copying", "copied", "published", "source-removed", "done"]) await verifyRecovery(phase);
   await verifyStopAndLocks();
+  for (const versioned of [true, false]) await verifyIndexChangeDuringCopy(versioned);
+  for (const changed of ["source", "target"]) await verifyFileChangeDuringFinalHash(changed);
   for (const phase of ["stat", "scan", "stat-error"]) await verifyPreviewShutdown(phase);
   await verifyLinkedPaths();
   verifyCliIndexedGuard();
@@ -203,4 +205,110 @@ async function verifyStopAndLocks() {
     assert(fs.existsSync(remaining.source), "newly indexed source must be kept"); indexedNow.length = 0;
     first.run(plan.id); assert.equal((await settle(plan.id, first)).status, "completed");
   } finally { await first.close(); await second.close(); }
+}
+
+async function verifyIndexChangeDuringCopy(versioned) {
+  const fixture = path.join(root, versioned ? "index-revision" : "fresh-index");
+  const incoming = path.join(fixture, "incoming"), destination = path.join(fixture, "destination"), dataDir = path.join(fixture, "state");
+  fs.mkdirSync(incoming, { recursive: true }); fs.mkdirSync(destination);
+  const file = path.join(incoming, "fixture.mp4"), targetFile = path.join(destination, "fixture.mp4");
+  const contents = "indexed-during-copy-fixture";
+  fs.writeFileSync(file, contents);
+  const dbPath = path.join(fixture, "catalog.sqlite");
+  const writer = new DatabaseSync(dbPath);
+  writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE local_files(file_path TEXT)");
+  const reader = new DatabaseSync(dbPath, { readOnly: true });
+  const revision = reader.prepare("PRAGMA data_version");
+  const indexedPathRevision = () => revision.get().data_version;
+  let indexReads = 0;
+  const workflow = createFileWorkflowService({
+    dataDir, roots: [incoming, destination], indexedPathRevision: versioned ? indexedPathRevision : undefined,
+    indexedPaths() {
+      indexReads += 1;
+      return reader.prepare("SELECT file_path FROM local_files").all().map(({ file_path }) => file_path);
+    }
+  });
+  const nativeLink = fsp.link;
+  try {
+    const plan = await workflow.preview({ kind: "migrate", source: incoming, target: destination });
+    const before = indexedPathRevision();
+    fsp.link = async (temporary, target) => {
+      await nativeLink(temporary, target);
+      if (target !== targetFile) return;
+      writer.prepare("INSERT INTO local_files VALUES (?)").run(file);
+    };
+    workflow.run(plan.id);
+    const blocked = await settle(plan.id, workflow);
+    assert.notEqual(indexedPathRevision(), before, "read-only SQLite must observe the other connection's commit");
+    assert.equal(blocked.status, "blocked");
+    assert.equal(blocked.items[0].phase, "published");
+    assert.match(blocked.error, /文件已入库/);
+    assert.equal(fs.readFileSync(file, "utf8"), contents);
+    assert.equal(fs.readFileSync(targetFile, "utf8"), contents);
+    assert.equal(reader.prepare("SELECT file_path FROM local_files").get().file_path, file);
+
+    const publishedIdentity = fs.statSync(targetFile).ino;
+    const temporary = `${targetFile}.fanhao-${plan.id}-0.partial`;
+    assert(fs.existsSync(temporary), "a blocked published item must retain its recovery link");
+    fsp.link = nativeLink;
+    workflow.run(plan.id);
+    assert.equal((await settle(plan.id, workflow)).status, "blocked", "retry must honor current index ownership too");
+    assert(fs.existsSync(file));
+    await new Promise(resolve => setImmediate(resolve));
+
+    writer.prepare("DELETE FROM local_files WHERE file_path=?").run(file);
+    const readsBeforeRetry = indexReads;
+    workflow.run(plan.id);
+    const resumed = await settle(plan.id, workflow);
+    assert.equal(resumed.status, "completed", resumed.error);
+    assert.equal(fs.statSync(targetFile).ino, publishedIdentity, "resuming must reuse the verified copy");
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(fs.existsSync(temporary), false);
+    assert.equal(indexReads - readsBeforeRetry, versioned ? 1 : 2, "only a proven fresh revision may reuse the index snapshot");
+  } finally {
+    fsp.link = nativeLink;
+    await workflow.close();
+    reader.close(); writer.close();
+  }
+}
+
+async function verifyFileChangeDuringFinalHash(changed) {
+  const fixture = path.join(root, `final-hash-${changed}`);
+  const incoming = path.join(fixture, "incoming"), destination = path.join(fixture, "destination");
+  fs.mkdirSync(incoming, { recursive: true }); fs.mkdirSync(destination);
+  const sourceFile = path.join(incoming, "fixture.mp4"), targetFile = path.join(destination, "fixture.mp4");
+  const original = "verified fixture copy", edited = "changed while final hash was in flight";
+  fs.writeFileSync(sourceFile, original);
+  const earlierTarget = path.join(destination, "earlier.mp4");
+  const workflow = createFileWorkflowService({ dataDir: path.join(fixture, "state"), roots: [incoming, destination] });
+  const nativeStream = fs.createReadStream;
+  let injected = false;
+  try {
+    const plan = await workflow.preview({ kind: "migrate", source: incoming, target: destination });
+    fs.createReadStream = (file, ...options) => {
+      const stream = nativeStream(file, ...options);
+      if (file !== targetFile || injected) return stream;
+      injected = true;
+      return (async function* () {
+        yield* stream;
+        if (changed === "source") fs.writeFileSync(sourceFile, edited);
+        else {
+          fs.renameSync(targetFile, earlierTarget);
+          fs.writeFileSync(targetFile, edited);
+        }
+      })();
+    };
+    workflow.run(plan.id);
+    const blocked = await settle(plan.id, workflow);
+    assert.equal(injected, true);
+    assert.equal(blocked.status, "blocked", `${changed} changed after the target was read`);
+    assert.equal(blocked.items[0].phase, "published");
+    assert.match(blocked.error, /删除源文件前校验失败/);
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), changed === "source" ? edited : original);
+    assert.equal(fs.readFileSync(targetFile, "utf8"), changed === "target" ? edited : original);
+    if (changed === "target") assert.equal(fs.readFileSync(earlierTarget, "utf8"), original);
+  } finally {
+    fs.createReadStream = nativeStream;
+    await workflow.close();
+  }
 }

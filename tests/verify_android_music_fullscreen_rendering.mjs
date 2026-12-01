@@ -22,7 +22,7 @@ for (const [url, hash] of Object.entries(hashes)) {
 }
 assert.ok(process.argv.slice(2).every(value => value === "--legacy-background" || value.startsWith("--case=")));
 const negative = process.argv.includes("--legacy-background"), pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-assert.ok(!pattern || ["scale", "updates", "retirement", "owner"].includes(pattern), "known bounded case");
+assert.ok(!pattern || ["scale", "updates", "track-markers", "progress", "lyrics", "retirement", "owner"].includes(pattern), "known bounded case");
 if (negative) {
   const marker = "  function reuseMountedMusicBackground() {";
   assert.equal(currentSources["/modules/music/music-views.js"].split(marker).length, 2);
@@ -230,6 +230,235 @@ async function updates(oldSurface, nextSurface) {
     console.log("Music fullscreen current-state updates and audio/binding lifetime passed");
   } finally { await old.context.close(); await next.context.close(); }
 }
+async function playbackMarkerWork(surface) {
+  const f = await surface.open(1000);
+  try {
+    await select(f);
+    return await f.page.evaluate(async () => {
+      const { audio } = __musicAudit.read();
+      const rows = new Set(document.querySelectorAll(".music-mobile-list .music-mobile-track"));
+      const rowClasses = new WeakSet([...rows].map(row => row.classList));
+      const query = Element.prototype.querySelector, toggle = DOMTokenList.prototype.toggle;
+      const metrics = { visits: 0, classCalls: 0, mounts: rows.size };
+      Element.prototype.querySelector = function (selector) {
+        if (rows.has(this) && selector === ".music-mobile-track-index") metrics.visits++;
+        return query.call(this, selector);
+      };
+      DOMTokenList.prototype.toggle = function (name, ...args) {
+        if (rowClasses.has(this) && (name === "active" || name === "playing")) metrics.classCalls++;
+        return toggle.call(this, name, ...args);
+      };
+      const markers = () => [...document.querySelectorAll(".music-mobile-list .music-mobile-track[data-current]")]
+        .map(row => ({ id: row.dataset.trackId, active: row.classList.contains("active"), playing: row.classList.contains("playing"),
+          index: query.call(row, ".music-mobile-track-index").textContent }));
+      let paused, resumed;
+      try {
+        audio.pause();
+        paused = markers();
+        await audio.play();
+        resumed = markers();
+      } finally {
+        Element.prototype.querySelector = query;
+        DOMTokenList.prototype.toggle = toggle;
+      }
+      const [selected, stale] = rows;
+      const duplicate = selected.cloneNode(true);
+      duplicate.classList.remove("active", "playing");
+      delete duplicate.dataset.current;
+      const index = duplicate.querySelector(".music-mobile-track-index");
+      index.textContent = "01";
+      const staleIndex = stale.querySelector(".music-mobile-track-index");
+      staleIndex.replaceChildren(selected.querySelector(".music-mobile-playing-bars").cloneNode(true));
+      stale.classList.add("active", "playing");
+      stale.dataset.current = "true";
+      selected.parentElement.append(duplicate);
+      audio.pause();
+      return { ...metrics, paused, resumed, duplicateMarkers: markers(),
+        staleCleared: !stale.hasAttribute("data-current") && !stale.classList.contains("active")
+          && !stale.classList.contains("playing") && staleIndex.textContent === "02" };
+    });
+  } finally { await f.context.close(); }
+}
+
+async function playbackMarkerBudget(oldSurface, nextSurface) {
+  const before = await playbackMarkerWork(oldSurface), after = await playbackMarkerWork(nextSurface);
+  const { paused: oldPaused, resumed: oldResumed, duplicateMarkers: oldDuplicates, staleCleared: oldClear, ...oldWork } = before;
+  const { paused, resumed, duplicateMarkers, staleCleared, ...work } = after;
+  assert.deepEqual(paused, oldPaused);
+  assert.deepEqual(resumed, oldResumed);
+  assert.deepEqual(paused, [{ id: "T1", active: true, playing: false, index: "01" }]);
+  assert.deepEqual(resumed, [{ id: "T1", active: true, playing: true, index: "" }]);
+  assert.deepEqual(duplicateMarkers, oldDuplicates);
+  assert.deepEqual(duplicateMarkers, [paused[0], paused[0]], "each displayed occurrence of the selected track receives the marker");
+  assert.equal(staleCleared && oldClear, true, "a previously marked different track regains its row number");
+  console.log(`Music track markers (1,000 rows, pause and resume): ${JSON.stringify(oldWork)} -> ${JSON.stringify(work)}`);
+  assert.equal(oldWork.classCalls, 4000, "the baseline visits every track twice");
+  assert.ok(work.visits <= 2 && work.classCalls <= 4, "playback changes visit only the selected track and its marker");
+}
+
+async function playbackProgressBudget(surface) {
+  const f = await surface.open(12);
+  try {
+    await select(f);
+    const results = [];
+    for (const full of [false, true]) {
+      if (full) await fullscreen(f, true);
+      results.push(await f.page.evaluate(() => {
+        const { audio, progressBindings } = __musicAudit.read();
+        const tick = seconds => { audio.currentTime = seconds; audio.dispatchEvent(new Event("timeupdate")); };
+        tick(20);
+        const work = { miniText: 0, elapsedText: 0, durationText: 0, stableAttributes: 0, sliderWrites: 0 };
+        const targets = new Map(), observer = new MutationObserver(() => {});
+        const watch = (node, key, options) => { targets.set(node, key); observer.observe(node, options); };
+        const mini = document.querySelector(".music-mobile-mini-player");
+        for (const node of mini.querySelectorAll(".music-mobile-mini-text strong, .music-mobile-mini-text small")) {
+          watch(node, "miniText", { childList: true });
+        }
+        watch(mini.querySelector(".music-mobile-mini-open"), "stableAttributes", { attributeFilter: ["aria-label"] });
+        const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+        for (const { current, total, progress, playButton } of progressBindings) {
+          watch(current, "elapsedText", { childList: true });
+          watch(total, "durationText", { childList: true });
+          watch(playButton, "stableAttributes", { attributeFilter: ["aria-label", "title", "data-music-symbol"] });
+          watch(playButton.querySelector("img"), "stableAttributes", { attributeFilter: ["src"] });
+          Object.defineProperty(progress, "value", { configurable: true, get: value.get,
+            set(next) { work.sliderWrites++; value.set.call(this, next); } });
+        }
+        const started = performance.now();
+        try {
+          for (let index = 1; index <= 100; index++) tick(20 + index / 5000);
+          for (let index = 1; index <= 100; index++) tick(20 + index / 5);
+          for (const record of observer.takeRecords()) work[targets.get(record.target)]++;
+        } finally {
+          observer.disconnect();
+          for (const { progress } of progressBindings) delete progress.value;
+        }
+        return { work, elapsedMs: performance.now() - started, controls: progressBindings.map(({ current, total, progress, playButton }) => ({
+          current: current.textContent, total: total.textContent, value: progress.value, disabled: progress.disabled,
+          symbol: playButton.dataset.musicSymbol, label: playButton.getAttribute("aria-label")
+        })) };
+      }));
+    }
+    console.log(`Music playback progress (200 ticks per surface): ${JSON.stringify(results)}`);
+    for (const [index, { work, controls }] of results.entries()) {
+      const count = index + 1;
+      assert.deepEqual(controls, Array(count).fill({ current: "0:40", total: "3:00", value: "222", disabled: false, symbol: "pause", label: "暂停" }));
+      assert.deepEqual(work, { miniText: 0, elapsedText: 20 * count, durationText: 0, stableAttributes: 0, sliderWrites: 100 * count });
+    }
+  } finally { await f.context.close(); }
+}
+
+async function lyricFollowWork(surface) {
+  const f = await surface.open(12);
+  try {
+    f.lyrics = { lines: Array.from({ length: 1000 }, (_, index) => ({ timeMs: index * 160, text: `Lyric ${index}` })) };
+    await select(f);
+    await fullscreen(f, true);
+    await press(f, 'button[aria-label="切换到歌词"]');
+    return await f.page.evaluate(async () => {
+      const { state, audio } = __musicAudit.read();
+      const panel = document.querySelector(".music-mobile-full-lyric-lines");
+      const rowClasses = new WeakSet([...panel.children].map(row => row.classList));
+      const metrics = { timestampReads: 0, rowClassCalls: 0, fullRowScans: 0, activeRows: [] };
+      for (const line of state.lyrics.lines) {
+        const time = line.timeMs;
+        Object.defineProperty(line, "timeMs", { get() { metrics.timestampReads++; return time; } });
+      }
+      const host = document.querySelector("#viewContent"), selectRows = host.querySelectorAll;
+      host.querySelectorAll = function (selector) {
+        if (selector === ".music-mobile-full-lyric-lines [data-index]") metrics.fullRowScans++;
+        return selectRows.call(this, selector);
+      };
+      for (const method of ["toggle", "add", "remove"]) {
+        const original = DOMTokenList.prototype[method];
+        DOMTokenList.prototype[method] = function (token, ...args) {
+          if (rowClasses.has(this) && token === "active") metrics.rowClassCalls++;
+          return original.call(this, token, ...args);
+        };
+      }
+      const targets = [...Array.from({ length: 10 }, (_, index) => 140 + index), ...Array(10).fill(900), 150];
+      for (const index of targets) {
+        audio.currentTime = (index * 160 - 180) / 1000;
+        audio.dispatchEvent(new Event("timeupdate"));
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        metrics.activeRows.push(panel.querySelector(".active")?.dataset.index ?? null);
+      }
+      return metrics;
+    });
+  } finally { await f.context.close(); }
+}
+
+async function lyricFollowBudget(oldSurface, nextSurface) {
+  const before = await lyricFollowWork(oldSurface), after = await lyricFollowWork(nextSurface);
+  const { activeRows: baselineRows, ...baselineWork } = before, { activeRows, ...currentWork } = after;
+  assert.deepEqual(activeRows, baselineRows, "lyric highlighting keeps the legacy visible row selection through seeks and the display limit");
+  console.log(`Music lyric follow (1,000 lines, 21 ticks): ${JSON.stringify(baselineWork)} -> ${JSON.stringify(currentWork)}`);
+  assert.equal(before.fullRowScans, 12, "the legacy path rescans mounted lines for each changed highlight");
+  assert.equal(after.timestampReads, 0, "steady playback must reuse the prepared timeline instead of rereading source lyrics");
+  assert.equal(after.fullRowScans, 0, "highlighting should access the mounted row by index");
+  assert.ok(after.rowClassCalls <= 22, "only previously active and newly active rows need class edits");
+}
+
+async function lyricFollowControls(surface) {
+  const f = await surface.open(12);
+  try {
+    f.lyrics = { lines: [
+      { timeMs: 2000, text: "First" }, { timeMs: 3400, text: "Tie first" }, { timeMs: "3400", text: "Tie last" },
+      { timeMs: 5000, text: " " }, { timeMs: 5500, text: "Next" }, { timeMs: 4000, text: "Out of order" },
+      { timeMs: 6000, text: "End" }
+    ] };
+    await select(f);
+    await fullscreen(f, true);
+    const tick = async ms => {
+      await f.page.evaluate(ms => {
+        const { audio } = __musicAudit.read();
+        audio.currentTime = ms / 1000;
+        audio.dispatchEvent(new Event("timeupdate"));
+      }, ms);
+      await frames(f.page);
+    };
+    const peek = f.page.locator(".music-mobile-cover-lyric");
+    assert.equal(await peek.locator("strong").textContent(), "First", "initial time before the first timestamp selects the first line");
+    await tick(3219);
+    assert.equal(await peek.locator("strong").textContent(), "First");
+    await tick(3220);
+    assert.equal(await peek.locator("strong").textContent(), "Tie last", "the 180 ms lead includes the last row at an equal timestamp");
+    assert.equal(await peek.locator("small").textContent(), "Next", "cover preview skips blank lines without changing lyric row indices");
+
+    await press(f, 'button[aria-label="切换到歌词"]');
+    const activeRows = () => f.page.locator(".music-mobile-full-lyric-lines [data-index].active").evaluateAll(rows => rows.map(row => Number(row.dataset.index)));
+    assert.deepEqual(await activeRows(), [2], "switching to the full lyrics panel paints the current row");
+    await f.page.evaluate(() => {
+      const scrollTo = Element.prototype.scrollTo;
+      window.__lyricScrollModes = [];
+      Element.prototype.scrollTo = function (...args) {
+        if (this.classList.contains("music-mobile-full-lyric-lines")) __lyricScrollModes.push(args[0]?.behavior);
+        return scrollTo.apply(this, args);
+      };
+      document.querySelector(".music-mobile-full-lyric-lines").dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 50 }));
+    });
+    await tick(5200);
+    assert.deepEqual(await activeRows(), [3], "an out-of-order row stays behind the next future timestamp");
+    assert.deepEqual(await f.page.evaluate(() => __lyricScrollModes), [], "manual scrolling pauses follow but leaves highlighting active");
+    await f.page.evaluate(() => {
+      __musicAudit.read().audio.dispatchEvent(new Event("timeupdate"));
+      document.querySelector(".music-mobile-lyric-follow").click();
+    });
+    await frames(f.page);
+    assert.deepEqual(await f.page.evaluate(() => __lyricScrollModes), ["auto"], "a queued ordinary update retains the explicit force to resume follow");
+    await tick(5320);
+    assert.deepEqual(await activeRows(), [5], "once the blocking timestamp is reached the out-of-order row becomes eligible");
+    assert.equal(await f.page.evaluate(() => __lyricScrollModes.at(-1)), "smooth");
+    await f.page.locator('.music-mobile-full-lyric-lines [data-index="1"]').evaluate(row => row.click());
+    await frames(f.page);
+    assert.equal(await f.page.evaluate(() => __musicAudit.read().audio.currentTime), 3.4);
+    assert.deepEqual(await activeRows(), [2], "seeking backward leaves one active row at the duplicate timestamp");
+    assert.equal(await f.page.evaluate(() => __lyricScrollModes.at(-1)), "auto");
+    await press(f, ".music-mobile-full-queue");
+    assert.deepEqual(await activeRows(), [2], "a replacement full-player mount paints the current row again");
+  } finally { await f.context.close(); }
+}
+
 async function retirement(surface) {
   const f = await surface.open(120);
   try {
@@ -316,6 +545,12 @@ try {
   const oldSurface = await surface(oldSources), nextSurface = await surface(currentSources), budgets = [];
   if (!pattern || pattern === "scale") for (const count of [120, 1000, 3000]) budgets.push(...await scale(oldSurface, nextSurface, count));
   if (!pattern || pattern === "updates") await updates(oldSurface, nextSurface);
+  if (!pattern || pattern === "track-markers") await playbackMarkerBudget(oldSurface, nextSurface);
+  if (!pattern || pattern === "progress") await playbackProgressBudget(nextSurface);
+  if (!pattern || pattern === "lyrics") {
+    await lyricFollowBudget(oldSurface, nextSurface);
+    await lyricFollowControls(nextSurface);
+  }
   if (!pattern || pattern === "retirement") await retirement(nextSurface);
   if (!pattern || pattern === "owner") await owner(nextSurface);
   assert.deepEqual(failures, []);

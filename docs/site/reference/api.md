@@ -78,7 +78,7 @@ rg -n 'operationId|retryable|statusCode' src/modules/short-videos/server
 
 ## 重复文件比对
 
-Web 入口为 `/fanhao/duplicates`，位于番号侧栏的管理区域。接口统一要求本机或局域网同源管理权限。
+Web 入口为 `/fanhao/duplicates`，位于番号侧栏的管理区域。接口允许符合访问策略的本机或局域网直连管理权限及有效管理员会话，写请求校验来源。
 
 | Method / Path | 输入与行为 |
 | --- | --- |

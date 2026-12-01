@@ -9,6 +9,10 @@ function isActiveTask(task) {
   return task.status === "running" || task.status === "stopping";
 }
 
+function hasLiveTaskChild(task) {
+  return Boolean(task.child && task.child.exitCode === null && task.child.signalCode === null);
+}
+
 function trimFinishedTasks(tasks, historyLimit) {
   const finished = tasks.filter((task) => !isActiveTask(task));
   if (finished.length <= historyLimit) return;
@@ -65,6 +69,9 @@ export function createAdminTaskService({
 }) {
   let seq = 0;
   let persistTimer = null;
+  let accepting = true;
+  const childCloses = new Map();
+  const stopCommandCloses = new Set();
   const tasks = loadHistory();
 
   function loadHistory() {
@@ -163,7 +170,7 @@ export function createAdminTaskService({
       status: task.status,
       exitCode: task.exitCode ?? null,
       pid: task.pid || null,
-      canStop: Boolean(task.child && isActiveTask(task)),
+      canStop: isActiveTask(task) && hasLiveTaskChild(task),
       refreshHints: [...(task.refreshHints || [])],
       startedAt: task.startedAt,
       finishedAt: task.finishedAt || "",
@@ -181,6 +188,7 @@ export function createAdminTaskService({
   }
 
   function startProcessTask({ type, label, person, command, args, scriptId = "", refreshHints = [], invalidates = [], onDone, onStdout }) {
+    if (!accepting) throw Object.assign(new Error("后台任务服务正在停止"), { statusCode: 503 });
     const preparedProcess = prepareProcess({ command, args });
     command = preparedProcess.command;
     args = preparedProcess.args;
@@ -242,7 +250,15 @@ export function createAdminTaskService({
     });
     child.stderr.on("data", (chunk) => pushLog(task, chunk));
     child.on("error", (error) => pushLog(task, error.message));
-    child.once("close", finish);
+    const closed = Promise.withResolvers();
+    childCloses.set(task, closed.promise);
+    child.once("close", (code, signal) => {
+      try { finish(code, signal); }
+      finally {
+        childCloses.delete(task);
+        closed.resolve();
+      }
+    });
     persist();
 
     return task;
@@ -260,7 +276,9 @@ export function createAdminTaskService({
       error.statusCode = 400;
       throw error;
     }
-    if (task.status === "stopping") return task;
+    // The exit status can already be known while inherited pipes are still
+    // open. Keep waiting for close, but do not signal the exited process.
+    if (task.status === "stopping" || !hasLiveTaskChild(task)) return task;
     task.stopRequested = true;
     task.status = "stopping";
     pushLog(task, "收到停止请求");
@@ -273,27 +291,53 @@ export function createAdminTaskService({
       pushLog(task, `停止请求失败：${message}`);
       persist();
     }
-    if (process.platform === "win32" && task.pid) {
-      const killer = spawn("taskkill", ["/PID", String(task.pid), "/T", "/F"], { windowsHide: true });
-      killer.stdout.on("data", (chunk) => pushLog(task, chunk));
-      killer.stderr.on("data", (chunk) => pushLog(task, chunk));
-      let launchError;
-      killer.once("error", (error) => { launchError = error.message; });
-      killer.once("close", (code, signal) => {
-        if (code !== 0) stopFailed(launchError || `taskkill 退出 ${code ?? signal}`);
-      });
-    } else if (!child.kill("SIGTERM")) {
-      stopFailed("未能向任务进程发送停止信号");
+    try {
+      if (process.platform === "win32" && task.pid) {
+        const killer = spawn("taskkill", ["/PID", String(task.pid), "/T", "/F"], { windowsHide: true });
+        const closed = Promise.withResolvers();
+        stopCommandCloses.add(closed.promise);
+        killer.stdout.on("data", (chunk) => pushLog(task, chunk));
+        killer.stderr.on("data", (chunk) => pushLog(task, chunk));
+        let launchError;
+        killer.once("error", (error) => { launchError = error.message; });
+        killer.once("close", (code, signal) => {
+          try { if (code !== 0) stopFailed(launchError || `taskkill 退出 ${code ?? signal}`); }
+          finally {
+            stopCommandCloses.delete(closed.promise);
+            closed.resolve();
+          }
+        });
+      } else if (!child.kill("SIGTERM")) {
+        stopFailed("未能向任务进程发送停止信号");
+      }
+    } catch (error) {
+      stopFailed(error.message);
     }
     return task;
   }
 
+  function beginStop() {
+    if (!accepting) return;
+    accepting = false;
+    for (const task of childCloses.keys()) {
+      if (hasLiveTaskChild(task)) stopTask(task.id);
+    }
+  }
+
+  async function stop() {
+    beginStop();
+    await Promise.all([...childCloses.values(), ...stopCommandCloses]);
+    if (persistTimer) persist();
+  }
+
   return {
+    beginStop,
     hasRunningScript,
     historyLimit,
     list,
     publicTask,
     startProcessTask,
+    stop,
     stopTask,
     summary
   };

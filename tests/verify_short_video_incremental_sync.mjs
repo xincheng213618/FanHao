@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
+import { Worker } from "node:worker_threads";
 import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
 import { createDownloadManagerSyncService } from "../src/modules/short-videos/server/download-manager-sync-service.js";
 import { DOWNLOAD_MANAGER_CHANGE_CURSOR } from "../src/modules/short-videos/server/download-manager-change-journal.js";
@@ -78,6 +79,61 @@ function addLink(id, profileId, aweme, status = "downloaded", metadata = "{}") {
     downloaded_at,metadata_json,last_seen_at,digg_count,desc)
     VALUES(?,?,?,?,'video','video',?,'2026-01-01',?,'2026-01-01',1,?)`)
     .run(id,profileId,aweme,status,JSON.stringify([media]),metadata,`video ${aweme}`);
+}
+
+async function verifyUnacknowledgedSync() {
+  const storeUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url).href;
+  const awemeId = "100000000000000003";
+  addLink(4, 1, awemeId);
+  drain();
+  for (const exitCode of [0, 1]) {
+    const changes = [], exits = [], workerErrors = [];
+    let starts = 0;
+    const recovering = createDownloadManagerSyncService({ sourceDbPath: sourcePath, dbPath: targetPath, roots: [root],
+      WorkerCtor: function FixtureWorker(url, options) {
+        if (++starts > 1) return new Worker(url, options);
+        const worker = new Worker(`
+          const { workerData } = require("node:worker_threads");
+          const assert = require("node:assert/strict");
+          void import(workerData.storeUrl).then(({ createShortVideoStore }) => {
+            const store = createShortVideoStore({ ...workerData, skipStartupMaintenance: true });
+            const result = store.importDownloadManagerDb(workerData.sourceDbPath, {
+              incremental: true, requireChangeJournal: true, includePosts: true, skipSummary: true
+            });
+            assert.equal(result.updated, 1);
+            store.close();
+            process.exit(workerData.exitCode);
+          });
+        `, { ...options, eval: true, workerData: { ...options.workerData, storeUrl, exitCode } });
+        worker.once("exit", (code) => exits.push(code));
+        worker.once("error", (error) => workerErrors.push(error));
+        return worker;
+      },
+      onCatalogChanged(change) { changes.push(change); }
+    });
+    try {
+      const previous = cursor(), likes = 200 + exitCode;
+      source.prepare("UPDATE links SET digg_count=? WHERE aweme_id=?").run(likes, awemeId);
+      assert.equal(await recovering.sync(), null);
+      assert.deepEqual(workerErrors, [], "the fixture must exit without a Worker error event");
+      assert.deepEqual(exits, [exitCode]);
+      assert.notEqual(cursor(), previous, "the simulated lost reply must follow a committed cursor");
+      assert.equal(video(awemeId).digg_count, likes);
+      assert.deepEqual(changes, [{ uncertain: true }], `worker exit ${exitCode} without a reply must invalidate once`);
+      const next = await recovering.sync();
+      assert.equal(next.advanced, false, "the next worker must see the already-committed cursor");
+      assert.deepEqual(changes, [{ uncertain: true }], "the following no-op must not invalidate again");
+    } finally { await recovering.stop(); }
+  }
+
+  const changes = [];
+  const missing = createDownloadManagerSyncService({ sourceDbPath: path.join(root, "absent-manager.sqlite"), dbPath: targetPath,
+    onCatalogChanged(change) { changes.push(change); } });
+  try {
+    assert.equal(await missing.sync(), null);
+    assert.deepEqual(changes, [], "a confirmed missing source must not invalidate");
+  }
+  finally { await missing.stop(); }
 }
 
 try {
@@ -227,6 +283,7 @@ try {
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(cursor(), stoppedCursor, "stop must cancel scheduled backlog continuation");
   drain();
+  await verifyUnacknowledgedSync();
   source.exec("ALTER TABLE library_sync_state RENAME TO unavailable_library_sync_state");
   service = createDownloadManagerSyncService({ sourceDbPath: sourcePath, dbPath: targetPath, roots: [root], intervalMs: 60_000 });
   const unavailable = await service.sync({ force: true });

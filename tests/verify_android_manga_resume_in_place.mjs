@@ -24,6 +24,10 @@ for (const [start, end] of [["renderMangaChapterData", "createMangaChapterNaviga
   assert(old && pattern.test(legacy));
   legacy = legacy.replace(pattern, () => old);
 }
+// Replay the historical full reload with the current reader's scoped handoff.
+const legacyResume = "requestMangaResume(mangaId, chapter.index, saved.pageIndex);";
+assert.equal(legacy.split(legacyResume).length, 2);
+legacy = legacy.replace(legacyResume, "requestMangaResume(mangaId, chapter.index, saved.pageIndex, captureAccountOwner(getActiveUrl()));");
 
 const server = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"],
   { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
@@ -102,8 +106,10 @@ try {
       await page.addInitScript(({ id, chapterIndex, target, total }) => {
         const runId = location.pathname.split("/")[2];
         localStorage.setItem(`gallery-navigation-fixture:${runId}:fanhao.android.mangaReadingProgress.v1`, JSON.stringify({
-          [id]: { chapterIndex, pageIndex: target, pageTotal: total, updatedAt: "2026-10-01" }
+          [id]: { chapterIndex, pageIndex: target, pageTotal: total, updatedAt: "2026-10-01", source: location.origin, owner: "guest" }
         }));
+        window.mangaFixtureSavedPage = id => JSON.parse(localStorage.getItem(`fanhao.android.mangaReadingProgress.v2:${JSON.stringify([location.origin, "guest"])}`)
+          ?? localStorage.getItem("fanhao.android.mangaReadingProgress.v1") ?? "{}")[id]?.pageIndex;
         document.addEventListener("click", event => {
           if (!event.target.closest(".manga-reader-resume")) return;
           const openedAt = performance.now();
@@ -170,9 +176,9 @@ try {
             await jumpInput.press("Enter");
             await page.waitForFunction(({ id, expected }) => {
               const row = document.querySelector(`[data-manga-page-position="${expected}"]`);
-              const saved = JSON.parse(localStorage.getItem("fanhao.android.mangaReadingProgress.v1"))?.[id];
+              const saved = window.mangaFixtureSavedPage(id);
               return row && Math.abs(row.getBoundingClientRect().top - 60) <= 2
-                && document.activeElement === row && saved?.pageIndex === expected
+                && document.activeElement === row && saved === expected
                 && document.querySelector(".manga-reader-progress-track")?.getAttribute("aria-valuenow") === String(expected);
             }, { id, expected });
             assert.equal(await jumpTrigger.getAttribute("aria-expanded"), "false");
@@ -239,8 +245,7 @@ try {
           await renewed;
           await page.waitForFunction(() => document.querySelector(".manga-reader-progress-track")?.getAttribute("aria-valuenow") === "12");
           await page.waitForTimeout(480);
-          const storedPage = () => page.evaluate(id =>
-            JSON.parse(localStorage.getItem("fanhao.android.mangaReadingProgress.v1"))[id].pageIndex, id);
+          const storedPage = () => page.evaluate(id => window.mangaFixtureSavedPage(id), id);
           assert.equal(await storedPage(), target, "a temporary cached anchor must not overwrite saved progress");
           allowRefresh.resolve();
           await page.waitForFunction(() => Boolean(window.fixtureResume));
@@ -269,7 +274,7 @@ try {
           await page.waitForFunction(() => document.querySelector(".manga-reader-progress-track")?.getAttribute("aria-valuenow") === "12");
           await page.mouse.wheel(0, -1300);
           await page.waitForFunction(({ id, target }) => {
-            const saved = JSON.parse(localStorage.getItem("fanhao.android.mangaReadingProgress.v1"))?.[id]?.pageIndex;
+            const saved = window.mangaFixtureSavedPage(id);
             return saved > 0 && saved < 12 && saved !== target;
           }, { id, target });
 

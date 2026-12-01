@@ -169,7 +169,7 @@ async function verifySparseFavoriteRoutes() {
   const serializersUrl = new URL("./serializers.js", sourceUrl);
   const serializers = fs.readFileSync(serializersUrl, "utf8").replaceAll("\r\n", "\n");
   const oldAdjacent = serializers.replace("readSparseFavoriteAlbumRows(db, filter, order, sql, args) ?? ", "");
-  const oldPage = source.replace(/^      if \(offset < total && !playedIds\) rows = readSparseFavoriteAlbumRows\([^\n]+\);\n/mu, "");
+  const oldPage = source.replace(/^      if \(rows == null && offset < total && !playedIds\) rows = readSparseFavoriteAlbumRows\([^\n]+\);\n/mu, "");
   assert.notEqual(oldAdjacent, serializers);
   assert.notEqual(oldPage, source);
   const module = text => "data:text/javascript;base64," + Buffer.from(text.replace(/from "(\.\.?\/[^"]+)"/gu,

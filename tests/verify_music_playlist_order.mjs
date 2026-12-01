@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { routeMusicApi } from "../src/modules/music/server/routes.js";
+import { publicPlaylist } from "../src/modules/music/server/serializers.js";
 import { createMusicStore } from "../src/modules/music/server/store.js";
 
 assert(process.argv.slice(2).every(value => value === "--legacy-playlist-order"));
@@ -70,7 +71,8 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
     return (...input) => {
       if (measuring?.db === db) {
         if (name === "get" || name === "all") measuring.reads++;
-        if (name === "all" && sql.includes("FROM music_playlist_items i")) measuring.playlistDetails++;
+        if (name === "all" && sql.includes("FROM music_playlist_items i") && sql.includes("ORDER BY i.sort_order")) measuring.playlistDetails++;
+        if (name === "all" && sql.includes("FROM music_playlists p")) measuring.playlistListSql = sql;
         if (name === "run" && kind) measuring[kind]++;
       }
       if (fault?.db === db && name === "run" && kind === fault.kind && --fault.remaining === 0) throw fault.error;
@@ -124,6 +126,61 @@ function compare(value, input, id = "p") {
   return { old, current };
 }
 function caught(action) { try { action(); } catch (error) { return error; } assert.fail("expected failure"); }
+
+async function verifyPlaylistListing() {
+  const owner = open(createMusicStore, 5);
+  const { db } = owner;
+  const joinSql = `SELECT p.*, COUNT(i.track_id) AS track_count
+    FROM music_playlists p LEFT JOIN music_playlist_items i ON i.playlist_id = p.id
+    GROUP BY p.id ORDER BY p.updated_at DESC, p.created_at DESC`;
+  async function compareList(label) {
+    const playlists = db.prepare(joinSql).all().map(publicPlaylist);
+    const response = {}, observed = { db, reads: 0, playlistDetails: 0 };
+    measuring = observed;
+    try {
+      assert(await routeMusicApi({ method: "GET" }, response, new URL("http://fixture/api/music/playlists"), {
+        musicStore: owner.store,
+        sendJson: (res, status, data) => Object.assign(res, { status, data })
+      }));
+    } finally { measuring = null; }
+    assert.equal(response.status, 200);
+    assert.equal(JSON.stringify(response.data), JSON.stringify({ playlists, total: playlists.length }), label);
+    assert.equal(observed.reads, 1, "playlist list uses one snapshot and one row-returning read");
+    return { playlists, sql: observed.playlistListSql };
+  }
+
+  db.exec(`INSERT INTO music_playlists VALUES('empty','Empty','','initial','initial');
+    INSERT INTO music_playlist_items VALUES('p','orphan',7,'added');
+    INSERT INTO music_playlist_items VALUES('no-playlist','orphan',1,'added');
+    UPDATE music_tracks SET status='missing' WHERE id='t0';
+    DELETE FROM music_tracks WHERE id='t1'; ANALYZE`);
+  const first = await compareList("playlist list retains ties, empty playlists and unavailable members");
+  assert.equal(first.playlists.find(row => row.id === "p").trackCount, 6);
+  assert.equal(first.playlists.find(row => row.id === "empty").trackCount, 0);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${first.sql}`).all().map(row => row.detail);
+  assert(plan.some(step => step.includes("CORRELATED SCALAR SUBQUERY")));
+  assert(plan.some(step => step.includes("COVERING INDEX sqlite_autoindex_music_playlist_items_1 (playlist_id=?)")));
+  assert(!plan.some(step => step.endsWith("LEFT-JOIN")), "membership rows stay out of the outer playlist aggregate");
+
+  db.exec("DELETE FROM music_playlist_items WHERE playlist_id='p' AND track_id='orphan'");
+  const afterDelete = await compareList("a new request observes membership changes");
+  assert.equal(afterDelete.playlists.find(row => row.id === "p").trackCount, 5);
+
+  db.exec(`CREATE TEMP TABLE music_playlists(id TEXT COLLATE NOCASE, name TEXT, description TEXT, created_at TEXT, updated_at TEXT);
+    CREATE INDEX temp.fixture_playlist_group ON music_playlists(id);
+    CREATE TEMP TABLE music_playlist_items(playlist_id TEXT, track_id TEXT);
+    INSERT INTO music_playlists VALUES ('same','First','','a','a'), ('SAME','Second','','a','a'),
+      ('same','Third','','a','a'), (NULL,'Null first','','a','a'), (NULL,'Null second','','a','a');
+    INSERT INTO music_playlist_items VALUES ('same','member'), ('same','member-two'), ('same',NULL),
+      ('SAME','uppercase'), (NULL,'unowned');`);
+  const legacy = await compareList("legacy collations, duplicate parents and nullable fields retain the join count");
+  assert.equal(legacy.playlists.find(row => row.id === "same").trackCount, 5);
+  assert.equal(legacy.playlists.find(row => row.id === "").trackCount, 0);
+
+  db.exec("DELETE FROM temp.music_playlists");
+  const empty = await compareList("orphan memberships cannot create playlists");
+  assert.deepEqual(empty.playlists, []);
+}
 
 async function membershipRoute(owner, method, playlistId, trackId, query = "", operation = "") {
   const tracks = `/api/music/playlists/${playlistId}/tracks`;
@@ -324,7 +381,10 @@ try {
     compare(value, { trackIds: ["t5", "t4"] });
   }
   const membership = negative ? [] : await verifyMembershipReceipts();
-  if (!negative) await verifyBatchMembership();
+  if (!negative) {
+    await verifyBatchMembership();
+    await verifyPlaylistListing();
+  }
   const largeOrderTracks = negative ? 0 : await verifyOrderBeyondCreationLimit();
   console.log(JSON.stringify({ musicPlaylistOrder: "ok", comparisons, privateDatabases: owners.length, metrics, membership, largeOrderTracks }));
 } finally {

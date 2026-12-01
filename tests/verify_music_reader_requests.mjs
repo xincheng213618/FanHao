@@ -220,6 +220,53 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
     await verifyTrackSelection();
     await verifyPlaybackQueueResume();
     await verifySearchDuplicateSessions();
+    await run("list more keyboard idle library keeps a large mounted track prefix", async () => {
+      const endpoint = "/api/music/tracks", rows = ".music-track-table .music-track-row:not(.head)";
+      const pageSize = 120, previousCount = 960, total = previousCount + pageSize;
+      const readPage = (offset, error = "") => hold(url => url.pathname === endpoint && Number(url.searchParams.get("offset")) === offset, error,
+        { ...moreKeyboardData("library", offset, pageSize, offset < previousCount), total: offset < previousCount ? total + 1 : total });
+      const initial = readPage(0);
+      let page;
+      try {
+        page = await newPage({ real: true, waitReady: false });
+        await requested(initial); await settle(page, initial);
+        const more = page.locator(".music-load-more");
+        for (let offset = pageSize; offset < previousCount; offset += pageSize) {
+          const read = readPage(offset);
+          try { await more.press("Space"); await requested(read); await settle(page, read); }
+          finally { read.release(); held.delete(read); }
+        }
+        const idle = await playlistPlaybackState(page);
+        assert.deepEqual(idle.audio, { src: "", currentTime: 0, paused: true, loads: 0 });
+        assert.equal(await page.locator(".music-panel-heading small").textContent(), "1,081 首 · 按专辑");
+        await page.locator(rows).evaluateAll(prefix => { window.__idleLibraryPrefix = prefix; });
+        const failed = readPage(previousCount, "Synthetic idle continuation failure");
+        try { await more.press("Space"); await requested(failed); await settle(page, failed); }
+        finally { failed.release(); held.delete(failed); }
+        assert.equal(await more.textContent(), "重试加载更多");
+        assert.equal(await more.evaluate(button => button === document.activeElement), true);
+        const final = readPage(previousCount), before = countRequests(final.match);
+        try {
+          await beginMusicRenderMeasurement(page);
+          await more.press("Space"); await requested(final);
+          await more.press("Space");
+          assert.equal(countRequests(final.match) - before, 1, "busy keyboard continuation must issue a single request");
+          await settle(page, final);
+          const measured = await endMusicRenderMeasurement(page);
+          const retained = await page.evaluate(() => __idleLibraryPrefix.filter(row => row.isConnected).length);
+          console.log("MEASURE music idle library append", JSON.stringify({ previousCount, appended: pageSize, retained, ...measured }));
+          assert.equal(measured.fullRenders, 0);
+          assert(measured.elements <= pageSize * 14, `only the appended page and its controls should allocate elements, received ${measured.elements}`);
+          assert.equal(retained, previousCount);
+          const order = await page.locator(rows).evaluateAll(items => items.map(item => item.dataset.musicTrackId));
+          assert.deepEqual(order, Array.from({ length: total }, (_, index) => `MORE-${index}`));
+          assert.equal(await page.locator(".music-panel-heading small").textContent(), "1,080 首 · 按专辑");
+          assert.equal(await page.locator(".music-list-append-error, .music-load-more").count(), 0);
+          await assertMoreFocus(page, "library", previousCount);
+          assert.deepEqual(await playlistPlaybackState(page), idle);
+        } finally { final.release(); held.delete(final); }
+      } finally { initial.release(); held.delete(initial); await page?.close(); }
+    });
     for (const ignoreAbort of [true, false]) {
       const transport = ignoreAbort ? "ignore-abort" : "normal";
       if (ignoreAbort) for (const mode of ["library", "artists", "albums"]) await run(`list more keyboard ${mode} preserves Space and advances to new results`, async () => {
@@ -341,8 +388,9 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.deepEqual(await playlistPlaybackState(page), playing);
         } finally { read.release(); held.delete(read); await page.close(); }
       });
-      if (ignoreAbort) for (const error of ["", "Obsolete continuation failure"]) await run(`list more keyboard old ${error ? "failure" : "success"} yields to another catalog continuation`, async () => {
-        const { page, endpoint } = await newMoreKeyboardPage("library");
+      if (ignoreAbort) for (const { error, idle } of [{ error: "" }, { error: "Obsolete continuation failure" }, { error: "", idle: true }]) await run(`list more keyboard old ${idle ? "idle " : ""}${error ? "failure" : "success"} yields to another catalog continuation`, async () => {
+        const page = idle ? await newPage({ real: true }) : (await newMoreKeyboardPage("library")).page;
+        const endpoint = "/api/music/tracks";
         const old = hold(url => url.pathname === endpoint && url.searchParams.get("offset") === "120", error, moreKeyboardData("library", 120, 120, true));
         const current = hold(url => url.pathname === "/api/music/albums" && !url.searchParams.has("offset"), "", moreKeyboardData("albums", 0, 80, true));
         const append = hold(url => url.pathname === "/api/music/albums" && url.searchParams.get("offset") === "80", "", moreKeyboardData("albums", 80, 80, false));
@@ -2185,17 +2233,80 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         const page = await newLongQueuePage(ignoreAbort, 1440, { all: false });
         try {
           const row = id => page.locator(`.music-queue-row[data-music-track-id="${id}"]`);
-          await row("L120").locator(".music-queue-play").press("Enter");
-          await page.waitForFunction(() => fixture.state.music.current?.id === "L120");
+          await page.evaluate(() => {
+            const music = fixture.state.music;
+            music.queue = Array.from({ length: 2600 }, (_, index) => index ? {
+              ...music.current, id: `Q${index + 1}`, title: `Queued synthetic ${index + 1}`
+            } : music.current);
+            music.queueVisibleLimit = 2400;
+            fixture.page.renderView();
+            const list = document.querySelector(".music-queue-list");
+            const prefix = [...list.querySelectorAll(".music-queue-row")];
+            const more = list.querySelector(".music-queue-load-more");
+            const createElement = Document.prototype.createElement;
+            let current = music.current;
+            fixture.queueContinuation = more;
+            fixture.switchSamples = [];
+            Object.defineProperty(music, "current", { configurable: true, get: () => current, set(track) {
+              if (track === current) return;
+              current = track;
+              const previousRows = new Set(list.querySelectorAll(".music-queue-row"));
+              const start = performance.now();
+              let created = 0;
+              Document.prototype.createElement = function (...args) { created++; return createElement.apply(this, args); };
+              queueMicrotask(() => {
+                const elapsedMs = performance.now() - start;
+                Document.prototype.createElement = createElement;
+                fixture.switchSamples.push({ current: current.id, elapsedMs, created,
+                  retainedPrefix: prefix.filter(row => row.isConnected && row.parentElement === list).length,
+                  newRows: [...list.querySelectorAll(".music-queue-row")].filter(row => !previousRows.has(row)).map(row => row.dataset.musicTrackId),
+                  sameContinuation: list.querySelector(".music-queue-load-more") === more });
+              });
+            } });
+          });
+          const boundary = row("Q2400").locator(".music-queue-play");
+          await boundary.press("Enter");
+          await page.waitForFunction(() => fixture.switchSamples.length === 1);
+          const before = await page.locator(".music-queue-list").evaluate(list => list.scrollTop);
           await page.evaluate(() => __audios[0].dispatchEvent(new Event("ended")));
-          await page.waitForFunction(() => fixture.state.music.current?.id === "L121");
-          assert.equal(await row("L121").getAttribute("data-queue-context-current"), "true");
-          assert.equal(await page.locator(".music-queue-row.active").getAttribute("data-music-track-id"), "L121");
-          await row("L120").locator(".music-queue-play").press("Enter");
-          await page.waitForFunction(() => fixture.state.music.current?.id === "L120");
-          assert.equal(await row("L121").count(), 0, "returning to the mounted prefix must remove the old current context row");
-          assert.equal(await page.locator(".music-queue-row.active").getAttribute("data-music-track-id"), "L120");
-          assert.equal(await page.locator(".music-queue-load-more").count(), 1);
+          await page.waitForFunction(() => fixture.switchSamples.length === 2);
+          assert.equal(await row("Q2401").getAttribute("data-queue-context-current"), "true");
+          assert.equal(await page.locator(".music-queue-row.active").getAttribute("data-music-track-id"), "Q2401");
+          assert.equal(await boundary.evaluate(button => document.activeElement === button), true);
+          assert(Math.abs(await page.locator(".music-queue-list").evaluate(list => list.scrollTop) - before) < 2);
+          assert.equal(await row("Q2400").getByRole("button", { name: "移出队列", exact: true }).isEnabled(), true);
+          assert.equal(await row("Q2401").getByRole("button", { name: "移出队列", exact: true }).isDisabled(), true);
+          await page.locator(".music-queue-load-more").focus();
+          await page.evaluate(() => __audios[0].dispatchEvent(new Event("ended")));
+          await page.waitForFunction(() => fixture.switchSamples.length === 3);
+          assert.equal(await row("Q2401").count(), 0);
+          assert.equal(await row("Q2402").getAttribute("data-queue-context-current"), "true");
+          assert.equal(await page.locator(".music-queue-current-context").textContent(), "当前播放在第 2,402 首");
+          assert.equal(await page.evaluate(() => document.activeElement === fixture.queueContinuation), true);
+          await row("Q2402").getByRole("button", { name: "上移", exact: true }).focus();
+          await page.evaluate(() => __audios[0].dispatchEvent(new Event("ended")));
+          await page.waitForFunction(() => fixture.switchSamples.length === 4);
+          assert.equal(await row("Q2402").count(), 0);
+          assert.equal(await row("Q2403").getAttribute("data-queue-context-current"), "true");
+          assert.equal(await row("Q2400").getByRole("button", { name: "上移", exact: true }).evaluate(button => document.activeElement === button),
+            true, "removing a focused current context row must focus the same action on the adjacent mounted song");
+          await row("Q2403").locator(".music-queue-play").focus();
+          await boundary.evaluate(button => button.click());
+          await page.waitForFunction(() => fixture.switchSamples.length === 5);
+          assert.equal(await row("Q2403").count(), 0, "returning to the mounted prefix must remove the old current context row");
+          assert.equal(await page.locator(".music-queue-current-context").count(), 0);
+          assert.equal(await page.locator(".music-queue-row.active").getAttribute("data-music-track-id"), "Q2400");
+          assert.equal(await boundary.evaluate(button => document.activeElement === button), true,
+            "returning to the mounted prefix must restore focus from the old context play control");
+          const samples = await page.evaluate(() => fixture.switchSamples);
+          console.log("QUEUE_CONTEXT_SWITCH_MEASUREMENT " + JSON.stringify(samples.map(({ newRows, ...sample }) => ({ ...sample, newRowCount: newRows.length }))));
+          assert(samples.every(sample => sample.retainedPrefix === 2400 && sample.sameContinuation),
+            "out-of-page track switches must retain all existing queue rows and the same load-more button");
+          assert.deepEqual(samples.map(sample => [sample.current, sample.newRows]),
+            [["Q2400", []], ["Q2401", ["Q2401"]], ["Q2402", ["Q2402"]], ["Q2403", ["Q2403"]], ["Q2400", []]]);
+          assert(samples.every(sample => sample.created <= 100), "out-of-page track switches must keep element creation bounded");
+          await page.locator(".music-queue-load-more").click();
+          assert.equal(await row("Q2401").count(), 1, "the retained load-more button must still append the correct queue page");
         } finally { await page.close(); }
       });
       if (ignoreAbort) await run("long queue track switch restores focus when removal becomes disabled", async () => {
@@ -3758,6 +3869,57 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         assert.equal(await page.evaluate(() => new URL(__audios[0].src, location.href).pathname), "/synthetic/audio/B");
       } finally { delayed.release(); held.delete(delayed); await page.close(); }
     });
+    await run("scoped music search retains a large playlist when successive queries match the same songs", async () => {
+      const trackIds = Array.from({ length: 2000 }, (_, index) => `synthetic-${String(index).padStart(4, "0")}`);
+      playlistState = new Map([["new", { id: "new", name: "Large playlist", description: "", trackIds }]]);
+      const page = await newPage({ real: true, route: "/music/playlist/new" });
+      const input = page.getByRole("searchbox", { name: "搜索当前歌单" });
+      const rows = page.locator(".music-track-table .music-track-row:not(.head)");
+      const reads = () => countRequests(url => url.pathname === "/api/music/playlists/new");
+      try {
+        await page.waitForFunction(() => document.querySelectorAll(".music-track-table .music-track-row:not(.head)").length === 2000);
+        const originalReads = reads();
+        const result = await input.evaluate(node => {
+          const panel = node.closest(".music-track-panel");
+          const rowSelector = ".music-track-table .music-track-row:not(.head)";
+          const originals = [...panel.querySelectorAll(rowSelector)];
+          const counts = [];
+          const create = Document.prototype.createElement;
+          let created = 0;
+          Document.prototype.createElement = function (...args) { created++; return create.apply(this, args); };
+          node.focus();
+          try {
+            for (const query of ["t", "tr", "ｔｒａ", "track", "track synthetic-"]) {
+              created = 0;
+              node.value = query;
+              node.dispatchEvent(new InputEvent("input", { bubbles: true }));
+              const mounted = [...panel.querySelectorAll(rowSelector)];
+              counts.push({ count: mounted.length, retained: mounted.filter((row, index) => row === originals[index]).length, created,
+                focused: document.activeElement === node, status: panel.querySelector(".music-panel-heading [role=status]").textContent });
+            }
+          } finally { Document.prototype.createElement = create; }
+          return counts;
+        });
+        for (const transition of result) {
+          assert.equal(transition.count, 2000);
+          assert.equal(transition.retained, 2000, "an unchanged playlist match must retain its mounted rows");
+          assert.equal(transition.created, 0, "an unchanged playlist match must not construct a replacement table");
+          assert.equal(transition.focused, true);
+          assert.equal(transition.status, "匹配 2,000 / 共 2,000 首");
+        }
+        assert.equal(new URL(page.url()).searchParams.get("q"), "track synthetic-");
+        await page.getByRole("button", { name: "多选", exact: true }).click();
+        assert.equal(await page.locator("[data-music-select-track]").count(), 2000, "the retained selection control must own the latest query route");
+        await input.fill("track synthetic-0000");
+        assert.equal(await page.locator("[data-music-select-track]").count(), 0);
+        assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.musicTrackId)), ["synthetic-0000"]);
+        await input.fill("track synthetic-0001");
+        assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.musicTrackId)), ["synthetic-0001"],
+          "different matches must update the row even when the count is unchanged");
+        assert.equal(await rows.first().locator(":scope > span").first().textContent(), "02");
+        assert.equal(reads(), originalReads);
+      } finally { await page.close(); playlistState = null; }
+    });
     await run("playback queue resume keeps playlist sorting scoped to its source playlist", async () => {
       playlistState = new Map([["new", { id: "new", name: "New playlist", description: "", trackIds: ["P", "A", "B"] }]]);
       const page = await newPage({ real: true, route: "/music/playlist/new", accountOwner: owner });
@@ -4300,8 +4462,25 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
       try {
         await page.locator('.music-queue-load-more').click(); assert.equal(await page.locator('.music-queue-row').count(), 240);
         const original = await queueSearchRowIds(page), input = queueSearchInput(page), reads = countRequests(url => url.pathname.startsWith('/api/music/'));
-        await input.fill('queued synthetic'); assert.equal(await page.locator('.music-queue-row').count(), 120, "a broad queue match must start with a bounded result page");
+        await input.fill('q'); assert.equal(await page.locator('.music-queue-row').count(), 120, "a broad queue match must start with a bounded result page");
+        const firstMatchCount = (await queueSearchNumbers(page))[0];
+        await input.evaluate(() => { window.__queueTypingRows = [...document.querySelectorAll('.music-queue-row')]; });
+        await beginMusicRenderMeasurement(page);
+        await input.pressSequentially('ueued s');
+        const typingCreation = await endMusicRenderMeasurement(page);
+        const typing = await input.evaluate(node => {
+          const rows = [...document.querySelectorAll('.music-queue-row')];
+          return { retained: rows.filter((row, index) => row === __queueTypingRows[index]).length, focused: node === document.activeElement };
+        });
+        console.log('QUEUE_SEARCH_STABLE_PREFIX', JSON.stringify({ ...typingCreation, ...typing }));
+        assert.equal(typing.retained, 120, "typing a refined query with the same first page must retain matching song rows in order");
+        assert.equal(typing.focused, true, "retaining queue matches must keep focus in the input");
+        assert(typingCreation.elements <= 2 && typingCreation.fullRenders === 0, "refining an unchanged queue page must only create updated continuation controls");
+        assert.equal(firstMatchCount, 2397);
         assert.equal((await queueSearchNumbers(page))[0], 2396);
+        await page.evaluate(() => { fixture.state.music.queue[1].title += ' remastered'; });
+        await input.fill('queued sy');
+        assert.match(await page.locator('.music-queue-play').first().textContent(), /Queued synthetic 2 remastered/, "a same-page edit must pick up a changed result label");
         assert.doesNotMatch(await page.locator('.music-queue-title small').textContent(), /已显示|全部/, "a filtered queue header must not show a conflicting unfiltered page window");
         assert.deepEqual(await page.evaluate(() => [fixture.state.music.queueExpanded, fixture.state.music.queueVisibleLimit]), [true, 240], "finding queue matches must not rewrite the underlying expanded queue window");
         await beginMusicRenderMeasurement(page);

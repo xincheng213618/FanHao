@@ -102,6 +102,10 @@ export function shortVideoFtsMatchQuery(value) {
   return `"${query.replace(/"/g, '""')}"`;
 }
 
+export function isShortVideoTrigramLiteral(value) {
+  return /^[A-Za-z0-9\p{Script=Han}]+$/u.test(value);
+}
+
 export function normalizeSoundFilter(value) {
   const token = String(value || "").trim();
   return /^[A-Za-z0-9_-]{1,1000}$/.test(token) ? token : "";

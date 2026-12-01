@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
 import { createMusicStore } from "../src/modules/music/server/store.js";
@@ -8,16 +9,29 @@ import { writeScanRecords } from "../src/modules/music/server/scan.js";
 import { MAX_INTRO_BYTES } from "../src/modules/music/server/constants.js";
 import { routeMusicApi } from "../src/modules/music/server/routes.js";
 import { createMusicSearchMatchContext, musicSearchValueMatch } from "../src/modules/music/server/search.js";
+import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const legacyWideSuggestAlbums = process.argv.includes("--legacy-wide-suggest-albums");
 assert(process.argv.slice(2).every(argument => ["--legacy-lyric-search", "--legacy-indexed-count", "--legacy-suggest-lookups", "--legacy-wide-suggest-albums", "--legacy-lyric-snippets", "--legacy-search-match-context", "--legacy-search-value-reuse"].includes(argument)), "known arguments");
 
-// Actual store/schema/scan publication, private :memory: SQLite only. No worker,
-// media, service, temporary file or application database participates.
+// Actual store/schema/scan publication with private SQLite fixtures. No worker,
+// media, application service or application database participates.
 const lyricPath = new URL("../src/modules/music/server/lyrics-search.js", import.meta.url);
 const storePath = new URL("../src/modules/music/server/store.js", import.meta.url);
 const lyricSource = fs.readFileSync(lyricPath, "utf8").replaceAll("\r\n", "\n");
 const storeSource = fs.readFileSync(storePath, "utf8").replaceAll("\r\n", "\n");
+const titleOnlyAlbumSuggestion = "const titleOnly = directArtists.length ? null : readTitleOnlyAlbumSuggestions(database, directAlbumStatement, like);";
+const isAlbumSuggestionAdmission = sql => sql.includes("SELECT 1 FROM main.music_albums INDEXED BY idx_music_albums_track_count") && sql.includes("LIMIT 1 OFFSET 1023");
+const formerIndexedCountSql = `SELECT COUNT(*) AS count FROM music_search
+       JOIN music_tracks t ON t.id = music_search.track_id
+       JOIN music_lyrics l ON l.track_id = t.id
+       WHERE t.status = 'ok' AND music_search MATCH ?`;
+const indexedCountSql = `SELECT CASE WHEN EXISTS (SELECT 1 FROM music_tracks WHERE status = 'ok') THEN (
+         SELECT COUNT(*) FROM music_search
+         CROSS JOIN music_tracks t ON t.id = music_search.track_id
+         CROSS JOIN music_lyrics l ON l.track_id = t.id
+         WHERE t.status = 'ok' AND music_search MATCH ?
+       ) ELSE 0 END AS count`;
 const absoluteImports = (source, file) => source.replace(/from "(\.\/[^"]+)"/gu,
   (_, relative) => `from ${JSON.stringify(new URL(relative, file).href)}`);
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
@@ -126,7 +140,7 @@ function previousLyricsSource(source, { short = true, counts = true, indexedCoun
   ).get(searchArg)?.count || 0);
 ` + previous.slice(end);
   } else if (indexedCount) {
-    const before = "? `SELECT COUNT(*) AS count FROM music_search\n       JOIN music_tracks t ON t.id = music_search.track_id\n       JOIN music_lyrics l ON l.track_id = t.id\n       WHERE t.status = 'ok' AND music_search MATCH ?`";
+    const before = "? `" + indexedCountSql + "`";
     assert.ok(previous.includes(before));
     previous = previous.replace(before, '? "SELECT COUNT(*) AS count FROM music_search WHERE music_search MATCH ?"');
   }
@@ -168,6 +182,9 @@ function previousLyricsSource(source, { short = true, counts = true, indexedCoun
 }
 
 const { listLyricMatches: previousLyrics } = await import(moduleUrl(absoluteImports(previousLyricsSource(lyricSource), lyricPath)));
+assert.equal(lyricSource.split(indexedCountSql).length, 2, "locate the production FTS count");
+const { listLyricMatches: previousIndexedJoins } = await import(moduleUrl(absoluteImports(
+  lyricSource.replace(indexedCountSql, formerIndexedCountSql), lyricPath)));
 let selectedLyrics = listLyricMatches;
 if (process.argv.includes("--legacy-lyric-search")) selectedLyrics = previousLyrics;
 if (process.argv.includes("--legacy-indexed-count")) {
@@ -202,8 +219,8 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
     };
   } });
 };
-function openStore(factory = createMusicStore) {
-  const store = factory({ dbPath: ":memory:", roots: [], scanWorker: {
+function openStore(factory = createMusicStore, dbPath = ":memory:") {
+  const store = factory({ dbPath, roots: [], scanWorker: {
     start() { assert.fail("no worker start"); }, scan() { assert.fail("no scan"); }, async stop() {}, diagnostics() { return {}; }
   } });
   stores.push(store);
@@ -240,6 +257,57 @@ function snapshot(count = 32, variant = 0) {
   if (variant === 1) lyrics.reverse();
   if (variant >= 2) lyrics = lyrics.map((_, i, source) => source[(i * 7) % source.length]);
   return { artists, albums, tracks: variant % 2 ? [...tracks].reverse() : tracks, lyrics };
+}
+
+function verifyIndexedCountWork(db, run) {
+  const prepare = db.prepare;
+  const plan = (sql) => prepare.call(db, "EXPLAIN QUERY PLAN " + sql).all('lyrics: "爱你在天空"').map(row => row.detail);
+  const precedingPlan = plan(formerIndexedCountSql);
+  const currentPlan = plan(indexedCountSql);
+  const matchStep = currentPlan.findIndex(step => /^SCAN music_search VIRTUAL TABLE INDEX .*M5$/u.test(step));
+  assert.ok(matchStep > 0);
+  assert.match(currentPlan[matchStep - 1], /^SCALAR SUBQUERY \d+$/u, "MATCH drives the inner count");
+  assert.match(currentPlan[matchStep + 1], /^SEARCH t /u);
+  assert.match(currentPlan[matchStep + 2], /^SEARCH l /u);
+  assert.ok(currentPlan.slice(0, matchStep).some(step => /^SEARCH music_tracks USING COVERING INDEX .+ \(status=\?\)$/u.test(step)),
+    "the outer EXISTS finds its first active track using an index seek");
+  const opcodes = prepare.call(db, "EXPLAIN " + indexedCountSql).all('lyrics: "爱你在天空"');
+  const filter = opcodes.filter(row => row.opcode === "VFilter");
+  const next = opcodes.find(row => row.opcode === "VNext");
+  assert.equal(filter.length, 1);
+  assert.ok(next.p2 > filter[0].addr, "the FTS loop back edge cannot restart MATCH");
+  assert.ok(opcodes.some(row => row.opcode === "IfNot" && row.addr < filter[0].addr && row.p2 > next.addr),
+    "the empty active-track branch jumps past the entire FTS count");
+
+  function read(query, search) {
+    const sql = [];
+    db.prepare = function (statement, ...args) {
+      sql.push(statement);
+      return prepare.call(this, statement, ...args);
+    };
+    try { return { body: JSON.stringify(search(query)), sql }; }
+    finally { delete db.prepare; }
+  }
+  const previous = url => previousIndexedJoins(db, url);
+  db.exec("SAVEPOINT lyric_indexed_count_fixture");
+  try {
+    db.exec("UPDATE music_tracks SET title=CASE WHEN rowid%2=0 THEN 'Tie' ELSE 'tie' END, duration_ms=NULL");
+    db.exec("INSERT INTO music_track_state(track_id,play_count,updated_at) VALUES('track-997',9,'same') ON CONFLICT(track_id) DO UPDATE SET play_count=9");
+    const compare = (query) => {
+      const former = read(query, previous);
+      const current = read(query, run);
+      assert.equal(current.body, former.body, query.search);
+      assert.deepEqual(current.sql, former.sql.map(statement => statement === formerIndexedCountSql ? indexedCountSql : statement),
+        "the prepared page and all its tie and pagination expressions remain byte-identical");
+    };
+    for (const query of [request("爱你在天空", 20), request("爱你在天空", 20, 16),
+      request("爱你在天空", 40, 899), request("no indexed matches", 20)]) compare(query);
+    db.exec("UPDATE music_tracks SET status='error'");
+    compare(request("爱你在天空", 20));
+  } finally {
+    db.exec("ROLLBACK TO lyric_indexed_count_fixture; RELEASE lyric_indexed_count_fixture");
+  }
+  console.log(`music-lyric-search: indexed count MATCH loop position ${precedingPlan.findIndex(step => step.includes("VIRTUAL TABLE INDEX")) + 1} -> 1 within COUNT; empty active range skips FTS, duplicate/stale, state, equal NOCASE titles, deep/EOF/miss bytes match`);
 }
 
 try {
@@ -321,6 +389,73 @@ try {
   assert.equal(run(request("爱你", 100, 900)).hasMore, false);
   assert.deepEqual(bounded.counts, { get: 1, all: 1, artist: 0, album: 0 }, "all-ok short pages also avoid N+1 queries");
 
+  for (const [query, pageOffset, total] of [["无", 0, 0], ["爱你", 900, 900], ["爱你", 1000, 900]]) {
+    const url = request(query, 10, pageOffset);
+    const { result, counts } = measured(() => store.searchLyrics(url));
+    assert.deepEqual(result, { query, matches: [], total, limit: 10, offset: pageOffset, hasMore: false, indexed: false });
+    assert.equal(counts.all, 0, "a proven empty short-lyric page must skip the second body scan");
+    assert.equal(db.isTransaction, false, "the short lyric search releases its read snapshot");
+  }
+
+  db.exec("SAVEPOINT fixture_lyric_search");
+  try {
+    db.exec("UPDATE music_tracks SET status='missing' WHERE status='ok'");
+    const nested = measured(() => store.searchLyrics(request("爱你")));
+    assert.equal(nested.result.total, 0);
+    assert.equal(nested.counts.all, 1, "the caller's transaction retains the original page query");
+    assert.equal(db.isTransaction, true);
+  } finally {
+    db.exec("ROLLBACK TO fixture_lyric_search; RELEASE fixture_lyric_search");
+  }
+  assert.equal(store.searchLyrics(request("爱你")).total, 900);
+
+  db.exec("CREATE TEMP TABLE music_lyrics AS SELECT * FROM main.music_lyrics");
+  try {
+    const shadowed = measured(() => store.searchLyrics(request("无")));
+    assert.equal(shadowed.result.total, 0);
+    assert.equal(shadowed.counts.all, 1, "a TEMP table uses the legacy query");
+  } finally {
+    db.exec("DROP TABLE temp.music_lyrics");
+  }
+
+  db.exec("CREATE TEMP TABLE music_track_state (track_id TEXT)");
+  try {
+    assert.throws(() => store.searchLyrics(request("无")), /no such column: s\.favorite/u,
+      "even an empty result must prepare the original page");
+  } finally {
+    db.exec("DROP TABLE temp.music_track_state");
+  }
+  assert.equal(db.isTransaction, false, "a failed page releases its read snapshot");
+
+  const rolledBackRead = new Error("read failure after SQLite rollback");
+  db.prepare = function (sql, ...args) {
+    if (!sql.includes("SELECT COUNT(*) AS count FROM music_lyrics")) {
+      return DatabaseSync.prototype.prepare.call(this, sql, ...args);
+    }
+    return { get() {
+      assert.equal(db.isTransaction, true);
+      db.exec("ROLLBACK");
+      throw rolledBackRead;
+    } };
+  };
+  try {
+    assert.throws(() => store.searchLyrics(request("无")), failure => failure === rolledBackRead);
+  } finally {
+    delete db.prepare;
+  }
+
+  const customLike = openStore();
+  writeScanRecords(customLike.db, snapshot(2), [], "2026-10-04");
+  let likeCalls = 0;
+  const likeError = new Error("custom LIKE page failure");
+  customLike.db.function("like", (_pattern, _value, _escape) => {
+    if (++likeCalls > 2) throw likeError;
+    return 0;
+  });
+  assert.throws(() => customLike.store.searchLyrics(request("无")), failure => failure === likeError,
+    "a custom LIKE can fail on the second evaluation and must execute the original page");
+  assert.equal(customLike.db.isTransaction, false);
+
   db.prepare("DELETE FROM music_lyrics WHERE track_id='track-999'").run();
   db.prepare("DELETE FROM music_tracks WHERE id='track-998'").run();
   db.prepare("INSERT INTO music_search(track_id,title,artist,album,lyrics) SELECT track_id,title,artist,album,lyrics FROM music_search WHERE track_id='track-997'").run();
@@ -328,6 +463,7 @@ try {
   assert.equal(indexed.result.total, 899, "FTS totals use the same active track/lyrics membership and retain existing duplicate-index multiplicity");
   assert.equal(indexed.result.matches.length, 100);
   assert.deepEqual(indexed.counts, { get: 1, all: 1, artist: 0, album: 0 });
+  verifyIndexedCountWork(db, run);
   const indexedIds = [];
   for (let cursor = 0; cursor < 900; cursor += 100) {
     const page = run(request("爱你在天空", 100, cursor));
@@ -403,6 +539,7 @@ try {
   console.log(`music-suggest: ${suggestionOracles} old response byte oracles; 8+8 point reads ->1+1, first-track order/direct entity merge/missing relation/next-request updates preserved`);
   verifyLyricSnippetWork();
   await verifySuggestAlbumProjection();
+  await verifyTitleOnlyAlbumSuggestions();
   await verifySearchMatchContext();
   console.log("music-lyric-search: PASS");
 } finally {
@@ -415,6 +552,7 @@ function verifyLyricSnippetWork() {
   const selected = process.argv.includes("--legacy-lyric-snippets") ? previousSnippets : null;
   let responseOracles = 0, errorOracles = 0;
   const sqlBudget = { get: 1, all: 1, artist: 0, album: 0 };
+  const emptyShortSqlBudget = { get: 2, all: 0, artist: 0, album: 0 };
   function compare(owner, q, limit = 100, offset = 0) {
     const url = request(q, limit, offset);
     const current = measured(() => selected ? selected(owner.db, url) : owner.store.searchLyrics(url));
@@ -422,7 +560,10 @@ function verifyLyricSnippetWork() {
     assert.deepEqual(current.result, previous.result, "complete timed lyric response retains the old selection/neighbor/highlight values");
     assert.equal(JSON.stringify(current.result), JSON.stringify(previous.result), "complete timed lyric response retains serialized field order and NaN/Infinity behavior");
     assert.deepEqual(current.counts, previous.counts);
-    if (q) assert.deepEqual(current.counts, sqlBudget, "selection keeps one count and one page execution, with no per-track lookups");
+    if (q) {
+      const budget = !current.result.indexed && offset >= current.result.total ? emptyShortSqlBudget : sqlBudget;
+      assert.deepEqual(current.counts, budget, "selection uses fixed SQL work without per-track lookups");
+    }
     responseOracles++;
     return current.result;
   }
@@ -626,6 +767,9 @@ async function verifySuggestAlbumProjection() {
     .replace("const albumLookup = database.prepare(" + String.fromCharCode(96), "const albumLookup = prepareAlbumFacet(database, " + String.fromCharCode(96))
     .replaceAll("SELECT al.*, a.name AS artist_name", "SELECT " + "$" + "{ALBUM_FACET_COLUMNS}, a.name AS artist_name");
   const projectionSuggest = currentSuggest
+    .replace("const directAlbumStatement = prepareAlbumFacet(database,", "const directAlbums = prepareAlbumFacet(database,")
+    .replace(`      );\n    ${titleOnlyAlbumSuggestion}\n    const directAlbums = (titleOnly ?? directAlbumStatement.all(like, like)).map(publicAlbum);`,
+      "      )\n      .all(like, like)\n      .map(publicAlbum);")
     .replace("    const matchContext = matchQuery && (tracks.length || artists.length || albums.length)\n      ? createMusicSearchMatchContext(matchQuery) : null;\n", "")
     .replaceAll(", matchQuery, matchContext)", ", matchQuery)");
   assert.equal(expected, projectionSuggest, "the album projection oracle retains the complete former request after removing only optional match context wiring");
@@ -643,7 +787,8 @@ async function verifySuggestAlbumProjection() {
   const albumQuery = sql => /a\.name AS artist_name\s+FROM music_albums al/u.test(sql);
   DatabaseSync.prototype.prepare = function (sql, ...args) {
     const database = this, kind = albumQuery(sql) ? /WHERE al\.id = \?/u.test(sql) ? "lookup" : "direct" : null;
-    if (measurement?.db === database) measurement.prepares++;
+    const admission = isAlbumSuggestionAdmission(sql);
+    if (measurement?.db === database) measurement[admission ? "admissionPrepares" : "prepares"]++;
     if (failure?.db === database && kind === failure.kind && failure.phase === "prepare") throw failure.error;
     const statement = prepare.call(database, sql, ...args);
     const observation = measurement?.db === database ? measurement : null;
@@ -655,11 +800,12 @@ async function verifySuggestAlbumProjection() {
       if (!["get", "all"].includes(name)) return value.bind(target);
       return (...input) => {
         if (observation) {
-          observation.reads++;
-          observation.queries.push({ sql, input });
+          observation[admission ? "admissionReads" : "reads"]++;
+          if (!admission) observation.queries.push({ sql, input });
         }
         if (failure?.db === database && kind === failure.kind && failure.phase === name) throw failure.error;
         const result = value.apply(target, input);
+        if (observation && /FROM music_artists\s+WHERE track_count > 0 AND name LIKE/u.test(sql)) observation.hasDirectArtists = result.length > 0;
         if (kind && observation) {
           const rows = name === "all" ? result : result ? [result] : [];
           observation.rows += rows.length;
@@ -692,7 +838,8 @@ async function verifySuggestAlbumProjection() {
     owner.db.prepare("INSERT INTO music_track_state(track_id,favorite,rating,position_ms,play_count,updated_at) VALUES('track-0',0,1,100,0,'state')").run();
   }
   function read(owner, q) {
-    measurement = { db: owner.db, prepares: 0, reads: 0, metadataReads: 0, rows: 0, fields: 0, introBytes: 0, queries: [] };
+    measurement = { db: owner.db, prepares: 0, reads: 0, admissionPrepares: 0, admissionReads: 0,
+      metadataReads: 0, rows: 0, fields: 0, introBytes: 0, queries: [], hasDirectArtists: false };
     try { return { response: owner.store.suggest(q), ...measurement }; }
     finally { measurement = null; }
   }
@@ -702,6 +849,10 @@ async function verifySuggestAlbumProjection() {
     assert.equal(after.reads, before.reads, "SQL execution count remains unchanged");
     assert.equal(after.prepares, before.prepares + (legacy && !legacyWideSuggestAlbums ? 2 : 0),
       "normal prepares are unchanged; missing optional columns only retry the two original wide prepares");
+    const expectedAdmission = !legacy && !legacyWideSuggestAlbums && after.response.query && !after.hasDirectArtists ? 1 : 0;
+    assert.equal(before.admissionReads, 0);
+    assert.equal(after.admissionReads, expectedAdmission, "the small fixture only needs the bounded album size admission when no direct artist matched");
+    assert.equal(after.admissionPrepares, expectedAdmission);
     for (let index = 0; index < after.queries.length; index++) {
       const current = after.queries[index], old = before.queries[index];
       assert.deepEqual(current.input, old.input, "complete original query binds");
@@ -832,6 +983,150 @@ async function verifySuggestAlbumProjection() {
     DatabaseSync.prototype.prepare = prepare;
     await Promise.all(owned.map(owner => owner.store.stop()));
     assert(owned.every(owner => !owner.db.isOpen), "every private native owner closes even on the negative assertion");
+  }
+}
+
+async function verifyTitleOnlyAlbumSuggestions() {
+  assert.equal(storeSource.split(titleOnlyAlbumSuggestion).length, 2);
+  const formerSource = storeSource.replace(titleOnlyAlbumSuggestion, "const titleOnly = null;");
+  const { createMusicStore: createFormer } = await import(moduleUrl(absoluteImports(formerSource, storePath)));
+  const temporary = createVerifiedTempDir("fanhao-music-title-only-suggestions-");
+  const dbPath = path.join(temporary.tempDir, "catalogue.sqlite");
+  const owners = [];
+  let writer;
+
+  function open(factory) {
+    const owner = openStore(factory, dbPath);
+    owners.push(owner);
+    const prepare = originalPrepare.bind(owner.db);
+    owner.db.prepare = (sql, ...rest) => {
+      const statement = prepare(sql, ...rest);
+      const kind = isAlbumSuggestionAdmission(sql) ? "admission"
+        : sql.includes("AS rank_index") ? "schema"
+        : sql.includes("SELECT 1 FROM music_artists WHERE name LIKE") ? "artistProbe"
+        : sql.includes("WITH picked AS MATERIALIZED") && sql.includes("album_rowid") ? "covering"
+        : sql.includes("al.title LIKE") && sql.includes("a.name LIKE") && !sql.startsWith("EXPLAIN") ? "original" : null;
+      const work = owner.observation;
+      if (!work || !kind) return statement;
+      const method = ["covering", "original"].includes(kind) ? "all" : "get";
+      return { sourceSQL: statement.sourceSQL, [method](...args) {
+        work.operations.push(kind);
+        if (work.failure === kind) throw new Error("synthetic optional suggestion read failure");
+        const plan = text => prepare("EXPLAIN QUERY PLAN " + text).all(...args).map(row => row.detail);
+        const planned = plan(sql);
+        work.plans.set(kind, planned);
+        let executed = statement;
+        if (work.lookups && method === "all") {
+          owner.db.function("fixture_artist_lookup", value => { work.artistLookups++; return value; });
+          const instrumented = sql.replace("ON a.id = al.artist_id", "ON a.id = al.artist_id AND fixture_artist_lookup(a.name) IS a.name");
+          assert.deepEqual(plan(instrumented), planned, "lookup counts preserve the native ranking and join plan");
+          executed = prepare(instrumented);
+        }
+        const rows = executed[method](...args);
+        if (kind === "artistProbe" && !rows) work.afterArtistMiss?.();
+        return rows;
+      } };
+    };
+    return owner;
+  }
+
+  async function route(owner, q, extra = {}) {
+    const observation = { operations: [], plans: new Map(), artistLookups: 0, ...extra };
+    const result = {};
+    owner.observation = observation;
+    try {
+      assert(await routeMusicApi({ method: "GET" }, result, new URL(`http://fixture/api/music/suggest?${new URLSearchParams({ q })}`), {
+        musicStore: owner.store, sendJson: (res, status, data) => Object.assign(res, { status, data })
+      }));
+      assert.equal(result.status, 200);
+      return { result, ...observation };
+    } finally { owner.observation = null; }
+  }
+
+  try {
+    const current = open(createMusicStore), former = open(createFormer);
+    writer = new DatabaseSync(dbPath);
+    writer.exec(`BEGIN;
+      WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n<199)
+      INSERT INTO music_artists(id,name,source_root,source_path,relative_path,album_count,track_count,updated_at)
+        SELECT 'a'||n, CASE WHEN n=199 THEN 'Dormant artist' ELSE 'Fixture artist '||n END,
+          'synthetic','artist/'||n,'artist/'||n,120,CASE WHEN n=199 THEN 0 ELSE 120 END,'fixture' FROM ids;
+      WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n<23999)
+      INSERT INTO music_albums(id,artist_id,title,source_root,source_path,relative_path,track_count,updated_at,intro_text)
+        SELECT 'al'||n,'a'||(n%200),printf('Album %05d',n),'synthetic','album/'||n,'album/'||n,10,'fixture',printf('%0450d',n) FROM ids;
+      WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n<8)
+      INSERT INTO music_albums(id,artist_id,title,source_root,source_path,relative_path,track_count,updated_at)
+        SELECT 'tie-'||n,'a'||n,CASE WHEN n%2=0 THEN 'Tie Needle' ELSE 'tie needle' END,
+          'synthetic','tie/'||n,'tie/'||n,20,'fixture' FROM ids;
+      UPDATE music_albums SET title='Late needle' WHERE id='al23999';
+      COMMIT;`);
+    const covered = ["admission", "schema", "artistProbe", "covering"];
+    async function same(q, operations, extra = {}) {
+      const before = await route(former, q, extra);
+      const after = await route(current, q, extra);
+      assert.equal(JSON.stringify(after.result), JSON.stringify(before.result), `complete suggest route bytes for ${q}`);
+      assert.deepEqual(before.operations, ["original"]);
+      assert.deepEqual(after.operations, operations);
+      return { before, after };
+    }
+
+    const miss = await same("absentzzq", covered, { lookups: true });
+    assert.equal(miss.before.artistLookups, 24009);
+    assert.equal(miss.after.artistLookups, 0);
+    const ranked = miss.after.plans.get("covering");
+    assert.deepEqual(ranked.slice(0, 2), ["MATERIALIZE picked", "SEARCH al USING COVERING INDEX idx_music_albums_track_count (track_count>?)"]);
+    const late = await same("Late needle", covered, { lookups: true });
+    assert.equal(late.before.artistLookups, 24009);
+    assert.equal(late.after.artistLookups, 1);
+    assert.deepEqual(late.after.result.data.albums.map(row => row.id), ["al23999"]);
+    const dense = await same("Album", covered, { lookups: true });
+    assert.equal(dense.after.artistLookups, 5);
+    const tied = await same("Tie needle", covered);
+    assert.deepEqual(tied.after.result.data.albums.map(row => row.id), ["tie-0", "tie-1", "tie-2", "tie-3", "tie-4"], "NOCASE ties keep native rank index rowid order");
+    await same("Fixture artist", ["original"]);
+    const dormant = await same("Dormant artist", ["admission", "schema", "artistProbe", "original"]);
+    assert.equal(dormant.after.result.data.artists.length, 0);
+    assert.equal(dormant.after.result.data.albums.length, 5, "an inactive artist is still eligible via the original album join");
+
+    writer.prepare("UPDATE music_albums SET title=?, artist_id='orphaned' WHERE id='al23998'").run("Literal %_\\ needle");
+    const escaped = await same("%_\\", covered);
+    assert.deepEqual(escaped.after.result.data.albums.map(row => row.id), ["al23998"]);
+    await same("Late needle", [...covered, "original"], { failure: "covering" });
+
+    const snapshotBefore = await route(former, "Before rename");
+    const snapshot = await route(current, "Before rename", { afterArtistMiss() {
+      writer.exec("UPDATE music_artists SET name='Before rename' WHERE id='a199'");
+    } });
+    assert.equal(JSON.stringify(snapshot.result), JSON.stringify(snapshotBefore.result), "artist proof and ranked album lookup use one SQLite snapshot");
+    assert.deepEqual(snapshot.operations, covered);
+    assert.equal(current.db.isTransaction, false);
+    assert.equal((await same("Before rename", ["admission", "schema", "artistProbe", "original"])).after.result.data.albums.length, 5);
+
+    current.db.exec("BEGIN");
+    try {
+      await same("Late needle", ["original"]);
+      assert.equal(current.db.isTransaction, true, "the original path preserves caller transaction ownership");
+    } finally { current.db.exec("ROLLBACK"); }
+    current.db.exec("CREATE TEMP VIEW music_artists AS SELECT * FROM main.music_artists");
+    await same("Late needle", ["admission", "schema", "original"]);
+    current.db.exec("DROP VIEW temp.music_artists");
+
+    const calls = [0, 0];
+    for (const [index, owner] of [former, current].entries()) {
+      owner.db.function("like", (_pattern, value, _escape) => {
+        calls[index]++;
+        return value === "Late needle" && calls[index] % 2 === 1 ? 1 : 0;
+      });
+    }
+    await same("Late needle", ["admission", "schema", "original"]);
+    assert.equal(calls[1], calls[0], "a stateful LIKE override receives only the original calls");
+    console.log(JSON.stringify({ check: "music-suggest-title-only-albums", albums: 24009,
+      missArtistLookups: [miss.before.artistLookups, miss.after.artistLookups],
+      lateTitleArtistLookups: [late.before.artistLookups, late.after.artistLookups], statefulLikeCalls: calls }));
+  } finally {
+    await Promise.all(owners.map(owner => owner.store.stop()));
+    writer?.close();
+    temporary.cleanup();
   }
 }
 

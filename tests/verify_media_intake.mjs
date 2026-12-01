@@ -7,13 +7,14 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
+import { createPersonWorkMatcher, isVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../public/modules/fanhao/file-workflows/intake-work-matches.js";
 import { createLtxCatalogService } from "../src/modules/fanhao/server/catalog/ltx-catalog-service.js";
 import { createCoreLibraryService } from "../src/modules/fanhao/server/library/core-library-service.js";
 import { createLibraryPathServices } from "../src/modules/fanhao/server/library/library-paths.js";
 import { assertWorkTagCorrectionIdle } from "../src/modules/fanhao/server/works/work-local-mutation-service.js";
 import { createSubtitlecatProvider } from "../src/modules/fanhao/server/playback/subtitlecat-provider.js";
 import { createMediaIntakeService } from "../src/modules/fanhao/server/workflows/media-intake-service.js";
-import { classifyIntakeAds, nameForIntake, stageIntakeFile, signature, videoMarkerName } from "../src/modules/fanhao/server/workflows/intake-files.js";
+import { classifyIntakeAds, fetchIntakeMetadataBatch, nameForIntake, stageIntakeFile, signature, videoMarkerName } from "../src/modules/fanhao/server/workflows/intake-files.js";
 import { routeFileWorkflows, routeVideoMarkers } from "../src/modules/fanhao/server/workflows/routes.js";
 import { createStaticFileServer } from "../src/platform/server/static-files.js";
 import { readJsonBody } from "../src/platform/server/request-io.js";
@@ -36,7 +37,7 @@ const fixtureChineseSubtitle = [
   "2\n00:15:00,000 --> 00:15:03,000\n这是一条中文测试字幕，我现在可以看到了。",
   "3\n00:29:55,000 --> 00:29:58,000\n请把字幕和这个视频一起放到正确的目录里。"
 ].join("\n\n") + "\n";
-let indexReads = 0, browser, server;
+let indexReads = 0, intakeSearches = 0, browser, server;
 let accessMode = "local";
 const bytes = (file) => fs.readFileSync(file, "utf8");
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); return file; };
@@ -81,15 +82,21 @@ const restoredName = "ABC-943_restored.mp4";
 const restoredLink = `ed2k://|file|${restoredName}|${Buffer.byteLength("fixture incoming 1080p")}|00112233445566778899aabbccddeeff|/`;
 const directSubtitle = "https://www.subtitlecat.com/subs/1/ABC-943-zh-CN.srt";
 const mismatchedSubtitle = "https://www.subtitlecat.com/subs/1/ABC-999-zh-CN.srt";
+const fallbackCode = "ABC-946", brokenSubtitle = `https://www.subtitlecat.com/subs/1/${fallbackCode}-zh-CN.srt`;
+const fixtureAss = ["[Script Info]", "ScriptType: v4.00+", "[Events]",
+  "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+  "Dialogue: 0,0:15:00.00,0:15:02.00,Default,,0,0,0,,{\\an8}Fixture text", ""].join("\n");
 const batchCode = "ABC-899", batchSubtitle = `https://www.subtitlecat.com/subs/1/${batchCode}-zh-CN.srt`;
 const correctedCode = "ABC-828", correctedSubtitle = `https://www.subtitlecat.com/subs/1/${correctedCode}-zh-CN.srt`;
 const { findIntakeMetadata } = createLtxCatalogService({ snapshotPath: write(path.join(root, "ltx-catalog.json"), JSON.stringify({
   schema_version: 1, items: [{ ...snapshotItem, code: "ABC-937" }, { ...snapshotItem, code: "ABC-938" }, { ...snapshotItem, code: "ABC-0938" },
     { ...snapshotItem, code: "ABC-943", subtitle: directSubtitle, links: [restoredLink] }, { ...snapshotItem, code: "ABC-944", subtitle: mismatchedSubtitle },
-    { ...snapshotItem, code: batchCode, subtitle: batchSubtitle }, { ...snapshotItem, code: correctedCode, subtitle: correctedSubtitle }]
+    { ...snapshotItem, code: batchCode, subtitle: batchSubtitle }, { ...snapshotItem, code: correctedCode, subtitle: correctedSubtitle },
+    { ...snapshotItem, code: fallbackCode, subtitle: brokenSubtitle }]
 })) });
 const subtitleRequests = [];
 const directProvider = createSubtitlecatProvider({ fetchImpl: async (url) => {
+  if (url === brokenSubtitle) return new Response("<html>Unavailable</html>", { headers: { "Content-Type": "text/html" } });
   if (url === batchSubtitle || url === correctedSubtitle) return new Response(fixtureChineseSubtitle, { headers: { "Content-Type": "application/x-subrip" } });
   assert([directSubtitle, mismatchedSubtitle].includes(url));
   subtitleRequests.push(url);
@@ -97,6 +104,7 @@ const directProvider = createSubtitlecatProvider({ fetchImpl: async (url) => {
   return new Response(fixtureChineseSubtitle, { headers: { "Content-Type": "application/x-subrip" } });
 } });
 let resolveIntakeWork = () => null;
+const batchMetadataCalls = [];
 const serviceOptions = { getDb: () => db, resolveWork: (id) => resolveIntakeWork(id), sourceRoots: [incoming], libraryRoots: [library, archive], findLocalMetadata: findIntakeMetadata,
   isWesternPath: (file) => file === western || file.startsWith(western + path.sep),
   subtitleBackupRoot: path.join(root, "subtitle-backups"),
@@ -104,19 +112,29 @@ const serviceOptions = { getDb: () => db, resolveWork: (id) => resolveIntakeWork
     downloadDirect: directProvider.downloadDirect,
     async search(code) {
       if (code === "ABC-945") return { results: [] };
+      if (code === fallbackCode) return { results: [{ id: "fallback", title: fallbackCode }] };
       assert.equal(code, "ABC-935");
       return { results: [{ id: "fixture-subtitle", title: "ABC-935 中文", pageUrl: "https://www.subtitlecat.com/subs/1/ABC-935.html" }] };
     },
     async files(id) {
+      if (id === "fallback") return { files: [
+        { id: "srt", name: `${fallbackCode}-zh-CN.srt`, language: "zh-CN" },
+        { id: "wrong", name: "ABC-999-en.ass", language: "en" },
+        { id: "ass", name: `${fallbackCode}-2-en.ass`, language: "en" }
+      ] };
       assert.equal(id, "fixture-subtitle");
       return { files: [{ id: "fixture-zh-cn", name: "ABC-935-zh-CN.srt", label: "简体中文", language: "zh-CN" }] };
     },
     async download(resultId, fileId) {
+      if (resultId === "fallback") {
+        assert.equal(fileId, "ass");
+        return { bytes: Buffer.from(fixtureAss), name: `${fallbackCode}-2-en.ass`, language: "en" };
+      }
       assert.deepEqual([resultId, fileId], ["fixture-subtitle", "fixture-zh-cn"]);
       return { bytes: Buffer.from(fixtureChineseSubtitle), name: "ABC-935-zh-CN.srt", language: "zh-CN" };
     }
   },
-  searchRoots: async () => [outside, library],
+  searchRoots: async () => { intakeSearches++; return [outside, library]; },
   classifyAds: (unnumbered, numbered) => classifyIntakeAds(process.env.PYTHON || "python", path.resolve("tools/clean.py"), unnumbered, numbered),
   targetDevice: (folder) => folder.startsWith(archive + path.sep) ? "archive" : "main",
   relativeFromRoot: (file) => path.relative(library, file), openPath: async (file) => { openCalls.push(file); },
@@ -136,6 +154,11 @@ const serviceOptions = { getDb: () => db, resolveWork: (id) => resolveIntakeWork
     return { code: pageCode, title: `${pageCode} New Work`, detailUrl, imageUrl: code === "ABC-789" ? fixtureCoverUrl : "",
       actors: code === "ABC-936" ? ["Fixture Person", "Other Fixture Person"] : ["Fixture Person"], tags: ["fixture"], date: "2025-03-01" };
   },
+  fetchMetadataBatch: async (codes) => {
+    batchMetadataCalls.push(codes);
+    return new Map(codes.map((code) => [code, code === "BATCH-721"
+      ? { code, title: "Batch fixture", actors: ["Fixture Person"] } : null]));
+  },
   onIndexChanged: () => { indexReads += 1; }
 };
 const service = createMediaIntakeService(serviceOptions);
@@ -150,6 +173,115 @@ async function settle(job, owner = service) {
 }
 
 try {
+  const fallbackVideo = source(`${fallbackCode}-1.mp4`, "duration=20");
+  const fallbackSubtitle = await service["subtitle-download-direct"]({ path: fallbackVideo, code: fallbackCode, automatic: true });
+  assert.equal(fallbackSubtitle.name, `${fallbackCode}-1.en.ass`);
+  assert.equal(bytes(fallbackSubtitle.path), fixtureAss);
+  await assert.rejects(service["subtitle-import"]({ path: fallbackVideo, code: fallbackCode,
+    name: "ABC-999.en.ass", contentBase64: Buffer.from(fixtureAss).toString("base64") }), /字幕文件名中的番号与所选视频不一致/);
+  fs.unlinkSync(fallbackSubtitle.path);
+  fs.unlinkSync(fallbackVideo);
+  console.log("media intake subtitles: broken direct link fell back to matching ASS, retained original styles and rejected a different work code");
+
+  const batchFirst = source("BATCH-721.mp4");
+  const batchDuplicate = source("BATCH-721-LTX.mp4");
+  const batchMissing = source("BATCH-722.mp4");
+  const metadataBatch = await service["metadata-batch"]({ items: [batchFirst, batchDuplicate, batchMissing].map((path) => ({ path })) });
+  assert.deepEqual(batchMetadataCalls, [["BATCH-721", "BATCH-722"]]);
+  assert.equal(metadataBatch.results.find(({ code }) => code === "BATCH-721").metadata.title, "Batch fixture");
+  assert.match(metadataBatch.results.find(({ code }) => code === "BATCH-722").error, /没有查到相同番号/);
+  assert.equal((await service.compare({ path: batchDuplicate, phase: "source" })).metadata.title, "Batch fixture");
+  await service["metadata-batch"]({ items: [{ path: batchFirst }] });
+  assert.equal(batchMetadataCalls.length, 1, "an already resolved code does not open another browser");
+
+  {
+    const codes = ["LOSS-801", "LOSS-802", "LOSS-803"], reads = [];
+    const items = codes.map(code => ({ path: source(`${code}.mp4`) }));
+    const script = write(path.join(root, "partial-metadata-child.mjs"), `
+      const codes = process.argv.flatMap((arg, index) => arg === "--code" ? [process.argv[index + 1]] : []);
+      const prefix = "FANHAO_INTAKE_METADATA=";
+      const interrupted = codes.includes("LOSS-801");
+      for (const code of codes) {
+        if (interrupted && code === "LOSS-802") console.log(prefix + '{"code":');
+        else console.log(prefix + JSON.stringify({ code, result: { code, title: "Recovered fixture " + code, actors: ["Fixture Person"] } }));
+      }
+      if (interrupted) {
+        process.stdout.write(prefix + '{"code":"LOSS-802"');
+        process.exitCode = 9;
+      }
+    `);
+    const runtime = { python: process.execPath, script, cwd: root, profile: root, pacing: [] };
+    const scoped = createMediaIntakeService({ ...serviceOptions, fetchMetadataBatch(codes, options) {
+      reads.push(codes);
+      return fetchIntakeMetadataBatch(runtime, codes, options);
+    } });
+    try {
+      const first = await scoped["metadata-batch"]({ items });
+      assert.deepEqual(first.results.filter(({ metadata }) => metadata).map(({ code }) => code), ["LOSS-801", "LOSS-803"],
+        "an interrupted child must not discard complete per-code receipts from the same batch");
+      assert.match(first.results.find(({ code }) => code === "LOSS-802").error, /查询失败/);
+      const second = await scoped["metadata-batch"]({ items });
+      assert.deepEqual(reads, [codes, ["LOSS-802"]], "retry only requests the unfinished lookup");
+      assert.deepEqual(second.results.map(({ code, metadata }) => [code, metadata.title]).sort(),
+        codes.map(code => [code, `Recovered fixture ${code}`]));
+      await assert.rejects(fetchIntakeMetadataBatch(runtime, ["LOSS-801"], { signal: AbortSignal.abort() }), { name: "AbortError" });
+    } finally { await scoped.close(); }
+  }
+
+  const vrRoot = path.join(root, "vr-library");
+  const vrActorFolder = path.join(vrRoot, path.basename(actor));
+  fs.mkdirSync(vrActorFolder, { recursive: true });
+  const scoped = createMediaIntakeService({ ...serviceOptions, libraryRoots: [vrRoot, library], isVrLibraryPath: (file) => file === vrRoot });
+  try {
+    const normalSource = source("META-741.mp4");
+    const vrSource = source("URVRSP-741.mp4");
+    const normalMeta = await scoped.metadata({ path: normalSource });
+    assert.deepEqual(normalMeta.actors.map(({ folder }) => folder), [actor]);
+    assert.deepEqual((await scoped.compare({ path: normalSource, phase: "source" })).actors.map(({ folder }) => folder), [actor]);
+    assert((await scoped.metadata({ path: vrSource })).actors.some(({ folder }) => folder === vrActorFolder));
+    await assert.rejects(scoped.prepare({ action: "new", path: normalSource, actorFolder: vrActorFolder, actorName: "Fixture Person" }), /归档选项已变化/);
+
+    const flat = source("BATCH-721-duplicate.mp4");
+    const vr = source("VR/BATCH-721.mp4");
+    for (const files of [[flat, vr], [vr, flat]]) {
+      const { results } = await scoped["metadata-batch"]({ items: files.map((path) => ({ path })) });
+      const byPath = new Map(results.map((result) => [result.path, result]));
+      assert.equal(results.length, 2, "each source gets its own result even for the same work code");
+      assert.equal(byPath.get(flat).metadata.title, "Batch fixture");
+      assert.deepEqual(byPath.get(flat).actors.map(({ folder }) => folder), [actor]);
+      assert.ok(byPath.get(vr).actors.some(({ folder }) => folder === vrActorFolder));
+    }
+    assert.deepEqual(batchMetadataCalls.slice(1), [["BATCH-721"]], "one remote lookup serves both paths and the repeat uses cached metadata");
+  } finally { await scoped.close(); }
+
+  const expiringSource = source("META-721.mp4");
+  const expiringUrl = "https://javdb.com/v/ExpiredFixture";
+  let metadataReads = 0;
+  const refreshService = createMediaIntakeService({ ...serviceOptions, fetchMetadata: async (code, detailUrl) => {
+    assert.equal(detailUrl, expiringUrl);
+    metadataReads += 1;
+    return { code, detailUrl, title: `Metadata revision ${metadataReads}`, actors: ["Fixture Person"] };
+  } });
+  const realNow = Date.now;
+  try {
+    const loaded = await refreshService.metadata({ path: expiringSource, detailUrl: expiringUrl });
+    const [choice] = loaded.actors;
+    const input = { action: "new", path: expiringSource, actorFolder: choice.folder, actorName: choice.name };
+    const expiredAt = realNow() + 31 * 60_000;
+    Date.now = () => expiredAt;
+    assert.equal((await refreshService.compare({ path: expiringSource, phase: "source" })).metadata, null);
+    const refreshed = await refreshService.prepare(input);
+    assert.equal(metadataReads, 2);
+    assert.equal(path.dirname(path.dirname(refreshed.target)), choice.folder);
+    assert.match(path.basename(refreshed.target), /Metadata revision 2/);
+    refreshService.cancel(refreshed.id);
+    await assert.rejects(refreshService.prepare({ ...input, actorFolder: archive }), /归档选项已变化/);
+  } finally {
+    Date.now = realNow;
+    await refreshService.close();
+  }
+  console.log("media intake: expired metadata refreshed from its detail URL, original archive choice revalidated");
+
   assert.deepEqual(videoMarkerName("ABC-123UC.mp4").tags, { ltx: false, c: false, u: true });
   assert.equal(videoMarkerName("ABC-123 [UC]-4K [LTX 本地].mp4", { ltx: false, c: false, u: true }).name, "ABC-123-U-4K.mp4");
   assert.equal(videoMarkerName("ABC-123-LTX-4K [LTX 本地].mp4", { ltx: true, c: true, u: false }).name, "ABC-123-LTXC-4K [LTX 本地].mp4");
@@ -168,6 +300,11 @@ try {
   const stat = fs.statSync(replacement);
   const scan = await service.scan({ files: [{ name: path.basename(replacement), size: stat.size, modified: Math.floor(stat.mtimeMs) }] });
   assert.equal(scan.items[0].path, replacement);
+  const sourceLabel = source("ABC-937-ltx-98t.mp4");
+  const twoCodes = source("ABC-938 DEF-418-LTX-98T.mp4");
+  const labelScan = await service.scan({ files: [descriptor(sourceLabel), descriptor(twoCodes)] });
+  assert.deepEqual(labelScan.unmatched, []);
+  assert.deepEqual(new Map(labelScan.items.map(({ path, code }) => [path, code])), new Map([[sourceLabel, "ABC-937"], [twoCodes, ""]]));
   const compared = await service.compare({ path: replacement });
   assert.equal(compared.code, "ABC-123");
   assert.equal(compared.files[0].id, 1);
@@ -184,7 +321,7 @@ try {
   assert.equal(bytes(originalSubtitle), "original catalogue subtitle");
   assert(!fs.existsSync(replacedSubtitle.backup));
   assert.deepEqual((await service.compare({ path: replacement, phase: "source" })).source.migration,
-    { state: "prepared", target: "" });
+    { jobId: plan.id, state: "prepared", target: "" });
   assert.equal(JSON.parse(db.prepare("SELECT plan_json FROM media_intake_jobs WHERE id=?").get(plan.id).plan_json).markFavorite, undefined);
   assert.equal(bytes(existing), "fixture library old 1080p");
   db.exec("CREATE TRIGGER fixture_refusal BEFORE UPDATE ON local_files BEGIN SELECT RAISE(ABORT,'fixture commit failure'); END");
@@ -311,10 +448,15 @@ try {
   const crossSize = fs.statSync(cross).size;
   fsp.link = async () => { throw Object.assign(new Error("fixture EXDEV"), { code: "EXDEV" }); };
   // Damage the staged copy after the transfer finishes and before verification reads it from disk.
-  let copied = false, damaged = false;
+  let copied = false, damaged = false, roundedSource = false;
   fs.lstatSync = (file, options) => {
     if (copied && !damaged && file === item.temp) { damaged = true; fs.writeFileSync(file, Buffer.alloc(crossSize)); }
-    return nativeLstat(file, options);
+    const stat = nativeLstat(file, options);
+    if (!roundedSource && file === cross && !options?.bigint && item.tempIdentity) {
+      roundedSource = true;
+      [stat.dev, stat.ino] = item.tempIdentity;
+    }
+    return stat;
   };
   try {
     await assert.rejects(stageIntakeFile(item, () => {}, (phase) => { if (phase === "copy") copied = true; }), /内容不一致/);
@@ -322,6 +464,7 @@ try {
     fsp.link = nativeLink;
     fs.lstatSync = nativeLstat;
   }
+  assert(roundedSource, "the fixture must exercise source/temp Number identity collision");
   assert(damaged);
   assert.equal(item.staged, undefined);
   assert.equal(fs.statSync(item.temp).size, crossSize);
@@ -336,6 +479,21 @@ try {
   assert.equal(bytes(item.temp), bytes(cross));
   assert.deepEqual(item.staged.slice(0, 2), tempIdentity);
   assert.deepEqual(moved, { copy: crossSize, verify: crossSize });
+
+  const noInodeSource = source("ABC-823.mp4"), noInodeStage = path.join(actor, ".fixture-no-inode.part");
+  fs.lstatSync = (file, options) => {
+    const stat = nativeLstat(file, options);
+    if (stat && (file === noInodeSource || file === noInodeStage)) stat.ino = options?.bigint ? 0n : 0;
+    return stat;
+  };
+  try {
+    const planFile = { source: noInodeSource, temp: noInodeStage, sourceSignature: signature(fs.lstatSync(noInodeSource)) };
+    await stageIntakeFile(planFile, () => {});
+    assert.equal(bytes(noInodeStage), bytes(noInodeSource));
+    assert.equal(planFile.tempExactIdentity, null, "a newly created hard link can stage without proving a reusable identity");
+    await assert.rejects(stageIntakeFile({ source: noInodeSource, temp: noInodeStage, sourceSignature: planFile.sourceSignature }, () => {}),
+      /暂存文件身份已改变/, "an existing path without exact identity must not be adopted");
+  } finally { fs.lstatSync = nativeLstat; }
 
   // A volume holds its own lane while another volume, a discard and a rename can run.
   let release;
@@ -404,7 +562,7 @@ try {
     await assert.rejects(service.prepare({ action: "replace", path: sameCode, code: "ABC-921", oldId: 30 }), /执行队列/);
     await assert.rejects(service.prepare({ action: "mark", code: "ABC-921", oldId: 30,
       oldSignature: signature(fs.statSync(firstOld)), tags: { c: true } }), /执行队列/);
-    assert.throws(() => service.cancel(firstJob.id), /不能取消/);
+    assert.equal(service.detail(firstJob.id).canCancel, true);
     assert.throws(() => service.run(conflictingDiscard.id), /执行队列/);
     assert.equal(service.cancel(conflictingDiscard.id).cancelled, true);
     const extra = source("ABC-923.mp4");
@@ -556,6 +714,7 @@ try {
   try {
     priorService.run(inFlight.id);
     while (!release) await delay(5);
+    assert.equal(service.detail(inFlight.id).active, true, "the claim of another live service must remain active");
     assert.equal(priorService.run(afterRestart.id).state, "queued");
     priorService.beginStop();
     release();
@@ -569,6 +728,27 @@ try {
     assert.equal((await settle(afterRestart)).state, "completed");
   } finally { await resumedService.close(); resumedDb.close(); }
 
+  // A stale claim must not become active again when its PID belongs to a newer process.
+  const reusedPidSource = source("OWN-001.mp4");
+  const reusedPidJob = await service.prepare({ action: "discard", path: reusedPidSource });
+  const setClaim = db.prepare("UPDATE media_intake_jobs SET state='working',owner=?,updated_at=? WHERE id=?");
+  const currentStamp = new Date().toISOString();
+  setClaim.run(`${process.pid}:live-legacy-owner`, currentStamp, reusedPidJob.id);
+  assert.equal(service.detail(reusedPidJob.id).active, true);
+  for (const [claim, updatedAt] of [
+    [`${process.pid}:legacy-owner`, "2000-01-01T00:00:00.000Z"],
+    [`${process.pid}:different-generation:1`, currentStamp]
+  ]) {
+    setClaim.run(claim, updatedAt, reusedPidJob.id);
+    const listed = service.list().find(({ id }) => id === reusedPidJob.id);
+    assert.equal(listed.state, "interrupted");
+    assert.equal(listed.active, false);
+    assert.equal(service.detail(reusedPidJob.id).canRemove, true);
+    assert.equal(bytes(reusedPidSource), "fixture incoming 1080p");
+  }
+  assert.equal((await service.cancel(reusedPidJob.id)).cancelled, true);
+  assert.equal(bytes(reusedPidSource), "fixture incoming 1080p");
+
   // Abandoning a failed job removes only its own staged files.
   const failedOld = oldVideo(32, "ABC-924", "-LTX", "fixture library old 1080p");
   const failedSource = source("ABC-924.mp4");
@@ -578,10 +758,41 @@ try {
   assert.equal((await settle(failedJob)).state, "blocked");
   db.exec("DROP TRIGGER fixture_refusal");
   assert(fs.readdirSync(path.dirname(failedOld)).some((name) => name.startsWith(".fh-")));
+  const readStage = (job) => JSON.parse(db.prepare("SELECT plan_json FROM media_intake_jobs WHERE id=?").get(job.id).plan_json).files[0];
+  const failedStage = readStage(failedJob);
+  const savedStage = path.join(root, "saved-owned-stage.part");
+  const exactStage = fs.statSync(failedStage.temp, { bigint: true });
+  assert.deepEqual(failedStage.tempExactIdentity, [String(exactStage.dev), String(exactStage.ino)]);
+  fs.renameSync(failedStage.temp, savedStage);
+  write(failedStage.temp, "different file at the staged path");
+  assert.throws(() => service.cancel(failedJob.id), /暂存文件归属无法确认.*已保留文件/);
+  assert.equal(service.detail(failedJob.id).state, "blocked");
+  assert.equal(bytes(failedStage.temp), "different file at the staged path");
+  assert.equal(bytes(savedStage), bytes(failedSource));
+  assert.equal(bytes(failedOld), "fixture library old 1080p");
+  fs.renameSync(failedStage.temp, path.join(root, "saved-replacement-stage.part"));
+  fs.renameSync(savedStage, failedStage.temp);
   assert.equal(service.cancel(failedJob.id).cancelled, true);
   assert(!fs.readdirSync(path.dirname(failedOld)).some((name) => name.startsWith(".fh-")));
   assert.equal(bytes(failedOld), "fixture library old 1080p");
   assert.equal(fs.statSync(failedSource).nlink, 1);
+
+  const collisionOld = oldVideo(4527, "ABC-820", "-LTX", "fixture old before stage collision");
+  const collisionSource = source("ABC-820.mp4");
+  const collisionJob = await service.prepare({ action: "replace", path: collisionSource, oldId: 4527 });
+  const collisionStage = write(readStage(collisionJob).temp, "unrelated stage collision");
+  service.run(collisionJob.id);
+  assert.equal((await settle(collisionJob)).state, "blocked");
+  assert.equal(readStage(collisionJob).tempIdentity, undefined);
+  assert.throws(() => service.cancel(collisionJob.id), /暂存文件归属无法确认.*已保留文件/);
+  assert.equal(bytes(collisionStage), "unrelated stage collision");
+  assert.equal(bytes(collisionOld), "fixture old before stage collision");
+  const clearedCollision = path.join(root, "saved-collision.part");
+  fs.renameSync(collisionStage, clearedCollision);
+  service.run(collisionJob.id);
+  assert.equal((await settle(collisionJob)).state, "completed");
+  assert.equal(bytes(collisionOld), "fixture incoming 1080p");
+  assert.equal(bytes(clearedCollision), "unrelated stage collision");
 
   const pending = source("ABC-912.mp4");
   source("ABC-912.mp4.115chrome_123.cfg", "partial");
@@ -622,6 +833,11 @@ try {
   const packageComparison = await service.compare({ path: packaged, packageFolder: packageDir });
   const packageInput = { action: "replace", path: packaged, packageFolder: packageDir,
     packageFingerprint: packageComparison.package.fingerprint, oldId: 46 };
+  const addPackageRecord = db.prepare("INSERT INTO local_works(work_id, local_path) VALUES (?, ?)");
+  const foreignPackagePath = path.join(packageDir, "已有目录").replaceAll("\\", "/");
+  const { lastInsertRowid: conflictingPackage } = addPackageRecord.run(46, foreignPackagePath);
+  await assert.rejects(service.prepare(packageInput), /目录包含已入库文件/);
+  db.prepare("DELETE FROM local_works WHERE id = ?").run(conflictingPackage);
   const packagePlan = await service.prepare(packageInput);
   assert.equal(packagePlan.items.length, 3);
   assert.equal(packagePlan.package.subtitles.length, 1);
@@ -694,10 +910,8 @@ try {
   assert.deepEqual(partCompare.package.videos.map((item) => item.path), [firstPart, secondPart]);
   await service.metadata({ path: firstPart, code: "ABC-941" });
   const multipart = await service.prepare({ action: "new", path: firstPart, packageFolder: partDir, packageFingerprint: partCompare.package.fingerprint });
-  assert.match(multipart.items[0].target, /-CD1-LTX\.mp4$/);
-  assert.match(multipart.items[1].target, /-CD2-LTX-4K\.mp4$/);
-  assert.match(multipart.items[2].target, /-CD2-LTX-4K\.chs\.ass$/);
-  assert.match(multipart.items[3].target, /-CD1-LTX\.简体中文\.srt$/);
+  assert.deepEqual(multipart.items.slice(0, 4).map(({ target }) => path.basename(target)),
+    ["ABC-941-1.mp4", "ABC-941-2.mp4", "ABC-941-2.chs.ass", "ABC-941-1.简体中文.srt"]);
   service.run(multipart.id);
   assert.equal((await settle(multipart)).state, "completed");
   assert(!fs.existsSync(partDir));
@@ -792,8 +1006,8 @@ try {
   const replacementPartComparison = await service.compare({ path: replacementPartOne, packageFolder: replacementPartDir });
   const replacementInput = { action: "replace", path: replacementPartOne, oldId: 80,
     packageFolder: replacementPartDir, packageFingerprint: replacementPartComparison.package.fingerprint };
-  const occupiedTarget = write(path.join(path.dirname(selectedPart), "ABC-950 Fixture-CD2-LTX.mp4"), "fixture occupied target");
-  await assert.rejects(service.prepare(replacementInput), /目标文件已存在/);
+  const occupiedTarget = write(path.join(path.dirname(selectedPart), "ABC-950-2.mp4"), "fixture occupied target");
+  await assert.rejects(service.prepare(replacementInput), /目标目录有重名/);
   assert.equal(bytes(occupiedTarget), "fixture occupied target");
   fs.unlinkSync(occupiedTarget);
   const replacementParts = await service.prepare(replacementInput);
@@ -872,8 +1086,8 @@ try {
   const indexedSecond = write(path.join(path.dirname(indexedFirst), "ABC-951 Fixture-CD2-LTX.mp4"), "second original");
   db.prepare(`INSERT INTO local_files(id,work_id,local_work_id,file_id,file_type,file_path,name,size,sort_order)
     VALUES(111,110,110,'video-111','video',?,?,?,1)`).run(indexedSecond, path.basename(indexedSecond), fs.statSync(indexedSecond).size);
-  const indexedReplacement = source("ABC-951/ABC-951-1.mp4", "first replacement");
-  source("ABC-951/ABC-951-2.mp4", "second replacement");
+  const indexedReplacement = source(`ABC-951/${path.basename(indexedFirst)}`, "first replacement");
+  source(`ABC-951/${path.basename(indexedSecond)}`, "second replacement");
   const indexedComparison = await service.compare({ path: indexedReplacement, packageFolder: path.dirname(indexedReplacement) });
   const indexedPlan = await service.prepare({ action: "replace", path: indexedReplacement, oldId: 110,
     packageFolder: indexedComparison.package.folder, packageFingerprint: indexedComparison.package.fingerprint,
@@ -887,6 +1101,57 @@ try {
   service.run(indexedPlan.id);
   assert.equal((await settle(indexedPlan)).state, "completed");
   assert.deepEqual([bytes(indexedFirst), bytes(indexedSecond)], ["first replacement", "second replacement"]);
+
+  const originalVr = oldVideo(171, "IPVR-179", "", "original first segment");
+  const vrFirst = path.join(path.dirname(originalVr), "ipvr-179-1.mp4");
+  fs.renameSync(originalVr, vrFirst);
+  db.prepare("UPDATE local_files SET file_path=?,name=? WHERE id=171").run(vrFirst, path.basename(vrFirst));
+  const vrSecond = write(path.join(path.dirname(vrFirst), "ipvr-179-2.mp4"), "original second segment");
+  db.prepare(`INSERT INTO local_files(id,work_id,local_work_id,file_id,file_type,file_path,name,size,sort_order)
+    VALUES(172,171,171,'video-172','video',?,?,?,1)`).run(vrSecond, path.basename(vrSecond), fs.statSync(vrSecond).size);
+  const sourceVrOne = source("IPVR-179/site.test@IPVR-179-1_restored_wm.mp4", "new first segment");
+  const sourceVrTwo = source("IPVR-179/site.test@IPVR-179-2_restored_wm.mp4", "new second segment");
+  const groupedVr = await service.scan({ path: path.dirname(sourceVrOne) });
+  assert.equal(groupedVr.items.length, 1);
+  assert.deepEqual(groupedVr.items[0].package.videos.map(({ path }) => path), [sourceVrOne, sourceVrTwo]);
+  const vrComparison = await service.compare({ path: sourceVrOne });
+  assert.deepEqual(vrComparison.files.map(({ partIds }) => partIds), [[171, 172], [171, 172]]);
+  const oldVrParts = vrComparison.files.map(({ id, signature }) => ({ id, signature }));
+  const lonePart = source("IPVR-179-1_restored_wm.mp4");
+  await assert.rejects(service.prepare({ action: "replace", path: lonePart, oldId: 171, oldParts: oldVrParts }), /分段不完整对应/);
+  const groupedReplace = await service.prepare({ action: "replace", path: sourceVrOne, oldId: 172, oldParts: oldVrParts,
+    packageFolder: vrComparison.package.folder, packageFingerprint: vrComparison.package.fingerprint, tags: { ltx: true } });
+  assert.deepEqual(groupedReplace.oldPaths, [vrFirst, vrSecond]);
+  assert.deepEqual(groupedReplace.items.map(({ source }) => source), [sourceVrOne, sourceVrTwo]);
+  db.exec("CREATE TRIGGER fixture_vr_refusal BEFORE DELETE ON local_files WHEN old.id=172 BEGIN SELECT RAISE(ABORT,'fixture second segment commit failure'); END");
+  service.run(groupedReplace.id);
+  assert.equal((await settle(groupedReplace)).state, "blocked");
+  assert.deepEqual([bytes(vrFirst), bytes(vrSecond)], ["original first segment", "original second segment"]);
+  assert.ok([sourceVrOne, sourceVrTwo].every(fs.existsSync));
+  db.exec("DROP TRIGGER fixture_vr_refusal");
+  service.run(groupedReplace.id);
+  assert.equal((await settle(groupedReplace)).state, "completed");
+  assert.deepEqual(groupedReplace.items.map(({ target }) => bytes(target)), ["new first segment", "new second segment"]);
+  assert(!fs.existsSync(vrFirst) && !fs.existsSync(vrSecond));
+
+  const plainVr = [1, 2, 3].map(part => source(`IPVR-399/4k2.me@ipvr00399_${part}_8k.mp4`, `regular segment ${part}`));
+  source("IPVR-399/三 上 悠 亚 想 要 跟 你 决 胜 负.mp4", "fixture classified promo");
+  const plainScan = await service.scan({ path: path.dirname(plainVr[0]) });
+  assert.equal(plainScan.items.length, 1);
+  assert.deepEqual(plainScan.items[0].package.videos.map(({ path }) => path), plainVr);
+  assert.equal(plainScan.items[0].package.ads.length, 1);
+  await service.metadata({ path: plainVr[0], code: "IPVR-399" });
+  const plainJob = await service.prepare({ action: "new", path: plainVr[0], tags: { ltx: false },
+    packageFolder: plainScan.items[0].package.folder, packageFingerprint: plainScan.items[0].package.fingerprint });
+  assert.deepEqual(plainJob.items.filter(({ source }) => source).map(({ target }) => path.basename(target)),
+    plainVr.map((file) => path.basename(file)));
+  service.run(plainJob.id);
+  assert.equal((await settle(plainJob)).state, "completed");
+
+  const unnumberedVersions = ["first", "second"].map(label => source(`ABC-958/ABC-958 ${label}.mp4`));
+  const sameCodeScan = await service.scan({ path: path.dirname(unnumberedVersions[0]) });
+  assert.equal(sameCodeScan.items.length, 1);
+  assert.deepEqual(sameCodeScan.items[0].package.videos.map(({ path }) => path), unnumberedVersions);
 
   const ambiguous = source("ABC-942/ABC-942.mp4");
   const unnumbered = source("ABC-942/活动直播.mp4");
@@ -932,6 +1197,66 @@ try {
 
   const staticFiles = createStaticFileServer({ publicDir: path.resolve("public"),
     mimeTypes: { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" }, normalizeExt: path.extname, notFound });
+  let retainedCancelReceipt;
+  {
+    const originalShare = "\\\\fixture\\intake";
+    let share = originalShare;
+    const network = createMediaIntakeService({ ...serviceOptions, targetShare: () => share, targetCapacity: () => 100n });
+    async function blockedNew(code, stagedContents) {
+      const input = source(`${code}.mp4`);
+      await network.metadata({ path: input });
+      const job = await network.prepare({ action: "new", path: input });
+      const plan = JSON.parse(db.prepare("SELECT plan_json FROM media_intake_jobs WHERE id=?").get(job.id).plan_json);
+      const video = plan.files[0];
+      write(video.temp, stagedContents ?? bytes(input));
+      const dir = fs.lstatSync(plan.folder, { bigint: true });
+      const person = fs.lstatSync(plan.actor.folder, { bigint: true });
+      const staged = fs.lstatSync(video.temp, { bigint: true });
+      const oldDevice = Number(dir.dev) + 1;
+      plan.folderIdentity = [oldDevice, Number(dir.ino)];
+      plan.actorIdentity = [oldDevice, Number(person.ino)];
+      plan.folderExactIdentity = [String(oldDevice), String(dir.ino)];
+      plan.actorExactIdentity = [String(oldDevice), String(person.ino)];
+      plan.disk = { key: `smb:${originalShare}`, label: library };
+      video.tempIdentity = [oldDevice, Number(staged.ino)];
+      video.tempExactIdentity = [String(oldDevice), String(staged.ino)];
+      db.prepare("UPDATE media_intake_jobs SET state='blocked',plan_json=?,error='目标作品目录已改变' WHERE id=?")
+        .run(JSON.stringify(plan), job.id);
+      return { job, input, video, plan };
+    }
+    try {
+      const resumable = await blockedNew("ABC-861");
+      share = "\\\\fixture\\remapped";
+      assert.throws(() => network.run(resumable.job.id), /目标网络共享已改变/);
+      share = originalShare;
+      const stageInode = fs.lstatSync(resumable.video.temp, { bigint: true }).ino;
+      network.run(resumable.job.id);
+      const resumed = await settle(resumable.job, network);
+      assert.equal(resumed.state, "completed", resumed.error);
+      assert.equal(fs.lstatSync(resumable.job.target, { bigint: true }).ino, stageInode);
+      assert.equal(bytes(resumable.job.target), "fixture incoming 1080p");
+      assert(!fs.existsSync(resumable.video.temp));
+
+      const damaged = await blockedNew("ABC-862", "fixture incoming 2160p");
+      network.run(damaged.job.id);
+      assert.match((await settle(damaged.job, network)).error, /暂存文件未通过内容校验/);
+      assert.equal(bytes(damaged.input), "fixture incoming 1080p");
+      assert.equal(bytes(damaged.video.temp), "fixture incoming 2160p");
+      write(damaged.job.target, "unrelated published-path collision");
+      assert.throws(() => network.cancel(damaged.job.id), /目标已有文件/);
+      assert.equal(bytes(damaged.job.target), "unrelated published-path collision");
+      fs.renameSync(damaged.job.target, path.join(root, "saved-network-collision.mp4"));
+      const receipt = { id: damaged.job.id, cancelled: true, retainedFiles: [damaged.video.temp] };
+      assert.deepEqual(network.cancel(damaged.job.id), receipt);
+      assert.throws(() => network.detail(damaged.job.id), /不存在/);
+      assert.deepEqual(service.detail(damaged.job.id, { cancelReceipt: true }), receipt);
+      assert.equal(service.list().some(({ id }) => id === damaged.job.id), false);
+      retainedCancelReceipt = receipt;
+      assert.equal(bytes(damaged.input), "fixture incoming 1080p");
+      assert.equal(bytes(damaged.video.temp), "fixture incoming 2160p");
+    } finally { await network.close(); }
+  }
+
   server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     if (await routeVideoMarkers(req, res, url, { intake: service, requireLocalAdmin: (_req, response) => {
@@ -1022,10 +1347,97 @@ try {
   }
   accessMode = "lan";
   assert.equal((await fetch(`${address}/api/fanhao/file-workflows/intake/config`)).status, 403);
+  const cancelledJobUrl = `${address}/api/fanhao/file-workflows/intake/jobs/${retainedCancelReceipt.id}`;
+  assert.equal((await fetch(`${cancelledJobUrl}?cancelReceipt=1`)).status, 403);
   accessMode = "local";
+  assert.equal((await fetch(cancelledJobUrl)).status, 404);
+  const recoveredCancel = await fetch(`${cancelledJobUrl}?cancelReceipt=1`);
+  assert.equal(recoveredCancel.status, 200);
+  assert.deepEqual(await recoveredCancel.json(), retainedCancelReceipt);
   const executablePath = process.env.FANHAO_CHROME_PATH || ["C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "/usr/bin/chromium"].find(fs.existsSync);
   assert(executablePath, "Chromium is required");
   browser = await chromium.launch({ headless: true, executablePath });
+  const looseParts = [1, 2, 3].map((part) => source(`Grp00608.A.part0${part}.mp4`, `fixture original part ${part}`));
+  const looseSidecar = source("Grp00608.A.part02.zh-CN.srt", fixtureChineseSubtitle);
+  const unrelatedVersion = source("Grp00608.A.mp4", "independent version");
+  const looseScan = await service.scan({ files: [looseParts[2], looseParts[0], looseParts[1]].map((file) => descriptor(file)) });
+  assert.equal(looseScan.items.length, 1);
+  assert.equal(looseScan.items[0].package.loose, true);
+  assert.equal(looseScan.items[0].package.folder, undefined);
+  assert.deepEqual(looseScan.items[0].package.videos.map(({ path }) => path), looseParts);
+  assert.deepEqual(looseScan.items[0].package.subtitles, [path.basename(looseSidecar)]);
+  await assert.rejects(service.prepare({ action: "discard", path: looseParts[0] }), /散放分段/);
+  await service.metadata({ path: looseParts[0], code: looseScan.items[0].code });
+  const extraPart = source("Grp00608.A.part04.mp4");
+  await assert.rejects(service.prepare({ action: "new", path: looseParts[0],
+    packageMediaFingerprint: looseScan.items[0].package.mediaFingerprint, supportsPackageConfirmation: true }), /分段或字幕已改变/);
+  fs.unlinkSync(extraPart);
+  const loosePage = await browser.newPage();
+  try {
+    await loosePage.goto(`${address}/fanhao/file-workflows/intake`);
+    await loosePage.getByText("把视频或文件夹拖到这里").waitFor();
+    const dropPart = () => loosePage.evaluate(({ name, size, modified }) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([new Uint8Array(size)], name, { lastModified: modified }));
+      document.getElementById("dropArea").dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    }, descriptor(looseParts[1]));
+    await dropPart();
+    await loosePage.getByText("3 段 · 按原名入库", { exact: true }).waitFor();
+    assert.equal(await loosePage.locator("#queue .queue-pick").count(), 1);
+    assert.equal(await loosePage.getByRole("button", { name: "+ 目录", exact: true }).count(), 0);
+    assert.equal(await loosePage.locator("#tagLtx").isChecked(), false);
+    const dialog = loosePage.getByRole("dialog");
+    async function submitLooseParts() {
+      await loosePage.getByRole("button", { name: "作为新番号入库", exact: true }).click();
+      for (const file of looseParts) await dialog.getByText(file, { exact: true }).waitFor();
+      await dialog.getByRole("button", { name: "确认提交", exact: true }).click();
+    }
+    for (const action of ["取消", "移除"]) {
+      const started = Promise.withResolvers(), release = Promise.withResolvers();
+      const nativeLink = fsp.link;
+      fsp.link = async (from, to) => {
+        if (from === looseParts[0] && path.basename(to).endsWith("-0.part")) {
+          started.resolve();
+          await release.promise;
+        }
+        return nativeLink(from, to);
+      };
+      try {
+        await submitLooseParts();
+        await Promise.race([started.promise, delay(5000, undefined, { ref: false }).then(() => { throw Error("Part staging did not start"); })]);
+        const job = service.list().find(({ code, active }) => code === "GRP-608" && active);
+        assert(job?.canCancel);
+        const task = loosePage.locator("#tasks .task").filter({ hasText: "GRP-608" });
+        const finished = loosePage.waitForResponse((response) => response.url().endsWith(`/jobs/${job.id}/cancel`));
+        await task.getByRole("button", { name: action, exact: true }).click();
+        for (let attempt = 0; attempt < 100 && !service.detail(job.id).cancelling; attempt++) await delay(20);
+        assert(service.detail(job.id).cancelling);
+        release.resolve();
+        assert.deepEqual(await (await finished).json(), { id: job.id, cancelled: true });
+        await task.waitFor({ state: "hidden" });
+        assert(looseParts.every(fs.existsSync));
+        assert(!fs.existsSync(path.dirname(job.target)));
+        if (action === "取消") await loosePage.getByText("3 段 · 按原名入库", { exact: true }).waitFor();
+        else {
+          assert.equal(await loosePage.locator("#queue .queue-pick").count(), 0);
+          await dropPart();
+          await loosePage.getByText("3 段 · 按原名入库", { exact: true }).waitFor();
+        }
+      } finally { release.resolve(); fsp.link = nativeLink; }
+    }
+    await submitLooseParts();
+    await loosePage.locator("#notice").filter({ hasText: /新番号入库完成.*GRP-608/ }).waitFor();
+    const actualFolder = path.join(actor, "GRP-608 New Work");
+    assert.deepEqual(fs.readdirSync(actualFolder).filter((name) => name.endsWith(".mp4")).sort(), looseParts.map((file) => path.basename(file)));
+    assert.deepEqual(looseParts.map((file) => bytes(path.join(actualFolder, path.basename(file)))),
+      [1, 2, 3].map((part) => `fixture original part ${part}`));
+    assert.equal(bytes(path.join(actualFolder, path.basename(looseSidecar))), fixtureChineseSubtitle);
+    assert(looseParts.every((file) => !fs.existsSync(file)) && !fs.existsSync(looseSidecar));
+    await assert.rejects(service.compare({ path: looseParts[1], code: "GRP-608" }), /已核实迁移目标.*Grp00608\.A\.part02\.mp4/);
+    assert.equal(bytes(unrelatedVersion), "independent version");
+  } finally { await loosePage.close(); }
+  console.log("media intake: active cancel/remove preserve sources, then group intake archives all 3 original-name files");
+
   const batchPage = await browser.newPage();
   const batchFiles = Array.from({ length: 24 }, (_, index) => source(`ABC-${870 + index}.mp4`));
   const batchVideo = source(`${batchCode}-LTX/${batchCode}-LTX.mp4`);
@@ -1203,7 +1615,7 @@ try {
   assert.equal(typeof checked.subtitleCodeConfirmation, "string");
   const wrongSrt = { name: "ABC-999-zh-CN.srt", contentBase64: Buffer.from(fixtureChineseSubtitle).toString("base64") };
   await assert.rejects(service["subtitle-import"]({ path: wrongNumberVideo, code: correctedCode,
-    subtitleCodeConfirmation: checked.subtitleCodeConfirmation, ...wrongSrt }), /字幕文件名中的番号、分段或版本/);
+    subtitleCodeConfirmation: checked.subtitleCodeConfirmation, ...wrongSrt }), /字幕文件名中的番号与所选视频不一致/);
   const standaloneManual = source("manual-standalone-fixture.mp4");
   const standaloneInput = { path: standaloneManual, code: correctedCode, subtitleMode: true };
   await assert.rejects(service["subtitle-import"]({ ...standaloneInput,
@@ -1235,9 +1647,10 @@ try {
   await desk.getByRole("button", { name: `从待核对移除 ${path.basename(unmarkedVideo)}`, exact: true }).click();
 
   const desk4k = oldVideo(42, "ABC-933", "-4K", "fixture library 2160p");
-  const incoming1080p = source("ABC-933-LTX.mp4");
+  const incoming1080p = source("ABC-933.mp4");
   await desk.locator("#filePicker").setInputFiles(incoming1080p);
   await desk.getByText("馆藏是 4K 或更高分辨率，推荐两份都保留。", { exact: true }).waitFor();
+  assert(await desk.locator("#tagLtx").isChecked());
   assert.equal(await desk.locator("#keep.primary").count(), 1);
   await desk.getByRole("button", { name: "替换所选馆藏" }).click();
   const confirm4k = desk.getByRole("dialog");
@@ -1324,7 +1737,7 @@ try {
   await desk.locator("#compareTable").getByRole("button", { name: "字幕", exact: true }).click();
   const subtitleDialog = desk.locator("#sourceSubtitles");
   await subtitleDialog.getByRole("button", { name: "一键下载字幕" }).click();
-  await subtitleDialog.getByRole("button", { name: "查看中文字幕" }).click();
+  await subtitleDialog.getByRole("button", { name: "查看字幕" }).click();
   await subtitleDialog.getByRole("button", { name: "下载并匹配" }).click();
   const pendingSubtitle = path.join(incoming, "ABC-935.zh-CN.srt");
   await desk.locator("#compareTable").getByText("ABC-935.zh-CN.srt", { exact: true }).waitFor({ state: "attached" });
@@ -1341,6 +1754,7 @@ try {
   await desk.locator("#sourceSubtitlePicker").setInputFiles(backupPath);
   await subtitleDialog.waitFor({ state: "hidden" });
   assert.equal(bytes(pendingSubtitle), fixtureChineseSubtitle);
+  await desk.locator("#tagLtx").check();
   await desk.getByRole("button", { name: "作为新番号入库" }).click();
   await desk.getByRole("dialog").getByText(/ABC-935 New Work.*-LTX\.mp4$/).waitFor();
   assert(fs.existsSync(autoImport));
@@ -1353,8 +1767,6 @@ try {
   assert.equal(path.basename(indexedSubtitle.file_path), "ABC-935 New Work-LTX.zh-CN.srt");
   assert.equal(bytes(indexedSubtitle.file_path), fixtureChineseSubtitle);
 
-  const otherVersion = source(restoredName, "different byte size");
-  assert.equal((await service["subtitle-download-direct"]({ path: otherVersion, code: "ABC-943", automatic: true })).reason, "different-version");
   const directIncoming = source(restoredName);
   const directSidecar = path.join(incoming, "ABC-943_restored.zh-CN.srt");
   await desk.locator("#filePicker").setInputFiles(directIncoming);
@@ -1363,6 +1775,7 @@ try {
   assert.deepEqual(subtitleRequests, [directSubtitle, directSubtitle]);
   assert.equal(bytes(directSidecar), fixtureChineseSubtitle);
   assert(await desk.locator(".compare-head").getByRole("button", { name: "丢弃源视频" }).isVisible());
+  await desk.locator("#tagLtx").check();
   await desk.getByRole("button", { name: "作为新番号入库" }).click();
   await desk.getByRole("dialog").getByText(/ABC-943 New Work-LTX\.mp4$/).waitFor();
   await desk.getByRole("button", { name: "确认提交" }).click();
@@ -1379,13 +1792,21 @@ try {
     body: JSON.stringify({ path: wrongIncoming, code: "ABC-944", url: directSubtitle })
   });
   assert.equal(wrongSubtitle.status, 422);
-  assert.match((await wrongSubtitle.json()).error, /番号、分段或版本/);
+  assert.match((await wrongSubtitle.json()).error, /字幕文件名中的番号与所选视频不一致/);
   assert.deepEqual(subtitleRequests, [directSubtitle, directSubtitle, mismatchedSubtitle]);
   assert(!fs.existsSync(path.join(incoming, "ABC-944.zh-CN.srt")));
+  const otherVersion = source("ABC-943-other.mp4", "different byte size");
+  const otherSubtitle = await service["subtitle-download-direct"]({ path: otherVersion, code: "ABC-943", automatic: true });
+  assert.equal(bytes(otherSubtitle.path), fixtureChineseSubtitle);
 
   const libraryVideo = directIndexed.file_path.replace(/\.zh-CN\.srt$/, ".mp4");
+  const searchesBeforeLibraryDrop = intakeSearches;
   const foundLibrary = await service.scan({ files: [descriptor(libraryVideo)], subtitleMode: true });
   assert.deepEqual(foundLibrary.items.map((item) => [item.path, item.library]), [[libraryVideo, true]]);
+  assert.equal(intakeSearches, searchesBeforeLibraryDrop, "a verified library match must skip the disk search");
+  const mixedDrop = await service.scan({ files: [descriptor(libraryVideo), descriptor(otherVersion)], subtitleMode: true });
+  assert.deepEqual(mixedDrop.items.map(({ path }) => path), [libraryVideo, otherVersion]);
+  assert.equal(intakeSearches, searchesBeforeLibraryDrop + 1, "an unindexed file must still be found by the disk search");
   assert.deepEqual((await service.scan({ files: [descriptor(libraryVideo)] })).items, []);
   const libraryInput = { path: libraryVideo, code: "ABC-943", subtitleMode: true };
   const before = await service["subtitle-source"](libraryInput);
@@ -1422,6 +1843,10 @@ try {
   const localSubtitle = await service["subtitle-import"]({ ...newSelection, name: "ZXQ-901.zh-CN.srt",
     contentBase64: Buffer.from(fixtureChineseSubtitle).toString("base64") });
   assert.equal(bytes(localSubtitle.path), fixtureChineseSubtitle);
+  const importedAss = await service["subtitle-import"]({ ...newSelection, name: "ZXQ-901-2.en.ass",
+    contentBase64: Buffer.from(fixtureAss).toString("base64") });
+  assert.equal(importedAss.name, "[A].ZXQ-901 新版-LTX.en.ass");
+  assert.equal(bytes(importedAss.path), fixtureAss);
   assert.deepEqual(db.prepare("SELECT file_path FROM local_files WHERE local_work_id=?").all(staleWorkId).map(({ file_path }) => file_path), [staleVideo]);
   const secondVideo = write(path.join(path.dirname(staleVideo), "ZXQ-901 另一版-LTX.mp4"), "another fixture video");
   assert.match((await service.scan(staleSelection)).items[0].error, /请拖入要处理的视频/);
@@ -1451,7 +1876,7 @@ try {
   const copyInput = { path: copyVideo, code: "ZXQ-902", name: path.basename(copySidecar),
     sourceSignature: copyView.source.signature, oldId: copyView.files[0].id, oldSignature: copyView.files[0].signature };
   await assert.rejects(service["subtitle-copy"]({ ...copyInput, oldSignature: [] }), /视频已改变/);
-  await assert.rejects(service["subtitle-copy"]({ ...copyInput, name: "../" + copyInput.name }), /唯一的源 SRT/);
+  await assert.rejects(service["subtitle-copy"]({ ...copyInput, name: "../" + copyInput.name }), /唯一的源字幕/);
   assert(!fs.existsSync(targetSidecar));
   await desk.locator("#filePicker").setInputFiles(copyVideo);
   await desk.locator("#queue").getByText(path.basename(copyVideo), { exact: true }).click();
@@ -1501,6 +1926,40 @@ try {
     { ...catalogWork, id: "vr-tag", title: "ABC-943 Tag", traits: { ...catalogWork.traits, tags: ["VR"] } }
   ];
   const catalogQueries = [];
+  const peopleCountReads = [];
+  const projectedPeopleQuery = "ＰＲＪ＿１２３", legacyPeopleQuery = "PRJ-123", stalePeopleQuery = "Stale People Fixture";
+  const projectedWorks = Array.from({ length: 10000 }, (_, index) => ({
+    ...catalogWork, id: "projected-" + index, title: index === 1 ? "No scoped term" : "PRJ-123 Fixture " + index,
+    personId: index % 2 ? "another-person" : "fixture-person", videoCount: index === 2 ? 0 : 1
+  }));
+  let stalePeopleGate;
+  async function fulfillPeopleCounts(route, params, works) {
+    const offset = Number(params.get("offset")), limit = Number(params.get("limit"));
+    const query = params.get("q"), personQuery = params.get("personQuery");
+    const legacy = query === legacyPeopleQuery;
+    const end = offset + (legacy ? Math.min(1000, limit) : limit);
+    const page = works.slice(offset, end);
+    const matchesPerson = createPersonWorkMatcher(personQuery);
+    const payload = legacy ? { works: page, total: works.length } : {
+      rows: page.filter((work) => work.videoCount > 0).map((work) => [work.id, matchesPerson(work) ? work.personId : "",
+        (work.traits?.flags?.embeddedChinese ? peopleCountEmbeddedChinese : 0)
+        | (work.traits?.flags?.hasChineseSidecar ? peopleCountChineseSidecar : 0)
+        | (isVrWork(work) ? peopleCountVr : 0)]),
+      nextOffset: end < works.length ? end : null
+    };
+    const body = JSON.stringify(payload);
+    peopleCountReads.push({ query, personQuery, limit, offset, projection: params.get("projection"), bytes: Buffer.byteLength(body) });
+    if (query === stalePeopleQuery && stalePeopleGate) {
+      const { arrived, release, done } = stalePeopleGate;
+      arrived.resolve();
+      await release.promise;
+      try { await route.fulfill({ body, contentType: "application/json" }); }
+      catch { /* The later search aborts this projected count request. */ }
+      finally { done.resolve(); }
+      return;
+    }
+    await route.fulfill({ body, contentType: "application/json" });
+  }
   const discardCard = { ...catalogWork, id: discardWorkId, title: "ABC-987 Fixture" };
   const sequenceWorks = [
     ...Array.from({ length: 18 }, (_, index) => ({ ...catalogWork, id: `sequence-${index}`, title: `Sequence ${index}`, videoCount: 1 })),
@@ -1529,19 +1988,25 @@ try {
   });
   let workListQuery;
   await subtitleWindowContext.route("**/api/works?*", (route) => {
-    workListQuery = new URL(route.request().url()).searchParams;
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("projection") === "people-counts") return fulfillPeopleCounts(route, params, [catalogWork]);
+    workListQuery = params;
     return route.fulfill({ json: { works: [catalogWork], total: 1 } });
   });
   await subtitleWindowContext.route("**/api/fanhao/search?*", async (route) => {
     const query = new URL(route.request().url()).searchParams;
-    if (query.get("q") === "ZXQ-901") return route.fulfill({ json: { works: [staleCard], total: 1 } });
-    if (Number(query.get("limit")) < 1000) catalogQueries.push(Object.fromEntries(query));
     const offset = Number(query.get("offset")), limit = Number(query.get("limit"));
-    const sequence = query.get("q") === "Sequence";
-    if (sequence && offset === 18 && limit < 1000 && ++sequencePageAttempts === 1) return route.fulfill({ status: 503 });
-    const matches = sequence ? sequenceWorks : query.get("q") === "Resume Fixture" ? resumeWorks : query.get("q")?.endsWith("ABC-987") ? [discardCard] : /ABC-943$/.test(query.get("q"))
+    const term = query.get("q"), sequence = term === "Sequence";
+    const matches = term === projectedPeopleQuery ? projectedWorks : term === legacyPeopleQuery ? projectedWorks.slice(0, 1002)
+      : term === stalePeopleQuery ? [catalogWork] : term === "ZXQ-901" ? [staleCard]
+      : sequence ? sequenceWorks : term === "Resume Fixture" ? resumeWorks : term?.endsWith("ABC-987") ? [discardCard] : /ABC-943$/.test(term)
       ? (query.get("filter").includes("localMarkedA") ? [catalogWork, ...vrWorks] : [catalogWork, ...completedWorks]) : [];
-    if (resumeGate && query.get("q") === "Resume Fixture" && limit === 109) {
+    if (query.get("projection") === "people-counts" || (term === legacyPeopleQuery && limit === 1000)) {
+      return fulfillPeopleCounts(route, query, matches);
+    }
+    if (term !== "ZXQ-901") catalogQueries.push(Object.fromEntries(query));
+    if (sequence && offset === 18 && ++sequencePageAttempts === 1) return route.fulfill({ status: 503 });
+    if (resumeGate && term === "Resume Fixture" && limit === 109) {
       const { release, done } = resumeGate;
       resumeGate = null;
       await release.promise;
@@ -1574,6 +2039,36 @@ try {
   } } }));
   await subtitleWindowContext.route("**/player.html?*", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Fixture preview</title>" }));
   await subtitleWindowContext.route("**/intake/subtitle-download-direct", (route) => route.fulfill({ json: { name: path.basename(restoredSubtitle.path) } }));
+  const importWindow = await openSubtitleWorkbench();
+  const scanStarted = Promise.withResolvers(), releaseScan = Promise.withResolvers();
+  try {
+    await importWindow.route("**/intake/subtitle-download-direct", (route) => route.fulfill({ json: { available: false, reason: "no-direct-link" } }));
+    await importWindow.route("**/intake/scan", async (route) => {
+      if (route.request().postDataJSON().files?.[0]?.name === path.basename(retainedVideo)) {
+        scanStarted.resolve();
+        await releaseScan.promise;
+      }
+      await route.continue();
+    });
+    const picker = importWindow.locator("#filePicker");
+    const title = importWindow.locator("#subtitlePane h2");
+    await picker.setInputFiles(libraryVideo);
+    await title.filter({ hasText: path.basename(libraryVideo) }).waitFor();
+    await picker.setInputFiles(firstOld);
+    await title.filter({ hasText: path.basename(firstOld) }).waitFor();
+    await picker.setInputFiles(libraryVideo);
+    await title.filter({ hasText: path.basename(libraryVideo) }).waitFor();
+    assert.equal(await importWindow.locator("#queueCount").textContent(), "2", "importing a queued video must select its existing row");
+    await picker.setInputFiles(retainedVideo);
+    await scanStarted.promise;
+    await importWindow.getByRole("button", { name: "关闭字幕浮窗", exact: true }).click();
+    releaseScan.resolve();
+    await importWindow.waitForFunction(() => document.querySelector("#queueCount").textContent === "3");
+    assert(await importWindow.locator("#reviewPane").isHidden(), "a pending import must respect an explicit drawer close");
+  } finally {
+    releaseScan.resolve();
+    await importWindow.close();
+  }
   const subtitleWindow = await openSubtitleWorkbench();
   try {
     await subtitleWindow.getByRole("heading", { name: "字幕工作台", exact: true }).waitFor();
@@ -1661,7 +2156,7 @@ try {
     await subtitleWindow.locator("#subtitlePane").getByText(path.basename(restoredSubtitle.path), { exact: true }).waitFor();
     assert.deepEqual(workbenchRequests, ["scan", "subtitle-source"].map((route) => `/api/fanhao/file-workflows/intake/${route}`));
     assert.equal(await subtitleWindow.locator("#queueCount").textContent(), "1");
-    assert(await subtitleWindow.getByRole("button", { name: "查找中文字幕" }).isVisible());
+    assert(await subtitleWindow.getByRole("button", { name: "查找字幕" }).isVisible());
     assert.equal(await card.getAttribute("aria-pressed"), "true");
     assert.equal(await drawer.evaluate((node) => getComputedStyle(node).position), "fixed");
     assert.equal((await subtitleWindow.locator("#librarySearch").boundingBox()).width, 390);
@@ -1675,11 +2170,11 @@ try {
     await subtitleWindow.getByRole("button", { name: "仅看未核查", exact: true }).click();
     await card.click();
     await subtitleWindow.locator("#libraryFileChoices button").filter({ hasText: path.basename(libraryVideo) }).click();
-    const readsBeforeReview = [catalogQueries.length, personReads];
+    const readsBeforeReview = [catalogQueries.length, personReads, peopleCountReads.length];
     await subtitleWindow.getByRole("button", { name: "标记已查无中字", exact: true }).click();
     assert(await card.isHidden(), "reviewed works leave the unreviewed filter immediately");
     assert(await person.isHidden(), "reviewing the final matching work hides the person");
-    assert.deepEqual([catalogQueries.length, personReads], readsBeforeReview, "marking a review must not re-query the catalog");
+    assert.deepEqual([catalogQueries.length, personReads, peopleCountReads.length], readsBeforeReview, "marking a review must not re-query the catalog");
 
     const checkWindow = await openSubtitleWorkbench();
     try {
@@ -1692,13 +2187,13 @@ try {
     } finally { await checkWindow.close(); }
     await card.waitFor({ state: "visible" });
     await person.waitFor({ state: "visible" });
-    const readsBeforeSave = [catalogQueries.length, personReads];
+    const readsBeforeSave = [catalogQueries.length, personReads, peopleCountReads.length];
     await subtitleWindow.getByRole("button", { name: "一键下载字幕", exact: true }).click();
     await subtitleWindow.locator("#sourceSubtitleStatus").filter({ hasText: "已保存到视频旁" }).waitFor();
     assert(await card.isHidden(), "the saved Chinese subtitle must immediately hide its card");
     assert(await person.isHidden(), "the last completed film must hide its person from the filtered list");
     assert(await drawer.isVisible(), "the drawer stays open for playback confirmation");
-    assert.deepEqual([catalogQueries.length, personReads], readsBeforeSave, "saving a subtitle must not restart the catalog or person feed");
+    assert.deepEqual([catalogQueries.length, personReads, peopleCountReads.length], readsBeforeSave, "saving a subtitle must not restart the catalog or person feed");
     assert.equal(bytes(restoredSubtitle.path), fixtureChineseSubtitle);
 
     await drawer.getByRole("button", { name: "关闭字幕浮窗", exact: true }).click();
@@ -1746,10 +2241,23 @@ try {
     await subtitleWindow.locator('[data-classification=""]').click();
     await queryInput.fill("Sequence");
     await queryInput.press("Enter");
+    const sequenceGrid = subtitleWindow.locator("#librarySearchResults");
+    await sequenceGrid.evaluate((grid) => {
+      const writes = [];
+      const observer = new MutationObserver((records) => {
+        writes.push(...records.map(({ target }) => target.dataset.workId));
+      });
+      observer.observe(grid, { subtree: true, attributes: true, attributeFilter: ["aria-pressed"] });
+      window.readSequenceSelectionWrites = () => {
+        observer.disconnect();
+        return writes;
+      };
+    });
     const anchor = subtitleWindow.locator('[data-work-id="sequence-17"]');
     await anchor.evaluate((card) => card.click());
     const next = drawer.getByRole("button", { name: "下一部作品", exact: true });
     await drawer.getByRole("button", { name: "播放确认", exact: true }).click();
+    assert.equal(await anchor.getAttribute("aria-pressed"), "true");
     assert.equal(sequencePageAttempts, 0, "the later catalog page must still be unloaded");
     await drawer.getByRole("button", { name: "标记无中字并继续", exact: true }).click();
     await drawer.getByText("下一部作品读取失败，请重试。", { exact: true }).waitFor();
@@ -1757,6 +2265,8 @@ try {
     assert(await drawer.locator("#subtitlePreview iframe").isVisible(), "a failed advance keeps the current preview");
     await next.click();
     await drawer.getByRole("heading", { name: "Sequence Multiple", exact: true }).waitFor();
+    assert.equal(await anchor.getAttribute("aria-pressed"), "false");
+    assert.equal(await sequenceGrid.locator('[data-work-id][aria-pressed="true"]').getAttribute("data-work-id"), "sequence-multiple");
     assert.equal(sequencePageAttempts, 2, "the failed page is retried without restarting the feed");
     assert.equal(await drawer.locator("#subtitlePreview iframe").count(), 0);
     assert.equal(await subtitleWindow.locator('[data-work-id="completed-0"]').count(), 0);
@@ -1764,6 +2274,10 @@ try {
     await drawer.getByRole("heading", { name: path.basename(retainedVideo), exact: true }).waitFor();
     await next.click();
     await drawer.getByText("已到当前筛选结果的最后一部。", { exact: true }).waitFor();
+    assert.equal(await sequenceGrid.locator('[data-work-id][aria-pressed="true"]').getAttribute("data-work-id"), "sequence-final");
+    assert.deepEqual(await subtitleWindow.evaluate(() => window.readSequenceSelectionWrites()),
+      ["sequence-17", "sequence-17", "sequence-multiple", "sequence-multiple", "sequence-final"],
+      "workbench selection should update only the previously and newly selected cards across append and retry");
     await drawer.getByRole("button", { name: "关闭字幕浮窗", exact: true }).click();
     assert(await subtitleWindow.locator('[data-work-id="sequence-final"]').evaluate((card) => card === document.activeElement));
 
@@ -1845,6 +2359,50 @@ try {
     ]);
     assert(opened.ok());
     assert.equal(openCalls.at(-1), newVideo);
+
+    const projectionWindow = await openSubtitleWorkbench();
+    try {
+      const search = projectionWindow.locator("#librarySearchForm input");
+      const submit = async (query) => { await search.fill(query); await search.press("Enter"); };
+      const counts = projectionWindow.locator("#libraryPeopleList .library-person-count");
+      const waitForCounts = (total, first, second) => projectionWindow.waitForFunction((expected) =>
+        [...document.querySelectorAll("#libraryPeopleList .library-person-count")].map((label) => label.textContent).join("|") === expected,
+      [total, first, second].join("|"));
+      const stale = stalePeopleGate = { arrived: Promise.withResolvers(), release: Promise.withResolvers(), done: Promise.withResolvers() };
+      const isStaleCountRead = (request) => {
+        const params = new URL(request.url()).searchParams;
+        return params.get("q") === stalePeopleQuery && params.get("projection") === "people-counts";
+      };
+      try {
+        await Promise.all([projectionWindow.waitForRequest(isStaleCountRead), submit(stalePeopleQuery)]);
+        await stale.arrived.promise;
+        const [canceled] = await Promise.all([
+          projectionWindow.waitForEvent("requestfailed", isStaleCountRead),
+          submit(projectedPeopleQuery)
+        ]);
+        assert.match(canceled.failure()?.errorText || "", /ERR_ABORTED/);
+        await waitForCounts("9,999", "4,999", "4,999");
+      } finally { stale.release.resolve(); }
+      await stale.done.promise;
+      assert.deepEqual(await counts.allTextContents(), ["9,999", "4,999", "4,999"], "obsolete projected counts must not replace the current sidebar");
+      const projected = peopleCountReads.filter(({ query }) => query === projectedPeopleQuery);
+      assert.deepEqual(projected.map(({ limit, offset, personQuery }) => [limit, offset, personQuery]),
+        [[4096, 0, projectedPeopleQuery], [4096, 4096, projectedPeopleQuery], [4096, 8192, projectedPeopleQuery]]);
+      const projectedBytes = projected.reduce((sum, entry) => sum + entry.bytes, 0);
+      const fullPages = Math.ceil(projectedWorks.length / 1000);
+      const fullBytes = Array.from({ length: fullPages }, (_, index) => Buffer.byteLength(JSON.stringify({
+        works: projectedWorks.slice(index * 1000, (index + 1) * 1000), total: projectedWorks.length
+      }))).reduce((sum, bytes) => sum + bytes, 0);
+      assert(projectedBytes < fullBytes / 5, "people counts must avoid delivering full work cards");
+      console.log("subtitle people counts: 10000 candidates, " + projected.length + " reads / " + projectedBytes + " bytes projected, "
+        + fullPages + " reads / " + fullBytes + " bytes full cards (uncompressed)");
+
+      await submit(legacyPeopleQuery);
+      await waitForCounts("1,001", "500", "500");
+      const legacy = peopleCountReads.filter(({ query }) => query === legacyPeopleQuery);
+      assert.deepEqual(legacy.map(({ limit, offset, projection }) => [limit, offset, projection]),
+        [[4096, 0, "people-counts"], [1000, 1000, null]], "legacy work pages must advance by the returned source rows without fetching them twice");
+    } finally { await projectionWindow.close(); }
   } finally {
     await subtitleWindow.close();
     await subtitleWindowContext.unrouteAll();
@@ -1876,6 +2434,7 @@ try {
   assert((await choices.locator("option").allTextContents()).includes(`Fixture Person · ${actor}`));
   assert((await choices.locator("option").allTextContents()).includes(`Other Fixture Person · ${unregisteredActor}`));
   await choices.selectOption({ label: `Fixture Person · ${alternateActor}` });
+  await desk.locator("#tagLtx").check();
   await desk.getByRole("button", { name: "作为新番号入库" }).click();
   const alternateTarget = path.join(alternateActor, "ABC-936 New Work", "ABC-936 New Work-LTX.mp4");
   await desk.getByRole("dialog").getByText(alternateTarget, { exact: true }).waitFor();
@@ -1896,7 +2455,7 @@ try {
     document.getElementById("dropArea").dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));
   }, descriptor(discard));
   await page.getByText("未找到同番号的馆藏视频。").waitFor();
-  assert(await page.locator("#tagLtx").isChecked());
+  assert(!(await page.locator("#tagLtx").isChecked()));
   await page.getByRole("button", { name: "丢弃源视频" }).click();
   await page.getByRole("dialog").waitFor();
   await page.getByRole("dialog").getByText(discardSidecar, { exact: true }).waitFor();
@@ -1996,6 +2555,37 @@ try {
 
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   if (shots) await page.screenshot({ path: path.join(shots, "narrow.png") });
+  {
+    const first = source("DUP-721.mp4");
+    const second = source("DUP-721 (1).mp4", "another version of this work");
+    const { actors: [choice] } = await service.metadata({ path: first, code: "DUP-721" });
+    const input = { action: "new", code: "DUP-721", actorFolder: choice.folder, actorName: choice.name };
+    const job = await service.prepare({ ...input, path: first });
+    const staging = Promise.withResolvers(), resume = Promise.withResolvers();
+    fsp.link = async (from, to) => {
+      if (from === first) {
+        staging.resolve();
+        await resume.promise;
+      }
+      return nativeLink(from, to);
+    };
+    try {
+      assert.equal(service.run(job.id).state, "working");
+      await Promise.race([staging.promise, delay(5000, undefined, { ref: false }).then(() => { throw new Error("Staging did not start"); })]);
+      assert(fs.existsSync(path.dirname(job.target)));
+      await assert.rejects(service.prepare({ ...input, path: second }),
+        { statusCode: 409, message: "DUP-721 已有任务在执行队列中，等它完成后再提交" });
+      assert(fs.existsSync(second));
+      resume.resolve();
+      assert.equal((await settle(job)).state, "completed");
+      const latest = await service.compare({ path: second, code: "DUP-721" });
+      assert(latest.files.some(({ path, available }) => path === job.target && available));
+    } finally {
+      resume.resolve();
+      fsp.link = nativeLink;
+    }
+  }
+
   console.log("media intake: cross-root lookup and migration, replacement, rollback/retry, 4K choices, metadata, discard, renames, per-volume queue and restart, local API and responsive UI verified");
 } finally {
   await browser?.close();

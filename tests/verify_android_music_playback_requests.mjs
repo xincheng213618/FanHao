@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { createMusicAudioSourceStore } from "../android-client/www/modules/music/music-audio-source.js";
-import { createMusicProgressSession } from "../android-client/www/modules/music/progress-session.js";
+import { createMusicProgressSession, createMusicPlayedReport } from "../android-client/www/modules/music/progress-session.js";
 import { captureMusicProgressOwner } from "../android-client/www/modules/music/progress-transport.js";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner, registerAccountSessionResolver,
   rememberAccountPayload, setAccountOwner } from "../android-client/www/js/account-owner.js";
@@ -42,10 +42,11 @@ function deferred() {
 function fixture() {
   const reads = [], blobs = [], plays = [], renders = [], remembered = [], preloads = [], fades = [], revoked = [];
   const sourceLoads = [], audioObjects = [], frames = [];
+  const saved = [], exits = [], reports = [], claims = [];
   setAccountOwner(BASE, "account:playback_fixture_a");
   setAccountOwner(OTHER_BASE, "account:playback_fixture_b");
-  const deps = { reads, blobs, plays, renders, remembered, preloads, fades, sourceLoads, audioObjects, frames,
-    createMusicProgressSession, captureMusicProgressOwner, createMusicTrackPreferences,
+  const deps = { reads, blobs, plays, renders, remembered, preloads, fades, sourceLoads, audioObjects, frames, saved, exits, reports, claims,
+    createMusicProgressSession, createMusicPlayedReport, captureMusicProgressOwner, createMusicTrackPreferences,
     accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner, rememberAccountPayload, setAccountOwner, BASE, CLOCK };
   const audioSourceStore = createMusicAudioSourceStore({
     fetchImpl(url, options) {
@@ -60,8 +61,8 @@ function fixture() {
   });
   deps.audioSourceStore = audioSourceStore;
   const setup = `
-    const {reads,blobs,plays,renders,remembered,preloads,fades,sourceLoads,audioObjects,frames,
-      createMusicProgressSession,captureMusicProgressOwner,createMusicTrackPreferences,audioSourceStore,
+    const {reads,blobs,plays,renders,remembered,preloads,fades,sourceLoads,audioObjects,frames,saved,exits,reports,claims,
+      createMusicProgressSession,createMusicPlayedReport,captureMusicProgressOwner,createMusicTrackPreferences,audioSourceStore,
       accountPayloadOwner,captureAccountOwner,isAccountOwnerCurrent,prepareAccountOwner,rememberAccountPayload,setAccountOwner,BASE,CLOCK}=deps;
     const old={id:"P",title:"prior",streamUrl:"/media/P",durationMs:200000};
     const neighbour={id:"Q",title:"neighbour",streamUrl:"/media/Q"};
@@ -69,12 +70,16 @@ function fixture() {
     const state={data:primaryData,current:old,queue:[old,neighbour],lyrics:{lines:[],raw:"prior"},
       loading:false,status:"",prevId:"",nextId:"",playbackSpeed:1.25,volume:0.8,fadeSeconds:0.25,
       fullscreen:false,fullPanel:"cover",playing:false,playReportedTrackId:"P",lyricFollowPaused:true};
-    let selectedUrl=BASE,moduleActive=true,audio=null,openTrackGeneration=0,pendingTrackSelection=0;
+    let selectedUrl=BASE,moduleActive=true,audio=null,audioPlayback=null,openTrackGeneration=0,pendingTrackSelection=0;
     let trackAudioPreparation=null,gaplessPreloadTrackId="",mountedSearchController=null;
     // The list lifecycle is covered through the full factory in the browser fixture.
-    const retireBatchList=()=>{},ownsBatchPlaybackQueue=()=>false,cancelCollectionSearch=()=>{};
+    const retireBatchList=()=>{},ownsBatchPlaybackQueue=()=>false,cancelCollectionSearch=()=>{},closeQueuePosition=()=>{},closeQueueSearch=()=>{};
     let playReportSession=7,currentPlaybackUrl=BASE,progressSession=createMusicProgressSession("P",BASE,CLOCK),
       progressClaimRequired=false,playedReport={prior:true},currentLyricIndex=3,gaplessHandoffPending=false;
+    let progressHidden=false,miniFullscreenSession=null,pendingSearchFocus=null;
+    const audioEventTargets=new WeakSet();
+    const progressWriter={save(record){if(record)saved.push(record);},flushKeepalive(record){if(record)exits.push(record);},reportPlayed(record){reports.push(record);},resume(){}};
+    const els={viewContent:{querySelector(){return null;}}};
     let audioLoadHook=null;
     const getActiveUrl=()=>selectedUrl;
     const trackPreferences=createMusicTrackPreferences({send(){throw new Error("Playback-request fixture never sends track preference writes");}});
@@ -88,11 +93,12 @@ function fixture() {
       reads.push(Object.assign(item,{url,path,options}));
       return item.promise.then(data=>trackPreferences.preparePayload(rememberAccountPayload(data,owner.accountScope),owner));
     };
-    class Audio {
-      constructor(){this.src="";this.paused=true;this.readyState=3;this.currentTime=0;this.duration=200;
+    class Audio extends EventTarget {
+      constructor(){super();this.src="";this.paused=true;this.readyState=3;this.currentTime=0;this.duration=200;
         this.volume=state.volume;this.playbackRate=1;audioObjects.push(this);}
       pause(){this.paused=true;}
       removeAttribute(name){if(name==="src")this.src="";}
+      get currentSrc(){return this.src;}
       load(){sourceLoads.push({audio:this,src:this.src});if(this.src)audioLoadHook?.(this);}
       play(){
         const item=deps.deferred();
@@ -103,20 +109,25 @@ function fixture() {
         this.paused=false;return item.promise;
       }
     }
-    const ensureAudio=()=>{audio ||= new Audio();};
+    const ensureAudio=()=>{audio ||= new Audio();installAudioEvents(audio);};
     const renderShell=()=>renders.push({current:state.current,loading:state.loading,status:state.status,
       pendingTrackSelection,playReportSession,currentPlaybackUrl});
     const cancelCrossfade=()=>{gaplessHandoffPending=false;};
     const cancelProgressClock=()=>{};
+    const refreshProgressClock=()=>claims.push(state.current?.id);
     const cancelAudioFade=()=>{};
     const fadeAudioVolume=(target,to,duration)=>{fades.push({target,to,duration});return Promise.resolve(true);};
     const rememberLastTrack=track=>remembered.push(track);
     const scheduleGaplessPreload=()=>preloads.push(state.current);
     const hasLyrics=()=>Boolean(state.lyrics?.lines?.length);
     const updateLyricHighlight=()=>{};
+    const updatePlaybackUi=()=>{},maybePromoteGaplessPreload=()=>{};
+    const sleepAfterCurrentTimerActive=()=>false,tryPromoteGaplessPreload=()=>false;
   `;
   deps.deferred = deferred;
-  let bodies = ["openTrack", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "loadAudioTrack", "playAudio", "installLifecycle"]
+  let bodies = ["openTrack", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "loadAudioTrack", "installAudioEvents", "playAudio",
+    "createAudioPlayback", "currentAudioPlayback", "attachedAudioPlayback", "seekCurrentAudio",
+    "reportPlayedOnce", "saveProgressSoon", "saveProgress", "currentProgressRecord", "seekToLyric", "installLifecycle"]
     .map(name => sourceFunction(currentSource, name)).join("\n");
   if (withoutSelectionGuards) {
     // A deliberate in-memory negative control. It preserves source-store slot
@@ -138,11 +149,13 @@ function fixture() {
     gapless(trackId){gaplessPreloadTrackId=trackId;},
     playbackSource(url){currentPlaybackUrl=url;},
     audioLoadHook(callback){audioLoadHook=callback;},
+    capture:currentProgressRecord, seek:seekToLyric,
+    hide(){window.dispatchEvent(new Event("pagehide"));},
     dispose(){openTrackGeneration++;playReportSession++;trackAudioPreparation?.controller.abort();audioSourceStore.cancel("current");
       audioLoadHook=null;audioSourceStore.release(audio);}
   }`;
   const actual = new Function("deps", '"use strict";\n' + setup + "\n" + bodies + "\ninstallLifecycle(); return " + expose + ";")(deps);
-  return { ...actual, reads, blobs, plays, renders, remembered, preloads, fades, revoked, sourceLoads, audioObjects, frames,
+  return { ...actual, reads, blobs, plays, renders, remembered, preloads, fades, revoked, sourceLoads, audioObjects, frames, saved, exits, reports, claims,
     close() {
       actual.dispose();
       for (const item of reads) if (!item.settled) item.reject(new Error("fixture disposed"));
@@ -243,6 +256,75 @@ scenario("normal-play-queue-owner-and-options", () => withFixture(async f => {
   assert.equal(owner.progressSession.trackId, "A"); assert.equal(owner.progressSession.activeUrl, BASE);
   assert.equal(f.preloads.length, 1); assert.equal(f.frames.length, 1);
   f.plays[0].resolve(); await tick(); assert.equal(f.fades.length, 1);
+}));
+
+scenario("progress: outgoing audio and unloaded zero cannot become the incoming song's checkpoint", () => withFixture(async f => {
+  const first = f.open("A", { autoplay: false });
+  await complete(f, first, 0, "A");
+  const audio = f.inspect().audio;
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  audio.currentTime = 64;
+  const second = f.open("B", { autoplay: false });
+  f.reads[1].resolve(metadata("B"));
+  await tick();
+  assert.equal(f.state.current.id, "B");
+  assert.equal(f.inspect().audio.src, "", "the replacement bytes are still held");
+  audio.dispatchEvent(new Event("pause"));
+  f.hide();
+  assert.equal(f.exits.length, 0, "while B bytes are held pagehide must not label A's 64 seconds as B");
+  assert.deepEqual(f.saved.map(record => [record.trackId, record.positionMs]), [["A", 64000]], "commit the outgoing position under its own track before clearing its audio");
+  audio.readyState = 0;
+  audio.currentTime = 0;
+  await releaseBody(f, 1);
+  await second;
+  f.hide();
+  assert.equal(f.exits.length, 0, "pagehide before B metadata must not overwrite its saved position with zero");
+  audio.readyState = 3;
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  f.hide();
+  assert.deepEqual(f.exits.map(record => [record.trackId, record.positionMs]), [["B", 42000]]);
+}));
+
+for (const target of [0, 7.25]) scenario(`progress: explicit seek to ${target} survives delayed audio metadata`, () => withFixture(async f => {
+  const selected = f.open("A", { autoplay: false });
+  f.reads[0].resolve(metadata("A"));
+  await tick();
+  const audio = f.inspect().audio;
+  audio.readyState = 0;
+  if (target === 0) f.seek(0);
+  await releaseBody(f, 0);
+  await selected;
+  if (target !== 0) f.seek(target * 1000);
+  f.hide();
+  assert.deepEqual(f.exits.map(record => [record.trackId, record.positionMs]), [["A", target * 1000]]);
+  audio.readyState = 3;
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(audio.currentTime, target, "metadata must preserve the explicit seek over the server position");
+}));
+
+for (const first of ["play", "metadata"]) scenario(`progress: ${first} first retains the played receipt and owned position`, () => withFixture(async f => {
+  const selected = f.open("A", { autoplay: false });
+  await complete(f, selected, 0, "A");
+  const audio = f.inspect().audio;
+  audio.readyState = 0;
+  audio.paused = false;
+  if (first === "play") {
+    audio.dispatchEvent(new Event("play"));
+    assert.deepEqual(f.claims, ["A"]);
+    assert.deepEqual(f.reports, []);
+  }
+  audio.readyState = 3;
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  if (first === "metadata") {
+    assert.deepEqual(f.claims, [], "ready metadata must not claim another clock");
+    audio.dispatchEvent(new Event("play"));
+  }
+  assert.deepEqual(f.claims, ["A"]);
+  assert.equal(new Set(f.reports.map(record => record.playedReportId)).size, 1);
+  assert(f.reports.every(record => record.trackId === "A" && record.positionMs === 42000));
+  f.account("account:replacement");
+  f.hide();
+  assert.deepEqual(f.exits, [], "an attached old-account source must not save using a new account");
 }));
 
 scenario("invalid-initial-guard-and-empty-id-no-get", () => withFixture(async f => {

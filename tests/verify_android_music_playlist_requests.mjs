@@ -84,6 +84,22 @@ function fixture(createMusicViews) {
   if (!Object.getOwnPropertyDescriptor(prototype, "isConnected")) {
     Object.defineProperty(prototype, "isConnected", { get() { return this.ownerDocument.body.contains(this); } });
     Object.defineProperty(prototype, "childNodes", { get() { return this.children; } });
+    Object.defineProperties(prototype, {
+      firstElementChild: { get() { return this.children[0] || null; } },
+      lastElementChild: { get() { return this.children.at(-1) || null; } },
+      nextElementSibling: { get() {
+        const siblings = this.parentNode?.children || [];
+        return siblings[siblings.indexOf(this) + 1] || null;
+      } }
+    });
+    prototype.insertBefore = function(node, reference) {
+      if (node === reference) return node;
+      // Moving a mounted node can clear the browser's existing focus.
+      if (node.parentNode && node.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+      if (reference == null) this.append(node);
+      else { assert.equal(reference.parentNode, this); reference.before(node); }
+      return node;
+    };
     prototype.blur = function() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null; };
     const queryAll = prototype.querySelectorAll;
     prototype.querySelectorAll = function(selector) {
@@ -357,20 +373,39 @@ function assertQueueMounted(f) {
 async function assertLocalQueueMove(createMusicViews, count) {
   const f = mountedQueueFixture(createMusicViews, count); f.state.mode = "library";
   const original = [...f.list.children], up = original[1].querySelector('[aria-label="上移"]');
+  const playing = original[0].querySelector(".music-mobile-playing-bars");
   up.focus(); up.click(); await settle();
   assertQueueMounted(f);
-  assert.equal(original.filter(row => !row.isConnected).length, 2, "an adjacent move retires only two queue rows");
+  assert.deepEqual([...f.list.children], [original[1], original[0], ...original.slice(2)], "an adjacent move preserves both rows and their controls");
   assert(f.created() <= 32, "adjacent movement has a constant element-creation budget");
+  assert.equal(f.created(), 0, "adjacent movement reuses every element");
   assert.equal(f.document.activeElement, f.list.children[0].querySelector('[aria-label="下移"]'), "boundary focus follows the moved song to the enabled direction");
   assert.equal(f.list.children[0].dataset.trackId, f.other.id); assert.equal(f.list.children[1].dataset.trackId, f.current.id);
   assert.equal(f.list.children[0].querySelector('[aria-label="上移"]').disabled, true);
   assert.equal(f.list.children[1].querySelector('[aria-label="上移"]').disabled, false);
-  const queue = f.state.queue; up.click(); original[1].click(); await settle();
-  assert.equal(f.state.queue, queue, "retired row and child controls cannot operate the current queue");
+  assert(playing);
+  assert.equal(original[0].querySelector(".music-mobile-playing-bars"), playing, "reordering retains the active song's indicator nodes");
+  const queue = f.state.queue; up.click(); await settle();
+  assert.equal(f.state.queue, queue, "the disabled action cannot move the new first row again");
   const later = original[6].querySelector('[aria-label="上移"]'); later.focus(); later.click(); await settle();
-  assert.notEqual(f.state.queue, queue, "an unaffected row keeps working through the shared mounted-list owner");
-  assert.equal(f.state.queue[5].id, original[6].dataset.trackId);
-  assertQueueMounted(f); assert.equal(f.requests.length, 0);
+  assert.equal(f.state.queue[5].id, original[6].dataset.trackId, "an untouched row still acts on its current queue position");
+  assert.equal(f.document.activeElement, later, "a moved enabled control retains focus");
+  const down = original[0].querySelector('[aria-label="下移"]');
+  down.focus(); f.audit.moveQueueTrack(f.current.id, count - 2); await settle();
+  assert.equal(f.list.lastElementChild, original[0], "a move to a distant position reuses the same row");
+  assert.equal(down.disabled, true);
+  assert.equal(f.document.activeElement, original[0].querySelector('[aria-label="上移"]'));
+  assertQueueMounted(f); assert.equal(f.requests.length, 0); assert.equal(f.state.current, f.current);
+  assert.equal(f.created(), 0);
+  original[1].click(); await settle();
+  assert.equal(f.requests.length, 1, "a moved row still selects its own track");
+  assert.equal(new URL(f.requests[0].url).pathname, `/api/music/tracks/${f.other.id}`);
+  f.requests[0].reject(new Error("Controlled track selection")); await settle();
+  const finalQueue = f.state.queue;
+  assert.equal(later.isConnected, false);
+  later.click(); original[6].click(); await settle();
+  assert.equal(f.state.queue, finalQueue, "a genuinely unmounted row and its controls cannot operate the current queue");
+  assert.equal(f.requests.length, 1);
 }
 
 async function assertLocalQueueRemoval(createMusicViews, count, removes) {

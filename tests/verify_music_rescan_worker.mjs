@@ -322,7 +322,10 @@ async function verifyLegacyPersistenceEquivalence(fixture) {
       workerDb.close();
     }
 
+    const trackIds = records.tracks.map(({ id }) => id);
+    const { playlist } = store.createPlaylist({ name: "Capped scan fixture", trackIds });
     const beforeDryRun = dumpCatalog(workerDbPath);
+    assert.deepEqual(beforeDryRun.music_playlist_items.filter((item) => item.playlist_id === playlist.id).map((item) => item.track_id), trackIds);
     const directDryRecords = scanMusicRoots(fixture.roots, { ...fixture.probeOptions, limit: 3 });
     const workerDrySummary = await store.scan({ roots: fixture.roots, limit: 3, dry_run: true });
     assert.deepEqual(
@@ -332,15 +335,32 @@ async function verifyLegacyPersistenceEquivalence(fixture) {
     );
     assert.deepEqual(dumpCatalog(workerDbPath), beforeDryRun, "dryRun must not mutate any committed music data");
 
-    const directLimitSummary = scanSummary(directDryRecords, fixture.roots, false);
-    const directLimitDb = new DatabaseSync(directDbPath);
-    try {
-      writeScanRecords(directLimitDb, directDryRecords, fixture.roots, directLimitSummary.scannedAt);
-    } finally {
-      directLimitDb.close();
-    }
-    await store.scan({ root: fixture.roots[0], limit: 3 });
-    assert.deepEqual(dumpCatalog(workerDbPath), dumpCatalog(directDbPath), "limited worker publication must preserve legacy row order and data");
+    const response = {};
+    assert(await routeMusicApi({ method: "POST" }, response, new URL("http://fixture/api/music/rescan"), {
+      musicStore: store,
+      readJsonBody: async () => ({ root: fixture.roots[0], limit: 3 }),
+      requireLocalAdmin: () => true,
+      sendJson(res, status, payload) { Object.assign(res, { status, payload }); }
+    }));
+    assert.equal(response.status, 400);
+    assert.equal(response.payload.code, "MUSIC_SCAN_LIMIT_EXCEEDED");
+    assert.match(response.payload.error, /超过扫描上限.*已保留原索引/);
+    assert.deepEqual(dumpCatalog(workerDbPath), beforeDryRun, "a failed capped API scan must preserve the complete catalog and all playlist entries");
+
+    const cli = spawnSync(process.execPath, [fileURLToPath(new URL("../tools/rescan_music_library.mjs", import.meta.url)),
+      "--root", fixture.roots[0], "--db", workerDbPath, "--limit", "3"], { encoding: "utf8", windowsHide: true });
+    assert.equal(cli.status, 1, cli.stderr || cli.error?.message);
+    assert(cli.stderr.includes(response.payload.error), "the admin script must print the same clear limit failure as the API");
+    assert.doesNotMatch(cli.stderr, /triggerUncaughtException|\bat runScan\b/);
+    assert.deepEqual(dumpCatalog(workerDbPath), beforeDryRun, "a failed capped CLI scan must preserve the complete catalog and all playlist entries");
+
+    await assert.rejects(store.scan({ roots: [...fixture.roots, ...fixture.slowRoots], limit: trackIds.length }),
+      { code: "MUSIC_SCAN_LIMIT_EXCEEDED", statusCode: 400 });
+    assert.deepEqual(dumpCatalog(workerDbPath), beforeDryRun, "reaching the cap at a root boundary must not skip later roots");
+
+    const exactLimit = await store.scan({ limit: trackIds.length });
+    assert.deepEqual(normalizeSummary(exactLimit), normalizeSummary(workerSummary));
+    assert.deepEqual(dumpCatalog(workerDbPath), beforeDryRun, "an exact cap may publish the same complete catalog and playlist entries");
   } finally {
     await store.stop();
   }
@@ -517,7 +537,7 @@ async function verifyCheckpointDoesNotDelaySuccess(fixture) {
     await waitForWorkerMessage(worker, (message) => message?.type === "ready");
     const requestId = 401;
     const result = waitForWorkerMessage(worker, (message) => message?.type === "result" && message.id === requestId);
-    worker.postMessage({ type: "scan", id: requestId, request: { roots: fixture.slowRoots, limit: 1, dryRun: false } });
+    worker.postMessage({ type: "scan", id: requestId, request: { roots: fixture.slowRoots, limit: 0, dryRun: false } });
     const publishedAt = await waitForWorkerMessage(worker, (message) => message?.type === "phase" && message.id === requestId && message.phase === "publishing")
       .then(() => performance.now());
     const message = await result;

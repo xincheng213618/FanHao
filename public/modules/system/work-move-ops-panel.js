@@ -1,4 +1,14 @@
 const ACTIVE_STATUSES = new Set(["queued", "running", "cleanup_pending", "rollback_pending"]);
+const STATUS_LABELS = {
+  queued: "排队中",
+  running: "运行中",
+  cleanup_pending: "待清理",
+  rollback_pending: "待回滚",
+  blocked: "需人工处理",
+  completed: "已完成",
+  rolled_back: "已回滚",
+  failed: "失败"
+};
 
 export function moveJobCanRetry(job) {
   const cleanupRetryRequired = job?.status === "cleanup_pending" && (job.retryRequired === true || Boolean(String(job.errorCode || "").trim()));
@@ -6,19 +16,16 @@ export function moveJobCanRetry(job) {
 }
 
 export function moveJobStatusLabel(status) {
-  return {
-    queued: "排队中",
-    running: "运行中",
-    cleanup_pending: "待清理",
-    rollback_pending: "待回滚",
-    blocked: "需人工处理",
-    completed: "已完成",
-    rolled_back: "已回滚",
-    failed: "失败"
-  }[status] || status || "-";
+  return STATUS_LABELS[status] || status || "-";
 }
 
-export function workMoveOpsPanelIsVisible(root, pageDocument = document) {
+function retryReceipt(payload, expected) {
+  const job = payload?.job;
+  return job?.id === expected.id && job.workId === expected.workId && Object.hasOwn(STATUS_LABELS, job.status)
+    && Number.isSafeInteger(job.attempts) ? job : null;
+}
+
+export function workMoveOpsPanelIsVisible(root, pageDocument = globalThis.document) {
   if (!root || pageDocument?.visibilityState === "hidden") return false;
   const view = root.closest?.("[data-admin-view]");
   return !view || view.classList?.contains("active");
@@ -49,6 +56,8 @@ export function fallbackCopyText(value, pageDocument = document) {
 
 export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, root }) {
   const state = { jobs: [], summary: {}, selectedId: "", loading: false, generation: 0 };
+  const retries = new Map();
+  let noticeRevision = 0;
   let activeLoad = null;
   let queuedLoad = null;
   const elements = {
@@ -115,6 +124,7 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
       card.classList.toggle("active", job.id === state.selectedId);
       card.setAttribute("aria-pressed", String(job.id === state.selectedId));
       card.addEventListener("click", () => {
+        if (state.selectedId !== job.id) noticeRevision++;
         state.selectedId = job.id;
         render();
       });
@@ -163,9 +173,11 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
     const error = textNode("p", job.error || "暂无错误", "work-move-detail-error");
     const actions = document.createElement("div");
     actions.className = "admin-actions";
-    if (moveJobCanRetry(job)) {
-      const retry = textNode("button", "重试", "folder-button compact");
+    const attempt = retries.get(job.id);
+    if (moveJobCanRetry(job) || attempt?.needsReceipt) {
+      const retry = textNode("button", attempt?.needsReceipt ? "核对重试结果" : "重试", "folder-button compact");
       retry.type = "button";
+      retry.disabled = Boolean(attempt?.pending);
       retry.dataset.workMoveJobId = String(job.id || "");
       retry.dataset.workMoveAction = "retry";
       retry.addEventListener("click", () => retryJob(job, retry));
@@ -208,6 +220,7 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
     const matching = (container, action) => jobsIn(container).find((node) => (
       String(node.dataset?.workMoveJobId || "") === focus.jobId
       && String(node.dataset?.workMoveAction || "") === action
+      && !node.disabled
     ));
     const target = matching(elements.detail, focus.action)
       || matching(elements.list, focus.action)
@@ -216,7 +229,8 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
   }
 
   async function performLoad(request) {
-    if (!request.quiet) setNotice("正在读取作品迁移任务");
+    const canReport = () => request.noticeRevision === noticeRevision && workMoveOpsPanelIsVisible(root);
+    if (!request.quiet && canReport()) setNotice("正在读取作品迁移任务");
     try {
       const payload = await api(request.path);
       if (request.generation !== state.generation) return;
@@ -224,9 +238,9 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
       state.summary = payload.summary || {};
       if (!state.jobs.some((job) => job.id === state.selectedId)) state.selectedId = state.jobs[0]?.id || "";
       render();
-      if (!request.quiet) setNotice(`已读取 ${state.jobs.length} 条任务`);
+      if (!request.quiet && canReport()) setNotice(`已读取 ${state.jobs.length} 条任务`);
     } catch (error) {
-      if (request.generation === state.generation) setNotice(error.message || "读取作品迁移任务失败");
+      if (request.generation === state.generation && canReport()) setNotice(error.message || "读取作品迁移任务失败");
     }
   }
 
@@ -246,7 +260,8 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
 
   function load({ quiet = false } = {}) {
     if (!root) return Promise.resolve();
-    const request = { generation: ++state.generation, path: queryPath(), quiet };
+    if (!quiet) noticeRevision++;
+    const request = { generation: ++state.generation, path: queryPath(), quiet, noticeRevision };
     if (state.loading) {
       queuedLoad = request;
       return activeLoad;
@@ -257,15 +272,51 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
   }
 
   async function retryJob(job, button) {
+    const attempt = retries.get(job.id) || { job, pending: false, needsReceipt: false };
+    if (attempt.pending || job.id !== state.selectedId || !workMoveOpsPanelIsVisible(root)) return;
+    const checking = attempt.needsReceipt;
+    attempt.pending = true;
+    retries.set(job.id, attempt);
+    const owner = ++noticeRevision;
+    const canReport = () => owner === noticeRevision && workMoveOpsPanelIsVisible(root);
+    const path = `/api/work-move-jobs/${encodeURIComponent(job.id)}`;
     button.disabled = true;
-    setNotice(`正在重试 ${job.id}`);
+    setNotice(checking ? `正在核对 ${job.id} 的重试结果` : `正在重试 ${job.id}`);
     try {
-      await api(`/api/work-move-jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST" });
-      await load();
+      let receipt;
+      if (!attempt.needsReceipt) {
+        try {
+          receipt = retryReceipt(await api(`${path}/retry`, { method: "POST", signal: AbortSignal.timeout(15_000) }), job);
+        } catch (error) {
+          const status = Number(error.statusCode || error.status || 0);
+          if (status >= 400 && status < 500 && status !== 408) throw error;
+        }
+        attempt.needsReceipt = !receipt;
+      }
+      if (attempt.needsReceipt) {
+        receipt = retryReceipt(await api(path, { signal: AbortSignal.timeout(5000) }), job);
+        if (!receipt) throw new Error("未收到有效的重试回执");
+      }
+      const previous = attempt.job;
+      const confirmed = receipt.attempts > previous.attempts || receipt.status === "completed"
+        || (ACTIVE_STATUSES.has(receipt.status) && !moveJobCanRetry(receipt));
+      attempt.needsReceipt = !confirmed && !checking;
+      state.jobs = state.jobs.map((item) => item.id === previous.id && item.status === previous.status
+        && item.updatedAt === previous.updatedAt && item.attempts === previous.attempts ? receipt : item);
+      if (workMoveOpsPanelIsVisible(root)) await load({ quiet: true });
+      if (canReport()) {
+        const status = `任务 ${job.id} · ${moveJobStatusLabel(receipt.status)}`;
+        if (confirmed) setNotice(status);
+        else if (attempt.needsReceipt) setNotice(`尚未确认重试已接单。${status}，请核对重试结果。`);
+        else setNotice(`仍未看到新的重试记录。${status}，可再次重试。`);
+      }
     } catch (error) {
-      setNotice(error.message || "重试失败");
+      if (canReport()) setNotice(attempt.needsReceipt ? `任务 ${job.id} 的重试结果暂不可读，请再次核对。` : error.message || "重试失败");
     } finally {
+      attempt.pending = false;
+      if (!attempt.needsReceipt) retries.delete(job.id);
       button.disabled = false;
+      if (workMoveOpsPanelIsVisible(root) && state.selectedId === job.id) render();
     }
   }
 

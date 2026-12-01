@@ -1,0 +1,189 @@
+.dialog.ltx-growth-dialog[data-v-942e16ed] {
+  width: min(880px, calc(100vw - 24px));
+  max-height: calc(100dvh - 28px);
+}
+
+.ltx-growth-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ltx-growth-status {
+  margin: 0 0 10px;
+  color: var(--muted);
+}
+
+.ltx-growth-status:empty { display: none; }
+.ltx-growth-retry { margin-bottom: 10px; }
+
+.ltx-growth-content {
+  display: grid;
+  gap: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ltx-growth-content[hidden],
+.ltx-growth-visual[hidden],
+.ltx-growth-retry[hidden],
+.ltx-growth-ranges button[hidden],
+.ltx-growth-day[hidden],
+.ltx-growth-readout time[hidden] { display: none; }
+
+.ltx-growth-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--line);
+}
+
+.ltx-growth-metrics > div {
+  min-width: 0;
+  padding: 12px 14px;
+  background: var(--card);
+}
+
+.ltx-growth-metrics > div:first-child {
+  background: linear-gradient(120deg, var(--accent-soft), transparent 75%), var(--card);
+}
+
+.ltx-growth-metrics dt,
+.ltx-growth-metrics [data-detail] {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.ltx-growth-metrics dd { margin: 0; }
+
+.ltx-growth-metrics [data-value] {
+  margin-block: 4px 2px;
+  font-size: clamp(1.25rem, 3vw, 1.75rem);
+  font-weight: 720;
+  letter-spacing: -.035em;
+  line-height: 1.2;
+}
+
+.ltx-growth-metrics [data-value="total"] { color: var(--accent); }
+.ltx-growth-metrics [data-value="peak"] { color: var(--blue); }
+.ltx-growth-metrics [data-tone="up"] { color: var(--success); }
+.ltx-growth-metrics [data-tone="down"] { color: var(--warn); }
+
+.ltx-growth-visual {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.ltx-growth-tools {
+  display: grid;
+  gap: 6px;
+  padding: 9px 10px 9px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.ltx-growth-selectors {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.ltx-growth-readout {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-height: 28px;
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.ltx-growth-readout time,
+.ltx-growth-readout span { white-space: nowrap; }
+
+.ltx-growth-ranges,
+.ltx-growth-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.ltx-growth-ranges button,
+.ltx-growth-modes button,
+.ltx-growth-day,
+.ltx-growth-retry {
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.ltx-growth-day {
+  min-height: 24px;
+  border: 1px solid var(--line);
+  color: var(--blue);
+}
+
+.ltx-growth-retry {
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.ltx-growth-ranges button:hover,
+.ltx-growth-modes button:hover,
+.ltx-growth-day:hover,
+.ltx-growth-retry:hover {
+  background: var(--control);
+  color: var(--text);
+}
+
+.ltx-growth-ranges button[aria-pressed="true"],
+.ltx-growth-modes button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ltx-growth-day[aria-pressed="true"] { background: var(--blue-soft); }
+.ltx-growth-modes button:disabled { opacity: .5; cursor: default; }
+
+.ltx-growth-plot {
+  display: block;
+  width: 100%;
+  height: clamp(230px, 38vh, 330px);
+  outline-offset: -3px;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+
+.ltx-growth-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+}
+
+@media (max-width: 570px) {
+  .ltx-growth-dialog .inner[data-v-942e16ed] { padding: 12px; }
+  .ltx-growth-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ltx-growth-metrics > div { padding: 9px 11px; }
+  .ltx-growth-ranges { width: 100%; }
+  .ltx-growth-ranges button { flex: 1 1 auto; min-height: 32px; padding-inline: 4px; }
+  .ltx-growth-plot { height: clamp(218px, 34vh, 300px); }
+}

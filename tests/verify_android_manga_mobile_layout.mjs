@@ -10,6 +10,7 @@ const root = path.resolve(import.meta.dirname, "..");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(executablePath, "Chrome or Edge required for the actual Android manga fixture");
 const caseFilter = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
+const measureSerialChapter = process.argv.includes("--measure-serial-chapter");
 const negative = ["description", "touch", "reader-width", "title-wrap", "panels-touch", "panels-wrap", "panels-focus", "panels-label", "panels-poll-focus",
   "recovery-form", "recovery-readonly", "recovery-alert", "recovery-submit-focus", "recovery-shell-retain", "recovery-final-retain"].find(key => process.argv.includes(`--legacy-${key}`));
 const panelsOnly = process.argv.includes("--panels-only") || negative?.startsWith("panels-");
@@ -101,6 +102,79 @@ try {
         await page.waitForFunction(() => document.querySelector("[data-manga-progress-current]")?.textContent === "第 2 / 3 张");
       } finally { await page.close(); }
     });
+    if (viewport.width === 390) await run("reader: chapter entry can render fresh while the response cache is busy", async () => {
+      const page = await launch(viewport, "manga-layout", "", { reuseFrozen: true, isMobile: true, hasTouch: true });
+      const endpoint = "/api/manga/fixture-manga-layout-1/chapters/1";
+      const title = page.locator(".manga-reader-title");
+      const open = () => page.locator(".manga-chapter-open").first().tap();
+      const reads = () => network.get(page).filter(request => new URL(request.url).pathname === endpoint).length;
+      const freshTitle = "隔离测试更新的章节标题";
+      let hold = false;
+      const release = async () => {
+        if (hold) { hold = false; await page.evaluate(() => releaseMangaResponseCache()); }
+      };
+      const acquire = async () => { await holdMangaResponseCache(page); hold = true; };
+      const back = async () => {
+        assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
+        await page.locator(".manga-chapter-open").first().waitFor();
+      };
+      try {
+        await page.locator(".channel-card.manga").first().tap();
+        await open();
+        await waitReader(page, 1);
+        const cacheModule = await page.evaluate(() => performance.getEntriesByType("resource")
+          .find(entry => new URL(entry.name).pathname.endsWith("/js/cache.js"))?.name);
+        assert(cacheModule);
+        const cached = async wanted => page.waitForFunction(async ({ cacheModule, endpoint, wanted }) => {
+          const { readCachedJson } = await import(cacheModule);
+          const payload = (await readCachedJson(location.origin, endpoint))?.payload;
+          return payload?.chapter?.images?.length === 3 && (!wanted || payload.chapter.title === wanted) ? payload : false;
+        }, { cacheModule, endpoint, wanted }).then(handle => handle.jsonValue());
+        const initial = await cached();
+        await back();
+        let response = { comic: initial.comic, chapter: { ...initial.chapter, title: freshTitle } };
+        let status = 200;
+        await page.route(url => url.pathname === endpoint, route => route.fulfill({ status, json: response }));
+        const initialReads = reads();
+        await acquire();
+        const started = Date.now();
+        await open();
+        if (measureSerialChapter) {
+          await new Promise(resolve => setTimeout(resolve, 750));
+          assert.equal(reads(), initialReads, "the baseline sends zero chapter GETs before IndexedDB completes");
+          assert.equal(await title.count(), 0);
+          console.log(`Chapter baseline had no GET or reader after ${Date.now() - started} ms with IndexedDB held`);
+          await release();
+        }
+        await title.filter({ hasText: freshTitle }).waitFor({ timeout: 6000 });
+        const freshPaintMs = Date.now() - started;
+        assert.equal(reads(), initialReads + 1);
+        const fresh = await title.elementHandle();
+        await release();
+        await cached(freshTitle);
+        await assertSameNode(fresh, ".manga-reader-title", "the late cache read cannot replace the fresh chapter");
+        if (measureSerialChapter) return;
+        assert(!((await page.locator("#viewMeta").textContent()).includes("缓存")));
+        console.log(`Chapter formed its fresh reader in ${freshPaintMs} ms while IndexedDB was held`);
+
+        for (const code of [503, 200]) {
+          await back();
+          status = code;
+          response = code === 503 ? { error: "合成离线" }
+            : { comic: initial.comic, chapter: { ...initial.chapter, index: 2, title: "另一话" } };
+          const before = reads();
+          await acquire();
+          const answered = page.waitForResponse(value => new URL(value.url()).pathname === endpoint);
+          await open();
+          assert.equal((await answered).status(), code);
+          assert.equal(await title.count(), 0, "an unusable response waits for the held cache fallback");
+          await release();
+          await title.filter({ hasText: freshTitle }).waitFor();
+          await page.getByText("电脑端暂时未连接，当前章节仍可继续阅读。", { exact: true }).waitFor();
+          assert.equal(reads(), before + 1);
+        }
+      } finally { await release(); await page.close(); }
+    });
     if (viewport.width === 320) await run("library resume: legacy positions, source ownership and unseen catalog rows", async () => {
       const page = await launch(viewport);
       const shelf = page.getByRole("region", { name: "继续阅读", exact: true });
@@ -135,13 +209,13 @@ try {
         await page.reload();
         await page.waitForFunction(() => document.querySelectorAll(".manga-library-resume button").length === 4);
         const titles = await page.locator(".channel-card.manga strong").allTextContents();
-        assert.deepEqual(await shelf.locator("button strong").allTextContents(), ["合成续读 09", titles[1], titles[0], "合成续读 06"]);
+        assert.deepEqual(await shelf.locator("button strong").allTextContents(), ["合成续读 09", titles[1], "合成续读 06", "合成续读 05"]);
         await assertTargets(page, ".manga-library-resume button", "narrow manga resume");
         await assertHorizontalBounds(page);
         partial = false;
         await page.reload();
-        await page.waitForFunction(() => document.querySelectorAll(".manga-library-resume button").length === 2);
-        assert.deepEqual(await shelf.locator("button strong").allTextContents(), [titles[1], titles[0]], "a complete catalog rules out unavailable records");
+        await page.waitForFunction(() => document.querySelectorAll(".manga-library-resume button").length === 1);
+        assert.deepEqual(await shelf.locator("button strong").allTextContents(), [titles[1]], "a complete catalog rules out unavailable and unowned records");
         await page.evaluate(() => { location.hash = "#channel?mode=manga&query=不存在的漫画"; });
         await page.getByText("没有搜到「不存在的漫画」。", { exact: true }).waitFor();
         assert.equal(await shelf.count(), 0, "search results remain limited to the query");
@@ -207,7 +281,7 @@ try {
       const chapterPath = `${detailPath}/chapters/219`;
       let refreshed = false, hold = null;
       const chapters = () => Array.from({ length: 240 }, (_, offset) => {
-        const index = offset + 1, count = index === 220 ? 0 : 3;
+        const index = offset + 1, count = index === 41 || index === 220 ? 0 : 3;
         const title = index === 219 ? (refreshed ? "Moonlight 晨雾" : "Moonlight 薄雾") : `合成章节 ${index}`;
         return { index, title, imageCount: count, downloadedCount: count, status: count ? "downloaded" : "pending" };
       });
@@ -243,8 +317,41 @@ try {
         await input.fill("合成章节");
         await dialog.getByText("匹配 239 话", { exact: true }).waitFor();
         assert.equal(await dialog.locator("li").count(), 40);
-        await dialog.getByRole("button", { name: "显示更多章节", exact: true }).click();
-        assert.equal(await dialog.locator("li").count(), 80);
+        const continued = await dialog.locator(".manga-catalog-search-results ul").evaluate(list => {
+          const more = list.nextElementSibling, original = [...list.children];
+          const create = document.createElement, normalize = String.prototype.normalize;
+          const pages = [];
+          let rowBuilds = 0, normalizedTitles = 0;
+          document.createElement = function (tag, ...args) {
+            if (tag === "li") rowBuilds++;
+            return create.call(this, tag, ...args);
+          };
+          String.prototype.normalize = function (...args) {
+            if (args[0] === "NFKC" && String(this).startsWith("合成章节 ")) normalizedTitles++;
+            return normalize.apply(this, args);
+          };
+          try {
+            for (let page = 0; page < 5; page++) {
+              more.focus({ preventScroll: true });
+              more.click();
+              pages.push({ rows: list.children.length, focused: document.activeElement?.dataset.chapterIndex, eof: more.hidden });
+            }
+          } finally {
+            document.createElement = create;
+            String.prototype.normalize = normalize;
+          }
+          return { pages, rowBuilds, normalizedTitles, retained: original.every((node, index) => node === list.children[index]) };
+        });
+        assert.deepEqual(continued.pages, [
+          { rows: 80, focused: "42", eof: false },
+          { rows: 120, focused: "81", eof: false },
+          { rows: 160, focused: "121", eof: false },
+          { rows: 200, focused: "161", eof: false },
+          { rows: 239, focused: "201", eof: true }
+        ]);
+        assert.equal(continued.rowBuilds, 199, "continuation constructs only newly revealed result rows");
+        assert.equal(continued.normalizedTitles, 0, "continuation reuses the current query matches");
+        assert.equal(continued.retained, true, "continuation retains the initial result nodes");
         assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
         assert.equal(await dialog.count(), 0);
         assert.equal(await trigger.evaluate(node => document.activeElement === node), true);
@@ -571,6 +678,30 @@ async function waitReader(page, index) {
   await page.locator("h3.manga-reader-title").waitFor();
   await page.waitForFunction(() => { const image = document.querySelector(".manga-reader-page img"); return image?.complete && image.naturalWidth === 720 && image.naturalHeight === 1080; });
   await frames(page);
+}
+async function holdMangaResponseCache(page) {
+  await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open("fanhao-android-cache");
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const started = Promise.withResolvers(), released = Promise.withResolvers();
+    const transaction = db.transaction("responses", "readwrite");
+    const store = transaction.objectStore("responses");
+    let holding = true;
+    transaction.oncomplete = () => { db.close(); released.resolve(); };
+    transaction.onabort = () => { db.close(); released.reject(transaction.error); };
+    window.releaseMangaResponseCache = () => { holding = false; return released.promise; };
+    function keepOpen() {
+      store.count("synthetic-held-transaction").onsuccess = () => {
+        started.resolve();
+        if (holding) keepOpen();
+      };
+    }
+    keepOpen();
+    await started.promise;
+  });
 }
 async function scrollToSecondPage(page, viewport) {
   const box = await page.locator(".manga-reader-page").nth(1).boundingBox();

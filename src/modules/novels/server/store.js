@@ -11,6 +11,7 @@ const MAX_LIMIT = 5000;
 const MAX_CHAPTER_CHARS = 12000;
 const MAX_UPLOAD_TEXT_CHARS = 50 * 1024 * 1024;
 const MAX_CATALOG_SEARCH_MATCHES = 20000;
+const MAX_SPARSE_REVIEW_ROWS = 1024;
 const UPLOAD_SOURCE_ROOT = "上传";
 const COLLECTION_SOURCE_ROOT = "网页采集";
 const LIBRARY_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -92,6 +93,44 @@ function installAuthorIndex(database) {
 function hasStandardIndexedBookSchema(database) {
   try { return hasStandardAuthorIndexSchema(database); }
   catch { return false; }
+}
+
+function hasBoundedAuthorProfile(database, authorWhere, author, limit) {
+  try {
+    return !database.prepare(`
+      SELECT 1 FROM novel_books INDEXED BY ${AUTHOR_INDEX_NAME}
+      WHERE ${authorWhere} AND author COLLATE BINARY <> ''
+      LIMIT 1 OFFSET ?
+    `).get(author, Math.floor(limit));
+  } catch {
+    return false;
+  }
+}
+
+function hasSparseReviewCandidates(database) {
+  if (database.isTransaction !== true || !hasStandardIndexedBookSchema(database)) return false;
+  try {
+    return Boolean(database.prepare(`SELECT 1
+      WHERE NOT EXISTS (SELECT 1 FROM novel_reading_state LIMIT 1 OFFSET ${MAX_SPARSE_REVIEW_ROWS})
+        AND EXISTS (SELECT 1 FROM novel_books LIMIT 1 OFFSET ${MAX_SPARSE_REVIEW_ROWS})`).get());
+  } catch {
+    return false;
+  }
+}
+
+function hasUniqueReviewOrder(database, where, params, order) {
+  try {
+    // Reversing the scan can only change the order of equal sort keys.
+    // The grouping uses the same expressions and collations as ORDER BY.
+    const keys = order.slice("ORDER BY ".length).replace(/\s(?:ASC|DESC)\b/gu, "");
+    return !database.prepare(`SELECT 1
+      FROM novel_reading_state s CROSS JOIN novel_books b ON s.book_id = b.id
+      ${where}
+      GROUP BY ${keys}
+      HAVING COUNT(*) > 1 LIMIT 1`).get(...params);
+  } catch {
+    return false;
+  }
 }
 
 function prepareRecentBookPage(database, pageSql, limit, offset) {
@@ -410,11 +449,15 @@ export function createNovelStore(options = {}) {
       // Stabilize the standard producer's previous rowid tie order only in the
       // qualified author path. Other and legacy queries retain their old order.
       const order = bookOrderSql(sort) + (indexedAuthor ? (sort === "updated" ? ", b.rowid DESC" : ", b.rowid ASC") : "");
-      const countFrom = readingCondition
-        ? "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id"
-        : readingOnly
-          ? "novel_reading_state rs CROSS JOIN novel_books b ON b.id = rs.book_id"
-          : "novel_books b";
+      // Review excludes NULL-extended rows, so a bounded state scan can count the same matches.
+      const sparseReview = readingStatus === "review" && hasSparseReviewCandidates(database);
+      const countFrom = sparseReview
+        ? "novel_reading_state s CROSS JOIN novel_books b ON s.book_id = b.id"
+        : readingCondition
+          ? "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id"
+          : readingOnly
+            ? "novel_reading_state rs CROSS JOIN novel_books b ON b.id = rs.book_id"
+            : "novel_books b";
       let cachedSummary = null;
       if (!query && !author && !readingOnly && !readingCondition && category === "all" && summaryStaticCache && readSummaryCacheStable) {
         // The static summary counts the same active books in this snapshot.
@@ -423,8 +466,9 @@ export function createNovelStore(options = {}) {
       }
       const countRow = cachedSummary ? { count: cachedSummary.totals.books }
         : database.prepare(`SELECT COUNT(*) AS count FROM ${countFrom} ${where}`).get(...params);
-      let stateDrivenPage = false;
-      if (readingOnly && sort === "progress" && Number(countRow?.count || 0) > offset
+      const total = Number(countRow?.count || 0);
+      let stateDrivenPage = sparseReview && total > offset && hasUniqueReviewOrder(database, where, params, order);
+      if (!stateDrivenPage && readingOnly && sort === "progress" && total > offset
         && canDriveRecentReadingFromState(database)) {
         try {
           // The original page compares s.book_id on the left. Its collation,
@@ -444,7 +488,6 @@ export function createNovelStore(options = {}) {
           LIMIT ? OFFSET ?
         `;
       const page = database.prepare(pageSql);
-      const total = Number(countRow?.count || 0);
       const rankedPage = sort === "updated" && !query && !author && !readingOnly && !readingCondition && category === "all"
         && total >= 4096 && offset < total && limit <= 256
         ? prepareRecentBookPage(database, pageSql, limit, offset) : null;
@@ -485,8 +528,12 @@ export function createNovelStore(options = {}) {
       }
       const where = `WHERE ${conditions.join(" AND ")}`;
       const order = authorOrderSql(sort);
-      const total = database.prepare(`SELECT COUNT(DISTINCT TRIM(author)) AS count FROM novel_books ${where}`).get(...params);
-      const authors = database
+      // The first page contains an author whenever any group exists, so a
+      // window count over those groups can also supply the exact total.
+      const countFromPage = offset === 0;
+      const total = countFromPage ? null
+        : database.prepare(`SELECT COUNT(DISTINCT TRIM(author)) AS count FROM novel_books ${where}`).get(...params);
+      const rows = database
         .prepare(
           `
           SELECT
@@ -495,27 +542,27 @@ export function createNovelStore(options = {}) {
             COALESCE(SUM(chapter_count), 0) AS chapter_count,
             COALESCE(SUM(char_count), 0) AS char_count,
             COALESCE(SUM(size_bytes), 0) AS size_bytes,
-            COALESCE(MAX(updated_at), '') AS updated_at
+            COALESCE(MAX(updated_at), '') AS updated_at${countFromPage ? ", COUNT(*) OVER () AS author_total" : ""}
           FROM novel_books
-          ${where}${Number(total?.count || 0) <= offset ? " AND 0" : ""}
+          ${where}${!countFromPage && Number(total?.count || 0) <= offset ? " AND 0" : ""}
           GROUP BY TRIM(author)
           ${order}
           LIMIT ? OFFSET ?
         `
         )
-        .all(...params, limit, offset)
-        .map((row) => ({
-          name: row.name || "",
-          bookCount: Number(row.book_count || 0),
-          chapterCount: Number(row.chapter_count || 0),
-          charCount: Number(row.char_count || 0),
-          sizeBytes: Number(row.size_bytes || 0),
-          updatedAt: row.updated_at || ""
-        }));
+        .all(...params, limit, offset);
+      const authors = rows.map((row) => ({
+        name: row.name || "",
+        bookCount: Number(row.book_count || 0),
+        chapterCount: Number(row.chapter_count || 0),
+        charCount: Number(row.char_count || 0),
+        sizeBytes: Number(row.size_bytes || 0),
+        updatedAt: row.updated_at || ""
+      }));
       return {
         sourceRealm,
         authors,
-        total: Number(total?.count || 0),
+        total: Number(total?.count ?? rows[0]?.author_total ?? 0),
         query,
         sort,
         limit,
@@ -534,11 +581,13 @@ export function createNovelStore(options = {}) {
       const indexedAuthor = hasStandardIndexedBookSchema(database);
       const page = listBooks(requestUrl, database, indexedAuthor);
       const authorWhere = "status = 'ok' AND TRIM(COALESCE(author, '')) = ?";
-      // An unfiltered page already counted this author's whole profile. Use
-      // that count to bound the cost of restoring table order.
+      // Reuse the whole-profile count from an unfiltered page. For filtered
+      // pages check the first index entry beyond the row budget in this snapshot.
       const profileIndexLimit = Math.min(MAX_AUTHOR_PROFILE_INDEX_ROWS, page.summary.totals.books / 8);
+      const profileFiltered = page.query || page.readingOnly || page.readingStatus || page.category !== "all";
       const indexedProfile = indexedAuthor && page.author === author
-        && !page.query && !page.readingOnly && !page.readingStatus && page.category === "all" && page.total <= profileIndexLimit;
+        && page.total <= profileIndexLimit
+        && (!profileFiltered || hasBoundedAuthorProfile(database, authorWhere, author, profileIndexLimit));
       // Select the author's index range, then restore table order before SUM
       // so legacy numeric values retain the original accumulation behavior.
       const profileSource = indexedProfile ? `(
@@ -778,8 +827,25 @@ export function createNovelStore(options = {}) {
       checkBookPreconditions(book, { sourceRealm, catalogRevision });
       const matches = [], limit = 20;
       let hasMore = false;
+      const params = [bookId, after];
+      let contentFilter = "";
+      // Han literals have no case-folding variants. Keep the JavaScript match
+      // for snippets and for candidates whose decoded content differs from SQLite text.
+      if (/^\p{Script=Han}+$/u.test(text)) {
+        contentFilter = " AND (typeof(content) <> 'text' OR instr(content, ?) > 0)";
+        params.push(text);
+      } else if (/^[\x20-\x7e]+$/u.test(text)) {
+        const literal = text.toLowerCase();
+        let foldedContent = /[a-z]/u.test(literal) ? "lower(content)" : "content";
+        // JavaScript /iu also equates ASCII K and S with K and ſ. Fold
+        // those characters for candidate selection, then verify in JS.
+        if (literal.includes("k")) foldedContent = `replace(${foldedContent}, 'K', 'k')`;
+        if (literal.includes("s")) foldedContent = `replace(${foldedContent}, 'ſ', 's')`;
+        contentFilter = ` AND (typeof(content) <> 'text' OR instr(${foldedContent}, ?) > 0)`;
+        params.push(literal);
+      }
       const chapters = database.prepare(`SELECT id, chapter_index, title, content FROM novel_chapters
-        WHERE book_id = ? AND chapter_index > ? ORDER BY chapter_index`).iterate(bookId, after);
+        WHERE book_id = ? AND chapter_index > ?${contentFilter} ORDER BY chapter_index`).iterate(...params);
       for (const chapter of chapters) {
         const match = pattern.exec(chapter.content);
         if (!match) continue;
@@ -807,6 +873,7 @@ export function createNovelStore(options = {}) {
       if (!book) return null;
       const query = String(url?.searchParams?.get("q") || "").replace(/\s+/g, " ").trim().slice(0, 80);
       const order = String(url?.searchParams?.get("order") || "asc").toLowerCase() === "desc" ? "desc" : "asc";
+      const direction = order === "desc" ? "DESC" : "ASC";
       const all = ["1", "true", "yes"].includes(String(url?.searchParams?.get("all") || "").toLowerCase());
       const requestedLimit = clampInteger(url?.searchParams?.get("limit"), 120, 20, 200);
       const requestedOffset = clampInteger(url?.searchParams?.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
@@ -819,7 +886,7 @@ export function createNovelStore(options = {}) {
         params.push(pattern, pattern);
       }
       const selected = query && book.chapterCount >= 4096 && book.chapterCount <= MAX_CATALOG_SEARCH_MATCHES
-        ? readCatalogSearchPage(database, where, params, order === "desc" ? "DESC" : "ASC", all, requestedLimit, requestedOffset) : null;
+        ? readCatalogSearchPage(database, where, params, direction, all, requestedLimit, requestedOffset) : null;
       const filteredTotal = selected?.total ?? Number(
         database.prepare(`SELECT COUNT(*) AS count FROM novel_chapters WHERE ${where.join(" AND ")}`).get(...params)?.count || 0
       );
@@ -833,17 +900,24 @@ export function createNovelStore(options = {}) {
       }
       const lastPageOffset = filteredTotal > 0 ? Math.floor((filteredTotal - 1) / limit) * limit : 0;
       offset = Math.max(0, Math.min(lastPageOffset, offset));
+      // The same ordered slice can start from the other end of a unique
+      // chapter order. The count and the page belong to one read snapshot.
+      const remaining = filteredTotal - offset;
+      const tailOffset = Math.max(0, remaining - limit);
+      const reversePage = !all && !query && offset - tailOffset >= 4096 && hasCanonicalChapterOrder(database);
+      const pageDirection = reversePage ? (direction === "DESC" ? "ASC" : "DESC") : direction;
       const rows = selected?.rows ?? database
         .prepare(
           `
           SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at
           FROM novel_chapters
           WHERE ${where.join(" AND ")}
-          ORDER BY chapter_index ${order === "desc" ? "DESC" : "ASC"}
+          ORDER BY chapter_index ${pageDirection}
           LIMIT ? OFFSET ?
         `
         )
-        .all(...params, limit, offset);
+        .all(...params, reversePage ? Math.min(remaining, limit) : limit, reversePage ? tailOffset : offset);
+      if (reversePage) rows.reverse();
       const chapters = rows.map((row) => publicChapter(row, false));
       return {
         sourceRealm: book.sourceRealm,
@@ -1456,17 +1530,25 @@ function chapterList(db, bookId) {
     .map((row) => publicChapter(row, false));
 }
 
-function readCatalogSearchPage(database, where, params, direction, all, limit, offset) {
-  const predicate = where.join(" AND ");
-  const prefixLimit = !all && offset + limit <= 256 ? (offset + limit) * 2 : 0;
-  let prefix, search;
+function hasCanonicalChapterOrder(database) {
   try {
     const declaration = database.prepare(`SELECT sql FROM main.sqlite_schema
       WHERE type = 'table' AND name = 'novel_chapters' COLLATE NOCASE
         AND NOT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name = 'novel_chapters' COLLATE NOCASE)`).get();
     // Both catalogue producers use this rowid table and one ordinal per book.
     const sql = declaration?.sql?.replace(/\s+/gu, " ");
-    if (sql !== "CREATE TABLE novel_chapters ( id TEXT PRIMARY KEY, book_id TEXT NOT NULL, chapter_index INTEGER NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, char_count INTEGER NOT NULL, updated_at TEXT NOT NULL, UNIQUE(book_id, chapter_index) )") return null;
+    return sql === "CREATE TABLE novel_chapters ( id TEXT PRIMARY KEY, book_id TEXT NOT NULL, chapter_index INTEGER NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, char_count INTEGER NOT NULL, updated_at TEXT NOT NULL, UNIQUE(book_id, chapter_index) )";
+  } catch {
+    return false;
+  }
+}
+
+function readCatalogSearchPage(database, where, params, direction, all, limit, offset) {
+  if (!hasCanonicalChapterOrder(database)) return null;
+  const predicate = where.join(" AND ");
+  const prefixLimit = !all && offset + limit <= 256 ? (offset + limit) * 2 : 0;
+  let prefix, search;
+  try {
     if (prefixLimit) prefix = database.prepare(`WITH prefix AS MATERIALIZED (
       SELECT id, book_id, chapter_index, title, char_count, updated_at
       FROM novel_chapters WHERE book_id = ? ORDER BY chapter_index ${direction} LIMIT ?

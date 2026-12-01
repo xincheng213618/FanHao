@@ -57,19 +57,20 @@ export function createViewportBatchRenderer(options = {}) {
         queueNextBatch();
         return;
       }
-      observer = new Observer(
+      const nextObserver = new Observer(
         (entries) => {
-          if (!entries.some((entry) => entry.isIntersecting)) return;
-          observer?.disconnect();
+          if (observer !== nextObserver || !entries.some((entry) => entry.isIntersecting)) return;
+          nextObserver.disconnect();
           observer = null;
           queueNextBatch();
         },
         { root: null, rootMargin: `${lookaheadDistance}px 0px`, threshold: 0 }
       );
+      observer = nextObserver;
       observer.observe(sentinel);
     };
     const appendNextBatch = () => {
-      if (version !== renderVersion || !sentinel?.isConnected) return;
+      if (!sentinel?.isConnected) return;
       const end = Math.min(list.length, rendered + batchSize);
       rendered = appendBatch(list, rendered, end, sentinel);
       if (rendered >= list.length) finish();
@@ -78,6 +79,7 @@ export function createViewportBatchRenderer(options = {}) {
     function queueNextBatch() {
       if (timer !== null || version !== renderVersion) return;
       timer = setTimer(() => {
+        if (version !== renderVersion) return;
         timer = null;
         appendNextBatch();
       }, batchDelayMs);

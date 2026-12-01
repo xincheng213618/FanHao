@@ -6,7 +6,7 @@
   <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/modules/fanhao/file-workflows/styles.css">
   <link id="libraryCardStyles" rel="stylesheet" href="/modules/fanhao/work-cards.css" media="not all">
-  <link rel="stylesheet" href="/modules/fanhao/file-workflows/intake.css?v=24">
+  <link rel="stylesheet" href="/modules/fanhao/file-workflows/intake.css?v=25">
 </head>
 <body>
   <main id="bench" class="bench" data-view="drop">
@@ -37,7 +37,7 @@
       <div id="sideQueueDraftSlot"></div>
       <div class="side-head">
         <h2>待核对 <span id="queueCount" class="badge">0</span></h2>
-        <div class="side-tools"><button id="addFiles" type="button" title="选择视频">+ 视频</button><button id="addFolder" type="button" title="选择文件夹">+ 目录</button></div>
+        <div class="side-tools"><button id="fetchQueueMeta" type="button" disabled hidden>一键查询 115 资料</button></div>
       </div>
       <form class="path-form"><input aria-label="视频或文件夹完整路径" required autocomplete="off" placeholder="粘贴路径后回车"></form>
       <div id="queue" class="queue"></div>
@@ -94,7 +94,7 @@
           </div>
         </div>
         <footer class="compare-foot">
-          <fieldset class="tags"><legend>入库标记</legend><label><input id="tagLtx" type="checkbox" checked>LTX</label><label><input id="tagU" type="checkbox">U 无码</label><label><input id="tagC" type="checkbox">C 中字</label><label><input id="tagA" type="checkbox">[A] 喜欢</label><span id="qualityTag" class="badge" hidden></span></fieldset>
+          <fieldset class="tags"><legend>入库标记</legend><label><input id="tagLtx" type="checkbox">LTX</label><label><input id="tagU" type="checkbox">U 无码</label><label><input id="tagC" type="checkbox">C 中字</label><label><input id="tagA" type="checkbox">[A] 喜欢</label><span id="qualityTag" class="badge" hidden></span></fieldset>
           <div class="foot-actions"><button type="button" id="discardBoth" class="danger" hidden>两份都删除</button><button type="button" id="keep">两份都保留</button><button type="button" id="replace" class="primary">替换所选馆藏</button><button type="button" id="addNew" class="primary">作为新番号入库</button></div>
           <p id="actionHint" class="action-hint" hidden></p>
         </footer>
@@ -111,11 +111,11 @@
     <div id="dialogSubtitleSlot"><div id="sourceSubtitleContent">
       <div class="actions">
         <button id="downloadSourceSubtitle" type="button" class="primary">一键下载字幕</button>
-        <button id="searchSourceSubtitles" type="button">查找中文字幕</button>
-        <button id="importSourceSubtitle" type="button">导入本地 SRT</button>
+        <button id="searchSourceSubtitles" type="button">查找字幕</button>
+        <button id="importSourceSubtitle" type="button">导入本地字幕</button>
         <button id="markSubtitleReviewed" type="button" title="按整部影片记录字幕核查结果" hidden>标记已查无中字</button>
         <button id="markAndNextSubtitleWork" type="button" hidden>标记无中字并继续</button>
-        <input id="sourceSubtitlePicker" type="file" accept=".srt" hidden>
+        <input id="sourceSubtitlePicker" type="file" accept=".ass,.srt,.ssa,.vtt" hidden>
       </div>
       <p id="sourceSubtitleStatus" class="subtitle-status" role="status"></p>
       <div id="librarySubtitleCopies" class="job-list" aria-label="从待迁移复制" hidden></div>
@@ -128,9 +128,10 @@
     <fieldset class="tags"><legend>追加标记</legend><label><input id="markLtx" type="checkbox">LTX</label><label><input id="markU" type="checkbox">U 无码</label><label><input id="markC" type="checkbox">C 中字</label></fieldset>
     <div class="actions"><button value="cancel">返回核对</button><button id="markPreview" value="preview" class="primary">预览重命名</button></div>
   </form></dialog>
-  <dialog id="confirm"><form method="dialog"><h2 id="confirmTitle">确认操作</h2><p id="confirmText"></p><dl id="confirmPaths" class="confirm-paths"></dl><fieldset id="discardReasonFields" class="discard-reasons" hidden><legend>丢弃记录（可选）</legend><div id="discardChoices" class="discard-controls"></div><label><input id="discardLtx" type="checkbox"> 待丢弃的是 LTX</label></fieldset><div class="actions"><button id="confirmBack" value="cancel">返回核对</button><button id="confirmRun" value="run" class="primary">确认提交</button></div></form></dialog>
+  <dialog id="confirm"><form method="dialog"><h2 id="confirmTitle">确认操作</h2><p id="confirmText"></p><dl id="confirmPaths" class="confirm-paths"></dl><fieldset id="discardReasonFields" class="discard-reasons" hidden><legend>丢弃记录（可选）</legend><div id="discardChoices" class="discard-controls"></div><label><input id="discardLtx" type="checkbox"> 待丢弃的是 LTX</label></fieldset><p id="confirmQueueHint" class="action-hint" role="status" hidden></p><div class="actions"><button id="confirmJobsRetry" type="button" hidden>重试刷新记录</button><button id="confirmBack" value="cancel">返回核对</button><button id="confirmRun" value="run" class="primary">确认提交</button></div></form></dialog>
   <dialog id="history" class="history-dialog">
     <div class="history-head"><h2>迁移记录</h2><div class="job-actions"><button id="discardStatsToggle" type="button" aria-expanded="false">丢弃统计</button><form method="dialog"><button>关闭</button></form></div></div>
+    <div id="historyReadStatus" class="history-read-status" hidden><p id="historyReadError" role="status"></p><button id="historyJobsRetry" type="button">重试刷新记录</button></div>
     <div id="jobs" class="job-list"></div>
     <section id="discardStats" hidden>
       <div class="discard-controls"><label for="discardFilter">原因</label><select id="discardFilter"></select><label><input id="onlyLtx" type="checkbox"> 只看 LTX</label></div>
@@ -200,6 +201,6 @@
       </div>
     </div>
   </section>
-  <script type="module" src="/modules/fanhao/file-workflows/intake.js?v=48"></script>
+  <script type="module" src="/modules/fanhao/file-workflows/intake.js?v=95"></script>
 </body>
 </html>

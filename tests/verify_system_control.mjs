@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import vm from "node:vm";
 import os from "node:os";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createComputerControlRuntime } from "../src/modules/system/server/computer-control/runtime.js";
 import { commandForAction, createComputerControlService, launchComputerControlCommand } from "../src/modules/system/server/computer-control/service.js";
 import { createStaticFileServer } from "../src/platform/server/static-files.js";
 import { createAuthServices } from "../src/platform/server/auth.js";
+import { createAccountStore } from "../src/platform/server/accounts/store.js";
 import { routeAdminApi } from "../src/modules/system/server/admin/routes.js";
 import { createAdminScriptService } from "../src/modules/system/server/admin-script-service.js";
 import { createAdminTaskService } from "../src/modules/system/server/admin-task-service.js";
@@ -191,11 +193,12 @@ assert(!pageSource.includes('href="/shutdown"'), "the control page must not rest
 
 // Exercise the production admin gate and auth network classification, including
 // the settings action route that can dispatch the same OS operation.
-const serverSource = fs.readFileSync(path.join(root, "server.js"), "utf8");
 const authFixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-control-auth-"));
 const authSecretPath = path.join(authFixtureDir, "synthetic-secret.json");
 const accountsDbPath = path.join(authFixtureDir, "accounts.sqlite");
-const auth = createAuthServices({ remoteWebPassword: "", authSecretPath, accountsDbPath, ensureDataDir() {} });
+let securedResponse, securedReads = 0, securedDispatches = 0;
+const sendJson = (_res, status, payload) => { securedResponse = { status, payload }; };
+const auth = createAuthServices({ remoteWebPassword: "", authSecretPath, accountsDbPath, sendJson, ensureDataDir() {} });
 process.once("exit", () => {
   auth.closeAccounts();
   for (const file of [authSecretPath, accountsDbPath, `${accountsDbPath}-wal`, `${accountsDbPath}-shm`]) {
@@ -203,18 +206,13 @@ process.once("exit", () => {
   }
   fs.rmdirSync(authFixtureDir);
 });
-let securedResponse, securedReads = 0, securedDispatches = 0;
-const sendJson = (_res, status, payload) => { securedResponse = { status, payload }; };
-const gateContext = vm.createContext({ sendJson,
-  requestAuthState: (req, url) => ({ ...auth.requestAuthState(req, url), ...(req.fixtureUser ? { user: req.fixtureUser } : {}) }),
-  requestAccess: auth.requestAccess, isTrustedNetworkAccess: auth.isTrustedNetworkAccess, isSameTrustedNetworkOrigin: auth.isSameTrustedNetworkOrigin, URL });
-for (const name of ["requireTrustedNetworkPage", "requireLocalAdmin", "canUseLanGuestSleep"]) {
-  const method = serverSource.match(new RegExp(`^function ${name}\\([^]*?^\\}`, "m"));
-  assert(method, `Missing production ${name}`); vm.runInContext(method[0], gateContext);
-}
+const accountStore = createAccountStore({ dbPath: accountsDbPath });
+const password = "FanHao-control-account-fixture";
+const { token: admin } = await accountStore.register({ username: "fixture-admin", password }, { setup: true });
+const { token: ordinary } = await accountStore.register({ username: "fixture-user", password });
+accountStore.close();
 const securedDeps = {
-  canUseLanGuestSleep: gateContext.canUseLanGuestSleep,
-  requireLocalAdmin: gateContext.requireLocalAdmin, sendJson,
+  requireLocalAdmin: auth.requireAdministrator, sendJson,
   readJsonBody: async req => { securedReads++; return { action: req.fixtureAction || "sleep" }; }
 };
 const securedRuntime = createComputerControlRuntime({ ...securedDeps, service: {
@@ -223,50 +221,52 @@ const securedRuntime = createComputerControlRuntime({ ...securedDeps, service: {
 } });
 const androidHeaders = { origin: "http://localhost", "x-fanhao-client": "android" };
 const cases = [
-  { name: "LAN Android guest", peer: "192.168.1.50", host: "192.168.1.20:29998", guestSleep: true },
-  { name: "LAN IPv6 Android guest", peer: "fd00::2", host: "[fd00::1]:29998", guestSleep: true },
+  { name: "LAN Android guest", peer: "192.168.1.50", host: "192.168.1.20:29998", allowed: true },
+  { name: "LAN IPv6 Android guest", peer: "fd00::2", host: "[fd00::1]:29998", allowed: true },
   { name: "LAN Android guest behind proxy", peer: "192.168.1.50", host: "192.168.1.20:29998", extra: { via: "reverse-proxy" }, allowed: false },
-  { name: "LAN Android guest without origin", peer: "192.168.1.50", host: "192.168.1.20:29998", extra: { origin: undefined }, allowed: false },
+  { name: "LAN Android guest without origin", peer: "192.168.1.50", host: "192.168.1.20:29998", extra: { origin: undefined }, allowed: false, statusAllowed: true },
   { name: "LAN Android guest from unrelated origin", peer: "192.168.1.50", host: "192.168.1.20:29998", extra: { origin: "https://foreign.example" }, allowed: false },
-  { name: "LAN Android admin", peer: "192.168.1.50", host: "192.168.1.20:29998", user: { role: "admin" }, allowed: true },
-  { name: "loopback browser", peer: "::ffff:127.0.0.1", host: "localhost:29998", headers: { origin: "http://localhost:29998" }, allowed: true },
-  { name: "LAN IPv6 admin", peer: "fd00::2", host: "[fd00::1]:29998", user: { role: "admin" }, allowed: true },
+  { name: "LAN Android admin", peer: "192.168.1.50", host: "192.168.1.20:29998", token: admin, allowed: true },
+  { name: "loopback guest browser", peer: "::ffff:127.0.0.1", host: "localhost:29998", headers: { origin: "http://localhost:29998" }, allowed: true },
+  { name: "loopback admin browser", peer: "::ffff:127.0.0.1", host: "localhost:29998", headers: { origin: "http://localhost:29998" }, token: admin, allowed: true },
+  { name: "LAN IPv6 admin", peer: "fd00::2", host: "[fd00::1]:29998", token: admin, allowed: true },
   { name: "public peer", peer: "203.0.113.5", host: "public.example", allowed: false },
-  { name: "public peer spoofing LAN Host", peer: "203.0.113.5", host: "192.168.1.20:29998", user: { role: "admin" }, allowed: false },
-  { name: "public Host through NAT loopback", peer: "192.168.1.1", host: "public.example", user: { role: "admin" }, allowed: false },
-  { name: "public Host through local proxy", peer: "127.0.0.1", host: "public.example", user: { role: "admin" }, allowed: false },
-  { name: "forwarded header cannot grant LAN", peer: "203.0.113.5", host: "192.168.1.20:29998", user: { role: "admin" }, extra: { "x-forwarded-for": "192.168.1.50" }, allowed: false },
-  { name: "public admin account", peer: "203.0.113.5", host: "public.example", user: { role: "admin" }, allowed: false },
-  { name: "LAN ordinary account", peer: "192.168.1.50", host: "192.168.1.20:29998", user: { role: "user" }, allowed: false },
-  { name: "cross-origin LAN page", peer: "192.168.1.50", host: "192.168.1.20:29998", user: { role: "admin" }, extra: { origin: "https://foreign.example" }, allowed: false }
+  { name: "public Host through NAT loopback", peer: "192.168.1.1", host: "public.example", token: admin, allowed: true },
+  { name: "public Host through local proxy", peer: "127.0.0.1", host: "public.example", token: admin,
+    headers: { origin: "https://public.example", "x-forwarded-for": "203.0.113.5", "x-forwarded-proto": "https" }, allowed: true },
+  { name: "forwarded header cannot grant administration", peer: "203.0.113.5", host: "192.168.1.20:29998",
+    extra: { "x-forwarded-for": "192.168.1.50" }, allowed: false },
+  { name: "public admin account", peer: "203.0.113.5", host: "public.example", token: admin, allowed: true },
+  { name: "LAN ordinary account", peer: "192.168.1.50", host: "192.168.1.20:29998", token: ordinary, allowed: false },
+  { name: "cross-origin LAN page", peer: "192.168.1.50", host: "192.168.1.20:29998", token: admin, extra: { origin: "https://foreign.example" }, allowed: false }
 ];
 for (const testCase of cases) for (const entry of ["status", "control", "settings-action"]) {
   securedResponse = null; securedReads = 0; securedDispatches = 0;
   const req = { method: entry === "status" ? "GET" : "POST", socket: { remoteAddress: testCase.peer },
-    headers: { host: testCase.host, ...(testCase.headers || androidHeaders), ...testCase.extra }, fixtureUser: testCase.user };
+    headers: { host: testCase.host, ...(testCase.headers || androidHeaders), ...testCase.extra,
+      ...(testCase.token ? { authorization: `Bearer ${testCase.token}` } : {}) } };
   if (entry === "settings-action") {
     await routeAdminApi(req, {}, new URL("http://fixture/api/admin/settings/system/actions/sleep"), { ...securedDeps,
       adminSettingsService: { async runModuleSettingsActionResponse() { securedDispatches++; return { statusCode: 202, payload: { ok: true } }; } } });
   } else await securedRuntime.routeApi(req, {}, new URL("http://fixture/api/system/control"));
-  const allowed = testCase.allowed || (testCase.guestSleep && entry !== "settings-action");
+  const allowed = entry === "status" ? testCase.statusAllowed ?? testCase.allowed : testCase.allowed;
   assert.equal(securedResponse.status, allowed ? entry === "status" ? 200 : 202 : 403, `${testCase.name}: ${entry}`);
   if (allowed && entry === "status") {
     assert(securedResponse.payload.actions.some(action => action.id === "sleep"));
-    if (testCase.guestSleep) assert.deepEqual(securedResponse.payload.actions.map(action => action.id), ["sleep"]);
   }
   const expectedWrites = allowed && entry !== "status" ? 1 : 0;
   assert.equal(securedReads, expectedWrites, `${testCase.name}: reject before reading a command`);
   assert.equal(securedDispatches, expectedWrites, `${testCase.name}: reject before queuing any OS action`);
 }
-for (const action of ["shutdown", "restart", "cancel", "mute", "lock"]) {
+for (const action of ["sleep", "shutdown", "restart", "cancel", "mute", "lock"]) {
   securedDispatches = 0;
   await securedRuntime.routeApi({
     method: "POST",
     socket: { remoteAddress: "192.168.1.50" },
-    headers: { host: "192.168.1.20:29998", ...androidHeaders },
+    headers: { host: "192.168.1.20:29998", ...androidHeaders, authorization: `Bearer ${ordinary}` },
     fixtureAction: action
   }, {}, new URL("http://fixture/api/system/control"));
-  assert.equal(securedResponse.status, 403, `guest must be denied ${action}`);
+  assert.equal(securedResponse.status, 403, `ordinary account must be denied ${action}`);
   assert.equal(securedDispatches, 0);
 }
 console.log(`System control verification passed: ${cases.length * 3} actual network/admin gate cases, dispatch/failure status and safe real console launch (power actions mocked; no real OS action executed).`);
@@ -278,8 +278,10 @@ const taskPaths = {
   quick: path.join(taskFixtureDir, "quick.mjs")
 };
 const tasksOptions = { cwd: taskFixtureDir, ensureDataDir() {}, historyLimit: 1, tasksPath: taskPaths.history };
+const refreshed = new Set();
 const taskService = createAdminTaskService({ ...tasksOptions, onTaskDone(task) {
   if (task.scriptId === "fixture-refresh-failure") throw Error("synthetic index refresh failure");
+  refreshed.add(task.id);
 } });
 const taskChildren = new Map();
 
@@ -371,7 +373,74 @@ try {
   const nextQuick = await startTask("fixture-quick");
   await waitForTask(nextQuick);
   assert.equal(nextQuick.status, "done");
-  console.log("Admin task verification passed: retained live tasks, exclusive scans, stopped receipt, failure persistence and subsequent script run.");
+
+  // Delay delivery of close to the service so the real child's exit result
+  // remains observable while the task still owns its output drain.
+  const originalSpawn = childProcess.spawn;
+  let lateSignals = 0;
+  childProcess.spawn = (command, ...args) => {
+    if (command !== "taskkill") return originalSpawn(command, ...args);
+    lateSignals++;
+    const killer = new EventEmitter();
+    killer.stdout = new EventEmitter();
+    killer.stderr = new EventEmitter();
+    queueMicrotask(() => killer.emit("close", 1, null));
+    return killer;
+  };
+  syncBuiltinESMExports();
+  try {
+    for (const [exitCode, signal, expected] of [[0, null, "done"], [7, null, "error"], [null, "SIGTERM", "error"]]) {
+      const task = taskService.startProcessTask({ type: "fixture", scriptId: "fixture-late-close", label: "fixture draining output",
+        command: process.execPath, args: ["-e", signal ? "setTimeout(() => {}, 12000)" : `process.exit(${exitCode})`] });
+      const child = task.child;
+      const [finishTask] = child.listeners("close");
+      child.removeListener("close", finishTask);
+      const closed = once(child, "close");
+      if (signal) {
+        await once(child, "spawn");
+        assert.equal(child.kill(signal), true);
+      }
+      const outcome = await closed;
+      child.kill = () => { lateSignals++; return false; };
+      try {
+        assert.deepEqual(outcome, [exitCode, signal]);
+        const response = await requestStop(task);
+        assert.equal(response.status, 200);
+        assert.equal(response.payload.task.canStop, false);
+        assert.equal(response.payload.task.status, "running");
+        assert(taskService.hasRunningScript("fixture-late-close"), "exclusive work stays reserved until output closes");
+      } finally {
+        finishTask(...outcome);
+      }
+      assert.equal(task.status, expected);
+      assert.equal(refreshed.has(task.id), expected === "done");
+      const [terminal] = JSON.parse(fs.readFileSync(taskPaths.history, "utf8")).tasks;
+      assert.equal(terminal.id, task.id);
+      assert.equal(terminal.status, expected);
+      assert.equal(terminal.exitCode, exitCode);
+      assert(!taskService.hasRunningScript("fixture-late-close"));
+    }
+    assert.equal(lateSignals, 0, "no signal or taskkill command may target an exited child");
+  } finally {
+    childProcess.spawn = originalSpawn;
+    syncBuiltinESMExports();
+  }
+
+  const closingGallery = await startTask("image-library-rescan");
+  const closingLocal = await startTask("core-local-scan");
+  assert.equal((await requestStop(closingGallery)).status, 200);
+  taskService.beginStop();
+  assert.equal((await taskApi("POST", "/api/admin/scripts/run", { scriptId: "fixture-quick" })).status, 503);
+  await taskService.stop();
+  for (const task of [closingGallery, closingLocal]) {
+    assert.equal(task.status, "stopped");
+    assert.equal(task.child, null, "a stopped receipt must be backed by the child's close event");
+    assert.equal(task.logs.filter(line => line === "收到停止请求").length, 1);
+  }
+  const finalHistory = JSON.parse(fs.readFileSync(taskPaths.history, "utf8")).tasks;
+  assert.equal(finalHistory.length, 1);
+  assert.equal(finalHistory[0].status, "stopped", "shutdown persists the terminal task state before returning");
+  console.log("Admin task verification passed: retained live tasks, exclusive scans, failure receipts and physical shutdown drain.");
 } finally {
   for (const child of taskChildren.keys()) {
     if (child.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");

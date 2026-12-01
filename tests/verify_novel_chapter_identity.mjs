@@ -35,10 +35,10 @@ function python(code, args = [], input) {
     env: { ...process.env, PYTHONDONTWRITEBYTECODE:"1", PYTHONIOENCODING:"utf-8" } });
   assert.ifError(result.error); assert.equal(result.status, 0, result.stderr); return result.stdout;
 }
-function scan(dbPath, sourceRoot, file = null) {
+function scan(dbPath, sourceRoot, file = null, setup = "") {
   const args = [path.join(root,"tools/rescan_novel_library.py"), "--db", dbPath, ...(file ? ["--file", file, "--source-root", sourceRoot] : ["--root", sourceRoot])];
   assert(args.includes("--root") || args.includes("--source-root"));
-  return python("import runpy,sys; target=sys.argv[1]; sys.path.insert(0,'tools'); sys.argv=sys.argv[1:]; runpy.run_path(target,run_name='__main__')", args);
+  return python(`${setup}\nimport runpy,sys; target=sys.argv[1]; sys.path.insert(0,'tools'); sys.argv=sys.argv[1:]; runpy.run_path(target,run_name='__main__')`, args);
 }
 function vectorResult(vector, reconcile = reconcileChapters) {
   let allocated = 0;
@@ -270,6 +270,71 @@ test("real Python full scan and single reimport preserve exact chapter IDs and N
   assert.equal(full.book.progress.scrollRatio,0.6); assert.notEqual(full.catalogRevision,old.catalogRevision);
   scan(dbPath,source,file); const single=store.bookDetail(old.book.id); assert.deepEqual(single.chapters.map(c=>c.id),full.chapters.map(c=>c.id));
   assert.notEqual(single.catalogRevision,full.catalogRevision); assert.equal(single.book.progress.scrollRatio,0.6);
+});
+
+test("Python scan preserves the last good novel and progress when its TXT is unreadable or empty", () => {
+  const {store,dbPath} = fresh();
+  const source = owned(`source-${++number}`);
+  fs.mkdirSync(source);
+  const affectedFile = path.join(source, "affected.txt");
+  const healthyFile = path.join(source, "healthy.txt");
+  const firstChapter = "第一章 A\n\nexact first paragraph";
+  const secondChapter = "第二章 B\n\nexact second paragraph";
+  const text = `${firstChapter}\n\n${secondChapter}`;
+  fs.writeFileSync(affectedFile, text);
+  fs.writeFileSync(healthyFile, "healthy original text");
+  scan(dbPath, source);
+  const books = store.listBooks(new URL("http://synthetic.invalid")).books;
+  const affectedId = books.find(book => book.title === "affected").id;
+  const healthyId = books.find(book => book.title === "healthy").id;
+  const old = store.bookDetail(affectedId);
+  writeProgress(store, old, 2);
+  const affectedState = () => sql(dbPath, db => ({
+    book: db.prepare("SELECT * FROM novel_books WHERE id = ?").get(affectedId),
+    chapters: db.prepare("SELECT * FROM novel_chapters WHERE book_id = ? ORDER BY chapter_index").all(affectedId),
+    progress: db.prepare("SELECT * FROM novel_reading_state WHERE book_id = ?").get(affectedId)
+  }));
+  const prior = affectedState();
+  const inaccessible = `
+from pathlib import Path
+read = Path.read_text
+def reject_affected(file, *args, **kwargs):
+    if file.name == "affected.txt":
+        raise PermissionError("fixture read failure")
+    return read(file, *args, **kwargs)
+Path.read_text = reject_affected
+`;
+  fs.writeFileSync(path.join(source, "new-empty.txt"), "");
+  for (const [contents, setup, healthyText] of [
+    [text, inaccessible, "healthy edit during read failure"],
+    ["", "", "healthy edit during empty import"]
+  ]) {
+    fs.writeFileSync(affectedFile, contents);
+    fs.writeFileSync(healthyFile, healthyText);
+    const stdout = scan(dbPath, source, null, setup);
+    const summary = JSON.parse(stdout.slice(stdout.indexOf("{")));
+    assert.equal(summary.errors, 2, "both faulty inputs are reported");
+    assert.equal(summary.parsed, 1);
+    assert.deepEqual(affectedState(), prior, "old book, chapter bytes and the current reading anchor are intact");
+    assert.equal(store.chapterDetail(healthyId, 1).chapter.content, healthyText);
+    const newError = sql(dbPath, db => db.prepare("SELECT status, chapter_count, error FROM novel_books WHERE file_name = 'new-empty.txt'").get());
+    assert.equal(newError.status, "error");
+    assert.equal(newError.chapter_count, 0);
+    assert.match(newError.error, /没有有效章节/);
+  }
+  fs.writeFileSync(affectedFile, secondChapter);
+  scan(dbPath, source);
+  const restored = store.bookDetail(affectedId);
+  assert.equal(restored.chapters.length, 1, "a deliberately shorter readable source updates the catalogue");
+  assert.equal(restored.chapters[0].id, old.chapters[1].id);
+  assert.notEqual(restored.catalogRevision, prior.book.catalog_revision);
+  assert.equal(restored.book.progress.chapterIndex, 1);
+  assert.equal(restored.book.progress.scrollRatio, 0.6);
+
+  fs.unlinkSync(affectedFile);
+  scan(dbPath, source);
+  assert.equal(store.bookDetail(affectedId), null, "complete scans still retire actually missing source files");
+  assert.equal(affectedState().progress.reason, "book_missing");
 });
 
 test("Python replacement failure rolls back both full-scan and single-book paths", () => {

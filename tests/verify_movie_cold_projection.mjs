@@ -366,6 +366,85 @@ function verifyFastFieldsAndKeys() {
     assert.equal(measurement.queries[0].columns.length, 40);
   }
 }
+
+function verifyEpisodicMovieFacets() {
+  const env = environment({ count: 240, heavyBytes: 4096, cache: true, initialize(db, index) {
+    const insert = db.prepare("INSERT INTO tv_series_metadata(series_key,series_name,douban_title,rating,summary,updated_at) VALUES (?,?,?,?,?,?)");
+    for (const [kind, category] of [["tv", "cat0"], ["anime", "Animated"]]) {
+      const seriesName = kind === "tv" ? "Synthetic Series" : "Synthetic Anime";
+      const seriesKey = `${kind === "anime" ? "动漫:" : ""}${category}|${seriesName}`;
+      insert.run(seriesKey, seriesName, `Published ${seriesName}`, 7.5, "Episode metadata body", "v1");
+      for (let position = 1; position <= 6; position++) {
+        index.mediaItems.push(item(position, { id: `${kind}-${position}`, title: `Episode ${position}`, mediaKind: kind,
+          category, seriesName, personName: seriesName }));
+      }
+    }
+  } });
+  const route = { mode: "media", seriesKey: "cat0|Synthetic Series", limit: "2" };
+  const payload = (parameters = {}) => env.after.library.itemsPayload(request({ ...route, ...parameters }));
+  const before = measure(() => env.before.library.itemsPayload(request(route)));
+  const first = measure(() => payload());
+  assert.deepEqual(normalized(first.result), normalized(before.result));
+  assert.equal(JSON.stringify(normalized(first.result)), JSON.stringify(normalized(before.result)));
+  assert.equal(first.result.seriesSummary.tvSeries.summary, "Episode metadata body");
+  assert.equal(first.result.facets.mediaKinds.find(({ value }) => value === "movie").count, 240);
+  assert.equal(first.result.facets.categories.find(({ value }) => value === "cat0").count, 81);
+  assert.equal(first.movieReads, 1);
+  assert(first.queries[0].columns.includes("__movie_list_rowid"));
+  assert(first.copiedVariableBytes < before.copiedVariableBytes / 10, "movie bodies do not cross SQLite for episode facets");
+  assert.equal(env.db.isTransaction, false);
+
+  const later = measure(() => payload({ offset: "2" }));
+  assert.equal(later.movieReads, 0, "warm episode pagination uses the complete episodic plan");
+  assert.equal(later.result.listRevision, first.result.listRevision);
+  compare(env, { ...route, offset: "2" }, "warm later episodic page");
+  compare(env, { ...route, offset: "12", q: "Episode" }, "beyond the last episode search page");
+  for (const params of [{ kind: "anime" }, { category: "__fanhao_media_kind_tv__" }, { person: "Synthetic Series" }]) {
+    assert(compare(env, { mode: "media", ...params }, "mixed catalog facets with only episodic results")
+      .items.every(item => !item.movieMetadata));
+  }
+  const movies = compare(env, { mode: "media", kind: "movie", q: "Alias" }, "movie-bearing searches still use complete metadata");
+  assert(movies.items[0].movieMetadata.summary.length > 4096);
+
+  env.writer.exec("UPDATE movie_metadata SET summary='new movie body' WHERE media_id='M239'");
+  const invalidated = measure(() => payload());
+  assert.equal(invalidated.movieReads, 1, "committed movie-only changes still invalidate the cached media list");
+  assert.notEqual(invalidated.result.listRevision, first.result.listRevision);
+  assert.deepEqual(normalized(invalidated.result), normalized(first.result));
+
+  afterRead = () => env.writer.exec("UPDATE movie_metadata SET summary='mid-read movie update' WHERE media_id='M239'");
+  const raced = payload({ sort: "rating" });
+  const stable = payload({ sort: "rating" });
+  assert.notEqual(raced.listRevision, stable.listRevision, "a concurrent commit cannot make a cold episodic page reusable");
+  assert.equal(payload({ sort: "rating" }).listRevision, stable.listRevision);
+  assert.deepEqual(normalized(raced), normalized(stable));
+
+  fault = { phase: "all", matches: sql => isMovieRead(sql) && sql.includes("__movie_list_rowid"), error: new Error("private facet projection fault") };
+  const status = env.after.metadata.listRevision("media");
+  const fallback = measure(() => payload({ sort: "size" }));
+  assert.equal(fault, null);
+  assert.equal(fallback.movieReads, 1);
+  assert(!fallback.queries[0].columns.includes("__movie_list_rowid"), "optional read failure retries through the established bulk projection");
+  assert.equal(env.after.metadata.listRevision("media"), status, "recovered optional read does not introduce a false failure epoch");
+  assert.equal(env.db.isTransaction, false);
+  compare(env, { ...route, sort: "size" }, "recovered episode facets");
+
+  env.db.exec("UPDATE movie_metadata SET cover_bytes=9007199254740993 WHERE media_id='M239'");
+  const failure = quiet(() => compare(env, route, "unsafe integer in unused movie still triggers both owners' bulk failures"));
+  assert.equal(failure.warnings.length, 2);
+  assert.notEqual(env.after.metadata.listRevision("media"), status);
+  env.db.exec("UPDATE movie_metadata SET cover_bytes=NULL WHERE media_id='M239'");
+  env.db.prepare("UPDATE movie_metadata SET aka_json=? WHERE media_id='M239'").run('[{"toString":null}]');
+  for (const owner of [env.before, env.after]) {
+    assert.throws(() => owner.library.itemsPayload(request(route)), TypeError, "movie title conversion failures still propagate");
+    assert.equal(env.db.isTransaction, false);
+  }
+  env.db.exec("UPDATE movie_metadata SET aka_json='[]' WHERE media_id='M239'");
+  compare(env, route, "episode facets recover from both malformed rows");
+  comparisons += 4;
+  errors += 4;
+}
+
 function verifyCopyAndParseBudget() {
   const env = environment({ count: 13000, heavyBytes: 4096, cache: true });
   const measurements = [];
@@ -397,7 +476,7 @@ try {
   for (const value of [null, Buffer.alloc(0), Buffer.from([7]), "", "text", "\0tail", "head\0tail", 0, 3, -3, 0.5]) {
     env.db.prepare("UPDATE movie_metadata SET cover_blob=?").run(value); compare(env, {}, "native cover truth conversion");
   }
-  verifyJsonAndPublication(); verifyNativeFailures(); verifyLegacySchemas(); verifyTransactions(); verifyPreparedPlanBudgets(); verifyOpaqueProvidersAndHiddenColumns(); verifyOptionalFailuresAndSynchronousErrors(); verifyFastFieldsAndKeys();
+  verifyJsonAndPublication(); verifyNativeFailures(); verifyLegacySchemas(); verifyTransactions(); verifyPreparedPlanBudgets(); verifyOpaqueProvidersAndHiddenColumns(); verifyOptionalFailuresAndSynchronousErrors(); verifyFastFieldsAndKeys(); verifyEpisodicMovieFacets();
   console.log(`movie-cold-projection contracts: ${comparisons} complete DTO/wire comparisons, ${errors} error/fallback contracts PASS`);
   const measurements = verifyCopyAndParseBudget();
   console.log(JSON.stringify({ fixture: "movie-cold-projection", comparisons, errors, measurements }, null, 2));

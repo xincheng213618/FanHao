@@ -187,13 +187,14 @@ async function verifyPersistentPointReads() {
   const measuredFactory = process.argv.includes("--legacy-persistent-snapshot") ? legacyFactory : createVideoProbeCacheService;
   const db = new DatabaseSync(":memory:"), owners = [];
   const signature = { size: 1, cacheMtime: "library:version-1" };
+  const updatedAt = "2026-11-20T00:00:00.000Z";
   try {
     createVideoProbeCacheService({ getDb: () => db }).start();
-    const insert = db.prepare("INSERT INTO video_probe_cache VALUES(?,?,1,'library:version-1',1,?,?,'private')");
+    const insert = db.prepare("INSERT INTO video_probe_cache VALUES(?,?,1,'library:version-1',1,?,?,?)");
     db.exec("BEGIN");
     for (let index = 0; index < 10000; index++) {
       const entry = file(`persisted-${index}`), value = { duration: index + 1, videoCodec: index % 3 ? "h264" : "vp9", audioCodec: "aac", width: 1920, height: 1080 };
-      insert.run(entry.id, entry.path, index % 5 ? "ok" : "unavailable", index % 5 ? JSON.stringify(value) : null);
+      insert.run(entry.id, entry.path, index % 5 ? "ok" : "unavailable", index % 5 ? JSON.stringify(value) : null, updatedAt);
     }
     db.exec("COMMIT");
     function owner(factory) {
@@ -205,7 +206,7 @@ async function verifyPersistentPointReads() {
         return { all: (...args) => { const rows = statement.all(...args); counts.fullRows += rows.length; return rows; },
           get: (...args) => { counts.reads++; assert.equal(db.prepare("PRAGMA busy_timeout").get().timeout, 0); return statement.get(...args); } };
       } };
-      const persistentCache = factory({ getDb: () => controlledDb, warn: () => {} });
+      const persistentCache = factory({ getDb: () => controlledDb, now: () => updatedAt, warn: () => {} });
       assert.equal(persistentCache.start(), true);
       const service = fixture({ cacheLimit: 512, persistentCache,
         safeStat: () => assert.fail("persisted identities need no stat"), statFile: async () => assert.fail("persisted identities need no stat"),
@@ -224,11 +225,13 @@ async function verifyPersistentPointReads() {
     assert.equal(current.counts.fullRows, 0);
     assert.deepEqual(current.service.diagnostics(), { cached: 512, resolved: 512, owners: 0, inflight: 0 });
     for (let index = 900; index < 1000; index++) {
+      const reads = current.counts.reads;
       const entry = file(`persisted-${index}`);
       assert.deepEqual(await current.service.playInfoForFileAsync(entry), await previous.service.playInfoForFileAsync(entry));
       assert.deepEqual(current.service.playInfoForFile(entry), previous.service.playInfoForFile(entry));
+      assert.equal(current.counts.reads, reads + (index % 5 ? 0 : 2),
+        "positive hot probes skip SQLite, and each failure checks its durable retry window");
     }
-    assert.equal(current.counts.reads, 1000, "both async and sync hot playback add zero persistent reads");
 
     const entry = file("persisted-2001"), changed = { duration: 987, videoCodec: "hevc", audioCodec: "aac" };
     db.prepare("UPDATE video_probe_cache SET probe_json=? WHERE file_id=?").run(JSON.stringify(changed), entry.id);
@@ -407,6 +410,52 @@ async function verifyHttpResponsiveness() {
   }
 }
 
+async function verifyRetryAfterFailedProbe() {
+  const db = new DatabaseSync(":memory:");
+  const entry = file("retry-failed-probe");
+  const alternate = file("retry-probe-disk-alias");
+  let clock = Date.parse("2026-11-20T00:00:00Z");
+  const cache = () => createVideoProbeCacheService({ getDb: () => db, now: () => new Date(clock).toISOString() });
+  const original = fixture({ persistentCache: cache(), probeWaitMs: 0 });
+  const reopened = fixture({ persistentCache: cache(), probeWaitMs: 0 });
+  original.source(entry);
+  original.source(alternate);
+  reopened.source(entry);
+  try {
+    const failed = original.service.playInfoForFileAsync(entry);
+    await complete(original, 0, 0, "", Object.assign(new Error("temporary probe timeout"), { killed: true }));
+    assert.equal((await failed).duration, null);
+    assert.equal(cache().set(alternate, { size: 1, mtimeMs: 1, dev: 1, ino: 1 }, null), true);
+    const cacheStamp = db.prepare("SELECT source_mtime, updated_at FROM video_probe_cache WHERE file_id = ?");
+    const diskFailure = cacheStamp.get(alternate.id);
+
+    clock += 29_000;
+    assert.equal((await original.service.playInfoForFileAsync(entry)).duration, null);
+    assert.equal((await reopened.service.playInfoForFileAsync(entry)).duration, null);
+    assert.equal(reopened.calls.length, 0, "an unchanged failing file backs off even across reopened services");
+    assert.equal((await original.service.playInfoForFileAsync(alternate)).duration, null);
+    assert.equal(original.service.playInfoForFile(alternate).duration, null);
+    assert.deepEqual(cacheStamp.get(alternate.id), diskFailure, "reads through another signature cannot extend the backoff");
+
+    clock += 2_000;
+    const retried = original.service.playInfoForFileAsync(entry);
+    await complete(original, 1, 67);
+    assert.equal((await retried).duration, 67, "transient failure must not pin a fallback to an unchanged file");
+    assert.equal((await reopened.service.playInfoForFileAsync(entry)).duration, 67, "a previous negative read cannot shadow the recovered result");
+    assert.equal(reopened.calls.length, 0);
+
+    clock += 86_400_000;
+    const before = original.stats();
+    assert.equal((await original.service.playInfoForFileAsync(entry)).duration, 67);
+    assert.equal(original.stats(), before, "positive cached probes retain the stat-free path");
+    assert.equal(original.calls.length, 2);
+  } finally {
+    await Promise.all([original.service.stop(), reopened.service.stop()]);
+    db.close();
+  }
+}
+
+await verifyRetryAfterFailedProbe();
 await verifySourceUpdates();
 await verifyDiskIdentities();
 await verifyClearAndRetention();

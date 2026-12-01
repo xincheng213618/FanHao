@@ -48,7 +48,13 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture"), key = `${url.pathname}${url.search}`;
     requests.set(key, (requests.get(key) || 0) + 1);
-    if (req.headers["x-fixture-owner"] && url.pathname.startsWith("/api/")) res.setHeader("X-FanHao-Account-Owner", req.headers["x-fixture-owner"]);
+    if (url.pathname.startsWith("/api/")) {
+      const owner = String(req.headers["x-fixture-owner"] || "guest");
+      // The default synthetic guest represents a trusted loopback connection.
+      res.setHeader("X-FanHao-Account-Owner", owner);
+      res.setHeader("X-FanHao-Account-Role", owner === "guest" ? "guest" : "user");
+      res.setHeader("X-FanHao-Library-Admin", owner === "guest" ? "1" : "0");
+    }
     try {
       const syntheticAdd = req.method === 'POST' && url.pathname === '/api/manga/add';
       const syntheticMutation = syntheticAdd || (req.method === "POST" && /^\/api\/manga\/[CD]\/update$/.test(url.pathname))
@@ -770,6 +776,115 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         assert.equal(countRequests(url => url.pathname.startsWith('/api/')), reads, 'directory filtering and clearing must issue zero additional API requests');
       } finally { comicSnapshots.delete('C'); await page.close(); }
     });
+    await run('directory search: a large catalog reuses ordered query matches', async () => {
+      const size = 3000;
+      const original = catalogComic('C', Array.from({ length: size }, (_, index) => index + 1));
+      const hits = [];
+      for (const chapter of original.chapters) {
+        if (chapter.index % 100 !== 0) continue;
+        chapter.title = `Synthetic Arc ${chapter.index}`;
+        hits.push(chapter.index);
+      }
+      comicSnapshots.set('C', original);
+      const page = await newPage({ real: true, route: '/manga/C' });
+      try {
+        await detailTitle(page, 'Comic C'); await tick(page);
+        const input = page.locator('.manga-directory-search-input');
+        const reads = countRequests(url => url.pathname.startsWith('/api/'));
+        await input.fill('Synthetic Arc');
+        assert.deepEqual(await visibleDirectoryIndices(page), hits);
+        const directions = Array.from({ length: 24 }, (_, step) => step % 4 === 0 ? -1 : 1);
+        const queries = ['Synthetic Arc 1', 'Synthetic Arc 10', 'Synthetic Arc 100'];
+        const measured = await input.evaluate((node, { directions, queries }) => {
+          const list = document.querySelector('.manga-chapter-list'), form = node.form;
+          const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'hidden');
+          let visits = 0;
+          Object.defineProperty(HTMLElement.prototype, 'hidden', { ...descriptor, get() {
+            if (this.parentElement === list) visits++;
+            return descriptor.get.call(this);
+          } });
+          try {
+            const next = form.querySelector('[data-action="next-match"]'), previous = form.querySelector('[data-action="previous-match"]');
+            const ordered = directions.map(direction => {
+              (direction === 1 ? next : previous).click();
+              return Number(list.querySelector('.is-search-match')?.dataset.chapterIndex);
+            });
+            const navigationVisits = visits;
+            visits = 0;
+            for (const query of queries) {
+              node.value = query;
+              node.dispatchEvent(new InputEvent('input', { bubbles: true }));
+            }
+            return { ordered, navigationVisits, refinementVisits: visits, focused: node === document.activeElement };
+          } finally { Object.defineProperty(HTMLElement.prototype, 'hidden', descriptor); }
+        }, { directions, queries });
+        console.log('MEASURE manga directory match reuse', JSON.stringify({ chapters: size, matches: hits.length, actions: directions.length,
+          refinements: queries.length, navigationVisits: measured.navigationVisits, refinementVisits: measured.refinementVisits }));
+        assert.equal(measured.navigationVisits, 0, 'match navigation must reuse queried rows without walking the chapter DOM');
+        assert(measured.refinementVisits <= 43, `query refinement must examine only prior matches, received ${measured.refinementVisits} visibility reads`);
+        let index = 0;
+        const expectedOrder = directions.map(direction => {
+          index = (index + direction + hits.length) % hits.length;
+          return hits[index];
+        });
+        assert.deepEqual(measured.ordered, expectedOrder);
+        assert.equal(measured.focused, true);
+        assert.equal(await page.locator('.manga-chapter-row.is-search-match').count(), 0);
+        assert.deepEqual(await visibleDirectoryIndices(page), [100, 1000]);
+        await input.fill('Synthetic Arc');
+        assert.deepEqual(await visibleDirectoryIndices(page), hits, 'widening a query must restore its complete result');
+        await input.press('Enter');
+        assert.equal(await page.locator('.manga-chapter-row[data-chapter-index="100"] button').evaluate(button => button === document.activeElement), true);
+        await input.fill('');
+        assert.deepEqual(await directorySearchNumbers(page), [size, size]);
+        assert.equal(countRequests(url => url.pathname.startsWith('/api/')), reads);
+      } finally { comicSnapshots.delete('C'); await page.close(); }
+    });
+    await run('directory catalog publication: one changed chapter leaves the rest of a large catalogue untouched', async () => {
+      const indices = Array.from({ length: 3000 }, (_, index) => index + 1);
+      comicSnapshots.set('C', catalogComic('C', indices));
+      const page = await newPage({ real: true, route: '/manga/C' });
+      const update = hold((url, req) => req.method === 'POST' && url.pathname === '/api/manga/C/update');
+      let detail, library;
+      try {
+        await detailTitle(page, 'Comic C'); await page.locator('[data-action="update"]').click(); await requested(update);
+        const input = page.locator('.manga-directory-search-input');
+        await input.fill('chapter 2');
+        const counts = await directorySearchNumbers(page);
+        await input.evaluate(node => {
+          const list = document.querySelector('.manga-chapter-list');
+          const rows = [...list.children];
+          const mutations = [];
+          const observer = new MutationObserver(records => mutations.push(...records));
+          observer.observe(list, { attributes: true, childList: true, characterData: true, subtree: true });
+          window.__directoryPublication = () => {
+            mutations.push(...observer.takeRecords());
+            observer.disconnect();
+            const touched = mutations.map(record => {
+              const element = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
+              return element?.closest('.manga-chapter-row')?.dataset.chapterIndex || '';
+            });
+            return { touched, retained: rows.every((row, index) => list.children[index] === row), focused: document.activeElement === node };
+          };
+        });
+        const changed = catalogComic('C', indices);
+        Object.assign(changed.chapters[1999], { title: 'Chapter 2000 edited', status: 'pending', downloadedCount: 0 });
+        comicSnapshots.set('C', changed);
+        detail = hold((url, req) => req.method === 'GET' && url.pathname === '/api/manga/C');
+        library = hold(url => url.pathname === '/api/manga');
+        await settle(page, update); await requested(detail); await requested(library); await settle(page, detail); await settle(page, library);
+        const updated = page.locator('.manga-chapter-row[data-chapter-index="2000"]');
+        await updated.getByText('Chapter 2000 edited').waitFor();
+        const publication = await page.evaluate(() => __directoryPublication());
+        assert.equal(publication.touched.filter(index => index !== '2000').length, 0, 'a revised chapter must not write to unchanged directory rows');
+        assert(publication.touched.includes('2000') && publication.retained && publication.focused);
+        assert.equal(await updated.locator('button').isDisabled(), true);
+        assert.equal(await updated.locator('a').count(), 0);
+        assert.deepEqual(await directorySearchNumbers(page), counts);
+        await input.fill('ＥＤＩＴＥＤ');
+        assert.deepEqual(await visibleDirectoryIndices(page), [2000], 'changed chapter titles must refresh their normalized search text');
+      } finally { update.release(); detail?.release(); library?.release(); comicSnapshots.delete('C'); await page.close(); }
+    });
     await run('directory search: native keyboard opens the available match on a narrow screen', async () => {
       comicSnapshots.set('C', searchableCatalogComic('C'));
       const page = await newPage({ real: true, route: '/manga/C' });
@@ -855,6 +970,11 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         try {
           await detailTitle(page, 'Comic C'); await page.locator('[data-action="update"]').click(); await requested(update);
           const input = page.locator('.manga-directory-search-input'); await input.fill('alpha');
+          const nextMatch = page.getByRole('button', { name: '下一条匹配' });
+          await nextMatch.click();
+          const highlight = page.locator('.manga-chapter-row.is-search-match');
+          assert.equal(await highlight.getAttribute('data-chapter-index'), '127');
+          await input.focus();
           await input.evaluate((node, composing) => {
             if (composing) node.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '候选' }));
             node.value = '  ＡＬＰＨＡ  '; node.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: composing, inputType: composing ? 'insertCompositionText' : 'insertText', data: 'ＡＬＰＨＡ' }));
@@ -865,17 +985,22 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
           const changed = searchableCatalogComic('C');
           changed.chapters.find(chapter => chapter.index === 127).status = 'pending'; changed.chapters.find(chapter => chapter.index === 127).downloadedCount = 0;
           Object.assign(changed.chapters.find(chapter => chapter.index === 128), { status: 'done', downloadedCount: 3 });
-          changed.chapters.push({ index: 1001, title: 'Alpha New', status: 'done', downloadedCount: 3, imageCount: 3 }); changed.chapterCount = 1001;
+          changed.chapters.unshift({ index: 1001, title: 'Alpha New', status: 'done', downloadedCount: 3, imageCount: 3 }); changed.chapterCount = 1001;
           comicSnapshots.set('C', changed);
           detail = hold((url, req) => req.method === 'GET' && url.pathname === '/api/manga/C'); library = hold(url => url.pathname === '/api/manga');
           await settle(page, update); await requested(detail); await requested(library); await settle(page, detail); await settle(page, library);
           await page.waitForFunction(() => Boolean(document.querySelector('.manga-chapter-row[data-chapter-index="1001"]')));
           assert.deepEqual(await input.evaluate(node => [node === __directoryInput, __directoryChain.every(ancestor => ancestor.isConnected), node === document.activeElement, node.value, node.selectionStart, node.selectionEnd, __directoryBlur]),
             [true, true, true, '  ＡＬＰＨＡ  ', 2, 7, 0], 'background directory metadata must retain the complete live input ancestry, raw text, selection and focus');
-          assert.deepEqual(await visibleDirectoryIndices(page), [127, 128, 1001]); assert.deepEqual(await directorySearchNumbers(page), [3, 1001]);
+          assert.deepEqual(await visibleDirectoryIndices(page), [1001, 127, 128]); assert.deepEqual(await directorySearchNumbers(page), [3, 1001]);
           assert.equal(await page.locator('.manga-chapter-row[data-chapter-index="127"] button').isDisabled(), true);
           assert.equal(await page.locator('.manga-chapter-row[data-chapter-index="128"] button').isEnabled(), true, 'matching rows must use the latest download availability rather than their old captured status');
           if (composing) await input.evaluate(node => node.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '候选' })));
+          assert.equal(await highlight.getAttribute('data-chapter-index'), '127', 'publication must preserve a retained active match');
+          await nextMatch.press('Enter');
+          assert.equal(await highlight.getAttribute('data-chapter-index'), '128', 'next must continue after the retained row in the published order');
+          await nextMatch.press('Enter');
+          assert.equal(await highlight.getAttribute('data-chapter-index'), '1001', 'navigation must wrap to a newly published match');
           const reads = countRequests(url => url.pathname.startsWith('/api/')); await input.fill('Alpha New'); await input.press('Enter');
           assert.equal(await page.locator('.manga-chapter-row[data-chapter-index="1001"] button').evaluate(node => node === document.activeElement), true);
           assert.equal(countRequests(url => url.pathname.startsWith('/api/')), reads);
@@ -918,12 +1043,14 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
           const directory = document.querySelector('.manga-chapter-list'), hero = document.querySelector('.manga-detail-hero');
           const originalFetch = window.fetch;
           window.__pollSamples = [];
-          let start = null;
+          let start = null, directoryReads = 0;
+          const children = Object.getOwnPropertyDescriptor(Element.prototype, 'children').get;
+          Object.defineProperty(directory, 'children', { get() { directoryReads++; return children.call(this); } });
           window.fetch = async (url, options) => {
             const response = await originalFetch(url, options);
             if (new URL(url, location.href).pathname === '/api/manga/C/update' && (options?.method || 'GET') === 'GET') {
               const json = response.json.bind(response);
-              response.json = async () => { const data = await json(); start = performance.now(); return data; };
+              response.json = async () => { const data = await json(); start = performance.now(); directoryReads = 0; return data; };
             }
             return response;
           };
@@ -931,7 +1058,7 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
             if (start == null || !records.some(record => hero.contains(record.target))) return;
             const elapsedMs = performance.now() - start;
             const directoryMutations = records.filter(record => directory.contains(record.target)).length;
-            __pollSamples.push({ elapsedMs, directoryMutations });
+            __pollSamples.push({ elapsedMs, directoryMutations, directoryReads });
             start = null;
           });
           const options = { subtree: true, childList: true, attributes: true };
@@ -946,7 +1073,8 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         const samples = await page.evaluate(() => __pollSamples);
         console.log(`MANGA_DIRECTORY_POLL_MEASUREMENT ${JSON.stringify(samples)}`);
         assert.equal(samples.length, polls.length);
-        assert(samples.every(sample => sample.directoryMutations === 0), 'update progress polls must leave the mounted chapter directory untouched');
+        assert(samples.every(sample => sample.directoryMutations === 0 && sample.directoryReads === 0),
+          'update progress polls must leave the mounted chapter directory untouched');
         comicSnapshots.set('C', { ...original, chapters: original.chapters.map(chapter => chapter.index === 2000 ? { ...chapter, title: 'Changed after update' } : chapter) });
         await requested(complete); await settle(page, complete);
         await page.locator('.manga-chapter-row[data-chapter-index="2000"]').getByText('Changed after update').waitFor();
@@ -3111,9 +3239,10 @@ function chapter(id, index, imageCount = 3, dimensions = null) { return { index,
 function harness() {
   return `<!doctype html><meta charset=utf-8><link rel=stylesheet href=/modules/photos/manga.css><style>body{margin:0;background:#1c2220;color:white}main{max-width:1050px;margin:auto}</style><main><div id=statsRow></div><div id=workGrid></div></main><script type=module>
 import {createMangaPage} from '/modules/photos/manga-page.js';
+import {captureWebAccount,checkWebAccountResponse} from '/platform/accounts/session-context.js';
 const state={activeView:'manga',manga:{data:{comics:${JSON.stringify([comic("C"), comic("D")])}},comic:null,chapter:null,loading:false,status:''}};
 const els={workGrid:document.querySelector('#workGrid'),statsRow:document.querySelector('#statsRow')},noop=()=>{};
-const api=async(url,options={})=>{const res=await fetch(url,options),data=await res.json();if(!res.ok)throw new Error(data.error||'controlled error');return data;};
+const api=async(url,options={})=>{const account=captureWebAccount(),res=await fetch(url,options),data=await res.json();checkWebAccountResponse(res,account);if(!res.ok)throw new Error(data.error||'controlled error');return data;};
 const route=(overrides={})=>{const id=overrides.mangaComicId??state.manga.comic?.id??'',chapter=overrides.mangaChapterIndex??state.manga.chapter?.index??'';history.replaceState(null,'',id?'/manga/'+id+(chapter?'/read/'+chapter:''):'/manga');};
 const page=createMangaPage({api,state,els,formatNumber:value=>new Intl.NumberFormat('zh-CN').format(value||0),formatDateTime:value=>String(value||''),cancelScheduledWorkRendering:noop,disconnectPeopleIndexAutoload:noop,resetProgressiveCoverLoading:noop,hidePersonProfile:noop,setMainHeader:noop,writeStoredFlag:noop,pushRoute:route,syncRouteAfterNavigation:options=>{if(!options?.skipRoute)route(options?.routeOverrides)}});
 window.fixture={state,page,pending:[],ready:true};page.enter({skipRoute:true,deferInitialLoad:true});

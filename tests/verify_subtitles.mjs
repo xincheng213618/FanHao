@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { convertSubtitle, isSubtitleFile, matchSubtitleCandidates, SUBTITLE_LIMITS } from "../lib/subtitles.js";
+import { convertSubtitle, createNamedSubtitleLookup, isNamedSubtitleForVideo, isSubtitleFile, matchSubtitleCandidates, SUBTITLE_LIMITS } from "../lib/subtitles.js";
 
 let checks = 0;
 function check(name, callback) {
@@ -16,6 +16,14 @@ function expectError(callback, code, statusCode = 422) {
 check("supported sidecars are exactly SRT ASS SSA VTT", () => {
   for (const name of ["movie.srt", "MOVIE.ASS", "a.SSA", "字幕.vtt"]) assert.equal(isSubtitleFile(name), true);
   for (const name of ["movie.srt.exe", "movie.txt", "movie.srt?x", "ass", null]) assert.equal(isSubtitleFile(name), false);
+});
+check("indexed named sidecars retain the pairwise matcher order and identities", () => {
+  const candidates = ["AB-123.srt", "ａｂ－１２３.zh-CN.ssa", "AB-123.zh-CN.forced.vtt", "ab-123-2.en.ass", "AB-123-CD1.vtt",
+    "AB-123-CD1.ja.srt", "AB-123-CD2.zh-CN.vtt", "AB-123.en.txt", "AA-143 第三部.ja.ass", "Demo.EN.srt", "Demo.srt", "字幕.vtt"].map(name => file(name));
+  const find = createNamedSubtitleLookup(candidates);
+  for (const videoName of ["AB-123.mp4", "ab-123-2.mp4", "AB-123-CD1.mp4", "ab-123-cd2.MP4", "AA-143 第三部.wmv", "Demo.mp4", "Demo.EN.mp4", "字幕.mkv", ".mp4", "unmatched.mp4"]) {
+    assert.deepEqual(find(videoName), candidates.filter(subtitle => isNamedSubtitleForVideo(videoName, subtitle.name)));
+  }
 });
 check("SRT timestamps, commas and multiline content", () => {
   const result = convertSubtitle(srt, { name: "movie.srt" });
@@ -176,6 +184,18 @@ check("matching does not mutate files or manufacture tracks", () => {
   assert.equal(matchSubtitleCandidates(video, [video], subtitles)[0].match, "manual");
   assert.equal(JSON.stringify({ video, subtitles }), before);
   assert.deepEqual(matchSubtitleCandidates(video, [video], []), []);
+});
+
+check("a marked Jasna copy can use only the exact same-directory source subtitle", () => {
+  const beside = (name, dir = "G:/fixture") => ({ ...file(name), path: `${dir}/${name}` });
+  const source = beside("AB-123-2.mp4"), output = beside("AB-123-2-LTX [LTX 本地].mp4");
+  const videos = [source, output, beside("AB-123-1.mp4")];
+  const originalSubtitle = beside("AB-123-2.zh-CN.srt");
+  const subtitles = [originalSubtitle, beside("AB-123.zh-CN.srt"), beside("AB-123-1.zh-CN.srt"), beside(originalSubtitle.name, "G:/elsewhere")];
+  const candidates = matchSubtitleCandidates(output, videos, subtitles);
+  assert.deepEqual(candidates.map(({ match }) => match), ["source", "manual", "manual", "manual"]);
+  assert.strictEqual(candidates.find(({ autoSelect }) => autoSelect).file, originalSubtitle);
+  assert.equal(matchSubtitleCandidates(output, [...videos, beside("AB-123-2.mkv")], [originalSubtitle])[0].match, "manual");
 });
 
 console.log(`subtitles: ok (${checks} behavior checks: encodings, safe SRT/ASS/SSA/VTT, limits, offsets, matching and volume ambiguity)`);

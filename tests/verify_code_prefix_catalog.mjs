@@ -149,16 +149,25 @@ assert.equal(lookup.items.at(-1).searchCode, "300MIUM-124");
 assert.equal(lookup.duplicateCount, 1);
 assert.ok(lookupMissingReads.includes("IPX-999"));
 assert.ok(!JSON.stringify(lookup).includes("Synthetic"), "the API must not echo a pasted path");
+const compactLookup = service.lookupPayload([
+  "MIUM-123", "X:\\Synthetic\\300MIUM123-CD2.mkv", "300MIUM_123", "300ＭＩＵＭ１２４", "300mium—124"
+].join("\n"));
+assert.deepEqual(compactLookup.items.map(({ line, code, status }) => [line, code, status]), [
+  [1, "MIUM-123", "unknown"], [2, "300MIUM-123", "local"], [4, "300MIUM-124", "known"]
+], "compact and separator variants may alias each other but must keep the numeric prefix distinct");
+assert.equal(compactLookup.duplicateCount, 2);
 assert.throws(() => service.lookupPayload(Array(101).fill("IPX-001").join("\n")), { statusCode: 400 });
 assert.throws(() => service.lookupPayload("x".repeat(16_001)), { statusCode: 400 });
 let response;
 const catalogDeps = { codePrefixService: service, readJsonBody, sendJson: (_res, status, body) => { response = { status, body }; } };
 const lookupUrl = new URL("http://fixture/api/code-prefixes/lookup");
-for (const [body, status] of [[JSON.stringify({ input: lookupInput }), 200], ["{", 400], [JSON.stringify({ input: "" }), 400], ["x".repeat(65_537), 413]]) {
+for (const [body, status, expected] of [[JSON.stringify({ input: lookupInput }), 200, lookup],
+  [JSON.stringify({ input: "300mium123\n300mium—124" }), 200, { items: compactLookup.items.slice(1).map((item, index) => ({ ...item, line: index + 1 })), duplicateCount: 0 }],
+  ["{", 400], [JSON.stringify({ input: "" }), 400], ["x".repeat(65_537), 413]]) {
   const request = Readable.from([body]); request.method = "POST";
   assert.equal(await routeCatalogApi(request, {}, lookupUrl, catalogDeps), true);
   assert.equal(response.status, status);
-  if (status === 200) assert.deepEqual(response.body, lookup);
+  if (status === 200) assert.deepEqual(response.body, expected);
 }
 
 const exactDb = new DatabaseSync(":memory:");
@@ -176,12 +185,30 @@ try {
       (2, 'fix0012', 'FIX-0012', 'Fixture twelve', 'ok');
   `);
   const reads = [];
+  let failOneExactRead = false;
+  const exactOwner = {
+    prepare(sql) {
+      reads.push(sql);
+      const statement = exactDb.prepare(sql);
+      return sql.includes("w.code_search = ?") ? {
+        all(needle) {
+          if (failOneExactRead && needle === "batch101") {
+            failOneExactRead = false;
+            throw new Error("held exact statement read");
+          }
+          return statement.all(needle);
+        }
+      } : statement;
+    }
+  };
+  const warnings = [];
   const missing = createMissingCodeSearchService({
     dbBoolOrNull: (value) => value === null ? null : Boolean(value),
-    getCoreDb: () => ({ prepare(sql) { reads.push(sql); return exactDb.prepare(sql); } }),
+    getCoreDb: () => exactOwner,
     normalizeWorkCode: (value) => value,
     parseJsonTextArray: () => [],
-    storedWorkCodeKey: (value) => value.replaceAll("-", "").toLowerCase()
+    storedWorkCodeKey: (value) => value.replaceAll("-", "").toLowerCase(),
+    warn: (...args) => warnings.push(args)
   });
   const ids = (works) => works.map(({ id }) => id);
   assert.deepEqual(ids(missing.search("FIX-001", { exact: true })), ["1"]);
@@ -192,6 +219,35 @@ try {
   assert.deepEqual(ids(fromCache), ["1"], "exact lookup can read a warm prefix cache");
   assert.equal(fromCache[0].indexedCode, "FIX-001", "exact results preserve the original indexed code");
   assert.equal(reads.length, cachedReads);
+
+  const numbered = Array.from({ length: 100 }, (_, index) => `BATCH-${100 + index}`);
+  const insert = exactDb.prepare("INSERT INTO works(id, code_search, code, title, status) VALUES (?, ?, ?, ?, 'ok')");
+  for (const [index, code] of numbered.entries()) insert.run(100 + index, code.replace("-", "").toLowerCase(), code, `Numbered work ${index}`);
+  const exactLookup = createCodePrefixService({
+    withWorkSearchReadStatus: missing.withReadStatus,
+    fastMissingCodeSearch: missing.search,
+    localWorkByCodeKey: () => new Map(),
+    localSearchWorkByCodeKey: () => new Map()
+  });
+  const input = numbered.join("\n");
+  const lookupSql = () => reads.filter(sql => sql.includes("w.code_search = ?")).length;
+  const expected = numbered.map((code, index) => ({ line: index + 1, code, status: "known", title: `Numbered work ${index}`, searchCode: code }));
+  const preparesBeforeLookup = lookupSql();
+  assert.deepEqual(exactLookup.lookupPayload(input), { items: expected, duplicateCount: 0 });
+  assert.equal(lookupSql() - preparesBeforeLookup, 1, "100 exact lookups reuse one query within the batch");
+
+  exactDb.exec("ALTER TABLE works DROP COLUMN fields_json; ALTER TABLE works DROP COLUMN javdb_tags_json;");
+  const preparesBeforeLegacy = lookupSql();
+  assert.deepEqual(exactLookup.lookupPayload(input), { items: expected, duplicateCount: 0 });
+  assert.equal(lookupSql() - preparesBeforeLegacy, 3, "the next batch rediscovers optional legacy columns once");
+
+  failOneExactRead = true;
+  const shortInput = numbered.slice(0, 3).join("\n");
+  const preparesBeforeFailure = lookupSql();
+  assert.throws(() => exactLookup.lookupPayload(shortInput), { statusCode: 503 });
+  assert.equal(lookupSql() - preparesBeforeFailure, 6, "discard a failed statement before reading the next code");
+  assert.deepEqual(warnings, [["[fast-code-search]", "held exact statement read"]]);
+  assert.deepEqual(exactLookup.lookupPayload(shortInput), { items: expected.slice(0, 3), duplicateCount: 0 });
 } finally { exactDb.close(); }
 
 const summaries = service.summaries(new URL("http://fanhao.local/api/code-prefixes?sort=count"));

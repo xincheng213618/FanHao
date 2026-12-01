@@ -209,7 +209,7 @@ try {
   }
   const integerKeys = database();
   for (const [index, id] of ["9223372036854775807", "-9223372036854775808"].entries()) {
-    integerKeys.exec(`INSERT INTO works SELECT ${id},code,code_search,title,release_date,duration_minutes,rating,rating_count,director,fields_json,raw_text,status,error,updated_at,has_magnet,is_streamable,has_subtitles,javdb_tags_json FROM works WHERE id=1; INSERT INTO local_works(id,work_id) VALUES(${100 + index},${id})`);
+    integerKeys.exec(`INSERT INTO works SELECT ${id},code,code_search,title,release_date,duration_minutes,rating,rating_count,director,fields_json,raw_text,status,error,updated_at,has_magnet,is_streamable,has_subtitles,javdb_tags_json,local_edition FROM works WHERE id=1; INSERT INTO local_works(id,work_id) VALUES(${100 + index},${id})`);
     assert.equal(compareFacet(integerKeys, id, "full int64 CAST key is bound without Number rounding").point(id).value.work_id, id);
   }
   for (const missing of [[], ["fields_json"], ["javdb_tags_json"], ["fields_json", "javdb_tags_json"]]) {
@@ -231,7 +231,7 @@ try {
     assert.equal(f.stats.pointReads, 0);
   }
   const collision = database(); replaceWorks(collision, "INTEGER PRIMARY KEY DESC");
-  collision.exec("INSERT INTO works SELECT x'31',code,code_search,title,release_date,duration_minutes,rating,rating_count,director,fields_json,raw_text,status,error,updated_at,has_magnet,is_streamable,has_subtitles,javdb_tags_json FROM works WHERE id=1; UPDATE works SET code='Blob collision' WHERE typeof(id)='blob'; INSERT INTO local_works(id,work_id) VALUES(3,x'31')");
+  collision.exec("INSERT INTO works SELECT x'31',code,code_search,title,release_date,duration_minutes,rating,rating_count,director,fields_json,raw_text,status,error,updated_at,has_magnet,is_streamable,has_subtitles,javdb_tags_json,local_edition FROM works WHERE id=1; UPDATE works SET code='Blob collision' WHERE typeof(id)='blob'; INSERT INTO local_works(id,work_id) VALUES(3,x'31')");
   assert.equal(compareFacet(collision, "1", "non-rowid CAST collisions keep old last-wins").info.facetRow("1").code, "Blob collision");
   const facadeDb = database(); let providerCalls = 0;
   const facade = { prepare: sql => facadeDb.prepare(sql) };

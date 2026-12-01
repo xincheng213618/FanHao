@@ -154,8 +154,14 @@ export function createDownloadManagerSyncService({
         if (activeWorker === current) activeWorker = null;
         confirmExit();
         if (current.retiring) { refreshUnconfirmedCatalog(); return; }
-        if (code !== 0) { reject(new Error(`短视频后台同步线程异常退出 (${code})`)); return; }
-        if (!message || message.ok) { resolve(message?.result ?? null); return; }
+        if (code !== 0 || typeof message?.ok !== "boolean") {
+          // The journal cursor may already be committed even without a usable reply.
+          catalogRefreshPending = true;
+          refreshUnconfirmedCatalog();
+          reject(new Error(code !== 0 ? `短视频后台同步线程异常退出 (${code})` : "短视频后台同步线程未返回结果"));
+          return;
+        }
+        if (message.ok) { resolve(message.result ?? null); return; }
         const error = new Error(message.error || "短视频后台同步失败");
         if (message.stack) error.stack = message.stack;
         reject(error);

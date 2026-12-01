@@ -6,6 +6,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -38,6 +39,7 @@ final class NativePlaybackProgress implements AutoCloseable {
   private final Sender sender;
   private final Committed committed;
   private Snapshot pending;
+  private Snapshot lastCommitted;
   private boolean draining;
   private boolean closed;
 
@@ -59,10 +61,21 @@ final class NativePlaybackProgress implements AutoCloseable {
     this.committed = committed;
   }
 
-  synchronized void report(String url, String workId, double position, double duration) {
-    if (closed || !isHttpUrl(url)
-      || !Double.isFinite(position) || position < 0
+  void report(String url, String workId, double position, double duration) {
+    report(url, workId, position, duration, true);
+  }
+
+  void reportPeriodic(String url, String workId, double position, double duration) {
+    report(url, workId, position, duration, false);
+  }
+
+  private synchronized void report(String url, String workId, double position, double duration, boolean force) {
+    if (closed || !Double.isFinite(position) || position < 0
       || !Double.isFinite(duration) || duration <= 0) return;
+    if (!force && !draining && lastCommitted != null
+      && lastCommitted.url.equals(url) && Objects.equals(lastCommitted.workId, workId)
+      && lastCommitted.position == position && lastCommitted.duration == duration) return;
+    if (!isHttpUrl(url)) return;
     pending = new Snapshot(url, workId, position, duration);
     if (draining) return;
     draining = true;
@@ -99,9 +112,12 @@ final class NativePlaybackProgress implements AutoCloseable {
       try {
         sender.send(snapshot);
       } catch (Exception ignored) {
+        // An uncertain write may have reached the server. Reconfirm the next sample.
+        synchronized (this) { lastCommitted = null; }
         // A failed request must not discard a newer pending position.
         continue;
       }
+      synchronized (this) { lastCommitted = snapshot; }
       try {
         if (committed != null) committed.onCommitted(snapshot);
       } catch (RuntimeException ignored) {

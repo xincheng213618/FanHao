@@ -19,6 +19,7 @@ const imageNameCollator = new Intl.Collator(undefined, { numeric: true, sensitiv
 const imageSearchFieldNames = ["title", "person", "collection", "category", "folder", "metadata"];
 const personOrganizedPhotoCategories = new Set(["[]", "[COS]", PHOTO_PERSON_SHELF_CATEGORY]);
 const firstLevelCollectionCategories = new Set(["萝莉系列", PHOTO_PERSON_SHELF_CATEGORY]);
+const PHOTO_SHELF_PAGE_PLAN_LIMIT = 4;
 const photoShelfPrefix = "shelf:";
 const emptyPhotoIndex = { scannedAt: "", roots: [], photoSets: [] };
 const emptyPhotoOverview = { scannedAt: "", photoRoots: [], totals: { photoSets: 0, photoBytes: 0 }, facets: { categories: [], people: [] } };
@@ -605,7 +606,13 @@ export function createImageLibraryService({
       let mediaItems = [];
       if (!["photo", "manga"].includes(mode)) {
         const tvMetadataByKey = rawItems.some((item) => isEpisodicMediaKind(item.mediaKind)) ? metadataService.tvSeriesRowsMap({ forPublication: true }) : new Map();
-        const movieMetadataById = movieListRead ? movieListRead.rows : rawItems.some((item) => item.mediaKind === "movie") ? metadataService.movieRowsMap() : new Map();
+        // These media scopes include movie rows only in the four list facets.
+        // Their published items, search results and series summary are episodic.
+        const movieFacetsOnly = mode === "media" && Boolean(seriesKey || person !== "all"
+          || mediaKind === "tv" || mediaKind === "anime"
+          || category === "__fanhao_media_kind_tv__" || category === "__fanhao_media_kind_anime__");
+        const movieMetadataById = movieListRead ? movieListRead.rows : rawItems.some((item) => item.mediaKind === "movie")
+          ? metadataService.movieRowsMap(movieFacetsOnly ? { facetsOnly: true } : undefined) : new Map();
         const publicTvSeriesByKey = new Map();
         // Only pure string derivations are shared within this list read. Field
         // conversion and metadata key generation still run for every item.
@@ -1254,33 +1261,57 @@ export function createImageLibraryService({
   function photoShelfCollectionPage({ category, subCategory, sourceRoot, excludedSubCategories = [], sort, direction, locale, limit, offset }, options) {
     const index = photoLibraryStore ? photoLibraryStore.indexForCategory?.(category) : getPhotoIndex(options);
     if (!index) return null;
-    if (cachedPhotoShelves?.index !== index || cachedPhotoShelves.category !== category) {
+    const stamp = listSourceStamp(index, "photo");
+    if (cachedPhotoShelves?.index !== index || cachedPhotoShelves.category !== category || cachedPhotoShelves.stamp !== stamp) {
       const rows = index.photoSets.filter(album => album.category === category)
         .map(album => photoShelfRow(publicImageLibraryListItem(album, "photo", { compact: true, deferPhotoSubject: true })));
       const groups = photoCollectionCategoryGroups(rows).map(publicPhotoCollectionCategoryListItem);
       const facets = index.facets || {
         categories: facetCounts(rows, "category"), subCategories: facetCounts(rows, "subCategory"), people: photoPersonFacets(rows, 20)
       };
-      cachedPhotoShelves = { index, category, groups, facets };
+      cachedPhotoShelves = { index, category, stamp, groups, facets, plans: new Map() };
     }
-    const { groups, facets } = cachedPhotoShelves;
-    const page = photoCollectionPageItems(groups, sort, locale);
-    const shelves = page.items.filter(item => {
-      const scope = photoShelfCollectionScope(item.collectionId);
-      return (!subCategory || scope?.subCategory === subCategory) && (!sourceRoot || scope?.sourceRoot === sourceRoot)
-        && !excludedSubCategories.includes(scope?.subCategory);
-    });
-    if (photoSortIsReversed(sort, direction)) shelves.reverse();
-    const items = shelves.slice(offset, offset + limit).map(item => publishPhotoCollectionPageItem(item, page.labels));
-    const stamp = listSourceStamp(index, "photo");
+    const { groups, facets, plans } = cachedPhotoShelves;
     const scope = JSON.stringify([category, subCategory, sourceRoot, excludedSubCategories]);
+    const key = JSON.stringify([scope, sort, locale]);
+    const cachePlan = cachePreparedQueries && !options.refresh;
+    let plan = cachePlan ? plans.get(key) : null;
+    if (!plan) {
+      const page = photoCollectionPageItems(groups, sort, locale);
+      const shelves = subCategory || sourceRoot || excludedSubCategories.length ? page.items.filter(item => {
+        const itemScope = photoShelfCollectionScope(item.collectionId);
+        return (!subCategory || itemScope?.subCategory === subCategory) && (!sourceRoot || itemScope?.sourceRoot === sourceRoot)
+          && !excludedSubCategories.includes(itemScope?.subCategory);
+      }) : page.items;
+      plan = { shelves, labels: page.labels, stats: [] };
+    }
+    if (cachePlan && plan.shelves.length + plan.labels.size <= IMAGE_QUERY_CACHE_MAX_ROWS) {
+      plans.delete(key);
+      plans.set(key, plan);
+      if (plans.size > PHOTO_SHELF_PAGE_PLAN_LIMIT) plans.delete(plans.keys().next().value);
+    }
+    const { shelves, labels } = plan;
+    const reverse = photoSortIsReversed(sort, direction);
+    const end = Math.max(0, shelves.length - offset);
+    const page = reverse ? shelves.slice(Math.max(0, end - limit), end).reverse() : shelves.slice(offset, offset + limit);
+    const stats = plan.stats[Number(reverse)] ??= photoShelfStats(shelves, reverse);
     return {
       scannedAt: index.scannedAt || "", listRevision: publicListRevision(stamp, stamp, "photo", scope),
-      total: shelves.length, items,
-      facets: { ...facets, subCategories: facets.subCategories.filter(item => !excludedSubCategories.includes(item.value)) },
-      stats: { ratedCount: 0, totalBytes: shelves.reduce((sum, item) => sum + item.size, 0),
-        albumCount: shelves.reduce((sum, item) => sum + item.albumCount, 0) }
+      total: shelves.length, items: page.map(item => publishPhotoCollectionPageItem(item, labels)),
+      facets: { ...facets, subCategories: excludedSubCategories.length
+        ? facets.subCategories.filter(item => !excludedSubCategories.includes(item.value)) : facets.subCategories.slice() },
+      stats: { ...stats }
     };
+  }
+
+  function photoShelfStats(shelves, reverse) {
+    const initial = { ratedCount: 0, totalBytes: 0, albumCount: 0 };
+    const add = (stats, item) => {
+      stats.totalBytes += item.size;
+      stats.albumCount += item.albumCount;
+      return stats;
+    };
+    return reverse ? shelves.reduceRight(add, initial) : shelves.reduce(add, initial);
   }
 
   function publishPhotoCollectionPageItem(item, labels) {

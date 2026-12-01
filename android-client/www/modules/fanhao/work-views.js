@@ -1,23 +1,23 @@
-import { fetchJson } from "../../js/api.js?v=assets-840c3df8b9e4";
+import { fetchJson } from "../../js/api.js?v=assets-7b1ec4efd8a5";
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-840c3df8b9e4";
-import { cacheAgeText, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-840c3df8b9e4";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-7b1ec4efd8a5";
+import { cacheAgeText, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-7b1ec4efd8a5";
 import { formatNumber } from "../../js/format.js";
-import { createWorkListState } from "../../js/work-filtering.js?v=assets-840c3df8b9e4";
-import { createWorkCards } from "./features/works/cards.js?v=assets-840c3df8b9e4";
-import { workCollectionPath } from "./features/works/collection-request.js?v=assets-840c3df8b9e4";
-import { createFavoriteWorkViews } from "./features/works/favorite-page.js?v=assets-840c3df8b9e4";
-import { workDataSignature } from "./features/works/work-data-signature.js?v=assets-840c3df8b9e4";
-import { createRankingViews } from "./features/rankings/ranking-views.js?v=assets-840c3df8b9e4";
-import { createWorkPageDataService } from "./features/works/page-data-service.js?v=assets-840c3df8b9e4";
-import { createWorkSearchDataService } from "./features/works/search-data-service.js?v=assets-840c3df8b9e4";
-import { createWorkDetailDataService } from "./features/works/detail-data-service.js?v=assets-840c3df8b9e4";
-import { createProgressiveWorkListRenderer } from "./features/works/progressive-list-renderer.js?v=assets-840c3df8b9e4";
-import { mountSearchResultToolbar } from "./features/works/search-result-toolbar.js?v=assets-840c3df8b9e4";
-import { createFanhaoSearchPage } from "./search-page.js?v=assets-840c3df8b9e4";
-import { normalizeStudioSort, selectStudios, studioWorkCount, STUDIO_SORT_OPTIONS } from "./features/studios/index-model.js?v=assets-840c3df8b9e4";
-import { createBrandModeSwitch } from "./features/brands/brand-switch.js?v=assets-840c3df8b9e4";
-import { createCategoryViews } from "./features/categories/category-views.js?v=assets-840c3df8b9e4";
+import { createWorkListState } from "../../js/work-filtering.js?v=assets-7b1ec4efd8a5";
+import { createWorkCards } from "./features/works/cards.js?v=assets-7b1ec4efd8a5";
+import { workCollectionPath } from "./features/works/collection-request.js?v=assets-7b1ec4efd8a5";
+import { createFavoriteWorkViews } from "./features/works/favorite-page.js?v=assets-7b1ec4efd8a5";
+import { workDataSignature } from "./features/works/work-data-signature.js?v=assets-7b1ec4efd8a5";
+import { createRankingViews } from "./features/rankings/ranking-views.js?v=assets-7b1ec4efd8a5";
+import { createWorkPageDataService } from "./features/works/page-data-service.js?v=assets-7b1ec4efd8a5";
+import { createWorkSearchDataService } from "./features/works/search-data-service.js?v=assets-7b1ec4efd8a5";
+import { createWorkDetailDataService } from "./features/works/detail-data-service.js?v=assets-7b1ec4efd8a5";
+import { createProgressiveWorkListRenderer } from "./features/works/progressive-list-renderer.js?v=assets-7b1ec4efd8a5";
+import { mountSearchResultToolbar } from "./features/works/search-result-toolbar.js?v=assets-7b1ec4efd8a5";
+import { createFanhaoSearchPage } from "./search-page.js?v=assets-7b1ec4efd8a5";
+import { normalizeStudioSort, selectStudios, studioWorkCount, STUDIO_SORT_OPTIONS } from "./features/studios/index-model.js?v=assets-7b1ec4efd8a5";
+import { createBrandModeSwitch } from "./features/brands/brand-switch.js?v=assets-7b1ec4efd8a5";
+import { createCategoryViews } from "./features/categories/category-views.js?v=assets-7b1ec4efd8a5";
 const CONTINUE_PREVIEW_DAYS = 30;
 const CONTINUE_PREVIEW_LIMIT = 8;
 const STUDIO_SORT_STORAGE_KEY = "fanhao.android.studioSort";
@@ -402,7 +402,7 @@ export function createWorkViews(context) {
     if (visible.length > start && (owner.records.length !== start || owner.grid.children.length !== start)) return false;
     if (owner.records.some((record, index) => record.card.parentElement !== owner.grid || owner.grid.children[index] !== record.card)) return false;
 
-    const controlsUnchanged = sameWorkData(owner.data, data);
+    const controlsUnchanged = owner.data.works?.length === works.length && sameWorkData(owner.data, data);
     const options = allWorksOptions(owner, data);
     const fragment = document.createDocumentFragment();
     for (let index = 0; index < owner.records.length; index++) workCards.updateWorkCard(owner.records[index].card, visible[index]);
@@ -909,11 +909,24 @@ export function createWorkViews(context) {
       renderSearchData(result.data, null, result.unchanged);
     } catch (error) {
       if (!isActive()) return;
-      if (renderedCache) {
-        renderMessageInto(results, "电脑端暂时连不上，当前显示的是本地缓存搜索结果。", "quiet", false);
-      } else {
-        renderMessageInto(results, error.message, "error");
-      }
+      if (!renderedCache) els.viewMeta.textContent = "搜索未完成";
+      const failure = document.createElement("div");
+      failure.className = `message-box ${renderedCache ? "quiet" : "error"} fanhao-search-result-error`;
+      failure.setAttribute("role", renderedCache ? "status" : "alert");
+      const label = document.createElement("span");
+      label.textContent = renderedCache ? "电脑端暂时连不上，当前显示的是本地缓存搜索结果。"
+        : error.message || "搜索结果暂时无法读取。";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "重试搜索";
+      retry.addEventListener("click", () => {
+        if (!isActive() || !retry.isConnected || retry.disabled) return;
+        retry.disabled = true;
+        void renderCurrentViewPreservingScroll();
+      });
+      failure.append(label, retry);
+      if (renderedCache) results.prepend(failure);
+      else results.replaceChildren(failure);
     }
   }
 

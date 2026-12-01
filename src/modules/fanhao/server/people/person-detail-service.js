@@ -204,11 +204,13 @@ export function createPersonDetailService({
       mark("payload");
     } else {
       const filter = url.searchParams.get("filter") || "all";
-      const year = normalizePersonWorkYear(url.searchParams.get("year"));
       const yearWorks = source.filterCache.get(requestKeys.filter)?.sourceWorks
-        || worksForPersonYear(source.works, year);
+        || worksForPersonYear(source.works, requestKeys.year);
+      const cachedFacets = requestKeys.facets !== null && source.facetSummary?.key === requestKeys.facets
+        ? source.facetSummary.values : null;
+      let facets;
       const page = withWorkInfoReadStatus(() => {
-        const facets = workQueryService.lightweightFacets(yearWorks);
+        facets = cachedFacets ? { ...cachedFacets } : workQueryService.lightweightFacets(yearWorks);
         mark("facets");
         return workQueryService.listFromWorksPayload(yearWorks, url, {
           filter,
@@ -224,7 +226,13 @@ export function createPersonDetailService({
         });
       });
       worksPayload = page.value;
-      if (source.cacheable !== false && page.cacheable !== false) cachePage(source, pageCacheKey, worksPayload);
+      if (source.cacheable !== false && page.cacheable !== false) {
+        cachePage(source, pageCacheKey, worksPayload);
+        // Counts describe the unfiltered year, so page, sort and title changes can reuse them.
+        if (!cachedFacets && requestKeys.facets !== null) {
+          source.facetSummary = { key: requestKeys.facets, values: { ...facets } };
+        }
+      }
       mark("payload");
     }
     if (!source.person) source.person = publicPerson(source.personSource, source.personOptions);
@@ -235,7 +243,7 @@ export function createPersonDetailService({
     const payload = {
       person: source.person,
       filmographyCount: source.works.length,
-      year: normalizePersonWorkYear(url.searchParams.get("year")),
+      year: requestKeys.year,
       years: source.years,
       ...(query ? { query } : {}),
       ...worksPayload
@@ -334,27 +342,31 @@ export function createPersonDetailService({
   }
 
   function detailPageCacheKey(url, query) {
+    const { searchParams } = url;
+    const revision = userStateStamp();
+    const visibility = workQueryService.visibilityStamp();
+    const year = normalizePersonWorkYear(searchParams.get("year"));
+    const selection = [
+      revision,
+      visibility,
+      searchParams.get("filter") || "all",
+      year,
+      !searchParams.has("includeMissingLocal") || searchParams.get("includeMissingLocal") === "1",
+      !searchParams.has("includeCompilation") || searchParams.get("includeCompilation") === "1"
+    ];
     const parts = [
-      userStateStamp(),
-      workQueryService.visibilityStamp(),
-      url.searchParams.get("filter") || "all",
-      normalizePersonWorkYear(url.searchParams.get("year")),
-      url.searchParams.get("includeMissingLocal") || "",
-      url.searchParams.get("includeCompilation") || "",
-      url.searchParams.get("sort") || "releaseDesc",
-      url.searchParams.get("limit") || "",
-      url.searchParams.get("offset") || "0",
-      url.searchParams.get("traitScope") === "person",
+      ...selection,
+      searchParams.get("sort") || "releaseDesc",
+      searchParams.get("limit") || "",
+      searchParams.get("offset") || "0",
+      searchParams.get("traitScope") === "person",
       query
     ];
     return {
+      year,
       page: JSON.stringify(parts),
-      filter: JSON.stringify([
-        ...parts.slice(0, 4),
-        !url.searchParams.has("includeMissingLocal") || parts[4] === "1",
-        !url.searchParams.has("includeCompilation") || parts[5] === "1",
-        query
-      ])
+      filter: JSON.stringify([...selection, query]),
+      facets: typeof revision === "string" && revision ? JSON.stringify([revision, visibility, year]) : null
     };
   }
 

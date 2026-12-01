@@ -420,18 +420,49 @@ async function verifyActualEntry() {
   page.on("pageerror", error => unexpected.push(`actual entry: ${error.message}`));
   page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/synthetic/full-cover-")) requests.push(new URL(request.url()).pathname); });
   await page.route("**/*", route => route.request().url().startsWith(base) ? route.continue() : route.abort());
+  let releaseSidebar;
+  const sidebarPending = new Promise(resolve => { releaseSidebar = resolve; });
+  await page.route(url => url.pathname === "/api/short-videos/collections", async route => {
+    await sidebarPending;
+    await route.continue();
+  });
   await page.addInitScript(() => Object.defineProperty(navigator, "connection", { value: { saveData: true } }));
   try {
-    await page.goto(`${base}/short-videos/collections/A`, { waitUntil: "networkidle" });
+    await page.goto(`${base}/short-videos/collections/A`, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => document.querySelectorAll(".short-video-card").length === 48);
     await page.waitForFunction(() => { const image = document.querySelector(".short-video-cover-image"); return image?.naturalWidth > 0 && image.classList.contains("is-loaded"); });
+    const sidebar = page.locator(".short-video-collection-sidebar");
+    await sidebar.locator(".short-video-collection-sidebar-status").waitFor();
+    const more = page.locator(".short-video-collection-load-more");
+    await more.focus();
+    await page.evaluate(() => {
+      const cards = [...document.querySelectorAll(".short-video-card")];
+      const focused = document.activeElement;
+      const create = document.createElement;
+      let elements = 0;
+      document.createElement = function (...args) { elements++; return create.apply(this, args); };
+      window.__finishSidebarRendering = () => {
+        document.createElement = create;
+        const current = document.querySelectorAll(".short-video-card");
+        return { elements, retained: cards.filter((card, index) => card === current[index]).length,
+          focusKept: focused === document.activeElement };
+      };
+    });
+    releaseSidebar();
+    const activeCollection = sidebar.locator('[data-collection-id="A"][aria-current="page"]');
+    await activeCollection.waitFor();
+    assert.equal(await activeCollection.locator("small").textContent(), "96");
+    const sidebarUpdate = await page.evaluate(() => window.__finishSidebarRendering());
+    assert.equal(sidebarUpdate.retained, 48, "late sidebar metadata must retain all mounted collection cards");
+    assert.equal(sidebarUpdate.focusKept, true, "late sidebar metadata must retain focus on the current page control");
+    assert(sidebarUpdate.elements <= 8, "late sidebar metadata must create only the new sidebar list and row");
     const read = () => page.evaluate(() => [...document.querySelectorAll(".short-video-cover-image")].map(image => ({ id: image.dataset.videoId,
       src: image.getAttribute("src"), pending: Boolean(image.dataset.src), width: image.naturalWidth, loaded: image.classList.contains("is-loaded") })));
     const initial = await read();
     assert.equal(initial.length, 48);
     assert(initial.some(image => image.src && image.width > 0 && image.loaded), "actual entry decodes a first-page cover through production wiring");
     await page.evaluate(() => { window.__entryFirstCard = document.querySelector(".short-video-card"); });
-    await page.locator(".short-video-collection-load-more").click();
+    await more.click();
     await page.waitForFunction(() => document.querySelectorAll(".short-video-card").length === 96);
     await page.locator('.short-video-card[data-video-id="v95"]').scrollIntoViewIfNeeded();
     await page.waitForFunction(() => { const image = document.querySelector('.short-video-card[data-video-id="v95"] img'); return image?.naturalWidth > 0 && image.classList.contains("is-loaded"); });
@@ -442,10 +473,10 @@ async function verifyActualEntry() {
     assert(requests.some(value => value === "/synthetic/full-cover-95.svg"));
     assert(fullEntryRequests.some(value => value.startsWith("/api/short-videos/collections/A/videos?")));
     checks++;
-    return { initial: { cards: initial.length, decoded: initial.filter(image => image.loaded && image.width > 0).length },
+    return { sidebarUpdate, initial: { cards: initial.length, decoded: initial.filter(image => image.loaded && image.width > 0).length },
       appended: { cards: after.length, newDecoded: after.slice(48).filter(image => image.loaded && image.width > 0).length },
       syntheticSvgRequests: requests.length };
-  } finally { await page.close(); }
+  } finally { releaseSidebar(); await page.close(); }
 }
 
 async function browserHarness({ version, coverMode }) {

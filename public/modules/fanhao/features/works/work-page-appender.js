@@ -9,22 +9,22 @@ export function appendWorkCardsInPlace(options = {}) {
 
   const visible = Array.isArray(items) ? items : [];
   const renderedCards = [...container.querySelectorAll(".work-card")];
-  const cardById = new Map(renderedCards.map((card) => [cardId(card), card]));
-  const visibleIds = visible.map((item) => String(item?.id || ""));
-  const prefixMatches = renderedCards.every((card, index) => cardId(card) === visibleIds[index]);
-  const added = visibleIds.filter((id) => !cardById.has(id)).length;
+  const appendedCount = stableAppendCount(renderedCards, visible);
   const newImages = [];
 
-  if (prefixMatches && renderedCards.length <= visible.length) {
+  if (appendedCount !== null) {
     const fragment = container.ownerDocument.createDocumentFragment();
     for (let index = renderedCards.length; index < visible.length; index += 1) {
       fragment.append(createTrackedCard(visible[index], index, createCard, newImages));
     }
     container.append(fragment);
     activateImages(newImages);
-    return { added, reordered: false };
+    return { added: appendedCount, reordered: false };
   }
 
+  const cardById = new Map(renderedCards.map((card) => [cardId(card), card]));
+  const visibleIds = visible.map(workId);
+  const added = visibleIds.filter((id) => !cardById.has(id)).length;
   const desiredIds = new Set(visibleIds);
   const viewport = container.ownerDocument.defaultView;
   const anchor = findScrollAnchor(renderedCards, desiredIds, viewport);
@@ -62,6 +62,34 @@ export function workServerMoreState(state = {}) {
     hasVrServerMore: state.activeView === "vr" && (state.vrHasMore ?? state.works.length < state.vrTotal),
     hasStudioServerMore: Boolean(state.activeView === "studios" && state.selectedStudio && (state.studioWorksHasMore ?? state.works.length < state.studioWorksTotal))
   };
+}
+
+function stableAppendCount(renderedCards, visible) {
+  const prefixLength = renderedCards.length;
+  if (prefixLength > visible.length) return null;
+  const tailCounts = new Map();
+  let added = 0;
+  for (let index = prefixLength; index < visible.length; index += 1) {
+    if (!(index in visible)) continue;
+    const id = workId(visible[index]);
+    tailCounts.set(id, (tailCounts.get(id) || 0) + 1);
+    added += 1;
+  }
+  // Count every occurrence of a new ID and remove all occurrences of mounted IDs.
+  for (let index = 0; index < prefixLength; index += 1) {
+    const id = cardId(renderedCards[index]);
+    if (!(index in visible) || id !== workId(visible[index])) return null;
+    const overlap = tailCounts.get(id);
+    if (overlap) {
+      added -= overlap;
+      tailCounts.delete(id);
+    }
+  }
+  return added;
+}
+
+function workId(item) {
+  return String(item?.id || "");
 }
 
 function createTrackedCard(item, index, createCard, newImages) {

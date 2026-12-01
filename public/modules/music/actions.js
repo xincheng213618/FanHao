@@ -458,14 +458,17 @@ export function createMusicActions({ state, api, player, view, router, showError
       : albumMode
         ? (data.total ? "" : "没有匹配的专辑")
         : emptyMusicMessage(data.total || music().queue.length));
+    const idleLibrary = music().mode === "library" && !searching && !music().current && music().queue === mergedTracks;
     const appendedInPlace = !background && append && (
       artistMode
         ? view.appendArtistPage(data.artists || [], previousArtists.length)
         : albumMode
           ? view.appendAlbumPage(data.albums || [], previousAlbums.length)
-          : Boolean(music().current) && (searching
-            ? view.appendSearchTrackPage?.(mergedTracks, previousSearchCount)
-            : !music().query && view.appendLibraryTrackPage(incomingTracks, previousRawTracks.length))
+          : idleLibrary
+            ? view.appendIdleLibraryTrackPage?.(mergedTracks, previousRawTracks.length)
+            : Boolean(music().current) && (searching
+              ? view.appendSearchTrackPage?.(mergedTracks, previousSearchCount)
+              : !music().query && view.appendLibraryTrackPage(incomingTracks, previousRawTracks.length))
     );
     const restoreAllowed = !background && (options.restoreLast === true || (!options.keepCurrent && options.restoreLast !== false));
     const restoreAccount = restoreAllowed ? playbackAccount()?.owner : "";
@@ -1863,10 +1866,10 @@ export function createMusicActions({ state, api, player, view, router, showError
   }
 
   // ---------- 进度保存 ----------
-  function reportPlayedOnce() {
+  function reportPlayedOnce({ reclaim = true } = {}) {
     // Every explicit play can reclaim ownership from another document. The
     // original played receipt remains stable across pause/resume and retries.
-    void refreshProgressClock();
+    if (reclaim) void refreshProgressClock();
     const record = captureProgressRecord();
     const reportKey = record ? `${playReportSession}:${record.trackId}` : "";
     if (!record || music().playReportedTrackId === record.trackId) return;
@@ -1878,13 +1881,15 @@ export function createMusicActions({ state, api, player, view, router, showError
     const track = music().current;
     const audio = player.getAudio();
     if (!track || !audio) return null;
+    const currentTime = positionOverride === null && !audio.ended ? player.progressPosition() : 0;
+    if (currentTime === null) return null;
     const account = captureWebAccount();
     const record = {
       trackId: track.id,
       webAccountOwner: account.owner,
       webAccountRevision: account.revision,
-      positionMs: positionOverride === null && !audio.ended
-        ? Math.round((Number.isFinite(audio.currentTime) ? audio.currentTime : 0) * 1000)
+      positionMs: positionOverride === null
+        ? Math.round((Number.isFinite(currentTime) ? currentTime : 0) * 1000)
         : Number(positionOverride || 0),
       durationMs: Math.round((Number.isFinite(audio.duration) ? audio.duration : 0) * 1000) || track.durationMs || 0
     };

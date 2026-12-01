@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { workCodeKey } from "../../../../../lib/code-parser.js";
-import { intakeNameCode } from "./intake-catalog.js";
-import { PARTIAL, SUBTITLE, VIDEO, checkedPath, identity, intakeError, lstat, pathKey, same, signature } from "./intake-files.js";
+import { isSubtitleFile } from "../../../../../lib/subtitles.js";
+import { intakeNameCode, intakeVideoPart } from "./intake-catalog.js";
+import { PARTIAL, SUBTITLE, VIDEO, checkedPath, identity, intakeError, lstat, pathKey, regular, same, signature, subtitleFiles } from "./intake-files.js";
 
 function packageFingerprint({ folderId, entries }) {
   return createHash("sha256").update(JSON.stringify([folderId, entries])).digest("hex");
@@ -50,16 +51,49 @@ export async function inspectIntakePackage(folder, roots, classifyAds, isActiveS
   const manifest = snapshotIntakeDirectory(folder, roots, undefined, isActiveSubtitleTemporary);
   const videos = manifest.entries.filter((entry) => !entry.directory && VIDEO.test(entry.relative)).map((entry) => {
     const name = path.basename(entry.relative), stem = path.parse(name).name;
-    const part = Number(/[-_.\s](?:cd|part|disc)?[-_.\s]*(\d{1,2})$/i.exec(stem)?.[1] || 0);
-    return { path: path.join(folder, entry.relative), name, code: intakeNameCode(stem), part, signature: entry.signature };
+    const videoCode = intakeNameCode(stem);
+    return { path: path.join(folder, entry.relative), name, code: videoCode, part: intakeVideoPart(stem, videoCode), signature: entry.signature };
   });
   const key = workCodeKey(code);
-  const main = videos.filter((video) => workCodeKey(video.code) === key).sort((a, b) => a.part - b.part);
-  if (!main.length || (main.length > 1 && !main.every((video, index) => video.part === index + 1))) return null;
+  const main = videos.filter((video) => workCodeKey(video.code) === key);
+  if (!main.length) return null;
+  if (main.every((video) => video.part)) main.sort((a, b) => a.part - b.part);
   const other = videos.filter((video) => workCodeKey(video.code) !== key);
   const ads = await classifyIntakeVideoAds(other, classifyAds);
   if (other.some((video) => !ads.has(video.path))) return null;
   return { folder, code, ...manifest, videos: main, ads: other.map(({ name }) => name) };
+}
+
+function loosePartName(name) {
+  const { name: stem, ext } = path.parse(name);
+  const match = /^(.+?)([. _-](?:part|disc|cd)[. _-]*)(\d{1,2})([. _-].*)?$/i.exec(stem);
+  if (!match || !VIDEO.test(name)) return null;
+  const [, base, marker, number, suffix = ""] = match;
+  return { base, key: `${base}${marker}#${suffix}${ext}`.toLowerCase(), part: Number(number) };
+}
+
+export function inspectLooseIntakeParts(source, checkVideo) {
+  const selected = loosePartName(path.basename(source));
+  const code = selected && intakeNameCode(selected.base);
+  if (!code) return null;
+  const folder = path.dirname(source);
+  const parts = fs.readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
+    const part = loosePartName(entry.name);
+    return part?.key === selected.key ? [{ name: entry.name, part: part.part }] : [];
+  }).sort((a, b) => a.part - b.part);
+  if (parts.length < 2 || !parts.every(({ part }, index) => part === index + 1)) return null;
+  const videos = parts.map((part) => {
+    const file = checkVideo(path.join(folder, part.name));
+    return { ...part, path: file, signature: signature(regular(file)) };
+  });
+  const entries = videos.flatMap((video) => [
+    { relative: video.name, signature: video.signature },
+    ...subtitleFiles(video.path, { exclusive: true, preferLongestStem: true }).sort((a, b) => a.file.localeCompare(b.file)).map(({ file }) => ({
+      relative: path.basename(file), signature: signature(regular(file))
+    }))
+  ]);
+  const folderId = identity(lstat(folder));
+  return { loose: true, folder, code, folderId, entries, videos, fingerprint: packageFingerprint({ folderId, entries }) };
 }
 
 // Subtitles inside a download package travel with the main video instead of being cleaned with the package.
@@ -77,7 +111,8 @@ export function packageSubtitles(bundle) {
 
 export function packageSummary(bundle) {
   if (!bundle) return null;
-  return { folder: bundle.folder, fingerprint: bundle.fingerprint, mediaFingerprint: packageMediaFingerprint(bundle),
+  return { ...(bundle.loose ? { loose: true } : { folder: bundle.folder }),
+    fingerprint: bundle.fingerprint, mediaFingerprint: packageMediaFingerprint(bundle),
     videos: bundle.videos.map(({ path, name }) => ({ path, name })),
     ads: bundle.ads || [], subtitles: packageSubtitles(bundle).map(({ name }) => name),
     extras: bundle.entries.filter((entry) => !entry.directory).length - bundle.videos.length };
@@ -92,7 +127,7 @@ export function packageMediaFingerprint(bundle) {
 export function matchesIntakePackageFingerprint(bundle, expected, { mediaOnly, source, subtitle }) {
   if (expected === (mediaOnly ? packageMediaFingerprint(bundle) : bundle.fingerprint)) return true;
   const { name, signature: writtenSignature } = subtitle ?? {};
-  if (typeof name !== "string" || /[\\/]/.test(name) || !/\.srt$/i.test(name)) return false;
+  if (!isSubtitleFile(name) || /[\\/]/.test(name)) return false;
   const relative = path.relative(bundle.folder, path.join(path.dirname(source), name));
   const entries = bundle.entries.filter((entry) => entry.directory || entry.relative !== relative || !same(entry.signature, writtenSignature));
   if (entries.length === bundle.entries.length) return false;

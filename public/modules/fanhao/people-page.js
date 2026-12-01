@@ -2,6 +2,7 @@ import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-l
 import { createPrefetchCache } from "./prefetch-cache.js?v=20261004-fanhao-requests-01";
 import { resolveWorkPage } from "./features/works/work-page-state.js";
 import { createPersonShortcutStore, resolvePinnedPeople } from "./person-shortcuts.js?v=20261113-people-shortcuts-01";
+import { createReadRecoveryPanel } from "./search-recovery.js";
 
 const PERSON_DETAIL_DESKTOP_PAGE_SIZE = 64;
 const PERSON_DETAIL_MOBILE_PAGE_SIZE = 48;
@@ -66,8 +67,25 @@ function cancelPendingSelection() {
   personDetailPrefetches.clear();
 }
 
-function filteredPeople() {
-  return state.people.filter((person) => person?.actorProfile?.gender !== "male");
+function filteredPeople(onVisible) {
+  return state.people.filter((person) => {
+    const profile = person?.actorProfile ?? null;
+    if (profile?.gender === "male") return false;
+    onVisible?.(person, profile);
+    return true;
+  });
+}
+
+function summarizePeopleIndex() {
+  let avatars = 0;
+  let works = 0;
+  let multipleSources = 0;
+  const people = filteredPeople((person, profile) => {
+    if (actorAvatarUrl(person, profile)) avatars += 1;
+    works += person.workCount || 0;
+    if ((person.sourceCount || 0) > 1) multipleSources += 1;
+  });
+  return { people, avatars, works, multipleSources };
 }
 
 function showPeopleIndex(options = {}) {
@@ -86,12 +104,13 @@ function showPeopleIndex(options = {}) {
   state.personWorksTraitFacets = null;
   syncNavigationState("people");
   hidePersonProfile();
+  const index = summarizePeopleIndex();
   setMainHeader(
     state.peopleScope === "western" ? "欧美人物" : "人物",
-    `${formatNumber(filteredPeople().length)} 位人物 · 按人物浏览资料库`
+    `${formatNumber(index.people.length)} 位人物 · 按人物浏览资料库`
   );
-  renderPeopleIndexStats();
-  renderPeopleIndex();
+  renderPeopleIndexStats(index);
+  renderPeopleIndex(index.people);
   if (options.restoreScroll !== false) {
     restorePageScrollTop(state.peopleIndexScrollTop);
   }
@@ -101,13 +120,12 @@ function showPeopleIndex(options = {}) {
   });
 }
 
-function renderPeopleIndexStats() {
-  const people = filteredPeople();
+function renderPeopleIndexStats({ people, avatars, works, multipleSources } = summarizePeopleIndex()) {
   const stats = [
     ["人物", people.length],
-    ["有头像", people.filter((person) => actorAvatarUrl(person)).length],
-    ["作品", people.reduce((sum, person) => sum + (person.workCount || 0), 0)],
-    ["多来源", people.filter((person) => (person.sourceCount || 0) > 1).length]
+    ["有头像", avatars],
+    ["作品", works],
+    ["多来源", multipleSources]
   ];
 
   els.statsRow.innerHTML = "";
@@ -142,14 +160,7 @@ function renderPersonShortcuts(people) {
     shortcut.className = "stat-filter-chip person-shortcut";
     shortcut.textContent = displayPersonName(person);
     shortcut.addEventListener("click", () => {
-      if (!isCurrent()) return;
-      clearWorkSearch();
-      void selectPerson(person.id).catch((error) => {
-        if (state.activeView !== "people" || String(state.selectedPersonId) !== String(person.id)
-          || error?.code === "ACCOUNT_CHANGED") return;
-        els.workGrid.innerHTML = "";
-        appendEmpty(error.message || "人物读取失败，请返回索引重试。");
-      });
+      if (isCurrent()) openIndexedPerson(person.id);
     });
     row.append(shortcut);
   }
@@ -183,11 +194,10 @@ function createPinControl(person) {
   return pin;
 }
 
-function renderPeopleIndex() {
+function renderPeopleIndex(people = filteredPeople()) {
   disconnectPeopleIndexAutoload();
   cancelScheduledWorkRendering();
   resetProgressiveCoverLoading();
-  const people = filteredPeople();
   peopleIndexSnapshot = { source: state.people, scope: state.peopleScope, people };
   els.workGrid.innerHTML = "";
 
@@ -282,8 +292,8 @@ function appendPeopleIndexLoadMore(visibleCount, totalCount) {
   observePeopleIndexLoadMore(wrap);
 }
 
-function actorAvatarUrl(person) {
-  return person?.avatarUrl || person?.actorProfile?.avatarUrl || coverUrl(person?.coverId);
+function actorAvatarUrl(person, profile = person?.actorProfile) {
+  return person?.avatarUrl || profile?.avatarUrl || coverUrl(person?.coverId);
 }
 
 function createPersonIndexCard(person) {
@@ -330,9 +340,7 @@ function bindPeopleIndexInteractions() {
   const root = els.workGrid;
   root.addEventListener("click", (event) => {
     const person = personIndexRecord(root, event.target);
-    if (!person) return;
-    clearWorkSearch();
-    selectPerson(person.id);
+    if (person) openIndexedPerson(person.id);
   });
   root.addEventListener("pointerover", (event) => {
     const card = personIndexCard(root, event.target);
@@ -366,6 +374,24 @@ function personIndexRecord(root, target) {
 function personIndexCard(root, target) {
   const card = target?.closest?.(".person-index-card");
   return card && root.contains(card) ? card : null;
+}
+
+function openIndexedPerson(personId) {
+  clearWorkSearch();
+  void selectPerson(personId, { recoverFromIndex: true });
+}
+
+function renderIndexedPersonReadFailure(personId, query, error) {
+  const isCurrent = () => state.activeView === "people" && state.selectedPersonId === personId
+    && personDetailRequestUrl(personId, 0) === query;
+  renderPersonWorkSearch?.({ error: true });
+  els.workGrid.replaceChildren(createReadRecoveryPanel({
+    message: error?.message, isCurrent,
+    heading: "人物作品暂时无法读取", hintText: "可重新读取当前人物，或返回人物索引。",
+    retryLabel: "重新读取", className: "collection-error-state", retryClass: "person-detail-retry",
+    retry: () => selectPerson(personId, { resetFilter: false, reusePrefetch: false, recoverFromIndex: true }),
+    getFocusTarget: () => els.workGrid.querySelector(".person-detail-retry, .work-card") || els.currentTitle
+  }));
 }
 
 async function selectPerson(personId, options = {}) {
@@ -439,7 +465,9 @@ async function selectPerson(personId, options = {}) {
       routeOverrides: { view: "people", peopleScope: state.peopleScope || "main", personId: resolvedPersonId, q: "", workId: "", videoId: "" }
     });
   } catch (error) {
-    if (isCurrent()) throw error;
+    if (!isCurrent()) return;
+    if (!options.recoverFromIndex) throw error;
+    if (error?.code !== "ACCOUNT_CHANGED") renderIndexedPersonReadFailure(personId, query, error);
   } finally {
     finishWorkRead?.();
     request.finish();
@@ -603,6 +631,7 @@ function personIndexPageSize() {
     disconnectIndexAutoload: disconnectPeopleIndexAutoload,
     fetchPersonWorksPage,
     goToPerson,
+    invalidatePersonDetailPrefetches,
     invalidatePrefetches,
     loadMoreWorks,
     personIndexPageSize,

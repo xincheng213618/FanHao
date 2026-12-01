@@ -63,7 +63,12 @@ function create(source) {
   h.document.createElement = (tag) => {
     h.dom.elements += 1;
     if (tag === "option") h.dom.options += 1;
-    return createElement(tag);
+    const node = createElement(tag);
+    if (tag === "select") Object.defineProperty(node, "selectedIndex", {
+      get() { return this.children.findIndex(option => option.selected); },
+      set(value) { this.children.forEach((option, index) => { option.selected = index === value; }); }
+    });
+    return node;
   };
   return h;
 }
@@ -252,8 +257,9 @@ function scale() {
   assert.equal(after.sourceRows, 0, "warm pagination must not re-filter 10k metadata rows");
   assert.equal(after.titleLocale, 0, "warm pagination must not lower-case chapter titles again");
   assert.equal(after.locale, 20, "query normalization remains live each refresh");
-  assert.deepEqual({ elements: after.elements, options: after.options }, { elements: before.elements, options: before.options }, "this change retains page DOM work");
-  assert.equal(after.options, 2500);
+  assert.equal(before.options, 2500);
+  assert.equal(after.options, 0, "paging keeps all existing options when the range labels are unchanged");
+  assert.equal(after.elements, before.elements - before.options, "chapter-row rendering remains unchanged");
   // Includes counters and visible-result collection in the controlled VM;
   // this diagnostic does not measure native interaction latency.
   console.log(JSON.stringify({ chapters: 10_000, warmPages: 20, before, after,

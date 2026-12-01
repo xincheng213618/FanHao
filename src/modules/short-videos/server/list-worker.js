@@ -4,6 +4,12 @@ import { createShortVideoStore } from "./store.js";
 import { normalizeShortVideoStatsFilter, queryShortVideoStats } from "./stats-query.js";
 
 const BUSY_RETRY_DELAYS_MS = [40, 80, 160];
+const CATALOG_READ_METHODS = {
+  list: "listVideos",
+  authors: "listAuthors",
+  facets: "facets",
+  suggestions: "searchSuggestions"
+};
 const busyWaitState = new Int32Array(new SharedArrayBuffer(4));
 let store = null;
 let statsDatabase = null;
@@ -17,6 +23,10 @@ parentPort?.on("message", (message) => {
   }
   if (message?.type === "resetStats") {
     closeStatsDatabase();
+    return;
+  }
+  if (message?.type === "invalidateWatch") {
+    store?.invalidateLikeDistributionCache();
     return;
   }
   if (message?.type === "resetLikeDistribution") {
@@ -36,15 +46,10 @@ parentPort?.on("message", (message) => {
     handleLikeDistribution(message);
     return;
   }
-  if (!["list", "authors", "facets"].includes(message?.type)) return;
+  if (!Object.hasOwn(CATALOG_READ_METHODS, message?.type)) return;
   try {
     const url = new URL(message.url);
-    const catalogStore = storeOrOpen();
-    const data = message.type === "authors"
-      ? catalogStore.listAuthors(url)
-      : message.type === "facets"
-        ? catalogStore.facets()
-        : catalogStore.listVideos(url);
+    const data = storeOrOpen()[CATALOG_READ_METHODS[message.type]](url);
     parentPort?.postMessage({ ok: true, id: message.id, data });
   } catch (error) {
     parentPort?.postMessage({

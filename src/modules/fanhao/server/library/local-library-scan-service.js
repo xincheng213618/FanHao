@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isNamedSubtitleForVideo } from "../../../../../lib/subtitles.js";
+import { createNamedSubtitleLookup, isNamedSubtitleForVideo } from "../../../../../lib/subtitles.js";
+import { recalculateLibraryTotals } from "./local-library-index-service.js";
+
+const personNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 export function createLocalLibraryScanService({
   compareNaturalName,
@@ -100,22 +103,28 @@ export function createLocalLibraryScanService({
     }
 
     const preferred = preferredBaseName.toLowerCase();
-    const scored = images.map((image, index) => {
+    const shallowBonus = 20;
+    let cover = null;
+    let bestScore = -1;
+    for (const image of images) {
       const base = fileBase(image.name).toLowerCase();
-      const depth = path.relative(workDir, image.path).split(path.sep).filter(Boolean).length;
       let score = 0;
 
       if (coverHints.has(base)) score += 120;
       if (base === preferred) score += 100;
       if (base.includes(preferred) || preferred.includes(base)) score += 30;
-      if (depth <= 1) score += 20;
       if ([".jpg", ".jpeg", ".webp", ".png"].includes(image.ext)) score += 5;
 
-      return { image, score, index };
-    });
-
-    scored.sort((a, b) => b.score - a.score || a.index - b.index);
-    return scored[0].image;
+      // Depth can only add the shallow bonus. Keep the first file on a tie.
+      if (score + shallowBonus <= bestScore) continue;
+      const depth = path.relative(workDir, image.path).split(path.sep).filter(Boolean).length;
+      if (depth <= 1) score += shallowBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        cover = image;
+      }
+    }
+    return cover;
   }
 
   function collectMediaFiles(files) {
@@ -139,6 +148,40 @@ export function createLocalLibraryScanService({
     infos.sort(compareNaturalName);
 
     return { videos, images, infos };
+  }
+
+  function collectVideoFiles(files) {
+    const videos = [];
+    for (const fullPath of files) {
+      if (isVideo(path.basename(fullPath))) videos.push(toMediaFile(fullPath, "video"));
+    }
+    return videos.sort(compareNaturalName);
+  }
+
+  function indexMatchingFiles(files, ignoreCase) {
+    const positions = new Map();
+    const byBase = new Map();
+    const attachments = [];
+    const baseKey = (name) => {
+      const base = fileBase(name);
+      return ignoreCase ? base.toLowerCase() : base;
+    };
+    for (const [index, fullPath] of files.entries()) {
+      positions.set(fullPath, index);
+      if (!isImage(fullPath) && !isInfo(fullPath)) continue;
+      const entry = { index, name: path.basename(fullPath) };
+      const key = baseKey(entry.name);
+      if (!byBase.has(key)) byBase.set(key, []);
+      byBase.get(key).push(entry);
+      attachments.push(entry);
+    }
+    const namedSubtitles = createNamedSubtitleLookup(attachments);
+    return (video) => {
+      const indexes = new Set([positions.get(video.path)]);
+      for (const entry of byBase.get(baseKey(video.name)) || []) indexes.add(entry.index);
+      for (const entry of namedSubtitles(video.name)) indexes.add(entry.index);
+      return [...indexes].sort((left, right) => left - right).map(index => files[index]);
+    };
   }
 
   function registerFiles(index, files) {
@@ -200,7 +243,7 @@ export function createLocalLibraryScanService({
 
   function scanSingleVideoWorks(personId, personDir, options = {}) {
     const files = walkFiles(personDir, options);
-    const media = collectMediaFiles(files);
+    const videos = collectVideoFiles(files);
     const videoCountByDir = new Map();
     const filesByDir = new Map();
     for (const fullPath of files) {
@@ -208,23 +251,22 @@ export function createLocalLibraryScanService({
       if (!filesByDir.has(dirKey)) filesByDir.set(dirKey, []);
       filesByDir.get(dirKey).push(fullPath);
     }
-    for (const video of media.videos) {
+    for (const video of videos) {
       const dirKey = path.dirname(video.path).toLowerCase();
       videoCountByDir.set(dirKey, Number(videoCountByDir.get(dirKey) || 0) + 1);
     }
+    const matchingFilesByDir = new Map();
+    for (const [dirKey, count] of videoCountByDir) {
+      if (count > 1) matchingFilesByDir.set(dirKey, indexMatchingFiles(filesByDir.get(dirKey), true));
+    }
 
-    return media.videos
+    return videos
       .map((video) => {
         const videoDir = path.dirname(video.path);
         const videoDirKey = videoDir.toLowerCase();
-        const videoBase = fileBase(video.name).toLowerCase();
-        const isOnlyVideoInDir = videoCountByDir.get(videoDirKey) === 1;
-        const matchingFiles = (filesByDir.get(videoDirKey) || []).filter((fullPath) => {
-          if (fullPath === video.path) return true;
-          if (!isImage(fullPath) && !isInfo(fullPath)) return false;
-          const name = path.basename(fullPath);
-          return isOnlyVideoInDir || fileBase(name).toLowerCase() === videoBase || isNamedSubtitleForVideo(video.name, name);
-        });
+        const findMatches = matchingFilesByDir.get(videoDirKey);
+        const matchingFiles = findMatches ? findMatches(video) : (filesByDir.get(videoDirKey) || [])
+          .filter((fullPath) => fullPath === video.path || isImage(fullPath) || isInfo(fullPath));
         return createWork(personId, video.name, videoDir, matchingFiles, video, { identityPath: video.path });
       })
       .filter(Boolean)
@@ -251,9 +293,10 @@ export function createLocalLibraryScanService({
     }
 
     const rootFiles = entries.filter((entry) => entry.isFile()).map((entry) => path.join(personDir, entry.name));
-    const rootMedia = collectMediaFiles(rootFiles);
-    for (const video of rootMedia.videos) {
-      const matchingFiles = rootFiles.filter((fullPath) => {
+    const rootVideos = collectVideoFiles(rootFiles);
+    const findMatches = rootVideos.length > 1 ? indexMatchingFiles(rootFiles, false) : null;
+    for (const video of rootVideos) {
+      const matchingFiles = findMatches ? findMatches(video) : rootFiles.filter((fullPath) => {
         if (fullPath === video.path) return true;
         if (!isImage(fullPath) && !isInfo(fullPath)) return false;
         const name = path.basename(fullPath);
@@ -282,7 +325,7 @@ export function createLocalLibraryScanService({
       index.availableRoots.push(rootPath);
       const personDirs = directChildDirectories(rootPath)
         .filter((dir) => !excludedDirs.has(path.basename(dir)))
-        .sort((a, b) => path.basename(a).localeCompare(path.basename(b), undefined, { numeric: true, sensitivity: "base" }));
+        .sort((a, b) => personNameCollator.compare(path.basename(a), path.basename(b)));
 
       for (const personDir of personDirs) {
         const personName = path.basename(personDir);
@@ -309,7 +352,7 @@ export function createLocalLibraryScanService({
     }
 
     const buckets = [...personBuckets.values()].sort((a, b) =>
-      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+      personNameCollator.compare(a.name, b.name)
     );
 
     for (const bucket of buckets) {
@@ -351,14 +394,7 @@ export function createLocalLibraryScanService({
       index.peopleById.set(person.id, person);
     }
 
-    index.scannedAt = new Date().toISOString();
-    index.totals.people = index.people.length;
-    index.totals.works = index.worksById.size;
-    index.totals.videos = [...index.filesById.values()].filter((file) => file.type === "video").length;
-    index.totals.playableVideos = [...index.filesById.values()].filter((file) => file.type === "video" && file.playable).length;
-    index.totals.images = [...index.filesById.values()].filter((file) => file.type === "image").length;
-    index.totals.infoFiles = [...index.filesById.values()].filter((file) => file.type === "info").length;
-
+    recalculateLibraryTotals(index);
     return index;
   }
 

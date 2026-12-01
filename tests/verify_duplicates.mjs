@@ -79,6 +79,7 @@ try {
   assert.equal((await service.list({ q: "not-found" })).total, 0);
   await assert.rejects(service.list({ limit: 100 }), { statusCode: 400 }); checks += 3;
   await verifyListProjection();
+  await verifyCatalogRevision(snapshot);
   const preview = await service.resolve(group.id, "1");
   assert.equal(new URL(preview.url, "http://fixture").searchParams.get("videoId"), "video-1");
   await assert.rejects(service.resolve(group.id, "../../other-file"), { statusCode: 404 }); checks += 2;
@@ -149,7 +150,9 @@ try {
   const base = `http://127.0.0.1:${server.address().port}/api/fanhao/duplicates`, headers = { "x-fixture-local": "1", "Content-Type": "application/json" };
   assert.equal((await fetch(base)).status, 403);
   assert.equal((await fetch(base + "/check", { method: "POST", body: JSON.stringify({ groupId: group.id }) })).status, 403);
-  assert.equal((await fetch(base, { headers })).status, 200);
+  const catalogResponse = await fetch(base, { headers });
+  assert.equal(catalogResponse.status, 200);
+  assert.equal(typeof (await catalogResponse.json()).catalogRevision, "string"); checks++;
   assert.equal((await fetch(base + "/resolve", { method: "POST", headers, body: JSON.stringify({ groupId: group.id, fileId: "not-in-group", path: rows[0].path }) })).status, 404);
   assert.equal((await fetch(base + "/resolve", { method: "POST", headers, body: "[]" })).status, 400);
   assert.equal((await fetch(base, { method: "DELETE", headers })).status, 405); checks += 6;
@@ -296,4 +299,34 @@ async function verifyListProjection() {
   assert.equal(group.files[0].resolutionLabel, "1280 × 720");
   assert.deepEqual((await service.list({ offset: 1, limit: 1 })).groups, next.groups);
   checks += 14;
+}
+
+async function verifyCatalogRevision(snapshot) {
+  const cleaning = Promise.withResolvers(), release = Promise.withResolvers();
+  let snapshots = 0;
+  const service = serviceFor({
+    snapshotLoader: async () => { snapshots += 1; return snapshot; },
+    cleanupMissing: async () => {
+      cleaning.resolve();
+      await release.promise;
+      return { warnings: [] };
+    }
+  });
+  const first = await service.list({ limit: 1 });
+  assert(first.catalogRevision);
+  assert.equal((await service.list({ offset: 1, limit: 1 })).catalogRevision, first.catalogRevision);
+  assert.equal(snapshots, 1, "offset reads share the cached index snapshot");
+  const pending = service.recheck(first.groups[0].id);
+  try {
+    await Promise.race([cleaning.promise, pending]);
+    const excluded = await service.list();
+    assert.equal(snapshots, 1, "availability can change before the cached index is replaced");
+    assert.equal(excluded.total, first.total);
+    assert.equal(excluded.groups[0].files.length, first.groups[0].files.length - 1);
+    assert.notEqual(excluded.catalogRevision, first.catalogRevision);
+  } finally { release.resolve(); await pending; }
+  const refreshed = await service.list({ refresh: true });
+  assert.notEqual((await service.list({ refresh: true })).catalogRevision, refreshed.catalogRevision,
+    "replacing a snapshot must retire its revision even when the group count is unchanged");
+  checks += 8;
 }

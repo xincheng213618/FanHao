@@ -33,6 +33,7 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
   workerFactory = options => new Worker(new URL("./worker.js", import.meta.url), options), snapshotLoader = null } = {}) {
   let closing = false, cached = null, pending = null, workerOwner = null, checkOwner = null, probeTask = null, recheckTask = null;
   const jobs = new Map(), probes = new Map(), targets = new WeakMap(), missing = new Map();
+  let missingRevision = 0;
   const unavailable = () => failure("重复文件索引暂时不可用，请重试。", 503, "DUPLICATE_UNAVAILABLE");
   const accepting = () => { if (closing) throw unavailable(); };
   async function snapshot({ refresh = false } = {}) {
@@ -49,7 +50,8 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
       accepting();
       const key = stamps.join("|");
       if (cached?.key === key && Date.now() - cached.at < cacheMs) return cached.value;
-      const value = snapshotLoader ? await snapshotLoader() : await readWorkerSnapshot();
+      const snapshot = snapshotLoader ? await snapshotLoader() : await readWorkerSnapshot();
+      const value = { ...snapshot, revision: crypto.randomUUID() };
       accepting(); cached = { key, at: Date.now(), value }; return value;
     })();
     pending = task;
@@ -119,14 +121,22 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     }
     return false;
   }
+  function removeMissing(key) {
+    if (missing.delete(key)) missingRevision += 1;
+  }
+  function rememberMissing(row) {
+    const key = signature(row);
+    if (!missing.has(key)) missingRevision += 1;
+    missing.set(key, { row, at: Date.now() });
+  }
   async function restoreMissing(value) {
     if (!missing.size) return;
     const current = new Set(value.groups.flatMap(group => group.files.map(signature)));
     for (const [key, record] of missing) {
-      if (!current.has(key)) { missing.delete(key); continue; }
+      if (!current.has(key)) { removeMissing(key); continue; }
       if (Date.now() - record.at < cacheMs) continue;
-      try { await fs.lstat(record.row.path); missing.delete(key); }
-      catch (error) { if (error.code !== "ENOENT" || !await rootOnline(record.row)) missing.delete(key); else record.at = Date.now(); }
+      try { await fs.lstat(record.row.path); removeMissing(key); }
+      catch (error) { if (error.code !== "ENOENT" || !await rootOnline(record.row)) removeMissing(key); else record.at = Date.now(); }
     }
   }
   async function list({ q = "", offset = 0, limit = 20, refresh = false } = {}) {
@@ -134,6 +144,7 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     const query = String(q).normalize("NFKC").trim().toLowerCase();
     if (query.length > 120 || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw failure("搜索或分页参数无效。", 400, "DUPLICATE_QUERY_INVALID");
     await restoreMissing(value);
+    const catalogRevision = `${value.revision}:${missingRevision}`;
     const absent = new Set(missing.keys());
     const groups = [];
     let candidateGroups = 0, candidateFiles = 0, potentialExtraBytes = 0, total = 0;
@@ -150,7 +161,7 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     }
     const summary = absent.size ? { ...value.summary, indexedFiles: Math.max(0, value.summary.indexedFiles - absent.size),
       candidateGroups, candidateFiles, potentialExtraBytes } : value.summary;
-    return { summary, total, offset, hasMore: offset + limit < total, groups };
+    return { summary, total, offset, hasMore: offset + limit < total, catalogRevision, groups };
   }
   async function groupFor(id, includeMissing = false) {
     if (!/^[a-f0-9]{64}$/.test(String(id || ""))) throw failure("比对组标识无效。", 400);
@@ -198,12 +209,12 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
       accepting();
       // Playback resolution returns null (or a relocated path) after manual
       // deletion. Check the owned indexed path itself to establish absence.
-      try { await inspect(row, { indexedOnly: true }); missing.delete(signature(row)); }
+      try { await inspect(row, { indexedOnly: true }); removeMissing(signature(row)); }
       catch (error) {
         if (error.code === "ENOENT" && await rootOnline(row)) {
-          missing.set(signature(row), { row, at: Date.now() }); missingFileIds.push(row.id);
+          rememberMissing(row); missingFileIds.push(row.id);
         } else {
-          missing.delete(signature(row)); warnings.push({ fileId: row.id, error: safeError(error) });
+          removeMissing(signature(row)); warnings.push({ fileId: row.id, error: safeError(error) });
         }
       }
     }

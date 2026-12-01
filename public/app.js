@@ -1,5 +1,5 @@
 import { createApiClient } from "./js/api.js?v=20260812-collection-busy-01";
-import { installAndroidClientReturn, isTrustedNetworkFeatureAvailable, prepareClientShell } from "./js/client-shell.js?v=20260712-project-refactor-03";
+import { installAndroidClientReturn, prepareClientShell } from "./js/client-shell.js?v=20260712-project-refactor-03";
 import { loadModuleCatalog, renderWebModuleNavigation } from "./js/module-navigation.js?v=20260710-module-windows-01";
 import {
   appendWorkCardsInPlace,
@@ -16,13 +16,13 @@ import {
   resolveWorkPage,
   selectVisibleWorks,
   workServerMoreState
-} from "./modules/fanhao/index.js?v=20261113-favorite-folder-merge-01";
+} from "./modules/fanhao/index.js?v=20261120-favorite-search-01";
 import { createBrowseNavigation } from "./modules/fanhao/browse-navigation.js?v=20260919-browse-01";
-import { createFavoriteFolderPicker } from "./modules/fanhao/features/works/favorite-folder-picker.js";
 import { installWorkSearchShortcut } from "./modules/fanhao/search-shortcut.js?v=20261028-search-shortcut-01";
 import { createWorkSearchSuggestions } from "./modules/fanhao/search-suggestions.js";
 import { createReadRecoveryPanel, createSearchRecoveryPanel } from "./modules/fanhao/search-recovery.js";
 import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261105-media-classification-01";
+import { baseWorkFilter, excludedWorkFilter } from "./modules/fanhao/work-filter-condition.js";
 import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261112-classification-01";
 import { createPersonWorkSort, syncPersonWorkSort } from "./modules/fanhao/person-work-sort.js?v=20261111-person-controls-01";
 import { createLatestRequestGate } from "./modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
@@ -30,6 +30,7 @@ import { adminUrl } from "./js/admin-navigation.js?v=20260727-admin-merge-01";
 import { createLazyPersonProfile } from "./modules/fanhao/lazy-person-profile.js?v=20260717-fanhao-lazy-person-01";
 import { PEOPLE_SCOPE_NAMES, URL_VIEW_NAMES, normalizeFanhaoSearchSort, normalizeRoute, routeFromUrl, routeUrl } from "./js/router.js?v=20261113-search-route-01";
 import { canManageWebLibrary, captureWebAccount } from "./platform/accounts/session-context.js";
+import { isWatchHistoryChange } from "./js/watch-history-change.js";
 
 const browseTextCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
@@ -40,6 +41,7 @@ const state = {
   ...createFanhaoState({ readStoredFlag }),
   personWorksTraitFacets: null,
   searchTraitFacets: null,
+  searchSupportsFilterExclusion: false,
   searchDisplay: null,
   codePrefixTraitFacets: null,
   studioWorksTraitFacets: null,
@@ -80,6 +82,7 @@ const formatter = new Intl.NumberFormat("zh-CN");
 const compactRatingCount = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const libraryRequests = createLatestRequestGate();
 let navigationSequence = 0;
+let workListRestore = null;
 let searchLoadMoreOwner = null;
 const workLocalMarkerWrites = new Map();
 const workLocalMarkerReads = new Set();
@@ -216,6 +219,8 @@ const personProfilePage = createLazyPersonProfile({
       els,
       formatLibraryPath,
       formatNumber,
+      getNavigationIntent: () => navigationSequence,
+      invalidatePersonDetailPrefetches: peoplePage.invalidatePersonDetailPrefetches,
       linesFromTextarea,
       normalizeSourcePath,
       renderPeople: renderPeopleIndex,
@@ -233,38 +238,20 @@ const {
   isFavoritePending,
   moveFavoriteToFolder,
   removeFavorites,
-  saveFavoriteToFolder,
   syncFavoriteControl,
   toggleFavorite,
   updateWorkSnapshot
 } = createWorkActions({
   api,
   beginFavoriteUi: beginWorkFavoriteUi,
-  onCollectionStateChanged: (change) => collectionPage.onCollectionStateChanged(change),
+  onCollectionStateChanged(change) {
+    searchRequests.invalidateFavoriteSnapshots();
+    collectionPage.onCollectionStateChanged(change);
+  },
   renderFavoriteFolderControls,
   renderStatsForWorks,
   renderWorks,
   state
-});
-const favoriteFolderPicker = createFavoriteFolderPicker({
-  readFolders: (signal) => api("/api/favorite-folders", { signal }),
-  async save(workId, folderId) {
-    const saving = saveFavoriteToFolder(workId, folderId);
-    syncVisibleFavoriteCards(workId);
-    try { return await saving; }
-    finally { syncVisibleFavoriteCards(workId); }
-  },
-  onSaved({ workId, favoriteFolder, removedWorkIds }) {
-    if (state.activeView !== "favorites") return;
-    if (collectionPage.refreshMovedFavorite(workId, favoriteFolder.folderId, { includeAll: true })) return;
-    if (removedWorkIds.length && els.workGrid.querySelector(".work-card")) {
-      cancelScheduledWorkRendering();
-      renderStatsForWorks(state.works);
-      renderFavoriteFolderControls();
-      if (state.works.length) appendLoadedWorkPage();
-      else renderWorks("还没有收藏。");
-    } else collectionPage.refreshFavoriteFolderCounts();
-  }
 });
 
 function beginWorkFavoriteUi({ workId, control, syncControl, showError, kind = "favorite", requestedFolderId = "" }) {
@@ -311,8 +298,6 @@ function beginWorkFavoriteUi({ workId, control, syncControl, showError, kind = "
         for (const card of cards) {
           const favorite = card.querySelector(".favorite-button");
           if (favorite) syncControl(favorite, work.favorite, isFavoritePending(workId));
-          const folder = card.querySelector(".work-favorite-folder-button");
-          if (folder) syncWorkFavoriteFolderButton(folder, work);
           if (kind === "folder") {
             const select = card.querySelector(".favorite-folder-select");
             if (select) {
@@ -353,7 +338,7 @@ function beginWorkFavoriteUi({ workId, control, syncControl, showError, kind = "
           if (retainedFocus?.isConnected && grid.contains(retainedFocus) && document.activeElement === document.body) {
             retainedFocus.focus({ preventScroll: true });
           }
-        } else if (!grid.contains(control) && work && !work.favorite && cards.length && selectedWorkFilters().includes("favorite")) {
+        } else if (!grid.contains(control) && work && cards.length && favoriteChangesWorkMembership(work)) {
           const route = normalizeRoute(routeFromUrl());
           if (state.activeView !== "search" || (route.view === "search" && route.q === state.searchQuery)) {
             refreshFavoriteFilteredWorks();
@@ -365,7 +350,7 @@ function beginWorkFavoriteUi({ workId, control, syncControl, showError, kind = "
         if (kind === "folder" && !removedWorkIds.length && foldersSynced) return true;
         return false;
       }
-      if (work && !work.favorite && cards.length && selectedWorkFilters().includes("favorite")) {
+      if (work && cards.length && favoriteChangesWorkMembership(work)) {
         refreshFavoriteFilteredWorks();
         return true;
       }
@@ -533,6 +518,7 @@ const collectionPage = createCollectionPage({
   api,
   onFavoriteFilterChange: ({ replace = false } = {}) => replace ? replaceRoute() : pushRoute(),
   onHistoryFilterChange: () => pushRoute(),
+  canRefreshHistory: () => !document.hidden && document.hasFocus() && routeFromUrl().view === "history",
   onWorkRead: beginWorkLocalMarkerForegroundRead,
   appendLoadedWorkPage,
   els,
@@ -776,6 +762,95 @@ function restorePageScrollTop(top) {
   });
 }
 
+function rememberWorkListPosition(source) {
+  if (!state.routeReady) return false;
+  const cards = [...els.workGrid.querySelectorAll(":scope > .work-card")];
+  if (!cards.length && state.activeView !== "search") return false;
+  const anchor = source?.closest(".work-card") || cards.find(card => card.getBoundingClientRect().bottom > 0);
+  const workListPosition = {
+    view: state.activeView,
+    filterMode: state.filterMode,
+    sortMode: state.sortMode,
+    showMissing: state.showMissingLocalWorks,
+    showCompilations: state.showCompilationWorks,
+    advancedFiltersOpen: els.statsRow.querySelector(".browse-advanced-toggle")?.getAttribute("aria-expanded") === "true",
+    studioId: state.activeView === "studios" ? state.selectedStudio?.id : undefined,
+    studioSeriesId: state.activeView === "studios" ? state.selectedStudioSeriesId : undefined,
+    ranking: state.activeView === "rankings" ? rankingPage.listSelection() : undefined,
+    cardCount: cards.length,
+    scrollTop: currentPageScrollTop(),
+    anchorId: anchor?.dataset.workId,
+    anchorTop: anchor?.getBoundingClientRect().top
+  };
+  window.history.replaceState({ ...window.history.state, workListPosition }, "");
+  return true;
+}
+
+function currentWorkListRestore() {
+  if (workListRestore?.navigationIntent === navigationSequence
+    && workListRestore.position.view === state.activeView && workListRestore.url === window.location.href) {
+    return workListRestore;
+  }
+  return null;
+}
+
+function cancelWorkListRestore(resumeAutoload = false) {
+  if (!workListRestore) return;
+  const { events, continuation } = workListRestore;
+  workListRestore = null;
+  events.abort();
+  if (resumeAutoload) continuation?.observe();
+}
+
+async function restoreWorkListPosition(restore) {
+  const { position } = restore;
+  const isCurrent = () => currentWorkListRestore() === restore;
+  const findAnchor = () => position.anchorId
+    ? els.workGrid.querySelector('.work-card[data-work-id="' + CSS.escape(position.anchorId) + '"]') : null;
+  try {
+    while (isCurrent() && restore.continuation
+      && els.workGrid.querySelectorAll(":scope > .work-card").length < position.cardCount) {
+      const continuation = restore.continuation;
+      restore.continuation = null;
+      await continuation.loadNext();
+      // An unsuccessful continuation keeps its original retry button.
+      if (isCurrent() && !restore.continuation && continuation.button.isConnected) {
+        restore.continuation = continuation;
+        if (findAnchor()) break;
+        const { button } = continuation;
+        restore.running = false;
+        restore.retryButton = button;
+        button.title = button.textContent;
+        button.textContent = "重试加载作品列表";
+        window.requestAnimationFrame(() => {
+          if (isCurrent() && restore.retryButton === button && button.isConnected) {
+            button.scrollIntoView({ block: "nearest", behavior: "instant" });
+          }
+        });
+        return;
+      }
+    }
+  } catch (error) {
+    if (isCurrent()) console.error(error);
+  }
+  const restoreScroll = () => {
+    if (!isCurrent()) return false;
+    const anchor = findAnchor();
+    const top = anchor
+      ? currentPageScrollTop() + anchor.getBoundingClientRect().top - position.anchorTop : position.scrollTop;
+    window.scrollTo({ top: Math.max(0, top), left: 0, behavior: "instant" });
+    return true;
+  };
+  window.requestAnimationFrame(() => {
+    if (!restoreScroll()) return;
+    // Scrolling makes the newly visible cards replace their estimated heights.
+    window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+      if (!restoreScroll()) return;
+      cancelWorkListRestore(true);
+    }));
+  });
+}
+
 function currentRouteSnapshot(overrides = {}) {
   const route = {
     view: state.activeView || "people",
@@ -800,7 +875,7 @@ function currentRouteSnapshot(overrides = {}) {
   return normalizeRoute({ ...route, ...overrides });
 }
 
-function writeRoute(route, mode = "push") {
+function writeRoute(route, mode = "push", options = {}) {
   if (!state.routeReady || !window.history?.pushState) return;
   if (state.restoringRoute && mode !== "replace") return;
   const next = normalizeRoute(route);
@@ -811,7 +886,18 @@ function writeRoute(route, mode = "push") {
     if (status) status.textContent = "";
   }
   const historyState = { fanhaoRoute: true, ...next };
-  if (mode === "replace" || url === currentUrl) {
+  const previous = window.history.state;
+  const replacing = mode === "replace" || url === currentUrl;
+  if (url === currentUrl && previous?.workListPosition) historyState.workListPosition = previous.workListPosition;
+  if (next.view === "people" && next.personId) {
+    if (options.fromWorkList && !replacing) {
+      historyState.workListBackSteps = 1;
+    } else if (previous?.view === "people" && previous.personId === next.personId
+      && previous.peopleScope === next.peopleScope && previous.workListBackSteps) {
+      historyState.workListBackSteps = previous.workListBackSteps + (replacing ? 0 : 1);
+    }
+  }
+  if (replacing) {
     window.history.replaceState(historyState, "", url);
     return;
   }
@@ -828,12 +914,8 @@ function replaceRoute(overrides = {}) {
 
 function syncRouteAfterNavigation(options = {}) {
   if (options.skipRoute) return;
-  const overrides = options.routeOverrides || {};
-  if (options.replaceRoute) {
-    replaceRoute(overrides);
-  } else {
-    pushRoute(overrides);
-  }
+  writeRoute(currentRouteSnapshot(options.routeOverrides), options.replaceRoute ? "replace" : "push", options);
+  updatePersonBackLabel();
 }
 
 function initializeRouteHistory({ preserveUrl = false } = {}) {
@@ -844,7 +926,7 @@ function initializeRouteHistory({ preserveUrl = false } = {}) {
 
 function beginNavigation(options = {}) {
   if (options.navigationIntent !== undefined) return options.navigationIntent;
-  favoriteFolderPicker.close({ restoreFocus: false });
+  cancelWorkListRestore();
   workSearchSuggestions.close();
   window.clearTimeout(state.searchTimer);
   state.restoringRoute = false;
@@ -866,12 +948,39 @@ async function applyRoute(route, options = {}) {
     }
     if (!isCurrent()) return false;
     state.restoringRoute = true;
+    const position = options.workListPosition;
+    if (position?.view === next.view) {
+      const events = new AbortController();
+      const restore = { position, navigationIntent, url: window.location.href, events };
+      workListRestore = restore;
+      const cancelForInteraction = (event) => {
+        if (event.type === "pointerdown" || event.type === "keydown") {
+          const retry = restore.retryButton?.isConnected ? restore.retryButton
+            : next.view === "search" ? els.workGrid.querySelector(".search-retry-button") : null;
+          const activating = event.type === "pointerdown" || event.key === "Enter" || event.key === " ";
+          // Tabbing to or activating the retry continues the interrupted return.
+          const tabbing = event.key === "Tab" || event.key === "Shift";
+          if (retry && (tabbing || (activating && event.target === retry))) return;
+        }
+        cancelWorkListRestore(true);
+      };
+      for (const type of ["pointerdown", "keydown", "wheel", "touchmove"]) {
+        window.addEventListener(type, cancelForInteraction, { capture: true, passive: true, signal: events.signal });
+      }
+      state.filterMode = position.filterMode;
+      state.sortMode = position.sortMode;
+      if (next.view !== "search") {
+        state.showMissingLocalWorks = position.showMissing;
+        state.showCompilationWorks = position.showCompilations;
+      }
+    }
     if (next.view === "search") {
       await loadSearchResults(next.q, { skipRoute: true, navigationIntent, searchRoute: next });
     } else if (next.view === "codes") {
       await codePrefixPage.applyRoute(next, { navigationIntent, preserveSearchDraft: options.preserveSearchDraft });
     } else if (next.view === "people") {
       if (!await setPeopleScope(next.peopleScope || "main") || !isCurrent()) return;
+      if (workListRestore?.position) state.filterMode = workListRestore.position.filterMode;
       if (!options.preserveSearchDraft) clearWorkSearch();
       const routePerson = next.personId
         ? state.people.find((person) => person.id === next.personId)
@@ -899,7 +1008,7 @@ async function applyRoute(route, options = {}) {
     } else {
       if (!options.preserveSearchDraft) clearWorkSearch();
       applyCollectionRoute(next);
-      setActiveView(next.view, { skipRoute: true, navigationIntent });
+      setActiveView(next.view, { skipRoute: true, navigationIntent, workListPosition: workListRestore?.position });
     }
 
     if (isCurrent() && next.workId) {
@@ -1291,13 +1400,17 @@ function setActiveView(view, options = {}) {
   }
 
   if (view === "studios") {
+    const position = options.workListPosition;
+    if (position?.studioId) {
+      return studioPage.loadStudioDetail(position.studioId, position.studioSeriesId, options);
+    }
     studioPage.loadStudios(options);
     syncRouteAfterNavigation(options);
     return;
   }
 
   if (view === "vr") {
-    if (previousView !== "vr" && !options.keepFilter) state.filterMode = "all";
+    if (previousView !== "vr" && !options.keepFilter && !options.workListPosition) state.filterMode = "all";
     collectionPage.loadVrWorks();
     syncRouteAfterNavigation(options);
     return;
@@ -1335,26 +1448,21 @@ async function fetchPersonWorksPage(personId, offset = 0) {
   return peoplePage.fetchPersonWorksPage(personId, offset);
 }
 
-async function goToPerson(personId) {
-  await peoplePage.goToPerson(personId);
-}
-
-async function openSearchPerson(person) {
+async function openSearchPerson(person, source) {
   const activeScope = state.peopleScope || "main";
   const scopes = person.searchScopes;
+  const scope = !Array.isArray(scopes) || scopes.includes(activeScope)
+    ? activeScope : scopes.find(value => PEOPLE_SCOPE_NAMES.has(value));
+  if (!scope || !person.id) return;
+  if (scope === activeScope && state.activeView === "people" && String(state.selectedPersonId) === String(person.id)) return;
+  const fromWorkList = rememberWorkListPosition(source);
+  const navigationIntent = beginNavigation();
   try {
-    if (!Array.isArray(scopes) || scopes.includes(activeScope)) {
-      await goToPerson(person.id);
-      return;
-    }
-    const scope = scopes.find(value => PEOPLE_SCOPE_NAMES.has(value));
-    if (!scope) return;
-    const navigationIntent = beginNavigation();
-    if (!await setPeopleScope(scope) || navigationIntent !== navigationSequence) return;
+    if (scope !== activeScope && (!await setPeopleScope(scope) || navigationIntent !== navigationSequence)) return;
     clearWorkSearch();
-    await selectPerson(person.id, { navigationIntent });
+    await selectPerson(person.id, { navigationIntent, fromWorkList });
   } catch (error) {
-    if (error?.code !== "ACCOUNT_CHANGED") toastInline(null, error.message);
+    if (navigationIntent === navigationSequence && error?.code !== "ACCOUNT_CHANGED") toastInline(null, error.message);
   }
 }
 
@@ -1403,10 +1511,30 @@ function updateBackToPeopleIndexButton() {
   const showPersonBack = state.activeView === "people" && Boolean(state.selectedPersonId);
   const showCodePrefixBack = state.activeView === "codes" && Boolean(state.selectedCodePrefix);
   els.backToPeopleIndex.hidden = !(showPersonBack || showCodePrefixBack);
-  els.backToPeopleIndex.textContent = showCodePrefixBack ? "返回番号索引" : "返回人物索引";
+  updatePersonBackLabel();
+}
+
+function personListBackSteps() {
+  const entry = window.history.state;
+  return state.activeView === "people" && state.selectedPersonId === entry?.personId
+    && state.peopleScope === entry?.peopleScope ? entry.workListBackSteps || 0 : 0;
+}
+
+function updatePersonBackLabel() {
+  if (!els.backToPeopleIndex) return;
+  els.backToPeopleIndex.textContent = state.activeView === "codes" ? "返回番号索引"
+    : personListBackSteps() ? "返回原列表" : "返回人物索引";
 }
 
 function returnToPeopleIndex() {
+  const steps = personListBackSteps();
+  if (steps) {
+    if (!els.backToPeopleIndex.disabled) {
+      els.backToPeopleIndex.disabled = true;
+      window.history.go(-steps);
+    }
+    return;
+  }
   clearWorkSearch();
   showPeopleIndex({ restoreScroll: true });
 }
@@ -1491,13 +1619,14 @@ function createWorkFilterControls() {
   els.filterList = createBrowseFilterControls({
     options: classification ? WORK_FILTER_OPTIONS.filter(([key]) => !["missingLocal", "localOnly"].includes(key)) : WORK_FILTER_OPTIONS,
     filters: selectedWorkFilters(), includeMissing: Boolean(classification) || showMissingLocalForCurrentView(), toggle: toggleWorkFilter,
-    clear: () => setWorkFilters([])
+    clear: () => setWorkFilters([]), allowExclusion: canExcludeWorkFilters()
   });
   return els.filterList;
 }
 
 function handleSortModeChange(event) {
   if (event.target?.isConnected === false) return;
+  cancelWorkListRestore();
   syncPersonWorkSort(event.target);
   state.sortMode = event.target.value;
   resetWorkPaging();
@@ -1533,6 +1662,7 @@ function handleSortModeChange(event) {
 }
 
 function handleFilterModeChange() {
+  cancelWorkListRestore();
   resetWorkPaging();
   if (state.activeView === "search" && state.searchQuery) {
     loadSearchResults(state.searchQuery);
@@ -1595,7 +1725,7 @@ function renderStatsForWorks(works, person = null) {
   renderWorkStatsContent(stats.map(([label, value]) => createStatCard(label, value)), works);
 }
 
-function renderSearchStats() {
+function renderSearchStats(visibleCount) {
   const facets = state.searchFacets || {};
   const classification = activeWorkClassification();
   if (classification) {
@@ -1608,7 +1738,7 @@ function renderSearchStats() {
   const stats = [
     ["搜索命中", facets.all ?? state.searchTotal],
     [searchFilterLabel(), state.searchTotal],
-    ["已显示", searchVisibleCount()],
+    ["已显示", Math.min(visibleCount, state.workVisibleLimit)],
     ["本地", facets.localOnly ?? state.works.filter((work) => !work.missingLocal).length],
     ["未下载", facets.missingLocal ?? state.works.filter((work) => work.missingLocal).length]
   ];
@@ -1653,10 +1783,6 @@ function searchFilterLabel() {
   return labels.length ? `${labels.join(" + ")}结果` : "当前筛选";
 }
 
-function searchVisibleCount() {
-  return Math.min(visibleWorks().length, state.workVisibleLimit);
-}
-
 function renderPersonWorkStats() {
   const person = state.selectedPerson;
   if (!person) {
@@ -1664,10 +1790,11 @@ function renderPersonWorkStats() {
     return;
   }
 
-  const focusedFilter = document.activeElement?.dataset.workFilter;
+  const focused = document.activeElement;
+  const focusedFilter = focused?.dataset.workFilter;
   renderPersonWorkSearch();
   renderWorkStatsContent([], state.works);
-  if (focusedFilter) focusWorkFilter(focusedFilter);
+  if (focusedFilter && document.activeElement !== focused) focusWorkFilter(focusedFilter);
 }
 
 let personWorkSearchControls = null;
@@ -1785,6 +1912,12 @@ function focusWorkFilter(value) {
     .find((button) => button.dataset.workFilter === value)?.focus({ preventScroll: true });
 }
 
+function restorePendingWorkFilterFocus() {
+  const pending = pendingWorkFilterFocus;
+  pendingWorkFilterFocus = null;
+  if (pending && pending.context === workStatsContext()) focusWorkFilter(pending.control.dataset.workFilter);
+}
+
 function currentTraitFacets(works) {
   let facets = null;
   if (state.activeView === "people" && state.selectedPersonId) facets = state.personWorksTraitFacets;
@@ -1804,12 +1937,12 @@ function refreshLoadedWorkControls() {
   const previous = els.filterList;
   const wrap = previous?.closest(".stat-quick-filters");
   if (!wrap) return;
+  renderedWorkControlKeys.delete(wrap);
   previous.replaceWith(createWorkFilterControls());
   wrap.querySelector(".browse-traits")?.remove();
   const traits = createBrowseTraitControls({ ...currentTraitFacets(state.works), filters: selectedWorkFilters(), toggle: toggleWorkFilter });
   if (traits) wrap.append(traits);
-  if (pendingWorkFilterFocus) focusWorkFilter(pendingWorkFilterFocus);
-  pendingWorkFilterFocus = null;
+  restorePendingWorkFilterFocus();
 }
 
 function workStatsContext() {
@@ -1832,24 +1965,45 @@ function renderWorkStatsContent(content, works) {
   appendWorkControls(works);
 }
 
+const renderedWorkControlKeys = new WeakMap();
+
 function appendWorkControls(works) {
   const wrap = els.statsRow.querySelector(":scope > .work-browse-controls") || document.createElement("div");
   wrap.className = "stat-quick-filters work-browse-controls";
   wrap.dataset.workStatsContext = workStatsContext();
   const personView = state.activeView === "people" && Boolean(state.selectedPersonId);
   const classification = activeWorkClassification();
+  wrap.classList.toggle("classification-browse-controls", Boolean(classification));
   const advancedPaneId = personView ? "personAdvancedFilters" : classification ? "classificationAdvancedFilters" : "";
   const sort = wrap.querySelector(":scope > .stat-sort-group") || createWorkSortControls();
   const advancedToggle = advancedPaneId ? wrap.querySelector(":scope > .browse-advanced-toggle") : null;
   const searchLink = state.activeView === "search"
     ? wrap.querySelector(":scope > .search-link-controls") || createSearchLinkControls() : null;
+  const filters = selectedWorkFilters();
+  const traitState = currentTraitFacets(works);
+  const allowExclusion = canExcludeWorkFilters();
+  const makers = advancedPaneId ? [] : topInfoValues(works, (info) => [info.maker, info.label], 6);
+  const bulkAvailable = isPersonBulkDeleteAvailable();
+  // The person selection button owns the navigation that created it.
+  const personOwner = personView && !(bulkAvailable && state.personBulkDeleteActive)
+    ? [navigationSequence, state.peopleScope, state.personWorkQuery, bulkAvailable] : null;
+  const controlKey = searchLink || personOwner ? JSON.stringify([wrap.dataset.workStatsContext,
+    Boolean(classification), showMissingLocalForCurrentView(), filters, allowExclusion, traitState, makers, personOwner]) : "";
+  if (controlKey && renderedWorkControlKeys.get(wrap) === controlKey
+      && (!advancedPaneId || !currentWorkListRestore())
+      && els.filterList?.parentElement === wrap && sort.parentElement === wrap && (!searchLink || searchLink.parentElement === wrap)) {
+    if (els.sortSelect.value !== state.sortMode) els.sortSelect.value = state.sortMode;
+    syncPersonWorkSort(els.sortSelect);
+    restorePendingWorkFilterFocus();
+    return;
+  }
   for (const child of [...wrap.children]) if (child !== sort && child !== advancedToggle && child !== searchLink) child.remove();
   if (sort.parentElement !== wrap) wrap.append(sort);
   if (searchLink && searchLink.parentElement !== wrap) wrap.append(searchLink);
   if (els.sortSelect.value !== state.sortMode) els.sortSelect.value = state.sortMode;
   syncPersonWorkSort(els.sortSelect);
   wrap.insertBefore(createWorkFilterControls(), advancedToggle || sort);
-  if (isPersonBulkDeleteAvailable() && !isPersonBulkDeleteActive()) {
+  if (bulkAvailable && !state.personBulkDeleteActive) {
     const select = document.createElement("button");
     select.type = "button";
     select.className = "folder-button browse-select-works";
@@ -1861,18 +2015,17 @@ function appendWorkControls(works) {
     wrap.append(select);
   }
   appendPersonBulkDeleteControls(works, wrap);
-  const traits = createBrowseTraitControls({ ...currentTraitFacets(works), filters: selectedWorkFilters(),
-    toggle: toggleWorkFilter, showResultTotal: !advancedPaneId });
+  const traits = createBrowseTraitControls({ ...traitState, filters,
+    toggle: toggleWorkFilter, showResultTotal: !advancedPaneId, allowExclusion });
   if (advancedPaneId) appendAdvancedWorkFilters(wrap, sort, advancedToggle, traits, advancedPaneId);
   else {
-    appendMetadataQuickFilters(works, wrap);
+    appendMetadataQuickFilters(makers, wrap);
     if (traits) wrap.append(traits);
   }
   if (wrap.parentElement !== els.statsRow) els.statsRow.append(wrap);
-  if (pendingWorkFilterFocus) {
-    focusWorkFilter(pendingWorkFilterFocus);
-    pendingWorkFilterFocus = null;
-  }
+  if (controlKey) renderedWorkControlKeys.set(wrap, controlKey);
+  else renderedWorkControlKeys.delete(wrap);
+  restorePendingWorkFilterFocus();
 }
 
 function appendAdvancedWorkFilters(wrap, sort, existing, traits, paneId) {
@@ -1900,13 +2053,15 @@ function appendAdvancedWorkFilters(wrap, sort, existing, traits, paneId) {
     });
     wrap.insertBefore(control, sort);
   }
+  const position = currentWorkListRestore()?.position;
+  if (position) control.setAttribute("aria-expanded", String(position.advancedFiltersOpen));
   control.classList.toggle("active", hasAdvancedFilters);
   pane.hidden = control.getAttribute("aria-expanded") !== "true";
   wrap.append(pane);
 }
 
 function isPersonBulkDeleteAvailable() {
-  return state.activeView === "people" && Boolean(state.selectedPersonId) && canManageWebLibrary(isTrustedNetworkFeatureAvailable());
+  return state.activeView === "people" && Boolean(state.selectedPersonId) && canManageWebLibrary();
 }
 
 function isPersonBulkDeleteActive() {
@@ -1946,9 +2101,9 @@ function syncPersonBulkDeleteSelectButton(button, selected) {
   if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
 }
 
-function syncPersonBulkDeleteSelectionUi() {
+function syncPersonBulkDeleteSelectionUi(selection = null, changedWorkId = "") {
   if (!isPersonBulkDeleteActive()) return;
-  const { localIds, selectedCount } = personBulkDeleteSelectionState();
+  const { localIds, selectedCount } = selection || personBulkDeleteSelectionState();
   const group = els.statsRow.querySelector(".bulk-delete-controls");
   if (group) {
     const summary = group.querySelector(".stat-inline-summary");
@@ -1963,7 +2118,8 @@ function syncPersonBulkDeleteSelectionUi() {
       remove.textContent = selectedCount ? `删除已选 ${formatNumber(selectedCount)}` : "删除已选";
     }
   }
-  for (const card of els.workGrid.querySelectorAll(".work-card")) {
+  const cardSelector = changedWorkId ? `.work-card[data-work-id="${CSS.escape(changedWorkId)}"]` : ".work-card";
+  for (const card of els.workGrid.querySelectorAll(cardSelector)) {
     const id = String(card.dataset.workId || "");
     const selected = localIds.has(id) && state.personBulkDeleteSelectedIds.has(id);
     card.classList.toggle("bulk-delete-selected", selected);
@@ -1988,13 +2144,17 @@ function togglePersonBulkDeleteMode(force = undefined) {
 
 function togglePersonBulkDeleteSelection(workId) {
   const key = String(workId || "");
-  if (!key || !isPersonBulkDeleteActive() || !personBulkDeleteSelectionState().localIds.has(key)) return;
+  if (!key || !isPersonBulkDeleteActive()) return;
+  const selection = personBulkDeleteSelectionState();
+  if (!selection.localIds.has(key)) return;
   if (state.personBulkDeleteSelectedIds.has(key)) {
     state.personBulkDeleteSelectedIds.delete(key);
+    selection.selectedCount -= 1;
   } else {
     state.personBulkDeleteSelectedIds.add(key);
+    selection.selectedCount += 1;
   }
-  syncPersonBulkDeleteSelectionUi();
+  syncPersonBulkDeleteSelectionUi(selection, key);
 }
 
 function appendPersonBulkDeleteControls(works, wrap) {
@@ -2020,10 +2180,12 @@ function appendPersonBulkDeleteControls(works, wrap) {
     const current = personBulkDeleteSelectionState();
     if (current.selectedCount === current.localIds.size) {
       clearPersonBulkDeleteSelection();
+      current.selectedCount = 0;
     } else {
       for (const id of current.localIds) state.personBulkDeleteSelectedIds.add(id);
+      current.selectedCount = current.localIds.size;
     }
-    syncPersonBulkDeleteSelectionUi();
+    syncPersonBulkDeleteSelectionUi(current);
   });
 
   const deleteSelected = document.createElement("button");
@@ -2104,12 +2266,12 @@ async function deleteSelectedPersonLocalWorks(button) {
   }
 }
 
-function appendMetadataQuickFilters(works, wrap) {
+function appendMetadataQuickFilters(makers, wrap) {
   // A marker is already available in the common filters; avoid a second control
   // with a misleading count based only on the currently loaded page.
 
   const groups = [
-    ["片商", topInfoValues(works, (info) => [info.maker, info.label], 6)]
+    ["片商", makers]
   ].filter(([, items]) => items.length);
 
   for (const [label, items] of groups) {
@@ -2135,6 +2297,8 @@ function appendMetadataQuickFilters(works, wrap) {
 }
 
 function workFilterLabel(filter) {
+  const base = baseWorkFilter(filter);
+  if (base !== filter) return `排除 ${workFilterLabel(base)}`;
   return traitFilterLabel(filter) || {
     all: "全部",
     playable: "可播放",
@@ -2172,7 +2336,8 @@ function workFilterIsActive(value) {
 }
 
 function setWorkFilters(filters) {
-  pendingWorkFilterFocus = document.activeElement?.dataset.workFilter || null;
+  const control = document.activeElement;
+  pendingWorkFilterFocus = control?.dataset.workFilter ? { control, context: workStatsContext() } : null;
   const normalized = normalizeWorkFilters(filters);
   state.filterMode = normalized.length ? normalized.join(",") : "all";
   handleFilterModeChange();
@@ -2182,7 +2347,11 @@ function toggleWorkFilter(value) {
   if ((value === "all" || value === "missingLocal") && !showMissingLocalForCurrentView() && !activeWorkClassification()) {
     setShowMissingLocalForCurrentView(true);
   }
-  setWorkFilters(nextBrowseFilters(selectedWorkFilters(), value));
+  setWorkFilters(nextBrowseFilters(selectedWorkFilters(), value, canExcludeWorkFilters()));
+}
+
+function canExcludeWorkFilters() {
+  return Boolean(activeWorkClassification() && state.searchSupportsFilterExclusion);
 }
 
 function topInfoValues(works, selectValues, limit) {
@@ -2233,6 +2402,8 @@ function selectWorkCards(works, { query = "", filters, sortMode = state.sortMode
 }
 
 function clientWorkMatchesFilter(work, filter) {
+  const base = baseWorkFilter(filter);
+  if (base !== filter) return !clientWorkMatchesFilter(work, base);
   const traitMatch = workMatchesTraitFilter(work, filter);
   if (traitMatch !== null) return traitMatch;
   if (filter === "playable") return work.playableCount > 0;
@@ -2251,6 +2422,10 @@ function clientWorkMatchesFilter(work, filter) {
   if (filter === "missingLocal") return Boolean(work.missingLocal);
   if (filter === "missingCover") return !workCoverUrl(work);
   return true;
+}
+
+function favoriteChangesWorkMembership(work) {
+  return selectedWorkFilters().some((filter) => baseWorkFilter(filter) === "favorite" && !clientWorkMatchesFilter(work, filter));
 }
 
 function isCompilationWork(work) {
@@ -2362,8 +2537,14 @@ async function loadSearchResults(query, options = {}) {
 
   if (searchRoute || (classification && (classification.filter || !activeWorkClassification()))) {
     const validFilters = normalizeWorkFilters(searchRoute?.searchFilters)
-      .filter(filter => WORK_FILTER_OPTIONS.some(([value]) => value === filter) || traitFilterLabel(filter));
-    const filters = normalizeWorkFilters([classification?.filter, ...validFilters]);
+      .map((filter) => filter === "nonLtx" ? excludedWorkFilter("ltx") : filter)
+      .filter((filter) => {
+        const base = baseWorkFilter(filter);
+        return (base === filter || Boolean(classification))
+          && (WORK_FILTER_OPTIONS.some(([value]) => value === base) || traitFilterLabel(base));
+      });
+    const impliedFilter = classification?.filter;
+    const filters = normalizeWorkFilters([validFilters.includes(excludedWorkFilter(impliedFilter)) ? "" : impliedFilter, ...validFilters]);
     state.filterMode = filters.join(",") || "all";
   }
   if (searchRoute || enteringSearch) {
@@ -2415,9 +2596,11 @@ async function loadSearchResults(query, options = {}) {
     state.searchTotal = page.total;
     state.searchFacets = data.facets || null;
     state.searchTraitFacets = data.traitFacets || null;
+    state.searchSupportsFilterExclusion = data.supportsFilterExclusion === true;
     resetWorkPaging();
-    renderSearchStats();
-    renderWorks(visibleQuery ? `没有搜到「${visibleQuery}」。` : "此分类暂无作品。");
+    const visible = visibleWorks();
+    renderSearchStats(visible.length);
+    renderWorks(visibleQuery ? `没有搜到「${visibleQuery}」。` : "此分类暂无作品。", visible);
     syncRouteAfterNavigation(routeOptions);
   } catch (error) {
     if (!ownsSearch()) return;
@@ -2447,7 +2630,7 @@ async function loadMoreSearchResults(button) {
   const query = state.searchQuery;
   const offset = Number.isSafeInteger(state.searchRawLoaded) ? state.searchRawLoaded : state.works.length;
   try {
-    const data = await searchRequests.fetchPage(query, offset);
+    const data = await searchRequests.fetchPage(query, offset, () => loadSearchResults(query, { replaceRoute: true, preserveSearchDraft: true }));
     if (!data || searchLoadMoreOwner !== owner || state.activeView !== "search" || state.searchQuery !== query) return;
     const page = resolveWorkPage(data, { existingWorks: state.works, offset, previousTotal: state.searchTotal });
     state.works.push(...page.works);
@@ -2458,8 +2641,9 @@ async function loadMoreSearchResults(button) {
     state.searchTraitFacets = data.traitFacets || state.searchTraitFacets || null;
     if (!state.searchPeople.length) state.searchPeople = data.people || [];
     state.workVisibleLimit += state.workPageSize;
-    renderSearchStats();
-    appendLoadedWorkPage();
+    const visible = visibleWorks();
+    renderSearchStats(visible.length);
+    appendLoadedWorkPage(visible);
   } catch (error) {
     if (searchLoadMoreOwner !== owner || state.activeView !== "search" || state.searchQuery !== query) return;
     toastInline(button, error.message || "加载失败", originalText);
@@ -2487,17 +2671,17 @@ function toastInline(button, message, restoreText) {
   }
   button.textContent = message;
   window.setTimeout(() => {
-    if (button.isConnected) button.textContent = restoreText;
+    if (button.isConnected && currentWorkListRestore()?.retryButton !== button) button.textContent = restoreText;
   }, 1800);
 }
 
-function renderWorks(emptyMessage = "没有匹配的作品。") {
+function renderWorks(emptyMessage = "没有匹配的作品。", preparedWorks) {
   disconnectPeopleIndexAutoload();
   codePrefixPage.disconnectIndexAutoload();
   disconnectWorkLoadMoreAutoload();
   cancelScheduledWorkRendering();
   resetProgressiveCoverLoading();
-  const works = visibleWorks();
+  const works = preparedWorks || visibleWorks();
   workLocalMarkerPresentation = null;
   els.workGrid.innerHTML = "";
   renderSearchPeoplePanel();
@@ -2507,20 +2691,24 @@ function renderWorks(emptyMessage = "没有匹配的作品。") {
   if (!works.length && !hasServerMore) {
     appendEmpty(state.activeView === "favorites" && state.favoriteQuery ? "当前收藏中没有匹配的作品。" : emptyMessage);
     captureWorkLocalMarkerPresentation(els.workGrid.lastElementChild);
+    updateWorkListContinuation(null);
     return;
   }
 
   const visible = works.slice(0, state.workVisibleLimit);
-  workListRenderer.render(visible, () => {
-    if (visible.length < works.length || hasServerMore) {
-      appendLoadMore(visible.length, works.length, serverMore);
-    }
-  });
+  const onComplete = () => updateWorkListContinuation(
+    visible.length < works.length || hasServerMore ? appendLoadMore(visible.length, works.length, serverMore) : null
+  );
+  if (currentWorkListRestore()) {
+    appendWorkCardBatch(visible, 0, visible.length);
+    onComplete();
+  } else {
+    workListRenderer.render(visible, onComplete);
+  }
   captureWorkLocalMarkerPresentation();
 }
 
-function appendLoadedWorkPage() {
-  const works = visibleWorks();
+function appendLoadedWorkPage(works = visibleWorks()) {
   const visible = works.slice(0, state.workVisibleLimit);
   disconnectWorkLoadMoreAutoload();
   els.workGrid.querySelector(".load-more-row")?.remove();
@@ -2532,9 +2720,8 @@ function appendLoadedWorkPage() {
   });
 
   const serverMore = workServerMoreState(state);
-  if (visible.length < works.length || Object.values(serverMore).some(Boolean)) {
-    appendLoadMore(visible.length, works.length, serverMore);
-  }
+  const hasMore = visible.length < works.length || Object.values(serverMore).some(Boolean);
+  updateWorkListContinuation(hasMore ? appendLoadMore(visible.length, works.length, serverMore) : null);
   captureWorkLocalMarkerPresentation();
 }
 
@@ -2618,11 +2805,30 @@ function appendLoadMore(visibleCount, totalCount, options = {}) {
       return studioPage.loadMoreStudioWorks(button);
     }
   };
-  button.addEventListener("click", loadNext);
+  button.addEventListener("click", () => {
+    const restore = currentWorkListRestore();
+    if (restore?.retryButton === button) {
+      if (!restore.running) updateWorkListContinuation(restore.continuation);
+      return;
+    }
+    loadNext();
+  });
 
   wrap.append(button);
   els.workGrid.append(wrap);
-  setupWorkLoadMoreAutoload(wrap, button, loadNext);
+  return { button, loadNext, observe: () => setupWorkLoadMoreAutoload(wrap, button, loadNext) };
+}
+
+function updateWorkListContinuation(continuation) {
+  const restore = currentWorkListRestore();
+  if (!restore) {
+    continuation?.observe();
+    return;
+  }
+  restore.continuation = continuation;
+  if (restore.running) return;
+  restore.running = true;
+  queueMicrotask(() => void restoreWorkListPosition(restore));
 }
 
 function disconnectWorkLoadMoreAutoload() {
@@ -2862,7 +3068,7 @@ function renderSearchPeoplePanel() {
     button.className = "search-person-chip";
     button.textContent = `${displayPersonName(person)} · ${formatNumber(person.workCount)} 部`;
     button.addEventListener("click", () => {
-      void openSearchPerson(person);
+      void openSearchPerson(person, button);
     });
     list.append(button);
   }
@@ -3108,10 +3314,11 @@ function createWorkCard(work, index = 0) {
   updated.textContent = watchedDate ? `观看于 ${watchedDate}`
     : formatDate(work.infoSummary?.releaseDate || work.modifiedAt) || (work.missingLocal ? "未下载" : "日期未知");
   facts.append(updated);
-  if (!work.missingLocal && state.activeView !== "favorites" && !isPersonBulkDeleteActive()) {
-    facts.classList.add("has-favorite-folder-action");
-    facts.append(createWorkFavoriteFolderButton(work));
-  }
+  const actors = Array.isArray(work.infoSummary?.actors) ? work.infoSummary.actors : [];
+  const actorName = [...actors, work.personDisplayName, work.personName]
+    .map(name => typeof name === "string" ? name.trim() : "")
+    .find(name => name && !/^(?:noactor|vr|unknown|未知|未知演员)$/iu.test(name));
+  if (actorName) facts.append(createWorkActorControl(work, actorName));
 
   const coverBottom = document.createElement("div");
   coverBottom.className = "work-cover-bottom";
@@ -3122,7 +3329,7 @@ function createWorkCard(work, index = 0) {
     magnet.title = "资料来源标记有磁链，未验证当前下载可用性。中字磁链仅表示资源资料线索，不代表本地文件有字幕。";
     coverBottom.append(magnet);
   }
-  if (work.missingLocal && canManageWebLibrary(state.accessMode === "local")) {
+  if (work.missingLocal && canManageWebLibrary()) {
     const compilationButton = document.createElement("button");
     compilationButton.type = "button";
     compilationButton.className = "cover-badge inline-rule-button";
@@ -3159,6 +3366,60 @@ function createWorkCard(work, index = 0) {
   return card;
 }
 
+function createWorkActorControl(work, name) {
+  const key = personNameKey(name);
+  const workNames = [work.personDisplayName, work.personName, ...(work.personAliases || [])];
+  const personId = workNames.some(value => personNameKey(value) === key) ? work.personId : "";
+  const actor = document.createElement(personId ? "a" : "button");
+  const label = "· " + name;
+  actor.className = "work-actor-name";
+  actor.textContent = label;
+  actor.title = name;
+  actor.setAttribute("aria-label", name);
+  actor.dataset.playbackWorkId = "";
+
+  if (personId) {
+    const peopleScope = state.activeView === "people" ? state.peopleScope : "main";
+    actor.href = routeUrl({ view: "people", personId, peopleScope }, { initialParams, hash: "" });
+    actor.addEventListener("click", event => {
+      event.stopPropagation();
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+      event.preventDefault();
+      void openSearchPerson({ id: personId, searchScopes: [peopleScope] }, actor);
+    });
+  } else {
+    actor.type = "button";
+    actor.addEventListener("click", async event => {
+      event.stopPropagation();
+      const navigationIntent = beginNavigation();
+      const isCurrent = () => navigationIntent === navigationSequence && actor.isConnected;
+      actor.disabled = true;
+      try {
+        const params = new URLSearchParams({ q: name, limit: "1" });
+        const data = await api("/api/search?" + params);
+        if (!isCurrent()) return;
+        const matches = (data.people || []).filter(person => {
+          const profile = person.actorProfile;
+          const names = [person.name, profile?.displayName, profile?.personName, ...(profile?.aliases || [])];
+          return person.id && (!Array.isArray(person.searchScopes) || person.searchScopes.length)
+            && names.some(value => personNameKey(value) === key);
+        });
+        if (matches.length === 1) await openSearchPerson(matches[0], actor);
+        else toastInline(actor, "未找到唯一对应的人物页", label);
+      } catch (error) {
+        if (isCurrent() && error?.code !== "ACCOUNT_CHANGED") toastInline(actor, "人物查找失败，请重试", label);
+      } finally {
+        actor.disabled = false;
+      }
+    });
+  }
+  return actor;
+}
+
+function personNameKey(value) {
+  return String(value || "").toLowerCase().replace(/\s+/gu, "");
+}
+
 function createWorkFavoriteButton(work) {
   const favorite = document.createElement("button");
   const favoritePending = isFavoritePending(work.id);
@@ -3177,41 +3438,9 @@ function createWorkFavoriteButton(work) {
   return favorite;
 }
 
-function createWorkFavoriteFolderButton(work) {
-  const button = document.createElement("button");
-  const owner = navigationSequence;
-  button.type = "button";
-  button.className = "work-favorite-folder-button";
-  button.textContent = "收藏到…";
-  button.setAttribute("aria-haspopup", "dialog");
-  syncWorkFavoriteFolderButton(button, work);
-  button.addEventListener("click", (event) => {
-    event.stopPropagation();
-    if (owner !== navigationSequence || !button.isConnected || !els.workGrid.contains(button)) return;
-    const current = state.works.find(item => String(item.id) === String(work.id));
-    if (current && !current.missingLocal) favoriteFolderPicker.open(current, button);
-  });
-  return button;
-}
-
-function syncWorkFavoriteFolderButton(button, work) {
-  button.title = work.favoriteFolderName ? `当前收藏夹：${work.favoriteFolderName}` : "选择收藏夹";
-  button.setAttribute("aria-label", `${work.title}：选择收藏夹`);
-}
-
-function syncVisibleFavoriteCards(workId) {
-  const work = state.works.find(item => String(item.id) === String(workId));
-  if (!work) return;
-  for (const card of els.workGrid.querySelectorAll(`.work-card[data-work-id="${CSS.escape(String(workId))}"]`)) {
-    syncWorkFavoriteCard(card, work);
-  }
-}
-
 function syncWorkFavoriteCard(card, work) {
   const star = card.querySelector(".favorite-button");
   if (star) syncFavoriteControl(star, work.favorite, isFavoritePending(work.id));
-  const folder = card.querySelector(".work-favorite-folder-button");
-  if (folder) syncWorkFavoriteFolderButton(folder, work);
   const select = card.querySelector(".favorite-folder-select");
   if (select) {
     select.value = work.favoriteFolderId || "default";
@@ -3541,7 +3770,7 @@ function applyWorkLocalMarkerReceipt(work, nextWork) {
 }
 
 function workLocalMarkerMembershipScope() {
-  return selectedWorkFilters().includes("localMarkedA")
+  return selectedWorkFilters().some((filter) => baseWorkFilter(filter) === "localMarkedA")
     || (state.activeView === "search" && /^\[\s*A\s*\]$/i.test(String(state.searchQuery || "").trim()));
 }
 
@@ -3599,7 +3828,7 @@ function findPendingWorkLocalMarkerMembershipRead() {
     const params = new URLSearchParams(query);
     const filters = String(params.get("filter") || "all").split(",").filter(value => value && value !== "all");
     const literalMarkerQuery = path === "/api/search" && /^\[\s*A\s*\]$/i.test(String(params.get("q") || "").trim());
-    if (!filters.includes("localMarkedA") && !literalMarkerQuery) continue;
+    if (!filters.some((filter) => baseWorkFilter(filter) === "localMarkedA") && !literalMarkerQuery) continue;
     const expectedFilters = [...new Set([...selectedWorkFilters(), ...(state.activeView === "vr" ? ["vr"] : [])])].sort();
     if (JSON.stringify([...new Set(filters)].sort()) !== JSON.stringify(expectedFilters)) continue;
     let current = false;
@@ -3852,6 +4081,9 @@ function isVrWork(work) {
 
 installWorkSearchShortcut(els.workSearch);
 installWorkCardSizePreference();
+document.addEventListener("focusin", (event) => {
+  if (pendingWorkFilterFocus && event.target !== pendingWorkFilterFocus.control) pendingWorkFilterFocus = null;
+}, { capture: true });
 let workSearchComposing = false;
 
 function workSearchEntryOverrides() {
@@ -3970,12 +4202,21 @@ els.compilationConfigButton?.addEventListener("click", () => {
   window.location.assign(adminUrl("settings"));
 });
 
-window.addEventListener("popstate", () => {
+window.addEventListener("popstate", event => {
   if (!state.routeReady) return;
-  applyRoute(routeFromUrl()).catch((error) => {
+  if (els.backToPeopleIndex) els.backToPeopleIndex.disabled = false;
+  applyRoute(routeFromUrl(), { workListPosition: event.state?.workListPosition }).catch((error) => {
     console.error(error);
   });
 });
+
+window.addEventListener("storage", event => {
+  try {
+    if (isWatchHistoryChange(event, captureWebAccount())) collectionPage.invalidateHistoryProgress();
+  } catch { /* Account changes already reload the document. */ }
+});
+window.addEventListener("focus", collectionPage.refreshChangedHistory);
+document.addEventListener("visibilitychange", collectionPage.refreshChangedHistory);
 
 installAndroidClientReturn({ isAndroidClient, initialParams });
 
@@ -3984,7 +4225,7 @@ async function bootApp() {
   applyCollectionRoute(initialRoute);
   collectionPage.prefetch(initialRoute.view, { retainFailureForActivation: true });
   const moduleNavigationPromise = initializeModuleNavigation();
-  const routePromise = applyRoute(initialRoute);
+  const routePromise = applyRoute(initialRoute, { workListPosition: window.history.state?.workListPosition });
   const cancelRankingEntry = initialRoute.view === "rankings" ? rankingPage.prefetchEntry() : null;
   const applied = await routePromise.finally(() => cancelRankingEntry?.());
   document.documentElement.classList.remove("app-module-loading");

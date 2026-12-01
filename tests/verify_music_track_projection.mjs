@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { routeMusicApi } from "../src/modules/music/server/routes.js";
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
@@ -7,6 +9,7 @@ import { createMusicStore } from "../src/modules/music/server/store.js";
 import { writeScanRecords } from "../src/modules/music/server/scan.js";
 import { SMART_MIXES } from "../src/modules/music/server/smart-mix.js";
 import { TRACK_LIST_COLUMNS } from "../src/modules/music/server/track-query.js";
+import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 assert(process.argv.slice(2).every(value => value === "--legacy-wide-tracks"));
 const negative = process.argv.includes("--legacy-wide-tracks");
@@ -25,8 +28,8 @@ const absolute = (source, path) => source.replace(/from "(\.\/[^"]+)"/gu, (_, va
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 // The projection oracle keeps the hash-pinned former wide-row owner. Adapt
 // only its independent listTracks snapshot/empty-page kernel to today's page
-// lifetime, restoring t.* and the native prepare there. All other historical
-// functions and the wide-row lyric implementation stay in the captured owner.
+// lifetime, restoring t.* and the native prepare there. Also keep the
+// independent indexed lyric count's join order identical on both sides.
 // Empty-page compatibility and snapshot races have their own dedicated fixture.
 const currentSource = readFileSync(storePath, "utf8").replaceAll("\r\n", "\n");
 function trackPageKernel(source) {
@@ -56,15 +59,37 @@ for (const [projected, wide] of wideChanges.toReversed()) restoredKernel = resto
 assert.equal(restoredKernel, currentKernel, "page adapter preserves every current SQL predicate, binding and snapshot byte outside the wide projection");
 const historicalStore = snapshots[0].replace(historicalKernel, wideKernel);
 assert.equal(historicalStore.replace(wideKernel, historicalKernel), snapshots[0], "the adapted owner round-trips to the complete pinned historical snapshot");
-const oldLyricUrl = moduleUrl(absolute(snapshots[1], lyricPath));
+const historicalCount = `SELECT COUNT(*) AS count FROM music_search
+       JOIN music_tracks t ON t.id = music_search.track_id
+       JOIN music_lyrics l ON l.track_id = t.id
+       WHERE t.status = 'ok' AND music_search MATCH ?`;
+const currentCount = `SELECT CASE WHEN EXISTS (SELECT 1 FROM music_tracks WHERE status = 'ok') THEN (
+         SELECT COUNT(*) FROM music_search
+         CROSS JOIN music_tracks t ON t.id = music_search.track_id
+         CROSS JOIN music_lyrics l ON l.track_id = t.id
+         WHERE t.status = 'ok' AND music_search MATCH ?
+       ) ELSE 0 END AS count`;
+assert.equal(snapshots[1].split(historicalCount).length, 2, "adapt only the independent count");
+const historicalLyrics = snapshots[1].replace(historicalCount, currentCount);
+assert.equal(historicalLyrics.replace(currentCount, historicalCount), snapshots[1], "keep the captured wide lyrics page byte-identical");
+const oldLyricUrl = moduleUrl(absolute(historicalLyrics, lyricPath));
 const historicalImports = `import { readSparseFavoriteAlbumRows } from ${JSON.stringify(new URL("track-query.js", storePath).href)};\n`;
 const oldStoreUrl = moduleUrl(absolute(historicalImports + historicalStore
   .replace("from " + JSON.stringify("./lyrics-search.js"), `from ${JSON.stringify(oldLyricUrl)}`), storePath));
 const { createMusicStore: previousStore } = await import(oldStoreUrl);
 const subject = negative ? previousStore : createMusicStore;
+const historyRangeSlot = "const boundedCondition = canSeekPlayedHistory(database)";
+assert.equal(currentSource.split(historyRangeSlot).length, 2);
+const { createMusicStore: scanHistoryStore } = await import(moduleUrl(absolute(
+  currentSource.replace(historyRangeSlot, "const boundedCondition = false"), storePath)));
+const summaryRangeSlot = "function readSummaryRecentRows(database, original) {";
+assert.equal(currentSource.split(summaryRangeSlot).length, 2);
+const { createMusicStore: scanSummaryStore } = await import(moduleUrl(absolute(
+  currentSource.replace(summaryRangeSlot, `${summaryRangeSlot}\n  return original.all();`), storePath)));
 const prepare = DatabaseSync.prototype.prepare, originalNow = Date.now;
 const owners = [], connections = [];
-let measurement = null, fault = null, clock = 1791800000000;
+let measurement = null, fault = null, afterHistoryProof = null, historyWork = null, clock = 1791800000000;
+let summaryWork = null, afterSummaryProof = null;
 let responseOracles = 0, sqlOracles = 0, errorOracles = 0;
 const unused = ["sort_title", "source_root", "source_path", "relative_path", "ext", "mtime_ms", "lrc_path", "status", "error", "updated_at", "private_extra_blob"];
 const normalize = sql => sql.replace(/\s+/gu, " ").trim();
@@ -79,15 +104,39 @@ DatabaseSync.prototype.prepare = function(sql, ...args) {
   if (!connections.includes(db)) connections.push(db);
   if (measurement?.db === db) measurement.prepares++;
   if (fault?.db === db && fault.phase === "prepare" && isTrackRow(sql)) throw fault.error;
-  const statement = prepare.call(db, sql, ...args);
+  const measuredHistory = historyWork?.db === db && sql.includes("INDEXED BY idx_music_track_state_played CROSS")
+    && sql.includes("COALESCE(s.last_played_at, '') <> ''");
+  const measuredSummary = summaryWork?.db === db && isTrackRow(sql) && /ORDER BY s.last_played_at DESC\s+LIMIT 8/u.test(sql);
+  const role = sql.includes("AS unique_order") ? "proof" : "page";
+  const executable = measuredHistory ? sql.replace("COALESCE(s.last_played_at, '') <> ''",
+    `COALESCE(CASE WHEN fixture_history_state_visit(s.last_played_at, '${role}') THEN s.last_played_at END, '') <> ''`)
+    : measuredSummary ? sql.replace("COALESCE(s.last_played_at, '') <> ''",
+      "COALESCE(CASE WHEN fixture_summary_recent_visit(s.last_played_at) THEN s.last_played_at END, '') <> ''") : sql;
+  const statement = prepare.call(db, executable, ...args);
   return new Proxy(statement, { get(target, key) {
+    if (measuredSummary && key === "sourceSQL") return sql;
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
     return (...input) => {
       if (key === "columns" && measurement?.db === db) measurement.metadataReads++;
       if (!['get', 'all'].includes(key)) return value.apply(target, input);
       if (fault?.db === db && fault.phase === key && isTrackRow(sql)) throw fault.error;
+      if (measuredHistory) {
+        const plan = text => prepare.call(db, `EXPLAIN QUERY PLAN ${text}`).all(...input).map(row => row.detail);
+        historyWork.plans[role] = plan(sql);
+        assert.deepEqual(plan(executable), historyWork.plans[role], "history row counters preserve the native query plan");
+      }
+      if (measuredSummary) {
+        const plan = text => prepare.call(db, `EXPLAIN QUERY PLAN ${text}`).all(...input).map(row => row.detail);
+        summaryWork.plan = plan(sql);
+        assert.deepEqual(plan(executable), summaryWork.plan, "summary row counters preserve the native query plan");
+      }
       const result = value.apply(target, input);
+      if (key === "get" && afterHistoryProof && sql.includes("AS unique_order")) afterHistoryProof(db);
+      if (key === "all" && afterSummaryProof && sql.startsWith("EXPLAIN QUERY PLAN")
+        && sql.includes("s.last_played_at COLLATE BINARY > ''") && /ORDER BY s.last_played_at DESC\s+LIMIT 8/u.test(sql)) {
+        afterSummaryProof(db);
+      }
       if (measurement?.db === db) {
         measurement.queries.push({ sql: comparableSql(sql), input, phase: key });
         if (isTrackRow(sql)) for (const row of key === "all" ? result : result ? [result] : []) {
@@ -102,8 +151,8 @@ DatabaseSync.prototype.prepare = function(sql, ...args) {
     };
   } });
 };
-function open(factory) {
-  const store = factory({ dbPath: ":memory:", roots: [], scanWorker: {
+function open(factory, dbPath = ":memory:") {
+  const store = factory({ dbPath, roots: [], scanWorker: {
     start() { assert.fail("no worker start"); }, scan() { assert.fail("no scan"); }, async stop() {}, diagnostics() { return {}; }
   } });
   store.summary(); const owner = { store, db: connections.at(-1) }; owners.push(owner); return owner;
@@ -136,13 +185,16 @@ function seed(owner, count = 48, order = "forward", pathWidth = 1) {
   owner.db.exec("UPDATE music_tracks SET status='missing' WHERE id='t3';UPDATE music_tracks SET artist_id='missing',album_id='missing' WHERE id='t5'");
 }
 const url = values => { const result = new URL("http://fixture/api/music/tracks"); for (const [key, value] of Object.entries(values)) result.searchParams.set(key, String(value)); return result; };
-function read(owner, action) {
+function read(owner, action, { outerSnapshot = true } = {}) {
   // The projection oracle compares every SQL body against a frozen owner.
   // An outer snapshot leaves catalogue totals to the independent cache gate.
-  owner.db.exec("SAVEPOINT fixture_projection");
+  if (outerSnapshot) owner.db.exec("SAVEPOINT fixture_projection");
   measurement = { db: owner.db, prepares: 0, metadataReads: 0, queries: [], rows: 0, fields: 0, unusedBytes: 0 };
   try { return { result: action(owner.store), ...measurement }; }
-  finally { measurement = null; owner.db.exec("RELEASE fixture_projection"); }
+  finally {
+    measurement = null;
+    if (outerSnapshot) owner.db.exec("RELEASE fixture_projection");
+  }
 }
 function compare(value, action, label) {
   const before = read(value.old, action), after = read(value.current, action);
@@ -164,8 +216,252 @@ const actions = [
 ];
 const errorShape = error => ({ name: error.name, message: error.message, code: error.code, errcode: error.errcode });
 const caught = callback => { try { callback(); } catch (error) { return error; } assert.fail("expected observable error"); };
+
+function seedHistory(owner) {
+  seed(owner);
+  owner.db.exec(`
+    DELETE FROM music_track_state;
+    INSERT INTO music_track_state(track_id, play_count, last_played_at, updated_at) VALUES
+      ('t0', 2, '2026-11-10', 'fixture'), ('t1', 4, '2026-11-09', 'fixture'),
+      ('t2', 1, '2026-11-08', 'fixture'), ('t3', 5, '2026-12-30', 'fixture'),
+      ('t4', 1, '', 'fixture'), ('t5', 1, NULL, 'fixture'),
+      ('absent-track', 1, '2026-12-31', 'fixture');
+  `);
+}
+
+function historyRequest(limit, offset = 0) {
+  return new URL(`http://fixture/api/music/history?limit=${limit}&offset=${offset}`);
+}
+
+function verifyHistoryPage() {
+  const value = pair();
+  const stateIndex = "INDEXED BY idx_music_track_state_played CROSS JOIN";
+  const run = (limit, { offset = 0, stateFirst = true, proof = true } = {}) => {
+    const action = store => store.listHistory(historyRequest(limit, offset));
+    const expected = read(value.old, action, { outerSnapshot: false });
+    const actual = read(value.current, action, { outerSnapshot: false });
+    assert.deepEqual(actual.result, expected.result);
+    assert.equal(JSON.stringify(actual.result), JSON.stringify(expected.result), "history wire order and all ancillary fields retain parity");
+    assert.equal(Object.hasOwn(actual.result, "offset"), false, "history keeps its existing non-paginated DTO");
+    const executed = actual.queries.filter(query => query.sql.includes("ORDER BY s.last_played_at DESC LIMIT ?"));
+    assert.equal(executed.some(query => query.sql.includes("AS unique_order")), proof);
+    const page = executed.filter(query => query.sql.startsWith("SELECT t.*") && query.input.length === 1);
+    assert.equal(page.length, 1, "one page statement executes after the optional proof");
+    assert.equal(page[0].sql.includes(stateIndex), stateFirst, "state order is used only when its exact page order is proven");
+    assert.equal(value.current.db.isTransaction, false);
+    responseOracles++;
+    return actual.result;
+  };
+  assert.equal(run(5).total, 0);
+  each(value, seedHistory);
+  clock += 6000;
+  assert.deepEqual(run(2, { offset: 999999 }).tracks.map(track => track.id), ["t0", "t1"]);
+  assert.equal(run(5).total, 3, "missing tracks, unavailable tracks and empty/null timestamps stay out");
+  each(value, owner => owner.db.exec("UPDATE music_track_state SET last_played_at='2026-11-09' WHERE track_id='t2'"));
+  run(2, { stateFirst: false });
+  run(1);
+  each(value, owner => owner.db.exec("UPDATE music_track_state SET last_played_at='2026-11-08' WHERE track_id='t2'"));
+  each(value, owner => owner.db.exec("CREATE TEMP TABLE music_albums AS SELECT * FROM main.music_albums; INSERT INTO temp.music_albums SELECT * FROM main.music_albums WHERE id='al0'"));
+  run(1, { stateFirst: false });
+  each(value, owner => owner.db.exec("DROP TABLE temp.music_albums; ALTER TABLE music_tracks ADD COLUMN cover_updated_at TEXT DEFAULT 'legacy-cover'"));
+  run(2);
+  each(value, owner => owner.db.exec("UPDATE music_track_state SET position_ms=9007199254740993 WHERE track_id='t0'"));
+  assert.deepEqual(errorShape(caught(() => value.current.store.listHistory(historyRequest(2)))),
+    errorShape(caught(() => value.old.store.listHistory(historyRequest(2)))), "native conversion errors retain the same signal");
+  assert.equal(value.current.db.isTransaction, false, "failed projection releases its read snapshot");
+  errorOracles++;
+  each(value, owner => owner.db.exec("UPDATE music_track_state SET position_ms=0 WHERE track_id='t0'; DROP INDEX idx_music_track_state_played"));
+  run(2, { stateFirst: false, proof: false });
+}
+
+async function verifyHistorySnapshot() {
+  const temporary = createVerifiedTempDir("fanhao-music-history-snapshot-");
+  const owner = open(subject, path.join(temporary.tempDir, "music.sqlite"));
+  let writer;
+  try {
+    seedHistory(owner);
+    writer = new DatabaseSync(path.join(temporary.tempDir, "music.sqlite"));
+    const before = owner.store.listHistory(historyRequest(1));
+    assert.equal(before.tracks[0].id, "t0");
+    let committed = false;
+    afterHistoryProof = db => {
+      assert.strictEqual(db, owner.db);
+      assert.equal(db.isTransaction, true, "proof and optimized page share the owned native snapshot");
+      writer.exec("UPDATE music_track_state SET last_played_at='2099-01-01' WHERE track_id='t1'");
+      committed = true;
+    };
+    const during = owner.store.listHistory(historyRequest(1));
+    afterHistoryProof = null;
+    assert(committed, "an external WAL commit runs immediately after the proof");
+    assert.deepEqual(during, before);
+    assert.equal(owner.store.listHistory(historyRequest(1)).tracks[0].id, "t1");
+  } finally {
+    afterHistoryProof = null;
+    writer?.close();
+    await owner.store.stop();
+    temporary.cleanup();
+  }
+}
+
+async function verifySummaryRecentRange() {
+  const value = { old: open(scanSummaryStore), current: open(subject) };
+  const blankStates = 32000;
+  each(value, owner => {
+    seed(owner);
+    owner.db.exec(`DELETE FROM music_track_state;
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${blankStates})
+      INSERT INTO music_track_state(track_id,last_played_at,updated_at)
+      SELECT 'blank-' || i, CASE WHEN i % 2 = 0 THEN '' ELSE NULL END, 'fixture' FROM n`);
+    owner.db.function("fixture_summary_recent_visit", _time => { summaryWork.visits++; return 1; });
+  });
+  async function summary(owner) {
+    let wire;
+    summaryWork = { db: owner.db, visits: 0 };
+    try {
+      assert.equal(await routeMusicApi({ method: "GET" }, {}, new URL("http://fixture/api/music/summary"), {
+        musicStore: owner.store,
+        sendJson(_response, status, result) { assert.equal(status, 200, result.error); wire = JSON.stringify(result); }
+      }), true);
+      return { ...summaryWork, wire };
+    } finally { summaryWork = null; }
+  }
+  async function compare() {
+    clock += 6000;
+    const before = await summary(value.old), after = await summary(value.current);
+    assert.equal(after.wire, before.wire, "recent tracks and all summary fields retain exact serialized order and values");
+    assert.equal(value.current.db.isTransaction, false);
+    responseOracles++;
+    return { before, after };
+  }
+  const empty = await compare();
+  assert.deepEqual([empty.before.visits, empty.after.visits], [blankStates, 0]);
+  each(value, ({ db }) => db.exec(`INSERT INTO music_track_state(track_id,last_played_at,updated_at) VALUES
+    ('t0','2026-11-10','fixture'), ('t1','2026-11-10','fixture'), ('t3','2026-11-09','fixture'),
+    ('orphan','9999','fixture'), ('t4',X'','fixture'), ('t5',char(0),'fixture')`));
+  const sparse = await compare();
+  assert.deepEqual([sparse.before.visits, sparse.after.visits], [blankStates + 6, 6]);
+  assert.equal(sparse.before.plan[0], "SCAN s USING INDEX idx_music_track_state_played");
+  assert.equal(sparse.after.plan[0], "SEARCH s USING INDEX idx_music_track_state_played (last_played_at>?)");
+  assert.deepEqual(sparse.after.plan.slice(1), sparse.before.plan.slice(1));
+  assert.equal(JSON.parse(sparse.after.wire).recent.length, 5, "orphan rows drop and legacy BLOB/NUL values retain SQL semantics");
+  assert(JSON.parse(sparse.after.wire).recent.some(track => track.id === "t3"), "the summary continues to show historically played unavailable tracks");
+  each(value, ({ db }) => db.exec(`INSERT INTO music_track_state(track_id,last_played_at,updated_at)
+    SELECT id,'2026-11-11','fixture' FROM music_tracks WHERE id NOT IN (SELECT track_id FROM music_track_state)`));
+  const dense = await compare();
+  assert.deepEqual([dense.before.visits, dense.after.visits], [9, 9]);
+  each(value, ({ db }) => db.exec("CREATE TEMP VIEW music_track_state AS SELECT * FROM main.music_track_state"));
+  const shadow = await compare();
+  assert.deepEqual(shadow.after.plan, shadow.before.plan);
+  assert.match(shadow.after.plan[0], /^SCAN .*music_track_state.* USING INDEX idx_music_track_state_played$/u);
+  each(value, ({ db }) => db.exec("DROP VIEW temp.music_track_state; DROP INDEX idx_music_track_state_played"));
+  const noIndex = await compare();
+  assert.deepEqual(noIndex.after.plan, noIndex.before.plan);
+  console.log(JSON.stringify({ check: "music-summary-recent-range", blankStates,
+    empty: [empty.before.visits, empty.after.visits], sparse: [sparse.before.visits, sparse.after.visits] }));
+}
+
+async function verifySummaryRecentSnapshot() {
+  const temporary = createVerifiedTempDir("fanhao-music-summary-snapshot-");
+  const dbPath = path.join(temporary.tempDir, "music.sqlite");
+  const owner = open(subject, dbPath);
+  let writer;
+  try {
+    seedHistory(owner);
+    writer = new DatabaseSync(dbPath);
+    clock += 6000;
+    const before = owner.store.summary().recent;
+    let committed = false;
+    afterSummaryProof = db => {
+      assert.equal(db.isTransaction, true, "the summary's proof and read share one snapshot");
+      writer.exec("UPDATE music_track_state SET last_played_at='2099-01-01' WHERE track_id='t1'");
+      committed = true;
+    };
+    clock += 6000;
+    const during = owner.store.summary().recent;
+    afterSummaryProof = null;
+    assert(committed, "an external WAL commit runs after the qualified summary range");
+    assert.deepEqual(during, before);
+    clock += 6000;
+    assert.equal(owner.store.summary().recent[0].id, "t1");
+  } finally {
+    afterSummaryProof = null;
+    writer?.close();
+    await owner.store.stop();
+    temporary.cleanup();
+  }
+}
+
+function verifyHistoryRange() {
+  const value = { old: open(scanHistoryStore), current: open(subject) };
+  const blankStates = 32000;
+  each(value, owner => {
+    seed(owner);
+    const { db } = owner;
+    db.exec(`DELETE FROM music_track_state;
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${blankStates})
+      INSERT INTO music_track_state(track_id,last_played_at,updated_at)
+      SELECT 'empty-' || i, CASE WHEN i % 10 = 0 THEN NULL ELSE '' END, 'fixture' FROM n`);
+    db.function("fixture_history_state_visit", (_key, role) => { historyWork.visits[role]++; return 1; });
+  });
+  const trackHistory = (owner, limit) => {
+    historyWork = { db: owner.db, visits: { proof: 0, page: 0 }, plans: {} };
+    try { return { result: owner.store.listHistory(historyRequest(limit)), ...historyWork }; }
+    finally { historyWork = null; }
+  };
+  function same(limit = 100) {
+    clock += 6000;
+    const old = trackHistory(value.old, limit), next = trackHistory(value.current, limit);
+    assert.equal(JSON.stringify(next.result), JSON.stringify(old.result), "exact history wire, including order and summary");
+    responseOracles++;
+    return { old, next };
+  }
+  const empty = same();
+  assert.deepEqual(empty.old.visits, { proof: blankStates, page: blankStates });
+  assert.deepEqual(empty.next.visits, { proof: 0, page: 0 });
+
+  each(value, ({ db }) => db.exec(`INSERT INTO music_track_state(track_id,last_played_at,updated_at) VALUES
+    ('t0','time-1','fixture'), ('t1','time-2','fixture'), ('t2','time-3','fixture')`));
+  const sparse = same();
+  assert.deepEqual(sparse.old.visits, { proof: blankStates + 3, page: blankStates + 3 });
+  assert.deepEqual(sparse.next.visits, { proof: 3, page: 3 });
+  for (const plan of Object.values(sparse.next.plans))
+    assert(plan.includes("SEARCH s USING INDEX idx_music_track_state_played (last_played_at>?)"), plan.join("\n"));
+  const shortPage = same(1);
+  assert.deepEqual(shortPage.next.visits, shortPage.old.visits);
+
+  each(value, ({ db }) => db.exec("UPDATE music_track_state SET last_played_at = 'time-2' WHERE track_id='t2'"));
+  const tied = same();
+  assert.equal(tied.next.visits.proof, 3);
+  assert.equal(tied.next.plans.page, undefined, "ties still use the original traversal");
+
+  each(value, ({ db }) => db.exec("UPDATE music_track_state SET last_played_at=X'' WHERE track_id='t0'; UPDATE music_track_state SET last_played_at=char(0) WHERE track_id='t1'"));
+  assert.equal(same().next.result.total, 3, "empty BLOB and embedded NUL are played values in the original semantics");
+
+  each(value, ({ db }) => {
+    const schema = db.prepare("SELECT sql FROM main.sqlite_schema WHERE name='music_track_state'").get().sql;
+    db.exec(`ALTER TABLE music_track_state RENAME TO fixture_original_state;
+      ${schema.replace("last_played_at TEXT", "last_played_at NUMERIC")};
+      INSERT INTO music_track_state SELECT * FROM fixture_original_state;
+      DROP TABLE fixture_original_state;
+      CREATE INDEX idx_music_track_state_played ON music_track_state(last_played_at);
+      UPDATE music_track_state SET last_played_at=1 WHERE track_id='t2'`);
+  });
+  const legacy = same();
+  assert.equal(legacy.next.result.tracks.find(track => track.id === "t2").lastPlayedAt, 1);
+  assert.deepEqual(legacy.next.visits, legacy.old.visits, "legacy numeric timestamps retain the full index scan");
+  console.log(JSON.stringify({ check: "music-history-played-range", blankStates,
+    empty: [empty.old.visits, empty.next.visits], sparse: [sparse.old.visits, sparse.next.visits] }));
+}
+
 const metrics = [];
 try {
+  if (!negative) {
+    verifyHistoryPage();
+    await verifyHistorySnapshot();
+    verifyHistoryRange();
+    await verifySummaryRecentRange();
+    await verifySummaryRecentSnapshot();
+  }
   for (const order of ["forward", "reverse", "shuffled"]) {
     const value = pair(); each(value, owner => seed(owner, 48, order)); clock += 6000;
     for (const [name, action] of actions) compare(value, action, `${order} ${name}`);

@@ -1,20 +1,21 @@
-import { createAndroidVideoSection } from "../../js/android-player.js?v=assets-840c3df8b9e4";
-import { cacheAgeText } from "../../js/cache.js?v=assets-840c3df8b9e4";
+import { createAndroidVideoSection } from "../../js/android-player.js?v=assets-7b1ec4efd8a5";
+import { cacheAgeText } from "../../js/cache.js?v=assets-7b1ec4efd8a5";
 import { createDetailSectionTitle } from "../../js/detail-ui.js";
 import { extractWorkCode, formatBytes, formatNumber } from "../../js/format.js";
 import { createInfoPreviewSection } from "../../js/info-preview.js";
-import { absoluteUrl, createFallbackCover, imageUrlForWork, loadPreviewImage, portraitUrlForPerson } from "../../js/image.js?v=assets-840c3df8b9e4";
-import { getWorkSource } from "../../js/work-source.js?v=assets-840c3df8b9e4";
-import { personDetailPath } from "./features/people/detail-request.js?v=assets-840c3df8b9e4";
-import { createPersonDetailHero } from "./features/people/detail-hero.js?v=assets-840c3df8b9e4";
-import { createPersonDetailWorkToolbar } from "./features/people/detail-work-toolbar.js?v=assets-840c3df8b9e4";
-import { mergePersonIdentity } from "./features/people/person-portrait.js?v=assets-840c3df8b9e4";
-import { createWorkActions } from "./features/works/actions.js?v=assets-840c3df8b9e4";
-import { createWorkDetailToolbar } from "./features/works/detail-toolbar.js?v=assets-840c3df8b9e4";
-import { createAndroidWorkMoveController } from "./features/works/work-move.js?v=assets-840c3df8b9e4";
-import { createWorkPreviewMedia } from "./features/works/preview-media.js?v=assets-840c3df8b9e4";
+import { absoluteUrl, createFallbackCover, imageUrlForWork, loadPreviewImage, portraitUrlForPerson } from "../../js/image.js?v=assets-7b1ec4efd8a5";
+import { getWorkSource } from "../../js/work-source.js?v=assets-7b1ec4efd8a5";
+import { personDetailPath } from "./features/people/detail-request.js?v=assets-7b1ec4efd8a5";
+import { createPersonDetailHero } from "./features/people/detail-hero.js?v=assets-7b1ec4efd8a5";
+import { createPersonDetailWorkToolbar } from "./features/people/detail-work-toolbar.js?v=assets-7b1ec4efd8a5";
+import { mergePersonIdentity } from "./features/people/person-portrait.js?v=assets-7b1ec4efd8a5";
+import { createWorkActions } from "./features/works/actions.js?v=assets-7b1ec4efd8a5";
+import { createWorkDetailToolbar } from "./features/works/detail-toolbar.js?v=assets-7b1ec4efd8a5";
+import { createAndroidWorkMoveController } from "./features/works/work-move.js?v=assets-7b1ec4efd8a5";
+import { createWorkPreviewMedia } from "./features/works/preview-media.js?v=assets-7b1ec4efd8a5";
 
 const PLAY_OPEN_COOLDOWN_MS = 1400;
+const MAX_WORK_ACTOR_CARDS = 10;
 export function createDetailViews(context) {
   const {
     els,
@@ -57,7 +58,7 @@ export function createDetailViews(context) {
     getActiveUrl,
     onUserStateChange,
     renderMessage,
-    renderWorkDetail,
+    renderWorkDetail: () => renderCurrentView(),
     workMove
   });
   const previewMedia = createWorkPreviewMedia({
@@ -65,7 +66,7 @@ export function createDetailViews(context) {
     getActiveUrl,
     mediaViewer,
     renderMessage,
-    renderWorkDetail
+    refreshDetail: renderCurrentViewPreservingScroll
   });
   let personYearSelection = { personId: "", value: "all" };
   const renderPersonHero = (person, options = {}) => createPersonDetailHero(person, {
@@ -235,7 +236,7 @@ export function createDetailViews(context) {
       const playDefaultVideo = () => videoSection.playDefaultVideo(playbackSection, work);
       const hero = createWorkDetailHero(work, playDefaultVideo);
       const factPanel = createWorkFactPanel(work);
-      const previewPanel = previewMedia.render(work);
+      const previewPanel = previewMedia.render(work, { isActive });
       const fallbackInfoPanel = !factPanel ? infoSection.createInlineInfoPanel(work) : null;
       const personPanel = createWorkPeoplePanel(person, work);
 
@@ -628,18 +629,20 @@ export function createDetailViews(context) {
   function workActorsForDisplay(work, person) {
     const names = actorNamesFromInfo(work);
     const people = getLibrary?.()?.people || [];
+    const aliasesByPerson = new Map();
     const seen = new Set();
     const actors = [];
     for (const name of names) {
       const normalized = normalizePersonName(name);
       if (!normalized || seen.has(normalized)) continue;
-      const matched = findPersonByActorName(name, people);
+      const matched = findPersonByActorName(normalized, people, aliasesByPerson);
       seen.add(normalized);
       actors.push({
         name,
         displayName: matched ? displayPersonName(matched) : name,
         person: matched || null
       });
+      if (actors.length === MAX_WORK_ACTOR_CARDS) return actors;
     }
 
     const primaryPerson = person || findPersonById(work.personId, people);
@@ -657,21 +660,22 @@ export function createDetailViews(context) {
     }
 
     if (!actors.length && work.personName) {
-      const matched = findPersonByActorName(work.personName, people);
+      const matched = findPersonByActorName(normalizePersonName(work.personName), people, aliasesByPerson);
       actors.push({
         name: work.personName,
         displayName: matched ? displayPersonName(matched) : work.personName,
         person: matched || null
       });
     }
-    return actors.slice(0, 10);
+    return actors;
   }
 
   function actorNamesFromInfo(work) {
     const info = work.infoMetadata || null;
+    const actors = arrayFact(info?.actors);
+    if (actors.length) return actors;
     const fields = fieldMap(info?.fields || []);
-    const actors = arrayFact(info?.actors).length ? arrayFact(info.actors) : splitFactList(fields.get("演员"));
-    return actors.length ? actors : [];
+    return splitFactList(fields.get("演员"));
   }
 
   function findPersonById(personId, people) {
@@ -679,37 +683,37 @@ export function createDetailViews(context) {
     return (people || []).find((item) => item.id === personId) || null;
   }
 
-  function findPersonByActorName(name, people) {
-    const target = normalizePersonName(name);
+  function findPersonByActorName(target, people, aliasesByPerson) {
     if (!target) return null;
 
     let partialMatch = null;
     for (const person of people || []) {
-      const aliases = personNameAliases(person);
-      if (aliases.some((alias) => normalizePersonName(alias) === target)) return person;
-      if (!partialMatch && aliases.some((alias) => {
-        const normalized = normalizePersonName(alias);
-        return normalized && (normalized.includes(target) || target.includes(normalized));
-      })) {
+      let aliases = aliasesByPerson.get(person);
+      if (!aliases) {
+        aliases = normalizedPersonNameAliases(person);
+        aliasesByPerson.set(person, aliases);
+      }
+      if (aliases.includes(target)) return person;
+      if (!partialMatch && aliases.some((alias) => alias.includes(target) || target.includes(alias))) {
         partialMatch = person;
       }
     }
     return partialMatch;
   }
 
-  function personNameAliases(person) {
+  function normalizedPersonNameAliases(person) {
+    const profile = person?.actorProfile;
     const names = [
       person?.name,
-      person?.actorProfile?.displayName,
-      person?.actorProfile?.name,
-      ...(person?.actorProfile?.aliases || [])
+      profile?.displayName,
+      profile?.name,
+      ...(profile?.aliases || [])
     ].filter(Boolean);
-    const aliases = [];
-    for (const name of names) {
-      aliases.push(name);
-      aliases.push(...String(name).split(/[、,，/|]/));
-    }
-    return aliases.map(cleanFactValue).filter(Boolean);
+    return names.flatMap((name) => {
+      const text = String(name);
+      const parts = text.split(/[、,，/|]/);
+      return parts.length === 1 ? parts : [text, ...parts];
+    }).map(normalizePersonName).filter(Boolean);
   }
 
   function displayPersonName(person) {

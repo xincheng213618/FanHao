@@ -70,7 +70,9 @@ export function createShortVideoDeleteJobService({
   const rootGroupCache = new Map();
   const activeExecutions = new Map();
   const relinquishableExecutions = new Map();
-  let recovering = false;
+  const recoveryRequests = new Map();
+  let recoveryTail = null;
+  let recoveryGeneration = 0;
   let closing = false;
   let closed = false;
   let closeDrainPromise = null;
@@ -2210,10 +2212,21 @@ export function createShortVideoDeleteJobService({
 
   async function recoverPending({ db = database(), jobId = "" } = {}) {
     assertAcceptingWork();
-    ensureSchema(db);
-    if (recovering) return status(db, { jobId });
-    recovering = true;
-    try {
+    const previous = recoveryTail;
+    const generation = recoveryGeneration;
+    const busyStatus = previous?.generation === generation ? status(db, { jobId }) : null;
+    if (busyStatus && (!jobId || recoveryRequests.has(jobId) || !busyStatus.job.pending)) return busyStatus;
+
+    const assertCurrent = () => {
+      if (generation !== recoveryGeneration) {
+        throw codedError("短视频删除服务正在关闭活动作业", "SHORT_VIDEO_DELETE_SERVICE_CLOSING");
+      }
+      assertAcceptingWork();
+    };
+    // Keep one physical recovery pass at a time without dropping a requested job.
+    const recovery = Promise.resolve(previous?.promise).catch(() => {}).then(async () => {
+      assertCurrent();
+      ensureSchema(db);
       const selected = jobId ? readJob(db, jobId) : null;
       if (jobId && !selected) {
         throw statusError("短视频删除作业不存在", 404, "SHORT_VIDEO_DELETE_JOB_NOT_FOUND");
@@ -2226,6 +2239,7 @@ export function createShortVideoDeleteJobService({
             ORDER BY created_at, id
           `).all();
       for (const row of rows) {
+        if (generation !== recoveryGeneration) break;
         if (!jobId && requiresManualIntervention(row.error_code)) continue;
         try {
           await recoverOne(db, row.id);
@@ -2233,10 +2247,22 @@ export function createShortVideoDeleteJobService({
           warn?.("[short-video-delete-recovery]", error);
         }
       }
+      assertCurrent();
       return status(db, { jobId });
-    } finally {
-      recovering = false;
+    }).finally(() => {
+      if (recoveryTail?.promise === recovery) recoveryTail = null;
+      if (recoveryRequests.get(jobId) === recovery) recoveryRequests.delete(jobId);
+    });
+    recoveryTail = { generation, promise: recovery };
+    if (jobId) recoveryRequests.set(jobId, recovery);
+    if (busyStatus) {
+      // The accepted retry outlives a short HTTP request while earlier work drains.
+      void recovery.catch((error) => {
+        if (generation === recoveryGeneration) warn?.("[short-video-delete-recovery]", error);
+      });
+      return busyStatus;
     }
+    return recovery;
   }
 
   async function recoverOne(db, jobId, executionToken = "") {
@@ -2504,6 +2530,10 @@ export function createShortVideoDeleteJobService({
 
   function beginClose() {
     if (closed) return Promise.resolve();
+    if (!closing) {
+      recoveryGeneration += 1;
+      recoveryRequests.clear();
+    }
     closing = true;
     if (!activeExecutions.size) return Promise.resolve();
     if (!closeDrainPromise) {

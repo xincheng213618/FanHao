@@ -243,10 +243,24 @@ test("source-only replacement with still-mounted button cancels pending native d
   assert.equal(h.button(), button); assert.equal(h.calls.bridge.length, 0); assert.equal(h.errors().length, 0);
 });
 
-test("source replacement while cached detail is pending does not create a stale surface or fetch", async input => {
-  const h = harness(input), cached = deferred(); h.setCache(cached.promise); const rendering = h.startRender(); await h.settle();
+test("source replacement while failed detail awaits cache does not mount a stale fallback", async input => {
+  const h = harness(input), cached = deferred(), fresh = deferred();
+  h.setCache(cached.promise); h.queue("detail", fresh);
+  const rendering = h.startRender(); await h.settle();
+  assert.deepEqual(h.calls.fetch.map(call => call.base), [A]);
+  fresh.reject(Error("Synthetic offline detail")); await h.settle();
   h.setSource(B); cached.resolve({ payload: { item: item() } }); await rendering; await h.settle();
-  assert.equal(h.button(), null); assert.equal(h.calls.fetch.length, 0); assert.equal(h.calls.bridge.length, 0);
+  assert.equal(h.button(), null); assert.equal(h.calls.bridge.length, 0);
+});
+
+test("source replacement while both detail reads are pending drops a late network result", async input => {
+  const h = harness(input), cached = deferred(), fresh = deferred();
+  h.setCache(cached.promise); h.queue("detail", fresh);
+  const rendering = h.startRender(); await h.settle();
+  assert.deepEqual(h.calls.fetch.map(call => call.base), [A]);
+  h.setSource(B); fresh.resolve({ item: item() }); await h.settle();
+  assert.equal(h.button(), null); assert.equal(h.calls.bridge.length, 0); assert.equal(h.calls.cacheWrites.length, 0);
+  cached.resolve(null); await rendering;
 });
 
 test("a late cached detail from a retired account cannot mount before current fresh detail", async input => {
@@ -315,7 +329,8 @@ mutate("remove source fences but retain page and DOM guards", "source-only repla
   changed = transformFunction(changed, "openNativeMediaPlayer", method => replaceOnce(method, " || getActiveUrl() !== sourceUrl", ""));
   return transformFunction(changed, "renderMediaDetail", method => replaceOnce(method, " && getActiveUrl() === activeUrl", ""));
 });
-mutate("skip current-source check after pending cache lookup", "source replacement while cached detail is pending does not create a stale surface or fetch", value => transformFunction(value, "renderMediaDetail", method => replaceOnce(method, "if (!isCurrent()) return;", "/* mutation: pending cache ownership ignored */")));
+mutate("skip current-source check after pending cache lookup", "source replacement while failed detail awaits cache does not mount a stale fallback", value =>
+  transformFunction(value, "renderMediaDetail", method => replaceOnce(method, "      if (!isCurrent()) return;", "      /* mutation: pending cache ownership ignored */")));
 
 let passed = 0, failed = 0, oldRejected = 0, mutantsRejected = 0;
 if (!process.argv.includes("--legacy-only")) for (const test of tests) { try { await test.run(source); passed++; console.log(`PASS ${test.name}`); } catch (error) { failed++; console.error(`FAIL ${test.name}\n${error.stack}`); } }

@@ -1,4 +1,4 @@
-import { constants as zlibConstants, brotliCompress, gzip } from "node:zlib";
+import { constants as zlibConstants, brotliCompress, createBrotliCompress, createGzip, gzip } from "node:zlib";
 
 const JSON_COMPRESSION_MIN_BYTES = 4 * 1024;
 const MAX_CACHED_JSON_BYTES = 16 * 1024 * 1024;
@@ -44,19 +44,18 @@ function writeJsonParts(res, status, parts, variants) {
     return;
   }
 
-  const body = parts.length === 1 ? parts[0] : Buffer.concat(parts, size);
   const finish = (error, compressed) => {
     if (res.destroyed || res.writableEnded) return;
     if (error) {
       // A compressor failure may only fall back to a representation the
       // client accepts. Negotiation succeeded, so this is not a 406.
-      writeJson(res, identityAllowed ? status : 500, identityAllowed ? [body] : [], identityAllowed ? size : 0);
+      writeJson(res, identityAllowed ? status : 500, identityAllowed ? parts : [], identityAllowed ? size : 0);
       return;
     }
     writeJson(res, status, [compressed], compressed.length, encoding);
   };
   if (!variants) {
-    compressJson(body, encoding, finish);
+    compressJson(parts, encoding, finish);
     return;
   }
   const variant = variants.get(encoding);
@@ -67,7 +66,7 @@ function writeJsonParts(res, status, parts, variants) {
   } else {
     const waiters = [finish];
     variants.set(encoding, { waiters });
-    compressJson(body, encoding, (error, compressed) => {
+    compressJson(parts, encoding, (error, compressed) => {
       if (error) variants.delete(encoding);
       else variants.set(encoding, { body: compressed });
       for (const waiter of waiters) waiter(error, compressed);
@@ -75,16 +74,27 @@ function writeJsonParts(res, status, parts, variants) {
   }
 }
 
-function compressJson(body, encoding, finish) {
-  if (encoding === "br") {
-    brotliCompress(body, {
-      params: {
-        [zlibConstants.BROTLI_PARAM_QUALITY]: 4
-      }
-    }, finish);
+function compressJson(parts, encoding, finish) {
+  const brotli = encoding === "br";
+  const options = brotli ? { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } } : { level: 5 };
+  if (parts.length === 1) {
+    const compress = brotli ? brotliCompress : gzip;
+    compress(parts[0], options, finish);
     return;
   }
-  gzip(body, { level: 5 }, finish);
+
+  // Reuse the pre-encoded input parts and collect only compressed output.
+  const compressor = brotli ? createBrotliCompress(options) : createGzip(options);
+  const chunks = [];
+  let size = 0;
+  compressor.on("data", (chunk) => {
+    chunks.push(chunk);
+    size += chunk.length;
+  });
+  compressor.once("error", finish);
+  compressor.once("end", () => finish(null, chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)));
+  for (let index = 0; index < parts.length - 1; index++) compressor.write(parts[index]);
+  compressor.end(parts.at(-1));
 }
 
 function acceptedJsonEncoding(res, size) {

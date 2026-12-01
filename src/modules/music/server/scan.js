@@ -13,6 +13,7 @@ import { insertMusicPhoneticSearchRow, insertMusicShortSearchRow, MUSIC_PHONETIC
 
 const scanFileCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 export const MUSIC_SCAN_SOURCE_UNAVAILABLE = "MUSIC_SCAN_SOURCE_UNAVAILABLE";
+export const MUSIC_SCAN_LIMIT_EXCEEDED = "MUSIC_SCAN_LIMIT_EXCEEDED";
 
 export function loadManagedMusicCatalogs(scanRoots = []) {
   const result = new Map();
@@ -89,6 +90,7 @@ export function scanMusicRoots(scanRoots, options = {}) {
   const ffprobeArgsPrefix = Array.isArray(options.ffprobeArgsPrefix) ? options.ffprobeArgsPrefix.map(String) : [];
   const limit = Number(options.limit || 0);
   const requireCompleteRead = options.requireCompleteRead === true;
+  const previewLimit = requireCompleteRead ? 0 : limit;
   // An incomplete scan cannot distinguish unavailable media from deletions.
   if (requireCompleteRead) {
     for (const root of scanRoots) {
@@ -103,10 +105,16 @@ export function scanMusicRoots(scanRoots, options = {}) {
     if (!requireCompleteRead && !safeStat(root)?.isDirectory()) continue;
     for (const filePath of walkFiles(root, readDirectory)) {
       if (!AUDIO_EXTS.has(path.extname(filePath).toLowerCase())) continue;
+      // Only previews may stop at the cap. Publication must rule out omitted tracks.
+      if (requireCompleteRead && limit > 0 && files.length >= limit) {
+        throw Object.assign(new Error(`音频文件数超过扫描上限（${limit}），已保留原索引。请提高上限、使用 0 全量扫描或选择只预览。`), {
+          code: MUSIC_SCAN_LIMIT_EXCEEDED
+        });
+      }
       files.push({ root, filePath });
-      if (limit > 0 && files.length >= limit) break;
+      if (previewLimit > 0 && files.length >= previewLimit) break;
     }
-    if (limit > 0 && files.length >= limit) break;
+    if (previewLimit > 0 && files.length >= previewLimit) break;
   }
   files.sort((a, b) => scanFileCollator.compare(a.filePath, b.filePath));
 

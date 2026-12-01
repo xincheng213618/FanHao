@@ -1,4 +1,6 @@
 export function createWorkClassificationService({ appConfigService }) {
+  let compilationRules = null;
+
   function currentConfig() {
     return appConfigService?.current?.() || {};
   }
@@ -13,30 +15,43 @@ export function createWorkClassificationService({ appConfigService }) {
   }
 
   function isCompilation(work) {
-    if (!work?.missingLocal) return false;
+    return Boolean(work?.missingLocal) && matchesCompilation(work, currentCompilationRules());
+  }
+
+  function currentCompilationRules() {
     const config = currentConfig();
     const prefixes = config.compilationPrefixes || [];
     const keywords = config.compilationKeywords || [];
+    if (!compilationRules || !sameValues(prefixes, compilationRules.prefixes) || !sameValues(keywords, compilationRules.keywords)) {
+      compilationRules = {
+        prefixes: [...prefixes],
+        keywords: [...keywords],
+        prefixSet: new Set(prefixes),
+        prefixPattern: prefixes.length ? new RegExp(`(^|[^A-Z0-9])(?:${prefixes.map(escapeRegExp).join("|")})[-_\\s]?\\d+`, "i") : null,
+        uppercaseKeywords: keywords.map(keyword => String(keyword).toUpperCase())
+      };
+    }
+    return compilationRules;
+  }
+
+  function matchesCompilation(work, rules) {
     const code = String(work.infoSummary?.code || work.code || work.directoryName || work.title || "").trim();
     const codePrefix = code.match(/^([A-Z0-9]+)[-_\s]?\d+/i)?.[1]?.toUpperCase() || "";
-    if (codePrefix && prefixes.includes(codePrefix)) return true;
+    if (codePrefix && rules.prefixSet.has(codePrefix)) return true;
 
     const text = `${work.title || ""} ${work.directoryName || ""} ${work.infoSummary?.title || ""}`;
+    if (rules.prefixPattern?.test(text)) return true;
     const upperText = text.toUpperCase();
-    if (prefixes.some((prefix) => new RegExp(`(^|[^A-Z0-9])${escapeRegExp(prefix)}[-_\\s]?\\d+`, "i").test(text))) {
-      return true;
-    }
-    return keywords.some((keyword) => upperText.includes(String(keyword).toUpperCase()));
+    return rules.uppercaseKeywords.some(keyword => upperText.includes(keyword));
   }
 
   function filterForRequest(works, url, filter = "all") {
-    const filters = requestedFilters(filter);
-    const includeMissingLocal = requestFlag(url, "includeMissingLocal", true);
+    const includeMissingLocal = requestFlag(url, "includeMissingLocal", true) || requestedFilters(filter).includes("missingLocal");
     const includeCompilation = requestFlag(url, "includeCompilation", true);
+    let rules;
     return (works || []).filter((work) => {
-      if (!includeCompilation && isCompilation(work)) return false;
-      if (!includeMissingLocal && !filters.includes("missingLocal") && work?.missingLocal) return false;
-      return true;
+      if (!work?.missingLocal) return true;
+      return includeMissingLocal && (includeCompilation || !matchesCompilation(work, rules ??= currentCompilationRules()));
     });
   }
 
@@ -45,6 +60,10 @@ export function createWorkClassificationService({ appConfigService }) {
     isCompilation,
     visibilityStamp
   };
+}
+
+function sameValues(values, previous) {
+  return values.length === previous.length && values.every((value, index) => value === previous[index]);
 }
 
 function requestedFilters(value) {

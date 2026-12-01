@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const INVENTORY_FILE_PROBE_CONCURRENCY = 2;
+
 export function createImageReaderCacheService({
   cleanupIntervalMs, cleanupTargetRatio, getMaxBytes, rootDir,
   touchThrottleMs = 30_000, warn = console.warn,
@@ -66,6 +68,15 @@ export function createImageReaderCacheService({
     try { return await fsOps.lstat(value); }
     catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return null; throw error; }
   }
+  async function inspectFileEntry(target, canonicalRoot, intent) {
+    if (!current(intent)) return null;
+    const stat = await inspect(target);
+    if (!current(intent) || !stat?.isFile() || stat.isSymbolicLink()) return null;
+    const relativePath = path.relative(root, target);
+    const canonicalPath = await fsOps.realpath(target);
+    if (!current(intent) || normalized(canonicalPath) !== normalized(path.join(canonicalRoot, relativePath))) return null;
+    return { path: target, relativePath, bytes: stat.size || 0, touchedAt: stat.mtimeMs || stat.ctimeMs || 0, identity: identity(stat) };
+  }
   async function collect(intent) {
     const rootStat = await inspect(root);
     if (!current(intent)) return;
@@ -75,6 +86,21 @@ export function createImageReaderCacheService({
     if (!current(intent)) return;
     scanChanges.clear();
     const next = new Map(); let bytes = 0;
+    const fileTargets = [];
+    const readFileBatch = async () => {
+      // Keep both probes owned by this scan until they settle, including when
+      // one fails or shutdown retires the scan. Read results in directory order.
+      const results = await Promise.allSettled(fileTargets.map((target) => inspectFileEntry(target, canonicalRoot, intent)));
+      fileTargets.length = 0;
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+        const entry = result.value;
+        if (current(intent) && entry) {
+          next.set(entry.path, entry);
+          bytes += entry.bytes;
+        }
+      }
+    };
     const stack = [root];
     while (stack.length && current(intent)) {
       const directory = stack.pop();
@@ -91,13 +117,15 @@ export function createImageReaderCacheService({
         if (!inside(target) || item.isSymbolicLink()) continue;
         if (item.isDirectory()) { stack.push(target); continue; }
         if (!item.isFile() || item.name.endsWith(".tmp")) continue;
-        const stat = await inspect(target);
+        fileTargets.push(target);
+        if (fileTargets.length === INVENTORY_FILE_PROBE_CONCURRENCY) {
+          await readFileBatch();
+          if (!current(intent)) return;
+        }
+      }
+      if (fileTargets.length) {
+        await readFileBatch();
         if (!current(intent)) return;
-        if (!stat?.isFile() || stat.isSymbolicLink()) continue;
-        if (normalized(await fsOps.realpath(target)) !== normalized(path.join(canonicalRoot, path.relative(root, target)))) continue;
-        if (!current(intent)) return;
-        const entry = { path: target, relativePath: path.relative(root, target), bytes: stat.size || 0, touchedAt: stat.mtimeMs || stat.ctimeMs || 0, identity: identity(stat) };
-        next.set(target, entry); bytes += entry.bytes;
       }
     }
     let latest = await newest(next.values(), intent);

@@ -78,6 +78,64 @@ try {
       assert.equal((await snapshot(page)).count, "1 / 2");
     } finally { await page.close(); }
   });
+  await run("10,000 indexed images open, jump and hydrate with bounded work and neighboring requests", async () => {
+    const page = await newPage(), requests = new Set();
+    await page.route("**/images/range-*.svg", route => {
+      requests.add(new URL(route.request().url()).pathname);
+      return route.fulfill({ contentType: "image/svg+xml", body: svg("#38806a") });
+    });
+    try {
+      const neighbors = [8999, 9001].map(number => page.waitForResponse(response => response.url().endsWith(`/images/range-${number}.svg`)));
+      await Promise.all([...neighbors, page.evaluate(() => {
+        const length = 10000;
+        const urlForPage = page => `/images/range-${page}.svg`;
+        const indexOfPage = page => Number.isSafeInteger(page) && page >= 1 && page <= length ? page - 1 : -1;
+        const work = window.rangeWork = { visited: [], pageLookups: [], urlLookups: [], loaded: [] };
+        window.rangeItems = {
+          length,
+          at(index) {
+            const page = index + 1;
+            if (indexOfPage(page) < 0) return undefined;
+            work.visited.push(page);
+            return { url: urlForPage(page), title: `Synthetic ${page}`, page };
+          },
+          indexOfPage(page) { work.pageLookups.push(page); return indexOfPage(page); },
+          indexOfUrl(url) { work.urlLookups.push(url); return indexOfPage(Number(url.match(/range-(\d+)\.svg$/)?.[1])); }
+        };
+        viewer.openImage(urlForPage(9000), "Synthetic", {
+          items: rangeItems, index: 8999, pageJump: true, onImageReady: item => work.loaded.push(item.page)
+        });
+      })]);
+      await page.waitForFunction(() => rangeWork.loaded.includes(9000));
+      assert.equal((await snapshot(page)).count, "9000 / 10000");
+      let work = await page.evaluate(() => rangeWork);
+      assert.equal(work.visited.length, 4, "only the requested frame, its two neighbors and the ready receipt resolve items");
+      assert.deepEqual(work.urlLookups, [], "an explicit index bypasses even the direct URL lookup");
+      assert.deepEqual([...requests].sort(), ["/images/range-8999.svg", "/images/range-9000.svg", "/images/range-9001.svg"]);
+
+      await page.locator(".media-viewer-page-jump-toggle").tap();
+      const input = page.getByRole("textbox", { name: "图片页码" });
+      await input.fill("１００００");
+      await input.press("Enter");
+      await page.waitForFunction(() => rangeWork.loaded.includes(10000));
+      assert.equal((await snapshot(page)).count, "10000 / 10000");
+      assert.equal(await page.locator(".media-viewer-nav.next").isDisabled(), true);
+      work = await page.evaluate(() => rangeWork);
+      assert.deepEqual(work.pageLookups, [10000], "the jump resolves exactly one position");
+      assert.equal(work.visited.length, 7, "the last frame has only one valid neighbor");
+
+      await page.evaluate(() => {
+        viewer.openImage("/images/range-9000.svg", "Synthetic", {
+          items: [{ url: "/images/range-9000.svg", page: 9000 }], sourceKey: "same", pageJump: true
+        });
+        window.rangeBefore = document.querySelector(".media-viewer-stage img");
+        viewer.updateItems(rangeItems, { sourceKey: "same" });
+      });
+      assert.equal((await snapshot(page)).count, "9000 / 10000");
+      assert.equal(await page.evaluate(() => rangeBefore === document.querySelector(".media-viewer-stage img")), true);
+      assert.deepEqual(await page.evaluate(() => rangeWork.urlLookups), ["/images/range-9000.svg"]);
+    } finally { await page.close(); }
+  });
   await run("slow next image hides the old frame; late load/error callbacks cannot replace a newer image", async () => {
     const page = await newPage();
     let release;
