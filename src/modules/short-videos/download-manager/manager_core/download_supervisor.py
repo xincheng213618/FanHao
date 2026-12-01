@@ -155,28 +155,27 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
 
     def _run_supervisor(self, job_id: int, concurrency: int) -> None:
         profile_id = self.profile_id
-        output_dir = profile_output_dir(setting("output_dir", str(DEFAULT_OUTPUT_DIR)), profile_id or 0)
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
-        download_timing(
-            "supervisor_start",
-            job_id=job_id,
-            profile_id=profile_id,
-            concurrency=concurrency,
-            output_dir=output_dir,
-        )
-
         total = processed = success = failed = 0
         sidecar_success = 0
         active: dict[str, sqlite3.Row] = {}
         target_limit = self.limit
         watch_new = self.watch_new
         max_active = max(1, concurrency)
-        cycle_limit = download_cycle_limit()
-        cycle_cooldown_seconds = download_cycle_cooldown_seconds()
         stopped = False
         guard_triggered = False
         cycle_pause_triggered = False
         try:
+            output_dir = profile_output_dir(setting("output_dir", str(DEFAULT_OUTPUT_DIR)), profile_id or 0)
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+            download_timing(
+                "supervisor_start",
+                job_id=job_id,
+                profile_id=profile_id,
+                concurrency=concurrency,
+                output_dir=output_dir,
+            )
+            cycle_limit = download_cycle_limit()
+            cycle_cooldown_seconds = download_cycle_cooldown_seconds()
             update_job(job_id, total=total, processed=0, success=0, failed=0)
             port = self._ensure_sidecar(output_dir, concurrency)
             wait_message_at = 0.0
@@ -219,6 +218,7 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
                     cycle_remaining = max(0, cycle_limit - sidecar_success - len(active))
                     claim_allowed = min(claim_allowed, cycle_remaining)
 
+                submitted_done = 0
                 capacity = min(max_active - len(active), claim_allowed)
                 if capacity > 0:
                     if not active:
@@ -235,8 +235,8 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
                                 self.profile_id = profile_id
                         total += len(links)
                         update_job(job_id, total=total, message=f"下载中：已入队 {total} 条，处理中 {len(active)} 条")
-                        done, ok, bad = self._submit_links(job_id, port, links, output_dir, active)
-                        processed += done
+                        submitted_done, ok, bad = self._submit_links(job_id, port, links, output_dir, active)
+                        processed += submitted_done
                         success += ok
                         failed += bad
                         update_job(job_id, processed=processed, success=success, failed=failed)
@@ -246,7 +246,7 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
                             self.stop_event.set()
                             break
 
-                done, ok, bad = self._poll_active_sidecar_jobs(job_id, port, active, output_dir)
+                done, ok, bad, sidecar_settled = self._poll_active_sidecar_jobs(job_id, port, active, output_dir)
                 if done:
                     processed += done
                     success += ok
@@ -269,6 +269,10 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
                     continue
                 if target_limit > 0 and processed >= target_limit:
                     break
+                # Recheck after a terminal result, including local reuse.
+                # A pass that only requeues links must not retry them in a loop.
+                if submitted_done or sidecar_settled:
+                    continue
                 if not watch_new:
                     break
                 self._begin_cycle_idle()

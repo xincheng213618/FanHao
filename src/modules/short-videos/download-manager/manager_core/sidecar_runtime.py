@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -322,27 +323,7 @@ class SidecarRuntimeMixin:
                     elapsed_ms=elapsed_ms(submit_started),
                 )
             try:
-                resp = sidecar_json(port, "POST", "/api/v1/download", {"url": link["url"]})
-                sidecar_job_id = str(resp["job_id"])
-                active[sidecar_job_id] = link
-                with self.lock:
-                    self.active_jobs[sidecar_job_id] = link
-                    self.active_job_started[sidecar_job_id] = time.monotonic()
-                    self.active_job_progress[sidecar_job_id] = {
-                        "phase": "提交下载任务",
-                        "detail": str(link["aweme_id"] or ""),
-                    }
-                self._start_download_attempt(job_id, sidecar_job_id, link)
-                download_timing(
-                    "submit_ok",
-                    job_id=job_id,
-                    sidecar_job_id=sidecar_job_id,
-                    link_id=link["id"],
-                    profile_id=link["profile_id"],
-                    aweme_id=link["aweme_id"],
-                    submit_ms=elapsed_ms(submit_started),
-                    active_after=len(active),
-                )
+                sidecar_job_id, recovery_error = self._submit_sidecar_request(port, link["url"])
             except Exception as exc:
                 if not forced_redownload and manifest_has(output_dir, link["aweme_id"]):
                     reused = self._mark_downloaded(
@@ -409,18 +390,6 @@ class SidecarRuntimeMixin:
                     processed += 1
                     success += 1
                     continue
-                if self._recover_sidecar_submission(port, link, active):
-                    add_event("warn", f"{link['aweme_id']} 提交 sidecar 超时，但已找回运行中的 sidecar 任务")
-                    download_timing(
-                        "submit_recovered",
-                        job_id=job_id,
-                        link_id=link["id"],
-                        profile_id=link["profile_id"],
-                        aweme_id=link["aweme_id"],
-                        error=str(exc)[:500],
-                        elapsed_ms=elapsed_ms(submit_started),
-                    )
-                    continue
                 self._mark_failed(link, f"提交 sidecar 任务失败：{exc}")
                 download_timing(
                     "submit_failed",
@@ -433,41 +402,73 @@ class SidecarRuntimeMixin:
                 )
                 processed += 1
                 failed += 1
+                continue
+
+            recovered = recovery_error is not None
+            active[sidecar_job_id] = link
+            with self.lock:
+                self.active_jobs[sidecar_job_id] = link
+                self.active_job_started[sidecar_job_id] = time.monotonic()
+                self.active_job_progress[sidecar_job_id] = {
+                    "phase": "恢复下载任务" if recovered else "提交下载任务",
+                    "detail": str(link["aweme_id"] or ""),
+                }
+            self._start_download_attempt(job_id, sidecar_job_id, link)
+            if recovered:
+                add_event("warn", f"{link['aweme_id']} 未收到 sidecar 提交回执，已找回本次任务")
+            download_timing(
+                "submit_recovered" if recovered else "submit_ok",
+                job_id=job_id,
+                sidecar_job_id=sidecar_job_id,
+                link_id=link["id"],
+                profile_id=link["profile_id"],
+                aweme_id=link["aweme_id"],
+                submit_ms=elapsed_ms(submit_started),
+                active_after=len(active),
+                **({"error": recovery_error[:500]} if recovery_error is not None else {}),
+            )
         return processed, success, failed
+
+    def _submit_sidecar_request(self, port: int, url: str) -> tuple[str, str | None]:
+        request_id = uuid.uuid4().hex
+        try:
+            response = sidecar_json(
+                port, "POST", "/api/v1/download", {"url": url, "request_id": request_id}
+            )
+            job_id = response.get("job_id")
+            if not isinstance(job_id, str) or not job_id.strip() or response.get("url", url) != url:
+                raise ValueError("sidecar 返回了无效的下载任务回执")
+            return job_id, None
+        except Exception as error:
+            job_id = self._recover_sidecar_submission(port, url, request_id)
+            if job_id is None:
+                raise
+            return job_id, str(error)
 
     def _recover_sidecar_submission(
         self,
         port: int,
-        link: sqlite3.Row,
-        active: dict[str, sqlite3.Row],
-    ) -> bool:
+        url: str,
+        request_id: str,
+    ) -> str | None:
         try:
-            payload = sidecar_json(port, "GET", "/api/v1/jobs")
+            payload = sidecar_json(port, "GET", f"/api/v1/jobs?request_id={request_id}")
         except Exception:
-            return False
-        jobs = payload.get("jobs")
+            return None
+        jobs = payload.get("jobs") if isinstance(payload, dict) else None
         if not isinstance(jobs, list):
-            return False
+            return None
         matches = [
-            job
+            job["job_id"]
             for job in jobs
-            if str(job.get("url") or "") == str(link["url"])
-            and str(job.get("status") or "") in {"running", "success", "failed"}
-            and job.get("job_id")
+            if isinstance(job, dict)
+            and job.get("request_id") == request_id
+            and job.get("url") == url
+            and job.get("status") in ("pending", "running", "success", "failed")
+            and isinstance(job.get("job_id"), str)
+            and job["job_id"].strip()
         ]
-        if not matches:
-            return False
-        matches.sort(key=lambda job: str(job.get("created_at") or ""))
-        sidecar_job_id = str(matches[-1]["job_id"])
-        active[sidecar_job_id] = link
-        with self.lock:
-            self.active_jobs[sidecar_job_id] = link
-            self.active_job_started[sidecar_job_id] = time.monotonic()
-            self.active_job_progress[sidecar_job_id] = {
-                "phase": "恢复下载任务",
-                "detail": str(link["aweme_id"] or ""),
-            }
-        return True
+        return matches[0] if len(matches) == 1 else None
 
     def _poll_active_sidecar_jobs(
         self,
@@ -475,8 +476,10 @@ class SidecarRuntimeMixin:
         port: int,
         active: dict[str, sqlite3.Row],
         output_dir: str,
-    ) -> tuple[int, int, int]:
+    ) -> tuple[int, int, int, bool]:
+        """Return processed, successful and failed counts, plus whether any link became terminal."""
         processed = success = failed = 0
+        settled = False
         for sidecar_job_id, link in list(active.items()):
             try:
                 state = sidecar_json(port, "GET", f"/api/v1/jobs/{sidecar_job_id}")
@@ -533,6 +536,7 @@ class SidecarRuntimeMixin:
                     )
                     success += 1
                     processed += 1
+                    settled = True
                 else:
                     self._finish_download_attempt(
                         sidecar_job_id,
@@ -554,6 +558,7 @@ class SidecarRuntimeMixin:
                     add_event("warn", f"{link['aweme_id']} 详情接口疑似风控，已转回待下载")
                 else:
                     self._mark_failed(link, error_text)
+                    settled = True
                 self._finish_download_attempt(
                     sidecar_job_id,
                     "pending" if anti_bot else "failed",
@@ -578,7 +583,7 @@ class SidecarRuntimeMixin:
                 )
                 failed += 1
                 processed += 1
-        return processed, success, failed
+        return processed, success, failed, settled
 
     def _job_status(self, job_id: int) -> str | None:
         with db() as conn:

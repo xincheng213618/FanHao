@@ -297,6 +297,35 @@ def test_download_endpoint_creates_job(tmp_path, monkeypatch):
         assert detail.json()["job_id"] == job_id
 
 
+def test_download_job_list_filters_by_submission_request(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = ConfigLoader(None)
+    config.update(path=str(tmp_path))
+    app = build_app(config)
+
+    async def fake_executor(url: str) -> dict:
+        return {"total": 1, "success": 1, "failed": 0}
+
+    app.state.job_manager.executor = fake_executor
+    url = "https://example.invalid/video/fixture"
+    token = "b" * 32
+    with TestClient(app) as client:
+        older = client.post("/api/v1/download", json={"url": url})
+        current = client.post("/api/v1/download", json={"url": url, "request_id": token})
+        assert older.status_code == current.status_code == 200
+        assert client.get("/api/v1/jobs", params={"request_id": "a" * 32}).json() == {"jobs": []}
+        accepted = client.get("/api/v1/jobs", params={"request_id": token}).json()["jobs"]
+        assert [job["job_id"] for job in accepted] == [current.json()["job_id"]]
+        assert accepted[0]["request_id"] == token
+        assert accepted[0]["url"] == url
+        for invalid in ("", "x" * 65):
+            assert client.post("/api/v1/download", json={"url": url, "request_id": invalid}).status_code == 422
+            assert client.get("/api/v1/jobs", params={"request_id": invalid}).status_code == 422
+        earlier = client.get(f"/api/v1/jobs/{older.json()['job_id']}").json()
+        assert "request_id" not in earlier
+        assert len(client.get("/api/v1/jobs").json()["jobs"]) == 2
+
+
 def test_download_endpoint_rejects_empty_url(tmp_path):
     config = ConfigLoader(None)
     config.update(path=str(tmp_path))

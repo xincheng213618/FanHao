@@ -28,9 +28,10 @@ class JobStatus:
 
 
 class DownloadJob:
-    def __init__(self, job_id: str, url: str):
+    def __init__(self, job_id: str, url: str, *, request_id: Optional[str] = None):
         self.job_id = job_id
         self.url = url
+        self.request_id = request_id
         self.status = JobStatus.PENDING
         self.created_at = _now_iso()
         self.started_at: Optional[str] = None
@@ -65,6 +66,7 @@ class DownloadJob:
         return {
             "job_id": self.job_id,
             "url": self.url,
+            **({"request_id": self.request_id} if self.request_id is not None else {}),
             "status": self.status,
             "created_at": self.created_at,
             "started_at": self.started_at,
@@ -158,9 +160,9 @@ class JobManager:
         self.job_ttl_seconds = max(0.0, float(job_ttl_seconds))
         self.progress_reporter_factory = progress_reporter_factory
 
-    async def submit(self, url: str) -> DownloadJob:
+    async def submit(self, url: str, *, request_id: Optional[str] = None) -> DownloadJob:
         job_id = uuid.uuid4().hex[:12]
-        job = DownloadJob(job_id=job_id, url=url)
+        job = DownloadJob(job_id=job_id, url=url, request_id=request_id)
         async with self._lock:
             self._prune_locked()
             self._jobs[job_id] = job

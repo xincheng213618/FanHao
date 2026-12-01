@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from auth import CookieManager
 from config import ConfigLoader
@@ -31,6 +31,7 @@ logger = setup_logger("REST")
 
 class DownloadRequest(BaseModel):
     url: str
+    request_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
 
 
 class DetailProbeRequest(BaseModel):
@@ -487,7 +488,7 @@ def build_app(config: ConfigLoader) -> FastAPI:
     async def create_job(req: DownloadRequest) -> JobResponse:
         if not req.url:
             raise HTTPException(status_code=400, detail="url is required")
-        job = await manager.submit(req.url)
+        job = await manager.submit(req.url, request_id=req.request_id)
         return JobResponse(job_id=job.job_id, status=job.status, url=job.url)
 
     @app.get("/api/v1/jobs/{job_id}")
@@ -498,9 +499,11 @@ def build_app(config: ConfigLoader) -> FastAPI:
         return job.to_dict()
 
     @app.get("/api/v1/jobs")
-    async def list_jobs() -> Dict[str, List[Dict[str, Any]]]:
+    async def list_jobs(
+        request_id: Optional[str] = Query(default=None, min_length=1, max_length=64),
+    ) -> Dict[str, List[Dict[str, Any]]]:
         jobs = await manager.list_jobs()
-        return {"jobs": [j.to_dict() for j in jobs]}
+        return {"jobs": [j.to_dict() for j in jobs if request_id is None or j.request_id == request_id]}
 
     return app
 

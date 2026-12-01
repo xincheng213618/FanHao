@@ -125,15 +125,33 @@ function Test-EmbeddedDownloaderSidecar {
   Write-Host "embedded downloader sidecar: ok ($DownloaderRun -> /api/v1/health)"
 }
 
-$savedPythonEnvironment = @{}
-foreach ($name in @("PYTHONDONTWRITEBYTECODE", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONLEGACYWINDOWSSTDIO")) {
-  $savedPythonEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+$runtimeTempBase = (Resolve-Path -LiteralPath ([System.IO.Path]::GetTempPath())).ProviderPath
+$runtimeFixtureRoot = [System.IO.Path]::GetFullPath((Join-Path $runtimeTempBase ("fanhao-douyin-runtime-" + [guid]::NewGuid().ToString("N"))))
+$runtimeEnvironment = @{
+  PYTHONDONTWRITEBYTECODE = "1"
+  PYTHONUTF8 = "1"
+  PYTHONIOENCODING = "utf-8:replace"
+  PYTHONLEGACYWINDOWSSTDIO = "0"
+  DOUYIN_MANAGER_DATA_DIR = Join-Path $runtimeFixtureRoot "data"
+  DOUYIN_MANAGER_LOG_DIR = Join-Path $runtimeFixtureRoot "logs"
+  FANHAO_PROJECT_ROOT = $runtimeFixtureRoot
+  FANHAO_SHORT_VIDEO_STORAGE_ROOT = Join-Path $runtimeFixtureRoot "media"
+  APPDATA = Join-Path $runtimeFixtureRoot "roaming-app-data"
+  LOCALAPPDATA = Join-Path $runtimeFixtureRoot "local-app-data"
+  DOUYIN_DOWNLOADER_ROOT = $null
+  DOUYIN_COOKIE = $null
+  DOUYIN_PATH = $null
+  DOUYIN_PROXY = $null
 }
+$savedRuntimeEnvironment = @{}
+$ownsRuntimeFixture = $false
 try {
-  $env:PYTHONDONTWRITEBYTECODE = "1"
-  $env:PYTHONUTF8 = "1"
-  $env:PYTHONIOENCODING = "utf-8:replace"
-  $env:PYTHONLEGACYWINDOWSSTDIO = "0"
+  New-Item -ItemType Directory -Path $runtimeFixtureRoot | Out-Null
+  $ownsRuntimeFixture = $true
+  foreach ($name in $runtimeEnvironment.Keys) {
+    $savedRuntimeEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+    [Environment]::SetEnvironmentVariable($name, $runtimeEnvironment[$name], "Process")
+  }
   & $SetupDownloader -DownloaderRoot $DownloaderDir -PythonExecutable $Python
   Push-Location $DownloaderDir
   try {
@@ -150,13 +168,16 @@ try {
   }
   Test-EmbeddedDownloaderSidecar
 } finally {
-  foreach ($name in $savedPythonEnvironment.Keys) {
-    $value = $savedPythonEnvironment[$name]
-    if ($null -eq $value) {
-      Remove-Item "Env:$name" -ErrorAction SilentlyContinue
-    } else {
-      Set-Item "Env:$name" $value
+  foreach ($name in $savedRuntimeEnvironment.Keys) {
+    [Environment]::SetEnvironmentVariable($name, $savedRuntimeEnvironment[$name], "Process")
+  }
+  if ($ownsRuntimeFixture -and (Test-Path -LiteralPath $runtimeFixtureRoot)) {
+    $resolvedFixture = Get-Item -LiteralPath $runtimeFixtureRoot
+    if ($resolvedFixture.FullName -ne $runtimeFixtureRoot -or -not $resolvedFixture.PSIsContainer -or
+        ($resolvedFixture.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+      throw "Unsafe runtime verification cleanup path: $runtimeFixtureRoot"
     }
+    Remove-Item -LiteralPath $resolvedFixture.FullName -Recurse -Force
   }
 }
 
