@@ -4,9 +4,13 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { chromium } from "playwright-core";
+import { createNovelStore } from "../src/modules/novels/server/store.js";
+import { routeNovelApi } from "../src/modules/novels/server/routes.js";
+import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 // Actual Android index/app/registry/adapter, IndexedDB, full factory and CSS.
 // The private HTTP server supplies synthetic JSON only. Covers are the actual
@@ -112,7 +116,13 @@ async function surface(sources) {
       if (apiPath.startsWith("/api/")) {
         assert.ok(f); const record = { path: apiPath, query: Object.fromEntries(url.searchParams), rows: 0 };
         f.requests.push(record); let payload = {};
-        if (apiPath === "/api/novels") {
+        if (apiPath === "/api/novels" && f.novelStore) {
+          await routeNovelApi(req, res, url, { novelStore: f.novelStore, sendJson(_res, status, data) {
+            assert.equal(status, 200);
+            record.rows = data.books.length;
+            payload = data;
+          } });
+        } else if (apiPath === "/api/novels") {
           let books = f.books;
           if (url.pathname.startsWith("/source-two")) books = books.map(item => ({ ...item, id: `other-${item.id}`, sourceRealm: otherRealm }));
           if (url.searchParams.get("q")) books = books.filter(item => `${item.title} ${item.author}`.includes(url.searchParams.get("q")));
@@ -123,10 +133,12 @@ async function surface(sources) {
               : (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
           const limit = Math.min(5000, Number(url.searchParams.get("limit") || 80)), offset = Number(url.searchParams.get("offset") || 0);
           payload = { books: books.slice(offset, offset + limit), total: books.length, limit, offset, nextOffset: Math.min(books.length, offset + limit),
-            sourceRealm: url.pathname.startsWith("/source-two") ? otherRealm : f.realm, listRevision: "synthetic-1",
+            sourceRealm: url.pathname.startsWith("/source-two") ? otherRealm : f.realm, listRevision: f.revision,
             summary: { totals: { books: f.books.length }, categories: [{ name: "科幻", count: Math.floor(f.books.length / 2) }, { name: "历史", count: Math.ceil(f.books.length / 2) }] },
             facets: [{ name: "科幻", count: Math.floor(f.books.length / 2) }, { name: "历史", count: Math.ceil(f.books.length / 2) }] };
-          payload.books = payload.books.map(item => ({ ...item, sourceRealm: payload.sourceRealm })); record.rows = payload.books.length;
+          payload.books = payload.books.map(item => ({ ...item, sourceRealm: payload.sourceRealm }));
+          f.patchPage?.(payload);
+          record.rows = payload.books.length;
         } else if (/^\/api\/novels\/[^/]+(?:\/catalog|\/chapters\/\d+)?$/.test(apiPath)) {
           const id = decodeURIComponent(apiPath.split("/")[3]), item = f.books.find(item => item.id === id) || book(0);
           const chapters = Array.from({ length: item.chapterCount }, (_, index) => ({ id: `${id}-c${index + 1}`, index: index + 1, title: `章节 ${index + 1}`, charCount: 500 }));
@@ -159,7 +171,7 @@ async function surface(sources) {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const result = { base, async open(count = 240, prepareBooks) {
-    const id = `case-${++sequence}`, f = { id, books: pool(count), realm, requests: [], holds: [], entryOverlap };
+    const id = `case-${++sequence}`, f = { id, books: pool(count), realm, revision: "synthetic-1", requests: [], holds: [], entryOverlap };
     prepareBooks?.(f.books);
     cases.set(id, f); f.context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, extraHTTPHeaders: { "X-Fixture-Case": id } });
     if (entryOverlap) await f.context.addInitScript(() => { window.__novelEntryProbe = { events: [] }; });
@@ -176,6 +188,7 @@ async function ready(page, count) {
 }
 const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const listRequests = f => f.requests.filter(record => record.path === "/api/novels");
+const secondPage = url => url.pathname === "/api/novels" && url.searchParams.get("offset") === "80";
 async function snapshot(page) {
   return page.evaluate(() => ({
     view: __novelAudit.host.navigation.currentView(), params: __novelAudit.host.navigation.currentParams(),
@@ -211,13 +224,55 @@ async function scale(oldSurface, nextSurface) {
       if (index > 1) { await more(old, index * 80); await more(next, index * 80); }
       compare(await snapshot(next.page), await snapshot(old.page), `complete prefix page ${index}`);
     }
-    compare(listRequests(next), listRequests(old), "same twenty cumulative GETs and rows");
+    const requests = listRequests(next);
+    assert.deepEqual(requests.map(({ query, rows }) => [Number(query.offset || 0), Number(query.limit), rows]),
+      Array.from({ length: 20 }, (_, index) => [index * 80, 80, 80]));
     const stats = async f => f.page.evaluate(() => ({ cards: __novelAudit.cards, elements: __novelAudit.elements }));
     const first = await stats(old), second = await stats(next);
-    assert.equal(first.cards, 16800); assert.equal(listRequests(next).reduce((sum, request) => sum + request.rows, 0), 16800);
-    console.log(`Android novel 20-page scale: ${first.cards} -> ${second.cards} cards; ${first.elements} -> ${second.elements} elements; 20 GET / 16800 rows unchanged`);
+    assert.equal(first.cards, 16800);
+    assert.equal(listRequests(old).reduce((sum, request) => sum + request.rows, 0), 16800);
+    console.log(`Android novel 20-page scale: ${first.cards} -> ${second.cards} cards; ${first.elements} -> ${second.elements} elements; 20 GET / 16800 -> 1600 rows`);
     return second.cards;
   } finally { await old.context.close(); await next.context.close(); }
+}
+async function largeLibrary(surface) {
+  const fixture = createVerifiedTempDir("fanhao-android-novel-list-");
+  const dbPath = path.join(fixture.tempDir, "library.sqlite");
+  const f = await surface.open();
+  try {
+    f.novelStore = createNovelStore({ dbPath });
+    f.novelStore.summary();
+    const database = new DatabaseSync(dbPath);
+    try {
+      database.exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<5001)
+        INSERT INTO novel_books(id,title,author,source_root,source_path,relative_path,file_name,updated_at)
+        SELECT printf('book-%05d',n),printf('Title %05d',n),'Fixture','Test','src'||n,'rel'||n,'file'||n,'2026-01' FROM seq`);
+    } finally { database.close(); }
+    // Jump to the last complete page using the same range restored on return from a reader.
+    await navigate(f, "history");
+    await f.page.evaluate(() => { __novelAudit.read().listState.remoteLimit = 4960; });
+    await navigate(f, "novels");
+    await ready(f.page, 4960);
+    await more(f, 5001);
+    const check = async () => {
+      const ids = await f.page.evaluate(() => __novelAudit.read().page.remoteData.books.map(book => book.id));
+      assert.equal(new Set(ids).size, 5001);
+      assert.equal(ids.at(-1), "book-05001");
+      assert.equal(await f.page.locator(".novel-mobile-load-more").count(), 0);
+    };
+    await check();
+    assert.equal(listRequests(f).at(-1).query.offset, "4960");
+    assert.equal(listRequests(f).at(-1).rows, 41);
+    await navigate(f, "history");
+    await navigate(f, "novels");
+    await ready(f.page, 5001);
+    await check();
+    assert.deepEqual(listRequests(f).slice(-2).map(item => item.rows), [5000, 1]);
+  } finally {
+    await f.context.close();
+    f.novelStore?.invalidate();
+    fixture.cleanup();
+  }
 }
 async function fallbacks(oldSurface, nextSurface) {
   for (const [name, change] of [
@@ -232,6 +287,7 @@ async function fallbacks(oldSurface, nextSurface) {
     const old = await oldSurface.open(), next = await nextSurface.open();
     try {
       change(old.books); change(next.books);
+      if (name !== "source realm") next.revision = "synthetic-2";
       if (name === "source realm") { old.realm = otherRealm; next.realm = otherRealm; }
       await more(old, 160); await more(next, 160);
       compare(await snapshot(next.page), await snapshot(old.page), `full fallback preserves ${name}`);
@@ -246,14 +302,54 @@ async function fallbacks(oldSurface, nextSurface) {
 async function failureRecovery(surface) {
   const f = await surface.open();
   try {
-    const gate = hold(f, url => url.pathname === "/api/novels" && url.searchParams.get("limit") === "160", "合成离线");
+    const gate = hold(f, secondPage, "合成离线");
     await f.page.locator(".novel-mobile-load-more").focus(); await f.page.keyboard.press("Enter"); await gate.request;
     assert.equal(await f.page.locator(".novel-mobile-card").count(), 80, "accepted prefix stays visible while held");
     await f.page.evaluate(() => document.querySelector(".novel-mobile-load-more").click());
     assert.equal(listRequests(f).length, 2, "disabled/mount pending blocks another dispatch");
     gate.release(); await f.page.waitForFunction(() => document.querySelector(".novel-mobile-load-more")?.textContent.includes("重试")); await ready(f.page, 80);
     assert.equal(await f.page.evaluate(() => document.activeElement === document.querySelector(".novel-mobile-load-more")), true);
-    await more(f, 160); assert.deepEqual(listRequests(f).map(request => request.query.limit), ["80", "160", "160"]);
+    await more(f, 160); assert.deepEqual(listRequests(f).map(request => Number(request.query.offset || 0)), [0, 80, 80]);
+  } finally { for (const gate of f.holds) gate.release(); await f.context.close(); }
+}
+async function pageGuards(surface) {
+  const f = await surface.open();
+  try {
+    for (const change of [
+      page => { page.books = []; page.nextOffset = page.offset; },
+      page => { page.books[0] = f.books[0]; },
+      page => { page.offset = 0; }
+    ]) {
+      f.patchPage = change;
+      const count = listRequests(f).length;
+      await f.page.locator(".novel-mobile-load-more").click();
+      await f.page.waitForFunction(() => document.querySelector(".novel-mobile-load-more")?.textContent.includes("重试"));
+      await ready(f.page, 80);
+      assert.equal(listRequests(f).length, count + 1, "invalid pages must stop without a request loop");
+      assert.equal(listRequests(f).at(-1).query.offset, "80");
+    }
+    f.patchPage = null;
+    await more(f, 160);
+    assert.equal(listRequests(f).at(-1).query.offset, "80", "retry must not skip the rejected page");
+  } finally { await f.context.close(); }
+}
+async function lateInitialRead(surface) {
+  const f = await surface.open();
+  try {
+    await navigate(f, "history");
+    await seedCache(f, 80, f.books.slice(0, 80));
+    const first = url => url.pathname === "/api/novels" && url.searchParams.get("limit") === "80" && !url.searchParams.has("offset");
+    const gate = hold(f, first);
+    const pending = navigate(f, "novels");
+    await gate.request;
+    await ready(f.page, 80);
+    await more(f, 160);
+    const reply = f.page.waitForResponse(response => first(new URL(response.url())));
+    gate.release();
+    await (await reply).finished();
+    await pending;
+    await frames(f.page);
+    assert.equal(await f.page.locator(".novel-mobile-card").count(), 160, "a late first page cannot undo an accepted continuation");
   } finally { for (const gate of f.holds) gate.release(); await f.context.close(); }
 }
 async function localReadRecovery(surface) {
@@ -421,7 +517,8 @@ async function freshBeforeCache(surface) {
       stale[0].title = "较慢的缓存标题";
       await seedCache(f, limit, stale);
       f.books[0].title = "先返回的电脑端标题";
-      const isPage = url => url.pathname === "/api/novels" && url.searchParams.get("limit") === String(limit);
+      f.revision = "synthetic-2";
+      const isPage = limit === 160 ? secondPage : url => url.pathname === "/api/novels" && url.searchParams.get("limit") === "80";
       const failure = freshFails ? hold(f, isPage, "合成刷新失败") : null;
       await f.page.evaluate(limit => {
         const get = IDBObjectStore.prototype.get;
@@ -469,7 +566,7 @@ async function freshBeforeCache(surface) {
         await frames(f.page);
         assert.equal(await title.textContent(), f.books[0].title, "late cache must not replace a fresh prefix");
       }
-      assert.equal(listRequests(f).length, 2);
+      assert.equal(listRequests(f).length, limit === 160 && !freshFails ? 3 : 2, "only changed lists need a fresh prefix");
     } finally {
       for (const gate of f.holds) gate.release();
       await f.page.evaluate(() => __novelAudit.releaseCacheRead?.());
@@ -482,7 +579,7 @@ async function cachedRefresh(surface) {
   try {
     const cached = structuredClone(f.books.slice(0, 160)); cached[0].title = "缓存中的新标题";
     await seedCache(f, 160, cached);
-    const gate = hold(f, url => url.pathname === "/api/novels" && url.searchParams.get("limit") === "160", "合成刷新失败");
+    const gate = hold(f, secondPage, "合成刷新失败");
     await f.page.locator(".novel-mobile-load-more").scrollIntoViewIfNeeded(); await frames(f.page);
     await f.page.locator(".novel-mobile-load-more").focus(); await f.page.keyboard.press("Enter"); await gate.request;
     await f.page.waitForFunction(() => document.querySelectorAll("#viewContent .novel-mobile-card").length === 160 && document.querySelector(".novel-mobile-load-more")?.disabled);
@@ -492,12 +589,12 @@ async function cachedRefresh(surface) {
     gate.release(); await ready(f.page, 160);
     assert.equal(await f.page.evaluate(() => document.activeElement === document.querySelector(".novel-mobile-load-more")), true, "cached reset restores focus after fresh failure enables the new More");
     assert.match(await f.page.locator("#viewContent").textContent(), /当前显示的是上次内容/);
-    await more(f, 240); assert.deepEqual(listRequests(f).map(record => record.query.limit), ["80", "160", "240"], "an accepted cached prefix advances the next target");
+    await more(f, 240); assert.deepEqual(listRequests(f).map(record => record.query.limit), ["80", "80", "240"], "an unversioned cached prefix must be refreshed in full");
   } finally { for (const gate of f.holds) gate.release(); await f.context.close(); }
   const eof = await surface.open();
   try {
     await seedCache(eof, 160, eof.books.slice(0, 160), 160);
-    const gate = hold(eof, url => url.pathname === "/api/novels" && url.searchParams.get("limit") === "160");
+    const gate = hold(eof, secondPage);
     await eof.page.locator(".novel-mobile-load-more").click(); await gate.request;
     await eof.page.waitForFunction(() => document.querySelectorAll("#viewContent .novel-mobile-card").length === 160 && !document.querySelector(".novel-mobile-load-more"));
     gate.release(); await ready(eof.page, 160);
@@ -510,9 +607,10 @@ async function fallbackIntent(surface) {
     const f = await surface.open();
     try {
       f.books[0].title = "响应更新旧书";
+      f.revision = "synthetic-2";
       await f.page.locator(".novel-mobile-load-more").scrollIntoViewIfNeeded(); await frames(f.page);
       await f.page.locator(".novel-mobile-load-more").focus();
-      const gate = hold(f, url => url.pathname === "/api/novels" && url.searchParams.get("limit") === "160");
+      const gate = hold(f, secondPage);
       await f.page.keyboard.press("Enter"); await gate.request;
       if (action === "wheel") { await f.page.mouse.wheel(0, -180); await frames(f.page); }
       else await f.page.locator(".novel-mobile-shelf-toolbar button").first().focus();
@@ -533,8 +631,8 @@ async function retirement(surface) {
         __novelAudit.oldMore = document.querySelector(".novel-mobile-load-more");
         __novelAudit.oldControls = document.querySelector(".novel-mobile-shelf-toolbar");
       });
-      const gate = hold(f, url => url.pathname === "/api/novels" && url.searchParams.get("limit") === "160");
-      const clientRequest = f.page.waitForRequest(request => { const url = new URL(request.url()); return url.pathname === "/api/novels" && url.searchParams.get("limit") === "160"; });
+      const gate = hold(f, secondPage);
+      const clientRequest = f.page.waitForRequest(request => secondPage(new URL(request.url())));
       await f.page.locator(".novel-mobile-load-more").click(); await gate.request;
       const request = await clientRequest;
       const finished = Promise.race(["requestfinished", "requestfailed"].map(event => f.page.waitForEvent(event, { predicate: value => value === request, timeout: 10000 })));
@@ -574,7 +672,7 @@ async function accountChange(surface) {
     } } }; };
     await f.context.addInitScript(nativeAuth); await f.page.evaluate(nativeAuth);
     await f.page.evaluate(() => { __novelAudit.ignoreAbort = true; });
-    const gate = hold(f, url => url.pathname === "/api/novels" && url.searchParams.get("limit") === "160");
+    const gate = hold(f, secondPage);
     await f.page.locator(".novel-mobile-load-more").click(); await gate.request;
     f.accountId = "syntheticA"; f.books = f.books.map(item => ({ ...item, id: `accountA-${item.id}` }));
     const navigation = f.page.waitForNavigation({ waitUntil: "networkidle" });
@@ -601,7 +699,7 @@ async function entryTiming(surface, previous) {
     await f.page.evaluate(() => { __novelEntryProbe.events.length = 0; document.querySelector(".novel-mobile-load-more").click(); });
     await ready(f.page, 160);
     const next = { ...timing(await phases()), moreReadyMs: Math.round(performance.now() - moreStarted) };
-    assert.deepEqual(listRequests(f).map(request => request.rows), [80, 160]);
+    assert.deepEqual(listRequests(f).map(request => request.rows), [80, previous ? 160 : 80]);
     for (const result of [entry, next]) {
       assert.equal(result.remoteBeforeLocalReady, !previous);
       assert.equal(result.cacheBeforeLocalReady, !previous);
@@ -635,6 +733,8 @@ try {
     let createdCards, groups = 0;
     for (const [name, run] of [
       ["scale", async () => { createdCards = await scale(oldSurface, nextSurface); }],
+      ["large-library", () => largeLibrary(nextSurface)],
+      ["page-guards", () => pageGuards(nextSurface)], ["late-first", () => lateInitialRead(nextSurface)],
       ["fallbacks", () => fallbacks(oldSurface, nextSurface)], ["failure", () => failureRecovery(nextSurface)], ["local-read", () => localReadRecovery(nextSurface)],
       ["local-reading-state", () => localReadingState(nextSurface)],
       ["native", () => nativeSurface(nextSurface)], ["cache", () => cachedRefresh(nextSurface)], ["fresh-before-cache", () => freshBeforeCache(nextSurface)],

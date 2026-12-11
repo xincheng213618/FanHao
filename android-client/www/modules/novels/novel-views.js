@@ -3,7 +3,7 @@ import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson 
 import { formatBytes, formatNumber } from "../../js/format.js";
 import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-c54e60da5230";
 import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
-import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
+import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, rememberAccountPayload } from "../../js/account-owner.js";
 import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c54e60da5230";
 import { openChapterSearch } from "./chapter-search.js";
 import { createBookTextSearch } from "./book-text-search.js";
@@ -19,7 +19,7 @@ const DEVICE_TEXT_SCAN_NODE_LIMIT = 20000;
 const NOVEL_CATALOG_PAGE_SIZE = 80;
 const NOVEL_READING_CHARS_PER_MINUTE = 450;
 const NOVEL_REMOTE_PAGE_SIZE = 80;
-const NOVEL_AUTHOR_PAGE_SIZE = 60;
+const NOVEL_REMOTE_MAX_LIMIT = 5000;
 const NOVEL_CHAPTER_PREFETCH_LIMIT = 6;
 const NOVEL_FAILED_PROGRESS_LIMIT = 32;
 const NOVEL_SORT_OPTIONS = Object.freeze([
@@ -40,16 +40,13 @@ const DEFAULT_QUERY_STATE = {
   query: "",
   category: "all",
   author: "",
-  mode: "books",
   sort: "updated",
-  searchOpen: false,
   searchPage: false,
   source: "remote",
   sourceTouched: true,
   facets: [],
   total: 0,
-  remoteLimit: NOVEL_REMOTE_PAGE_SIZE,
-  authorLimit: NOVEL_AUTHOR_PAGE_SIZE
+  remoteLimit: NOVEL_REMOTE_PAGE_SIZE
 };
 
 export function createNovelViews(context) {
@@ -439,14 +436,12 @@ export function createNovelViews(context) {
   async function renderNovelList(isActive = () => true) {
     listState.searchPage = false;
     listState.query = "";
-    listState.mode = "books";
     return renderNovelCollection(isActive);
   }
 
   async function renderNovelSearch(params = {}, isActive = () => true) {
     listState.searchPage = true;
     listState.query = String(params.query || "").trim();
-    listState.mode = "books";
     if (!listState.query) {
       beginNovelPage(isActive, "collection");
       deactivateReader();
@@ -457,9 +452,54 @@ export function createNovelViews(context) {
     return renderNovelCollection(isActive);
   }
 
-  function readNovelCollectionRemote(baseUrl, path, signal, accountScope) {
-    const cached = readCachedJson(baseUrl, path).then(entry => ({ cached: entry }), () => ({ cached: null }));
-    const fresh = fetchJson(baseUrl, path, { timeoutMs: 16000, signal, accountScope }).then(
+  async function fetchNovelPrefix(page, path, isCurrent, accountScope) {
+    const { sourceUrl, remoteData: previous } = page;
+    const signal = page.isActive.signal;
+    const params = new URLSearchParams(path.slice(path.indexOf("?") + 1));
+    const target = Number(params.get("limit"));
+    // Keep the cache key for the complete visible range. Only a versioned
+    // prefix can be extended without rechecking its first page.
+    let prefix = previous?.listRevision && previous.books?.length < target ? previous : null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const books = prefix ? prefix.books.slice() : [];
+      const ids = new Set(books.map(book => book.id));
+      while (books.length < target) {
+        const offset = books.length;
+        params.set("limit", String(Math.min(target - offset, NOVEL_REMOTE_MAX_LIMIT)));
+        if (offset) params.set("offset", String(offset));
+        else params.delete("offset");
+        const data = await fetchJson(sourceUrl, `/api/novels?${params}`, { timeoutMs: 16000, signal, accountScope });
+        if (!isCurrent() || !ownsNovelPayload(data)) throw new DOMException("Request aborted", "AbortError");
+        accountScope ||= accountPayloadOwner(data);
+        if (!Array.isArray(data?.books) || (data.offset ?? 0) !== offset) {
+          throw new Error("书库分页结果不完整，请重试");
+        }
+        if (prefix && (data.sourceRealm !== prefix.sourceRealm || data.listRevision !== prefix.listRevision
+            || data.total !== prefix.total)) break;
+        const nextOffset = offset + data.books.length;
+        if (!offset && (data.total == null || nextOffset >= target || nextOffset >= data.total)) return data;
+        if (!data.books.length || (data.nextOffset != null && data.nextOffset !== nextOffset)) {
+          throw new Error("书库分页位置未更新，请重试");
+        }
+        for (const book of data.books) {
+          if (!book?.id || ids.has(book.id)) throw new Error("书库分页内容重复，请刷新后重试");
+          ids.add(book.id);
+          books.push(book);
+        }
+        if (nextOffset >= target || nextOffset >= data.total) {
+          return rememberAccountPayload({ ...data, books, offset: 0, limit: target, nextOffset }, accountScope);
+        }
+        prefix ||= data;
+      }
+      // A scan, edit or server replacement can change the ordering mid-read.
+      prefix = null;
+    }
+    throw new Error("书库仍在更新，请稍后重试");
+  }
+
+  function readNovelCollectionRemote(page, path, isCurrent = page.isActive, accountScope) {
+    const cached = readCachedJson(page.sourceUrl, path).then(entry => ({ cached: entry }), () => ({ cached: null }));
+    const fresh = fetchNovelPrefix(page, path, isCurrent, accountScope).then(
       data => ({ data }), error => ({ error })
     );
     return { cached, fresh, first: Promise.race([cached, fresh]) };
@@ -493,7 +533,7 @@ export function createNovelViews(context) {
     const path = novelListPath();
     const activeUrl = getActiveUrl();
     if (!isActive()) return;
-    const remote = listState.source === "local" ? null : readNovelCollectionRemote(activeUrl, path, isActive.signal);
+    const remote = listState.source === "local" ? null : readNovelCollectionRemote(page, path);
     let renderedCache = false;
     const refreshLocal = async () => {
       const data = await loadLocalListData();
@@ -520,7 +560,8 @@ export function createNovelViews(context) {
         page.remoteData = cached.payload; page.remoteCache = cached;
         renderNovelListData(mergeNovelListData(page.remoteData, page.localData), cached);
       });
-      if (!isActive()) return;
+      // Loading more from a cached first page may finish before its refresh.
+      if (!isActive() || page.remoteStatus === "loaded") return;
       if ("error" in result) throw result.error;
       const { data } = result;
       if (!ownsNovelPayload(data)) return;
@@ -703,7 +744,7 @@ export function createNovelViews(context) {
     page.collectionPending = request;
     syncNovelCollectionMore(mount);
     try {
-      const remote = readNovelCollectionRemote(page.sourceUrl, path, page.isActive.signal, account);
+      const remote = readNovelCollectionRemote(page, path, current, account);
       try {
         const local = await loadLocalListData();
         if (!current()) return;
@@ -808,7 +849,7 @@ export function createNovelViews(context) {
     if (mount) { mount.list = list; mount.data = data; }
     for (const entry of books) list.append(createNovelCard(entry, mount));
     els.viewContent.append(list);
-    const more = createNovelLoadMore(total, books.length, "books", mount);
+    const more = createNovelLoadMore(total, books.length, mount);
     if (more) els.viewContent.append(more);
     syncNovelCollectionMore(mount);
   }
@@ -936,7 +977,7 @@ export function createNovelViews(context) {
     if (mount) { mount.list = list; mount.data = data; }
     for (const book of books) list.append(createNovelCard(book, mount));
     els.viewContent.append(meta, list);
-    const more = createNovelLoadMore(Number(data.total || 0), books.length, "books", mount);
+    const more = createNovelLoadMore(Number(data.total || 0), books.length, mount);
     if (more) els.viewContent.append(more);
     syncNovelCollectionMore(mount);
   }
@@ -997,34 +1038,6 @@ export function createNovelViews(context) {
     head.append(form);
     if (!mount?.page.collectionPending) window.requestAnimationFrame(() => { if (current()) input.focus({ preventScroll: true }); });
     return head;
-  }
-
-  function renderNovelAuthorListData(data = {}, localData = emptyLocalListData(), cacheEntry = null) {
-    const remoteAuthors = Array.isArray(data.authors) ? data.authors : [];
-    const localAuthors = aggregateNovelAuthors(localData.books || [], listState.query);
-    const authors = listState.source === "remote"
-      ? remoteAuthors
-      : mergeNovelAuthors(remoteAuthors, localAuthors);
-    const suffix = cacheEntry ? ` · 缓存 ${cacheAgeText(cacheEntry.updatedAt)}` : "";
-    const total = listState.source === "remote" ? Number(data.total || remoteAuthors.length) : authors.length;
-    els.viewKicker.textContent = sourceKicker();
-    els.viewTitle.textContent = "作者";
-    els.viewMeta.textContent = `${formatNumber(total)} 位作者${suffix}`;
-    els.viewContent.innerHTML = "";
-    notifyLibrarySourceChanged();
-    els.viewContent.append(createNovelControls({ ...data, total, facets: [], summary: data.summary || {} }));
-    if (!authors.length) {
-      els.viewContent.append(createNovelEmptyState({ ...data, total: 0 }));
-      return;
-    }
-    const list = document.createElement("div");
-    list.className = "novel-mobile-author-list";
-    for (const author of authors) list.append(createNovelAuthorCard(author));
-    els.viewContent.append(list);
-    if (listState.source !== "local") {
-      const more = createNovelLoadMore(Number(data.total || 0), remoteAuthors.length, "authors");
-      if (more) els.viewContent.append(more);
-    }
   }
 
   async function loadLocalListData() {
@@ -1537,299 +1550,24 @@ export function createNovelViews(context) {
     return Boolean(book.local || book.cachedLocal || isLocalBookId(book.id));
   }
 
-  function createNovelControls(data = {}) {
-    const wrap = document.createElement("div");
-    wrap.className = `novel-mobile-controls${listState.searchOpen || listState.query ? " is-searching" : ""}`;
-
-    const tabs = document.createElement("div");
-    tabs.className = "novel-mobile-library-tabs";
-    for (const [mode, label] of [["books", "书库"], ["authors", "作者"]]) {
-      const tab = document.createElement("button");
-      tab.type = "button";
-      tab.className = listState.mode === mode ? "active" : "";
-      tab.textContent = label;
-      tab.addEventListener("click", () => {
-        if (listState.mode === mode) return;
-        listState.mode = mode;
-        listState.author = "";
-        listState.category = "all";
-        listState.query = "";
-        listState.sort = mode === "authors" ? "books" : "updated";
-        resetNovelRemoteLimits();
-        renderCurrentView();
-      });
-      tabs.append(tab);
-    }
-
-    const search = document.createElement("input");
-    search.type = "search";
-    search.placeholder = listState.mode === "authors" ? "搜索作者" : "搜索书名、作者、分类或章节";
-    search.setAttribute("aria-label", "搜索小说");
-    search.value = listState.query;
-    const applySearch = () => {
-      listState.query = search.value.trim();
-      listState.searchOpen = Boolean(listState.query);
-      resetNovelRemoteLimits();
-      renderCurrentView();
-    };
-    search.addEventListener("change", applySearch);
-    search.addEventListener("search", applySearch);
-    search.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter") return;
-      event.preventDefault();
-      applySearch();
-    });
-
-    const searchToggle = document.createElement("button");
-    searchToggle.type = "button";
-    searchToggle.className = `novel-mobile-search-pill${listState.query ? " has-query" : ""}`;
-    searchToggle.textContent = listState.query ? `搜：${listState.query}` : "搜书名/作者";
-    searchToggle.title = listState.query ? `搜索：${listState.query}` : "搜索小说";
-    searchToggle.addEventListener("click", () => {
-      listState.searchOpen = !listState.searchOpen || Boolean(listState.query);
-      renderCurrentView();
-    });
-
-    const searchBox = document.createElement("div");
-    searchBox.className = `novel-mobile-search-box${listState.searchOpen || listState.query ? " open" : ""}`;
-    if (listState.searchOpen || listState.query) {
-      const clear = document.createElement("button");
-      clear.type = "button";
-      clear.className = "novel-mobile-search-cancel";
-      clear.textContent = "取消";
-      clear.addEventListener("click", () => {
-        listState.query = "";
-        listState.searchOpen = false;
-        resetNovelRemoteLimits();
-        renderCurrentView();
-      });
-      searchBox.append(search, clear);
-      window.requestAnimationFrame(() => search.focus());
-    } else {
-      searchBox.append(searchToggle);
-    }
-
-    const sortSelect = document.createElement("select");
-    sortSelect.className = "novel-mobile-sort-select";
-    sortSelect.setAttribute("aria-label", "小说排序");
-    const sortOptions = listState.mode === "authors"
-      ? [["books", "作品", "作品最多"], ["name", "姓名", "按作者名排序"], ["chapters", "章节", "章节最多"], ["size", "总量", "作品总量最大"], ["updated", "最近", "最近更新"]]
-      : [["updated", "最近", "最近更新"], ["progress", "阅读", "最近阅读"], ["chapters", "章节", "章节最多"], ["size", "大小", "文件最大"], ["title", "书名", "按书名排序"]];
-    for (const [value, label, title] of sortOptions) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = label;
-      option.title = title;
-      option.selected = listState.sort === value;
-      sortSelect.append(option);
-    }
-    sortSelect.addEventListener("change", () => {
-      if (listState.sort === sortSelect.value) return;
-      listState.sort = sortSelect.value;
-      resetNovelRemoteLimits();
-      renderCurrentViewPreservingScroll();
-    });
-
-    const uploadInput = document.createElement("input");
-    uploadInput.type = "file";
-    uploadInput.accept = ".txt,text/plain";
-    uploadInput.multiple = true;
-    uploadInput.className = "novel-mobile-upload-input";
-    uploadInput.addEventListener("change", () => {
-      const files = Array.from(uploadInput.files || []);
-      uploadInput.value = "";
-      uploadNovelFiles(files);
-    });
-
-    const localInput = createLocalNovelInput();
-
-    const localImport = document.createElement("button");
-    localImport.type = "button";
-    localImport.className = "novel-mobile-tool-button local";
-    localImport.textContent = busyButtonLabel("local", "导入");
-    localImport.title = "选择 TXT 文件导入";
-    localImport.disabled = listState.uploading;
-    localImport.addEventListener("click", () => localInput.click());
-
-    const smartImport = document.createElement("button");
-    smartImport.type = "button";
-    smartImport.className = "novel-mobile-tool-button local";
-    smartImport.textContent = busyButtonLabel("scan", "目录");
-    smartImport.title = "选择一个目录扫描 TXT";
-    smartImport.disabled = listState.uploading;
-    smartImport.addEventListener("click", scanLocalNovelFiles);
-
-    const fileManagerImport = document.createElement("button");
-    fileManagerImport.type = "button";
-    fileManagerImport.className = "novel-mobile-tool-button local";
-    fileManagerImport.textContent = busyButtonLabel("picker", "文件");
-    fileManagerImport.title = "用系统文件管理器选择 TXT";
-    fileManagerImport.disabled = listState.uploading;
-    fileManagerImport.addEventListener("click", importFromSystemFileManager);
-
-    const upload = document.createElement("button");
-    upload.type = "button";
-    upload.className = "novel-mobile-tool-button";
-    upload.textContent = busyButtonLabel("upload", "上传");
-    upload.title = "上传到远端书库";
-    upload.disabled = listState.uploading;
-    upload.addEventListener("click", () => uploadInput.click());
-    const actionGroup = document.createElement("div");
-    actionGroup.className = "novel-mobile-action-group";
-    actionGroup.append(smartImport, fileManagerImport, localImport, upload);
-    if (listState.source === "local") {
-      const manage = document.createElement("button");
-      manage.type = "button";
-      manage.className = `novel-mobile-tool-button manage${isLocalSelectionMode() ? " active" : ""}`;
-      manage.textContent = isLocalSelectionMode() ? "取消" : "管理";
-      manage.title = isLocalSelectionMode() ? "退出书架管理" : "管理本地书架";
-      manage.disabled = listState.uploading;
-      manage.addEventListener("click", () => {
-        if (isLocalSelectionMode()) {
-          exitLocalSelectionMode();
-        } else {
-          listState.selectionMode = true;
-        }
-        renderCurrentViewPreservingScroll();
-      });
-      actionGroup.append(manage);
-    }
-
-    const toolRow = document.createElement("div");
-    toolRow.className = "novel-mobile-tool-row";
-    toolRow.append(searchBox, actionGroup);
-
-    const categoryRow = document.createElement("div");
-    categoryRow.className = "novel-mobile-category-row";
-    if (listState.mode === "books") {
-      categoryRow.append(createCategoryButton("all", "全部", data.summary?.totals?.books || data.total || 0));
-      for (const item of data.facets || data.summary?.categories || []) {
-        categoryRow.append(createCategoryButton(item.name, item.name, item.count));
-      }
-    }
-
-    const filterRow = document.createElement("div");
-    filterRow.className = "novel-mobile-filter-row";
-    filterRow.append(categoryRow, sortSelect);
-
-    wrap.append(tabs, toolRow, uploadInput, localInput);
-    if (listState.mode === "books") wrap.append(filterRow);
-    if (listState.author && listState.mode === "books") wrap.append(createNovelAuthorFilter());
-    if (isLocalSelectionMode()) wrap.append(createLocalSelectionBar(data));
-    return wrap;
-  }
-
-  function aggregateNovelAuthors(books = [], query = "") {
-    const needle = String(query || "").trim().toLocaleLowerCase("zh-Hans-CN");
-    const authors = new Map();
-    for (const book of books) {
-      const name = String(book.author || "").trim();
-      if (!name || name === "未知作者") continue;
-      if (needle && !name.toLocaleLowerCase("zh-Hans-CN").includes(needle)) continue;
-      const item = authors.get(name) || { name, bookCount: 0, chapterCount: 0, sizeBytes: 0 };
-      item.bookCount += 1;
-      item.chapterCount += Number(book.chapterCount || 0);
-      item.sizeBytes += Number(book.sizeBytes || 0);
-      authors.set(name, item);
-    }
-    return sortNovelAuthors(Array.from(authors.values()));
-  }
-
-  function sortNovelAuthors(authors = []) {
-    return [...authors].sort((a, b) => {
-      if (listState.sort === "name") return a.name.localeCompare(b.name, "zh-Hans-CN");
-      if (listState.sort === "chapters") return Number(b.chapterCount || 0) - Number(a.chapterCount || 0) || a.name.localeCompare(b.name, "zh-Hans-CN");
-      if (listState.sort === "size") return Number(b.sizeBytes || 0) - Number(a.sizeBytes || 0) || a.name.localeCompare(b.name, "zh-Hans-CN");
-      return Number(b.bookCount || 0) - Number(a.bookCount || 0) || a.name.localeCompare(b.name, "zh-Hans-CN");
-    });
-  }
-
-  function mergeNovelAuthors(remote = [], local = []) {
-    const authors = new Map();
-    for (const item of [...remote, ...local]) {
-      const name = String(item?.name || "").trim();
-      if (!name) continue;
-      const current = authors.get(name) || { name, bookCount: 0, chapterCount: 0, charCount: 0, sizeBytes: 0, updatedAt: "" };
-      current.bookCount += Number(item.bookCount || 0);
-      current.chapterCount += Number(item.chapterCount || 0);
-      current.charCount += Number(item.charCount || 0);
-      current.sizeBytes += Number(item.sizeBytes || 0);
-      current.updatedAt = [current.updatedAt, item.updatedAt].filter(Boolean).sort().pop() || "";
-      authors.set(name, current);
-    }
-    return sortNovelAuthors(Array.from(authors.values()));
-  }
-
-  function createNovelAuthorCard(author) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "novel-mobile-author-card";
-    const avatar = document.createElement("span");
-    avatar.textContent = author.name.slice(0, 1).toLocaleUpperCase();
-    const body = document.createElement("span");
-    const name = document.createElement("strong");
-    name.textContent = author.name;
-    const meta = document.createElement("small");
-    meta.textContent = `${formatNumber(author.bookCount)} 本 · ${formatNumber(author.chapterCount)} 章 · ${formatBytes(author.sizeBytes)}`;
-    body.append(name, meta);
-    button.append(avatar, body);
-    button.addEventListener("click", () => {
-      listState.mode = "books";
-      listState.author = author.name;
-      listState.query = "";
-      listState.category = "all";
-      listState.sort = "title";
-      resetNovelRemoteLimits();
-      renderCurrentView();
-    });
-    return button;
-  }
-
-  function createNovelAuthorFilter() {
-    const bar = document.createElement("div");
-    bar.className = "novel-mobile-author-filter";
-    const label = document.createElement("span");
-    label.textContent = `只看 ${listState.author}`;
-    const clear = document.createElement("button");
-    clear.type = "button";
-    clear.textContent = "查看全部";
-    clear.addEventListener("click", () => {
-      listState.author = "";
-      listState.sort = "updated";
-      resetNovelRemoteLimits();
-      renderCurrentView();
-    });
-    bar.append(label, clear);
-    return bar;
-  }
-
-  function createNovelLoadMore(total, visible, kind, mount = null) {
+  function createNovelLoadMore(total, visible, mount) {
     const remaining = Math.max(0, Number(total || 0) - Number(visible || 0));
-    if (!remaining) return null;
+    if (!remaining || !mount || listState.source === "local") return null;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "novel-mobile-load-more";
-    button.textContent = `加载更多 · 还剩 ${formatNumber(remaining)} ${kind === "authors" ? "位作者" : "本"}`;
-    if (mount && kind === "books" && listState.source !== "local") {
-      mount.more = button;
-      mount.moreText = button.textContent;
-      return enhanceAutoLoadMore(button, () => loadMoreNovelCollection(mount), {
-        auto: false, signal: mount.life.signal,
-        getIdleText: () => mount.page.collectionError ? "加载失败，点一下重试" : mount.moreText,
-        loadingText: "正在加载更多", retryText: "加载失败，点一下重试"
-      });
-    }
-    button.addEventListener("click", () => {
-      if (kind === "authors") listState.authorLimit += NOVEL_AUTHOR_PAGE_SIZE;
-      else listState.remoteLimit += NOVEL_REMOTE_PAGE_SIZE;
-      renderCurrentViewPreservingScroll();
+    button.textContent = `加载更多 · 还剩 ${formatNumber(remaining)} 本`;
+    mount.more = button;
+    mount.moreText = button.textContent;
+    return enhanceAutoLoadMore(button, () => loadMoreNovelCollection(mount), {
+      auto: false, signal: mount.life.signal,
+      getIdleText: () => mount.page.collectionError ? "加载失败，点一下重试" : mount.moreText,
+      loadingText: "正在加载更多", retryText: "加载失败，点一下重试"
     });
-    return button;
   }
 
   function resetNovelRemoteLimits() {
     listState.remoteLimit = NOVEL_REMOTE_PAGE_SIZE;
-    listState.authorLimit = NOVEL_AUTHOR_PAGE_SIZE;
   }
 
   function emptyNovelListMessage() {
@@ -1858,7 +1596,6 @@ export function createNovelViews(context) {
       clear.textContent = "清空搜索";
       clear.addEventListener("click", () => {
         listState.query = "";
-        listState.searchOpen = false;
         resetNovelRemoteLimits();
         renderCurrentView();
       });
@@ -1887,10 +1624,6 @@ export function createNovelViews(context) {
     for (const action of novelBusyOwners.values()) listState.busyAction = action;
   }
 
-  function busyButtonLabel(action, label) {
-    return listState.uploading && listState.busyAction === action ? `${label}中` : label;
-  }
-
   function isLocalSelectionMode() {
     return listState.source === "local" && Boolean(listState.selectionMode);
   }
@@ -1898,36 +1631,6 @@ export function createNovelViews(context) {
   function exitLocalSelectionMode() {
     listState.selectionMode = false;
     selectedLocalBookIds.clear();
-  }
-
-  function createLocalSelectionBar(data = {}) {
-    const books = Array.isArray(data.books) ? data.books.filter((book) => book?.local && isLocalBookId(book.id)) : [];
-    const bar = document.createElement("div");
-    bar.className = "novel-mobile-selection-bar";
-    const count = document.createElement("strong");
-    count.textContent = `已选 ${formatNumber(selectedLocalBookIds.size)} 项`;
-
-    const selectAll = document.createElement("button");
-    selectAll.type = "button";
-    selectAll.textContent = selectedLocalBookIds.size >= books.length && books.length ? "清空" : "全选";
-    selectAll.addEventListener("click", () => {
-      if (selectedLocalBookIds.size >= books.length && books.length) {
-        selectedLocalBookIds.clear();
-      } else {
-        for (const book of books) selectedLocalBookIds.add(book.id);
-      }
-      renderCurrentViewPreservingScroll();
-    });
-
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "danger";
-    remove.textContent = "删除书架";
-    remove.disabled = selectedLocalBookIds.size <= 0;
-    remove.addEventListener("click", removeSelectedLocalBooks);
-
-    bar.append(count, selectAll, remove);
-    return bar;
   }
 
   function createLocalNovelInput() {
@@ -1942,12 +1645,6 @@ export function createNovelViews(context) {
       importLocalNovelFiles(files);
     });
     return input;
-  }
-
-  function sourceKicker() {
-    if (listState.source === "local") return "本地小说";
-    if (listState.source === "remote") return "书城";
-    return "小说";
   }
 
   function sourceTitle() {
@@ -1967,22 +1664,6 @@ export function createNovelViews(context) {
   function isVisibleLocalLibraryBook(book = {}) {
     if (!book) return false;
     return !isSmallSharedTextBook(book);
-  }
-
-  function createCategoryButton(value, label, count) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = listState.category === value ? "active" : "";
-    const name = displayCategory(label);
-    button.textContent = value === "all" ? `${name} ${formatNumber(count || 0)}` : name;
-    button.title = `${name} · ${formatNumber(count || 0)} 本`;
-    button.addEventListener("click", () => {
-      if (listState.category === value) return;
-      listState.category = value || "all";
-      resetNovelRemoteLimits();
-      renderCurrentViewPreservingScroll();
-    });
-    return button;
   }
 
   function readingProgressText(book = {}) {
@@ -5312,10 +4993,8 @@ export function createNovelViews(context) {
     if (resetFilters) {
       listState.category = "all";
       listState.query = "";
-      listState.searchOpen = false;
       listState.sort = "updated";
       listState.author = "";
-      listState.mode = "books";
       resetNovelRemoteLimits();
     }
     if (changed || resetFilters) notifyLibrarySourceChanged();
@@ -5666,14 +5345,6 @@ export function createNovelViews(context) {
     if (listState.sort && listState.sort !== "updated") params.set("sort", listState.sort);
     params.set("limit", String(Math.max(NOVEL_REMOTE_PAGE_SIZE, Number(listState.remoteLimit || NOVEL_REMOTE_PAGE_SIZE))));
     return `/api/novels${params.toString() ? `?${params}` : ""}`;
-  }
-
-  function novelAuthorListPath() {
-    const params = new URLSearchParams();
-    if (listState.query) params.set("q", listState.query);
-    if (listState.sort && listState.sort !== "books") params.set("sort", listState.sort);
-    params.set("limit", String(Math.max(NOVEL_AUTHOR_PAGE_SIZE, Number(listState.authorLimit || NOVEL_AUTHOR_PAGE_SIZE))));
-    return `/api/novels/authors?${params}`;
   }
 
   function novelDetailPath(id) {
