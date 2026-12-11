@@ -9,6 +9,8 @@ import { createMusicTrackPreferences } from "../android-client/www/modules/music
 
 const sourcePath = new URL("../android-client/www/modules/music/music-views.js", import.meta.url);
 const currentSource = fs.readFileSync(sourcePath, "utf8");
+const progressError = currentSource.match(/^    onError\(error, record\) \{[\s\S]*?^    \},/m)?.[0];
+assert(progressError, "use the playback writer's actual error handler");
 const args = process.argv.slice(2);
 const selectedCase = args.find(arg => arg.startsWith("--case="))?.slice(7);
 const withoutSelectionGuards = args.includes("--without-selection-guards");
@@ -141,6 +143,7 @@ function fixture() {
       .replace("&& openTrackGeneration === selection", "");
   }
   const expose = `{
+    ${progressError}
     state,open:openTrack,load:loadAudioTrack,merge:mergeTrackIntoQueue,play:playAudio,
     inspect:()=>({audio,openTrackGeneration,pendingTrackSelection,playReportSession,currentPlaybackUrl,
       progressSession,progressClaimRequired,playedReport,moduleActive}),
@@ -303,6 +306,7 @@ scenario("progress: a quick return retains the latest outgoing cursor while its 
 
 for (const [condition, position] of [["ack-before-GET", 42], ["ack-during-GET", 64], ["rejected-before-GET", 42],
   ["rejected-during-GET", 42], ["older-rejected-during-GET", 70], ["unchanged-during-GET", 64],
+  ["expired-before-GET", 42], ["expired-during-GET", 42], ["older-session-expired-during-GET", 70],
   ["new-account", 42], ["explicit-seek", 0], ["ended", 0]]) {
   scenario(`progress: quick return cursor ownership with ${condition}`, () => withFixture(async f => {
     await complete(f, f.open("A", { autoplay: false }), 0, "A");
@@ -316,20 +320,37 @@ for (const [condition, position] of [["ack-before-GET", 42], ["ack-during-GET", 
     audio.ended = false;
     audio.dispatchEvent(new Event("loadedmetadata"));
     const rejected = condition.includes("rejected-");
-    const confirm = () => f.resumePositions.confirm(outgoing, {
-      ok: true, track: { id: "A", positionMs: rejected ? 42000 : outgoing.positionMs },
-      progressApplied: !rejected && condition !== "unchanged-during-GET"
-    });
+    const confirm = () => condition.includes("expired-")
+      ? f.onError({ code: "MUSIC_PROGRESS_SESSION_EXPIRED", status: 409 }, outgoing)
+      : f.resumePositions.confirm(outgoing, {
+        ok: true, track: { id: "A", positionMs: rejected ? 42000 : outgoing.positionMs },
+        progressApplied: !rejected && condition !== "unchanged-during-GET"
+      });
     if (condition.endsWith("before-GET")) confirm();
     if (condition === "new-account") f.account("account:playback_fixture_other");
     const pending = f.open("A", { autoplay: false, ...(condition === "explicit-seek" ? { seekMs: 0 } : {}) });
     if (condition === "older-rejected-during-GET") f.resumePositions.remember({ ...outgoing, positionMs: 70000, progressSequence: outgoing.progressSequence + 1 });
+    if (condition === "older-session-expired-during-GET") {
+      f.resumePositions.remember({ ...outgoing, positionMs: 70000, progressSessionId: crypto.randomUUID() });
+    }
     if (condition.endsWith("during-GET")) confirm();
+    assert.deepEqual(f.claims, [], "an outgoing track cannot renew the current track's session");
     await complete(f, pending, 2, "A");
     audio.dispatchEvent(new Event("loadedmetadata"));
     assert.equal(audio.currentTime, position, "restore only the scoped pending cursor or the explicit user seek");
   }));
 }
+
+scenario("progress: expiry renews only the active playback session", () => withFixture(async f => {
+  await complete(f, f.open("A", { autoplay: false }), 0, "A");
+  f.inspect().audio.dispatchEvent(new Event("loadedmetadata"));
+  const record = f.capture();
+  const expired = { code: "MUSIC_PROGRESS_SESSION_EXPIRED", status: 409 };
+  f.onError(expired, { ...record, progressSessionId: crypto.randomUUID() });
+  assert.deepEqual(f.claims, []);
+  f.onError(expired, record);
+  assert.deepEqual(f.claims, ["A"]);
+}));
 
 for (const target of [0, 7.25]) scenario(`progress: explicit seek to ${target} survives delayed audio metadata`, () => withFixture(async f => {
   const selected = f.open("A", { autoplay: false });

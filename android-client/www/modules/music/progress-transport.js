@@ -42,6 +42,14 @@ export function createMusicResumePositions() {
       // An in-flight detail read may retain this entry after confirmation.
       entry.rejected = receipt.progressApplied === false && receipt.track.positionMs !== record.positionMs;
       positions.delete(key);
+    },
+    expire(record) {
+      const key = recordKey(record);
+      const entry = positions.get(key);
+      if (!entry || entry.record.progressSessionId !== record.progressSessionId) return;
+      // Reject the reference already captured by a pending detail request too.
+      entry.rejected = true;
+      positions.delete(key);
     }
   };
 }

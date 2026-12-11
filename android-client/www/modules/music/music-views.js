@@ -215,9 +215,11 @@ export function createMusicViews(deps) {
     send: writeProgress,
     sendKeepalive(record, played) { return writeProgress(record, played, true); },
     onError(error, record) {
-      if (error?.code === "MUSIC_PROGRESS_SESSION_EXPIRED" && record?.trackId === state.current?.id
-          && record.activeUrl === currentPlaybackUrl && record.progressSessionId === progressSession?.id) void refreshProgressClock();
-      else if (["MUSIC_PROGRESS_QUEUE_FULL", "MUSIC_PLAYED_QUEUE_FULL", "MUSIC_PROGRESS_KEEPALIVE_FULL", "MUSIC_PROGRESS_CAPACITY"].includes(error?.code)) state.status = error.message;
+      if (error?.code === "MUSIC_PROGRESS_SESSION_EXPIRED" && record) {
+        resumePositions.expire(record);
+        if (record.trackId === state.current?.id && record.activeUrl === currentPlaybackUrl
+            && record.progressSessionId === progressSession?.id) void refreshProgressClock();
+      } else if (["MUSIC_PROGRESS_QUEUE_FULL", "MUSIC_PLAYED_QUEUE_FULL", "MUSIC_PROGRESS_KEEPALIVE_FULL", "MUSIC_PROGRESS_CAPACITY"].includes(error?.code)) state.status = error.message;
     },
     onPlayed(record) {
       if (record.session === playReportSession && state.current?.id === record.trackId && record.activeUrl === currentPlaybackUrl) {
