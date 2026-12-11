@@ -249,7 +249,7 @@
     "verify:code-prefixes": "node tests/verify_code_prefix_catalog.mjs && node tests/verify_code_prefix_cache_budget.mjs && npm run verify:code-prefix-cache-recovery && node tests/verify_code_prefix_refresh.mjs && node tests/verify_javdb_prefix_source.mjs",
     "verify:code-prefix-cache-recovery": "node tests/verify_code_prefix_cache_recovery.mjs",
     "verify:startup": "node tests/verify_fanhao_startup.mjs",
-    "verify:fanhao": "node tests/verify_fanhao_structure.mjs && node tests/verify_local_ltx_index.mjs && node tests/verify_actor_movie_local_sync.mjs && npm run verify:fanhao-requests && npm run verify:ranking-cache && npm run verify:actor-movie-cache && npm run verify:actor-movie-info-cache && npm run verify:work-sorting && npm run verify:work-facets && npm run verify:work-search-cache && npm run verify:work-cache-budget && npm run verify:code-prefixes && npm run verify:work-cover-async",
+    "verify:fanhao": "node tests/verify_fanhao_structure.mjs && node tests/verify_work_local_delete.mjs && node tests/verify_local_ltx_index.mjs && node tests/verify_actor_movie_local_sync.mjs && npm run verify:fanhao-requests && npm run verify:ranking-cache && npm run verify:actor-movie-cache && npm run verify:actor-movie-info-cache && npm run verify:work-sorting && npm run verify:work-facets && npm run verify:work-search-cache && npm run verify:work-cache-budget && npm run verify:code-prefixes && npm run verify:work-cover-async",
     "verify:ranking-cache": "node tests/verify_ranking_cache_recovery.mjs",
     "verify:ranking-coverage-browser": "node tests/verify_ranking_coverage_browser.mjs",
     "verify:actor-movie-cache": "node tests/verify_actor_movie_cache_recovery.mjs",

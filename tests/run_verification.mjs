@@ -473,6 +473,7 @@ const RULES = [
   [/^tests\/verify_(?:module_lifecycle|server_shutdown_lifecycle)\.mjs$/, ['verify:shutdown', 'verify:imports']],
   [/^(?:src\/modules\/fanhao\/server\/workflows\/file-workflow-service\.js|tools\/fanhao_file_workflows\.mjs|tests\/verify_file_workflows\.mjs)$/, ['verify:file-workflows', 'verify:imports']],
   [/^tests\/verify_(?:work_move_jobs|work_move_ops_ui|person_folder_mutations)\.mjs$/, ['verify:work-move-jobs', 'verify:imports']],
+  [/^tests\/verify_work_local_delete\.mjs$/, ['verify:fanhao', 'verify:imports']],
   [/^src\/modules\/fanhao\/server\/workflows\/(?:media-intake-service|intake-[^/]+)\.js$/, [...FANHAO_SCRIPTS, 'verify:file-workflows-ui']],
   [/^(?:src\/modules\/fanhao\/server\/workflows\/routes\.js|tests\/verify_media_intake\.mjs)$/, ['verify:file-workflows-ui', 'verify:imports']],
   [/^public\/modules\/fanhao\/file-workflows\/intake\.(?:js|html|css)$/, ['verify:intake-queue-draft-browser', 'verify:file-workflows-ui', 'verify:imports']],

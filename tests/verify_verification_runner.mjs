@@ -47,6 +47,7 @@ for (const script of FULL_SCRIPTS) assert(selectScripts(['public/admin.js']).scr
 const webPackageScripts = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).scripts;
 for (const [fixture, entry] of [
   ['verify_work_move_jobs', 'verify:work-move-jobs'],
+  ['verify_work_local_delete', 'verify:fanhao'],
   ['verify_work_move_ops_ui', 'verify:work-move-jobs'],
   ['verify_person_folder_mutations', 'verify:work-move-jobs'],
   ['verify_photo_catalog_store', 'verify:photo-catalog'],
@@ -1135,6 +1136,11 @@ const playlistOrderCommand = 'node tests/verify_music_playlist_order.mjs';
 assert.equal(fullCommands.filter(command => command === playlistOrderCommand).length, 1, 'full verification must cover playlist ordering once');
 assert.deepEqual(selectScripts(['tests/verify_music_playlist_order.mjs']).scripts, ['verify:music-playlist-order', 'verify:imports']);
 assert.equal(expandCommands(selectScripts(['src/modules/music/server/store.js']).scripts, actualScripts).filter(command => command === playlistOrderCommand).length, 1, 'music store changes must cover playlist ordering');
+for (const file of ['work-delete-journal.js', 'work-local-mutation-service.js']) {
+  const plan = selectScripts([`src/modules/fanhao/server/works/${file}`]);
+  assert.deepEqual(plan.unknownSourceFiles, []);
+  assert(expandCommands(plan.scripts, actualScripts).includes('node tests/verify_work_local_delete.mjs'));
+}
 const fileWorkflowCommand = 'node tests/verify_file_workflows.mjs';
 assert.equal(fullCommands.filter(command => command === fileWorkflowCommand).length, 1, 'file workflows must run once in full verification');
 const fileWorkflowUiCommand = 'node tests/verify_media_intake.mjs';
