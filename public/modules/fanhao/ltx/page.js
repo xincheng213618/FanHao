@@ -1,16 +1,22 @@
-import { filterViewKeys, installFilterViews, writeFilterViewUrl } from "./filter-views.js?v=20261210-local-status";
+import { filterViewKeys, filterViewUrl, installFilterViews, writeFilterViewUrl } from "./filter-views.js?v=20261212-source-views";
 import { fullLtxCatalogRejection } from "./catalog-validation.js";
 import { decodeLocalFilters, encodeLocalFilters, installLocalFilterControls } from "./local-status-filters.js";
 import { installSeriesCards } from "./series-cards.js?v=20261209-series-cards";
 import { baseWorkFilter } from "../work-filter-condition.js";
 
 const $ = (id) => document.getElementById(id);
+function catalogScope(params) {
+  if (params.get("source") !== "clm") return "ltx";
+  return params.get("quality") === "all" ? "clm-all" : "clm-4k";
+}
+const defaultFilterFor = (scope) => scope === "clm-4k" ? "non4k" : "all";
 const sourceParams = new URLSearchParams(location.search);
-const clmSource = sourceParams.get("source") === "clm";
-const clm4kOnly = clmSource && sourceParams.get("quality") !== "all";
+const currentScope = catalogScope(sourceParams);
+const clmSource = currentScope !== "ltx";
+const clm4kOnly = currentScope === "clm-4k";
 const catalogEndpoint = clmSource ? "/api/fanhao/clm" : "/api/fanhao/ltx";
-const defaultLocalFilter = clm4kOnly ? "non4k" : "all";
-const localFilterKey = `fanhao.ltx.localFilters.${clmSource ? (clm4kOnly ? "clm-4k" : "clm-all") : "ltx"}`;
+const defaultLocalFilter = defaultFilterFor(currentScope);
+const localFilterKey = `fanhao.ltx.localFilters.${currentScope}`;
 let localFilters = [];
 const includesLocalFilter = (key) => localFilters.includes(key);
 const checksLocalCatalog = () => !clmSource &&
@@ -2162,7 +2168,14 @@ applyFilterParams(restoreLocalFilters(sourceParams), { render: false });
 if (!hasViewParams(sourceParams)) navigateFilters("replace");
 installFilterViews({
   getParams: getFilterParams,
-  applyParams: (params) => applyFilterParams(params, { navigate: true }),
+  applyParams(params) {
+    const target = catalogScope(params);
+    if (target === currentScope) return applyFilterParams(params, { navigate: true });
+    // The endpoint and quality scope are fixed at page load. Pin even an empty
+    // saved view so the destination does not restore a newer local preference.
+    if (!hasViewParams(params)) params.set("local", defaultFilterFor(target));
+    location.assign(filterViewUrl(params, ["source", "quality", ...filterViewKeys]));
+  },
   getLinkParams: () => {
     const params = getFilterParams();
     return hasViewParams(params) ? params : getFilterParams({ explicitLocal: true });

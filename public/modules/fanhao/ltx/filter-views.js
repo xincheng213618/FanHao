@@ -1,12 +1,17 @@
 const STORAGE_KEY = "fanhao.ltx.filterViews";
 export const filterViewKeys = ["q", "actor", "status", "local", "subtitle", "sort", "order"];
 
-export function writeFilterViewUrl(params, mode = "push") {
+export function filterViewUrl(params, keys = filterViewKeys) {
   const url = new URL(location.href);
-  for (const key of filterViewKeys) {
+  for (const key of keys) {
     if (params.has(key)) url.searchParams.set(key, params.get(key));
     else url.searchParams.delete(key);
   }
+  return url;
+}
+
+export function writeFilterViewUrl(params, mode = "push") {
+  const url = filterViewUrl(params);
   if (url.href === location.href) return;
   if (mode === "replace") history.replaceState(history.state, "", url);
   else history.pushState(history.state, "", url);
@@ -142,7 +147,11 @@ export function installFilterViews({ getParams, applyParams, getLinkParams = get
     nameInput.value = "";
     render();
   });
-  document.getElementById("resetFilterView").addEventListener("click", () => activate(""));
+  document.getElementById("resetFilterView").addEventListener("click", () => {
+    const defaults = getParams();
+    for (const key of filterViewKeys) defaults.delete(key);
+    activate(defaults);
+  });
   document.getElementById("copyFilterView").addEventListener("click", async () => {
     const version = ++copyVersion;
     const focused = document.activeElement;

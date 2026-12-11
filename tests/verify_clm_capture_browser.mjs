@@ -481,6 +481,39 @@ try {
   await page.locator('[data-local-filter="video"][data-mode="include"]').waitFor();
   assert.equal(await localUhd.getAttribute("data-mode"), "neutral", "the 4K candidates view restores its own local filter");
 
+  const views = page.locator("#filterViews");
+  const saveView = async (name) => {
+    await page.locator("#openFilterViews").click();
+    await views.getByLabel("视图名称").fill(name);
+    await views.getByRole("button", { name: "保存当前筛选" }).click();
+    await views.getByRole("button", { name: "关闭筛选视图" }).click();
+  };
+  const applyView = async (name) => {
+    await page.locator("#openFilterViews").click();
+    await views.getByRole("button", { name, exact: true }).click();
+  };
+  await page.goto(`${origin}${entry}?local=all`);
+  await saveView("LTX 默认");
+  await localVideo.click();
+  await page.goto(`${origin}${entry}?source=clm&quality=all&q=${clmItem.code}`);
+  await saveView("全部种子查询");
+  await page.locator("#openFilterViews").click();
+  await views.getByRole("button", { name: "重置当前筛选" }).click();
+  assert.deepEqual(Object.fromEntries(new URL(page.url()).searchParams), { source: "clm", quality: "all" });
+  await page.goto(`${origin}${entry}?source=clm&local=non4k`);
+  await saveView("4K 默认");
+  await applyView("全部种子查询");
+  await card.getByRole("button", { name: `查看 ${clmItem.code} 的 3 条资源链接` }).waitFor();
+  assert.deepEqual(Object.fromEntries(new URL(page.url()).searchParams), { source: "clm", quality: "all", q: clmItem.code });
+  assert.equal(await localVideo.getAttribute("data-mode"), "neutral");
+  await applyView("4K 默认");
+  await card.getByRole("button", { name: `查看 ${clmItem.code} 的 2 条资源链接` }).waitFor();
+  assert.equal(await localUhd.getAttribute("data-mode"), "exclude", "an empty saved view must override a newer local preference");
+  await applyView("LTX 默认");
+  await ltxCard.waitFor();
+  assert.equal(new URL(page.url()).searchParams.has("source"), false);
+  assert.equal(await localVideo.getAttribute("data-mode"), "neutral");
+
   assert.equal(captures.length, 1, "local filtering must not capture");
   assert.deepEqual(errors, []);
   console.log("FanHao LTX and CLM popularity, library links, JavDB card fallback, CLM capture history, resolution reload, score sorting, and magnet link names passed");
