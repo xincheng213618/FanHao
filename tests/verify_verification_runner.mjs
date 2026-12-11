@@ -1140,7 +1140,9 @@ assert.equal(fullCommands.filter(command => command === fileWorkflowCommand).len
 const fileWorkflowUiCommand = 'node tests/verify_media_intake.mjs';
 assert.equal(fullCommands.filter(command => command === fileWorkflowUiCommand).length, 1, 'full verification must exercise media intake');
 const fileWorkflowUiFiles = ['intake.js', 'intake.html', 'intake.css', 'styles.css'].map(name => `public/modules/fanhao/file-workflows/${name}`);
-fileWorkflowUiFiles.push('src/modules/fanhao/server/workflows/media-intake-service.js');
+for (const name of ['media-intake-service', 'intake-catalog', 'intake-files', 'intake-packages', 'intake-subtitles']) {
+  fileWorkflowUiFiles.push(`src/modules/fanhao/server/workflows/${name}.js`);
+}
 for (const file of fileWorkflowUiFiles) {
   const plan = selectScripts([file]);
   assert.deepEqual(plan.unknownSourceFiles, []);
