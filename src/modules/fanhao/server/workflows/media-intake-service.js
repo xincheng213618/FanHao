@@ -13,7 +13,7 @@ import {
   subtitleSuffix, videoMarkerName
 } from "./intake-files.js";
 import {
-  assertNoIntakeConflict, assertPackageUnindexed, assertUnindexed, catalogForIntake, cleanIntakeMetadata,
+  assertNoIntakeConflict, assertPackageUnindexed, assertUnambiguousVrReplacement, assertUnindexed, catalogForIntake, cleanIntakeMetadata,
   commitIntakeCatalog, describeIntakeFile, findIntakePersonRelink, indexIntakeSubtitle, indexedMarkFile, intakeCode, intakeLibraryFolder, intakeLibraryPartGroups, intakeNameCode,
   intakeVideoPart, libraryFilesForLocal, metadataInfo, personIntakeTargets
 } from "./intake-catalog.js";
@@ -1327,6 +1327,12 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     return targetForIndexedVideo(selected, action);
   }
 
+  function replacementParts(catalog, source, oldPath, oldId) {
+    assertUnambiguousVrReplacement(source);
+    assertUnambiguousVrReplacement(oldPath);
+    return intakeLibraryPartGroups(catalog.videos).get(Number(oldId));
+  }
+
   function targetForIndexedVideo(selected, action) {
     const oldPath = checkedPath(selected.file_path, targetRoots);
     const indexedPath = checkedPath(selected.folder, targetRoots);
@@ -1583,7 +1589,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         plan.folderIdentity = identity(lstat(folder));
         if (input.oldSignature && !same(oldSignature, input.oldSignature)) throw intakeError("馆藏视频已改变，请重新对照");
         if (action === "replace") {
-          const partIds = intakeLibraryPartGroups(catalog.videos).get(Number(selected.id));
+          const partIds = replacementParts(catalog, source, oldPath, selected.id);
           const sourceParts = bundle?.videos || [{ part: intakeVideoPart(path.parse(source).name, code) }];
           const numberedSource = sourceParts.some(({ part }) => part);
           if (partIds && (sourceParts.length > 1 || numberedSource)
@@ -1944,8 +1950,8 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         }
       }
       if (plan.action === "replace") {
-        const groups = intakeLibraryPartGroups(catalogForIntake(db, plan.code).videos);
-        if (!same(groups.get(plan.old.id) || [plan.old.id], originals.map((old) => old.id))) throw intakeError("馆藏分段已改变，请重新核对");
+        const parts = replacementParts(catalogForIntake(db, plan.code), plan.source, plan.old.path, plan.old.id);
+        if (!same(parts || [plan.old.id], originals.map((old) => old.id))) throw intakeError("馆藏分段已改变，请重新核对");
       }
     }
     if (plan.retained) requireSame(checkedPath(plan.retained.path, targetRoots), plan.retained.signature);

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { workCodeKey } from "../../../../../lib/code-parser.js";
 import { isSubtitleFile } from "../../../../../lib/subtitles.js";
-import { bareIntakeVideoPart, intakeNameCode, intakeVideoPart } from "./intake-catalog.js";
+import { bareIntakeVideoPart, intakeNameCode, intakeVideoPart, isVrIntakeEdition } from "./intake-catalog.js";
 import { PARTIAL, SUBTITLE, VIDEO, checkedPath, identity, intakeError, lstat, pathKey, regular, same, signature, subtitleFiles } from "./intake-files.js";
 
 function packageFingerprint({ folderId, entries }) {
@@ -57,6 +57,10 @@ export async function inspectIntakePackage(folder, roots, classifyAds, isActiveS
   const key = workCodeKey(code);
   const main = videos.filter((video) => workCodeKey(video.code) === key);
   if (!main.length) return null;
+  // A code-named folder can hold a split VR work and a separate full edition.
+  // Fall back to the loose-file scan so the package cannot absorb that edition.
+  if (main.some((video) => video.part)
+      && main.some(({ name, part }) => !part && isVrIntakeEdition(path.parse(name).name, code))) return null;
   if (main.every((video) => video.part)) main.sort((a, b) => a.part - b.part);
   const other = videos.filter((video) => workCodeKey(video.code) !== key);
   const ads = await classifyIntakeVideoAds(other, classifyAds);

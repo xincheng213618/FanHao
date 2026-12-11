@@ -3,6 +3,7 @@ import path from "node:path";
 import { extractWorkCodes, normalizeWorkCode, workCodeKey } from "../../../../../lib/code-parser.js";
 import { applyParsedInfoToCoreWork } from "../../../../../lib/core-info-metadata.js";
 import { parseInfoMetadata } from "../../../../../lib/info-metadata.js";
+import { parseVideoMarkerStem } from "../../../../../lib/video-marker-name.js";
 import { isVrMediaWork } from "../../../../../lib/work-traits.js";
 import { bindPersonLocation, canonicalPersonId, findPersonByIdentity, hasIdentityTable, personLocations } from "../people/person-identity.js";
 import { VIDEO, checkedPath, inside, intakeError, lstat, pathKey, regular, safeName, signature } from "./intake-files.js";
@@ -33,15 +34,40 @@ export function intakeNameCode(name) {
   return codes.length === 1 ? codes[0] : "";
 }
 
+const BARE_VIDEO_PART = /^((?:[a-z0-9.-]+\.[a-z]{2,}@)?[a-z]{2,12}[-_. ]?\d{2,8})([-_. ])(\d{1,2}|[a-z])((?:[-_. ]+(?:decensored|restored(?:[-_. ]+wm)?|[4-9]k(?:[-_. ]+sbs)?|ltxc?))*)$/i;
+
+export function isVrIntakeEdition(stem, code) {
+  if (!isVrMediaWork({ code }, [])) return false;
+  // Strip the optional VR suffix so C-8K is an edition and A-LTXC remains part A.
+  const bare = BARE_VIDEO_PART.exec(stem);
+  const { c, u } = parseVideoMarkerStem(bare ? bare[1] + bare[2] + bare[3] : stem).tags;
+  return c || u;
+}
+
 export function bareIntakeVideoPart(stem) {
-  const match = /^((?:[a-z0-9.-]+\.[a-z]{2,}@)?[a-z]{2,12}[-_. ]?\d{2,8})([-_. ])(\d{1,2}|[a-z])((?:[-_. ]+(?:decensored|restored(?:[-_. ]+wm)?|[4-9]k(?:[-_. ]+sbs)?|ltxc?))*)$/i.exec(stem);
+  const match = BARE_VIDEO_PART.exec(stem);
   if (!match) return null;
   const [, base, separator, marker, suffix] = match;
   const code = intakeNameCode(base);
   if (!code || !isVrMediaWork({ code }, [])) return null;
   const letter = /^[a-z]$/i.test(marker);
+  if (letter && isVrIntakeEdition(stem, code)) return null;
   const part = letter ? marker.toUpperCase().charCodeAt(0) - 64 : Number(marker);
   return { code, part, key: `${base}${separator}${letter ? "letter" : "number"}${suffix}`.toLowerCase() };
+}
+
+export function assertUnambiguousVrReplacement(file) {
+  const { dir, name, ext } = path.parse(file);
+  const match = BARE_VIDEO_PART.exec(name);
+  if (!match || !/^[abc]$/i.test(match[3])) return;
+  const [, base, separator, , suffix] = match;
+  if (!isVrMediaWork({ code: intakeNameCode(base) }, [])) return;
+  // A/B plus a separate C edition has exactly the same names as a three-part
+  // work. Check the disk too, since the third file may not be indexed yet.
+  const names = new Set(fs.readdirSync(dir).map((entry) => entry.toLowerCase()));
+  if (["a", "b", "c"].every((letter) => names.has((base + separator + letter + suffix + ext).toLowerCase()))) {
+    throw intakeError(`${base} 同时有 A、B、C，无法确定 C 是第三段还是独立中字版。请用 CD1、CD2 等标明分段，重新匹配后再替换。`);
+  }
 }
 
 export function intakeVideoPart(stem, code) {
@@ -93,7 +119,8 @@ export function intakeLibraryPartGroups(videos) {
     } else if (legacy && workCodeKey(`${legacy[1]}-${legacy[2]}`) === workCodeKey(video.work.code)) {
       key = [legacy[1], legacy[2], "hhb", ext];
       part = Number(legacy[3]);
-    } else if (lettered && workCodeKey(intakeNameCode(lettered[1])) === workCodeKey(video.work.code)) {
+    } else if (lettered && !isVrIntakeEdition(name, video.work.code)
+      && workCodeKey(intakeNameCode(lettered[1])) === workCodeKey(video.work.code)) {
       key = ["lettered", lettered[1], ext];
       part = lettered[2].charCodeAt(0) - "a".charCodeAt(0) + 1;
     } else continue;

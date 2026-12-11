@@ -15,6 +15,7 @@ import { createLibraryPathServices } from "../src/modules/fanhao/server/library/
 import { assertWorkTagCorrectionIdle, createWorkLocalMutationService } from "../src/modules/fanhao/server/works/work-local-mutation-service.js";
 import { createSubtitlecatProvider } from "../src/modules/fanhao/server/playback/subtitlecat-provider.js";
 import { createMediaIntakeService } from "../src/modules/fanhao/server/workflows/media-intake-service.js";
+import { intakeLibraryPartGroups } from "../src/modules/fanhao/server/workflows/intake-catalog.js";
 import { classifyIntakeAds, collectIntakeFiles, fetchIntakeMetadataBatch, inside, nameForIntake, stageIntakeFile, signature, videoMarkerName } from "../src/modules/fanhao/server/workflows/intake-files.js";
 import { routeFileWorkflows, routeVideoMarkers } from "../src/modules/fanhao/server/workflows/routes.js";
 import { createRequestHandler } from "../src/platform/server/http-app.js";
@@ -1013,6 +1014,21 @@ try {
   write(path.join(ungrouped, "ABC-341-A.mp4"), "fixture variant A");
   write(path.join(ungrouped, "ABC-341-B.mp4"), "fixture variant B");
   assert((await service.scan({ path: ungrouped })).items.every(({ package: bundle }) => !bundle));
+  for (const [dir, ext] of [["loose VR versions", ".mp4"], ["HUNVR-161", ".wmv"]]) {
+    const folder = path.join(incoming, dir);
+    const videos = ["A", "B", "C", "u", "C-8K"].map((marker, index) => ({
+      id: index + 1, local_work_id: 1, work: { id: 1, code: "HUNVR-161" }, folder,
+      file_path: write(path.join(folder, `HUNVR-161-${marker}${ext}`), "fixture VR video")
+    }));
+    for (const subset of [videos.slice(0, 3), videos]) {
+      const groups = intakeLibraryPartGroups(subset);
+      assert.deepEqual([...groups], [[1, [1, 2]], [2, [1, 2]]], "C and U editions must not extend or break an A/B replacement group");
+    }
+    const { items } = await service.scan({ path: folder });
+    const grouped = items.find((item) => item.package);
+    assert.deepEqual(grouped.package.videos.map(({ path }) => path), videos.slice(0, 2).map(({ file_path }) => file_path));
+    assert.deepEqual(items.filter((item) => !item.package).map(({ path }) => path).sort(), videos.slice(2).map(({ file_path }) => file_path).sort());
+  }
   console.log("media intake VR groups: lettered and numbered parts, ambiguous folders, separate versions and compact ad markers verified");
 
   const localFallback = source("ABC-937.mp4");
@@ -1838,6 +1854,26 @@ try {
   const vrComparison = await service.compare({ path: sourceVrOne });
   assert.deepEqual(vrComparison.files.map(({ partIds }) => partIds), [[171, 172], [171, 172]]);
   const oldVrParts = vrComparison.files.map(({ id, signature }) => ({ id, signature }));
+  for (const edition of ["-C", "-u", "-C-4K", "-UC"]) {
+    const file = source(`IPVR-179${edition}.mp4`);
+    const preview = await service.prepare({ action: "replace", path: file, oldId: 171, oldParts: oldVrParts });
+    assert.deepEqual(preview.oldPaths, [vrFirst, vrSecond], "one complete edition may replace the entire split work");
+    service.cancel(preview.id);
+  }
+  {
+    const file = source("mixed VR/IPVR-179-C.mp4");
+    const input = { action: "replace", path: file, oldId: 171, oldParts: oldVrParts };
+    const preview = await service.prepare(input);
+    source("mixed VR/IPVR-179-A.mp4");
+    source("mixed VR/ipvr-179-b.mp4");
+    await assert.rejects(service.prepare(input), /第三段.*独立中字版/);
+    service.run(preview.id);
+    const blocked = await settle(preview);
+    assert.equal(blocked.state, "blocked");
+    assert.match(blocked.error, /第三段.*独立中字版/);
+    assert([file, vrFirst, vrSecond].every(fs.existsSync), "an ambiguous third segment appearing after preview must block replacement");
+    service.cancel(preview.id);
+  }
   const lonePart = source("IPVR-179-1_restored_wm.mp4");
   await assert.rejects(service.prepare({ action: "replace", path: lonePart, oldId: 171, oldParts: oldVrParts }), /分段不完整对应/);
   const groupedReplace = await service.prepare({ action: "replace", path: sourceVrOne, oldId: 172, oldParts: oldVrParts,
