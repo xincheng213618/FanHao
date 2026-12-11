@@ -1,15 +1,15 @@
-import { deleteJson, fetchJson, postJson } from "../../js/api.js?v=assets-c54e60da5230";
-import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c54e60da5230";
+import { deleteJson, fetchJson, postJson } from "../../js/api.js?v=assets-52e029bfd241";
+import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-52e029bfd241";
 import { formatBytes, formatNumber } from "../../js/format.js";
-import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-c54e60da5230";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
+import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-52e029bfd241";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-52e029bfd241";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, rememberAccountPayload } from "../../js/account-owner.js";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c54e60da5230";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-52e029bfd241";
 import { openChapterSearch } from "./chapter-search.js";
 import { createBookTextSearch } from "./book-text-search.js";
 import { openNovelReadLater, readNovelReadLater, toggleNovelReadLater } from "./read-later.js";
 import { mountNovelBookmarks } from "./bookmarks.js";
-import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js?v=assets-c54e60da5230";
+import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js?v=assets-52e029bfd241";
 
 const NOVEL_SETTINGS_KEY = "fanhao.android.novel.settings";
 const NOVEL_SORT_STORAGE_KEY = "fanhao.android.novelSort";

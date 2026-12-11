@@ -1,6 +1,6 @@
-import { FANHAO_ROOT_VIEWS, renderFanhaoChrome } from "./chrome.js?v=assets-c54e60da5230";
-import { createDetailViews, createPeopleViews, createWorkViews } from "./index.js?v=assets-c54e60da5230";
-import { createCodePrefixViews } from "./features/code-prefixes/prefix-views.js?v=assets-c54e60da5230";
+import { FANHAO_ROOT_VIEWS, renderFanhaoChrome } from "./chrome.js?v=assets-52e029bfd241";
+import { createDetailViews, createPeopleViews, createWorkViews } from "./index.js?v=assets-52e029bfd241";
+import { createCodePrefixViews } from "./features/code-prefixes/prefix-views.js?v=assets-52e029bfd241";
 
 export function createAndroidModule({ host }) {
   const workViews = createWorkViews({
