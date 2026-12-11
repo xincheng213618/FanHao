@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createWorkDeleteJournal } from "./work-delete-journal.js";
 import path from "node:path";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 
@@ -33,36 +34,17 @@ export function createWorkLocalMutationService({
   resolveLibraryPersonByPublicId,
   resolveLibraryWorkByPublicId,
   safeStat,
-  sourcePathToAbsolute,
   resetWorkSearch,
   uniqueTextArray,
   workHasLocalMarker
 }) {
-  let deleteQuarantineCounter = 0;
+  const deleteJournal = createWorkDeleteJournal({ ensureLibraryDirectoryPath, removeEmptyLibraryParents });
 
-  function quarantineDirectory(dirPath) {
-    let quarantinePath = "";
-    do {
-      deleteQuarantineCounter += 1;
-      quarantinePath = path.join(
-        path.dirname(dirPath),
-        `.${path.basename(dirPath)}.fanhao-delete-${process.pid}-${Date.now()}-${deleteQuarantineCounter}`
-      );
-      ensureLibraryDirectoryPath(quarantinePath, "作品删除隔离路径");
-    } while (fs.existsSync(quarantinePath));
-    fs.renameSync(dirPath, quarantinePath);
-    return quarantinePath;
+  function recoverLocalDeletes() {
+    // A temporarily unavailable core database must not prevent cached browsing.
+    try { if (hasCoreDb()) deleteJournal.recover(getCoreDb()); }
+    catch (error) { console.warn("[FanHao] 无法检查作品删除恢复记录", error.message); }
   }
-
-  function removeQuarantinedDirectory(quarantinePath) {
-    setImmediate(() => {
-      fs.promises
-        .rm(quarantinePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-        .then(() => removeEmptyLibraryParents(quarantinePath))
-        .catch((error) => console.warn(`[FanHao] 清理已隔离作品目录失败：${error.message}`));
-    });
-  }
-
   function updateMemoryWorkPath(work, oldDir, newDir) {
     work.directoryName = path.basename(newDir);
     work.relativePath = relativeFromRoot(newDir);
@@ -245,145 +227,69 @@ export function createWorkLocalMutationService({
     return removed;
   }
 
-  function normalizedLocalPath(value) {
-    const fullPath = sourcePathToAbsolute(value);
-    return fullPath ? path.resolve(fullPath).toLowerCase() : "";
-  }
-
-  function createLocalWorkPathIndex(db) {
-    const index = new Map();
-    const rows = db
-      .prepare(
-        `
-        SELECT id, work_id, local_path
-        FROM local_works
-        WHERE local_path IS NOT NULL
-          AND local_path <> ''
-        ORDER BY id
-        `
-      )
-      .all();
-    for (const row of rows) {
-      const key = normalizedLocalPath(row.local_path);
-      if (!key) continue;
-      if (!index.has(key)) index.set(key, []);
-      index.get(key).push(row);
-    }
-    return index;
-  }
-
-  function removeLocalWorkRowsFromPathIndex(index, rows) {
-    if (!index) return;
-    const removedIds = new Set(rows.map((row) => Number(row.id)));
-    for (const row of rows) {
-      const key = normalizedLocalPath(row.local_path);
-      const indexedRows = index.get(key);
-      if (!indexedRows) continue;
-      const remaining = indexedRows.filter((item) => !removedIds.has(Number(item.id)));
-      if (remaining.length) index.set(key, remaining);
-      else index.delete(key);
-    }
-  }
-
-  function localWorkRowsForPath(db, localPath) {
-    return db
-      .prepare(
-        `
-        SELECT id, work_id, local_path
-        FROM local_works
-        WHERE lower(replace(local_path, '/', char(92))) = lower(replace(?, '/', char(92)))
-        ORDER BY id
-        `
-      )
-      .all(localPath);
-  }
-
-  function clearLocalDbRows(db, localWorkRows, { inTransaction = false } = {}) {
-    const rows = [...new Map(localWorkRows.map((row) => [Number(row.id), row])).values()].filter((row) => Number.isFinite(Number(row.id)));
-    if (!rows.length) return;
+  function clearLocalDbRows(db, localWorkRows) {
+    const rows = [...new Map(localWorkRows.map(row => [row.id, row])).values()];
     const deleteFiles = db.prepare("DELETE FROM local_files WHERE local_work_id = ?");
     const deleteLocalWork = db.prepare("DELETE FROM local_works WHERE id = ?");
     const updateWork = db.prepare("UPDATE works SET updated_at = ? WHERE id = ?");
     const now = new Date().toISOString();
-    if (!inTransaction) db.exec("BEGIN IMMEDIATE");
-    try {
-      for (const row of rows) {
-        deleteFiles.run(Number(row.id));
-        deleteLocalWork.run(Number(row.id));
-      }
-      for (const workId of new Set(rows.map((row) => Number(row.work_id)).filter(Number.isFinite))) {
-        updateWork.run(now, workId);
-      }
-      if (!inTransaction) db.exec("COMMIT");
-    } catch (error) {
-      if (!inTransaction) {
-        try {
-          db.exec("ROLLBACK");
-        } catch {}
-      }
-      throw error;
+    for (const row of rows) {
+      deleteFiles.run(row.id);
+      if (deleteLocalWork.run(row.id).changes !== 1) throw new Error("作品索引已改变，停止删除");
     }
+    for (const workId of new Set(rows.map(row => row.work_id))) updateWork.run(now, workId);
   }
 
-  function deleteSharedDirectoryWorkFiles(db, coreWorkId, localWorkId, dirPath) {
-    const deletedPaths = [];
-    const missingPaths = [];
-    const emptyRemovedPaths = [];
-    const fileRows = db
-      .prepare(
-        `
-        SELECT id, file_path
-        FROM local_files
-        WHERE local_work_id = ?
-          AND file_path IS NOT NULL
-          AND file_path <> ''
-        ORDER BY id
-        `
-      )
-      .all(Number(localWorkId));
-    const sharedFile = db.prepare(
-      `
-      SELECT 1
-      FROM local_files
-      WHERE work_id <> ?
-        AND lower(replace(file_path, '/', char(92))) = lower(replace(?, '/', char(92)))
-      LIMIT 1
-      `
-    );
+  function planLocalDelete(db, coreWorkId, stage, rowsToClear, deletedPaths, missingPaths) {
+    const rows = db.prepare(`SELECT id, work_id, local_path FROM local_works
+      WHERE work_id = ? AND local_path IS NOT NULL AND local_path <> '' ORDER BY id`).all(coreWorkId);
+    if (!rows.length) throw Object.assign(new Error("这个作品没有本地文件夹"), { statusCode: 404 });
+    assertLocalPathsNotReserved(db, rows);
+    const atPath = db.prepare(`SELECT id, work_id, local_path FROM local_works
+      WHERE lower(replace(local_path, char(92), '/')) IN (lower(?), lower(?) || '/')`);
+    const hasOtherOwner = db.prepare(`SELECT 1 FROM local_files WHERE work_id <> ?
+      AND lower(replace(file_path, char(92), '/')) = lower(replace(?, char(92), '/')) LIMIT 1`);
+    const workFiles = db.prepare(`SELECT file_path FROM local_files
+      WHERE local_work_id=? AND file_path IS NOT NULL AND file_path<>'' ORDER BY id`);
+    const roots = libraryOpenRoots();
+    const statOf = file => fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
+    const stageFile = file => {
+      if (hasOtherOwner.get(coreWorkId, file)) return;
+      const stat = statOf(file);
+      if (!stat) return missingPaths.push(relativeFromRoot(file));
+      if (!stat.isFile()) throw Object.assign(new Error("作品文件记录不是普通文件"), { statusCode: 400 });
+      stage(file, stat);
+      deletedPaths.push(relativeFromRoot(file));
+    };
 
-    for (const fileRow of fileRows) {
-      const filePath = ensureLibraryDirectoryPath(fileRow.file_path, "作品文件");
-      if (!pathWithinRoot(filePath, dirPath)) {
-        const error = new Error("作品文件不在作品文件夹内");
-        error.statusCode = 400;
-        throw error;
+    rowsToClear.push(...rows);
+    for (const row of rows) {
+      const target = ensureLibraryDirectoryPath(row.local_path, "作品文件夹");
+      if (roots.some(root => path.relative(root, target) === "" || pathWithinRoot(root, target))) {
+        throw Object.assign(new Error("拒绝删除资料库根目录"), { statusCode: 400 });
       }
-      if (sharedFile.get(coreWorkId, fileRow.file_path)) continue;
-
-      const stat = safeStat(filePath);
+      const stat = statOf(target);
+      const normalized = target.replaceAll("\\", "/");
+      const owners = atPath.all(normalized, normalized);
+      const shared = owners.some(owner => owner.work_id !== coreWorkId);
       if (!stat) {
-        missingPaths.push(relativeFromRoot(filePath));
-        continue;
-      }
-      if (!stat.isFile()) {
-        const error = new Error("作品文件记录不是普通文件");
-        error.statusCode = 400;
-        throw error;
-      }
-      try {
-        fs.unlinkSync(filePath);
-        deletedPaths.push(relativeFromRoot(filePath));
-        emptyRemovedPaths.push(...removeEmptyLibraryParents(filePath));
-      } catch (error) {
-        const wrapped = new Error(`删除作品文件失败：${error.message}`);
-        wrapped.statusCode = 500;
-        throw wrapped;
-      }
+        missingPaths.push(relativeFromRoot(target));
+        rowsToClear.push(...owners);
+      } else if (stat.isDirectory() && shared) {
+        for (const { file_path } of workFiles.all(row.id)) {
+          const file = ensureLibraryDirectoryPath(file_path, "作品文件");
+          if (!pathWithinRoot(file, target)) {
+            throw Object.assign(new Error("作品文件不在作品文件夹内"), { statusCode: 400 });
+          }
+          stageFile(file);
+        }
+      } else if (stat.isDirectory()) {
+        stage(target, stat);
+        deletedPaths.push(relativeFromRoot(target));
+      } else if (!shared) stageFile(target);
     }
-
-    return { deletedPaths, missingPaths, emptyRemovedPaths };
+    if (rowsToClear.length > rows.length) assertLocalPathsNotReserved(db, rowsToClear.slice(rows.length));
   }
-
   function deleteWorkLocalFiles(workId, options = {}) {
     const work = resolveLibraryWorkByPublicId(workId);
     if (!work || work.missingLocal) {
@@ -405,99 +311,12 @@ export function createWorkLocalMutationService({
     }
 
     const db = getCoreDb();
-    const rows = db
-      .prepare(
-        `
-        SELECT id, work_id, local_path
-        FROM local_works
-        WHERE work_id = ?
-          AND local_path IS NOT NULL
-          AND local_path <> ''
-        ORDER BY id
-        `
-      )
-      .all(coreWorkId);
-    if (!rows.length) {
-      const error = new Error("这个作品没有本地文件夹");
-      error.statusCode = 404;
-      throw error;
-    }
-
     const deletedPaths = [];
     const missingPaths = [];
-    const emptyRemovedPaths = [];
-    const localWorkRowsToClear = [...rows];
-    const localWorkPathIndex = options.localWorkPathIndex || null;
-    const quarantinedDirectories = [];
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      assertLocalPathsNotReserved(db, rows);
-      for (const row of rows) {
-        const dirPath = ensureLibraryDirectoryPath(row.local_path, "作品文件夹");
-        const isRoot = libraryOpenRoots().some((rootPath) => path.resolve(dirPath).toLowerCase() === path.resolve(rootPath).toLowerCase());
-        if (isRoot) {
-          const error = new Error("拒绝删除资料库根目录");
-          error.statusCode = 400;
-          throw error;
-        }
-
-        const stat = safeStat(dirPath);
-        const pathRows = localWorkPathIndex?.get(normalizedLocalPath(row.local_path))
-          || localWorkRowsForPath(db, row.local_path)
-          || [row];
-        const sharedByOtherWork = pathRows.some((item) => Number(item.work_id) !== coreWorkId);
-        if (stat?.isDirectory()) {
-          if (sharedByOtherWork) {
-            const result = deleteSharedDirectoryWorkFiles(db, coreWorkId, row.id, dirPath);
-            deletedPaths.push(...result.deletedPaths);
-            missingPaths.push(...result.missingPaths);
-            emptyRemovedPaths.push(...result.emptyRemovedPaths);
-          } else {
-            try {
-              const quarantinePath = quarantineDirectory(dirPath);
-              quarantinedDirectories.push({ dirPath, quarantinePath });
-              deletedPaths.push(relativeFromRoot(dirPath));
-            } catch (error) {
-              const wrapped = new Error(`删除作品文件夹失败：${error.message}`);
-              wrapped.statusCode = 500;
-              throw wrapped;
-            }
-          }
-        } else if (stat?.isFile()) {
-          if (!sharedByOtherWork) {
-            try {
-              fs.unlinkSync(dirPath);
-              deletedPaths.push(relativeFromRoot(dirPath));
-              emptyRemovedPaths.push(...removeEmptyLibraryParents(dirPath));
-            } catch (error) {
-              const wrapped = new Error(`删除作品文件失败：${error.message}`);
-              wrapped.statusCode = 500;
-              throw wrapped;
-            }
-          }
-        } else {
-          missingPaths.push(relativeFromRoot(dirPath));
-          localWorkRowsToClear.push(...pathRows);
-        }
-      }
-
-      clearLocalDbRows(db, localWorkRowsToClear, { inTransaction: true });
-      db.exec("COMMIT");
-    } catch (error) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {}
-      for (const { dirPath, quarantinePath } of quarantinedDirectories.reverse()) {
-        try {
-          if (!fs.existsSync(dirPath) && fs.existsSync(quarantinePath)) fs.renameSync(quarantinePath, dirPath);
-        } catch (restoreError) {
-          console.warn(`[FanHao] 恢复已隔离作品目录失败：${restoreError.message}`);
-        }
-      }
-      throw error;
-    }
-    for (const { quarantinePath } of quarantinedDirectories) removeQuarantinedDirectory(quarantinePath);
-    removeLocalWorkRowsFromPathIndex(localWorkPathIndex, localWorkRowsToClear);
+    const localWorkRowsToClear = [];
+    const emptyRemovedPaths = deleteJournal.execute(db, coreWorkId,
+      stage => planLocalDelete(db, coreWorkId, stage, localWorkRowsToClear, deletedPaths, missingPaths),
+      () => clearLocalDbRows(db, localWorkRowsToClear));
     invalidateWorkCodeIndex();
     resetWorkSearch();
     invalidateTableStamp("local_works", "local_files", "work_info");
@@ -570,13 +389,12 @@ export function createWorkLocalMutationService({
     const deleted = [];
     const failed = [];
     const emptyRemovedPaths = [];
-    const localWorkPathIndex = createLocalWorkPathIndex(getCoreDb());
     const clearedWorkIds = new Set();
     for (const workId of workIds) {
       if (clearedWorkIds.has(String(workId))) continue;
       const work = getWorkById(workId);
       try {
-        const result = deleteWorkLocalFiles(workId, { refresh: false, localWorkPathIndex });
+        const result = deleteWorkLocalFiles(workId, { refresh: false });
         for (const clearedWorkId of result.clearedWorkIds || []) clearedWorkIds.add(String(clearedWorkId));
         deleted.push({
           workId: String(workId),
@@ -608,6 +426,7 @@ export function createWorkLocalMutationService({
   }
 
   return {
+    recoverLocalDeletes,
     deletePersonLocalFiles,
     deleteWorkLocalFiles,
     setWorkLocalMarker

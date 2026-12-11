@@ -795,7 +795,6 @@ const workLocalMutationService = createWorkLocalMutationService({
   resolveLibraryPersonByPublicId,
   resolveLibraryWorkByPublicId,
   safeStat,
-  sourcePathToAbsolute: (...args) => sourcePathToAbsolute(...args),
   resetWorkSearch: workSearchIndexService.invalidate,
   uniqueTextArray,
   workHasLocalMarker
@@ -2548,6 +2547,7 @@ appConfigService.load();
 await imageReaderCacheService.start({ backgroundInventory: true });
 actorProfileOutboxService.start();
 actorProfilePublicationLifecycleService.start();
+workLocalMutationService.recoverLocalDeletes();
 localLibraryIndexService.initializeLibrary();
 await videoProbeService.start();
 await mediaBlobStore.start();
