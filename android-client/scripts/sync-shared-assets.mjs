@@ -6,11 +6,15 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const projectDir = path.resolve(scriptDir, "..");
 const legacyGamesDir = path.join(projectDir, "www", "games");
 
-// The account form is shared by Web and Android; do not hand-edit its app copy.
-const accountTarget = path.join(projectDir, "www", "platform", "accounts");
-fs.mkdirSync(accountTarget, { recursive: true });
-for (const file of ["account-ui.js", "account.css"]) {
-  fs.copyFileSync(path.join(projectDir, "..", "public", "platform", "accounts", file), path.join(accountTarget, file));
+// These modules have no platform imports. Edit the Web sources and synchronize
+// their packaged copies before calculating the Android asset version.
+for (const file of [
+  "platform/accounts/account-ui.js", "platform/accounts/account.css",
+  "modules/music/progress-session.js", "modules/music/music-progress-writer.js"
+]) {
+  const target = path.join(projectDir, "www", file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.copyFileSync(path.join(projectDir, "..", "public", file), target);
 }
 
 // Older builds generated this folder before Capacitor copied the WebView assets.
@@ -22,4 +26,4 @@ if (legacyGames) {
   fs.rmSync(legacyGamesDir, { recursive: true });
 }
 
-console.log("shared-assets: account form synchronized");
+console.log("shared-assets: account form and music progress synchronized");

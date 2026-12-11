@@ -34,10 +34,13 @@ export function musicProgressBody(record, played) {
   return body;
 }
 
-export function createMusicResumePositions() {
+// Android also scopes positions by server. Both clients share the lifetime
+// of pending reads, confirmation, rejection and session expiry.
+export function createMusicResumePositions({
+  readKey = (trackId, account) => JSON.stringify([trackId, account.owner, account.revision]),
+  recordKey = record => JSON.stringify([record.trackId, record.webAccountOwner, record.webAccountRevision])
+} = {}) {
   const positions = new Map();
-  const keyFor = (trackId, owner, revision) => JSON.stringify([trackId, owner, revision]);
-  const recordKey = record => keyFor(record.trackId, record.webAccountOwner, record.webAccountRevision);
   return {
     remember(record) {
       const key = recordKey(record);
@@ -48,12 +51,12 @@ export function createMusicResumePositions() {
       positions.set(key, entry);
       if (positions.size > 64) positions.delete(positions.keys().next().value);
     },
-    atRead(trackId, account) {
-      const key = keyFor(trackId, account.owner, account.revision);
+    atRead(...scope) {
+      const key = readKey(...scope);
       return { key, entry: positions.get(key) };
     },
-    positionFor(read, trackId, account) {
-      const key = keyFor(trackId, account.owner, account.revision);
+    positionFor(read, ...scope) {
+      const key = readKey(...scope);
       const entry = positions.get(key) || (key === read.key ? read.entry : null);
       return entry && !entry.rejected ? entry.record.positionMs : null;
     },

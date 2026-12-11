@@ -34,6 +34,54 @@ export function musicProgressBody(record, played) {
   return body;
 }
 
+// Android also scopes positions by server. Both clients share the lifetime
+// of pending reads, confirmation, rejection and session expiry.
+export function createMusicResumePositions({
+  readKey = (trackId, account) => JSON.stringify([trackId, account.owner, account.revision]),
+  recordKey = record => JSON.stringify([record.trackId, record.webAccountOwner, record.webAccountRevision])
+} = {}) {
+  const positions = new Map();
+  return {
+    remember(record) {
+      const key = recordKey(record);
+      const entry = positions.get(key) || {};
+      entry.record = record;
+      entry.rejected = false;
+      positions.delete(key);
+      positions.set(key, entry);
+      if (positions.size > 64) positions.delete(positions.keys().next().value);
+    },
+    atRead(...scope) {
+      const key = readKey(...scope);
+      return { key, entry: positions.get(key) };
+    },
+    positionFor(read, ...scope) {
+      const key = readKey(...scope);
+      const entry = positions.get(key) || (key === read.key ? read.entry : null);
+      return entry && !entry.rejected ? entry.record.positionMs : null;
+    },
+    confirm(record, receipt) {
+      if (receipt?.ok !== true || receipt.track?.id !== record.trackId) return;
+      const key = recordKey(record);
+      const entry = positions.get(key);
+      const pending = entry?.record;
+      if (!pending || pending.progressSessionId !== record.progressSessionId || pending.progressSequence !== record.progressSequence
+        || pending.positionMs !== record.positionMs) return;
+      // A GET started before a confirming write may still be returning the old
+      // snapshot. It can reuse an accepted sample, but never a rejected one.
+      entry.rejected = receipt.progressApplied === false && receipt.track.positionMs !== record.positionMs;
+      positions.delete(key);
+    },
+    expire(record) {
+      const key = recordKey(record);
+      const entry = positions.get(key);
+      if (!entry || entry.record.progressSessionId !== record.progressSessionId) return;
+      entry.rejected = true;
+      positions.delete(key);
+    }
+  };
+}
+
 function uuid() {
   const random = globalThis.crypto;
   if (random?.randomUUID) return random.randomUUID();
