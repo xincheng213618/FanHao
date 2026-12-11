@@ -207,7 +207,6 @@ export function createShortVideoStore(options = {}) {
   const ffmpegPath = options.ffmpegPath || "ffmpeg";
   const coverCacheDir = options.coverCacheDir || path.join(path.dirname(dbPath || "."), "short-video-covers");
   const coverDbPath = options.coverDbPath || defaultShortVideoCoverDbPath(dbPath);
-  const pathWriteTestHooks = options.pathWriteTestHooks || {};
   const coverBlobDatabase = createShortVideoCoverDatabase({ dbPath: coverDbPath });
   const coverStorage = createShortVideoCoverStorageService({
     coverDatabase: coverBlobDatabase,
@@ -233,8 +232,7 @@ export function createShortVideoStore(options = {}) {
     database: databaseOrOpen,
     publicVideo,
     resolveVideo: videoCatalogRowByAnyId,
-    runBusyRetry: runSqliteBusyRetry,
-    testHooks: options.collectionTestHooks
+    runBusyRetry: runSqliteBusyRetry
   });
   const deleteJobs = readOnly ? null : createShortVideoDeleteJobService({
     database: databaseOrOpen,
@@ -242,23 +240,14 @@ export function createShortVideoStore(options = {}) {
     coverCacheDir,
     deferCleanup: Boolean(options.deferDeleteCleanup),
     deleteRows: deleteShortVideoRows,
-    deleteStoredCovers: options.deleteJobDeleteStoredCovers
-      || ((videoIds, receipt) => coverBlobDatabase.removeMany(videoIds, receipt)),
+    deleteStoredCovers: (videoIds, receipt) => coverBlobDatabase.removeMany(videoIds, receipt),
     displayPath: shortVideoRelativePath,
-    fsOps: options.deleteJobFsOps,
-    hooks: options.deleteJobTestHooks,
-    leaseDurationMs: options.deleteJobLeaseDurationMs,
-    now: options.deleteJobNow,
-    ownerId: options.deleteJobOwnerId,
     removeEmptyParents: removeEmptyShortVideoParents,
     resolveGroupRows: (database, groupDir) => database.prepare(`
       SELECT *
       FROM short_videos
       WHERE COALESCE(NULLIF(source_path, ''), '') <> ''
-    `).all().filter((item) => shortVideoManagedParentDir(item.source_path || "") === groupDir),
-    keyedTerminalRetentionMs: options.deleteJobKeyedRetentionMs,
-    terminalJobLimit: options.deleteJobTerminalLimit,
-    warn: options.deleteJobWarn || console.warn
+    `).all().filter((item) => shortVideoManagedParentDir(item.source_path || "") === groupDir)
   });
   const authorCleanup = createShortVideoAuthorCleanupService({ database: databaseOrOpen, deleteVideos: (...args) => deleteVideos(...args) });
   const authorDelete = createShortVideoAuthorDeleteService({
@@ -3025,7 +3014,6 @@ function summary() {
     const resolveExistingCanonical = canonicalShortVideoBySourcePathStatement(database);
     const writeBatch = (items) => {
       if (!items.length) return;
-      pathWriteTestHooks.beforeWriterLock?.({ kind: "scan", count: items.length });
       database.exec("BEGIN IMMEDIATE");
       try {
         for (const item of items) {
@@ -3107,14 +3095,12 @@ function summary() {
         journalTransaction = true;
         const batch = readDownloadManagerChangeBatch(sourceDb, targetDb, sourceDbPath, options);
         if (batch) {
-          options.syncTestHooks?.afterSnapshot?.(batch);
           if (!batch.advanced) return emptyDownloadManagerChangeResult(batch);
           let result;
           try {
             installDownloadManagerBatchScope(sourceDb, targetDb, batch);
             result = importDownloadManagerSource({ sourceDb, sourceDbPath, targetDb, now,
               options: { ...options, skipSummary: true, changeBatch: batch } });
-            options.syncTestHooks?.beforeCheckpoint?.(batch);
             commitDownloadManagerChangeCursor(targetDb, batch);
             targetDb.exec("COMMIT");
             journalTransaction = false;
@@ -3442,7 +3428,6 @@ function summary() {
       else imported += 1;
     };
 
-    pathWriteTestHooks.beforeWriterLock?.({ kind: "download-manager-import", count: sourceRows.length });
     targetDb.exec(scope ? "SAVEPOINT manager_import_rows" : "BEGIN IMMEDIATE");
     try {
       targetDb.prepare(`

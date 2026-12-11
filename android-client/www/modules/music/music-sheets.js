@@ -18,7 +18,7 @@ import {
   writeShufflePreference,
   writeVersionPreferencesPreference,
   writeVersionStrategyPreference
-} from "./music-state.js?v=assets-7b1ec4efd8a5";
+} from "./music-state.js?v=assets-c4f42b9a8348";
 
 export function createMusicSheets(deps) {
   const {

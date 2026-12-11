@@ -16,8 +16,7 @@ export function createShortVideoCollectionsRepository({
   database,
   publicVideo,
   resolveVideo,
-  runBusyRetry = (work) => work(),
-  testHooks = {}
+  runBusyRetry = (work) => work()
 }) {
   let lastCollectionRead;
 
@@ -61,7 +60,7 @@ export function createShortVideoCollectionsRepository({
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(id, LOCAL_SHORT_VIDEO_USER_ID, name, normalizedName, sortOrder, now, now);
       return { collection: collectionById(db, id) };
-    }, testHooks));
+    }));
   }
 
   function renameCollection(collectionId, input = {}) {
@@ -77,7 +76,7 @@ export function createShortVideoCollectionsRepository({
         WHERE id = ? AND local_user_id = ?
       `).run(name, normalizedName, now, id, LOCAL_SHORT_VIDEO_USER_ID);
       return { collection: collectionById(db, id) };
-    }, testHooks));
+    }));
   }
 
   function deleteCollection(collectionId) {
@@ -92,7 +91,7 @@ export function createShortVideoCollectionsRepository({
       db.prepare("DELETE FROM short_video_collections WHERE id = ? AND local_user_id = ?")
         .run(id, LOCAL_SHORT_VIDEO_USER_ID);
       return { ok: true, id, name: collection.name, removedItems };
-    }, testHooks));
+    }));
   }
 
   function listCollectionVideos(collectionId, urlOrOptions = {}) {
@@ -110,7 +109,6 @@ export function createShortVideoCollectionsRepository({
       : clampInteger(params.get("offset"), 0, 0, COLLECTION_OFFSET_FALLBACK_MAX);
     return withCollectionRead(id, (db, collection) => {
       const total = Number(collection.item_count || 0);
-      testHooks.afterCollectionPageCount?.({ collectionId: id, cursor, total });
       const cursorSql = cursor
         ? "AND (item.added_at, item.video_id) < (?, ?)"
         : "";
@@ -210,7 +208,7 @@ export function createShortVideoCollectionsRepository({
         `).run(now, id, LOCAL_SHORT_VIDEO_USER_ID);
       }
       return { added, collectionId: id, videoId: video.id, addedAt };
-    }, testHooks));
+    }));
   }
 
   function removeCollectionVideo(collectionId, videoId) {
@@ -232,7 +230,7 @@ export function createShortVideoCollectionsRepository({
         `).run(new Date().toISOString(), id, LOCAL_SHORT_VIDEO_USER_ID);
       }
       return { removed, collectionId: id, videoId: video.id };
-    }, testHooks));
+    }));
   }
 
   function withDatabaseAccess(work) {
@@ -259,7 +257,7 @@ export function createShortVideoCollectionsRepository({
           : requireCollection(db, id);
         if (revision !== null) nextCollectionRead = { db, id, revision, collection };
         return work(db, collection);
-      }, testHooks);
+      });
       lastCollectionRead = nextCollectionRead;
       return result;
     });
@@ -427,13 +425,10 @@ function publicCollection(row = {}) {
   };
 }
 
-function readTransaction(db, work, testHooks = {}) {
-  beginTransaction(db, "BEGIN", testHooks);
+function readTransaction(db, work) {
+  beginTransaction(db, "BEGIN");
   try {
-    testHooks.afterCollectionTransactionBegin?.({ db, statement: "BEGIN" });
     const result = work();
-    testHooks.afterCollectionTransactionWork?.({ db, statement: "BEGIN" });
-    testHooks.beforeCollectionTransactionStatement?.({ db, statement: "COMMIT" });
     db.exec("COMMIT");
     return result;
   } catch (error) {
@@ -442,13 +437,10 @@ function readTransaction(db, work, testHooks = {}) {
   }
 }
 
-function writeTransaction(db, work, testHooks = {}) {
-  beginTransaction(db, "BEGIN IMMEDIATE", testHooks);
+function writeTransaction(db, work) {
+  beginTransaction(db, "BEGIN IMMEDIATE");
   try {
-    testHooks.afterCollectionTransactionBegin?.({ db, statement: "BEGIN IMMEDIATE" });
     const result = work();
-    testHooks.afterCollectionTransactionWork?.({ db, statement: "BEGIN IMMEDIATE" });
-    testHooks.beforeCollectionTransactionStatement?.({ db, statement: "COMMIT" });
     db.exec("COMMIT");
     return result;
   } catch (error) {
@@ -457,9 +449,8 @@ function writeTransaction(db, work, testHooks = {}) {
   }
 }
 
-function beginTransaction(db, statement, testHooks = {}) {
+function beginTransaction(db, statement) {
   try {
-    testHooks.beforeCollectionTransactionStatement?.({ db, statement });
     db.exec(statement);
   } catch (error) {
     if (db.isTransaction) rollback(db);

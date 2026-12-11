@@ -980,7 +980,7 @@ export function createCollectionPage(deps) {
       if (state.library && data.user) state.library.user = data.user;
       const destination = data.deletedFolderId ? data.destinationFolder || data.defaultFolder : data.folder;
       if (sourceFolderId && destination) {
-        const works = new Set([...(state.works || []), ...(state.library?.works || []), state.currentWork]);
+        const works = new Set([...(state.works || []), ...(state.library?.works || [])]);
         for (const work of works) {
           if (work?.favorite && work.favoriteFolderId === sourceFolderId) {
             work.favoriteFolderId = destination.id;

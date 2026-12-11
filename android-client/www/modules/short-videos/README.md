@@ -1,6 +1,6 @@
 # Android 短视频模块
 
-`short-video-views.js` 是兼容入口，实际组合发生在 `index.js`。外部仍只通过 `createShortVideoViews()` 使用本模块。
+`android-module.js` 注册列表与搜索路由，`index.js` 的 `createShortVideoViews()` 负责组合模块内部的页面和控制器。
 
 - `api.js`：服务端请求适配。
 - `shared.js`：常量、参数规范化和纯格式化函数。

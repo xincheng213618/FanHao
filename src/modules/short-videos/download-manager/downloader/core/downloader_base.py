@@ -1164,15 +1164,6 @@ class BaseDownloader(ABC):
         return short_edge, long_edge * short_edge
 
     @staticmethod
-    def _pick_highest_quality_play_addr(video: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Shortcut for highest-quality selection (backward-compatible).
-
-        Kept for older callers; new code should use
-        :meth:`_pick_play_addr_by_quality` with an explicit quality string.
-        """
-        return BaseDownloader._pick_play_addr_by_quality(video, "highest")
-
-    @staticmethod
     def _pick_play_addr_by_quality(
         video: Dict[str, Any], quality: str = "highest"
     ) -> Optional[Dict[str, Any]]:
@@ -1258,13 +1249,6 @@ class BaseDownloader(ABC):
             video.get("vid")
             or (isinstance(video.get("download_addr"), dict) and video["download_addr"].get("uri"))
         )
-
-    def _collect_image_urls(self, aweme_data: Dict[str, Any]) -> List[str]:
-        return [
-            candidates[0]
-            for candidates in self._collect_image_url_candidates(aweme_data)
-            if candidates
-        ]
 
     def _collect_image_url_candidates(self, aweme_data: Dict[str, Any]) -> List[List[str]]:
         image_urls = []

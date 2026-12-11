@@ -20,10 +20,10 @@ const recoveryUrl = "https://manga-recovery.invalid/comic/synthetic-recovery";
 const recoveryProfiles = ["immediate-failure", "delayed-failure", "retry-complete"];
 const service = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 const serviceExit = new Promise(resolve => service.once("exit", resolve));
-const faults = [], profiles = [], frozenRuns = [], network = new WeakMap();
+const faults = [], profiles = [], frozenRuns = [], frozenFixtureUrls = new Map(), network = new WeakMap();
 const viewports = [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 568, height: 320 }];
 const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-let browser, origin, mangaLayoutFixtureUrl, checks = 0;
+let browser, origin, checks = 0;
 async function run(name, task) {
   if (caseFilter && !name.includes(caseFilter)) return;
   if (recoveryOnly !== name.startsWith("recovery:")) return;
@@ -566,7 +566,7 @@ try {
   await browser?.close(); service.kill("SIGTERM"); await Promise.race([serviceExit, new Promise(resolve => setTimeout(resolve, 3000))]);
 }
 
-async function launch(viewport, scenario = "manga-layout", profile = "", { reuseFrozen = false, ...options } = {}) {
+async function launch(viewport, scenario = "manga-layout", profile = "", { reuseFrozen = scenario !== "manga-recovery", ...options } = {}) {
   const page = await browser.newPage({ viewport, ...options }); network.set(page, []);
   page.on("pageerror", error => faults.push(error.message));
   page.on("request", request => network.get(page).push({ method: request.method(), url: request.url() }));
@@ -629,15 +629,28 @@ async function launch(viewport, scenario = "manga-layout", profile = "", { reuse
   });
   const launcherLabel = scenario === "manga-recovery" ? { "immediate-failure": "漫画采集失败恢复（立即失败）", "delayed-failure": "漫画采集失败恢复（延迟失败）", "retry-complete": "漫画采集失败恢复（失败后重试完成）" }[profile]
     : scenario === "manga-panels" ? "漫画添加与下载记录面板（长任务信息）" : "漫画详情与阅读布局（长简介与章节）";
-  if (reuseFrozen && mangaLayoutFixtureUrl) {
-    await page.goto(mangaLayoutFixtureUrl);
+  // Each new page has its own browser context. Only the read-only server
+  // snapshot can be shared, so recovery scenarios still get distinct runs.
+  const frozenUrl = reuseFrozen && frozenFixtureUrls.get(scenario);
+  if (frozenUrl) {
+    await page.goto(frozenUrl, { waitUntil: "domcontentloaded" });
     await page.locator(".channel-card.manga").first().waitFor(); await frames(page); return page;
   }
-  await page.goto(origin); await page.getByRole("button", { name: launcherLabel, exact: true }).click();
-  await page.waitForURL(url => url.pathname.startsWith("/run/"));
+  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  const [launchResponse] = await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === origin && url.pathname === "/fixture/new-run" && response.request().method() === "POST";
+    }),
+    page.getByRole("button", { name: launcherLabel, exact: true }).click()
+  ]);
+  if (!launchResponse.ok()) {
+    assert.fail(`Fixture launcher failed (${launchResponse.status()}): ${await launchResponse.text()}`);
+  }
+  await page.waitForURL(url => url.pathname.startsWith("/run/"), { waitUntil: "domcontentloaded" });
   const runId = new URL(page.url()).pathname.split("/")[2];
   const frozen = (await (await page.request.get(`${origin}/fixture/requests?run=${runId}`)).json()).runs[0];
-  if (scenario === "manga-layout" && !mangaLayoutFixtureUrl) mangaLayoutFixtureUrl = new URL(frozen.url, origin).href;
+  if (reuseFrozen) frozenFixtureUrls.set(scenario, new URL(frozen.url, origin).href);
   frozenRuns.push({ runId, scenario: frozen.scenario, ...(frozen.profile ? { profile: frozen.profile } : {}), files: frozen.files.filter(file => ["app.js", "modules/photos/styles.css", "platform/content-index/channel-views.js"].includes(file.name)).map(file => ({ name: file.name, sha256: file.servedSha256 })) });
   await page.locator(".channel-card.manga").first().waitFor(); await frames(page); return page;
 }

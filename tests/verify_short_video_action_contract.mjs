@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { syncDownloadManagerSourceMemberships } from "../src/modules/short-videos/server/download-manager-metadata-sync.js";
 import { createShortVideosRuntime } from "../src/modules/short-videos/server/runtime.js";
 import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
+import { fixtureListWorker } from "./fixtures/short-video-list-worker.mjs";
 
 const LEGACY_SCHEMA_VERSION = "20260812-short-video-collections-11";
 const ACTIONS_12_SCHEMA_VERSION = "20260812-native-user-actions-12";
@@ -31,6 +32,9 @@ let listCacheReadGate = null;
 let listCacheWriteGate = null;
 let listCacheRenameFailure = null;
 const touchedListCachePaths = [];
+const { open: openFile, rename: renameFile } = fs.promises;
+fs.promises.open = openListCacheFixtureFile;
+fs.promises.rename = renameListCacheFixtureFile;
 
 try {
   createLegacyFixture();
@@ -68,9 +72,14 @@ try {
 
   console.log("short-video-action-contract: ok (legacy migration, read parity, idempotent stats, downloader ownership)");
 } finally {
-  await runtime?.stop();
-  runtime?.store?.close();
-  fs.rmSync(fixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  try {
+    await runtime?.stop();
+    runtime?.store?.close();
+    fs.rmSync(fixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } finally {
+    fs.promises.open = openFile;
+    fs.promises.rename = renameFile;
+  }
 }
 
 function createLegacyFixture() {
@@ -372,12 +381,7 @@ function createFixtureRuntime(options = {}) {
         }
       }
     },
-    listQuery(url, options, fallback) {
-      return typeof listQueryHook === "function"
-        ? listQueryHook(url, options, fallback)
-        : fallback();
-    },
-    runtimeTestHooks: { listCacheFileOps: { open: openListCacheFixtureFile, rename: renameListCacheFixtureFile } },
+    catalogWorkerOptions: { workerFactory: fixtureListWorker((url, worker) => listQueryHook?.(url, worker)) },
     ...options
   });
 }
@@ -416,14 +420,13 @@ async function verifyListCacheAuthorityContract() {
   const firstQueryReleasePromise = new Promise((resolve) => { firstQueryRelease = resolve; });
   let raceQueries = 0;
   const oldSnapshot = seeded.data;
-  listQueryHook = async (_url, _options, fallback) => {
+  listQueryHook = async () => {
     raceQueries += 1;
     if (raceQueries === 1) {
       firstQueryStartedResolve();
       await firstQueryReleasePromise;
       return oldSnapshot;
     }
-    return fallback();
   };
   const racingGet = request("GET", `${requestPath}&refresh=1`);
   await firstQueryStarted;
@@ -486,16 +489,16 @@ async function verifyBackgroundListRefreshLifecycle() {
     const releaseOld = Promise.withResolvers(), releaseNew = Promise.withResolvers();
     const snapshot = cacheMarker => ({ source: "all", sort: "published", videos: [], cacheMarker });
     let reads = 0;
-    listQueryHook = async (url, options, fallback) => {
-      if (url.searchParams.get("q") !== query) return fallback();
+    listQueryHook = async (url, worker) => {
+      if (url.searchParams.get("q") !== query) return;
       if (url.searchParams.get("refresh") === "1") return snapshot("seed");
       if (++reads === 1) {
-        oldStarted.resolve(options.signal);
+        oldStarted.resolve(worker);
         await releaseOld.promise; // Simulate a provider that ignores cancellation.
         return snapshot("retired");
       }
       if (reads === 2) {
-        newStarted.resolve(options.signal);
+        newStarted.resolve(worker);
         await releaseNew.promise;
         return snapshot("current");
       }
@@ -514,21 +517,21 @@ async function verifyBackgroundListRefreshLifecycle() {
 
       assert.equal(await runtime.start(), true);
       assert.equal((await request("GET", requestPath)).data?.cacheState, "stale-refreshing");
-      const oldSignal = await waitForStart(oldStarted.promise);
+      const oldWorker = await waitForStart(oldStarted.promise);
       await runtime.stop();
 
-      let newSignal;
+      let currentWorker;
       if (restart) {
         assert.equal(await runtime.start(), true);
         assert.equal((await request("GET", requestPath)).data?.cacheState, "stale-refreshing");
-        newSignal = await waitForStart(newStarted.promise);
+        currentWorker = await waitForStart(newStarted.promise);
       }
       releaseOld.resolve();
       await nextTurn();
       assert.equal(cached().cacheMarker, "seed", "an old background query must not publish after stopping, even after a restart");
-      assert.equal(oldSignal?.aborted, true, "an active stale query receives cancellation when the runtime stops");
+      assert.equal(oldWorker.threadId, -1, "stop must retire the worker serving the old background query");
       if (restart) {
-        assert.equal(newSignal?.aborted, false);
+        assert.notEqual(currentWorker.threadId, -1, "the replacement query must have its own running worker");
         assert.equal((await request("GET", requestPath)).data?.cacheState, "stale-refreshing");
         await new Promise(resolve => setTimeout(resolve, 45));
         assert.equal(reads, 2, "retired finally must not remove the new same-key refresh owner");
@@ -571,7 +574,7 @@ async function waitForListCache(promise, label) {
 }
 
 async function openListCacheFixtureFile(filePath, ...options) {
-  const handle = await fs.promises.open(filePath, ...options);
+  const handle = await openFile(filePath, ...options);
   const target = path.resolve(filePath);
   const readGate = listCacheReadGate;
   if (readGate?.filePath === target && ++readGate.opens === 1) {
@@ -605,7 +608,7 @@ async function renameListCacheFixtureFile(from, to) {
     listCacheRenameFailure.stagePath = from;
     throw Object.assign(new Error("fixture cache rename failed"), { code: "EIO" });
   }
-  await fs.promises.rename(from, to);
+  await renameFile(from, to);
 }
 
 async function verifyAsyncListCacheIo() {
@@ -624,9 +627,9 @@ async function verifyAsyncListCacheIo() {
     assert.equal(JSON.parse(fs.readFileSync(cachePath, "utf8")).cacheMarker, response.data.cacheMarker);
     return cachePath;
   }
-  listQueryHook = async (url, options, fallback) => {
+  listQueryHook = async url => {
     const marker = markers.get(url.searchParams.get("q"));
-    if (!marker) return fallback();
+    if (!marker) return;
     queries++;
     if (url.searchParams.get("refresh") === "1") forcedQuery?.resolve();
     return { source: url.searchParams.get("source"), sort: url.searchParams.get("sort"), videos: [], cacheMarker: marker };
@@ -746,11 +749,11 @@ async function verifyListCacheRuntimeEpoch() {
     return createFixtureRuntime({
       dbPath: path.join(root, "catalog.sqlite"),
       sharedCache: { rootDir: path.join(root, "cache"), scheduleCleanup() {}, touch(filePath) { publishedPath = filePath; } },
-      async listQuery() {
+      catalogWorkerOptions: { workerFactory: fixtureListWorker(() => {
         queries++;
         if (offline) throw new Error("fixture authority unavailable");
         return { source: "all", sort: "published", videos: [], cacheMarker: marker };
-      }
+      }) }
     });
   }
   const first = owner();

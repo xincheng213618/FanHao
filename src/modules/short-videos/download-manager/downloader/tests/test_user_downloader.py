@@ -53,6 +53,7 @@ class _FakeProgressReporter:
 
 class _FakeAPIClient:
     def __init__(self):
+        self.user_info = {"uid": "uid-1", "nickname": "tester", "aweme_count": 3}
         self.user_post_calls: List[int] = []
         self.browser_calls = 0
         self.detail_calls: List[str] = []
@@ -60,6 +61,10 @@ class _FakeAPIClient:
         self.browser_call_kwargs: List[Dict[str, Any]] = []
         self.browser_post_items: Dict[str, Dict[str, Any]] = {}
         self.browser_post_stats: Dict[str, int] = {}
+
+    async def get_user_info(self, sec_uid: str):
+        assert sec_uid == "sec_uid_x"
+        return self.user_info
 
     async def get_user_post(self, _sec_uid: str, max_cursor: int = 0, _count: int = 20):
         self.user_post_calls.append(max_cursor)
@@ -140,12 +145,7 @@ def test_user_post_browser_fallback_recovers_missing_pages(tmp_path, monkeypatch
     monkeypatch.setattr(downloader, "_should_download", _always_true)
     monkeypatch.setattr(downloader, "_download_aweme_assets", _always_true)
 
-    result = asyncio.run(
-        downloader._download_user_post(
-            "sec_uid_x",
-            {"uid": "uid-1", "nickname": "tester", "aweme_count": 3},
-        )
-    )
+    result = asyncio.run(downloader.download({"sec_uid": "sec_uid_x"}))
 
     assert result.total == 3
     assert result.success == 3
@@ -165,12 +165,7 @@ def test_user_post_browser_fallback_can_be_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(downloader, "_should_download", _always_true)
     monkeypatch.setattr(downloader, "_download_aweme_assets", _always_true)
 
-    result = asyncio.run(
-        downloader._download_user_post(
-            "sec_uid_x",
-            {"uid": "uid-1", "nickname": "tester", "aweme_count": 3},
-        )
-    )
+    result = asyncio.run(downloader.download({"sec_uid": "sec_uid_x"}))
 
     assert result.total == 1
     assert result.success == 1
@@ -193,12 +188,7 @@ def test_user_post_browser_fallback_prefers_browser_aweme_items(tmp_path, monkey
     monkeypatch.setattr(downloader, "_should_download", _always_true)
     monkeypatch.setattr(downloader, "_download_aweme_assets", _always_true)
 
-    result = asyncio.run(
-        downloader._download_user_post(
-            "sec_uid_x",
-            {"uid": "uid-1", "nickname": "tester", "aweme_count": 3},
-        )
-    )
+    result = asyncio.run(downloader.download({"sec_uid": "sec_uid_x"}))
 
     assert result.total == 3
     assert result.success == 3
@@ -220,12 +210,8 @@ def test_user_post_browser_fallback_expected_count_uses_number_limit(tmp_path, m
     monkeypatch.setattr(downloader, "_should_download", _always_true)
     monkeypatch.setattr(downloader, "_download_aweme_assets", _always_true)
 
-    result = asyncio.run(
-        downloader._download_user_post(
-            "sec_uid_x",
-            {"uid": "uid-1", "nickname": "tester", "aweme_count": 999},
-        )
-    )
+    api_client.user_info["aweme_count"] = 999
+    result = asyncio.run(downloader.download({"sec_uid": "sec_uid_x"}))
 
     assert result.total == 2
     assert api_client.browser_calls == 1
@@ -274,12 +260,8 @@ def test_user_post_skips_pinned_before_number_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(downloader, "_should_download", _always_true)
     monkeypatch.setattr(downloader, "_download_aweme_assets", _download_aweme_assets)
 
-    result = asyncio.run(
-        downloader._download_user_post(
-            "sec_uid_x",
-            {"uid": "uid-1", "nickname": "tester", "aweme_count": 4},
-        )
-    )
+    api_client.user_info["aweme_count"] = 4
+    result = asyncio.run(downloader.download({"sec_uid": "sec_uid_x"}))
 
     assert result.total == 2
     assert result.success == 2
@@ -305,12 +287,7 @@ def test_user_post_reports_step_and_item_progress(tmp_path, monkeypatch):
     monkeypatch.setattr(downloader, "_should_download", _fake_should_download)
     monkeypatch.setattr(downloader, "_download_aweme_assets", _fake_download_aweme_assets)
 
-    result = asyncio.run(
-        downloader._download_user_post(
-            "sec_uid_x",
-            {"uid": "uid-1", "nickname": "tester", "aweme_count": 3},
-        )
-    )
+    result = asyncio.run(downloader.download({"sec_uid": "sec_uid_x"}))
 
     assert result.total == 3
     assert result.success == 1

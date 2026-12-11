@@ -89,7 +89,7 @@ export function ensureShortVideoColumns(db) {
   ensureShortVideoSounds(db);
 }
 
-export function ensureShortVideoCollectionSchema(db, testHooks = {}) {
+export function ensureShortVideoCollectionSchema(db) {
   const collectionColumns = new Set(db.prepare("PRAGMA table_info(short_video_collections)").all().map((row) => row.name));
   const foreignKeys = db.prepare("PRAGMA foreign_key_list(short_video_collection_items)").all();
   const cascadeTargets = new Set(foreignKeys
@@ -139,7 +139,6 @@ export function ensureShortVideoCollectionSchema(db, testHooks = {}) {
         FOREIGN KEY(video_id) REFERENCES short_videos(id) ON UPDATE CASCADE ON DELETE CASCADE
       );
     `);
-    testHooks.afterCreateNextTables?.({ db });
     const insertCollection = db.prepare(`
       INSERT INTO short_video_collections_next (
         id, local_user_id, name, normalized_name, sort_order, created_at, updated_at

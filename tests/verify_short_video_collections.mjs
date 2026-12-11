@@ -18,7 +18,6 @@ const createShortVideoStore = args.includes("--legacy-page-total")
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-short-video-collections-"));
 const dbPath = path.join(tempRoot, "short-videos.sqlite");
-let pageCountHook = null;
 const collectionSummarySelect = `
   SELECT
     collection.id,
@@ -37,12 +36,7 @@ const store = createShortVideoStore({
   dbPath,
   coverDbPath: path.join(tempRoot, "short-video-covers.sqlite"),
   roots: [],
-  skipStartupMaintenance: true,
-  collectionTestHooks: {
-    afterCollectionPageCount(context) {
-      pageCountHook?.(context);
-    }
-  }
+  skipStartupMaintenance: true
 });
 
 try {
@@ -411,19 +405,27 @@ function verifyCursorSnapshot(collection) {
       WHERE collection_id = ? AND video_id = ?
     `).run("2026-01-02T00:00:00.000Z", collection.id, "fixture-video-b");
     let insertedDuringSnapshot = false;
-    pageCountHook = () => {
-      if (insertedDuringSnapshot) return;
-      insertedDuringSnapshot = true;
-      writer.prepare(`
-        INSERT INTO short_video_collection_items (collection_id, video_id, added_at)
-        VALUES (?, ?, ?)
-      `).run(collection.id, "fixture-video-c", "2026-01-03T00:00:00.000Z");
+    const prepare = DatabaseSync.prototype.prepare;
+    DatabaseSync.prototype.prepare = function(sql) {
+      if (!insertedDuringSnapshot && this !== writer && this.isTransaction && sql.includes("ORDER BY item.added_at DESC")) {
+        insertedDuringSnapshot = true;
+        writer.prepare(`
+          INSERT INTO short_video_collection_items (collection_id, video_id, added_at)
+          VALUES (?, ?, ?)
+        `).run(collection.id, "fixture-video-c", "2026-01-03T00:00:00.000Z");
+      }
+      return prepare.call(this, sql);
     };
-    const firstPage = store.listCollectionVideos(
-      collection.id,
-      new URL("http://fixture/api/short-videos/collections/list/videos?limit=1")
-    );
-    pageCountHook = null;
+    let firstPage;
+    try {
+      firstPage = store.listCollectionVideos(
+        collection.id,
+        new URL("http://fixture/api/short-videos/collections/list/videos?limit=1")
+      );
+    } finally {
+      DatabaseSync.prototype.prepare = prepare;
+    }
+    assert.equal(insertedDuringSnapshot, true, "the writer must commit during the read transaction");
     assert.equal(firstPage.total, 2, "COUNT and rows must share the pre-insert read snapshot");
     assert.equal(firstPage.count, 1);
     assert.equal(firstPage.hasMore, true);
@@ -444,7 +446,6 @@ function verifyCursorSnapshot(collection) {
       new URL("http://fixture/api/short-videos/collections/list/videos?cursor=not-a-valid-cursor")
     ), statusError(400));
   } finally {
-    pageCountHook = null;
     writer.close();
   }
 }
@@ -766,30 +767,31 @@ async function verifyInjectedBusyPhases() {
     dbPath: phasePath,
     coverDbPath: path.join(tempRoot, "busy-phases-covers.sqlite"),
     roots: [],
-    skipStartupMaintenance: true,
-    collectionTestHooks: {
-      beforeCollectionTransactionStatement(context) {
-        phaseDatabase = context.db;
-        if (failurePhase === "begin" && context.statement.startsWith("BEGIN")) {
-          const error = new Error("SQLITE_BUSY while beginning fixture transaction");
-          error.code = "SQLITE_BUSY";
-          throw error;
-        }
-        if (failurePhase === "commit" && context.statement === "COMMIT") {
-          const error = new Error("database table is locked near short_video_collections fixture SQL");
-          error.errno = 5;
-          throw error;
-        }
-      },
-      afterCollectionTransactionWork(context) {
-        phaseDatabase = context.db;
-        if (failurePhase !== "middle") return;
-        const error = new Error("fixture SQL must never cross the HTTP boundary");
-        error.errcode = 5;
-        throw error;
+    skipStartupMaintenance: true
+  });
+  phaseStore.listCollections();
+  const { exec, prepare } = DatabaseSync.prototype;
+  const isPhaseDatabase = database => path.resolve(database.location() || "") === phasePath;
+  DatabaseSync.prototype.exec = function(sql) {
+    if (isPhaseDatabase(this)) {
+      if (failurePhase === "begin" && sql === "BEGIN IMMEDIATE") {
+        phaseDatabase = this;
+        throw Object.assign(new Error("SQLITE_BUSY while beginning fixture transaction"), { code: "SQLITE_BUSY" });
+      }
+      if (failurePhase === "commit" && sql === "COMMIT") {
+        phaseDatabase = this;
+        throw Object.assign(new Error("database table is locked near short_video_collections fixture SQL"), { errno: 5 });
       }
     }
-  });
+    return exec.call(this, sql);
+  };
+  DatabaseSync.prototype.prepare = function(sql) {
+    if (failurePhase === "middle" && isPhaseDatabase(this) && /^\s*INSERT INTO short_video_collections\s*\(/.test(sql)) {
+      phaseDatabase = this;
+      throw Object.assign(new Error("fixture SQL must never cross the HTTP boundary"), { errcode: 5 });
+    }
+    return prepare.call(this, sql);
+  };
   const startedAt = performance.now();
   try {
     for (const phase of ["begin", "middle", "commit"]) {
@@ -826,6 +828,8 @@ async function verifyInjectedBusyPhases() {
     assert.equal((await invokeRoute({ method: "PUT", pathname: membership, store: phaseStore })).status, 200);
     assert.equal(phaseStore.listCollectionVideos(recovered.id).total, 1, "successful retry commits once");
   } finally {
+    DatabaseSync.prototype.exec = exec;
+    DatabaseSync.prototype.prepare = prepare;
     phaseStore.close();
   }
 }
@@ -873,11 +877,15 @@ function verifyLegacyMigration() {
   try {
     migrationDb.exec("PRAGMA foreign_keys = OFF");
     assert.equal(migrationDb.prepare("PRAGMA foreign_keys").get().foreign_keys, 0);
-    assert.throws(() => ensureShortVideoCollectionSchema(migrationDb, {
-      afterCreateNextTables({ db }) {
-        db.exec("CREATE TABLE short_video_collections (id TEXT)");
-      }
-    }), /short_video_collections already exists/i, "a conflicting DDL statement must abort the whole migration");
+    const exec = migrationDb.exec.bind(migrationDb);
+    migrationDb.exec = sql => exec(sql.includes("CREATE TABLE short_video_collections_next")
+      ? `${sql}\nCREATE TABLE short_video_collections (id TEXT);` : sql);
+    try {
+      assert.throws(() => ensureShortVideoCollectionSchema(migrationDb), /short_video_collections already exists/i,
+        "a conflicting DDL statement must abort the whole migration");
+    } finally {
+      delete migrationDb.exec;
+    }
     assert.equal(migrationDb.isTransaction, false, "failed collection DDL migration must not leak its transaction");
     assert.equal(migrationDb.prepare("PRAGMA foreign_keys").get().foreign_keys, 0, "failed migration must restore foreign_keys=OFF");
     assert.deepEqual(

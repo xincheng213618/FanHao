@@ -6,7 +6,7 @@ import { PassThrough, Writable } from "node:stream";
 import { createMangaService, mangaWholeDownloadReady as serverMangaWholeDownloadReady } from "../src/modules/photos/server/manga-service.js";
 import { routePhotosApi } from "../src/modules/photos/server/routes.js";
 import { streamStoredZip } from "../src/modules/photos/server/stored-zip-stream.js";
-import { mangaJobChapterStats, mangaTaskMonitorDelayMs, mangaWholeDownloadReady, mergeMangaTaskState, photoIndexTaskProgress, selectMangaTaskDisplayJobs } from "../android-client/www/platform/content-index/channel-views.js?verify-manga-tasks=1";
+import { mangaJobChapterStats, mangaTaskMonitorDelayMs, mangaWholeDownloadReady, mergeMangaTaskState, selectMangaTaskDisplayJobs } from "../android-client/www/platform/content-index/channel-views.js?verify-manga-tasks=1";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const projectRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(?:[A-Za-z]:)/, (value) => value.slice(1))), "..");
@@ -101,7 +101,7 @@ assert.match(androidMangaSource, /createMangaChapterNavigation/);
 assert.match(androidMangaSource, /className = "manga-chapter-download"/);
 assert.match(androidMangaSource, /suppressResume: Boolean\(resumeRequest\)/);
 assert.match(androidMangaSource, /restoreRequestedMangaPage\(resumeRequest, list, tracker\)/);
-assert.doesNotMatch(androidMangaSource, /els\.viewContent\.append\(createChannelFavoritePanel\(mangaChapterContentItem/);
+assert.doesNotMatch(androidMangaSource, /createChannelFavoriteButton\(mangaChapterContentItem/);
 assert.match(androidMangaSource, /mangaReadingProgress/);
 assert.match(androidMangaSource, /回到第/);
 assert.match(androidMangaSource, /上一话/);
@@ -242,23 +242,6 @@ assert.equal(serverMangaWholeDownloadReady(failedComic), false, "the download en
 assert.equal(serverMangaWholeDownloadReady(completeComic), true, "the download endpoint must accept a complete manga archive");
 assert.match(fs.readFileSync(path.join(projectRoot, "src", "modules", "photos", "server", "manga-service.js"), "utf8"), /MANGA_DOWNLOAD_INCOMPLETE/);
 assert.match(fs.readFileSync(path.join(projectRoot, "src", "modules", "photos", "server", "manga-service.js"), "utf8"), /MANGA_DOWNLOAD_FILES_MISSING/);
-const photoScanProgress = photoIndexTaskProgress({
-  status: "running",
-  logs: [
-    "unrelated output",
-    'IMAGE_LIBRARY_PROGRESS {"phase":"photo-root-complete","percent":45,"root":"T:\\\\","rootIndex":1,"rootTotal":2,"itemCount":30165,"message":"已扫描 1/2 个目录"}'
-  ]
-});
-assert.deepEqual(photoScanProgress, {
-  percent: 45,
-  message: "已扫描 1/2 个目录",
-  phase: "photo-root-complete",
-  root: "T:\\",
-  rootIndex: 1,
-  rootTotal: 2,
-  itemCount: 30165
-}, "Android photo maintenance must decode machine-readable background scan progress");
-assert.equal(photoIndexTaskProgress({ status: "done", logs: [] }).percent, 100, "completed photo scans must render a full progress state even for legacy task logs");
 assert.doesNotMatch(androidMangaSource, /createPhotoIndexManager|\/api\/admin\/tasks/, "photo browsing must not expose index maintenance or poll its background tasks");
 assert.match(androidMangaSource, /if \(!loadingMore && renderedCache && channelDataSignature\(mergedData\) === renderedCacheSignature\) \{\s*applyChannelHeader\(normalizedMode, mergedData\);\s*syncPhotoResumeShelf\(normalizedMode\);\s*return;\s*\}/s, "unchanged full refresh responses must still refresh the content header and photo resume shelf; appends must render their new page");
 assert.doesNotMatch(androidMangaCssSource, /\.photo-index-manager|\.photo-index-progress-track/);

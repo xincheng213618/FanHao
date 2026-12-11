@@ -179,9 +179,12 @@ async function verify({ player = playerSource, details = detailMethods, only = "
       const section = f.videoSection.createVideoList(value); f.document.body.append(section);
       const playing = f.videoSection.playDefaultVideo(section, value); await f.reply(0); await playing;
       const old = f.media(); old.currentTime = 17;
-      const pending = f.entries[entry]("next");
+      const route = f.guard();
+      const pending = entry === "renderWorkDetail" ? f.entries[entry]("next", route.active)
+        : f.entries[entry]("next", "main", route.active);
       assert(old.paused && old.src === "" && old.loadCalls === 1, "detail entry must retire the old fallback before clearing DOM");
       assert.equal(f.posts.length, 1, "still-owned old position is flushed before detail DOM replacement");
+      route.controller.abort();
       f.detailsReads.at(-1).resolve(null); await pending;
     });
   }

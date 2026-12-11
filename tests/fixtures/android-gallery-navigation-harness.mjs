@@ -173,7 +173,6 @@ export function createGalleryHarness(sources, { storage = new Map(), fallback = 
     bottomLayout: { refresh: no },
     pushViewHistory: (...args) => observations.histories.push(args), replaceCurrentHistory: no,
     scrollToTopInstant: () => { observations.scrolls++; }, readViewStateFromHash: () => null,
-    toggleSettings: () => observations.unrelated.push("settings"),
     settleAppConfirmation() { observations.back.push("confirmation"); context.els.appConfirmOverlay.hidden = true; },
     closeSettings() { observations.back.push("settings"); context.els.settingsOverlay.hidden = true; },
     closeSearchSurface() { observations.back.push("search"); context.searchSurfaceExpanded = false; },

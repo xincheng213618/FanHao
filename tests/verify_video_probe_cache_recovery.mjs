@@ -91,8 +91,8 @@ function equal(actual, expected, label) {
 }
 function main(persistentCache) {
   const service = createVideoProbeService({ persistentCache, directVideoExts: new Set([".mp4"]), ffprobePath: "unused", hasNvenc: false,
-    safeStat() { assert.fail("durable library identities require zero stat"); }, statFile() { assert.fail("zero async stat"); },
-    execFileFn() { assert.fail("durable hits require zero probe process"); }, spawnSyncFn() { assert.fail("zero sync probe process"); } });
+    statFile() { assert.fail("durable library identities require zero stat"); },
+    execFileFn() { assert.fail("durable hits require zero probe process"); } });
   services.push(service); return service;
 }
 try {
@@ -205,7 +205,6 @@ try {
   assert.equal(actual.duration, 43);
   const beforeHot = replacement.counts.reads;
   equal(await actualMain.playInfoForFileAsync(file(0)), await expectedMain.playInfoForFileAsync(file(0)), "async hot playback DTO"); integrationOracles++;
-  equal(actualMain.playInfoForFile(file(0)), expectedMain.playInfoForFile(file(0)), "sync hot playback DTO"); integrationOracles++;
   assert.equal(replacement.counts.reads, beforeHot, "parsed hot playback preserves zero persistent reads");
   console.log(JSON.stringify({ videoProbeCacheRecovery: "ok", responseOracles, recoveryCases, integrationOracles,
     privateDatabases: databases.length, noFullTableReads: databases.every(owner => owner.counts.fullReads === 0),

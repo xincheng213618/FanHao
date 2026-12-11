@@ -495,7 +495,6 @@ async function verifyVideoReads(store, driveId, root) {
   let heldStat, indexedLibrary, syncStats = 0, probes = 0;
   const videoProbeService = createVideoProbeService({
     ffprobePath: "fixture-only", hasNvenc: false, directVideoExts: videoExtensions, probeWaitMs: 0,
-    safeStat: () => assert.fail("playinfo probe must not use a synchronous source stat"),
     statFile(filePath) {
       assert.equal(filePath, videoPath);
       if (!heldStat) return fs.promises.stat(filePath);

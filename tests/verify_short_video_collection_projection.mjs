@@ -115,18 +115,23 @@ function byteLength(value) {
   return typeof value === "string" ? Buffer.byteLength(value, "utf8") : value instanceof Uint8Array ? value.byteLength : 0;
 }
 
-function repository(factory, hooks = {}) {
+function repository(factory, beforeStatement = () => {}) {
   let metrics = emptyMetrics();
   let failure = null;
   let resultOverride = null;
   let seekPlans;
   const observed = new Proxy(db, {
     get(target, key) {
+      if (key === "exec") return sql => {
+        beforeStatement(sql);
+        return target.exec(sql);
+      };
       if (key !== "prepare") {
         const member = target[key];
         return typeof member === "function" ? member.bind(target) : member;
       }
       return sql => {
+        beforeStatement(sql);
         fail("prepare", sql);
         const statement = target.prepare(sql);
         return new Proxy(statement, {
@@ -180,7 +185,7 @@ function repository(factory, hooks = {}) {
       return kernels.parseJsonObject(value);
     }
   });
-  const owner = factory({ database: () => observed, publicVideo, resolveVideo: kernels.videoCatalogRowByAnyId, testHooks: hooks });
+  const owner = factory({ database: () => observed, publicVideo, resolveVideo: kernels.videoCatalogRowByAnyId });
   return {
     owner,
     reset() { metrics = emptyMetrics(); },
@@ -452,13 +457,13 @@ function verifyWalSnapshot() {
       insertVideo("wal-b");
       let commits = 0;
       let allowCommit = false;
-      const observed = repository(factory, { afterCollectionPageCount() {
-        if (!allowCommit) return;
+      const observed = repository(factory, sql => {
+        if (!allowCommit || !sql.includes("ORDER BY item.added_at DESC")) return;
         allowCommit = false;
         writer.prepare("UPDATE short_videos SET title=?, metadata_json=? WHERE id=?").run("new title", '{"coverUrl":"https://new/"}', "wal-a");
         writer.prepare("DELETE FROM short_video_collection_items WHERE video_id=?").run("wal-b");
         commits++;
-      } });
+      });
       assert.equal(observed.owner.listCollectionVideos("fixture", url("limit=10")).total, 2);
       observed.reset();
       allowCommit = true;

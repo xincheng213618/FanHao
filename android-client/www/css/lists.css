@@ -2018,19 +2018,13 @@ img.manga-detail-cover,
   font-weight: 900;
 }
 
-.channel-detail-actions {
-  margin-top: -2px;
-}
-
-.media-action-row .channel-favorite-action,
-.channel-detail-actions .channel-favorite-action {
+.media-action-row .channel-favorite-action {
   border-color: rgba(233, 138, 44, 0.24);
   background: var(--favorite-soft);
   color: var(--orange);
 }
 
-.media-action-row .channel-favorite-action.active,
-.channel-detail-actions .channel-favorite-action.active {
+.media-action-row .channel-favorite-action.active {
   border-color: rgba(233, 138, 44, 0.48);
   background: var(--orange);
   color: #fff;

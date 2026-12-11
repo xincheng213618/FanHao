@@ -239,8 +239,7 @@ const {
   moveFavoriteToFolder,
   removeFavorites,
   syncFavoriteControl,
-  toggleFavorite,
-  updateWorkSnapshot
+  toggleFavorite
 } = createWorkActions({
   api,
   beginFavoriteUi: beginWorkFavoriteUi,
@@ -3737,7 +3736,7 @@ function mergeWorkLocalMarkerRecord(work, nextWork, includeNewFiles = true) {
 
 function applyWorkLocalMarkerReceipt(work, nextWork) {
   const workId = String(work.id);
-  const copies = new Set([work, state.currentWork, ...state.works, ...(state.library?.works || [])]
+  const copies = new Set([work, ...state.works, ...(state.library?.works || [])]
     .filter(item => item && String(item.id) === workId));
   for (const copy of copies) {
     const merged = mergeWorkLocalMarkerRecord(copy, nextWork);
@@ -3761,10 +3760,6 @@ function applyWorkLocalMarkerReceipt(work, nextWork) {
         }
       }
     }
-  }
-  if (String(state.currentWork?.id) === workId && state.currentVideo) {
-    const [video] = mergeWorkLocalMarkerFiles([state.currentVideo], nextWork.videos);
-    Object.assign(state.currentVideo, video);
   }
   queueWorkLocalMarkerReadReceipt(nextWork);
 }

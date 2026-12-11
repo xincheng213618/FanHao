@@ -1,3 +1,4 @@
+import { captureCachedJsonFence, isCachedJsonFenceCurrent } from "../android-client/www/js/cache.js";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createShortVideoNativeFeed } from "../android-client/www/modules/short-videos/player/native-feed.js";
@@ -10,7 +11,9 @@ const result = { opened: true, canceled: false, serverBase: "http://one.invalid"
 function fixture(factory, overrides = {}) {
   const video = { id: "B", streamUrl: "http://one.invalid/media/B", actions: { liked: true, collected: true }, stats: { likes: 4, collects: 3 } };
   const listState = { data: { videos: [video], hasMore: false }, source: "all", sort: "published" };
-  const refreshed = [], invalidated = [], events = new Map();
+  const refreshed = [], events = new Map();
+  const serverFence = captureCachedJsonFence("http://one.invalid");
+  const otherFence = captureCachedJsonFence("http://two.invalid");
   let activeUrl = "http://one.invalid";
   const plugin = {
     addListener(name, listener) { events.set(name, listener); return Promise.resolve({ remove() {} }); },
@@ -21,10 +24,9 @@ function fixture(factory, overrides = {}) {
   const native = factory({
     listState, getActiveUrl: () => activeUrl, shortVideoApiSource: () => "all",
     refreshVideoCards: (entries) => refreshed.push(...entries.keys()),
-    invalidateShortVideoCache: async (...args) => { invalidated.push(args); },
     shortVideoToast() {}
   });
-  return { video, native, events, refreshed, invalidated, setActive: (value) => { activeUrl = value; } };
+  return { video, native, events, refreshed, serverFence, otherFence, setActive: (value) => { activeUrl = value; } };
 }
 
 async function verify(factory) {
@@ -37,7 +39,8 @@ async function verify(factory) {
   assert.deepEqual(current.video.actions, { liked: false, collected: false }, "restored acknowledgements preserve false values");
   assert.deepEqual(current.video.stats, { likes: 0, collects: 0 }, "acknowledged zero counts must replace old counts");
   assert.deepEqual(current.refreshed, ["B"], "both action fields refresh the visible card once");
-  assert.deepEqual(current.invalidated, [["http://one.invalid", "/api/short-videos"]]);
+  assert.equal(isCachedJsonFenceCurrent(current.serverFence), false);
+  assert.equal(isCachedJsonFenceCurrent(current.otherFence), true);
 
   const changedServer = fixture(factory);
   changedServer.setActive("http://two.invalid");
@@ -45,7 +48,8 @@ async function verify(factory) {
   await settle();
   assert.equal(changedServer.video.actions.liked, true, "old-server results must not patch the current library");
   assert.deepEqual(changedServer.refreshed, []);
-  assert.deepEqual(changedServer.invalidated, [["http://one.invalid", "/api/short-videos"]], "invalidate only the result's original server");
+  assert.equal(isCachedJsonFenceCurrent(changedServer.serverFence), false, "invalidate the result's original server");
+  assert.equal(isCachedJsonFenceCurrent(changedServer.otherFence), true);
 
   for (const invalid of [
     { ...result, canceled: true },
@@ -59,7 +63,8 @@ async function verify(factory) {
     rejected.events.get("shortFeedRestored")(invalid);
     await settle();
     assert.equal(rejected.video.actions.liked, true, "reject the whole invalid or canceled result before partial patching");
-    assert.deepEqual(rejected.invalidated, []);
+    assert.equal(isCachedJsonFenceCurrent(rejected.serverFence), true);
+    assert.equal(isCachedJsonFenceCurrent(rejected.otherFence), true);
   }
 
   const launch = fixture(factory);
@@ -72,7 +77,8 @@ async function verify(factory) {
   const wrongReturn = fixture(factory, { async playShortFeed() { return { ...result, serverBase: "http://two.invalid" }; } });
   assert.equal(await wrongReturn.native.openNativeShortVideoFeed(wrongReturn.video), true);
   assert.equal(wrongReturn.video.actions.liked, true, "ordinary return data must match the launch server");
-  assert.deepEqual(wrongReturn.invalidated, []);
+  assert.equal(isCachedJsonFenceCurrent(wrongReturn.serverFence), true);
+  assert.equal(isCachedJsonFenceCurrent(wrongReturn.otherFence), true);
 
   for (const addListener of [undefined, () => { throw new Error("bridge not ready"); }, () => Promise.reject(new Error("registration rejected"))]) {
     const unavailable = fixture(factory, { addListener });

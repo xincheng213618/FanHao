@@ -202,8 +202,7 @@ textarea:focus-visible,
 }
 
 .brand,
-.toolbar,
-.drawer-header {
+.toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -211,14 +210,12 @@ textarea:focus-visible,
 }
 
 .brand > div,
-.toolbar > div,
-.drawer-header > div {
+.toolbar > div {
   min-width: 0;
 }
 
 .brand h1,
-.toolbar h2,
-.drawer-header h3 {
+.toolbar h2 {
   margin: 0;
   letter-spacing: 0;
 }

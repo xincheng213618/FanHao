@@ -1374,8 +1374,10 @@ try {
   fs.unlinkSync(extraPart);
   const loosePage = await browser.newPage();
   try {
-    await loosePage.goto(`${address}/fanhao/file-workflows/intake`);
-    await loosePage.getByText("把视频或文件夹拖到这里").waitFor();
+    await Promise.all([
+      loosePage.waitForResponse(response => response.ok() && response.url().endsWith("/intake/config")),
+      loosePage.goto(`${address}/fanhao/file-workflows/intake`)
+    ]);
     const dropPart = () => loosePage.evaluate(({ name, size, modified }) => {
       const transfer = new DataTransfer();
       transfer.items.add(new File([new Uint8Array(size)], name, { lastModified: modified }));
@@ -1537,8 +1539,22 @@ try {
   const shots = process.env.FANHAO_INTAKE_SHOTS;
   const subtitleWindowContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const desk = await subtitleWindowContext.newPage();
+  // This layout scenario starts with an empty tray. Earlier recovery cases
+  // deliberately leave failed jobs visible in the same fixture service.
+  const priorJobIds = new Set(service.list().map(job => job.id));
+  const jobsRoute = "**/intake/jobs";
+  const deskJobs = async (intercepted) => {
+    const response = await intercepted.fetch();
+    if (!response.ok()) return intercepted.fulfill({ response });
+    const payload = await response.json();
+    return intercepted.fulfill({ response, json: { ...payload, jobs: payload.jobs.filter(job => !priorJobIds.has(job.id)) } });
+  };
+  await desk.route(jobsRoute, deskJobs);
   const fits = (target) => target.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1 && document.documentElement.scrollWidth <= innerWidth + 1);
-  await desk.goto(`${address}/fanhao/file-workflows/intake`);
+  await Promise.all([
+    desk.waitForResponse(response => response.ok() && response.url().endsWith("/intake/jobs")),
+    desk.goto(`${address}/fanhao/file-workflows/intake`)
+  ]);
   await desk.getByText("把视频或文件夹拖到这里").waitFor();
   assert.equal(await desk.locator(".topbar, .hero, h1").count(), 0);
   assert.equal(await desk.locator('[aria-label="工作台模式"], a[href*="mode=subtitle"]').count(), 0);
@@ -1605,7 +1621,10 @@ try {
     assert.equal(bytes(deskSubtitle), fixtureChineseSubtitle);
     assert(!fs.existsSync(duplicateSubtitle));
     assert(!fs.existsSync(deskFirst) && !fs.existsSync(deskSecond));
-  } finally { fsp.link = nativeLink; }
+  } finally {
+    fsp.link = nativeLink;
+    await desk.unroute(jobsRoute, deskJobs);
+  }
   const wrongName = "ABC-827-LTX.mp4";
   const wrongNumberVideo = source(wrongName);
   await assert.rejects(service["subtitle-download-direct"]({ path: wrongNumberVideo, code: correctedCode }), /番号.*不一致/);

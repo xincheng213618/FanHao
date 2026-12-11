@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createShortVideoWheelController, normalizeShortVideoWheelDelta } from "../public/modules/short-videos/wheel-controller.js";
+import { createShortVideoWheelController } from "../public/modules/short-videos/wheel-controller.js";
 
 // Exercise actual wheel state and event dispatch with an explicit clock. Timer
 // callbacks can be delivered after cancellation to reproduce queued callbacks
@@ -66,13 +66,27 @@ function fixture({ gallery = false } = {}) {
   };
 }
 
-assert.equal(normalizeShortVideoWheelDelta(event({ deltaY: 48 })), 48);
-assert.equal(normalizeShortVideoWheelDelta(event({ deltaY: 3, deltaMode: 1 })), 48, "line-mode wheel input must use a physical-distance scale");
-assert.equal(normalizeShortVideoWheelDelta(event({ deltaY: 1, deltaMode: 2 }), { pageHeight: 640 }), 640, "page-mode input must not be dropped by a pixel-noise threshold");
-for (const detail of [
-  { ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { defaultPrevented: true },
-  { deltaX: 140, deltaY: 90 }, { deltaY: NaN }, { deltaY: Infinity }, { deltaY: -Infinity }
-]) assert(!normalizeShortVideoWheelDelta(event({ deltaY: 100, ...detail })), "native modified, handled, horizontal or invalid wheel input must remain unconsumed");
+{
+  const f = fixture();
+  for (const detail of [
+    { ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { defaultPrevented: true },
+    { deltaX: 140, deltaY: 90 }, { deltaY: NaN }, { deltaY: Infinity }, { deltaY: -Infinity }
+  ]) {
+    assert.equal(f.input(100, detail), false, "native modified, handled, horizontal or invalid wheel input must stay unconsumed");
+  }
+  assert.deepEqual(f.calls, [], "ignored wheel events must not start a drag or navigate");
+  f.controller.dispose();
+}
+
+{
+  const f = fixture();
+  assert.equal(f.input(3, { deltaMode: 1 }), true);
+  assert.equal(f.count("navigate"), 0);
+  f.advance(20);
+  assert.equal(f.input(36), true);
+  assert.equal(f.count("navigate"), 1, "three line-mode steps must contribute 48 pixels to navigation");
+  f.controller.dispose();
+}
 
 {
   const f = fixture({ gallery: true });
@@ -166,7 +180,7 @@ for (const detail of [
 {
   const f = fixture();
   assert.equal(f.input(1, { deltaMode: 2 }), true);
-  assert.equal(f.count("navigate"), 1);
+  assert.equal(f.count("navigate"), 1, "page-mode input must not be dropped by a pixel-noise threshold");
   f.controller.dispose();
 }
 

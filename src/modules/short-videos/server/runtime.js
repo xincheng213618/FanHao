@@ -40,7 +40,6 @@ const SHORT_VIDEO_SMOOTH_CACHE_REFILL_LOW_WATERMARK = 256;
 const SHORT_VIDEO_SMOOTH_CANDIDATES_PER_TURN = 32;
 const SHORT_VIDEO_SMOOTH_WARMUP_DELAY_MS = 1500;
 const SHORT_VIDEO_SMOOTH_CACHE_DELAY_MS = 8000;
-const SHORT_VIDEO_SMOOTH_CURRENT_DELAY_MS = 1200;
 const SHORT_VIDEO_SMOOTH_ON_DEMAND_WAIT_MS = 2800;
 const SHORT_VIDEO_SMOOTH_ON_DEMAND_POLL_MS = 25;
 const SHORT_VIDEO_SMOOTH_FPS = 30;
@@ -74,8 +73,6 @@ export function createShortVideosRuntime({
   catalogWorkerOptions = {},
   smoothWarmupWorkerOptions = {},
   watchWriterOptions = {},
-  runtimeTestHooks = {},
-  listQuery = null,
   schemaBusyTimeoutMs = 10000,
   autoSmoothWarmup = false,
   getTranscodeConcurrency = () => SHORT_VIDEO_SMOOTH_CONCURRENCY,
@@ -90,13 +87,11 @@ export function createShortVideosRuntime({
     roots,
     deferDeleteCleanup: true,
     skipStartupMaintenance: true,
-    busyTimeoutMs: schemaBusyTimeoutMs,
-    deleteJobTestHooks: runtimeTestHooks.deleteJobTestHooks
+    busyTimeoutMs: schemaBusyTimeoutMs
   });
   const localActions = createShortVideoLocalActions({
     roots,
-    getVideoFile: (...args) => store.videoFile(...args),
-    openTarget: runtimeTestHooks.openLocalTarget
+    getVideoFile: (...args) => store.videoFile(...args)
   });
   let catalogSchemaPrepared = false;
   try {
@@ -226,7 +221,6 @@ export function createShortVideosRuntime({
   let listCacheLifecycle = 0;
   const listCacheFiles = sharedCache ? createShortVideoListCacheFiles({
     rootDir: sharedCache.rootDir,
-    fsOps: { ...fs.promises, ...runtimeTestHooks.listCacheFileOps },
     touch: (filePath) => sharedCache.touch(filePath)
   }) : null;
   // A previous process may have committed a mutation just before stopping.
@@ -858,7 +852,7 @@ export function createShortVideosRuntime({
         if (cachePath) {
           if (!await sendStableShortVideoList(res, url, cachePath, controller.signal, isCurrent)) return finishStopped();
         } else {
-          const data = await queryShortVideoList(url, { signal: controller.signal });
+          const data = await listStatsService.list(url, { signal: controller.signal });
           if (!isCurrent()) return finishStopped();
           sendJson(res, 200, data);
         }
@@ -1215,7 +1209,7 @@ export function createShortVideosRuntime({
     job.timer = setTimeout(async () => {
       try {
         if (!isCurrent()) return;
-        const data = await queryShortVideoList(requestUrl, { signal: controller.signal, background: true });
+        const data = await listStatsService.list(requestUrl, { signal: controller.signal, background: true });
         const watchSensitive = isWatchSensitiveShortVideoRequest(requestUrl, data);
         const canPublish = () => isCurrent() && (!watchSensitive || watchGeneration === shortVideoWatchCacheGeneration);
         if (!canPublish()) return;
@@ -1235,13 +1229,6 @@ export function createShortVideosRuntime({
     listCacheRefreshJobs.set(cachePath, job);
   }
 
-  async function queryShortVideoList(url, options = {}) {
-    if (typeof listQuery === "function") {
-      return listQuery(url, options, (nextUrl = url, nextOptions = options) => listStatsService.list(nextUrl, nextOptions));
-    }
-    return listStatsService.list(url, options);
-  }
-
   function isWatchSensitiveShortVideoRequest(url, data = {}) {
     return isWatchSensitiveShortVideoList(data)
       || String(url?.searchParams?.get("source") || "").toLowerCase() === "history"
@@ -1253,7 +1240,7 @@ export function createShortVideosRuntime({
       if (!isCurrent()) return false;
       const generation = shortVideoListCacheGeneration;
       const watchGeneration = shortVideoWatchCacheGeneration;
-      const data = await queryShortVideoList(url, { signal });
+      const data = await listStatsService.list(url, { signal });
       const watchSensitive = isWatchSensitiveShortVideoRequest(url, data);
       const canPublish = () => isCurrent() && generation === shortVideoListCacheGeneration
         && (!watchSensitive || watchGeneration === shortVideoWatchCacheGeneration);
@@ -1320,17 +1307,12 @@ export function createShortVideosRuntime({
         runtimeDesiredStarted = false;
         runtimeLifecycleGeneration += 1;
         runtimeStarted = false;
-        runtimeTestHooks.onRuntimeStartedChange?.(false);
         store.close();
         throw error;
       }
       if (!runtimeStartStillCurrent(generation)) return false;
-      runtimeTestHooks.beforeWritersStart?.();
-      if (!runtimeStartStillCurrent(generation)) return false;
       for (const worker of catalogWorkers) worker.reopen();
       smoothWarmupWorker.reopen();
-      if (!runtimeStartStillCurrent(generation)) return false;
-      runtimeTestHooks.beforeWatchWriterStart?.();
       if (!runtimeStartStillCurrent(generation)) return false;
       try {
         await watchWriter.start();
@@ -1339,13 +1321,10 @@ export function createShortVideosRuntime({
         runtimeDesiredStarted = false;
         runtimeLifecycleGeneration += 1;
         runtimeStarted = false;
-        runtimeTestHooks.onRuntimeStartedChange?.(false);
         await stopListServices();
         store.close();
         throw error;
       }
-      if (!runtimeStartStillCurrent(generation)) return false;
-      runtimeTestHooks.beforeDownloadManagerSyncStart?.();
       if (!runtimeStartStillCurrent(generation)) return false;
       downloadManagerSync.start();
       if (!runtimeStartStillCurrent(generation)) return false;
@@ -1356,8 +1335,6 @@ export function createShortVideosRuntime({
       videoCacheAccepting = true;
       listCacheAccepting = true;
       runtimeStarted = true;
-      runtimeTestHooks.onRuntimeStartedChange?.(true);
-      if (!runtimeStartStillCurrent(generation)) return false;
       if (autoSmoothWarmup) schedule4kSmoothVideoWarmup();
       return true;
     })();
@@ -1386,7 +1363,6 @@ export function createShortVideosRuntime({
     const startToDrain = runtimeStartPromise;
     const deleteDrain = store.beginClose();
     runtimeStarted = false;
-    runtimeTestHooks.onRuntimeStartedChange?.(false);
     const startupDrain = stopVideoCacheQueue();
     const smoothJobDrain = stopSmoothVideoQueue();
     const stopWork = (async () => {
@@ -1634,16 +1610,6 @@ export function createShortVideosRuntime({
       cachedSmooth: true,
       cachedSmoothLegacy
     };
-  }
-
-  function isSmoothVideoSourceCompatible(id, servedSourceFile) {
-    const originalFile = store.videoFile(id, { allowMissing: true }) || servedSourceFile;
-    const descriptor = smoothVideoCacheDescriptor(id, originalFile);
-    const skipStat = descriptor?.skipPath ? safeStat(descriptor.skipPath) : null;
-    if (!skipStat?.isFile()) return false;
-    rememberSmoothVideoResolved(id, descriptor);
-    sharedCache.touch(descriptor.skipPath);
-    return true;
   }
 
   function smoothVideoVersion(expectedSize, expectedMtimeMs) {

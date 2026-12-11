@@ -181,9 +181,6 @@ class FileMover:
         print(f"[INFO] Collected {len(uniq)} tasks from roots: {self.root_dirs}")
         return uniq
 
-    def run_tasks(self, tasks, parallel=True):
-        raise RuntimeError("Unplanned execution is disabled; use --plan and --execute for recoverable moves")
-
 
 @dataclass
 class MoveTask:

@@ -1,24 +1,24 @@
-import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-7b1ec4efd8a5";
-import { fetchJson } from "./js/api.js?v=assets-7b1ec4efd8a5";
+import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-c4f42b9a8348";
+import { fetchJson } from "./js/api.js?v=assets-c4f42b9a8348";
 import { installServerAuthentication, loginToServer, registerServerAuthentication } from "./js/server-auth.js";
 import { createAccountSettings } from "./js/account-settings.js";
 import { accountLoginMessage, isServerAuthenticationError, requiresUserAccount } from "./js/account-access.js";
-import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-7b1ec4efd8a5";
-import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-7b1ec4efd8a5";
-import { getElements } from "./js/dom.js?v=assets-7b1ec4efd8a5";
-import { installBottomLayout } from "./js/bottom-layout.js?v=assets-7b1ec4efd8a5";
-import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-7b1ec4efd8a5";
+import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-c4f42b9a8348";
+import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-c4f42b9a8348";
+import { getElements } from "./js/dom.js?v=assets-c4f42b9a8348";
+import { installBottomLayout } from "./js/bottom-layout.js?v=assets-c4f42b9a8348";
+import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-c4f42b9a8348";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "./js/account-owner.js";
 import { formatBytes, formatCompact, formatNumber, normalizeUrl } from "./js/format.js";
-import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-7b1ec4efd8a5";
-import { createMediaViewer } from "./js/media-viewer.js?v=assets-7b1ec4efd8a5";
-import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-7b1ec4efd8a5";
-import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-7b1ec4efd8a5";
+import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-c4f42b9a8348";
+import { createMediaViewer } from "./js/media-viewer.js?v=assets-c4f42b9a8348";
+import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-c4f42b9a8348";
+import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-c4f42b9a8348";
 import { createSearchHistory } from "./js/search-history.js";
-import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-7b1ec4efd8a5";
-import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-7b1ec4efd8a5";
-import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-7b1ec4efd8a5";
-import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-7b1ec4efd8a5";
+import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-c4f42b9a8348";
+import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-c4f42b9a8348";
+import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-c4f42b9a8348";
+import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
 
 const els = getElements();
 const bottomLayout = installBottomLayout({ nav: els.bottomNavBar });
@@ -2245,20 +2245,12 @@ function goBack() {
 function returnToStackView(options = {}) {
   const previous = viewStack.pop();
   if (!previous) return false;
-  if (options.discardHistoryEntry && window.history.state?.marker === HISTORY_MARKER && window.history.length > 1) {
-    window.history.back();
-    return true;
-  }
   if (previous.view === "home") {
     showView(DEFAULT_VIEW, {}, { skipHistory: true, replaceHistory: true, restoreScrollY: previous.scrollY ?? 0 });
     return true;
   }
   showView(previous.view, previous.params, { skipHistory: true, replaceHistory: true, restoreScrollY: previous.scrollY ?? 0, channelRange: previous.channelRange });
   return true;
-}
-
-function discardPushedView() {
-  return returnToStackView({ discardHistoryEntry: true });
 }
 
 function applyBackState() {
@@ -2579,12 +2571,6 @@ function renderOffline() {
   homePeoplePreviewDirty = false;
 }
 
-function toggleSettings(force) {
-  const shouldShow = typeof force === "boolean" ? force : Boolean(els.settingsOverlay?.hidden);
-  if (shouldShow) showSettings();
-  else closeSettings();
-}
-
 function showPrimaryView(view, navigation = {}) {
   showView(view, {}, navigation);
 }
@@ -2747,11 +2733,6 @@ function preferredGalleryMode() {
   if (current) return current;
   const stored = String(localStorage.getItem(GALLERY_MODE_STORAGE_KEY) || "").trim();
   return GALLERY_MODES.has(stored) ? stored : "photo";
-}
-
-function alternateGalleryMode(mode = preferredGalleryMode()) {
-  const index = GALLERY_MODE_OPTIONS.findIndex((option) => option.mode === mode);
-  return GALLERY_MODE_OPTIONS[(index + 1) % GALLERY_MODE_OPTIONS.length].mode;
 }
 
 function galleryModeLabel(mode = preferredGalleryMode()) {
@@ -3310,7 +3291,6 @@ function createAndroidModuleHost() {
       currentParams: () => currentViewParams,
       hasBackStack: () => viewStack.length > 0,
       returnToStackView,
-      discardPushedView,
       showView,
       replaceViewParams,
       goBack,

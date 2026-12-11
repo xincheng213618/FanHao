@@ -9,7 +9,7 @@ import { Worker } from "node:worker_threads";
 import { createShortVideoCoverDatabase } from "../src/modules/short-videos/server/cover-database.js";
 import { SHORT_VIDEO_DELETE_QUARANTINE_DIR } from "../src/modules/short-videos/server/delete-job-service.js";
 import { routeShortVideoApi } from "../src/modules/short-videos/server/routes.js";
-import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
+import { createShortVideoStore } from "./fixtures/short-video-delete-faults.mjs";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const CHILD = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "short_video_delete_fault_child.mjs");

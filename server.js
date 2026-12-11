@@ -392,8 +392,7 @@ const videoProbeService = createVideoProbeService({
   directVideoExts: DIRECT_VIDEO_EXTS,
   ffprobePath: FFPROBE_PATH,
   hasNvenc: HAS_NVENC,
-  persistentCache: videoProbeCacheService,
-  safeStat
+  persistentCache: videoProbeCacheService
 });
 const workImageService = createWorkImageService({
   getCoreDb,

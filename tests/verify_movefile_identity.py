@@ -130,15 +130,20 @@ class MoveIdentityTests(unittest.TestCase):
 
     def test_dry_run_does_not_move_or_change_database(self):
         self.merge()
+        source_file = self.source / "ABC-123" / "video.mp4"
+        source_file.parent.mkdir()
+        source_file.write_bytes(b"synthetic")
         before = self.db.read_bytes()
         with patch.object(movefile, "DEFAULT_ROOTS_NORMAL", []), \
              patch.object(movefile, "DEFAULT_ROOTS_VR", [str(self.destination), str(self.incoming)]), \
              patch.object(movefile, "SOURCE_ONLY_ROOTS_VR", [str(self.incoming)]), \
-             patch.object(movefile.FileMover, "run_tasks", side_effect=AssertionError("must not move")), \
+             patch.object(movefile, "execute_plan", side_effect=AssertionError("must not move")), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             movefile.main(["--db", str(self.db), "--dry-run"])
-        self.assertIn("[DRY RUN]", output.getvalue())
-        self.assertTrue(self.source.is_dir())
+        self.assertIn("[PLAN] 1 files", output.getvalue())
+        self.assertIn("[DRY RUN] No files moved", output.getvalue())
+        self.assertEqual(source_file.read_bytes(), b"synthetic")
+        self.assertFalse((self.target / "ABC-123").exists())
         self.assertEqual(self.db.read_bytes(), before)
 
 

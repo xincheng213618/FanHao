@@ -2348,21 +2348,6 @@ public class NativeShortVideoActivity extends Activity {
     activePlayer = null;
   }
 
-  private void toggleActivePlayback() {
-    if (activePlayer == null || currentIndex < 0) return;
-    if (retryGallerySegmentPlayback()) return;
-    if (activePlayer.getPlayWhenReady() && activePlayer.getPlaybackState() != Player.STATE_ENDED) {
-      activePlayer.pause();
-      updateActiveProgress();
-    } else {
-      if (activePlayer.getPlaybackState() == Player.STATE_ENDED) activePlayer.seekTo(0);
-      feedPlayback.requestExplicitPlayback();
-      activePlayer.play();
-      startProgressUpdates();
-    }
-    syncPlayIndicator(currentIndex, activePlayer);
-  }
-
   private final class StageGestureOwner {
     final int index, mediaIndex;
     final ShortVideoHolder holder;

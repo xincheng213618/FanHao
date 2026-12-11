@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 
 import { sendShortVideoPublicError, shortVideoPublicError } from "../src/modules/short-videos/server/public-errors.js";
 import { routeShortVideoApi } from "../src/modules/short-videos/server/routes.js";
@@ -274,10 +275,7 @@ async function verifyStopRetriesRetirementOfPendingWrite() {
 
 async function verifyLockReleaseRecovery() {
   const fixture = createDatabaseFixture("lock-release", ["video-a"]);
-  const events = [];
-  const service = realService(fixture.dbPath, {
-    testHooks: { onBusyRetry: (event) => events.push(event) }
-  });
+  const service = realService(fixture.dbPath);
   let locker;
   try {
     await service.start();
@@ -286,7 +284,7 @@ async function verifyLockReleaseRecovery() {
     let timerDelayMs = null;
     setTimeout(() => { timerDelayMs = performance.now() - startedAt; }, 20);
     const pending = service.record("video-a", { progressMs: 1250 });
-    await waitFor(() => events.length > 0, 1000, "real SQLite lock did not produce a retryable busy attempt");
+    await waitFor(() => service.diagnostics().busyRetries > 0, 1000, "real SQLite lock did not produce a retryable busy attempt");
     assert.ok(timerDelayMs < 100, `SQLite contention must not block the HTTP event loop (${timerDelayMs}ms)`);
     unlockDatabase(locker);
     locker = null;
@@ -342,20 +340,16 @@ async function verifySustainedLockContract() {
 async function verifyLatestSameVideoSemantics() {
   const fixture = createDatabaseFixture("same-video", ["video-a"]);
   const dispatches = [];
-  const busy = [];
   const service = realService(fixture.dbPath, {
     busyRetryDelaysMs: [100],
-    testHooks: {
-      onBusyRetry: (event) => busy.push(event),
-      onDispatch: (event) => dispatches.push(event)
-    }
+    workerFactory: observeWatchWorker(message => dispatches.push(message))
   });
   let locker;
   try {
     await service.start();
     locker = lockDatabase(fixture.dbPath);
     const first = service.record("video-a", { progressMs: 100, completed: true });
-    await waitFor(() => busy.length > 0, 1000, "same-video fixture did not enter busy retry");
+    await waitFor(() => service.diagnostics().busyRetries > 0, 1000, "same-video fixture did not enter busy retry");
     const second = service.record("video-a", { progressMs: 200, completed: false });
     const third = service.record("video-a", { progressMs: 300, completed: false });
     unlockDatabase(locker);
@@ -366,7 +360,7 @@ async function verifyLatestSameVideoSemantics() {
     const finalDispatch = dispatches.at(-1);
     assert.equal(finalDispatch.options.progressMs, 300, "coalescing must keep the latest accepted position, not the maximum or first");
     assert.equal(finalDispatch.options.completed, true, "completion must remain sticky across coalesced updates");
-    assert.equal(finalDispatch.batchSize, 3);
+    assert.equal(dispatches.length, 2, "three queued writes must share the one post-lock retry");
     assert.ok(service.diagnostics().coalesced >= 2);
     await service.stop();
 
@@ -420,14 +414,14 @@ async function verifyDifferentVideoFairness() {
   let locker;
   const service = realService(fixture.dbPath, {
     busyRetryDelaysMs: [120],
-    testHooks: {
-      onDispatch: ({ videoId }) => dispatches.push(videoId),
-      onBusyRetry: ({ videoId }) => {
-        if (videoId !== "video-a" || !locker) return;
+    workerFactory: observeWatchWorker(
+      ({ videoId }) => dispatches.push(videoId),
+      message => {
+        if (!message.busy || !locker) return;
         unlockDatabase(locker);
         locker = null;
       }
-    }
+    )
   });
   try {
     await service.start();
@@ -457,14 +451,13 @@ async function verifyDifferentVideoFairness() {
 
 async function verifyStopDrainAndRestart() {
   const fixture = createDatabaseFixture("stop-restart", ["video-a", "video-b"]);
-  const busy = [];
-  const service = realService(fixture.dbPath, { testHooks: { onBusyRetry: (event) => busy.push(event) } });
+  const service = realService(fixture.dbPath);
   let locker;
   try {
     await service.start();
     locker = lockDatabase(fixture.dbPath);
     const write = service.record("video-a", { progressMs: 444 });
-    await waitFor(() => busy.length > 0, 1000, "stop fixture did not enter busy retry");
+    await waitFor(() => service.diagnostics().busyRetries > 0, 1000, "stop fixture did not enter busy retry");
     let stopSettled = false;
     const stopping = service.stop().finally(() => { stopSettled = true; });
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -564,7 +557,7 @@ async function verifyQueueCongestionContract() {
     busyTimeoutMs: 20,
     workerResponseTimeoutMs: 500,
     transportRetryLimit: 0,
-    testHooks: { onDispatch: ({ videoId }) => dispatches.push(videoId) }
+    workerFactory: observeWatchWorker(({ videoId }) => dispatches.push(videoId))
   });
   try {
     await service.start();
@@ -724,7 +717,6 @@ async function verifyWorkerStartFailure() {
 
 async function verifyRuntimeWorkerStartFailure() {
   const fixture = createDatabaseFixture("runtime-start-error", ["video-a"]);
-  const runtimeStates = [];
   const runtime = createShortVideosRuntime({
     dbPath: fixture.dbPath,
     downloadManagerDbPath: "",
@@ -742,9 +734,6 @@ async function verifyRuntimeWorkerStartFailure() {
     watchWriterOptions: {
       workerUrl: fixtureWorkerUrl,
       extraWorkerData: { mode: "start-error" }
-    },
-    runtimeTestHooks: {
-      onRuntimeStartedChange(value) { runtimeStates.push(Boolean(value)); }
     }
   });
   try {
@@ -752,7 +741,9 @@ async function verifyRuntimeWorkerStartFailure() {
       runtime.start(),
       (error) => error?.code === "SHORT_VIDEO_WATCH_WORKER_UNAVAILABLE"
     );
-    assert.equal(runtimeStates.includes(true), false, "runtime must not become started after watch worker startup failure");
+    assert.equal(runtime.catalogWorkerDiagnostics().closed, true, "failed startup must close the reopened catalog workers");
+    await assert.rejects(runtime.start(), { code: "SHORT_VIDEO_WATCH_WORKER_UNAVAILABLE" },
+      "a failed startup must retry the worker instead of returning an already-started result");
   } finally {
     await runtime.stop().catch(() => {});
     runtime.store.close();
@@ -835,6 +826,19 @@ async function verifyTerminateFailureRemainsRetryable() {
     await service.stop().catch(() => {});
     fixture.close();
   }
+}
+
+function observeWatchWorker(onRecord, onReply) {
+  return (url, options) => {
+    const worker = new Worker(url, options);
+    const postMessage = worker.postMessage.bind(worker);
+    worker.postMessage = (message, ...transfer) => {
+      if (message.type === "record") onRecord(message);
+      return postMessage(message, ...transfer);
+    };
+    if (onReply) worker.on("message", onReply);
+    return worker;
+  };
 }
 
 function realService(dbPath, options = {}) {

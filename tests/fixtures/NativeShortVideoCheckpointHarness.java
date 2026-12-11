@@ -51,7 +51,7 @@ public final class NativeShortVideoCheckpointHarness {
   static Intent intent(JSONObject...rows){return new Intent().put("baseUrl","http://fixture.invalid:29998").put("feedUrl","http://fixture.invalid:29998/api/short-videos?source=authors").put("startId","A").put("videosJson",new JSONObject().put("schemaVersion",1).put("videos",new JSONArray(Arrays.asList(rows))).toString());}
   static JSONObject gallery(String id){return row(id).put("mediaType","gallery").put("galleryItems",new JSONArray().put(new JSONObject().put("type","image").put("url","/image/0")).put(new JSONObject().put("type","video").put("url","/segment/1").put("posterUrl","/poster/1"))).put("sound",new JSONObject().put("previewUrl","/sound/"+id).put("localAvailable",true));}
   static ShortVideoItem item(JSONObject row){return ShortVideoFeedContract.itemFromJson(row,"http://fixture.invalid:29998","");}
-  static void requested(CheckpointHost host,boolean play){if(host.activePlayer.getPlayWhenReady()!=play)host.toggleActivePlayback();}
+  static void requested(CheckpointHost host,boolean play){if(host.activePlayer.getPlayWhenReady()!=play)host.tapStagePlayback();}
   static CheckpointHost launch(Intent intent,Bundle saved,File directory){CheckpointHost host=new CheckpointHost(intent,directory);host.launch(saved);return host;}
   static void blocked(CheckpointHost host){check(host.currentIndex<0&&host.activePlayer==null,"invalid checkpoint must not cold-start the original A");check(!host.lastStatus.isEmpty(),"invalid checkpoint must leave actionable feedback");}
   static File checkpointFile(CheckpointHost host,Bundle saved){return new File(host.checkpointDirectory(),saved.getString(CheckpointHost.CHECKPOINT_KEY)+".state");}
@@ -72,7 +72,7 @@ public final class NativeShortVideoCheckpointHarness {
   static CheckpointHost recovery(Intent original,File directory){CheckpointHost old=launch(original,null,directory);if(old.activePlayer!=null)old.activePlayer.seekTo(19000);if(old.gallerySoundPlayer!=null)old.gallerySoundPlayer.seekTo(9000);old.onPause();CheckpointHost restored=launch(original,old.save(),directory);blocked(restored);check(restored.checkpointRecovery!=null&&restored.retryAction!=null,"oversize state must offer explicit current-work recovery");return restored;}
   public static void main(String[] args){File directory=new File(args[0],"private-checkpoints");directory.mkdirs();
     for(String selected:List.of("A","B"))test("actual new instance video "+selected,()->{
-      Intent original=intent(row("A"),row("B"));CheckpointHost old=launch(original,null,directory);old.select(selected.equals("A")?0:1);old.activePlayer.seekTo(19000);old.toggleActivePlayback();old.onPause();Bundle saved=old.save();
+      Intent original=intent(row("A"),row("B"));CheckpointHost old=launch(original,null,directory);old.select(selected.equals("A")?0:1);old.activePlayer.seekTo(19000);old.tapStagePlayback();old.onPause();Bundle saved=old.save();
       CheckpointHost restored=launch(original,saved,directory);
       System.out.println("video before="+selected+"/19000/paused after="+restored.id()+"/"+restored.activePlayer.getCurrentPosition()+"/PWR="+restored.activePlayer.getPlayWhenReady());
       check(restored.id().equals(selected),"recreated current work differs");check(restored.activePlayer.getCurrentPosition()==19000,"recreated video lost position");check(!restored.activePlayer.getPlayWhenReady(),"recreated paused video autoplayed");

@@ -2,7 +2,6 @@ export function createWorkActions({
   api,
   beginFavoriteUi,
   onCollectionStateChanged = () => {},
-  onCurrentWorkFavoriteChanged = () => {},
   renderFavoriteFolderControls,
   renderStatsForWorks,
   renderWorks,
@@ -32,7 +31,6 @@ export function createWorkActions({
 
       if (control) {
         updateWorkFavorite(workId, optimisticFavorite);
-        updateCurrentWorkFavorite(workId, optimisticFavorite);
         syncFavoriteControl(control, optimisticFavorite, true);
       }
 
@@ -40,7 +38,6 @@ export function createWorkActions({
         const data = await api(`/api/favorites/${encodeURIComponent(workId)}`, { method: "POST" });
         state.favoriteFolders = data.folders || state.favoriteFolders;
         updateWorkFavorite(workId, data.favorite, data.favoriteFolder);
-        updateCurrentWorkFavorite(workId, data.favorite, data.favoriteFolder);
         if (control) syncFavoriteControl(control, data.favorite, false);
         if (state.library) state.library.user = data.user;
 
@@ -58,7 +55,6 @@ export function createWorkActions({
           }
           renderWorks(state.activeView === "favorites" ? "还没有收藏。" : "没有匹配的作品。");
         }
-        onCurrentWorkFavoriteChanged(state.currentWork);
         return data;
       } catch (error) {
         restoreFavoriteSnapshot(snapshot);
@@ -92,10 +88,6 @@ export function createWorkActions({
       updateWorkFavoriteFolder(work.id, data.favorite);
       if (state.library) state.library.user = data.user;
 
-      if (state.currentWork?.id === work.id) {
-        state.currentWork.favoriteFolderId = data.favorite.folderId;
-        state.currentWork.favoriteFolderName = data.favorite.folderName;
-      }
       let removedWorkIds = [];
       if (state.activeView === "favorites" && state.selectedFavoriteFolderId !== "all" && data.favorite.folderId !== state.selectedFavoriteFolderId) {
         removedWorkIds = [...new Set(state.works.filter((item) => item.id === work.id).map((item) => String(item.id)))];
@@ -138,7 +130,6 @@ export function createWorkActions({
       for (const work of state.works) {
         if (ids.has(String(work.id))) Object.assign(work, cleared);
       }
-      if (state.currentWork && ids.has(String(state.currentWork.id))) Object.assign(state.currentWork, cleared);
       if (state.activeView === "favorites") {
         removedWorkIds = state.works.filter(work => ids.has(String(work.id))).map(work => String(work.id));
         state.works = state.works.filter(work => !ids.has(String(work.id)));
@@ -149,7 +140,6 @@ export function createWorkActions({
       for (const id of ids) directFavoriteWrites.delete(id);
     }
     onCollectionStateChanged({ removedWorkIds });
-    onCurrentWorkFavoriteChanged(state.currentWork);
     return { ...data, removedWorkIds };
   }
 
@@ -168,19 +158,6 @@ export function createWorkActions({
     }
   }
 
-  function updateCurrentWorkFavorite(workId, favorite, favoriteFolder = null) {
-    if (state.currentWork?.id !== workId) return;
-    state.currentWork.favorite = favorite;
-    if (favorite && favoriteFolder) {
-      state.currentWork.favoriteFolderId = favoriteFolder.folderId;
-      state.currentWork.favoriteFolderName = favoriteFolder.folderName;
-    }
-    if (!favorite) {
-      state.currentWork.favoriteFolderId = "";
-      state.currentWork.favoriteFolderName = "";
-    }
-  }
-
   function updateWorkFavoriteFolder(workId, favoriteFolder) {
     for (const work of state.works) {
       if (work.id !== workId) continue;
@@ -189,16 +166,8 @@ export function createWorkActions({
     }
   }
 
-  function updateWorkSnapshot(nextWork) {
-    const index = state.works.findIndex((work) => work.id === nextWork.id);
-    if (index >= 0) state.works[index] = { ...state.works[index], ...nextWork };
-  }
-
   function captureFavoriteSnapshot(workId) {
     return {
-      currentWork: state.currentWork?.id === workId
-        ? { id: workId, ...pickFavoriteState(state.currentWork) }
-        : null,
       works: state.works
         .filter((work) => work.id === workId)
         .map((work) => ({ work, ...pickFavoriteState(work) }))
@@ -207,12 +176,9 @@ export function createWorkActions({
 
   function restoreFavoriteSnapshot(snapshot) {
     for (const item of snapshot.works) Object.assign(item.work, pickFavoriteState(item));
-    if (snapshot.currentWork && state.currentWork?.id === snapshot.currentWork.id) {
-      Object.assign(state.currentWork, pickFavoriteState(snapshot.currentWork));
-    }
   }
 
-  return { isFavoriteFolderPending, isFavoritePending, moveFavoriteToFolder, removeFavorites, syncFavoriteControl, toggleFavorite, updateWorkSnapshot };
+  return { isFavoriteFolderPending, isFavoritePending, moveFavoriteToFolder, removeFavorites, syncFavoriteControl, toggleFavorite };
 }
 
 function pickFavoriteState(work) {

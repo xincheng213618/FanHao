@@ -6,7 +6,7 @@
 ``utils.validators.sanitize_filename``，因此模板里出现的路径分隔符、非法字符会
 被统一清洗——模板语言本身不需要做安全校验。
 
-仅允许的变量（详见 ``ALLOWED_VARIABLES``）：
+下载器提供的变量：
   - ``id``: 作品 ID（视频/图集为 ``aweme_id``，音乐为 ``music_<music_id>``，
     直播为 ``room_id``）
   - ``title``: 作品标题或描述，空时为 ``no_title``
@@ -29,87 +29,13 @@ from typing import Any, Dict, Mapping, Optional
 
 from utils.validators import sanitize_filename
 
-# 允许用户在模板中使用的变量白名单（必须与文档、桌面 UI 帮助面板保持一致）。
-ALLOWED_VARIABLES = (
-    "id",
-    "title",
-    "author",
-    "author_id",
-    "date",
-    "year",
-    "month",
-    "day",
-    "time",
-    "hour",
-    "minute",
-    "second",
-    "timestamp",
-    "type",
-    "mode",
-)
-
 # 默认模板：与历史行为保持一致（`{date}_{title}_{id}`）。作者已经在上级目录，
 # 所以这里不重复放作者名。
 DEFAULT_FILE_TEMPLATE = "{date}_{title}_{id}"
 DEFAULT_FOLDER_TEMPLATE = "{date}_{title}_{id}"
 
-# 模板长度上限。既防用户贴进整段长文案，也给前端做一致校验。
-MAX_TEMPLATE_LENGTH = 200
-
 # 匹配 ``{var}`` 形式。不支持格式化说明符（:fmt）以降低心智负担。
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
-
-
-class TemplateValidationError(ValueError):
-    """模板语法或变量不合法。"""
-
-
-def validate_template(template: str, *, field_name: str = "template") -> None:
-    """校验模板可用（用于 API 层早退）。
-
-    规则：
-      - 长度 ≤ ``MAX_TEMPLATE_LENGTH``
-      - 不得包含裸 ``/`` 或 ``\\``（这两种字符会被视为路径分隔符而不再当文件名
-        的一部分，极易造成越级写入或层级错乱；清洗函数虽然会替换，但模板层
-        显式拒绝更清晰）
-      - 不得只包含空白或空串
-      - 至少引用一个允许变量（防止用户写成纯静态常量导致不同作品互相覆盖）
-      - 引用的变量必须在 ``ALLOWED_VARIABLES`` 白名单内
-
-    注意：``{id}`` **不再强制**。用户可选择不含作品 ID 的模板（例如用
-    ``{date} {hour}.{minute}.{second}_{title}_{type}`` 复刻 legacy 布局），靠
-    发布时间精确到秒来保证唯一性。代价是基于文件名的「磁盘级去重」
-    （``downloader_base`` 从文件名抠 15–20 位 aweme_id）会失效，跨作品去重只能
-    依赖数据库——这是用户的显式取舍，校验层不再代为阻止。
-    """
-    if not isinstance(template, str):
-        raise TemplateValidationError(f"{field_name} must be a string")
-
-    stripped = template.strip()
-    if not stripped:
-        raise TemplateValidationError(f"{field_name} must not be empty")
-
-    if len(template) > MAX_TEMPLATE_LENGTH:
-        raise TemplateValidationError(f"{field_name} must be <= {MAX_TEMPLATE_LENGTH} characters")
-
-    if "/" in template or "\\" in template:
-        raise TemplateValidationError(
-            f"{field_name} must not contain path separators ('/' or '\\\\')"
-        )
-
-    variables = _PLACEHOLDER_RE.findall(template)
-    if not variables:
-        raise TemplateValidationError(
-            f"{field_name} must reference at least one variable like {{id}}"
-        )
-
-    unknown = [v for v in variables if v not in ALLOWED_VARIABLES]
-    if unknown:
-        raise TemplateValidationError(
-            f"{field_name} uses unknown variable(s): "
-            + ", ".join(sorted(set(unknown)))
-            + f"; allowed: {', '.join(ALLOWED_VARIABLES)}"
-        )
 
 
 def render_template(

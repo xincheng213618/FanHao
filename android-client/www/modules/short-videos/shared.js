@@ -9,7 +9,7 @@ import {
   normalizeShortVideoSort,
   normalizeShortVideoSortForSource,
   normalizeShortVideoSource
-} from "../../js/short-video-route-contract.js?v=assets-7b1ec4efd8a5";
+} from "../../js/short-video-route-contract.js?v=assets-c4f42b9a8348";
 
 export const DEFAULT_LIMIT = 12;
 export const AUTHOR_INITIAL_COUNT = 24;
@@ -38,12 +38,6 @@ export function normalizeSort(value) {
   return normalizeShortVideoSort(value);
 }
 
-export function shortVideoSortLabel(value) {
-  const sort = normalizeSort(value);
-  const item = SHORT_VIDEO_SORT_OPTIONS.find(([key]) => key === sort);
-  return item?.[1] || "时间倒序";
-}
-
 export function normalizeSource(value) {
   return normalizeShortVideoSource(value);
 }
@@ -62,14 +56,6 @@ export {
   normalizeFollowingAuthorFilter,
   normalizeFollowingAuthorSort
 };
-
-export function formatDuration(ms) {
-  const seconds = Math.round(Number(ms || 0) / 1000);
-  if (!seconds) return "";
-  const minutes = Math.floor(seconds / 60);
-  const remain = seconds % 60;
-  return `${minutes}:${String(remain).padStart(2, "0")}`;
-}
 
 export function formatDate(value) {
   if (!value) return "";

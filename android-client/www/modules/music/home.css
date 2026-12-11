@@ -36,7 +36,6 @@ body.music-mobile-view {
 body.music-mobile-view .music-mobile-play-all,
 body.music-mobile-view .music-mobile-icon-button.primary,
 body.music-mobile-view .music-mobile-search-recovery-action.primary,
-body.music-mobile-view .music-mobile-search-playback-action button:not(.secondary),
 body.music-mobile-view .music-mobile-search-best-match > em,
 body.music-mobile-view .music-mobile-settings-switch.active {
   border-color: var(--music-accent);
@@ -1669,32 +1668,6 @@ body.music-mobile-view .music-mobile-search-filter-menu[open] > .music-mobile-se
   body.music-mobile-view .music-mobile-search-content-region .music-mobile-track-match {
     max-width: 100%;
   }
-}
-
-body.music-mobile-view .music-mobile-search-playback-action {
-  min-height: 44px;
-  border: 0;
-  border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-  padding: 5px 2px;
-  background: transparent;
-}
-
-body.music-mobile-view .music-mobile-search-playback-action button {
-  min-height: 32px;
-  padding: 0 13px;
-  color: var(--music-accent-ink);
-  font-size: 11px;
-}
-
-body.music-mobile-view .music-mobile-search-playback-action small {
-  display: none;
-}
-body.music-mobile-view .music-mobile-search-playback-action button.secondary {
-  border: 0;
-  background: var(--field);
-  color: var(--ink);
 }
 
 body.music-mobile-view .music-mobile-search-discovery {

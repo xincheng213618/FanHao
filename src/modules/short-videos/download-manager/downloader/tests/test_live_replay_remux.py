@@ -116,7 +116,7 @@ async def test_remux_timeout_kills_reaps_and_removes_partial_output(monkeypatch,
     downloader, api_client = _build_downloader(tmp_path)
     process = _FakeRemuxProcess(block=True)
     monkeypatch.setattr("core.ffmpeg.shutil.which", lambda _name: "ffmpeg")
-    monkeypatch.setattr("core.live_replay_downloader._REMUX_TIMEOUT_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr("core.live_replay_downloader._REMUX_TIMEOUT_SECONDS", 0)
 
     async def fake_create(*args, **_kwargs):
         Path(args[-1]).write_bytes(b"partial")
@@ -128,7 +128,7 @@ async def test_remux_timeout_kills_reaps_and_removes_partial_output(monkeypatch,
         downloader._remux_tracks(
             tmp_path / "video.mp4", tmp_path / "audio.mp4", tmp_path / "replay.mp4"
         ),
-        timeout=0.2,
+        timeout=5,
     )
 
     assert result is False

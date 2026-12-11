@@ -556,7 +556,6 @@ try {
     const video = { id: "v", sourcePath: "[A] fixture/video.mp4", progress: { positionMs: 42000 } };
     const work = { id: "a", title: "Current title", favorite: true, favoriteFolderId: "default", favoriteFolderName: "默认", localMarkers: ["A"], relativePath: "[A] fixture", videos: [video] };
     await reply(f, f.load(), { works: [work], total: 1 });
-    f.state.currentWork = { ...work, title: "Current detail title" };
     f.deps.beginFavoriteUi = options => {
       entries.push(options);
       return { settle(result) { settlements.push(result); return true; }, finish() { finished++; } };
@@ -567,7 +566,7 @@ try {
     assert.equal(entries[0].requestedFolderId, "folder-b", "actual folder UI ownership must receive the explicit failed destination");
     f.requests.at(-1).reject(new Error("synthetic folder target failure")); await failed;
     assert.equal(control.value, "default"); assert.equal(control.disabled, false); assert.equal(actions.isFavoriteFolderPending("a"), false);
-    assert.equal(work.favoriteFolderId, "default"); assert.equal(f.state.currentWork.favoriteFolderId, "default");
+    assert.equal(work.favoriteFolderId, "default");
     const retried = actions.moveFavoriteToFolder(work, entries[0].requestedFolderId, control), request = f.requests.at(-1);
     assert.equal(entries[1].requestedFolderId, "folder-b", "a repeated retry must not infer its target from the rolled-back selection");
     assert.deepEqual(request.options.body, { folderId: "folder-b" });
@@ -575,8 +574,8 @@ try {
     assert.equal(f.requests.length, 3, "a pending folder retry must share the existing per-work write gate");
     request.resolve({ favorite: { folderId: "folder-b", folderName: "B" }, folders: [] }); await retried;
     assert.equal(actions.isFavoriteFolderPending("a"), false); assert.equal(control.disabled, false);
-    assert.equal(work.favoriteFolderId, "folder-b"); assert.equal(f.state.currentWork.favoriteFolderId, "folder-b");
-    assert.equal(work.title, "Current title"); assert.equal(f.state.currentWork.title, "Current detail title");
+    assert.equal(work.favoriteFolderId, "folder-b");
+    assert.equal(work.title, "Current title");
     assert.equal(work.videos[0], video); assert.equal(video.progress.positionMs, 42000); assert.deepEqual(work.localMarkers, ["A"]); assert.equal(work.relativePath, "[A] fixture");
     assert.equal(f.state.collectionRawLoaded, 1); assert.equal(f.state.collectionTotal, 1); assert.equal(finished, 2); assert.equal(settlements.length, 2); assert.deepEqual(f.errors, []);
   });

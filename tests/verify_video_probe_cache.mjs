@@ -18,7 +18,7 @@ const file = (id = "video", version = 1) => ({ id, path: `fixture/${id}.mp4`, ex
 
 function fixture(options = {}) {
   const calls = [], writes = [], disk = new Map();
-  let stats = 0, syncProbes = 0;
+  let stats = 0;
   const stat = (source) => {
     stats++;
     const value = disk.get(source);
@@ -27,13 +27,12 @@ function fixture(options = {}) {
   };
   const service = createVideoProbeService({
     directVideoExts: new Set([".mp4"]), ffprobePath: "fixture-ffprobe", hasNvenc: false,
-    cacheLimit: options.cacheLimit ?? 3, safeStat: stat, statFile: async (source) => stat(source),
+    cacheLimit: options.cacheLimit ?? 3, statFile: async (source) => stat(source),
     execFileFn: (_exe, args, _opts, callback) => calls.push({ path: args.at(-1), callback }),
-    spawnSyncFn: () => { syncProbes++; return { status: 0, stdout: output() }; },
     persistentCache: { get: () => ({ hit: false }), set: (source, signature, value) => writes.push({ source, signature, value }) },
     ...options
   });
-  return { service, calls, writes, disk, stats: () => stats, syncProbes: () => syncProbes,
+  return { service, calls, writes, disk, stats: () => stats,
     source: (entry, identity = {}) => disk.set(entry.path, { size: entry.size ?? 1, mtimeMs: entry.size ?? 1, dev: 1, ino: 1, ...identity }) };
 }
 
@@ -139,8 +138,8 @@ async function verifyClearAndRetention() {
     assert.equal(retained.service.diagnostics().owners, 0);
   }
   const persisted = fixture({ persistentCache: { get: () => ({ hit: true, value: { duration: 7 } }) } });
-  for (let i = 0; i < 20; i++) assert.equal(persisted.service.probeCached(file(`persisted-${i}`)).duration, 7);
-  assert.deepEqual(persisted.service.diagnostics(), { cached: 3, resolved: 3, owners: 0, inflight: 0 }, "synchronous persistent hits must share the same retention limits");
+  for (let i = 0; i < 20; i++) assert.equal((await persisted.service.probeCachedAsync(file(`persisted-${i}`))).duration, 7);
+  assert.deepEqual(persisted.service.diagnostics(), { cached: 3, resolved: 3, owners: 0, inflight: 0 }, "persistent hits must share the same retention limits");
   const source = file("mutable"); retained.source(source);
   const pending = retained.service.probeCachedAsync(source);
   source.path = "fixture/reassigned.mp4";
@@ -209,8 +208,8 @@ async function verifyPersistentPointReads() {
       const persistentCache = factory({ getDb: () => controlledDb, now: () => updatedAt, warn: () => {} });
       assert.equal(persistentCache.start(), true);
       const service = fixture({ cacheLimit: 512, persistentCache,
-        safeStat: () => assert.fail("persisted identities need no stat"), statFile: async () => assert.fail("persisted identities need no stat"),
-        spawnSyncFn: () => assert.fail("persisted identities need no FFprobe"), execFileFn: () => assert.fail("persisted identities need no FFprobe") }).service;
+        statFile: async () => assert.fail("persisted identities need no stat"),
+        execFileFn: () => assert.fail("persisted identities need no FFprobe") }).service;
       const result = { persistentCache, service, counts }; owners.push(result); return result;
     }
     const previous = owner(legacyFactory), current = owner(measuredFactory);
@@ -228,8 +227,7 @@ async function verifyPersistentPointReads() {
       const reads = current.counts.reads;
       const entry = file(`persisted-${index}`);
       assert.deepEqual(await current.service.playInfoForFileAsync(entry), await previous.service.playInfoForFileAsync(entry));
-      assert.deepEqual(current.service.playInfoForFile(entry), previous.service.playInfoForFile(entry));
-      assert.equal(current.counts.reads, reads + (index % 5 ? 0 : 2),
+      assert.equal(current.counts.reads, reads + (index % 5 ? 0 : 1),
         "positive hot probes skip SQLite, and each failure checks its durable retry window");
     }
 
@@ -251,7 +249,7 @@ async function verifyPersistentPointReads() {
     }
     db.prepare("DELETE FROM video_probe_cache WHERE file_id=?").run(entry.id);
     assert.deepEqual(current.persistentCache.get(entry, signature), { hit: false, value: null });
-    console.log(JSON.stringify({ persistentPointReads: 1000, playbackDtoOracles: 1200, startupRowsBefore: previous.counts.fullRows, startupRowsAfter: current.counts.fullRows }));
+    console.log(JSON.stringify({ persistentPointReads: 1000, playbackDtoOracles: 1100, startupRowsBefore: previous.counts.fullRows, startupRowsAfter: current.counts.fullRows }));
   } finally { for (const owner of owners) await owner.service.stop(); db.close(); }
 }
 
@@ -300,7 +298,7 @@ async function verifyPersistentFailures() {
     db.close();
     assert.deepEqual(cache.get(entry, signature), { hit: false, value: null });
     assert.equal(cache.set(entry, signature, { duration: 9 }), false);
-    playback = fixture({ persistentCache: cache, safeStat: () => null, statFile: async () => null,
+    playback = fixture({ persistentCache: cache, statFile: async () => null,
       execFileFn: () => assert.fail("closed-cache fallback must not launch a real probe") }).service;
     const response = await playback.playInfoForFileAsync(entry);
     assert.equal(response.mode, "direct"); assert.equal(response.duration, null);
@@ -377,7 +375,7 @@ async function verifyHttpResponsiveness() {
   const children = [];
   const service = createVideoProbeService({
     directVideoExts: new Set([".mp4"]), ffprobePath: "synthetic-probe", hasNvenc: false,
-    safeStat: () => ({ size: 1, mtimeMs: 1 }), statFile: async () => ({ size: 1, mtimeMs: 1 }),
+    statFile: async () => ({ size: 1, mtimeMs: 1 }),
     execFileFn: (_exe, _args, options, callback) => {
       const child = execFile(process.execPath, ["-e", `setTimeout(() => process.stdout.write(${JSON.stringify(output(42))}), 350)`], options, callback);
       children.push(new Promise((resolve) => child.once("close", resolve)));
@@ -434,7 +432,6 @@ async function verifyRetryAfterFailedProbe() {
     assert.equal((await reopened.service.playInfoForFileAsync(entry)).duration, null);
     assert.equal(reopened.calls.length, 0, "an unchanged failing file backs off even across reopened services");
     assert.equal((await original.service.playInfoForFileAsync(alternate)).duration, null);
-    assert.equal(original.service.playInfoForFile(alternate).duration, null);
     assert.deepEqual(cacheStamp.get(alternate.id), diskFailure, "reads through another signature cannot extend the backoff");
 
     clock += 2_000;

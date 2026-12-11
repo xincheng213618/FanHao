@@ -7017,10 +7017,6 @@ export function createShortVideoPage(deps) {
     return Boolean(activeGalleryPlayer()?.shortVideoGalleryDragEnd?.(deltaX, velocityX));
   }
 
-  function cancelActiveGalleryDrag() {
-    return Boolean(activeGalleryPlayer()?.shortVideoGalleryDragCancel?.());
-  }
-
   function isShortVideoKeyboardControl(target) {
     return Boolean(target?.closest?.("input, textarea, select, button, a, [contenteditable='true'], [role='button'], [role='tab'], [role='slider']"));
   }

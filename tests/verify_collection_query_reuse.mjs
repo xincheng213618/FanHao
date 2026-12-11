@@ -109,6 +109,23 @@ const real = fixture(createCollectionQueryService, 150);
 assert.equal(JSON.stringify(read(real, "favorites", { sort: "ratingDesc" })),
   JSON.stringify(read(fixture(currentFactory, 150), "favorites", { sort: "ratingDesc" })), "exported owner matches inspected factory");
 
+const preparation = [];
+const prepared = fixture(deps => createCollectionQueryService({
+  ...deps,
+  prewarmCoreWorkCovers: works => preparation.push(`cover:${works.length}`),
+  prewarmVideoProbesForWorks: works => preparation.push(`video:${works.length}`),
+  prewarmWorkInfoDetails: works => preparation.push(`info:${works.length}`),
+  publicWork(work) {
+    preparation.push(`public:${work.id}`);
+    return deps.publicWork(work);
+  },
+  prewarmRemoteImagesForWorks: works => preparation.push(`image:${works.length}`)
+}), 3);
+const preparedPage = read(prepared, "history", { limit: "2" });
+assert.deepEqual(preparation, ["cover:2", "video:2", "info:2", "public:0", "public:1", "image:2"],
+  "collection pages must batch-prepare details before presentation and warm visible media afterward");
+assert.deepEqual(preparedPage.works.map(work => work.id), ["0", "1"], "collection page preparation must preserve order");
+
 for (const change of [owner => { owner.state.user = "bob:1"; }, owner => { owner.state.work = "info-2"; },
   owner => { owner.library.scannedAt = "scan-2"; }, owner => { owner.library.worksById.set("new", {}); }]) {
   const owners = pair(100);

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -195,7 +197,8 @@ try {
   }
 
   const runtimeDbPath = path.join(tempRoot, "runtime.sqlite");
-  const runtimeOpened = [];
+  const runtimeOpened = Promise.withResolvers();
+  const spawn = childProcess.spawn;
   let downloaded = null;
   const runtime = createShortVideosRuntime({
     dbPath: runtimeDbPath,
@@ -218,9 +221,6 @@ try {
       rootDir: path.join(tempRoot, "cache"),
       scheduleCleanup() {},
       touch() {}
-    },
-    runtimeTestHooks: {
-      openLocalTarget(target) { runtimeOpened.push(target); }
     }
   });
   try {
@@ -236,6 +236,11 @@ try {
       database.close();
     }
 
+    childProcess.spawn = (command, args) => {
+      runtimeOpened.resolve({ command, args });
+      return { unref() {} };
+    };
+    syncBuiltinESMExports();
     const localResponse = {};
     assert.equal(await runtime.routeApi(
       { method: "POST", body: { action: "open-author-folder" } },
@@ -243,10 +248,17 @@ try {
       new URL("http://127.0.0.1/api/short-videos/7677261409160852073/local-action")
     ), true);
     assert.equal(localResponse.status, 200);
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.deepEqual(runtimeOpened, [
-      { action: "open-author-folder", path: authorRoot, type: "folder" }
-    ], "runtime API wiring must schedule the server-resolved author directory");
+    let timeout;
+    try {
+      const spawned = await Promise.race([runtimeOpened.promise,
+        new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("no folder open command")), 1000); })]);
+      assert.deepEqual(spawned, {
+        command: { win32: "explorer.exe", darwin: "open" }[process.platform] || "xdg-open",
+        args: [authorRoot]
+      }, "runtime API wiring must schedule the server-resolved author directory");
+    } finally {
+      clearTimeout(timeout);
+    }
 
     const downloadResponse = {};
     assert.equal(await runtime.routeMedia(
@@ -258,6 +270,8 @@ try {
     assert.equal(downloaded?.file?.path, sourcePath, "attachment route must bypass playback renditions and return the original source");
     assert.equal(downloaded?.fileName, path.basename(sourcePath));
   } finally {
+    childProcess.spawn = spawn;
+    syncBuiltinESMExports();
     await runtime.stop();
     runtime.store.close();
   }

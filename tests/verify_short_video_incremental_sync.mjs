@@ -216,14 +216,31 @@ try {
   // journal events rather than timestamp-watermark guesses.
   source.exec("UPDATE links SET digg_count=100 WHERE id=1");
   const beforeFailure = cursor();
-  assert.throws(() => sync({ syncTestHooks: { beforeCheckpoint() { throw new Error("injected checkpoint failure"); } } }), /checkpoint failure/);
+  target.exec(`CREATE TRIGGER fixture_checkpoint_failure BEFORE INSERT ON short_video_meta
+    WHEN NEW.key = '${DOWNLOAD_MANAGER_CHANGE_CURSOR}' BEGIN SELECT RAISE(ABORT, 'injected checkpoint failure'); END`);
+  try {
+    assert.throws(() => sync(), /checkpoint failure/);
+  } finally {
+    target.exec("DROP TRIGGER fixture_checkpoint_failure");
+  }
   assert.equal(cursor(), beforeFailure);
   assert.equal(video("100000000000000001").digg_count, 99, "target rows and cursor roll back together");
   sync();
   assert.equal(video("100000000000000001").digg_count, 100);
   assert.equal(video("100000000000000001").author_name, "Renamed", "metadata imports retain the best current author profile");
   source.exec("UPDATE links SET digg_count=101 WHERE id=1");
-  sync({ syncTestHooks: { afterSnapshot() { source.exec("UPDATE links SET digg_count=102 WHERE id=1"); } } });
+  const exec = DatabaseSync.prototype.exec;
+  let editedDuringSnapshot = false;
+  DatabaseSync.prototype.exec = function(sql) {
+    if (!editedDuringSnapshot && this !== source && this.isTransaction && path.resolve(this.location() || "") === sourcePath
+      && sql.startsWith("CREATE TEMP TABLE IF NOT EXISTS short_video_sync_membership")) {
+      editedDuringSnapshot = true;
+      source.exec("UPDATE links SET digg_count=102 WHERE id=1");
+    }
+    return exec.call(this, sql);
+  };
+  try { sync(); } finally { DatabaseSync.prototype.exec = exec; }
+  assert.equal(editedDuringSnapshot, true, "the new journal entry must land during the source transaction");
   assert.equal(video("100000000000000001").digg_count, 101, "a batch reads one coherent source snapshot");
   sync();
   assert.equal(video("100000000000000001").digg_count, 102, "writes during the snapshot survive the acknowledgement");

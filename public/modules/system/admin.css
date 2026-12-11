@@ -27,8 +27,7 @@
     transform 140ms ease;
 }
 
-.admin-modal[aria-hidden="true"],
-.detail-drawer[aria-hidden="true"] {
+.admin-modal[aria-hidden="true"] {
   display: none;
 }
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverFanHaoModuleDefinitions } from "../src/fanhao/module-registry.js";
+import { loadModuleEntries } from "../src/fanhao/module-registry.js";
 import { staticCacheControl } from "../src/platform/server/static-files.js";
 import { createVerificationAdvisories } from "./verification_advisories.mjs";
 import { mergeAndroidModuleCatalog } from "../android-client/www/js/android-module-registry.js";
@@ -15,7 +15,7 @@ const webModulesDir = path.join(root, "public", "modules");
 const androidClientDir = path.join(root, "android-client", "www");
 const androidModulesDir = path.join(androidClientDir, "modules");
 const androidPlatformDir = path.join(androidClientDir, "platform");
-const definitions = await discoverFanHaoModuleDefinitions({ modulesDir });
+const definitions = (await loadModuleEntries(modulesDir)).map(entry => entry.definition);
 const byId = new Map(definitions.map((definition) => [definition.id, definition]));
 const requiredModules = ["fanhao", "photos", "media", "novels", "short-videos", "music"];
 const advisories = createVerificationAdvisories("module-structure");
@@ -217,7 +217,7 @@ const androidNovelCardRender = androidNovelViews.slice(
 assert(androidNovelViews.includes("novel-mobile-search-page-head") && androidNovelEntry.includes('{ view: "novelSearch"'), "novels must open search as a dedicated module page");
 advisories.check(androidNovelEntry.includes('nav.setAttribute("aria-label", "小说分类")') && !androidNovelEntry.includes('{ label: "本地", source: "local" }'), "novel navigation changed from the former category-only top chrome; review the new hierarchy");
 advisories.check(androidNovelViews.includes('item.name && item.name !== "待分类"') && androidNovelViews.includes("cover.append(title)"), "novel shelf no longer follows the former category-suppressed, title-on-cover presentation; review the new information hierarchy");
-advisories.check(!androidNovelListRender.includes("createNovelControls") && !androidNovelListRender.includes("createRecentStrip"), "novel home now includes library controls or a continue-reading rail; review first-screen density");
+advisories.check(!androidNovelListRender.includes("createNovelControls") && !androidNovelListRender.includes("novel-mobile-recent"), "novel home now includes library controls or a continue-reading rail; review first-screen density");
 advisories.check(
   androidNovelCardRender.includes("card.append(cover, body)") && androidNovelCardRender.includes('meta.textContent = book.author'),
   "novel shelf card markup changed from the compact cover-and-author baseline; review the new information hierarchy"
@@ -291,8 +291,6 @@ for (const relativePath of requiredShortVideoParts) {
 for (const obsoletePath of ["panels/author-panel.js", "panels/playback-panels.js", "platform/native-player.js", "player/interactions.js", "player/media-cache.js", "player/reel-controller.js", "styles/author-panel.css", "styles/reel.css", "styles/playback-panels.css"]) {
   assert(!fs.statSync(path.join(shortVideoClientDir, obsoletePath), { throwIfNoEntry: false }), `legacy Android WebView player must stay removed: ${obsoletePath}`);
 }
-const shortVideoFacade = fs.readFileSync(path.join(shortVideoClientDir, "short-video-views.js"), "utf8").trim();
-assert(/^export \{ createShortVideoViews \} from /.test(shortVideoFacade), "short-video-views.js must stay a compatibility facade");
 for (const filePath of sourceFiles(shortVideoClientDir)) {
   const lineCount = fs.readFileSync(filePath, "utf8").split(/\r?\n/).length;
   advisories.check(lineCount <= 600, `Android short-video JS file is over 600 lines; review its responsibilities: ${relative(filePath)} (${lineCount})`);

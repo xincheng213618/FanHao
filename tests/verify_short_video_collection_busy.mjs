@@ -10,7 +10,6 @@ import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 
 import { fetchJson as androidFetchJson } from "../android-client/www/js/api.js";
-import { retryShortVideoCollectionRequest as retryAndroidCollectionRequest } from "../android-client/www/modules/short-videos/collections/request.js";
 import { createApiClient } from "../public/js/api.js";
 import { retryShortVideoCollectionRequest as retryWebCollectionRequest } from "../public/modules/short-videos/collection-request.js";
 import { routeShortVideoApi } from "../src/modules/short-videos/server/routes.js";
@@ -947,47 +946,42 @@ async function verifyApiErrorMetadata() {
 }
 
 async function verifySelectiveRetryPolicy() {
-  for (const [client, retry] of [
-    ["Web", retryWebCollectionRequest],
-    ["Android", retryAndroidCollectionRequest]
-  ]) {
-    let calls = 0;
-    let sideEffects = 0;
-    const sleeps = [];
-    const value = await retry(() => {
-      calls += 1;
-      if (calls < 3) throw Object.assign(new Error("temporary busy"), { status: 503, retryable: true });
-      sideEffects += 1;
-      return `${client}-ok`;
-    }, {
-      delaysMs: [7, 11],
-      sleep: async (delayMs) => { sleeps.push(delayMs); }
-    });
-    assert.equal(value, `${client}-ok`);
-    assert.equal(calls, 3, `${client} must retry only the two transient BUSY responses`);
-    assert.deepEqual(sleeps, [7, 11]);
-    assert.equal(sideEffects, 1, `${client} retries must expose exactly one successful side effect`);
+  let calls = 0;
+  let sideEffects = 0;
+  const sleeps = [];
+  const value = await retryWebCollectionRequest(() => {
+    calls += 1;
+    if (calls < 3) throw Object.assign(new Error("temporary busy"), { status: 503, retryable: true });
+    sideEffects += 1;
+    return "Web-ok";
+  }, {
+    delaysMs: [7, 11],
+    sleep: async (delayMs) => { sleeps.push(delayMs); }
+  });
+  assert.equal(value, "Web-ok");
+  assert.equal(calls, 3, `Web must retry only the two transient BUSY responses`);
+  assert.deepEqual(sleeps, [7, 11]);
+  assert.equal(sideEffects, 1, `Web retries must expose exactly one successful side effect`);
 
-    for (const failure of [
-      Object.assign(new Error("permanent 503"), { status: 503, retryable: false }),
-      Object.assign(new Error("server failure"), { status: 500, retryable: true }),
-      Object.assign(new Error("name conflict"), { status: 409, retryable: false })
-    ]) {
-      let failureCalls = 0;
-      let failureSleeps = 0;
-      await assert.rejects(
-        () => retry(() => {
-          failureCalls += 1;
-          throw failure;
-        }, {
-          delaysMs: [1, 1],
-          sleep: async () => { failureSleeps += 1; }
-        }),
-        (error) => error === failure
-      );
-      assert.equal(failureCalls, 1, `${client} must fail immediately for HTTP ${failure.status}`);
-      assert.equal(failureSleeps, 0, `${client} must not delay a permanent HTTP ${failure.status}`);
-    }
+  for (const failure of [
+    Object.assign(new Error("permanent 503"), { status: 503, retryable: false }),
+    Object.assign(new Error("server failure"), { status: 500, retryable: true }),
+    Object.assign(new Error("name conflict"), { status: 409, retryable: false })
+  ]) {
+    let failureCalls = 0;
+    let failureSleeps = 0;
+    await assert.rejects(
+      () => retryWebCollectionRequest(() => {
+        failureCalls += 1;
+        throw failure;
+      }, {
+        delaysMs: [1, 1],
+        sleep: async () => { failureSleeps += 1; }
+      }),
+      (error) => error === failure
+    );
+    assert.equal(failureCalls, 1, `Web must fail immediately for HTTP ${failure.status}`);
+    assert.equal(failureSleeps, 0, `Web must not delay a permanent HTTP ${failure.status}`);
   }
 }
 
@@ -1003,10 +997,10 @@ async function verifyShortLockWrites() {
   const collection = created.payload.collection;
   assert.equal(countRows(dbPath, "SELECT COUNT(*) AS count FROM short_video_collections WHERE normalized_name = ?", ["短锁恢复"]), 1, "retried create must commit exactly once");
 
-  const added = await withPythonWriteLock(dbPath, 900, () => retryAndroidCollectionRequest(
+  const added = await withPythonWriteLock(dbPath, 900, () => retryWebCollectionRequest(
     () => requestJson(`/api/short-videos/collections/${collection.id}/videos/busy-video-a`, { method: "PUT" })
   ));
-  assert.equal(added.payload.added, true, "a single Android add action must survive a short Python writer lock");
+  assert.equal(added.payload.added, true, "a single Web add action must survive a short Python writer lock");
   assert.equal(countMemberships(dbPath, collection.id, "busy-video-a"), 1, "retried add must keep one membership row");
 
   const removed = await withPythonWriteLock(dbPath, 900, () => retryWebCollectionRequest(
@@ -1016,10 +1010,10 @@ async function verifyShortLockWrites() {
   assert.equal(countMemberships(dbPath, collection.id, "busy-video-a"), 0, "retried remove must not leave duplicate side effects");
 
   await requestJson(`/api/short-videos/collections/${collection.id}/videos/busy-video-a`, { method: "PUT" });
-  const deleted = await withPythonWriteLock(dbPath, 900, () => retryAndroidCollectionRequest(
+  const deleted = await withPythonWriteLock(dbPath, 900, () => retryWebCollectionRequest(
     () => requestJson(`/api/short-videos/collections/${collection.id}`, { method: "DELETE" })
   ));
-  assert.equal(deleted.payload.ok, true, "a single Android delete action must survive a short Python writer lock");
+  assert.equal(deleted.payload.ok, true, "a single Web delete action must survive a short Python writer lock");
   assert.equal(countRows(dbPath, "SELECT COUNT(*) AS count FROM short_video_collections WHERE id = ?", [collection.id]), 0, "retried collection delete must commit exactly once");
   assert.equal(countMemberships(dbPath, collection.id, "busy-video-a"), 0, "retried collection delete must preserve cascade atomicity");
   assert.equal(mutationEvents - startEvents, 5, "each successful logical mutation must publish exactly one invalidation event");

@@ -52,7 +52,6 @@ export function createShortVideoDeleteJobService({
   deleteStoredCovers,
   displayPath = (value) => value,
   fsOps = fs,
-  hooks = {},
   leaseDurationMs = 30_000,
   now = () => new Date().toISOString(),
   ownerId: configuredOwnerId = "",
@@ -814,21 +813,19 @@ export function createShortVideoDeleteJobService({
     }
   }
 
-  async function buildTargetedReferenceSnapshot(db, hookContext = {}) {
+  async function buildTargetedReferenceSnapshot(db, { targetVideoIds = [], jobId } = {}) {
     assertOpen();
-    const selectedIds = uniqueStrings(hookContext.targetVideoIds || [], 10_000);
+    const selectedIds = uniqueStrings(targetVideoIds, 10_000);
     const rows = new Map();
     const remember = (row) => {
       if (!row) return;
       rows.set(referenceOwnerKey(row), row);
     };
     for (const row of referenceRowsForVideoIds(db, selectedIds)) remember(row);
-    if (hookContext.jobId) {
-      for (const row of referenceRowsForItems(db, readItems(db, hookContext.jobId))) remember(row);
+    if (jobId) {
+      for (const row of referenceRowsForItems(db, readItems(db, jobId))) remember(row);
     }
     for (const row of unresolvedReferenceRows(db)) remember(row);
-
-    await invokeHook(hooks.afterReferenceSnapshot, hookContext);
 
     const probeCache = createReferenceProbeCache();
     const refreshed = [];
@@ -1093,7 +1090,6 @@ export function createShortVideoDeleteJobService({
         if (replay) return replay;
       }
       const referenceSnapshot = await buildTargetedReferenceSnapshot(db, {
-        phase: "plan",
         targetVideoIds: (rows || []).map((row) => row?.id)
       });
       const persisted = await persistPlan(db, rows, options, referenceSnapshot, executionToken, identity);
@@ -1102,11 +1098,8 @@ export function createShortVideoDeleteJobService({
       transferExecution(preflightKey, job.id, executionToken);
       executionKey = job.id;
       try {
-        await invokeHook(hooks.afterPlanPersisted, publicHookJob(job));
         await isolatePlannedFiles(db, job.id);
-        await invokeHook(hooks.afterAllIsolated, publicHookJob(readJob(db, job.id)));
         await commitRows(db, job.id);
-        await invokeHook(hooks.afterDatabaseCommit, publicHookJob(readJob(db, job.id)));
       } catch (error) {
         const current = readJob(db, job.id);
         if (!current) throw error;
@@ -1116,10 +1109,6 @@ export function createShortVideoDeleteJobService({
           return executionResult(db, current.id);
         }
         rememberPending(db, current.id, "rollback_pending", "rollback", error);
-        await invokeHook(hooks.afterDeletePendingRemembered, {
-          jobId: current.id,
-          errorCode: String(error?.code || "SHORT_VIDEO_DELETE_FAILED")
-        });
         try {
           const recovered = await recoverOne(db, current.id, executionToken);
           if (identity.operationId) {
@@ -1306,21 +1295,12 @@ export function createShortVideoDeleteJobService({
       throw codedError("逻辑删除封面清理作业不完整", "SHORT_VIDEO_DELETE_OPERATION_INCOMPLETE");
     }
     const result = sanitizedJobResult(job);
-    let coverCleanupCompleted = false;
     try {
-      await invokeHook(hooks.beforeLogicalCoverCleanup, { jobId: String(job.id || "") });
       result.deletedStoredCovers = Number(deleteStoredCovers?.(videoIds(job), coverDeleteReceipt(job)) || 0);
-      coverCleanupCompleted = true;
     } catch (error) {
       if (isCoverReceiptConflict(error)) throw error;
       result.coverCleanupError = String(error?.message || error);
       warn?.("[short-video-cover-delete]", result.coverCleanupError);
-    }
-    if (coverCleanupCompleted) {
-      await invokeHook(hooks.afterLogicalCoverCleanup, {
-        jobId: String(job.id || ""),
-        deletedStoredCovers: Number(result.deletedStoredCovers || 0)
-      });
     }
     const finalResult = sanitizedJobResult({ ...job, result_json: JSON.stringify(result) }, result);
     return finalizeLogicalCleanup(db, job, finalResult);
@@ -1437,11 +1417,6 @@ export function createShortVideoDeleteJobService({
     const preRows = requestedIds.map((id) => preRowsById.get(id));
     const preReferences = referencesFromRows(referenceSnapshot || []);
     const items = await planItems(db, jobId, token, preRows, preReferences);
-    await invokeHook(hooks.beforePlanTransaction, {
-      jobId,
-      scope: String(options.scope || "single"),
-      videoIds: requestedIds.slice()
-    });
     beginImmediate(db);
     try {
       if (identity.operationId) {
@@ -1792,7 +1767,6 @@ export function createShortVideoDeleteJobService({
         throw codedError("隔离目录与持久计划不一致", "SHORT_VIDEO_DELETE_QUARANTINE_MISMATCH");
       }
       assertPathMissing(item.quarantine_path, "隔离目标已被占用");
-      await invokeHook(hooks.beforeItemIsolated, { jobId, ordinal: item.ordinal });
 
       beginImmediate(db);
       try {
@@ -1822,7 +1796,6 @@ export function createShortVideoDeleteJobService({
         throw error;
       }
 
-      await invokeHook(hooks.afterItemIsolationIntent, { jobId, ordinal: item.ordinal });
       const isolated = await publishManagedFileNoReplaceAndCaptureSource(
         db,
         requireOwnedJob(db, jobId),
@@ -1873,7 +1846,6 @@ export function createShortVideoDeleteJobService({
         rollback(db);
         throw error;
       }
-      await invokeHook(hooks.afterItemIsolated, { jobId, ordinal: planned.ordinal });
     }
     updateJob(db, jobId, { status: "running", phase: "isolated", error: "", errorCode: "" });
   }
@@ -1882,12 +1854,11 @@ export function createShortVideoDeleteJobService({
     const job = requireOwnedJob(db, jobId);
     const executionToken = requireActiveExecutionToken(jobId);
     const ids = videoIds(job);
-    await invokeHook(hooks.beforeDatabaseCommit, publicHookJob(job));
     const preparedItems = new Map();
     for (const item of readItems(db, jobId)) {
       preparedItems.set(item.ordinal, await assertItemReadyForCommit(item, job));
     }
-    await buildTargetedReferenceSnapshot(db, { phase: "commit", jobId });
+    await buildTargetedReferenceSnapshot(db, { jobId });
     beginImmediate(db);
     try {
       const current = readJob(db, jobId);
@@ -2019,7 +1990,7 @@ export function createShortVideoDeleteJobService({
       result.deletedStoredCovers = Number(currentJob.deleted_stored_covers || 0);
     }
 
-    await buildTargetedReferenceSnapshot(db, { phase: "cleanup", jobId });
+    await buildTargetedReferenceSnapshot(db, { jobId });
     beginImmediate(db);
     try {
       const current = requireOwnedJob(db, jobId);
@@ -2086,7 +2057,6 @@ export function createShortVideoDeleteJobService({
         rollback(db);
         throw error;
       }
-      await invokeHook(hooks.afterItemCleaned, { jobId, ordinal: planned.ordinal });
     }
 
     const finalItems = readItems(db, jobId);
@@ -2202,7 +2172,6 @@ export function createShortVideoDeleteJobService({
         rollback(db);
         throw error;
       }
-      await invokeHook(hooks.afterItemRestored, { jobId, ordinal: planned.ordinal });
     }
     finalizeOwnedDirectories(db, job, readItems(db, jobId));
     finishJob(db, jobId, "rolled_back", buildResult(db, jobId));
@@ -2276,7 +2245,6 @@ export function createShortVideoDeleteJobService({
     try {
       const job = claim(db, jobId, token);
       if (!job) return readJob(db, jobId);
-      if (ownsExecution) await invokeHook(hooks.afterRecoveryClaim, { jobId });
       if (job.phase === "logical_cleanup" && isKeyedJob(job)) {
         return await cleanupLogicalCommitted(db, job);
       }
@@ -2723,7 +2691,6 @@ export function createShortVideoDeleteJobService({
   async function cleanupIsolatedItem(db, job, item, candidate) {
     if (candidate.mode === "delete") {
       assertCleanupCandidateCheap(job, item, candidate);
-      await invokeHook(hooks.beforeQuarantineCleanup, { jobId: job.id, ordinal: item.ordinal });
       const action = beginFsAction(
         db,
         job,
@@ -2833,7 +2800,6 @@ export function createShortVideoDeleteJobService({
       } else if (candidate.guardOwned) moveOwnedGuardAside(db, item.original_path, job, item);
       else removeOwnedGuardTemp(db, job, item);
       assertPathMissing(item.original_path, "原文件位置已被其他文件占用");
-      await invokeHook(hooks.beforeItemRestored, { jobId: job.id, ordinal: item.ordinal });
       const restored = await publishManagedFileNoReplaceAndCaptureSource(
         db,
         job,
@@ -2843,7 +2809,6 @@ export function createShortVideoDeleteJobService({
         item.original_path,
         candidate.identity
       );
-      await invokeHook(hooks.afterRestoreRenamed, { jobId: job.id, ordinal: item.ordinal });
       removeOwnedGuardTemp(db, job, item);
       return restored;
     }
@@ -2897,7 +2862,6 @@ export function createShortVideoDeleteJobService({
     }
     assertGuardDestination(originalPath, root, expectedSource);
     checkpointGuardPublishMode(db, job.id, ordinal, "", GUARD_PUBLISH_HARDLINK);
-    await invokeHook(hooks.beforeGuardPublish, { jobId: job.id, ordinal, originalPath });
     let publishMode = GUARD_PUBLISH_HARDLINK;
     try {
       fsOps.linkSync(tempPath, originalPath);
@@ -2923,7 +2887,6 @@ export function createShortVideoDeleteJobService({
           || String(publicationIdentity.dev) !== String(expectedSource.dev)) {
           throw codedError("exclusive guard 初始身份无效", "SHORT_VIDEO_DELETE_GUARD_PUBLISH_IDENTITY_INVALID");
         }
-        await invokeHook(hooks.afterExclusiveGuardOpen, { jobId: job.id, ordinal, originalPath });
         checkpointExclusiveGuardPublishIdentity(db, job.id, ordinal, publicationIdentity);
         fsOps.writeFileSync(destinationHandle, content, "utf8");
         fsOps.fsyncSync(destinationHandle);
@@ -3695,12 +3658,6 @@ export function createShortVideoDeleteJobService({
     if (!evidenceEntry) {
       if (!sourceEntry) return failFsAction(db, job, action, "source and evidence are both missing");
       fsOps.renameSync(action.source_path, action.evidence_path);
-      hooks.afterFsActionSystemCall?.({
-        jobId: job.id,
-        ordinal: Number(action.ordinal),
-        kind: action.kind,
-        boundary: "captured"
-      });
       evidenceEntry = lstatIfPresent(action.evidence_path);
     }
     if (["captured", "neutralized"].includes(action.stage)) {
@@ -3726,19 +3683,8 @@ export function createShortVideoDeleteJobService({
         }
         fsOps.ftruncateSync(handle, 0);
         fsOps.fsyncSync(handle);
-        hooks.afterFsActionSystemCall?.({
-          jobId: job.id,
-          ordinal: Number(action.ordinal),
-          kind: action.kind,
-          boundary: "neutralized"
-        });
         const neutralized = captureIdentity(fsOps.fstatSync(handle, { bigint: true }));
         action = updateFsAction(db, job, action, "neutralized", neutralized);
-        hooks.afterFsActionNeutralized?.({
-          jobId: job.id,
-          ordinal: Number(action.ordinal),
-          kind: action.kind
-        });
         return { action, observed: neutralized };
       } finally {
         fsOps.closeSync(handle);
@@ -3771,19 +3717,8 @@ export function createShortVideoDeleteJobService({
       }
       fsOps.ftruncateSync(handle, 0);
       fsOps.fsyncSync(handle);
-      hooks.afterFsActionSystemCall?.({
-        jobId: job.id,
-        ordinal: Number(action.ordinal),
-        kind: action.kind,
-        boundary: "neutralized"
-      });
       const neutralized = captureIdentity(fsOps.fstatSync(handle, { bigint: true }));
       action = updateFsAction(db, job, action, "neutralized", neutralized);
-      hooks.afterFsActionNeutralized?.({
-        jobId: job.id,
-        ordinal: Number(action.ordinal),
-        kind: action.kind
-      });
       return { action, observed: neutralized };
     } finally {
       fsOps.closeSync(handle);
@@ -3804,12 +3739,6 @@ export function createShortVideoDeleteJobService({
     if (!targetEntry) {
       try {
         fsOps.linkSync(sourcePath, targetPath);
-        hooks.afterFsActionSystemCall?.({
-          jobId: job.id,
-          ordinal: Number(item.ordinal),
-          kind,
-          boundary: "linked"
-        });
       } catch (error) {
         if (kind === "isolate-media") {
           const sourceAfterFailure = captureManagedIdentityIfPresent(sourcePath, item.managed_root);
@@ -3917,17 +3846,11 @@ export function createShortVideoDeleteJobService({
         return failFsAction(db, job, action, "private media evidence is not linked to the retained target");
       }
       // This is the only regular-file unlink in the protocol. The name is a
-      // 192-bit capability inside an atomically-created 0700 directory and is
-      // never passed to a hook before this call. Public/managed names never use
+      // 192-bit capability inside an atomically-created 0700 directory.
+      // Public/managed names never use
       // unlink. Same-user processes that enumerate and mutate private protocol
       // directories are outside the supported threat boundary.
       fs.unlinkSync(action.evidence_path);
-      hooks.afterFsActionSystemCall?.({
-        jobId: job.id,
-        ordinal: Number(action.ordinal),
-        kind: action.kind,
-        boundary: "released"
-      });
       const after = captureIdentity(fsOps.fstatSync(handle, { bigint: true }));
       if (Number(after.nlink || 0) !== Number(bound.nlink || 0) - 1) {
         return failFsAction(db, job, action, "private evidence link count did not decrease exactly once");
@@ -4227,12 +4150,6 @@ export function createShortVideoDeleteJobService({
         return failFsAction(db, job, action, "neutralized private evidence changed before release");
       }
       fs.unlinkSync(action.evidence_path);
-      hooks.afterFsActionSystemCall?.({
-        jobId: job.id,
-        ordinal: Number(action.ordinal),
-        kind: action.kind,
-        boundary: "evidence_unlinked"
-      });
       const after = captureIdentity(fsOps.fstatSync(handle, { bigint: true }));
       if (String(after.nlink || "") !== "0") {
         return failFsAction(db, job, action, "neutralized evidence unlink did not release exactly one name");
@@ -4982,10 +4899,6 @@ export function createShortVideoDeleteJobService({
     };
   }
 
-  function publicHookJob(row) {
-    return row ? { id: row.id, status: row.status, phase: row.phase } : null;
-  }
-
   function publicPendingMessage(code) {
     if (!code) return "";
     if (String(code).includes("CLEANUP")) return "隔离文件清理等待重试";
@@ -5207,11 +5120,6 @@ export function createShortVideoDeleteJobService({
   function realpath(value) {
     const operation = fsOps.realpathSyncNative || fsOps.realpathSync?.native || fs.realpathSync.native;
     return path.resolve(operation(value));
-  }
-
-  async function invokeHook(hook, payload) {
-    if (typeof hook !== "function") return;
-    await hook(payload);
   }
 
   function ownerProcessId(value) {

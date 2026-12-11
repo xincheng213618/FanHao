@@ -1,4 +1,4 @@
-import { createShortVideoStore } from "../../src/modules/short-videos/server/store.js";
+import { createShortVideoStore } from "./short-video-delete-faults.mjs";
 import fs from "node:fs";
 import path from "node:path";
 

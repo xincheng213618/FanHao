@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
+import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createVerificationAdvisories } from "./verification_advisories.mjs";
 import { createMusicStore } from "../src/modules/music/server/store.js";
@@ -133,31 +135,20 @@ try {
   assert.ok(rangedFile?.path);
   let rangeStatus = 0;
   let rangeHeaders = {};
-  let rangeEnded = false;
   const fileServer = createFileServer({
     defaultChunkBytes: 2 * 1024 * 1024,
     mimeTypes: { [rangedFile.ext]: "audio/test" },
     normalizeExt: (filePath) => path.extname(filePath).toLowerCase(),
-    notFound: () => assert.fail("ranged music fixture should exist"),
-    safeStat: (filePath) => fs.statSync(filePath, { throwIfNoEntry: false })
+    notFound: () => assert.fail("ranged music fixture should exist")
   });
-  await fileServer.serveRangedFile(
-    { method: "HEAD", headers: { range: "bytes=0-" } },
-    {
-      writeHead(status, headers) {
-        rangeStatus = status;
-        rangeHeaders = headers;
-      },
-      end() {
-        rangeEnded = true;
-      }
-    },
-    { ...rangedFile, maxRangeBytes: 2 * 1024 * 1024 }
-  );
+  const request = Object.assign(new EventEmitter(), { method: "HEAD", headers: { range: "bytes=0-" } });
+  const response = new Writable({ write() { assert.fail("HEAD must not write media bytes"); } });
+  response.writeHead = (status, headers) => { rangeStatus = status; rangeHeaders = headers; };
+  await fileServer.serveRangedFile(request, response, { ...rangedFile, maxRangeBytes: 2 * 1024 * 1024 });
   assert.equal(rangeStatus, 200, "HEAD must ignore Range and describe the full representation");
   assert.equal(Number(rangeHeaders["Content-Length"]), fs.statSync(rangedFile.path).size);
   assert.equal(rangeHeaders["Content-Range"], undefined);
-  assert.equal(rangeEnded, true);
+  assert.equal(response.writableFinished, true);
 
   const searchStartedAt = performance.now();
   const search = store.listTracks(new URL("http://localhost/api/music/tracks?q=周杰伦&limit=120"));
@@ -507,8 +498,14 @@ try {
   assert.match(androidMusicHomeViewSource, /function isHomeView\(\)[\s\S]*?state\.dashboard[\s\S]*?label: "歌曲"[\s\S]*?dashboard: false/, "Android music quick access should leave the dashboard for the contextual song library");
   assert.match(androidApp, /const dashboard = !\["0", "false", "no"\][\s\S]*?\.\.\.\(!dashboard \? \{ dashboard: "0" \} : \{\}\)[\s\S]*?dashboard: query\.get\("dashboard"\)/, "Android navigation must preserve the music dashboard flag through sanitized and restored routes");
   assert.match(androidMusicViewSource, /if \(home\) \{[\s\S]*?renderQuickAccess\(\)[\s\S]*?renderSmartPlaylists\(\)[\s\S]*?\} else \{[\s\S]*?renderTabs\(\), renderControls\(\)[\s\S]*?renderTrackList\(\)/, "Android music should keep dashboard sections separate from the contextual track browser");
-  assert.match(androidMusicViewSource, /const playlistDetail = isPlaylistDetailView\(\)[\s\S]*?else if \(playlistDetail\) \{[\s\S]*?renderPlaylistHero\(\), renderPlaylistListHeader\(\)[\s\S]*?renderPlaylistEmpty\(\)/, "Android playlist details should bypass global library tabs and compose their own focused hierarchy");
-  assert.match(androidMusicViewSource, /const autoCollectionDetail = isAutoCollectionView\(\)[\s\S]*?else if \(autoCollectionDetail\) \{[\s\S]*?renderAutoCollectionHero\(\), renderAutoCollectionListHeader\(\)[\s\S]*?renderAutoCollectionEmpty\(\)/, "Android recent-play and smart-playlist details should bypass generic library tabs and facets");
+  const collectionSurface = androidMusicViewSource.match(/else if \(playlistDetail \|\| autoCollectionDetail\) \{([\s\S]*?)\} else if \(focusedLibrary\)/)?.[1];
+  assert.ok(collectionSurface, "playlist and auto-collection details must have a dedicated view branch");
+  assert.match(collectionSurface, /renderPlaylistHero\(\), renderPlaylistListHeader\(\)/);
+  assert.match(collectionSurface, /renderAutoCollectionHero\(\), renderAutoCollectionListHeader\(\)/);
+  assert.match(collectionSurface, /renderCollectionSearch\(search\), renderCollectionSearchResults\(search\)/);
+  assert.doesNotMatch(collectionSurface, /renderTabs\(|renderControls\(/, "collection pages must not render generic library controls");
+  assert.match(androidMusicViewSource, /function renderCollectionSearchResults\([\s\S]*?playlist \? renderPlaylistEmpty\(\) : renderAutoCollectionEmpty\(\)/,
+    "collection search must preserve the corresponding empty state");
   assert.match(androidMusicViewSource, /const focusedLibrary = focusedLibraryView\.isFocusedLibraryView\(\)[\s\S]*?else if \(focusedLibrary\) \{[\s\S]*?renderHeader\(openMusicSearch\), focusedLibraryView\.renderToolbar\(\)[\s\S]*?renderTrackList\(\)/, "Android favorites and all-songs pages should bypass the generic search, library hero, tabs, and duplicate list heading");
   assert.match(androidMusicViewSource, /const collectionBrowser = collectionView\.isCollectionBrowserView\(\)[\s\S]*?else if \(collectionBrowser\) \{[\s\S]*?renderBrowserHeader\(openMusicSearch\)[\s\S]*?renderBrowserToolbar\(\)[\s\S]*?renderBrowserContent\(\)/, "Android artist and album browsers should bypass the generic search launcher, library hero, and five-mode tab row");
   assert.match(androidMusicViewSource, /const detail = collectionView\.isCollectionDetailView\(\)[\s\S]*?if \(detail\) \{[\s\S]*?collectionView\.renderDetailHero\(\), collectionView\.renderDetailListHeader\(\), renderTrackList\(\)/, "Android artist and album details should compose one identity hero and one song-list header");
@@ -610,8 +607,8 @@ try {
   assert.match(androidClient, /function updateListParams\(patch = \{\}, options = \{\}\) \{[\s\S]*?controlFocus\.retain\(focusIntent\);[\s\S]*?const searchFocus = controlFocus\.current\(\) \? null : captureMusicSearchFocus\(\);\s*if \(searchFocus\) pendingSearchFocus = searchFocus;[\s\S]*?showView\("music", musicRouteParams\(\)/, "Android music navigation should retain an explicit control focus intent or capture search focus before the host clears the module DOM");
   assert.match(androidClient, /function renderShell\(\)[\s\S]*?restoreMusicSearchFocus\(searchFocus\)/, "Android music refreshes should restore search focus and selection");
   assert.match(androidClient, /function updateStaticPlaybackControls\(playing\)[\s\S]*?music-mobile-playing-bars/, "Android music playback events should reconcile the header and active track row without a full rerender");
-  assert.match(androidClient, /function updateMountedMiniPlayerTrack\(\)[\s\S]*?player\.dataset\.trackKey[\s\S]*?replaceWith\(renderCover[\s\S]*?title\.textContent[\s\S]*?meta\.textContent/, "Android music playback transitions should reconcile mini-player metadata without replacing its mounted node");
-  assert.match(androidClient, /function updatePlaybackUi\(\)[\s\S]*?updateMountedMiniPlayerTrack\(\)/, "Android music playback events should keep mounted mini-player metadata current");
+  assert.match(androidClient, /function updateMountedMiniPlayerTrack\(player\)[\s\S]*?player\.dataset\.trackKey[\s\S]*?replaceWith\(renderCover[\s\S]*?title\.textContent[\s\S]*?meta\.textContent/, "Android music playback transitions should reconcile mini-player metadata without replacing its mounted node");
+  assert.match(androidClient, /function updatePlaybackUi\(\)[\s\S]*?updateMountedMiniPlayerTrack\(miniPlayer\)/, "Android music playback events should keep mounted mini-player metadata current");
   assert.match(androidClient, /function renderSearchSurface\(\)[\s\S]*?function renderSearchDiscovery\(\)/, "Android music search should have a dedicated result and discovery surface");
   assert.match(androidClient, /\{ scope: "all", label: "综合" \}[\s\S]*?\{ scope: "songs", label: "歌曲" \}[\s\S]*?\{ scope: "lyrics", label: "歌词" \}[\s\S]*?function renderSearchOverview\(\)/, "Android music search should expose unified, song, and lyric result scopes");
   assert.match(androidClient, /Promise\.allSettled\(\[[\s\S]*?\/api\/music\/artists[\s\S]*?\/api\/music\/albums/, "Android unified search should fetch filtered artist and album matches together");
@@ -633,12 +630,12 @@ try {
   assert.match(androidMusicStyles, /\.music-mobile-search-best-stack[\s\S]*?\.music-mobile-search-version-rail[\s\S]*?\.music-mobile-search-version-choice\.preferred[\s\S]*?\.music-mobile-search-version-choice-label i[\s\S]*?\.music-mobile-search-track-version-group/, "Android music should style preferred versions and expandable result groups as one visual system");
   assert.match(androidMusicStyles, /\.music-mobile-settings-action[\s\S]*?\.music-mobile-settings-action:disabled/, "Android music settings should expose a bounded clear-version action state");
   assert.match(androidClient, /function renderSearchContent\(\)[\s\S]*?renderLyricSearchResults\(\{ preview: true, collapsible: false \}\)[\s\S]*?renderSearchSongResults\(\{ preview: true, collapsible: false \}\)/, "Android unified search should keep lyrics and songs as compact previews without redundant collapse controls");
-  assert.match(androidClient, /function renderSearchPlaybackAction\(\)[\s\S]*?播放本次搜索[\s\S]*?同名版本不重复入队[\s\S]*?随机播放[\s\S]*?shuffleSearchResults[\s\S]*?play\.addEventListener\("click", playSearchResults\)/, "Android search should expose deduplicated sequential and random playback before the long result groups");
+  assert.match(androidClient, /function renderSearchSongResults\(options = \{\}\)[\s\S]*?onPlay: tracks.length \? playSearchResults : null[\s\S]*?function playSearchResults\(\)[\s\S]*?preferredSearchQueue\(tracks\)[\s\S]*?state\.queue = queue/, "Android song results should play the deduplicated sequence through their group action");
   assert.match(androidClient, /function renderSearchResultGroup\(key, titleText, metaText, content, options = \{\}\)[\s\S]*?aria-expanded[\s\S]*?toggleSearchResultGroup\(groupKey\)/, "Android unified search groups should expose accessible expand and collapse controls");
   assert.match(androidClient, /function toggleSearchResultGroup\(key\)[\s\S]*?searchCollapsedGroups\.delete[\s\S]*?searchCollapsedGroups\.add[\s\S]*?refreshMountedSearchUi\(\)/, "Android search should retain group-collapse state while refreshing its mounted result surface");
   assert.match(androidClient, /function refreshMountedSearchResults\(query, focusIntent = null\)[\s\S]*?normalizeSearchComparison\(state\.query\)[\s\S]*?state\.searchCollapsedGroups = new Set\(\)/, "A new query should reset result groups to a discoverable expanded state");
   assert.match(androidClient, /function renderTrackList\(options = \{\}\)[\s\S]*?Array\.isArray\(options\.tracks\)[\s\S]*?showLoadMore = options\.showLoadMore !== false/, "Android unified search should be able to render bounded song previews without losing the full songs tab");
-  assert.match(androidMusicStyles, /\.music-mobile-search-playback-action[\s\S]*?\.music-mobile-search-playback-actions[\s\S]*?button\.secondary[\s\S]*?\.music-mobile-search-result-group-actions[\s\S]*?\.music-mobile-search-result-group\.is-collapsed/, "Android search styling should distinguish sequential, random, and collapsed result actions");
+  assert.match(androidMusicStyles, /\.music-mobile-search-result-group-actions[\s\S]*?\.music-mobile-search-result-group\.is-collapsed/, "Android search styling should distinguish song group actions and collapsed results");
   assert.match(androidClient, /function searchEntityScore\(type, item\)[\s\S]*?scores\.title[\s\S]*?scores\.artist[\s\S]*?scores\.album/, "Android best-match intent should compare title, artist, and album evidence");
   assert.match(androidClient, /function renderSearchScopes\(\)[\s\S]*?scope: "playlists", label: "歌单"/, "Android unified search should expose a dedicated playlist scope");
   assert.match(androidClient, /function searchPlaylistMatches\(query = state\.query\)[\s\S]*?state\.playlists[\s\S]*?state\.smartPlaylists[\s\S]*?description\.includes\(needle\)/, "Android playlist search should rank both user and smart playlists by name and description");
@@ -656,7 +653,6 @@ try {
   assert.match(androidClient, /function trackSearchMatchLabel\(track, query\)[\s\S]*?歌名[\s\S]*?歌手[\s\S]*?专辑[\s\S]*?综合匹配/, "Android search rows should explain which metadata field matched the query");
   assert.match(androidClient, /function renderTrackRow\(track, index, options = \{\}\)[\s\S]*?music-mobile-track-title-line[\s\S]*?music-mobile-track-match[\s\S]*?text\.append\(titleLine, meta\)/, "Android search rows should mount their match explanation beside the visible title");
   assert.match(androidClient, /function playSearchResults\(\)[\s\S]*?preferredSearchQueue\(tracks\)[\s\S]*?state\.queue = queue[\s\S]*?openTrack\(queue\[0\]\.id/, "Android search should support playing the strategy-resolved result queue in one tap");
-  assert.match(androidClient, /function shuffleSearchResults\(\)[\s\S]*?shuffleTrackQueue\(preferredSearchQueue\(tracks\)\)[\s\S]*?state\.queue = queue[\s\S]*?openTrack\(queue\[0\]\.id/, "Android search should support one-tap random playback without mutating the source result order");
   assert.match(androidClient, /track\.artist \|\| "未知歌手", highlight: true[\s\S]*?track\.album \|\| "未知专辑", highlight: true/, "Android music search should highlight matching artist and album metadata as well as titles");
   assert.match(androidClient, /SEARCH_DEBOUNCE_MS = 280[\s\S]*?scheduleLiveSearch\(search\.value\)/, "Android music search should update after a bounded typing debounce");
   assert.match(androidClient, /window\.setTimeout\(\(\) => commitMusicSearch\(query\), SEARCH_DEBOUNCE_MS\)[\s\S]*?if \(!options\.preserveSuggestions\)[\s\S]*?searchSuggestionController\?\.abort\(\);[\s\S]*?state\.searchSuggestions = \[\];[\s\S]*?state\.searchSuggestionLoading = false;/, "Android live search should retire the type-ahead overlay once the mounted result page takes over");

@@ -17,8 +17,11 @@ try {
   const poisonedModules = path.join(temporary.tempDir, "discovery");
   fs.mkdirSync(path.join(poisonedModules, "disabled"), { recursive: true });
   fs.writeFileSync(path.join(poisonedModules, "disabled", "module.js"), 'throw new Error("disabled module imported");');
-  const empty = await discoverFanHaoModules({ modulesDir: poisonedModules, enabledModules: [], context: {}, sendJson() {} });
-  assert.deepEqual(empty.publicManifest(), []);
+  const empty = await discoverFanHaoModules({ modulesDir: poisonedModules, enabledModules: [], context: {},
+    sendJson(response, status, payload) { Object.assign(response, { status, payload }); } });
+  const response = {};
+  assert.equal(await empty.routeApi({ method: "GET" }, response, new URL("http://fixture/api/modules")), true);
+  assert.deepEqual(response, { status: 200, payload: { modules: [] } });
   await assert.rejects(discoverFanHaoModules({ modulesDir: poisonedModules, enabledModules: ["missing"], context: {}, sendJson() {} }), /missing/);
 
   for (const product of ["short-videos", "fanhao", "suite"]) {

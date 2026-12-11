@@ -20,7 +20,7 @@
 | 本地导入与远端缓存都以整书条目管理 | 书架成员、文件所有权、缓存状态容易混淆 | 分离收藏、内容保留策略、下载任务 |
 | 服务端进度表以 `book_id` 为唯一键 | 是每书共享状态，不是现成的每用户云同步 | 明确当前语义；未来同步单独设计身份和冲突协议 |
 
-证据入口：`android-client/www/js/local-novels.js` 的 `loadLocalNovelEntries`、`saveLocalNovelProgress`；`android-client/www/modules/novels/novel-views.js` 的 `loadPersistentLocalLibrary`、`ensureLocalNovelEntry`、`createCachedRemoteBookEntry`；`src/modules/novels/server/store.js` 的 `ensureSchema`、`chapterDetail`、`clampReadingProgress`、`chapterId`。Python 扫描器 `tools/rescan_novel_library.py` 也定义了表结构和序号章 ID，未来必须一起兼容。
+证据入口：`android-client/www/js/local-novels.js` 的 `loadLocalNovelSummaries`、`saveLocalNovelProgress`；`android-client/www/modules/novels/novel-views.js` 的 `loadPersistentLocalLibrary`、`ensureLocalNovelEntry`、`createCachedRemoteBookEntry`；`src/modules/novels/server/store.js` 的 `ensureSchema`、`chapterDetail`、`clampReadingProgress`、`chapterId`。Python 扫描器 `tools/rescan_novel_library.py` 也定义了表结构和序号章 ID，未来必须一起兼容。
 
 这里没有读取真实书库的标题或正文，也没有用服务端读写接口打开真实库。另运行现有 `verify_novel_storage.mjs`：它在临时库完成写入测试，然后只读检查真实库的表结构和总数，结果为 1,001 本、472,817 章、无旧 FTS 表。没有测量真实手机的耗时/峰值内存；上表性能判断来自实际读写路径，不是基准测试成绩。
 

@@ -113,11 +113,6 @@ for (const item of fixture.cases) test(`match: ${item.name}`, () => {
   else { const result = matcher.chooseMovieMetadata(item.target, inputs); assert.equal(result.doubanId, item.expectedId); assert.ok(inputs.includes(result), "return the verified original metadata, not merged search data"); }
   assert.deepEqual(inputs, before, "matching must not mutate input");
 });
-test("manual override still rejects TV/incomplete but permits explicit alternate film", () => {
-  assert.throws(() => matcher.validateManualMovieMetadata(clone(fixture.metas.tv)), reviewError);
-  assert.throws(() => matcher.validateManualMovieMetadata({ ...fixture.metas.sequel, detailSource: "search" }), reviewError);
-  const other = clone(fixture.metas.war); assert.equal(matcher.validateManualMovieMetadata(other), other);
-});
 test("real parser + discovery inspect TV first and select full film second, with pacing", async () => {
   const state = io(); const result = await collector.fetchDoubanMeta(group, options, state);
   assert.equal(result.doubanId, "10002"); assert.equal(result.detailSource, "subject");

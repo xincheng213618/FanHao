@@ -25,14 +25,14 @@ const names = ["routeMedia", "beginSmoothPlaybackRequest", "beginStopSmoothPlayb
   "isInitialVideoRange", "hasIfRange", "cachedStartupVideoFile", "isStartupPrefixPublishing", "startupVideoCacheDescriptor", "smoothVideoCacheDescriptor",
   "copyVideoStartupToSharedCache", "readStartupPrefixStat", "assertStartupVideoCatalog", "isCurrentStartupVideoJob",
   "assertCurrentStartupVideoJob", "validateStartupVideoSource", "startupVideoSourceIdentity",
-  "cachedSmoothVideoFile", "isSmoothVideoSourceCompatible", "safeStat", "hashText", "safeFilePart", "smoothVideoMetadataNeedsRendition",
+  "cachedSmoothVideoFile", "safeStat", "hashText", "safeFilePart", "smoothVideoMetadataNeedsRendition",
   "tryQueueSmoothVideoCache", "queueSmoothVideoCache", "waitForSmoothVideoPlayback", "buildSmoothVideoCache", "executeSmoothVideoJob", "storedSmoothVideoProbe",
   "isCurrentSmoothVideoJob", "assertCurrentSmoothVideoJob", "assertSmoothVideoCatalog", "smoothVideoDiskIdentity", "validateSmoothVideoSource", "removeSmoothJobArtifact", "forgetSmoothVideoJobResolution",
   "stopSmoothVideoQueue", "stopDownloadManagerSync", "startDownloadManagerSync", "runtimeStartStillCurrent", "applyMobilePlaybackHints", "appendPlaybackQuery",
   "smoothVideoVersion", "smoothVideoCandidateVersion"];
 const constants = Object.fromEntries(["SHORT_VIDEO_STREAM_CHUNK_BYTES", "SHORT_VIDEO_INITIAL_STREAM_CHUNK_BYTES", "SHORT_VIDEO_STARTUP_CACHE_BYTES",
   "SHORT_VIDEO_SMOOTH_FPS", "SHORT_VIDEO_SMOOTH_MAX_EDGE", "SHORT_VIDEO_SMOOTH_RENDITION_VERSION", "SHORT_VIDEO_SMOOTH_MIN_LONG_EDGE",
-  "SHORT_VIDEO_SMOOTH_CACHE_DELAY_MS", "SHORT_VIDEO_SMOOTH_CURRENT_DELAY_MS", "SHORT_VIDEO_SMOOTH_ON_DEMAND_WAIT_MS", "SHORT_VIDEO_SMOOTH_ON_DEMAND_POLL_MS"]
+  "SHORT_VIDEO_SMOOTH_CACHE_DELAY_MS", "SHORT_VIDEO_SMOOTH_ON_DEMAND_WAIT_MS", "SHORT_VIDEO_SMOOTH_ON_DEMAND_POLL_MS"]
   .map(name => [name, vm.runInNewContext(new RegExp(`^const ${name} = ([^;]+);`, "m").exec(source)[1])]));
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-media-representation-"));
 const directories = [tempRoot];
@@ -96,7 +96,7 @@ function fixture({ metadata = {}, timeout = 60, holdProcess = false, probe = nul
     notFound(res) { res.writeHead(404); res.end(); },
     runtimeStarted: true, runtimeDesiredStarted: true, runtimeLifecycleGeneration: 0, runtimeStartPromise: null, runtimeStopPromise: null,
     listCacheFiles: null, listCacheAccepting: true,
-    runtimeTestHooks: {}, imageAccepting: true, beginStopImageRequests: async () => {}, stopVideoCacheQueue() {},
+    imageAccepting: true, beginStopImageRequests: async () => {}, stopVideoCacheQueue() {},
     downloadManagerSync: { start() {}, stop: async () => {} }, stopListServices: async () => {}, autoSmoothWarmup: false,
     catalogWorkers: [{ reopen() {} }], smoothWarmupWorker: { reopen() {} }, watchWriter: { start: async () => {} }
   });

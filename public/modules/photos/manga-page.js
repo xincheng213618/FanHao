@@ -1641,7 +1641,14 @@ export function createMangaPage(deps) {
     const indicator = page.querySelector(".manga-page-indicator");
     const updateIndicator = () => {
       if (!current() || !indicator || !figures.length) return;
-      const number = readerPageAt(figures, readerTopInset(page) + 1) + 1;
+      const { scrollHeight, clientHeight, scrollTop } = document.scrollingElement;
+      const extent = scrollHeight - clientHeight;
+      // The final page can be fully visible before its top reaches the reading line.
+      const atEnd = Number.isFinite(extent) && extent > 0 && scrollTop > 0 && extent - scrollTop <= 1;
+      const readingLine = readerTopInset(page) + 1;
+      const lastPage = atEnd && figures.at(-1).getBoundingClientRect();
+      const lastVisible = lastPage && lastPage.top < clientHeight && lastPage.bottom > readingLine;
+      const number = lastVisible ? figures.length : readerPageAt(figures, readingLine) + 1;
       if (indicator.dataset.page === String(number)) return;
       indicator.dataset.page = String(number);
       indicator.textContent = `第 ${number} / ${figures.length} 页`;

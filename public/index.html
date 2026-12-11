@@ -97,7 +97,7 @@
         };
         document.addEventListener("DOMContentLoaded", renderStartupNotice, { once: true });
         const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(window.location.pathname);
-        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-58ea6ee10bd2";
+        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-eafa72167543";
         const preloadEntryModule = (href) => {
           const modulePreload = document.createElement("link");
           modulePreload.rel = "modulepreload";
@@ -325,27 +325,6 @@
     <dialog class="fanhao-navigation-dialog" id="fanhaoNavigationDialog" aria-labelledby="fanhaoNavigationTitle">
       <header><h2 id="fanhaoNavigationTitle">资料库栏目</h2><button id="closeFanhaoNavigation" type="button">关闭</button></header>
     </dialog>
-    <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
-    <section class="detail-drawer" id="detailDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" aria-hidden="true" tabindex="-1">
-      <header class="drawer-header">
-        <div>
-          <div class="eyebrow" id="drawerPath"></div>
-          <h3 id="drawerTitle"></h3>
-        </div>
-        <button class="icon-button" id="closeDrawer" type="button" title="关闭" aria-label="关闭">
-          <span aria-hidden="true">×</span>
-        </button>
-      </header>
-
-      <div class="drawer-content">
-        <div class="player-area" id="playerArea"></div>
-        <aside class="drawer-side">
-          <div class="meta-area" id="metaArea"></div>
-          <div class="info-area" id="infoArea"></div>
-        </aside>
-      </div>
-    </section>
-
     <template id="placeholderTemplate">
       <div class="placeholder-cover">
         <span>NO COVER</span>
@@ -358,7 +337,7 @@
       const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(pathname);
       const standaloneEntry = /^\/(?:gallery|photo|photos|photo-sets|manga|media|video|videos|movie|movies|tv|novel|novels|music|musics|songs)(?:\/|$)/.test(pathname) || /^\/western\/.+/.test(pathname);
       if (shortVideoEntry) {
-        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-58ea6ee10bd2");
+        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-eafa72167543");
         shortVideoModulePromise.catch(() => window.__fanhaoReportStartupFailure?.());
         await window.__fanhaoStylesReady;
         try {

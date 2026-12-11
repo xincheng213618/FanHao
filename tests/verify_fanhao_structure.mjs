@@ -27,7 +27,7 @@ import { createRankingService } from "../src/modules/fanhao/server/catalog/ranki
 import { createStudioService } from "../src/modules/fanhao/server/catalog/studio-service.js";
 import { createAdminCoreMutationService } from "../src/modules/fanhao/server/admin/admin-core-mutation-service.js";
 import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
-import { createCollectionQueryService, prepareCollectionWorkPage } from "../src/modules/fanhao/server/user-state/collection-query-service.js";
+import { createCollectionQueryService } from "../src/modules/fanhao/server/user-state/collection-query-service.js";
 import { createWorkInfoService } from "../src/modules/fanhao/server/works/work-info-service.js";
 import { createWorkImageService } from "../src/modules/fanhao/server/works/image-service.js";
 import { createWorkDetailService } from "../src/modules/fanhao/server/works/work-detail-service.js";
@@ -140,7 +140,6 @@ const peopleScopeServiceSource = read("src/modules/fanhao/server/people/people-s
 const personDetailServiceSource = read("src/modules/fanhao/server/people/person-detail-service.js");
 const personMergeServiceSource = read("src/modules/fanhao/server/people/person-merge-service.js");
 const personLibraryServiceSource = read("src/modules/fanhao/server/people/person-library-service.js");
-const workDetailPageSource = read("public/modules/fanhao/work-detail-page.js");
 const videoProbeCacheSource = read("src/platform/server/video-probe-cache-service.js");
 const videoProbeSource = read("src/platform/server/video-probe-service.js");
 assert(indexHtml.includes('import("/fanhao-app.js'), "FanHao must have a dedicated Web entry");
@@ -157,7 +156,7 @@ assert(indexHtml.includes('html.app-module-loading body') && indexHtml.includes(
 assert(indexHtml.includes('classList.remove("app-module-loading")'), "standalone boot failures must always release the initial visibility guard");
 assert(indexHtml.includes('document.documentElement.classList.add("app-module-loading")') && !indexHtml.includes('if (!shortVideoEntry) document.documentElement.classList.add("app-module-loading")'), "all shared-shell routes must use the initial visibility guard");
 assert(indexHtml.includes('id="currentPath">本地资料库</div>') && indexHtml.includes('id="currentTitle">资料库</h2>'), "the static shell must not expose a stale drive letter before boot");
-assert(adminStyles.includes('.admin-modal[aria-hidden="true"]') && adminStyles.includes('.detail-drawer[aria-hidden="true"]'), "closed overlays must be removed from layout instead of remaining faintly visible");
+assert(adminStyles.includes('.admin-modal[aria-hidden="true"]'), "the closed admin overlay must be removed from layout");
 assert.match(indexHtml, /<a\b(?=[^>]*\bid="topAdminLink")(?=[^>]*\bhref="\/admin#overview")[^>]*>设置与运维<\/a>/, "the library shell must expose one combined settings and operations entry");
 assert(!indexHtml.includes('id="topRescanButton"') && !indexHtml.includes('id="adminModal"') && !indexHtml.includes("脚本与维护后台"), "the retired duplicate admin modal must not remain in the shared shell");
 assert(adminUrl("overview") === "/admin#overview", "admin navigation must support the overview section");
@@ -271,7 +270,8 @@ assert(webApp.includes('globalThis.matchMedia?.("(max-width: 720px)")') && webAp
 assert(webApp.includes("Math.min(defaultWorkPageSize, Number(state.accessHints.workPageSize)"), "FanHao clients must not accept oversized work-page hints");
 assert(latestRequestSource.includes("controller?.abort()"), "latest-request gates must abort superseded work");
 assert.match(fanhaoModuleIndexSource, /from "\.\/people-page\.js\?v=[^"\s]+"/, "FanHao barrel must use a versioned URL for the people page");
-assert(fanhaoModuleIndexSource.includes('code-prefix-page.js?v=20261113-code-batch-lookup-01') && fanhaoModuleIndexSource.includes('search-request-service.js?v=20261120-favorite-search-01'), "prefix and search request changes must use fresh browser module URLs");
+assert.match(fanhaoModuleIndexSource, /from "\.\/code-prefix-page\.js\?v=[^"\s]+"/, "FanHao barrel must use a versioned URL for the prefix page");
+assert.match(fanhaoModuleIndexSource, /from "\.\/search-request-service\.js\?v=[^"\s]+"/, "FanHao barrel must use a versioned URL for search requests");
 assert(fanhaoModuleIndexSource.includes('work-page-appender.js?v=20260724-work-pagination-02'), "in-place work pagination must use a fresh browser module URL");
 assert(fanhaoModuleIndexSource.includes('ranking-page.js?v=20261113-ranking-coverage-01') && fanhaoModuleIndexSource.includes('query.js?v=20260726-work-sort-01'), "ranking coverage changes must refresh the ranking module while retaining the versioned work query");
 assert(webApp.includes('["ratingCountDesc", "评价人数最多"]') && webApp.includes('["popularityDesc", "热度最高"]') && !webApp.includes("评分最低"), "Web work sorting must expose audience and popularity sorts without the lowest-rating option");
@@ -362,9 +362,6 @@ assert(workPresenterServiceSource.includes("const infoSummary = workCardInfoSumm
 for (const view of ["favorites", "history", "vr"]) {
   assert(collectionPageSource.includes(`state.activeView !== "${view}"`), `stale ${view} responses must not overwrite newer navigation`);
 }
-assert(workDetailPageSource.includes("const workDetailRequests = createLatestRequestGate()"), "work details must own a cancellable latest request");
-assert(workDetailPageSource.includes("const playInfoRequests = createLatestRequestGate()"), "playback probes must own a cancellable latest request");
-assert(workDetailPageSource.includes("playInfoRequests.cancel();"), "closing or switching work details must cancel playback probes");
 assert(videoProbeSource.includes("probeWaitMs = DEFAULT_VIDEO_PROBE_WAIT_MS") && DEFAULT_VIDEO_PROBE_WAIT_MS === 80, "cold playback probes must return a usable fallback within the interactive response budget");
 assert(videoProbeSource.includes("persistentCache.get(file, stat)") && videoProbeSource.includes("persistentCache.set(file, stat, value)"), "completed playback probes must survive server restarts");
 assert(videoProbeCacheSource.includes("source_size") && videoProbeCacheSource.includes("source_mtime"), "persistent playback probes must invalidate when their source file changes");
@@ -407,7 +404,6 @@ for (const relativePath of [
   "public/modules/fanhao/features/works/query.js",
   "public/modules/fanhao/features/works/work-actions.js",
   "public/modules/fanhao/features/works/viewport-batch-renderer.js",
-  "public/modules/fanhao/features/works/preview-media.js",
   "android-client/www/modules/fanhao/features/works/cards.js",
   "android-client/www/modules/fanhao/features/works/actions.js",
   "android-client/www/modules/fanhao/features/works/detail-toolbar.js",
@@ -1333,15 +1329,10 @@ for (const functionName of ["toggleLocalMarker", "deleteLocalFiles", "toggleFavo
 }
 advisories.check(lines("android-client/www/modules/fanhao/detail-views.js") <= 900, "FanHao Android detail views are over 900 lines; review their responsibilities");
 
-const workDetail = read("public/modules/fanhao/work-detail-page.js");
-assert(!/function createPreviewMediaSection\s*\(/.test(workDetail), "Web preview media must stay in its feature module");
-assert(workDetail.includes("createWorkPreviewMedia"), "Web work detail must compose the preview feature");
-advisories.check(lines("public/modules/fanhao/work-detail-page.js") <= 1000, "Web work detail is over 1000 lines; review its responsibilities");
 advisories.check(lines("public/app.js") <= 2500, "FanHao Web composition root is over 2500 lines; review its responsibilities");
 
 const favoriteState = {
   activeView: "people",
-  currentWork: null,
   favoriteFolders: [],
   library: { user: null },
   works: [{ id: "work-1", favorite: false, favoriteFolderId: "", favoriteFolderName: "" }]
@@ -2362,33 +2353,6 @@ for (const detailCount of ["videoCount", "playableCount", "imageCount", "infoCou
 for (const actorDetail of ["movieCount", "javdbUrl", "javdbRefs"]) {
   assert(!(actorDetail in personListItem.actorProfile), `person-list summaries must defer actor detail: ${actorDetail}`);
 }
-
-const collectionPrepareEvents = [];
-const collectionSourceWorks = [{ id: "history-1" }, { id: "history-2" }];
-const preparedCollectionWorks = prepareCollectionWorkPage(collectionSourceWorks, {
-  prewarmCoreWorkCovers(works) {
-    collectionPrepareEvents.push(`cover:${works.length}`);
-  },
-  prewarmVideoProbesForWorks(works) {
-    collectionPrepareEvents.push(`video:${works.length}`);
-  },
-  prewarmWorkInfoDetails(works) {
-    collectionPrepareEvents.push(`info:${works.length}`);
-  },
-  publicWork(work) {
-    collectionPrepareEvents.push(`public:${work.id}`);
-    return { id: work.id, prepared: true };
-  },
-  prewarmRemoteImagesForWorks(works) {
-    collectionPrepareEvents.push(`image:${works.length}`);
-  }
-});
-assert.deepEqual(
-  collectionPrepareEvents,
-  ["cover:2", "video:2", "info:2", "public:history-1", "public:history-2", "image:2"],
-  "collection pages must batch-prepare details before presentation and warm visible media afterward"
-);
-assert.deepEqual(preparedCollectionWorks.map((work) => work.id), ["history-1", "history-2"], "collection page preparation must preserve order");
 
 let collectionQueryStateStamp = "state-v1";
 let collectionQueryWorkStamp = "works-v1";
@@ -3562,30 +3526,31 @@ function persistentVideoProbeRuntime(stat = restartVideoStat) {
     ffprobePath: "ffprobe",
     hasNvenc: false,
     persistentCache: persistentProbeCache,
-    safeStat: () => {
+    probeWaitMs: 0,
+    statFile: async () => {
       persistentProbeStatCount += 1;
       return stat;
     },
-    spawnSyncFn: () => {
+    execFileFn: (_file, _args, _options, callback) => {
       persistentProbeExecCount += 1;
-      return { status: 0, stdout: persistentProbeOutput };
+      callback(null, persistentProbeOutput);
     }
   });
 }
-const firstPersistentPlayInfo = persistentVideoProbeRuntime().playInfoForFile(restartVideoFile);
+const firstPersistentPlayInfo = await persistentVideoProbeRuntime().playInfoForFileAsync(restartVideoFile);
 assert.equal(firstPersistentPlayInfo.duration, 88.5, "the first playback probe must retain accurate media metadata");
 assert.equal(persistentProbeExecCount, 1, "the first unseen video must run ffprobe once");
-assert.equal(persistentProbeStatCount, 1, "the first unseen video must validate its source file once");
+assert.equal(persistentProbeStatCount, 2, "the first unseen video validates its source before and after probing");
 persistentProbeCache = createVideoProbeCacheService({
   getDb: () => persistentProbeDb,
   now: () => "2026-07-17T00:00:01.000Z"
 });
-const restartedPersistentPlayInfo = persistentVideoProbeRuntime().playInfoForFile(restartVideoFile);
+const restartedPersistentPlayInfo = await persistentVideoProbeRuntime().playInfoForFileAsync(restartVideoFile);
 assert.equal(restartedPersistentPlayInfo.videoCodec, "h264", "a restarted runtime must restore persisted codec metadata");
 assert.equal(persistentProbeExecCount, 1, "a restarted runtime must not probe an unchanged video again");
-assert.equal(persistentProbeStatCount, 1, "a restarted runtime must validate the library signature without touching the network file");
+assert.equal(persistentProbeStatCount, 2, "a restarted runtime must validate the library signature without touching the network file");
 const changedRestartVideoFile = { ...restartVideoFile, modifiedAt: "2026-07-17T00:00:01.000Z" };
-persistentVideoProbeRuntime({ ...restartVideoStat, mtimeMs: restartVideoStat.mtimeMs + 1 }).playInfoForFile(changedRestartVideoFile);
+await persistentVideoProbeRuntime({ ...restartVideoStat, mtimeMs: restartVideoStat.mtimeMs + 1 }).playInfoForFileAsync(changedRestartVideoFile);
 assert.equal(persistentProbeExecCount, 2, "changing the source file signature must invalidate its persisted probe");
 persistentProbeDb.close();
 
@@ -3610,7 +3575,6 @@ const videoProbeService = createVideoProbeService({
   ffprobePath: "ffprobe",
   hasNvenc: false,
   probeWaitMs: 1,
-  safeStat: () => null,
   statFile: async () => {
     videoProbeStatCount += 1;
     return pendingVideoProbeStat;

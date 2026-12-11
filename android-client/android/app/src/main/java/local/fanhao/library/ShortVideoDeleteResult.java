@@ -66,14 +66,6 @@ final class DeleteResult {
     return outcome == Outcome.CLEANUP_PENDING;
   }
 
-  String recoveryMessage() {
-    return "删除尚未提交，正在安全恢复（任务 #" + jobId + "）";
-  }
-
-  String cleanupMessage() {
-    return "资料库记录已移除，" + cleanupPendingFiles + " 个文件待清理（任务 #" + jobId + "）";
-  }
-
   private static DeleteResult committed(int httpStatus, Map<String, Object> row, String expectedId, Outcome outcome) {
     boolean cleanupPending = outcome == Outcome.CLEANUP_PENDING;
     requireExact(row, "ok", Boolean.TRUE);

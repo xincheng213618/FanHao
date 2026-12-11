@@ -296,31 +296,12 @@ export function createCollectionQueryService({
   };
 }
 
-export function prepareCollectionWorkPage(sourceWorks, {
-  prewarmCoreWorkCovers = () => {},
-  prewarmRemoteImagesForWorks = () => {},
-  prewarmVideoProbesForWorks = () => {},
-  prewarmWorkInfoDetails = () => {},
-  publicWork
-}) {
-  const page = prewarmCollectionWorkPage(sourceWorks, {
-    prewarmCoreWorkCovers,
-    prewarmVideoProbesForWorks,
-    prewarmWorkInfoDetails
-  });
-  const works = page.map((work) => publicWork(work));
-  prewarmRemoteImagesForWorks(works);
-  return works;
-}
-
-export function prewarmCollectionWorkPage(sourceWorks, {
+function prewarmCollectionWorkPage(page, {
   prewarmCoreWorkCovers = () => {},
   prewarmVideoProbesForWorks = () => {},
   prewarmWorkInfoDetails = () => {}
 }) {
-  const page = Array.isArray(sourceWorks) ? sourceWorks : [];
   prewarmCoreWorkCovers(page);
   prewarmVideoProbesForWorks(page);
   prewarmWorkInfoDetails(page);
-  return page;
 }

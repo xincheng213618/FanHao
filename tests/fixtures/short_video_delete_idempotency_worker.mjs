@@ -1,7 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import path from "node:path";
 
-import { createShortVideoStore } from "../../src/modules/short-videos/server/store.js";
+import { createShortVideoStore } from "./short-video-delete-faults.mjs";
 
 if (!parentPort || !workerData?.dbPath || !workerData?.root || !workerData?.videoId || !workerData?.operationId) {
   throw new Error("short video delete idempotency worker fixture is incomplete");

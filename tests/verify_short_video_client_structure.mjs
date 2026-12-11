@@ -1,3 +1,4 @@
+import { captureCachedJsonFence, isCachedJsonFenceCurrent } from "../android-client/www/js/cache.js";
 import assert from "node:assert/strict";
 import { assertAndroidCacheVersion } from "../android-client/scripts/android-cache-version.mjs";
 import fs from "node:fs";
@@ -6,10 +7,6 @@ import { fileURLToPath } from "node:url";
 import { createVerificationAdvisories } from "./verification_advisories.mjs";
 import { createShortVideoViews } from "../android-client/www/modules/short-videos/index.js";
 import { createShortVideoListController } from "../android-client/www/modules/short-videos/list/controller.js";
-import {
-  appendCollectionCursorBoundary,
-  removeCollectionCursorBoundaryVideo
-} from "../android-client/www/modules/short-videos/collections/cursor-boundaries.js";
 import {
   NATIVE_SHORT_VIDEO_FEED_SCHEMA_VERSION,
   createNativeShortVideoFeedPayload,
@@ -44,8 +41,6 @@ const requiredParts = [
   "index.js",
   "shared.js",
   "search.js",
-  "collections/request.js",
-  "collections/cursor-boundaries.js",
   "list/account-status-view.js",
   "list/card-action-metric.js",
   "list/controller.js",
@@ -61,13 +56,11 @@ for (const relativePath of requiredParts) {
   assert(fs.statSync(path.join(moduleDir, relativePath), { throwIfNoEntry: false })?.isFile(), `missing short-video part: ${relativePath}`);
 }
 verifyAndroidShortVideoCacheIdentity();
-const obsoletePlayerParts = ["panels/author-panel.js", "panels/playback-panels.js", "platform/native-player.js", "player/interactions.js", "player/media-cache.js", "player/reel-controller.js", "styles/author-panel.css", "styles/reel.css", "styles/playback-panels.css"];
+const obsoletePlayerParts = ["short-video-views.js", "collections/controller.js", "collections/card-action.js", "collections/request.js", "collections/cursor-boundaries.js", "panels/author-panel.js", "panels/playback-panels.js", "platform/native-player.js", "player/interactions.js", "player/media-cache.js", "player/reel-controller.js", "styles/author-panel.css", "styles/reel.css", "styles/playback-panels.css"];
 for (const relativePath of obsoletePlayerParts) {
-  assert(!fs.statSync(path.join(moduleDir, relativePath), { throwIfNoEntry: false }), `legacy Android WebView player must stay removed: ${relativePath}`);
+  assert(!fs.statSync(path.join(moduleDir, relativePath), { throwIfNoEntry: false }), `retired Android short-video part must stay removed: ${relativePath}`);
 }
 
-const facade = readNormalized(path.join(moduleDir, "short-video-views.js")).trim();
-assert(/^export \{ createShortVideoViews \} from /.test(facade), "short-video-views.js must stay a compatibility facade");
 for (const filePath of sourceFiles(moduleDir)) {
   const lines = readNormalized(filePath).split("\n").length;
   advisories.check(lines <= 600, `short-video JS file is over 600 lines; review its responsibilities: ${relative(filePath)} (${lines})`);
@@ -80,7 +73,7 @@ verifyWebAuthorRouteLifecycle();
 await verifyWebShortVideoLoadContract();
 await verifyWebAuthorCollectorPollLifecycle();
 verifyNativeFeedContract();
-await verifyNativeCollectionFeedBridge();
+await verifyNativeFeedActionResults();
 verifyAndroidAuthorAccountRoutes();
 await verifyAndroidAuthorAccountRequests();
 await verifyAndroidSearchHintRequests();
@@ -436,45 +429,15 @@ function verifyNativeFeedContract() {
   assert.deepEqual(JSON.parse(stringifyNativeShortVideoFeed([source])), payload, "native feed JSON must serialize the versioned envelope without drift");
 }
 
-async function verifyNativeCollectionFeedBridge() {
+async function verifyNativeFeedActionResults() {
+  const { createShortVideoNativeFeed } = await import("../android-client/www/modules/short-videos/player/native-feed.js");
   const universe = Array.from({ length: 192 }, (_, index) => ({
     id: `collection-video-${String(index).padStart(3, "0")}`,
     streamUrl: `/media/collection-video-${index}.mp4`
   }));
   const loaded = universe.slice(0, 144);
-  let boundaries = [];
-  for (let offset = 0; offset < loaded.length; offset += 48) {
-    const previousVideos = loaded.slice(0, offset);
-    const mergedVideos = loaded.slice(0, offset + 48);
-    boundaries = appendCollectionCursorBoundary(boundaries, {
-      videos: loaded.slice(offset, offset + 48),
-      hasMore: true,
-      nextCursor: `cursor-${offset + 48}`
-    }, mergedVideos, previousVideos);
-  }
-  assert.deepEqual(
-    boundaries.map(({ endVideoId, nextCursor }) => [endVideoId, nextCursor]),
-    [[loaded[47].id, "cursor-48"], [loaded[95].id, "cursor-96"], [loaded[143].id, "cursor-144"]],
-    "collection pages must retain the cursor that starts immediately after each loaded boundary"
-  );
-  assert.deepEqual(
-    appendCollectionCursorBoundary(boundaries, {
-      videos: [loaded[47], loaded[48]],
-      hasMore: true,
-      nextCursor: "untrusted-duplicate-page"
-    }, loaded, loaded.slice(0, 48)),
-    boundaries,
-    "a de-duplicated response must not manufacture a cursor boundary with ambiguous position"
-  );
-  assert.equal(
-    removeCollectionCursorBoundaryVideo(boundaries, loaded[95].id).some(({ endVideoId }) => endVideoId === loaded[95].id),
-    false,
-    "removing a page-boundary video must also invalidate its cursor"
-  );
-
   const originalWindow = globalThis.window;
   const calls = [];
-  const cacheInvalidations = [];
   let activeUrl = "http://127.0.0.1:29998/";
   globalThis.window = {
     Capacitor: {
@@ -491,158 +454,11 @@ async function verifyNativeCollectionFeedBridge() {
   const listState = { data: { videos: loaded, hasMore: true } };
   const nativeFeed = createShortVideoNativeFeed({
     getActiveUrl: () => activeUrl,
-    invalidateShortVideoCache: async (baseUrl, prefix) => {
-      cacheInvalidations.push([baseUrl, prefix]);
-    },
     listState,
     shortVideoApiSource: () => "all",
     shortVideoToast: () => {}
   });
-  const isPlayable = (video) => Boolean(String(video?.streamUrl || "").trim())
-    || (String(video?.mediaType || "").toLowerCase() === "gallery"
-      && (video.galleryItems || video.galleryImages || []).some((entry) => String(entry?.url || "").trim()));
-  const cursorOffset = (cursor) => {
-    const match = /^cursor-(\d+)$/.exec(String(cursor || ""));
-    return match ? Number(match[1]) : null;
-  };
-  const mergeVideosById = (previous, incoming) => {
-    const merged = [...previous];
-    const ids = new Set(previous.map(({ id }) => id));
-    for (const video of incoming) {
-      if (ids.has(video.id)) continue;
-      ids.add(video.id);
-      merged.push(video);
-    }
-    return merged;
-  };
-
-  async function verifyNativeWindow({
-    label,
-    videos,
-    selectedId,
-    cursorBoundaries,
-    fullUniverse = universe,
-    nextCursor = "cursor-advanced-without-a-trusted-boundary",
-    expectedCursor = ""
-  }) {
-    calls.length = 0;
-    const selected = videos.find((item) => item.id === selectedId);
-    assert(selected, `${label}: selected fixture video must exist`);
-    assert.equal(await nativeFeed.openNativeShortVideoFeed(selected, {
-      videos,
-      hasMore: true,
-      nextCursor,
-      cursorBoundaries,
-      feedUrl: "/api/short-videos/collections/svc_fixture/videos"
-    }), true, `${label}: the actual Android Web bridge must open the collection through the Native plugin`);
-    assert.equal(calls.length, 1, `${label}: the bridge must invoke the Native plugin exactly once`);
-    const call = calls[0];
-    const payload = JSON.parse(call.videos).videos;
-    const payloadIds = payload.map(({ id }) => id);
-    assert(payloadIds.length > 0 && payloadIds.length <= 51, `${label}: the Native bridge window must contain at most 51 playable entries`);
-    assert(payloadIds.includes(selectedId), `${label}: the Native payload must contain startId`);
-    assert(call.startIndex >= 0 && call.startIndex < payloadIds.length, `${label}: startIndex must stay inside the Native payload`);
-    assert.equal(payloadIds[call.startIndex], selectedId, `${label}: startIndex must resolve to startId`);
-    assert.equal(call.nextCursor, expectedCursor, `${label}: only a cursor matching the emitted slice boundary may be forwarded`);
-
-    const continuationOffset = cursorOffset(expectedCursor) ?? call.nextOffset;
-    assert(Number.isInteger(continuationOffset) && continuationOffset >= 0, `${label}: fallback offset must match a concrete emitted slice boundary`);
-    const continuationIds = fullUniverse.slice(continuationOffset).filter(isPlayable).map(({ id }) => id);
-    const traversed = payloadIds.concat(continuationIds);
-    const expectedStart = fullUniverse.findIndex(({ id }) => id === payloadIds[0]);
-    assert(expectedStart >= 0, `${label}: emitted payload must belong to the collection universe`);
-    const expected = fullUniverse.slice(expectedStart).filter(isPlayable).map(({ id }) => id);
-    assert.deepEqual(traversed, expected, `${label}: Native next traversal must have no gaps`);
-    assert.equal(new Set(traversed).size, traversed.length, `${label}: Native next traversal must have no duplicates`);
-    return { call, payloadIds };
-  }
-
   try {
-    for (const selectedIndex of [5, 70, 140]) {
-      const { payloadIds, call } = await verifyNativeWindow({
-        label: `trusted boundary at collection index ${selectedIndex}`,
-        videos: loaded,
-        selectedId: loaded[selectedIndex].id,
-        cursorBoundaries: boundaries,
-        nextCursor: "cursor-144",
-        expectedCursor: selectedIndex === 5 ? "" : selectedIndex < 96 ? "cursor-96" : "cursor-144"
-      });
-      if (selectedIndex > 0) assert.equal(payloadIds[call.startIndex - 1], loaded[selectedIndex - 1].id, "Native previous must keep the collection predecessor");
-      if (selectedIndex + 1 < loaded.length) assert.equal(payloadIds[call.startIndex + 1], loaded[selectedIndex + 1].id, "Native next must keep the collection successor");
-    }
-
-    const withoutFirstBoundaryUniverse = universe.filter(({ id }) => id !== loaded[47].id);
-    const withoutFirstBoundary = loaded.filter(({ id }) => id !== loaded[47].id);
-    await verifyNativeWindow({
-      label: "deleted current boundary with a distant next boundary",
-      videos: withoutFirstBoundary,
-      selectedId: loaded[20].id,
-      cursorBoundaries: removeCollectionCursorBoundaryVideo(boundaries, loaded[47].id),
-      fullUniverse: withoutFirstBoundaryUniverse
-    });
-
-    const withoutPreviousAndCurrentIds = new Set([loaded[47].id, loaded[95].id]);
-    const withoutPreviousAndCurrentUniverse = universe.filter(({ id }) => !withoutPreviousAndCurrentIds.has(id));
-    const withoutPreviousAndCurrent = loaded.filter(({ id }) => !withoutPreviousAndCurrentIds.has(id));
-    await verifyNativeWindow({
-      label: "deleted previous and current boundaries",
-      videos: withoutPreviousAndCurrent,
-      selectedId: loaded[70].id,
-      cursorBoundaries: [...withoutPreviousAndCurrentIds].reduce(removeCollectionCursorBoundaryVideo, boundaries),
-      fullUniverse: withoutPreviousAndCurrentUniverse
-    });
-
-    const withoutNextBoundaryUniverse = universe.filter(({ id }) => id !== loaded[143].id);
-    const withoutNextBoundary = loaded.filter(({ id }) => id !== loaded[143].id);
-    await verifyNativeWindow({
-      label: "deleted next boundary at the loaded tail",
-      videos: withoutNextBoundary,
-      selectedId: loaded[138].id,
-      cursorBoundaries: removeCollectionCursorBoundaryVideo(boundaries, loaded[143].id),
-      fullUniverse: withoutNextBoundaryUniverse,
-      nextCursor: "cursor-144"
-    });
-
-    await verifyNativeWindow({
-      label: "next trusted boundary more than 30 playable items ahead",
-      videos: loaded,
-      selectedId: loaded[60].id,
-      cursorBoundaries: boundaries.filter(({ endVideoId }) => endVideoId === loaded[95].id),
-      nextCursor: "cursor-144"
-    });
-
-    const partialDuplicatePage = [loaded[47], ...loaded.slice(48, 95)];
-    const partialDuplicateVideos = mergeVideosById(loaded.slice(0, 48), partialDuplicatePage);
-    const partialDuplicateBoundaries = appendCollectionCursorBoundary(boundaries.slice(0, 1), {
-      videos: partialDuplicatePage,
-      hasMore: true,
-      nextCursor: "cursor-95"
-    }, partialDuplicateVideos, loaded.slice(0, 48));
-    assert.equal(partialDuplicateBoundaries.length, 1, "a partially duplicate page must not create an ambiguous trusted boundary");
-    await verifyNativeWindow({
-      label: "partially duplicate page with controller cursor advanced",
-      videos: partialDuplicateVideos,
-      selectedId: loaded[80].id,
-      cursorBoundaries: partialDuplicateBoundaries,
-      nextCursor: "cursor-95"
-    });
-
-    const fullyDuplicateVideos = loaded.slice(0, 48);
-    const fullyDuplicateBoundaries = appendCollectionCursorBoundary(boundaries.slice(0, 1), {
-      videos: fullyDuplicateVideos,
-      hasMore: true,
-      nextCursor: "cursor-duplicate-page"
-    }, fullyDuplicateVideos, fullyDuplicateVideos);
-    assert.equal(fullyDuplicateBoundaries.length, 1, "a fully duplicate page must not advance the trusted boundary");
-    await verifyNativeWindow({
-      label: "fully duplicate page with controller cursor advanced",
-      videos: fullyDuplicateVideos,
-      selectedId: loaded[40].id,
-      cursorBoundaries: fullyDuplicateBoundaries,
-      nextCursor: "cursor-duplicate-page",
-      expectedCursor: "cursor-48"
-    });
-
     const actionId = loaded[70].id;
     const listVideo = {
       ...loaded[70],
@@ -658,7 +474,7 @@ async function verifyNativeCollectionFeedBridge() {
     const explicitVideos = loaded.map((item) => item.id === actionId ? explicitVideo : item);
     listState.data = { videos: listVideos, hasMore: true };
     const canonicalListData = listState.data;
-    cacheInvalidations.length = 0;
+    const launchFence = captureCachedJsonFence(activeUrl);
     globalThis.window.Capacitor.Plugins.FanHaoPlayer.playShortFeed = async (payload) => {
       calls.push(payload);
       return {
@@ -676,8 +492,8 @@ async function verifyNativeCollectionFeedBridge() {
     assert.deepEqual(explicitVideo.actions, { liked: true, collected: true },
       "Native results must also update an explicit feed array that is not listState.data.videos");
     assert.deepEqual(explicitVideo.stats, { likes: 11, collects: 4, comments: 2 });
-    assert.deepEqual(cacheInvalidations, [["http://127.0.0.1:29998", "/api/short-videos"]],
-      "an acknowledged Native result must invalidate only the matching server's persisted short-video API cache");
+    assert.equal(isCachedJsonFenceCurrent(launchFence), false,
+      "an acknowledged Native result must invalidate the launch server's WebView response cache");
 
     globalThis.window.Capacitor.Plugins.FanHaoPlayer.playShortFeed = async (payload) => {
       calls.push(payload);
@@ -697,7 +513,8 @@ async function verifyNativeCollectionFeedBridge() {
     };
     activeUrl = "http://127.0.0.1:39999/library";
     listState.data = { videos: [otherServerVideo], hasMore: false };
-    cacheInvalidations.length = 0;
+    const oldServerFence = captureCachedJsonFence(new URL(activeUrl).origin);
+    const newServerFence = captureCachedJsonFence("http://127.0.0.1:40000/");
     globalThis.window.Capacitor.Plugins.FanHaoPlayer.playShortFeed = async (payload) => {
       calls.push(payload);
       activeUrl = "http://127.0.0.1:40000/";
@@ -711,76 +528,31 @@ async function verifyNativeCollectionFeedBridge() {
     assert.deepEqual(otherServerVideo.actions, { liked: false, collected: false },
       "returning after the active server changes must not merge the old server snapshot into current models");
     assert.deepEqual(otherServerVideo.stats, { likes: 20, collects: 6 });
-    assert.deepEqual(cacheInvalidations, [["http://127.0.0.1:39999", "/api/short-videos"]],
-      "a server switch may invalidate the launch server cache but must never touch the new server cache");
+    assert.equal(isCachedJsonFenceCurrent(oldServerFence), false, "the result still invalidates its launch server's cache");
+    assert.equal(isCachedJsonFenceCurrent(newServerFence), true, "the new server keeps its own cache fence");
 
     activeUrl = "http://127.0.0.1:40000/";
-    cacheInvalidations.length = 0;
+    const activeFence = captureCachedJsonFence(activeUrl);
+    const mismatchedFence = captureCachedJsonFence("http://127.0.0.1:49999/");
     globalThis.window.Capacitor.Plugins.FanHaoPlayer.playShortFeed = async (payload) => {
       calls.push(payload);
       return { serverBase: "http://127.0.0.1:49999", snapshots: [{ videoId: actionId, liked: true }] };
     };
     await nativeFeed.openNativeShortVideoFeed(otherServerVideo, { videos: [otherServerVideo] });
     assert.equal(otherServerVideo.actions.liked, false, "a result tagged for a different server must be ignored");
-    assert.deepEqual(cacheInvalidations, [], "a mismatched result must not invalidate either server's persisted cache");
+    assert.equal(isCachedJsonFenceCurrent(activeFence), true, "a mismatched result must preserve the active server cache");
+    assert.equal(isCachedJsonFenceCurrent(mismatchedFence), true, "a mismatched result must preserve the reported server cache");
     activeUrl = "http://127.0.0.1:29998/";
     globalThis.window.Capacitor.Plugins.FanHaoPlayer.playShortFeed = async (payload) => {
       calls.push(payload);
       return { serverBase: new URL(payload.baseUrl).origin, snapshots: [] };
     };
 
-    const readdedUniverse = [loaded[47], ...universe.filter(({ id }) => id !== loaded[47].id)];
-    const readdedFirstPage = readdedUniverse.slice(0, 48);
-    const readdedDuplicatePage = [readdedFirstPage[0], ...readdedUniverse.slice(48, 95)];
-    const readdedVideos = mergeVideosById(readdedFirstPage, readdedDuplicatePage);
-    let readdedBoundaries = appendCollectionCursorBoundary([], {
-      videos: readdedFirstPage,
-      hasMore: true,
-      nextCursor: "cursor-48"
-    }, readdedFirstPage, []);
-    readdedBoundaries = appendCollectionCursorBoundary(readdedBoundaries, {
-      videos: readdedDuplicatePage,
-      hasMore: true,
-      nextCursor: "cursor-95-after-readd"
-    }, readdedVideos, readdedFirstPage);
-    await verifyNativeWindow({
-      label: "concurrent remove and re-add with a duplicate page",
-      videos: readdedVideos,
-      selectedId: readdedUniverse[80].id,
-      cursorBoundaries: readdedBoundaries,
-      fullUniverse: readdedUniverse,
-      nextCursor: "cursor-95-after-readd"
-    });
-
-    const mixedUniverse = universe.map((item, index) => index % 7 === 0 ? { ...item, streamUrl: "" } : item);
-    const mixedLoaded = mixedUniverse.slice(0, 144);
-    let mixedBoundaries = [];
-    for (let offset = 0; offset < mixedLoaded.length; offset += 48) {
-      mixedBoundaries = appendCollectionCursorBoundary(mixedBoundaries, {
-        videos: mixedLoaded.slice(offset, offset + 48),
-        hasMore: true,
-        nextCursor: `cursor-${offset + 48}`
-      }, mixedLoaded.slice(0, offset + 48), mixedLoaded.slice(0, offset));
-    }
-    const mixedWithoutBoundaryUniverse = mixedUniverse.filter(({ id }) => id !== mixedLoaded[47].id);
-    const mixedWithoutBoundary = mixedLoaded.filter(({ id }) => id !== mixedLoaded[47].id);
-    await verifyNativeWindow({
-      label: "deleted boundary with unplayable entries mixed into pages",
-      videos: mixedWithoutBoundary,
-      selectedId: mixedLoaded[20].id,
-      cursorBoundaries: removeCollectionCursorBoundaryVideo(mixedBoundaries, mixedLoaded[47].id),
-      fullUniverse: mixedWithoutBoundaryUniverse
-    });
-
     const stateBeforeOffline = listState.data;
     globalThis.window.Capacitor.Plugins.FanHaoPlayer.playShortFeed = async () => {
       throw new Error("offline fixture with private endpoint");
     };
-    assert.equal(await nativeFeed.openNativeShortVideoFeed(loaded[70], {
-      videos: loaded,
-      cursorBoundaries: boundaries,
-      feedUrl: "/api/short-videos/collections/svc_fixture/videos"
-    }), false, "a rejected/offline Native plugin call must remain recoverable by the Web client");
+    assert.equal(await nativeFeed.openNativeShortVideoFeed(loaded[70], { videos: loaded }), false, "a rejected/offline Native plugin call must remain recoverable by the Web client");
     assert.equal(listState.data, stateBeforeOffline, "an offline Native callback must not replace the current Web feed state");
   } finally {
     if (originalWindow === undefined) delete globalThis.window;
@@ -863,9 +635,6 @@ const androidRouteContractSource = readNormalized(path.join(root, "android-clien
 const androidApiSource = readNormalized(path.join(moduleDir, "api.js"));
 const androidTransportSource = readNormalized(path.join(root, "android-client", "www", "js", "api.js"));
 const androidCacheSource = readNormalized(path.join(root, "android-client", "www", "js", "cache.js"));
-const androidCollectionsSource = readNormalized(path.join(moduleDir, "collections", "controller.js"));
-const androidCollectionRequestSource = readNormalized(path.join(moduleDir, "collections", "request.js"));
-const androidCollectionCardActionSource = readNormalized(path.join(moduleDir, "collections", "card-action.js"));
 const androidListSource = readNormalized(path.join(moduleDir, "list", "view.js"));
 const androidCardActionMetricSource = readNormalized(path.join(moduleDir, "list", "card-action-metric.js"));
 const androidListControllerSource = readNormalized(path.join(moduleDir, "list", "controller.js"));
@@ -953,13 +722,9 @@ assert(androidListSource.includes("没有已封禁的作者") && androidListSour
 assert(!androidListSource.includes("short-video-mobile-author-cleanup") && !androidListSource.includes("抖音清理"), "Android My Following cards must leave unfollowing to the author detail action");
 assert(androidListControllerSource.includes("该作者还没有本地作品，正在打开抖音主页") && androidListControllerSource.includes("authorOriginalUrl(author)"), "Android followed authors without local works must still open their Douyin profile");
 assert(androidNativeFeedSource.includes("openAuthorPanel: Boolean(options.openAuthorPanel)"), "Android native feed bridge must forward the author homepage request");
-assert(androidNativeFeedSource.includes("nextCollectionCursorBoundary") && androidNativeFeedSource.includes("nextCursor: cursorAtEnd")
-  && androidNativeFeedSource.includes('const cursorAtEnd = canContinue ? boundary?.nextCursor || "" : ""')
-  && androidNativeFeedSource.includes("nextOffset: canContinue ? listOffset ?? (lastEntry ? lastEntry.apiIndex + 1 : videos.length) : 0")
-  && androidNativeFeedSource.includes("const FEED_ITEMS_FROM_SELECTION = 31")
-  && androidNativeFeedSource.includes("playableEntries[selectedIndex + FEED_ITEMS_FROM_SELECTION]?.apiIndex") && androidPlayerPluginSource.includes("EXTRA_NEXT_CURSOR")
-  && androidNativeFeedModelsSource.includes('String nextCursor = ""'), "Android native collection playback must align its bounded WebView window with the exact opaque continuation boundary or its emitted offset fallback, and suppress both when continuation is unavailable");
-assert(androidNativePlayerSource.includes('appendQueryParameter("cursor", normalizedCursor)') && androidNativeFeedReaderSource.includes('data.optString("nextCursor", "")') && androidNativePlayerSource.includes("nextFeedCursor = page.nextCursor"), "Android native collection playback must request subsequent cursor pages instead of replaying the first 48 rows");
+assert(androidNativeFeedSource.includes("nextOffset: canContinue ? listOffset ?? (lastEntry ? lastEntry.apiIndex + 1 : videos.length) : 0")
+    && androidNativeFeedSource.includes("const FEED_ITEMS_FROM_SELECTION = 31"), "Android native list playback must bound its initial window, support an offset, and disable continuation when unavailable");
+assert(androidNativePlayerSource.includes('appendQueryParameter("cursor", normalizedCursor)') && androidNativeFeedReaderSource.includes('data.optString("nextCursor", "")') && androidNativePlayerSource.includes("nextFeedCursor = page.nextCursor"), "Android native playback must keep the cursor from its own page response for subsequent requests");
 assert(androidNativePlayerSource.includes("feedPaging.complete(request, result)") && androidNativePlayerSource.includes("Completion.STALE") && androidNativeFeedPagingSource.includes("request.generation == generation") && androidNativeFeedPagingSource.includes("request.feedUrl.equals(feedUrl)") && androidNativeFeedPagingSource.includes("request.cursor.equals(cursor)"), "Android native continuation callbacks must be bound to feed generation, URL, cursor, and request identity");
 assert(androidNativeFeedTransportSource.includes("responseCode < 200 || responseCode >= 300") && androidNativeFeedTransportSource.includes("Failure.TIMEOUT") && androidNativeFeedTransportSource.includes("Failure.OFFLINE") && androidNativeFeedTransportSource.includes("Failure.PARSE") && androidNativeFeedReaderSource.includes("transport.read(feedUrl") && androidNativePlayerSource.includes("result.publicMessage()"), "Android native feed reads must distinguish retryable HTTP, timeout, offline, and parse failures with sanitized visible errors");
 assert(androidNativeHttpResponseSource.includes("return new String(readBytes(input, maxBytes), StandardCharsets.UTF_8)") && !androidNativePlayerSource.includes("new String(buffer") && !androidNativeCommentsSource.includes("new String(buffer") && androidNativeFeedTransportSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, true)"), "Android native JSON responses must decode UTF-8 only after bounded byte collection");
@@ -992,11 +757,11 @@ assert(androidPlayerPluginSource.includes("NativeShortVideoActionResultDecoder.d
 assert(androidNativePlayerSource.match(/acknowledgedActionResult\.accept\(/g)?.length === 1 && androidNativePlayerSource.includes("if (!completion.accepted) return;\n    applyServerActionSnapshot") && !androidNativePlayerSource.includes("acknowledgedActionResult.accept(videoId, item.currentActionSnapshot"), "only a completion accepted by the server action state machine may enter the Activity result");
 assert(androidNativePlayerSource.includes("finishWithActionResult()") && androidNativePlayerSource.includes("Intent result = acknowledgedActionResult.intent(") && androidNativePlayerSource.includes("setResult(RESULT_OK, result);"), "normal native-feed exits must return an empty or acknowledged action result without reloading the WebView");
 assert(androidNativeActionResultSource.includes('put("videoId", entry.getKey())') && androidNativeActionResultSource.includes("if (snapshot.hasLiked)") && androidNativeActionResultSource.includes("if (snapshot.hasCollected)") && androidNativeActionResultSource.includes("if (snapshot.hasLikes)") && androidNativeActionResultSource.includes("if (snapshot.hasCollects)"), "native action results must preserve false values while omitting server fields that were not acknowledged");
-assert(androidNativeFeedSource.includes("mergeActionSnapshots(listState.data?.videos, snapshots, changedVideos)") && androidNativeFeedSource.includes("mergeActionSnapshots(options.videos, snapshots, changedVideos)") && androidNativeFeedSource.includes("refreshVideoCards(changedVideos)") && androidNativeFeedSource.includes('invalidateShortVideoCache(launchServerBase, "/api/short-videos")'), "the WebView must merge acknowledged actions into both canonical model arrays, refresh their mounted cards, and invalidate the matching persisted feed cache");
+assert(androidNativeFeedSource.includes("mergeActionSnapshots(listState.data?.videos, snapshots, changedVideos)") && androidNativeFeedSource.includes("mergeActionSnapshots(options.videos, snapshots, changedVideos)") && androidNativeFeedSource.includes("refreshVideoCards(changedVideos)") && androidNativeFeedSource.includes('clearCachedJsonByPrefix(launchServerBase, "/api/short-videos")'), "the WebView must merge acknowledged actions into both canonical model arrays, refresh their mounted cards, and invalidate the matching persisted feed cache");
 assert(androidListSource.includes("wrap.dataset.videoId") && androidListSource.includes("refreshVideoCards") && androidCardActionMetricSource.includes("querySelectorAll(\".short-video-mobile-card-wrap[data-video-id]\")") && androidCardActionMetricSource.includes('metric.classList.toggle("is-liked", liked)') && androidCardActionMetricSource.includes("metric.replaceChildren") && androidCardActionMetricSource.includes('metric.setAttribute("aria-label", stateLabel)'), "mounted list and collection cards must expose a video-keyed targeted action metric refresh for both liked states, icon, count, and accessibility text");
 assert(androidNativeFeedSource.includes("MAX_ACTION_RESULT_SNAPSHOTS = 512") && androidNativeFeedSource.includes("MAX_ACTION_RESULT_VIDEO_ID_CHARS = 512") && androidNativeFeedSource.includes("value.length > MAX_ACTION_RESULT_SNAPSHOTS") && androidNativeFeedSource.includes("videoId.length > MAX_ACTION_RESULT_VIDEO_ID_CHARS") && androidNativeFeedSource.includes('typeof entry.liked !== "boolean"') && androidNativeFeedSource.includes("!Number.isSafeInteger(entry[key])"), "the JavaScript bridge must fail the whole native action result closed before patching on oversized or malformed snapshots");
 assert(androidNativeFeedSource.includes("launchServerBase && resultServerBase === launchServerBase") && androidNativeFeedSource.includes("normalizeServerBase(getActiveUrl()) === launchServerBase"), "native action return merges must stay on a valid server scope");
-assert(androidApiSource.includes("fetchCachedRevalidated") && androidApiSource.includes("const refreshes = new Map()") && androidApiSource.includes("await writeResponseCache") && androidApiSource.includes("} catch {}"), "Android short-video reads must deduplicate live revalidation and keep successful server data when best-effort response caching fails");
+assert(androidApiSource.includes("fetchCachedRevalidated") && androidApiSource.includes("const refreshes = new Map()") && androidApiSource.includes("await writeCachedJson") && androidApiSource.includes("} catch {}"), "Android short-video reads must deduplicate live revalidation and keep successful server data when best-effort response caching fails");
 assert(androidCacheSource.includes("export function transactionToPromise(transaction)") && androidCacheSource.includes('transaction.addEventListener("complete"') && androidCacheSource.includes('transaction.addEventListener("abort"') && androidCacheSource.includes('transaction.addEventListener("error"') && androidCacheSource.includes("const completion = transactionToPromise(transaction)"), "Android response cache operations must settle on IndexedDB transaction completion and reject abort/error events");
 assert(androidListControllerSource.includes("const requestGeneration = append ? listRequestGeneration : ++listRequestGeneration")
   && androidListControllerSource.includes("check.continuation ??= check.done.then")
@@ -1123,7 +888,6 @@ assert.equal(views.getSearchState().authorAccountStatus, "all", "Android short-v
 const appSource = readNormalized(path.join(root, "android-client", "www", "app.js"));
 assert(!appSource.includes("shortVideoBrowser"), "Android shell must not retain the legacy WebView playback route");
 assert(appSource.includes("canonicalShortVideoViewParams(view, params)") && appSource.includes('account: query.get("account") || "all"'), "Android shell routes must parse and canonicalize account=banned links");
-assert(appSource.includes("function discardPushedView()") && appSource.includes("returnToStackView({ discardHistoryEntry: true })") && appSource.includes("options.discardHistoryEntry") && appSource.includes("window.history.back()"), "Android nested-detail replacement must discard both the in-memory stack entry and its browser-history entry");
 assert(
   appSource.includes("shortVideoViews?.deactivate?.()")
     || appSource.includes("androidModuleRegistry?.deactivateExcept(currentView, currentViewParams)"),
@@ -1340,7 +1104,7 @@ function verifyWebDedicatedEntry() {
   assert(playerSource.includes('player.dataset.shortVideoPlayed === "1"') && playerSource.includes('reason.startsWith("adjacent-")') && playerSource.includes('markShortVideoPerformance("video-decoder-retained"') && playerSource.includes('previousPlayer.dataset.shortVideoPlayed = "1"') && playerSource.includes('player.dataset.shortVideoPlayed = "1"'), "the immediate played neighbor must retain its decoded media while it remains in the three-panel reel");
   assert(playerSource.includes('player.dataset.shortVideoSlot = "current"') && playerSource.includes('previousPlayer.dataset.shortVideoSlot = direction > 0 ? "prev" : "next"') && playerSource.includes('markShortVideoPerformance("video-player-promoted"'), "promoted video elements must expose their current slot for playback control and diagnostics");
   assert(playerSource.includes("createShortVideoPlayerSourceLifecycle") && playerSourceLifecycleSource.includes("function ensureSource") && playerSourceLifecycleSource.includes('markPerformance("video-source-restored"') && playerSource.includes('reason: "adjacent-promotion"') && playerSource.includes('reason: "stuck-timeout"') && playerSource.includes("const scheduleToken = String(++shortVideoAdjacentWarmScheduleId)") && (playerSource.match(/shortVideoWarmScheduleToken = String\(\+\+shortVideoAdjacentWarmScheduleId\)/g) || []).length >= 2, "adjacent promotion must invalidate stale decoder-release timers and automatically restore a missing media source");
-  assert(entrySource.includes('element.inert = true') && entrySource.includes('"#adminModal"') && entrySource.includes('"#detailDrawer"'), "dedicated short-video entry must isolate unrelated shell dialogs from keyboard focus");
+  assert(entrySource.includes('element.inert = true') && entrySource.includes('"#adminModal"'), "dedicated short-video entry must isolate the admin dialog from keyboard focus");
   assert(entrySource.includes("openRouteTarget"), "dedicated web entry must restore direct video routes");
   assert(entrySource.includes('next.view !== "shortVideos"'), "dedicated web entry must hand non-short-video history routes back to the full shell");
   for (const unrelatedModule of ["gallery-page", "gallery-renderer", "music-page", "novel-page", "people-page", "admin-modal"]) {

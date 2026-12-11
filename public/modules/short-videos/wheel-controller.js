@@ -11,11 +11,6 @@ function normalizeWheelInput(event, { lineHeight = 16, pageHeight = 720, pageWid
   return Number.isFinite(amount) ? { horizontal, amount, nearVertical: Math.abs(x) <= Math.abs(y) * .12 } : null;
 }
 
-export function normalizeShortVideoWheelDelta(event, options) {
-  const input = normalizeWheelInput(event, options);
-  return input && !input.horizontal ? input.amount : 0;
-}
-
 export function createShortVideoWheelController({
   captureOwner, ownsOwner, clearOwner, onDrag, onSnap, onCancelDrag, onFlushDrag,
   onNavigate, queueDirection, isLocked, getIgnoreUntil, getScope, hasPointerSession = () => false,

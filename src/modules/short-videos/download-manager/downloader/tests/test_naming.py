@@ -1,9 +1,4 @@
-"""Tests for utils.naming — custom filename/folder templates.
-
-Validates the render + validation contract used by both the downloaders
-(BaseDownloader._download_aweme_assets, MusicDownloader, LiveDownloader) and
-the desktop settings API (PATCH /api/v1/settings).
-"""
+"""Tests for download filename and folder rendering."""
 
 from __future__ import annotations
 
@@ -12,73 +7,18 @@ from datetime import datetime
 import pytest
 
 from utils.naming import (
-    ALLOWED_VARIABLES,
     DEFAULT_FILE_TEMPLATE,
     DEFAULT_FOLDER_TEMPLATE,
-    MAX_TEMPLATE_LENGTH,
-    TemplateValidationError,
     build_aweme_context,
     build_live_context,
     build_music_context,
     render_template,
-    validate_template,
 )
 
-# ---------------------------------------------------------------------------
-# validate_template
-# ---------------------------------------------------------------------------
 
-
-def test_validate_template_accepts_defaults():
-    validate_template(DEFAULT_FILE_TEMPLATE)
-    validate_template(DEFAULT_FOLDER_TEMPLATE)
-
-
-@pytest.mark.parametrize(
-    "bad,needle",
-    [
-        ("", "empty"),
-        ("   ", "empty"),
-        ("a" * (MAX_TEMPLATE_LENGTH + 1) + "{id}", "<="),
-        ("foo/bar_{id}", "path separators"),
-        ("foo\\bar_{id}", "path separators"),
-        ("{unknown}_{id}", "unknown"),
-        ("static_prefix", "at least one variable"),
-    ],
-)
-def test_validate_template_rejects(bad: str, needle: str):
-    with pytest.raises(TemplateValidationError) as exc:
-        validate_template(bad)
-    assert needle in str(exc.value)
-
-
-def test_validate_template_allows_missing_id():
-    """{id} is no longer mandatory — users may rely on date-to-second
-    uniqueness (e.g. reproducing the legacy `YYYY-MM-DD HH.MM.SS_title_type`
-    layout). validate_template must accept id-less templates that still
-    reference at least one known variable."""
-    validate_template("{date}_{title}")
-    validate_template("{date} {hour}.{minute}.{second}_{title}_{type}")
-
-
-def test_validate_template_uses_field_name_in_error():
-    with pytest.raises(TemplateValidationError) as exc:
-        validate_template("{nope}", field_name="filename_template")
-    assert "filename_template" in str(exc.value)
-
-
-# ---------------------------------------------------------------------------
-# render_template
-# ---------------------------------------------------------------------------
-
-
-def test_render_template_replaces_all_known_vars():
-    ctx = {v: v for v in ALLOWED_VARIABLES}
-    # Use a minimal template to stay under sanitize_filename's 80-char cap.
-    tpl = "{id}_{title}_{author}_{date}_{type}_{mode}"
-    out = render_template(tpl, ctx)
-    for v in ("id", "title", "author", "date", "type", "mode"):
-        assert v in out
+def test_render_template_uses_supplied_values():
+    context = {"id": "42", "title": "sample", "author": "editor", "date": "2024-01-01"}
+    assert render_template("{date}_{author}_{title}_{id}", context) == "2024-01-01_editor_sample_42"
 
 
 def test_render_template_unknown_keys_render_as_empty():
@@ -192,7 +132,8 @@ def test_build_live_context_sets_time():
 # ---------------------------------------------------------------------------
 
 
-def test_default_template_matches_legacy_layout():
+@pytest.mark.parametrize("template", [DEFAULT_FILE_TEMPLATE, DEFAULT_FOLDER_TEMPLATE])
+def test_default_template_matches_legacy_layout(template):
     """The default template must produce output identical to the pre-template
     f-string (minus sanitize_filename collapsing). This is the compatibility
     anchor: users who never touch the setting keep the exact same paths.
@@ -207,6 +148,6 @@ def test_default_template_matches_legacy_layout():
         media_type="video",
         mode="post",
     )
-    assert render_template(DEFAULT_FILE_TEMPLATE, ctx) == (
+    assert render_template(template, ctx) == (
         "2026-04-10_今天去爬山啦_7412345678901234567"
     )

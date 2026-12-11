@@ -795,7 +795,7 @@ async def test_download_aweme_assets_gallery_tries_next_image_candidate(tmp_path
     await api_client.close()
 
 
-def test_collect_image_urls_prefers_jpeg_over_webp_companion(tmp_path):
+def test_gallery_sources_prefers_jpeg_over_webp_companion(tmp_path):
     downloader, api_client = _build_downloader(tmp_path)
 
     aweme_data = {
@@ -810,14 +810,14 @@ def test_collect_image_urls_prefers_jpeg_over_webp_companion(tmp_path):
         ],
     }
 
-    urls = downloader._collect_image_urls(aweme_data)
+    urls = [candidates[0] for candidates in downloader._collect_image_url_candidates(aweme_data)]
 
     assert urls == ["https://example.com/image.jpeg"]
 
     asyncio.run(api_client.close())
 
 
-def test_collect_image_urls_prefers_highest_resolution_clean_source(tmp_path):
+def test_gallery_sources_prefers_highest_resolution_clean_source(tmp_path):
     downloader, api_client = _build_downloader(tmp_path)
 
     aweme_data = {
@@ -856,14 +856,14 @@ def test_collect_image_urls_prefers_highest_resolution_clean_source(tmp_path):
         "https://cdn.example.com/preview-720.jpg",
         "https://cdn.example.com/highres-2160.jpg",
     ]
-    assert downloader._collect_image_urls(aweme_data) == [
+    assert [candidates[0] for candidates in downloader._collect_image_url_candidates(aweme_data)] == [
         "https://cdn.example.com/origin-1440.jpg"
     ]
 
     asyncio.run(api_client.close())
 
 
-def test_collect_image_urls_ranks_watermark_free_list_by_resolution(tmp_path):
+def test_gallery_sources_ranks_watermark_free_list_by_resolution(tmp_path):
     downloader, api_client = _build_downloader(tmp_path)
 
     aweme_data = {
@@ -1014,7 +1014,7 @@ def test_detect_media_type_by_aweme_type(tmp_path):
     asyncio.run(api_client.close())
 
 
-def test_collect_image_urls_old_format_url_list(tmp_path):
+def test_gallery_sources_old_format_url_list(tmp_path):
     """Old format: items have url_list directly."""
     downloader, api_client = _build_downloader(tmp_path)
 
@@ -1026,7 +1026,7 @@ def test_collect_image_urls_old_format_url_list(tmp_path):
         ],
     }
 
-    urls = downloader._collect_image_urls(aweme_data)
+    urls = [candidates[0] for candidates in downloader._collect_image_url_candidates(aweme_data)]
     assert urls == [
         "https://example.com/img1.webp",
         "https://example.com/img2.webp",
@@ -1035,7 +1035,7 @@ def test_collect_image_urls_old_format_url_list(tmp_path):
     asyncio.run(api_client.close())
 
 
-def test_collect_image_urls_old_format_prefers_url_list(tmp_path):
+def test_gallery_sources_old_format_prefers_url_list(tmp_path):
     """Old format: url_list is the no-watermark image source."""
     downloader, api_client = _build_downloader(tmp_path)
 
@@ -1049,13 +1049,13 @@ def test_collect_image_urls_old_format_prefers_url_list(tmp_path):
         ],
     }
 
-    urls = downloader._collect_image_urls(aweme_data)
+    urls = [candidates[0] for candidates in downloader._collect_image_url_candidates(aweme_data)]
     assert urls == ["https://example.com/preview1.webp"]
 
     asyncio.run(api_client.close())
 
 
-def test_collect_image_urls_new_format_prefers_display_image(tmp_path):
+def test_gallery_sources_new_format_prefers_display_image(tmp_path):
     """New format: display_image is the no-watermark image source."""
     downloader, api_client = _build_downloader(tmp_path)
 
@@ -1071,13 +1071,13 @@ def test_collect_image_urls_new_format_prefers_display_image(tmp_path):
         },
     }
 
-    urls = downloader._collect_image_urls(aweme_data)
+    urls = [candidates[0] for candidates in downloader._collect_image_url_candidates(aweme_data)]
     assert urls == ["https://cdn.example.com/display.webp"]
 
     asyncio.run(api_client.close())
 
 
-def test_collect_image_urls_prefers_aweme_image_url_list_before_display_image(tmp_path):
+def test_gallery_sources_prefers_aweme_image_url_list_before_display_image(tmp_path):
     downloader, api_client = _build_downloader(tmp_path)
 
     aweme_data = {
@@ -1095,13 +1095,13 @@ def test_collect_image_urls_prefers_aweme_image_url_list_before_display_image(tm
         },
     }
 
-    urls = downloader._collect_image_urls(aweme_data)
+    urls = [candidates[0] for candidates in downloader._collect_image_url_candidates(aweme_data)]
     assert urls == ["https://cdn.example.com/clean-from-aweme.webp"]
 
     asyncio.run(api_client.close())
 
 
-def test_collect_image_urls_prefers_non_watermark_gallery_fields(tmp_path):
+def test_gallery_sources_prefers_non_watermark_gallery_fields(tmp_path):
     downloader, api_client = _build_downloader(tmp_path)
 
     aweme_data = {
@@ -1127,7 +1127,7 @@ def test_collect_image_urls_prefers_non_watermark_gallery_fields(tmp_path):
         },
     }
 
-    urls = downloader._collect_image_urls(aweme_data)
+    urls = [candidates[0] for candidates in downloader._collect_image_url_candidates(aweme_data)]
 
     assert urls == [
         "https://cdn.example.com/clean-display.webp",

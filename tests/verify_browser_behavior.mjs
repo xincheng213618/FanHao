@@ -75,17 +75,12 @@ try {
       await assert.rejects(() => verifyFanhaoRankingsEntry(browser, { appSource: app.replace(startup, "const cancelRankingEntry = null;") }),
         { name: "AssertionError", message: /rankings reads must overlap cold library metadata/ });
     } else if (process.argv.includes("--android-short-video-actions")) {
-      await verifyAndroidCollectionRefresh(browser);
-      await verifyAndroidCollectionManagement(browser);
-      await verifyAndroidCollectionStackReturn(browser);
-      await verifyAndroidCollectionPaging(browser);
       await verifyAndroidNativeActionCardRefresh(browser);
       await verifyAndroidRestartActionConvergence(browser);
     } else if (process.argv.includes("--short-video-search")) {
       await verifyShortVideoControls(browser);
       await verifyShortVideoSearchHints(browser);
       if (!suppliedBaseUrl) await verifyShortVideoSearchRetry(browser);
-      await verifyAndroidCollectionPaging(browser);
       await verifyAndroidNativeActionCardRefresh(browser);
       await verifyAndroidRestartActionConvergence(browser);
     } else if (process.argv.includes("--fanhao-search-suggestions")) {
@@ -121,11 +116,6 @@ try {
     await verifyAuthorReturnDiscardsDelayedDetail(browser);
     await verifyAuthorReturnDiscardsDelayedError(browser);
     await verifyDirectAuthorDeepLink(browser);
-    await verifyAndroidCollectionPicker(browser);
-    await verifyAndroidCollectionRefresh(browser);
-    await verifyAndroidCollectionManagement(browser);
-    await verifyAndroidCollectionStackReturn(browser);
-    await verifyAndroidCollectionPaging(browser);
     await verifyAndroidNativeActionCardRefresh(browser);
     await verifyAndroidRestartActionConvergence(browser);
     await verifyAndroidColdRestartBootstrapConvergence(browser);
@@ -1561,7 +1551,7 @@ async function verifyFanhaoRequestLifecycle(browser) {
       await page.goto(`${baseUrl}/fanhao/codes?prefix=ABC`, { waitUntil: "domcontentloaded" });
       return;
     }
-    await page.goto(`${baseUrl}/fanhao`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${baseUrl}/fanhao?view=people`, { waitUntil: "domcontentloaded" });
     await page.locator(".person-index-card", { hasText: people[0].name }).waitFor();
     if (kind === "people") await page.locator(".person-index-card", { hasText: people[0].name }).click();
     else {
@@ -3553,539 +3543,6 @@ async function verifyNovelManageExitStopsPolling(browser) {
   }
 }
 
-async function verifyAndroidCollectionPicker(browser) {
-  const page = await browser.newPage({ viewport: { width: 412, height: 820 } });
-  async function openPicker() {
-    await page.goto(`${baseUrl}/android-picker-fixture`, { waitUntil: "domcontentloaded" });
-    await page.evaluate(async () => {
-      const { createShortVideoCollections } = await import("/android-client/modules/short-videos/collections/controller.js?picker-fixture=1");
-      let resolveCollections;
-      let rejectCollections;
-      const pendingCollections = new Promise((resolve, reject) => {
-        resolveCollections = resolve;
-        rejectCollections = reject;
-      });
-      window.finishAndroidCollectionPickerRequest = (outcome) => {
-        if (outcome === "reject") rejectCollections(new Error("fixture collection request failed"));
-        else resolveCollections({ collections: [], total: 0 });
-      };
-      const trigger = document.createElement("button");
-      trigger.id = "android-picker-trigger";
-      trigger.textContent = "加入清单";
-      document.body.append(trigger);
-      trigger.focus();
-      const controller = createShortVideoCollections({
-        api: { fetch: () => pendingCollections },
-        els: {
-          viewContent: document.getElementById("fixture"),
-          viewKicker: document.createElement("div"),
-          viewMeta: document.createElement("div"),
-          viewTitle: document.createElement("div")
-        },
-        getActiveUrl: () => location.origin,
-        openNativeShortVideoFeed: () => false,
-        renderCard: () => document.createElement("div"),
-        setActiveBottom() {},
-        shortVideoToast() {},
-        showView() {}
-      });
-      window.androidCollectionPickerPromise = controller.showCollectionPicker({
-        id: "fixture-video",
-        streamUrl: "/media/fixture-video.mp4"
-      });
-    });
-  }
-
-  try {
-    await openPicker();
-    const picker = page.locator(".short-video-mobile-collection-picker");
-    const input = picker.locator("input[aria-label='新清单名称']");
-    await picker.waitFor({ state: "visible", timeout: 5000 });
-    assert.equal(await input.evaluate((element) => document.activeElement === element), true, "Android picker must focus inside the modal before the collections request settles");
-    await picker.locator("header button").focus();
-    await page.keyboard.press("Shift+Tab");
-    assert.equal(await picker.evaluate((element) => element.contains(document.activeElement)), true, "Android picker Tab trap must work while the collections request is pending");
-    await page.keyboard.press("Escape");
-    await picker.waitFor({ state: "detached", timeout: 5000 });
-    assert.equal(await page.locator("#android-picker-trigger").evaluate((element) => document.activeElement === element), true, "Android picker Escape must close and restore trigger focus during a slow request");
-    await page.evaluate(() => window.finishAndroidCollectionPickerRequest("resolve"));
-
-    await openPicker();
-    const failedPicker = page.locator(".short-video-mobile-collection-picker");
-    await failedPicker.waitFor({ state: "visible", timeout: 5000 });
-    await page.evaluate(() => window.finishAndroidCollectionPickerRequest("reject"));
-    await failedPicker.locator(".short-video-mobile-collection-status", { hasText: "fixture collection request failed" }).waitFor({ state: "visible", timeout: 5000 });
-    assert.equal(await failedPicker.evaluate((element) => element.contains(document.activeElement)), true, "Android picker must retain modal focus after a failed request");
-    await page.keyboard.press("Tab");
-    assert.equal(await failedPicker.evaluate((element) => element.contains(document.activeElement)), true, "Android picker Tab trap must remain active after a failed request");
-    await page.keyboard.press("Escape");
-    await failedPicker.waitFor({ state: "detached", timeout: 5000 });
-    assert.equal(await page.locator("#android-picker-trigger").evaluate((element) => document.activeElement === element), true, "Android picker must restore trigger focus when closing after a failed request");
-  } finally {
-    await page.close();
-  }
-}
-
-async function verifyAndroidCollectionRefresh(browser) {
-  const page = await browser.newPage({ viewport: { width: 412, height: 820 } });
-  try {
-    await page.goto(`${baseUrl}/android-picker-fixture`, { waitUntil: "domcontentloaded" });
-    const result = await page.evaluate(async () => {
-      const { createShortVideoCollections } = await import("/android-client/modules/short-videos/collections/controller.js?refresh-fixture=1");
-      let serviceCollections = [{ id: "stale", name: "已删除清单", itemCount: 0 }];
-      let requestCount = 0;
-      let nextRequestGate = null;
-      let resolveCreatedCollection;
-      const createdCollectionNavigation = new Promise((resolve) => {
-        resolveCreatedCollection = resolve;
-      });
-      const controller = createShortVideoCollections({
-        api: {
-          fetch: (_base, requestPath, options = {}) => {
-            if (requestPath !== "/api/short-videos/collections") {
-              throw new Error(`unexpected Android collection fixture request: ${requestPath}`);
-            }
-            const method = String(options?.method || "GET").toUpperCase();
-            if (method === "POST") {
-              const collection = {
-                id: "created-during-refresh",
-                name: String(options?.body?.name || ""),
-                itemCount: 0
-              };
-              serviceCollections = [...serviceCollections, collection];
-              return Promise.resolve({ collection: { ...collection } });
-            }
-            if (method !== "GET") throw new Error(`unexpected Android collection fixture method: ${method}`);
-            requestCount += 1;
-            const payload = {
-              collections: serviceCollections.map((collection) => ({ ...collection })),
-              total: serviceCollections.length
-            };
-            const gate = nextRequestGate;
-            nextRequestGate = null;
-            return gate ? gate.then(() => payload) : Promise.resolve(payload);
-          }
-        },
-        els: {
-          viewContent: document.getElementById("fixture"),
-          viewKicker: document.createElement("div"),
-          viewMeta: document.createElement("div"),
-          viewTitle: document.createElement("div")
-        },
-        getActiveUrl: () => location.origin,
-        openNativeShortVideoFeed: () => false,
-        renderCard: () => document.createElement("div"),
-        setActiveBottom() {},
-        shortVideoToast() {},
-        showView(view, params) {
-          if (view === "shortVideoCollection") resolveCreatedCollection(params?.collectionId || "");
-        }
-      });
-
-      await controller.renderCollections();
-      const initiallyLoadedIds = [...document.querySelectorAll(".short-video-mobile-collection-row")]
-        .map((element) => element.dataset.collectionId);
-
-      serviceCollections = [];
-      await controller.renderCollections();
-      const refreshedPageIds = [...document.querySelectorAll(".short-video-mobile-collection-row")]
-        .map((element) => element.dataset.collectionId);
-      const refreshedPageEmpty = document.querySelector(".short-video-mobile-empty")?.textContent || "";
-
-      serviceCollections = [{ id: "picker-fresh", name: "服务端新清单", itemCount: 2 }];
-      await controller.showCollectionPicker({ id: "fixture-video", streamUrl: "/media/fixture-video.mp4" });
-      const refreshedPickerIds = [...document.querySelectorAll(".short-video-mobile-collection-picker-list button")]
-        .map((element) => element.dataset.collectionId);
-
-      serviceCollections = [{ id: "shared-refresh", name: "并发刷新清单", itemCount: 3 }];
-      let releaseRequest;
-      nextRequestGate = new Promise((resolve) => {
-        releaseRequest = resolve;
-      });
-      const beforeConcurrentRefresh = requestCount;
-      const pageRefresh = controller.renderCollections();
-      const pickerRefresh = controller.showCollectionPicker({ id: "fixture-video", streamUrl: "/media/fixture-video.mp4" });
-      const concurrentRequestCount = requestCount - beforeConcurrentRefresh;
-      releaseRequest();
-      await Promise.all([pageRefresh, pickerRefresh]);
-      const concurrentPageIds = [...document.querySelectorAll(".short-video-mobile-collection-row")]
-        .map((element) => element.dataset.collectionId);
-      const concurrentPickerIds = [...document.querySelectorAll(".short-video-mobile-collection-picker-list button")]
-        .map((element) => element.dataset.collectionId);
-
-      serviceCollections = [];
-      let releaseMutationRace;
-      nextRequestGate = new Promise((resolve) => {
-        releaseMutationRace = resolve;
-      });
-      const mutationRacePage = controller.renderCollections();
-      const createInput = document.querySelector("#fixture .short-video-mobile-collection-create input");
-      createInput.value = "刷新中创建";
-      createInput.form.requestSubmit();
-      const createdCollectionId = await createdCollectionNavigation;
-      serviceCollections = [];
-      releaseMutationRace();
-      await mutationRacePage;
-      const mutationRaceIds = [...document.querySelectorAll(".short-video-mobile-collection-row")]
-        .map((element) => element.dataset.collectionId);
-
-      await controller.renderCollections();
-      const afterMutationDeleteIds = [...document.querySelectorAll(".short-video-mobile-collection-row")]
-        .map((element) => element.dataset.collectionId);
-
-      return {
-        afterMutationDeleteIds,
-        concurrentPageIds,
-        concurrentPickerIds,
-        concurrentRequestCount,
-        createdCollectionId,
-        initiallyLoadedIds,
-        mutationRaceIds,
-        refreshedPageEmpty,
-        refreshedPageIds,
-        refreshedPickerIds,
-        requestCount
-      };
-    });
-
-    assert.deepEqual(result.initiallyLoadedIds, ["stale"], "Android collection fixture must first enter the loaded cache state");
-    assert.deepEqual(result.refreshedPageIds, [], "re-entering the Android collection index must discard a collection deleted by another client");
-    assert.equal(result.refreshedPageEmpty, "还没有清单", "the refreshed Android collection index must render the server's empty list");
-    assert.deepEqual(result.refreshedPickerIds, ["picker-fresh"], "opening the Android picker must refresh collections after the server list changes");
-    assert.equal(result.concurrentRequestCount, 1, "concurrent Android index and picker refreshes must share one in-flight request");
-    assert.deepEqual(result.concurrentPageIds, ["shared-refresh"], "the Android collection index must render the shared refresh result");
-    assert.deepEqual(result.concurrentPickerIds, ["shared-refresh"], "the Android picker must render the shared refresh result");
-    assert.equal(result.createdCollectionId, "created-during-refresh", "the Android collection form must complete while the preceding refresh is pending");
-    assert.deepEqual(result.mutationRaceIds, ["created-during-refresh"], "a stale pending refresh must merge a collection created after that request started");
-    assert.deepEqual(result.afterMutationDeleteIds, [], "a later refresh must trust a server deletion after the local creation revision is covered");
-    assert.equal(result.requestCount, 6, "each separate Android collection entry must refresh while only concurrent entries stay de-duplicated");
-  } finally {
-    await page.close();
-  }
-}
-
-async function verifyAndroidCollectionManagement(browser) {
-  const page = await browser.newPage({ viewport: { width: 412, height: 820 } });
-  try {
-    await page.goto(`${baseUrl}/android-picker-fixture`, { waitUntil: "domcontentloaded" });
-    await page.evaluate(async () => {
-      const { createShortVideoCollections } = await import("/android-client/modules/short-videos/collections/controller.js?management-fixture=1");
-      let collection = { id: "manage", name: "原清单", itemCount: 0 };
-      let confirmDelete = false;
-      let deleteAttempts = 0;
-      let listRequests = 0;
-      let nextListGate = null;
-      let patchAttempts = 0;
-      let pickerPromise = null;
-      let releaseList = null;
-      let route = null;
-      const confirmations = [];
-      const toasts = [];
-      window.confirm = (message) => {
-        confirmations.push(String(message || ""));
-        return confirmDelete;
-      };
-      const controller = createShortVideoCollections({
-        api: {
-          fetch: (_base, requestPath, options = {}) => {
-            const url = new URL(requestPath, location.origin);
-            const method = String(options?.method || "GET").toUpperCase();
-            if (url.pathname === "/api/short-videos/collections/manage/videos" && method === "GET") {
-              return Promise.resolve({
-                collection: { ...collection },
-                hasMore: false,
-                nextCursor: null,
-                total: 0,
-                videos: []
-              });
-            }
-            if (url.pathname === "/api/short-videos/collections" && method === "GET") {
-              listRequests += 1;
-              const payload = { collections: collection ? [{ ...collection }] : [], total: collection ? 1 : 0 };
-              const gate = nextListGate;
-              nextListGate = null;
-              return gate ? gate.then(() => payload) : Promise.resolve(payload);
-            }
-            if (url.pathname === "/api/short-videos/collections/manage" && method === "PATCH") {
-              patchAttempts += 1;
-              if (patchAttempts === 1) {
-                throw Object.assign(new Error("fixture rename busy"), { retryable: true, status: 503 });
-              }
-              collection = { ...collection, name: String(options?.body?.name || "") };
-              return Promise.resolve({ collection: { ...collection } });
-            }
-            if (url.pathname === "/api/short-videos/collections/manage" && method === "DELETE") {
-              deleteAttempts += 1;
-              if (deleteAttempts === 1) {
-                throw Object.assign(new Error("fixture delete busy"), { retryable: true, status: 503 });
-              }
-              collection = null;
-              return Promise.resolve({ id: "manage", name: "新清单", ok: true, removedItems: 0 });
-            }
-            throw new Error(`unexpected Android collection management fixture request: ${method} ${url.pathname}`);
-          }
-        },
-        els: {
-          viewContent: document.getElementById("fixture"),
-          viewKicker: document.createElement("div"),
-          viewMeta: document.createElement("div"),
-          viewTitle: document.createElement("div")
-        },
-        getActiveUrl: () => location.origin,
-        openNativeShortVideoFeed: () => false,
-        renderCard: () => document.createElement("div"),
-        setActiveBottom() {},
-        shortVideoToast(message) {
-          toasts.push(message);
-        },
-        showView(view, params, navigation) {
-          route = { navigation, params, view };
-        }
-      });
-      window.androidCollectionManagementFixture = {
-        allowDelete(value) {
-          confirmDelete = Boolean(value);
-        },
-        metrics() {
-          return { confirmations: [...confirmations], deleteAttempts, listRequests, patchAttempts, route, toasts: [...toasts] };
-        },
-        releasePendingList() {
-          releaseList?.();
-        },
-        renderIndex() {
-          return controller.renderCollections();
-        },
-        startPendingPicker() {
-          nextListGate = new Promise((resolve) => {
-            releaseList = resolve;
-          });
-          pickerPromise = controller.showCollectionPicker({ id: "fixture-video", streamUrl: "/media/fixture-video.mp4" });
-        },
-        waitForPicker() {
-          return pickerPromise;
-        }
-      };
-      await controller.renderCollection({ collectionId: "manage" }, () => true);
-    });
-
-    const empty = page.locator("#fixture .short-video-mobile-empty");
-    await empty.waitFor({ state: "visible", timeout: 5000 });
-    assert.equal(await empty.textContent(), "这个清单还没有视频", "Android collection management must remain available on an empty detail page");
-    const rename = page.locator(".short-video-mobile-collection-actions button", { hasText: "重命名" });
-    const removeCollection = page.locator(".short-video-mobile-collection-actions button", { hasText: "删除清单" });
-    await rename.click();
-    const renameInput = page.locator(".short-video-mobile-collection-rename input");
-    assert.equal(await renameInput.evaluate((element) => document.activeElement === element), true, "Android collection rename must focus its input");
-    await renameInput.fill("");
-    await page.locator(".short-video-mobile-collection-rename button", { hasText: "保存" }).click();
-    await page.locator(".short-video-mobile-collection-status", { hasText: "请输入清单名称" }).waitFor({ state: "visible", timeout: 5000 });
-    assert.equal(await renameInput.evaluate((element) => document.activeElement === element), true, "an empty Android collection name must keep focus without sending a request");
-    assert.equal((await page.evaluate(() => window.androidCollectionManagementFixture.metrics())).patchAttempts, 0, "an empty Android collection name must not reach the API");
-
-    await renameInput.fill("新清单");
-    await page.locator(".short-video-mobile-collection-rename button", { hasText: "保存" }).click();
-    await page.locator("#fixture h2", { hasText: "新清单" }).waitFor({ state: "visible", timeout: 5000 });
-    assert.equal((await page.evaluate(() => window.androidCollectionManagementFixture.metrics())).patchAttempts, 2, "Android collection rename must retry an explicitly retryable 503 exactly once before success");
-    assert.equal(await rename.evaluate((element) => document.activeElement === element), true, "successful Android collection rename must restore focus to its trigger");
-
-    await removeCollection.click();
-    let metrics = await page.evaluate(() => window.androidCollectionManagementFixture.metrics());
-    assert.equal(metrics.deleteAttempts, 0, "canceling Android collection deletion must not call the API");
-    assert.match(metrics.confirmations.at(-1), /视频文件不会被删除/u, "Android collection deletion must confirm that video files are preserved");
-    assert.equal(await removeCollection.evaluate((element) => document.activeElement === element), true, "canceling Android collection deletion must restore trigger focus");
-
-    await page.evaluate(() => window.androidCollectionManagementFixture.startPendingPicker());
-    await page.locator(".short-video-mobile-collection-picker").waitFor({ state: "visible", timeout: 5000 });
-    await page.evaluate(() => {
-      window.androidCollectionManagementFixture.allowDelete(true);
-      document.querySelector(".short-video-mobile-collection-actions .is-danger").click();
-    });
-    await page.waitForFunction(() => window.androidCollectionManagementFixture.metrics().route?.view === "shortVideoCollections", null, { timeout: 5000 });
-    await page.evaluate(() => window.androidCollectionManagementFixture.releasePendingList());
-    await page.evaluate(() => window.androidCollectionManagementFixture.waitForPicker());
-    assert.equal(await page.locator(".short-video-mobile-collection-picker-list button").count(), 0, "a stale in-flight Android list response must not resurrect a deleted collection");
-    metrics = await page.evaluate(() => window.androidCollectionManagementFixture.metrics());
-    assert.equal(metrics.deleteAttempts, 2, "Android collection deletion must retry an explicitly retryable 503 exactly once before success");
-    assert.deepEqual(metrics.route, {
-      navigation: { replaceHistory: true, skipHistory: true },
-      params: {},
-      view: "shortVideoCollections"
-    }, "Android collection deletion must replace the deleted detail route with the collection index");
-    assert.deepEqual(metrics.toasts, ["清单已重命名", "清单已删除"], "Android collection management must report both successful mutations");
-
-    await page.evaluate(() => window.androidCollectionManagementFixture.renderIndex());
-    await page.locator("#fixture .short-video-mobile-empty", { hasText: "还没有清单" }).waitFor({ state: "visible", timeout: 5000 });
-    assert.equal((await page.evaluate(() => window.androidCollectionManagementFixture.metrics())).listRequests, 2, "a later Android refresh must trust the server deletion after covering the tombstone revision");
-  } finally {
-    await page.close();
-  }
-}
-
-async function verifyAndroidCollectionStackReturn(browser) {
-  const page = await browser.newPage({ viewport: { width: 412, height: 820 } });
-  try {
-    await page.goto(`${baseUrl}/android-picker-fixture`, { waitUntil: "domcontentloaded" });
-    await page.evaluate(async () => {
-      const { createShortVideoCollections } = await import("/android-client/modules/short-videos/collections/controller.js?stack-return-fixture=1");
-      let discardCalls = 0;
-      let showCalls = 0;
-      window.confirm = () => true;
-      const controller = createShortVideoCollections({
-        api: {
-          fetch: (_base, requestPath, options = {}) => {
-            const url = new URL(requestPath, location.origin);
-            const method = String(options?.method || "GET").toUpperCase();
-            if (url.pathname === "/api/short-videos/collections/stacked/videos" && method === "GET") {
-              return Promise.resolve({
-                collection: { id: "stacked", itemCount: 0, name: "栈内清单" },
-                hasMore: false,
-                nextCursor: null,
-                total: 0,
-                videos: []
-              });
-            }
-            if (url.pathname === "/api/short-videos/collections/stacked" && method === "DELETE") {
-              return Promise.resolve({ id: "stacked", name: "栈内清单", ok: true, removedItems: 0 });
-            }
-            throw new Error(`unexpected Android collection stack fixture request: ${method} ${url.pathname}`);
-          }
-        },
-        els: {
-          viewContent: document.getElementById("fixture"),
-          viewKicker: document.createElement("div"),
-          viewMeta: document.createElement("div"),
-          viewTitle: document.createElement("div")
-        },
-        getActiveUrl: () => location.origin,
-        discardPushedView() {
-          discardCalls += 1;
-          return true;
-        },
-        openNativeShortVideoFeed: () => false,
-        renderCard: () => document.createElement("div"),
-        setActiveBottom() {},
-        shortVideoToast() {},
-        showView() {
-          showCalls += 1;
-        }
-      });
-      window.androidCollectionStackFixture = {
-        metrics: () => ({ discardCalls, showCalls })
-      };
-      await controller.renderCollection({ collectionId: "stacked" }, () => true);
-    });
-
-    await page.locator(".short-video-mobile-collection-actions .is-danger").click();
-    await page.waitForFunction(() => window.androidCollectionStackFixture.metrics().discardCalls === 1, null, { timeout: 5000 });
-    assert.deepEqual(
-      await page.evaluate(() => window.androidCollectionStackFixture.metrics()),
-      { discardCalls: 1, showCalls: 0 },
-      "deleting an Android collection opened with push must discard its stack and browser-history entry instead of rendering a duplicate index"
-    );
-  } finally {
-    await page.close();
-  }
-}
-
-async function verifyAndroidCollectionPaging(browser) {
-  const page = await browser.newPage({ viewport: { width: 412, height: 820 } });
-  try {
-    await page.goto(`${baseUrl}/android-picker-fixture`, { waitUntil: "domcontentloaded" });
-    const result = await page.evaluate(async () => {
-      const [{ createShortVideoCollections }, { createShortVideoListView }] = await Promise.all([
-        import("/android-client/modules/short-videos/collections/controller.js?paging-fixture=1"),
-        import("/android-client/modules/short-videos/list/view.js?paging-fixture=1")
-      ]);
-      const target = document.getElementById("fixture"), els = { viewContent: target, viewTitle: {}, viewMeta: {}, viewKicker: {} };
-      const list = createShortVideoListView({
-        els, getActiveUrl: () => location.origin, listState: {},
-        bindReliableTap(node, callback) { node.addEventListener("click", callback); },
-        createIcon: () => document.createElement("span")
-      });
-      const cards = () => target.querySelectorAll(".short-video-mobile-collection-card");
-      const more = () => target.querySelector(".short-video-mobile-collection-more");
-      const status = () => target.querySelector(".short-video-mobile-collection-status").textContent;
-      const waitFor = async (condition) => {
-        for (let frame = 0; frame < 90; frame++) {
-          if (condition()) return;
-          await new Promise(resolve => requestAnimationFrame(resolve));
-        }
-        throw new Error("collection paging fixture did not settle");
-      };
-      let created = 0, nextGate = null;
-      const requests = [], launches = [];
-      const controller = createShortVideoCollections({
-        api: { fetch(_base, requestPath) {
-          const url = new URL(requestPath, location.origin), id = url.pathname.split("/").at(-2);
-          const offset = Number(url.searchParams.get("cursor") || 0);
-          requests.push([id, offset]);
-          const size = id === "replacement" ? 2 : 48;
-          const payload = {
-            collection: { id, name: id }, hasMore: id !== "replacement" && offset < 13,
-            nextCursor: id !== "replacement" && offset < 13 ? String(offset + 1) : null, total: id === "replacement" ? 2 : 672,
-            videos: Array.from({ length: size }, (_, index) => ({ id: `${id}-${offset * size + index + 1}`, streamUrl: "/synthetic.mp4" }))
-          };
-          const gate = nextGate;
-          nextGate = null;
-          return gate ? gate.promise.then(() => payload) : Promise.resolve(payload);
-        } },
-        els, getActiveUrl: () => location.origin, setActiveBottom() {}, shortVideoToast() {},
-        renderCard(...args) { created++; return list.renderCard(...args); },
-        openNativeShortVideoFeed(video, options) {
-          launches.push({ id: video.id, rows: options.videos.length, boundaries: options.cursorBoundaries.length, cursor: options.nextCursor });
-          return true;
-        }
-      });
-      await controller.renderCollection({ collectionId: "fixture" });
-      for (let prefix = 2; prefix <= 12; prefix++) {
-        more().click();
-        await waitFor(() => cards().length === prefix * 48 && !more().disabled);
-      }
-      const first = cards()[0], button = more();
-      const stable = () => first === cards()[0] && button === more();
-      created = 0;
-      button.focus({ preventScroll: true });
-      const held = nextGate = Promise.withResolvers();
-      button.click(); button.click();
-      const pending = { created, retained: stable(), disabled: more().disabled, requests: requests.length };
-      held.resolve();
-      await waitFor(() => cards().length === 624 && !more().disabled);
-      const settled = { created, retained: stable(), focused: document.activeElement === button, requests: requests.length };
-      first.querySelector(".short-video-mobile-card").click();
-
-      created = 0;
-      const failed = nextGate = Promise.withResolvers();
-      more().click();
-      failed.reject(new Error("fixture page failed"));
-      await waitFor(() => status() === "fixture page failed");
-      const failure = { created, retained: stable(), disabled: more().disabled };
-      more().click();
-      await waitFor(() => cards().length === 672 && !more());
-      const terminal = { created, firstRetained: cards()[0] === first, focused: document.activeElement === cards()[671].querySelector(".short-video-mobile-card"),
-        cursors: requests.slice(-2).map(([, cursor]) => cursor) };
-
-      await controller.renderCollection({ collectionId: "retired" });
-      const retiring = nextGate = Promise.withResolvers();
-      more().click();
-      controller.deactivateCollections();
-      await controller.renderCollection({ collectionId: "replacement" });
-      const replacement = cards()[0];
-      created = 0;
-      retiring.resolve();
-      await new Promise(resolve => requestAnimationFrame(resolve));
-      return { pending, settled, failure, terminal, launches, replacement: { created, rows: cards().length, retained: cards()[0] === replacement } };
-    });
-    assert.deepEqual(result.pending, { created: 0, retained: true, disabled: true, requests: 13 });
-    assert.deepEqual(result.settled, { created: 48, retained: true, focused: true, requests: 13 });
-    assert.deepEqual(result.launches, [{ id: "fixture-1", rows: 624, boundaries: 13, cursor: "13" }], "retained card opens the latest collection range");
-    assert.deepEqual(result.failure, { created: 0, retained: true, disabled: false });
-    assert.deepEqual(result.terminal, { created: 48, firstRetained: true, focused: true, cursors: [13, 13] });
-    assert.deepEqual(result.replacement, { created: 0, rows: 2, retained: true });
-  } finally {
-    await page.close();
-  }
-}
-
 async function verifyAndroidNativeActionCardRefresh(browser) {
   const page = await browser.newPage({ viewport: { width: 412, height: 820 } });
   try {
@@ -4095,6 +3552,8 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
         import("/android-client/modules/short-videos/list/view.js?action-card-fixture=1"),
         import("/android-client/modules/short-videos/player/native-feed.js?action-card-fixture=1")
       ]);
+      const { readCachedJson, writeCachedJson } = await import("/android-client/js/cache.js");
+      const feedPath = "/api/short-videos?fixture=action-card";
       const root = document.getElementById("fixture");
       root.style.height = "120px";
       root.style.overflow = "auto";
@@ -4102,10 +3561,6 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
       before.style.height = "360px";
       const after = document.createElement("div");
       after.style.height = "360px";
-      const listHost = document.createElement("section");
-      listHost.className = "fixture-list-cards";
-      const collectionHost = document.createElement("section");
-      collectionHost.className = "fixture-collection-cards";
       const listVideo = {
         id: "action-card-video",
         streamUrl: "/media/action-card-video.mp4",
@@ -4113,13 +3568,13 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
         actions: { liked: false, collected: false },
         stats: { likes: 10, collects: 2 }
       };
-      const collectionVideo = {
+      const duplicateVideo = {
         ...listVideo,
-        title: "清单作品",
+        title: "重复作品",
         actions: { ...listVideo.actions },
         stats: { ...listVideo.stats }
       };
-      const listState = { data: { videos: [listVideo], hasMore: false } };
+      const listState = { data: { videos: [listVideo, duplicateVideo], hasMore: false } };
       const els = { viewContent: root };
       const listView = createShortVideoListView({
         bindReliableTap(element, handler) { element.addEventListener("click", handler); },
@@ -4131,18 +3586,19 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
         els,
         getActiveUrl: () => location.origin,
         listState,
-        openShortVideoFromList() {},
-        showCollectionPicker() {}
+        isAuthorFeedView: () => false,
+        isAuthorIndexView: () => false,
+        resetListLoadMoreObserver() {},
+        openShortVideoFromList() {}
       });
-      const listCard = listView.renderCard(listVideo, { allowCollections: false });
-      const collectionCard = listView.renderCard(collectionVideo, { allowCollections: false });
-      listHost.append(listCard);
-      collectionHost.append(collectionCard);
-      root.append(before, listHost, collectionHost, after);
+      listView.renderListShell();
+      const grid = root.querySelector(".short-video-mobile-grid");
+      const [listCard, duplicateCard] = grid.children;
+      root.prepend(before);
+      root.append(after);
       root.scrollTop = 240;
       const initialScrollTop = root.scrollTop;
       const calls = [];
-      const invalidations = [];
       let nextResult = { serverBase: location.origin, snapshots: [] };
       window.Capacitor = { Plugins: { FanHaoPlayer: {
         async playShortFeed(payload) {
@@ -4152,26 +3608,27 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
       } } };
       const nativeFeed = createShortVideoNativeFeed({
         getActiveUrl: () => location.origin,
-        invalidateShortVideoCache: async (...args) => invalidations.push(args),
         listState,
         refreshVideoCards: listView.refreshVideoCards,
         shortVideoApiSource: () => "all",
         shortVideoToast() {}
       });
       window.androidNativeActionCardFixture = {
+        seedCache: () => writeCachedJson(location.origin, feedPath, { cached: true }),
+        async cachePresent() { return Boolean(await readCachedJson(location.origin, feedPath)); },
         async run(result) {
           nextResult = result;
-          return nativeFeed.openNativeShortVideoFeed(collectionVideo, { videos: [collectionVideo] });
+          return nativeFeed.openNativeShortVideoFeed(listVideo);
         },
         async runBatch(cardCount, changeCount) {
           const videos = Array.from({ length: cardCount - 2 }, (_, index) => ({
             ...listVideo, id: `batch-${index}`, stats: { likes: 2 }, actions: { liked: false }
           }));
-          const cards = videos.map((video) => listView.renderCard(video, { allowCollections: false }));
           listState.data.videos.push(...videos);
-          listHost.append(...cards);
+          listView.appendListVideos(videos);
+          const cards = [...grid.children].slice(2);
           const untouched = cards.at(-1).querySelector(".short-video-mobile-thumb-metric").firstElementChild;
-          const focused = collectionCard.querySelector(".short-video-mobile-card");
+          const focused = duplicateCard.querySelector(".short-video-mobile-card");
           focused.focus({ preventScroll: true });
           let scans = 0, visited = 0;
           const query = root.querySelectorAll;
@@ -4189,7 +3646,7 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
             return {
               scans, visited,
               likedCards: root.querySelectorAll(".short-video-mobile-thumb-metric.is-liked").length,
-              retained: listHost.children[1] === cards[0]
+              retained: grid.children[2] === cards[0]
                 && cards.at(-1).querySelector(".short-video-mobile-thumb-metric").firstElementChild === untouched,
               focusRetained: document.activeElement === focused
             };
@@ -4210,12 +3667,11 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
           };
           return {
             calls: calls.map((payload) => JSON.parse(payload.videos).videos[0]),
-            collection: read(collectionHost),
-            collectionStable: collectionHost.firstElementChild === collectionCard,
+            duplicate: read(duplicateCard),
+            duplicateStable: grid.children[1] === duplicateCard,
             initialScrollTop,
-            invalidations: [...invalidations],
-            list: read(listHost),
-            listStable: listHost.firstElementChild === listCard,
+            list: read(listCard),
+            listStable: grid.children[0] === listCard,
             scrollTop: root.scrollTop
           };
         }
@@ -4223,31 +3679,33 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
     });
 
     const fixture = "window.androidNativeActionCardFixture";
+    await page.evaluate(`${fixture}.seedCache()`);
+    assert.equal(await page.evaluate(`${fixture}.cachePresent()`), true);
     assert.equal(await page.evaluate(`${fixture}.run({ serverBase: location.origin, snapshots: [{ videoId: "action-card-video", liked: true, likes: 11 }] })`), true);
     let metrics = await page.evaluate(`${fixture}.metrics()`);
-    for (const card of [metrics.list, metrics.collection]) {
-      assert.equal(card.liked, true, "Native ACK must refresh both list and collection cards to liked");
+    for (const card of [metrics.list, metrics.duplicate]) {
+      assert.equal(card.liked, true, "Native ACK must refresh both rendered copies of the same video to liked");
       assert.equal(card.count, "11", "Native ACK must refresh both rendered like counts");
       assert.match(card.icon, /short-video-mobile-icon-heart(?:\s|$)/u, "Native ACK must replace the outline icon with the liked heart");
       assert.match(card.aria, /已点赞，11 个赞/u, "Native ACK must refresh the rendered card accessibility label");
     }
-    assert.equal(metrics.listStable && metrics.collectionStable, true, "targeted Native ACK refresh must retain both card DOM nodes");
+    assert.equal(metrics.listStable && metrics.duplicateStable, true, "targeted Native ACK refresh must retain both card DOM nodes");
     assert.equal(metrics.scrollTop, metrics.initialScrollTop, "targeted Native ACK refresh must preserve the list scroll position");
-    assert.deepEqual(metrics.invalidations, [[baseUrl, "/api/short-videos"]]);
+    assert.equal(await page.evaluate(`${fixture}.cachePresent()`), false, "acknowledged results must clear the real WebView feed cache");
 
     await page.evaluate(`${fixture}.run({ serverBase: location.origin, snapshots: [{ videoId: "action-card-video", liked: false, likes: 10 }] })`);
     metrics = await page.evaluate(`${fixture}.metrics()`);
     assert.equal(metrics.calls[1].actions.liked, true, "immediate reopen must serialize the first acknowledged liked state before accepting the next result");
-    for (const card of [metrics.list, metrics.collection]) {
+    for (const card of [metrics.list, metrics.duplicate]) {
       assert.equal(card.liked, false, "a later Native ACK must refresh both cards back to unliked");
       assert.equal(card.count, "10");
       assert.match(card.icon, /short-video-mobile-icon-heartOutline(?:\s|$)/u);
       assert.match(card.aria, /未点赞，10 个赞/u);
     }
-    assert.equal(metrics.listStable && metrics.collectionStable, true);
+    assert.equal(metrics.listStable && metrics.duplicateStable, true);
     assert.equal(metrics.scrollTop, metrics.initialScrollTop);
 
-    const unchangedInvalidations = metrics.invalidations.length;
+    await page.evaluate(`${fixture}.seedCache()`);
     const oversized = Array.from({ length: 513 }, (_, index) => ({ videoId: `oversized-${index}`, liked: true }));
     await page.evaluate(({ snapshots }) => window.androidNativeActionCardFixture.run({ serverBase: location.origin, snapshots }), { snapshots: oversized });
     await page.evaluate(`${fixture}.run({ serverBase: location.origin, snapshots: [{ videoId: "x".repeat(513), liked: true }] })`);
@@ -4256,8 +3714,8 @@ async function verifyAndroidNativeActionCardRefresh(browser) {
     metrics = await page.evaluate(`${fixture}.metrics()`);
     assert.equal(metrics.list.liked, false, "oversized, malformed, long-id, and invalid-base results must not patch rendered cards");
     assert.equal(metrics.list.count, "10");
-    assert.equal(metrics.invalidations.length, unchangedInvalidations, "rejected result payloads must not invalidate persistent caches");
-    assert.equal(metrics.listStable && metrics.collectionStable, true);
+    assert.equal(await page.evaluate(`${fixture}.cachePresent()`), true, "rejected result payloads must not invalidate persistent caches");
+    assert.equal(metrics.listStable && metrics.duplicateStable, true);
     assert.equal(metrics.scrollTop, metrics.initialScrollTop);
 
     const budget = await page.evaluate(`${fixture}.runBatch(600, 60)`);
@@ -4575,13 +4033,13 @@ async function verifyAndroidRestartActionConvergence(browser) {
       const quotaPath = pathFor(quotaQuery);
       payloads.set(`${active.value}${quotaPath}`, feed(video("quota-video", true, true)));
       networkMode = "immediate";
-      const quotaApi = createShortVideoApi({
-        getActiveUrl: () => active.value,
-        async writeResponseCache() {
-          throw new DOMException("fixture quota", "QuotaExceededError");
-        }
-      });
-      const quotaResult = await quotaApi.fetchCachedRevalidated(active.value, quotaPath, { timeoutMs: 16000 });
+      const quotaApi = createShortVideoApi({ getActiveUrl: () => active.value });
+      IDBObjectStore.prototype.put = function (entry, ...args) {
+        if (entry.path === quotaPath) throw new DOMException("fixture quota", "QuotaExceededError");
+        return put.call(this, entry, ...args);
+      };
+      const quotaResult = await quotaApi.fetchCachedRevalidated(active.value, quotaPath, { timeoutMs: 16000 })
+        .finally(() => { IDBObjectStore.prototype.put = put; });
       const quotaNetworkData = {
         fromCache: quotaResult.fromCache,
         liked: quotaResult.data?.videos?.[0]?.actions?.liked

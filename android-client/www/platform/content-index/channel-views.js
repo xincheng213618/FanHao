@@ -1,6 +1,6 @@
-import { fetchJson } from "../../js/api.js?v=assets-7b1ec4efd8a5";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-7b1ec4efd8a5";
-import { cacheAgeText, captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-7b1ec4efd8a5";
+import { fetchJson } from "../../js/api.js?v=assets-c4f42b9a8348";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c4f42b9a8348";
+import { cacheAgeText, captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c4f42b9a8348";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../../js/account-owner.js";
 import { isChannelFavorite, toggleChannelFavorite } from "../../js/channel-favorites.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../../js/format.js";
@@ -412,40 +412,6 @@ export function mergeMangaTaskState(previous, incoming = {}) {
   const settled = previous.status === "complete" || (previous.status === "failed" && previous.finishedAt);
   if (settled && mangaTaskIsRunning(incoming)) return previous;
   return { ...previous, ...incoming };
-}
-
-export function photoIndexTaskProgress(task = {}) {
-  const logs = Array.isArray(task.logs) ? task.logs : [];
-  let reported = null;
-  for (let index = logs.length - 1; index >= 0; index -= 1) {
-    const line = String(logs[index] || "");
-    const marker = "IMAGE_LIBRARY_PROGRESS ";
-    const position = line.indexOf(marker);
-    if (position < 0) continue;
-    try {
-      reported = JSON.parse(line.slice(position + marker.length));
-      break;
-    } catch {}
-  }
-  const status = String(task.status || "idle");
-  const fallbackPercent = status === "done" ? 100 : status === "running" || status === "starting" ? 2 : 0;
-  const percent = Math.max(0, Math.min(100, Number(reported?.percent ?? fallbackPercent)));
-  const fallbackMessage = status === "done"
-    ? "索引刷新完成"
-    : status === "error" ? "索引刷新失败"
-      : status === "stopped" ? "索引刷新已停止"
-        : status === "stopping" ? "正在停止扫描"
-          : status === "running" || status === "starting" ? "正在准备扫描"
-            : "等待刷新";
-  return {
-    percent,
-    message: String(reported?.message || fallbackMessage),
-    phase: String(reported?.phase || ""),
-    root: String(reported?.root || ""),
-    rootIndex: Math.max(0, Number(reported?.rootIndex || 0)),
-    rootTotal: Math.max(0, Number(reported?.rootTotal || 0)),
-    itemCount: Math.max(0, Number(reported?.itemCount || reported?.photoSets || 0))
-  };
 }
 
 function mangaTaskLogicalKey(job = {}) {
@@ -3906,13 +3872,6 @@ export function createChannelViews(context) {
     button.textContent = "返回";
     button.addEventListener("click", goBack);
     return button;
-  }
-
-  function createChannelFavoritePanel(item) {
-    const panel = document.createElement("div");
-    panel.className = "detail-action-row channel-detail-actions";
-    panel.append(createChannelFavoriteButton(item));
-    return panel;
   }
 
   function createChannelFavoriteButton(item) {

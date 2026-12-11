@@ -1,9 +1,9 @@
-import { absoluteUrl, loadPreviewImage } from "../../../js/image.js?v=assets-7b1ec4efd8a5";
+import { absoluteUrl, loadPreviewImage } from "../../../js/image.js?v=assets-c4f42b9a8348";
 import { formatCompact } from "../../../js/format.js";
-import { DEFAULT_SORT, initials } from "../shared.js?v=assets-7b1ec4efd8a5";
-import { appendAuthorAccountStatus, renderAuthorAccountStatusTools } from "./account-status-view.js?v=assets-7b1ec4efd8a5";
-import { renderFollowingAuthorTools } from "./following-view.js?v=assets-7b1ec4efd8a5";
-import { refreshRenderedVideoCards, syncRenderedVideoCardMetric } from "./card-action-metric.js?v=assets-7b1ec4efd8a5";
+import { DEFAULT_SORT, initials } from "../shared.js?v=assets-c4f42b9a8348";
+import { appendAuthorAccountStatus, renderAuthorAccountStatusTools } from "./account-status-view.js?v=assets-c4f42b9a8348";
+import { renderFollowingAuthorTools } from "./following-view.js?v=assets-c4f42b9a8348";
+import { refreshRenderedVideoCards, syncRenderedVideoCardMetric } from "./card-action-metric.js?v=assets-c4f42b9a8348";
 export function createShortVideoListView(context = {}) {
   const { els, getActiveUrl, goBack, listState, openSettings, showView } = context;
   const appendVisibleAuthors = (...args) => context.appendVisibleAuthors(...args);
@@ -760,14 +760,14 @@ export function createShortVideoListView(context = {}) {
     return card;
   }
 
-  function renderCard(video, options = {}) {
+  function renderCard(video) {
     const wrap = document.createElement("div");
     wrap.className = "short-video-mobile-card-wrap";
     wrap.dataset.videoId = String(video?.id || "");
     const card = document.createElement("button");
     card.type = "button";
     card.className = "short-video-mobile-card";
-    bindReliableTap(card, () => options.onOpen ? options.onOpen(video) : openShortVideoFromList(video));
+    bindReliableTap(card, () => openShortVideoFromList(video));
     const thumb = document.createElement("div");
     thumb.className = "short-video-mobile-thumb";
     if (video.coverUrl) {
@@ -816,10 +816,6 @@ export function createShortVideoListView(context = {}) {
     syncVideoPaging,
     setListRefreshing,
     updateSearchAuthorMatches,
-    renderListToolbar,
-    renderAuthorIndex,
-    renderAuthorIndexCard,
-    refreshVideoCards,
-    renderCard
+    refreshVideoCards
   };
 }

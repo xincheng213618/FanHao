@@ -24,7 +24,7 @@ sources:
 
 注册器发现 **8 个模块：6 个可见模块、2 个隐藏模块**。6 个可见模块均声明了 Android 入口。Android 的「我的」由客户端本地注册。
 
-清单来自 `discoverFanHaoModuleDefinitions()` 对 `src/modules/*/module.js` 的实际发现结果。`tests/verify_module_structure.mjs` 中的 `requiredModules` 是必须保留的最低集合，不能用它推断全部模块数量。
+清单来自 `loadModuleEntries()` 对 `src/modules/*/module.js` 的实际发现结果。`tests/verify_module_structure.mjs` 中的 `requiredModules` 是必须保留的最低集合，不能用它推断全部模块数量。
 
 ## 当前模块
 

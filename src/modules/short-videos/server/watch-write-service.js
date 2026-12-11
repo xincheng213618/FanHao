@@ -20,8 +20,7 @@ export function createShortVideoWatchWriteService({
   workerFactory = (url, options) => new Worker(url, options),
   terminateWorker = (activeWorker) => activeWorker.terminate(),
   workerUrl = new URL("./watch-write-worker.js", import.meta.url),
-  extraWorkerData = {},
-  testHooks = {}
+  extraWorkerData = {}
 }) {
   const retryBudgetMs = clampInteger(busyRetryBudgetMs, DEFAULT_BUSY_RETRY_BUDGET_MS, 50, 60000);
   const workerBusyTimeoutMs = clampInteger(busyTimeoutMs, DEFAULT_BUSY_TIMEOUT_MS, 1, 1000);
@@ -111,7 +110,6 @@ export function createShortVideoWatchWriteService({
         entries.set(key, entry);
       } else if (entry.updates.length > 0 || activeAttempt?.entry === entry) {
         coalesced += 1;
-        testHooks.onCoalesce?.(key);
       }
       entry.updates.push({
         options: { ...options, acceptedAt },
@@ -224,7 +222,6 @@ export function createShortVideoWatchWriteService({
     const options = coalescedOptions(batch);
     activeAttempt = { entry: selected, batch, options };
     attempts += 1;
-    testHooks.onDispatch?.({ videoId: selected.videoId, options: { ...options }, batchSize: batch.length });
     try {
       const remainingBudgetMs = Math.max(1, Math.min(...batch.map((update) => update.deadlineAt)) - Date.now());
       const data = await requestWorkerAttempt(selected.videoId, options, Math.min(responseTimeoutMs, remainingBudgetMs));
@@ -249,7 +246,6 @@ export function createShortVideoWatchWriteService({
       for (const update of batch) update.busyAttempts += 1;
       entry.updates.unshift(...batch);
       entry.nextAttemptAt = now + retryDelay(entry.busyAttempts, retryDelays);
-      testHooks.onBusyRetry?.({ videoId: entry.videoId, attempt: entry.busyAttempts });
       return;
     }
     if (isWorkerTransportError(error)) {
@@ -429,7 +425,6 @@ export function createShortVideoWatchWriteService({
       if (stoppingPromise && !stopCompleting) failStop(activeWorker, terminationError);
       if (retirement.error) {
         retirementTerminationFailures += 1;
-        testHooks.onRetireTerminateFailure?.({ error: terminationError, worker: activeWorker });
       }
     });
     return attempt;

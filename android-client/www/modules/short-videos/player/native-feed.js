@@ -1,6 +1,6 @@
 import { DEFAULT_SORT } from "../shared.js";
-import { clearCachedJsonByPrefix } from "../../../js/cache.js?v=assets-7b1ec4efd8a5";
-import { stringifyNativeShortVideoFeed } from "./native-feed-contract.js?v=assets-7b1ec4efd8a5";
+import { clearCachedJsonByPrefix } from "../../../js/cache.js?v=assets-c4f42b9a8348";
+import { stringifyNativeShortVideoFeed } from "./native-feed-contract.js?v=assets-c4f42b9a8348";
 
 const MAX_ACTION_RESULT_SNAPSHOTS = 512;
 const MAX_ACTION_RESULT_VIDEO_ID_CHARS = 512;
@@ -9,7 +9,6 @@ const FEED_ITEMS_FROM_SELECTION = 31;
 
 export function createShortVideoNativeFeed(context = {}) {
   const { getActiveUrl, listState } = context;
-  const invalidateShortVideoCache = context.invalidateShortVideoCache || clearCachedJsonByPrefix;
   const refreshVideoCards = (...args) => context.refreshVideoCards?.(...args);
   const cancelShortVideoNativeOpen = (...args) => context.cancelShortVideoNativeOpen?.(...args);
   const shortVideoApiSource = (...args) => context.shortVideoApiSource(...args);
@@ -43,7 +42,7 @@ export function createShortVideoNativeFeed(context = {}) {
         mergeActionSnapshots(options.videos, snapshots, changedVideos);
         if (changedVideos.size) refreshVideoCards(changedVideos);
       }
-      await invalidateShortVideoCache(launchServerBase, "/api/short-videos").catch(() => {});
+      await clearCachedJsonByPrefix(launchServerBase, "/api/short-videos").catch(() => {});
     }
   }
 
@@ -64,8 +63,7 @@ export function createShortVideoNativeFeed(context = {}) {
       .filter(({ item }) => isNativePlayableItem(item));
     const index = playableEntries.findIndex(({ item }) => item === video || item.id === video.id);
     if (index < 0) return false;
-    const boundary = nextCollectionCursorBoundary(videos, playableEntries, index, options.cursorBoundaries);
-    const end = boundary?.playableEnd ?? Math.min(playableEntries.length, index + FEED_ITEMS_FROM_SELECTION);
+    const end = Math.min(playableEntries.length, index + FEED_ITEMS_FROM_SELECTION);
     const start = Math.max(0, index - FEED_ITEMS_BEFORE_SELECTION);
     const feedEntries = playableEntries.slice(start, end);
     const lastEntry = feedEntries.at(-1);
@@ -74,10 +72,7 @@ export function createShortVideoNativeFeed(context = {}) {
     const feedUrl = nativeShortVideoFeedUrl(options);
     const payload = stringifyNativeShortVideoFeed(feedEntries.map(({ item }) => item));
     const canContinue = options.allowContinuation !== false;
-    const cursorAtEnd = canContinue ? boundary?.nextCursor || "" : "";
-    const hasMoreAtEnd = canContinue && (boundary
-      ? boundary.hasMore || end < playableEntries.length
-      : Boolean((options.hasMore ?? listState.data?.hasMore) || end < playableEntries.length));
+    const hasMoreAtEnd = canContinue && Boolean((options.hasMore ?? listState.data?.hasMore) || end < playableEntries.length);
     try {
       if (options.isCurrent?.() === false || normalizeServerBase(getActiveUrl()) !== launchServerBase) return false;
       const result = await plugin.playShortFeed({
@@ -85,7 +80,6 @@ export function createShortVideoNativeFeed(context = {}) {
         feedUrl,
         hasMore: hasMoreAtEnd,
         nextOffset: canContinue ? listOffset ?? (lastEntry ? lastEntry.apiIndex + 1 : videos.length) : 0,
-        nextCursor: cursorAtEnd,
         startIndex: index - start,
         startId: video.id,
         openAuthorPanel: Boolean(options.openAuthorPanel),
@@ -98,35 +92,6 @@ export function createShortVideoNativeFeed(context = {}) {
     }
   }
 
-  function nextCollectionCursorBoundary(videos, playableEntries, selectedIndex, boundaries) {
-    if (!Array.isArray(boundaries) || !boundaries.length) return null;
-    const selectedApiIndex = playableEntries[selectedIndex]?.apiIndex;
-    if (!Number.isInteger(selectedApiIndex)) return null;
-    const boundariesById = new Map();
-    for (const boundary of boundaries) {
-      const endVideoId = String(boundary?.endVideoId || "").trim();
-      const nextCursor = String(boundary?.nextCursor || "").trim();
-      if (nextCursor && !boundariesById.has(endVideoId)) {
-        boundariesById.set(endVideoId, { nextCursor, boundary });
-      }
-    }
-    const apiLimit = playableEntries[selectedIndex + FEED_ITEMS_FROM_SELECTION]?.apiIndex ?? videos.length;
-    for (let apiIndex = 0; apiIndex < apiLimit && boundariesById.size; apiIndex++) {
-      const id = String(videos[apiIndex]?.id || "");
-      const match = boundariesById.get(id);
-      if (!match) continue;
-      // A boundary belongs to the first occurrence of its ID, even before the selected video.
-      if (apiIndex < selectedApiIndex) {
-        boundariesById.delete(id);
-        continue;
-      }
-      let playableEnd = selectedIndex + 1;
-      while (playableEnd < playableEntries.length && playableEntries[playableEnd].apiIndex <= apiIndex) playableEnd++;
-      return { playableEnd, hasMore: Boolean(match.boundary?.hasMore), nextCursor: match.nextCursor };
-    }
-    return null;
-  }
-
   function isNativePlayableItem(item) {
     if (String(item?.streamUrl || "").trim()) return true;
     if (String(item?.mediaType || "").toLowerCase() !== "gallery") return false;
@@ -136,12 +101,7 @@ export function createShortVideoNativeFeed(context = {}) {
     return Array.isArray(entries) && entries.some((entry) => String(entry?.url || "").trim());
   }
 
-  function nativeShortVideoStreamUrl(item = {}) {
-    return String(item.mobileStreamUrl || item.streamUrl || "").trim();
-  }
-
   function nativeShortVideoFeedUrl(options = {}) {
-    if (options.feedUrl) return new URL(options.feedUrl, getActiveUrl()).toString();
     const url = new URL("/api/short-videos", getActiveUrl());
     const query = options.query ?? listState.query;
     const author = options.author ?? listState.author;
@@ -161,9 +121,7 @@ export function createShortVideoNativeFeed(context = {}) {
     return globalThis.window?.Capacitor?.Plugins?.FanHaoPlayer || null;
   }
   return {
-    openNativeShortVideoFeed,
-    nativeShortVideoFeedUrl,
-    nativeShortVideoStreamUrl
+    openNativeShortVideoFeed
   };
 }
 

@@ -22,11 +22,9 @@ function verifyMarkerMetadata(code = metadataImplementation) {
     localMarkers: [], directoryName: "fixture-f0", relativePath: "fixture-f0",
     videos: [media("extra", 51000), media("v0", 42000)], images: [media("i0", 0)], infos: [media("n0", 0)] };
   const original = { id: "f0", favorite: false, videos: [media("v0", 1000)] };
-  const detail = { id: "f0", title: "Current detail", favorite: true, videos: [media("v0", 55000)] };
   const cached = { id: "f0", favorite: true, relativePath: "fixture-f0", videos: [media("v0", 56000)] };
   const unrelated = { id: "other", localMarkers: [], videos: [media("other", 30000)] };
-  const currentVideo = media("v0", 57000);
-  const state = { works: [current, unrelated], currentWork: detail, currentVideo, library: { works: [cached] } };
+  const state = { works: [current, unrelated], library: { works: [cached] } };
   const env = vm.createContext({ state, Map, Set, workLocalMarkerReads: new Set() });
   vm.runInContext(code, env);
   const videoArray = current.videos, video = current.videos[1], image = current.images[0], info = current.infos[0];
@@ -45,12 +43,10 @@ function verifyMarkerMetadata(code = metadataImplementation) {
   assert.equal(video.title, "Current v0"); assert.equal(current.videoCount, 2);
   assert.equal(current.title, "Current title"); assert.equal(current.favorite, true); assert.equal(current.infoSummary.rating, 5);
   assert.equal(current.favoriteFolderId, "later"); assert.equal(current.favoriteFolderName, "稍后"); assert.equal(current.progress.positionMs, 42000);
-  for (const copy of [original, current, detail, cached]) {
+  for (const copy of [original, current, cached]) {
     assert.equal(copy.relativePath, "[A] fixture-f0"); assert.deepEqual([...copy.localMarkers], ["A"]);
   }
-  assert.equal(detail.favorite, true); assert.equal(detail.videos[0].progress.positionMs, 55000);
   assert.equal(cached.favorite, true); assert.equal(cached.videos[0].progress.positionMs, 56000);
-  assert.equal(currentVideo.sourcePath, "[A] fixture-f0/v0"); assert.equal(currentVideo.progress.positionMs, 57000, "marker path merge must preserve current playback progress");
   assert.equal(unrelated.videos[0].sourcePath, "fixture/other"); assert.deepEqual(unrelated.localMarkers, []);
   const remove = { ...receipt, localMarkers: [], relativePath: "fixture-f0", videos: [{ ...confirmedFile("v0"), sourcePath: "fixture-f0/v0", relativePath: "fixture-f0/v0" }] };
   env.applyWorkLocalMarkerReceipt(original, remove);
@@ -58,10 +54,13 @@ function verifyMarkerMetadata(code = metadataImplementation) {
   assert.equal(current.videos, videoArray); assert.equal(current.favorite, true);
 }
 verifyMarkerMetadata();
-const pathOnlyMarker = '    for (const field of ["sourcePath", "relativePath"]) {\n      if (Object.prototype.hasOwnProperty.call(received, field)) next[field] = received[field];\n    }';
-assert.equal(metadataImplementation.split(pathOnlyMarker).length - 1, 1, "metadata negative must change one actual path-only merge");
-assert.throws(() => verifyMarkerMetadata(metadataImplementation.replace(pathOnlyMarker, "    Object.assign(next, received);")),
-  error => error instanceof assert.AssertionError && error.message.includes("marker path merge must preserve current playback progress"));
+const pathOnlyPublish = `        for (const name of ["sourcePath", "relativePath"]) {
+          if (Object.prototype.hasOwnProperty.call(next, name)) file[name] = next[name];
+        }`;
+assert.equal(metadataImplementation.split(pathOnlyPublish).length - 1, 1, "metadata negative must change the live media update");
+assert.throws(() => verifyMarkerMetadata(metadataImplementation.replace(pathOnlyPublish,
+  "        Object.assign(file, nextWork[field].find(received => String(received.id) === String(file.id)));")),
+  error => error instanceof assert.AssertionError && error.message.includes("marker path merge must preserve newer media progress"));
 console.log("PASS local marker actual metadata helpers preserve known copies, media membership and newer fields; whole-media merge negative rejected");
 
 async function verifyPendingMarkerReads(code = metadataImplementation) {

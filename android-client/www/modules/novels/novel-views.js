@@ -1,15 +1,15 @@
-import { deleteJson, fetchJson, postJson } from "../../js/api.js?v=assets-7b1ec4efd8a5";
-import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-7b1ec4efd8a5";
+import { deleteJson, fetchJson, postJson } from "../../js/api.js?v=assets-c4f42b9a8348";
+import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c4f42b9a8348";
 import { formatBytes, formatNumber } from "../../js/format.js";
-import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-7b1ec4efd8a5";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-7b1ec4efd8a5";
+import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-7b1ec4efd8a5";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c4f42b9a8348";
 import { openChapterSearch } from "./chapter-search.js";
 import { createBookTextSearch } from "./book-text-search.js";
 import { openNovelReadLater, readNovelReadLater, toggleNovelReadLater } from "./read-later.js";
 import { mountNovelBookmarks } from "./bookmarks.js";
-import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js?v=assets-7b1ec4efd8a5";
+import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js?v=assets-c4f42b9a8348";
 
 const NOVEL_SETTINGS_KEY = "fanhao.android.novel.settings";
 const NOVEL_SORT_STORAGE_KEY = "fanhao.android.novelSort";
@@ -1970,31 +1970,6 @@ export function createNovelViews(context) {
       resetNovelRemoteLimits();
       renderCurrentViewPreservingScroll();
     });
-    return button;
-  }
-
-  function createRecentStrip(items = []) {
-    if (!items.length) return null;
-    const panel = document.createElement("section");
-    panel.className = "novel-mobile-recent";
-    const title = document.createElement("strong");
-    title.textContent = "继续阅读";
-    const row = document.createElement("div");
-    for (const book of items) row.append(createRecentButton(book));
-    panel.append(title, row);
-    return panel;
-  }
-
-  function createRecentButton(book) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "novel-mobile-recent-card";
-    button.addEventListener("click", () => openReader(book));
-    const title = document.createElement("strong");
-    title.textContent = book.title || "未命名小说";
-    const meta = document.createElement("span");
-    meta.textContent = compactBookProgress(book);
-    button.append(title, meta);
     return button;
   }
 

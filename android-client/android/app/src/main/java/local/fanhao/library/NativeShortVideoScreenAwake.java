@@ -97,8 +97,6 @@ final class NativeShortVideoScreenAwake implements AutoCloseable {
     }
   }
 
-  boolean isKeepingScreenOn() { return keeping; }
-
   private void apply(boolean keep) {
     if (keep == keeping) return;
     keeping = keep;

@@ -257,7 +257,7 @@ const els = {
 document.body.classList.add("standalone-module-view", "short-video-view");
 document.body.classList.remove("fanhao-view");
 
-for (const selector of ["#adminBackdrop", "#adminModal", "#drawerBackdrop", "#detailDrawer"]) {
+for (const selector of ["#adminBackdrop", "#adminModal"]) {
   const element = document.querySelector(selector);
   if (!element) continue;
   element.hidden = true;

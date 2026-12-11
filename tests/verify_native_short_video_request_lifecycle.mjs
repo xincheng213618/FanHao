@@ -1,3 +1,4 @@
+import { indexedDB, IDBObjectStore } from "fake-indexeddb";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -23,7 +24,6 @@ function fixture(factory=createShortVideoListController, apiFactory) {
   const listState={query:"",author:"all",source:"authors",sort:"published",data:{videos:[]},searchPage:false};
   globalThis.window={open:(...args)=>external.push(args),Capacitor:{Plugins:{FanHaoPlayer:{async playShortFeed(payload){launches.push(payload);return {serverBase:payload.baseUrl,snapshots:[]};}}}}};
   const context={getActiveUrl:()=>base,listState,showView(){},renderListShell(){},shortVideoToast:value=>toasts.push(value),
-    invalidateShortVideoCache:async()=>{},
     api:{fetchCached(url,route,options){return new Promise((resolve,reject)=>requests.push({url,route,options,reject,
       resolve:(data,source="network")=>resolve(options?.withSource?{data,source}:data)}));},
       fetch(url,route,options){return new Promise((resolve,reject)=>suggestionRequests.push({url,route,options,resolve,reject}));}}
@@ -49,23 +49,34 @@ async function obsoleteAuthorCannotLaunch(factory=createShortVideoListController
 
 async function sameAuthorReplacementOwnsItsRequest() {
   const cacheWrites = [], network = [], openings = [];
-  const f = fixture(createShortVideoListController, getActiveUrl => createShortVideoApi({
-    getActiveUrl,
-    async writeResponseCache(_baseUrl, route, data) { cacheWrites.push({ route, id: data.videos[0].id }); }
-  }));
+  const f = fixture(createShortVideoListController, getActiveUrl => createShortVideoApi({ getActiveUrl }));
+  const originalIndexedDB = globalThis.indexedDB;
+  const put = IDBObjectStore.prototype.put;
+  globalThis.indexedDB = indexedDB;
+  IDBObjectStore.prototype.put = function (entry, ...args) {
+    if (entry.baseUrl === f.context.getActiveUrl() && entry.payload?.videos?.length) {
+      cacheWrites.push({ route: entry.path, id: entry.payload.videos[0].id });
+    }
+    return put.call(this, entry, ...args);
+  };
   f.setBase("http://author-reopen.fixture:29998");
-  Object.assign(globalThis.window, { setTimeout, clearTimeout });
+  Object.assign(globalThis.window, { indexedDB, setTimeout, clearTimeout });
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (url, { signal }) => new Promise(resolve => network.push({ url, signal, resolve }));
+  const waitForRequest = async (count) => {
+    for (let turn = 0; network.length < count && turn < 100; turn++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
   const respond = (read, id) => read.resolve(new Response(JSON.stringify({ videos: [item(id)], hasMore: true })));
   try {
     const author = { secUid: "same-author" };
     openings.push(f.context.openShortVideoAuthor(author));
-    await flush();
+    await waitForRequest(1);
     assert.equal(network.length, 1, "the first author open starts a physical request");
 
     openings.push(f.context.openShortVideoAuthor(author));
-    await flush();
+    await waitForRequest(2);
     assert.equal(network[0].signal.aborted, true, "replacement aborts the retired author request");
     assert.equal(network.length, 2, "same-author replacement must start its own request while the retired fetch is held");
     assert.equal(network[1].signal.aborted, false);
@@ -92,6 +103,9 @@ async function sameAuthorReplacementOwnsItsRequest() {
     for (const read of network) respond(read, "cleanup");
     await Promise.allSettled(openings);
     globalThis.fetch = originalFetch;
+    IDBObjectStore.prototype.put = put;
+    if (originalIndexedDB === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = originalIndexedDB;
   }
 }
 

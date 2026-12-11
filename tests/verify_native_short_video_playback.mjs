@@ -33,19 +33,27 @@ async function captureNativeFeedUrls() {
       listState, getActiveUrl: () => base, shortVideoApiSource: () => "liked", shortVideoToast: assert.fail
     });
     assert.equal(await feed.openNativeShortVideoFeed(selected), true);
-    assert.equal(await feed.openNativeShortVideoFeed(selected, { feedUrl: explicitPath }), true);
+    assert.equal(await feed.openNativeShortVideoFeed(selected, {
+      videos: listState.data.videos, hasMore: true, query: "", author: "author-entry",
+      sort: "published", source: "all", openAuthorPanel: true
+    }), true);
     assert.equal(calls.length, 2);
-    const [standard, custom] = calls;
+    const [standard, author] = calls;
     const generated = new URL(standard.feedUrl);
     assert.equal(generated.origin, base);
     assert.equal(generated.pathname, "/api/short-videos");
     assert.deepEqual(Object.fromEntries(generated.searchParams), {
       q: "A+B & C", author: "author-fixture", source: "liked", sort: "likes", facets: "0", stats: "0", users: "0"
     });
-    assert.equal(custom.feedUrl, new URL(explicitPath, base).href, "an explicit feed URL retains its requested aggregates");
-    const { startId, startIndex, nextOffset, nextCursor, hasMore } = standard;
-    assert.deepEqual({ startId, startIndex, nextOffset, nextCursor, hasMore }, {
-      startId: "selected", startIndex: 0, nextOffset: 3, nextCursor: "", hasMore: true
+    const authorFeed = new URL(author.feedUrl);
+    assert.equal(authorFeed.pathname, "/api/short-videos");
+    assert.deepEqual(Object.fromEntries(authorFeed.searchParams), {
+      author: "author-entry", source: "all", sort: "published", facets: "0", stats: "0", users: "0"
+    });
+    assert.equal(author.openAuthorPanel, true);
+    const { startId, startIndex, nextOffset, hasMore } = standard;
+    assert.deepEqual({ startId, startIndex, nextOffset, hasMore }, {
+      startId: "selected", startIndex: 0, nextOffset: 3, hasMore: true
     });
     const seed = JSON.parse(standard.videos);
     assert.deepEqual(seed.videos.map(item => item.id), ["selected", "next"]);
@@ -53,44 +61,25 @@ async function captureNativeFeedUrls() {
     assert.equal(seed.videos[0].stats.likes, selected.stats.likes);
     assert.equal(seed.videos[0].actions.liked, true);
     assert.equal(seed.videos[0].author.name, selected.author.name);
-    assert.deepEqual(JSON.parse(custom.videos), seed);
+    assert.deepEqual(JSON.parse(author.videos), seed);
 
-    let idReads = 0;
-    const pageSize = 48;
-    const loadedPages = 30;
-    const videos = Array.from({ length: loadedPages * pageSize }, (_, index) => ({
-      get id() {
-        idReads++;
-        return `collection-${index}`;
-      },
-      streamUrl: "/media/collection-fixture"
+    const videos = Array.from({ length: 1440 }, (_, index) => ({
+      id: `video-${index}`, streamUrl: "/media/synthetic.mp4"
     }));
-    const lastIndex = videos.length - 1;
-    videos[lastIndex].streamUrl = "";
-    const cursorBoundaries = Array.from({ length: loadedPages }, (_, pageIndex) => ({
-      endVideoId: `collection-${(pageIndex + 1) * pageSize - 1}`,
-      nextCursor: `cursor-${pageIndex + 1}`,
-      hasMore: true
-    }));
-    const collectionItem = videos[lastIndex - 19];
-    assert.equal(await feed.openNativeShortVideoFeed(collectionItem, { feedUrl: explicitPath, videos, cursorBoundaries }), true);
-    assert.equal(calls.length, 3);
-    const collection = calls.at(-1);
-    assert.equal(collection.nextCursor, `cursor-${loadedPages}`, "an unavailable boundary video still identifies the exact next collection cursor");
-    assert.equal(collection.nextOffset, lastIndex, "the fallback offset still follows the final playable video");
-    assert.equal(collection.hasMore, true);
-    assert.equal(collection.startIndex, 20);
-    const collectionIds = JSON.parse(collection.videos).videos.map(({ id }) => id);
-    assert.deepEqual(collectionIds, Array.from({ length: 39 }, (_, index) => `collection-${lastIndex - 39 + index}`));
-    assert(idReads <= 4 * videos.length, `deep collection launch must scan loaded IDs at most linearly, got ${idReads} reads for ${videos.length} rows`);
+    videos.at(-1).streamUrl = "";
+    listState.data.videos = videos;
+    assert.equal(await feed.openNativeShortVideoFeed(videos[1420]), true);
+    const tail = calls.at(-1);
+    assert.equal(tail.nextOffset, 1439);
+    assert.equal(tail.hasMore, true);
+    assert.equal(tail.startIndex, 20);
+    assert.deepEqual(JSON.parse(tail.videos).videos.map(({ id }) => id),
+      Array.from({ length: 39 }, (_, index) => `video-${1400 + index}`));
 
-    idReads = 0;
-    assert.equal(await feed.openNativeShortVideoFeed(videos[0], { feedUrl: explicitPath, videos, cursorBoundaries }), true);
-    const earlyCollection = calls.at(-1);
-    assert.equal(earlyCollection.nextCursor, "", "a later boundary outside the playable window must use the fallback offset");
-    assert.equal(earlyCollection.nextOffset, 31);
-    assert(idReads <= 70, `an early selection must stop scanning IDs at the playable window, got ${idReads} reads`);
-    return [standard.feedUrl, custom.feedUrl];
+    assert.equal(await feed.openNativeShortVideoFeed(videos[0]), true);
+    assert.equal(calls.at(-1).nextOffset, 31);
+    assert.equal(JSON.parse(calls.at(-1).videos).videos.length, 31);
+    return [standard.feedUrl, new URL(explicitPath, base).href];
   } finally {
     if (originalWindow === undefined) delete globalThis.window;
     else globalThis.window = originalWindow;
@@ -299,6 +288,10 @@ try {
     assert(method, `missing production activity method: ${name}`);
     return method.replace(/private |protected /, "final ");
   };
+  const ownedTap = member("handleOwnedStageTap");
+  const stagePlayIntent = ownedTap.match(/boolean play = [^;]+;/)?.[0];
+  const stagePlayCommit = ownedTap.match(/else (if \(activePlayer != null\) \{[\s\S]+?\n        \})/)?.[1];
+  assert(stagePlayIntent && stagePlayCommit, "fixture requires the playback intent and commit from the owned stage tap");
   const livePredicate = activity.match(/\(\) -> NativeShortVideoPlaybackFallback\.shouldResume\([\s\S]*?\n    \)/)?.[0];
   assert(livePredicate, "fallback must receive the live host predicate");
   assert.equal((activity.match(/playbackFallback\.releasePlayerResources\(/g) || []).length, 4,
@@ -380,7 +373,11 @@ try {
         java.util.function.BooleanSupplier predicate = ${livePredicate};
         return predicate.getAsBoolean();
       }
-      ${member("toggleActivePlayback")}
+      final void tapStagePlayback() {
+        int index = currentIndex;
+        ${stagePlayIntent}
+        ${stagePlayCommit}
+      }
       ${member("pausePlaybackForFeedSearch")}
       ${member("pauseForCommentsOverlay")}
       ${member("resumeAfterCommentsOverlay")}

@@ -27,7 +27,6 @@ async def test_database_aweme_lifecycle(tmp_path):
     await database.add_aweme(aweme_payload)
 
     assert await database.is_downloaded("123") is True
-    assert await database.get_aweme_count_by_author("author") == 1
     assert await database.get_latest_aweme_time("author") == 1700000000
 
     await database.add_history(
@@ -63,10 +62,10 @@ async def test_database_transcript_job_upsert(tmp_path):
         }
     )
 
-    row = await database.get_transcript_job("123")
-    assert row is not None
-    assert row["status"] == "skipped"
-    assert row["skip_reason"] == "missing_api_key"
+    db = await database._get_conn()
+    query = "SELECT status, skip_reason FROM transcript_job WHERE aweme_id = ?"
+    async with db.execute(query, ("123",)) as cursor:
+        assert await cursor.fetchall() == [("skipped", "missing_api_key")]
 
     await database.upsert_transcript_job(
         {
@@ -82,9 +81,8 @@ async def test_database_transcript_job_upsert(tmp_path):
         }
     )
 
-    row = await database.get_transcript_job("123")
-    assert row["status"] == "success"
-    assert row["skip_reason"] is None
+    async with db.execute(query, ("123",)) as cursor:
+        assert await cursor.fetchall() == [("success", None)]
 
     await database.close()
 
@@ -132,7 +130,6 @@ async def test_add_aweme_batch_inserts_all_items(tmp_path):
 
     await database.add_aweme_batch(items)
 
-    assert await database.get_aweme_count_by_author("author") == 100
     for i in range(100):
         assert await database.is_downloaded(str(i)) is True
 
@@ -147,7 +144,9 @@ async def test_add_aweme_batch_empty_list_is_noop(tmp_path):
 
     await database.add_aweme_batch([])
 
-    assert await database.get_aweme_count_by_author("author") == 0
+    db = await database._get_conn()
+    async with db.execute("SELECT COUNT(*) FROM aweme") as cursor:
+        assert await cursor.fetchone() == (0,)
 
     await database.close()
 

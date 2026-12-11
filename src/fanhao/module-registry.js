@@ -18,12 +18,7 @@ export async function discoverFanHaoModules({ modulesDir, context, sendJson, ena
   return createModuleRegistry({ modules, sendJson, product });
 }
 
-export async function discoverFanHaoModuleDefinitions({ modulesDir }) {
-  const entries = await loadModuleEntries(modulesDir);
-  return Object.freeze(entries.map((entry) => entry.definition));
-}
-
-async function loadModuleEntries(modulesDir, enabledModules = null) {
+export async function loadModuleEntries(modulesDir, enabledModules = null) {
   const enabled = enabledModules === null ? null : new Set(enabledModules);
   const entries = fs.readdirSync(modulesDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && (!enabled || enabled.has(entry.name)))
@@ -304,9 +299,7 @@ function createModuleRegistry({ modules, sendJson, product }) {
 
   return Object.freeze({
     beginStop,
-    definitions: Object.freeze(modules.map((entry) => entry.definition)),
     get,
-    publicManifest,
     runSettingsAction,
     routeApi,
     routeMedia,

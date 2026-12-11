@@ -676,53 +676,6 @@ body.novel-search-page-view .bottom-nav {
   color: #fff;
 }
 
-.novel-mobile-recent {
-  display: grid;
-  gap: 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  padding: 10px;
-}
-
-.novel-mobile-recent > strong {
-  font-size: 14px;
-}
-
-.novel-mobile-recent > div {
-  display: grid;
-  grid-auto-columns: minmax(150px, 1fr);
-  grid-auto-flow: column;
-  gap: 8px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.novel-mobile-recent-card {
-  display: grid;
-  gap: 5px;
-  min-height: 62px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface-raised);
-  color: var(--ink);
-  padding: 8px 9px;
-  text-align: left;
-}
-
-.novel-mobile-recent-card strong,
-.novel-mobile-recent-card span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.novel-mobile-recent-card span {
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 850;
-}
-
 .novel-mobile-list {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

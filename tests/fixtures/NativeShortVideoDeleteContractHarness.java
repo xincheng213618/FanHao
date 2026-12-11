@@ -14,7 +14,8 @@ public final class NativeShortVideoDeleteContractHarness {
     DeleteResult cleanup = DeleteResult.fromHttp(202, cleanupPending(), "video-1");
     check(cleanup.committed(), "202 cleanup_pending must commit logical deletion");
     check(cleanup.cleanupPending(), "202 must retain cleanup state");
-    equal(cleanup.cleanupMessage(), "资料库记录已移除，2 个文件待清理（任务 #job-cleanup）", "cleanup message");
+    equal(cleanup.jobId, "job-cleanup", "cleanup must preserve the job identity");
+    equal(cleanup.cleanupPendingFiles, 2, "cleanup must preserve the pending file count");
 
     for (Map<String, Object> invalid : invalidCleanupPayloads()) {
       rejects(() -> DeleteResult.fromHttp(202, invalid, "video-1"), "malformed 202 must fail closed");
@@ -22,7 +23,7 @@ public final class NativeShortVideoDeleteContractHarness {
 
     DeleteResult rollback = DeleteResult.fromHttp(500, rollbackPending(), "video-1");
     check(!rollback.committed(), "500 rollback_pending must not apply deletion");
-    equal(rollback.recoveryMessage(), "删除尚未提交，正在安全恢复（任务 #job-rollback）", "rollback message");
+    equal(rollback.jobId, "job-rollback", "rollback must preserve the recovery job identity");
     DeleteResult manual = DeleteResult.fromHttp(500, manualRollbackPending(), "video-1");
     check(!manual.retryable && manual.manualInterventionRequired && manual.processRestartRequired, "manual rollback flags must survive strict parsing");
 

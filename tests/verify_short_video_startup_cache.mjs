@@ -10,6 +10,7 @@ import { pipeline } from "node:stream/promises";
 import vm from "node:vm";
 import { createShortVideosRuntime } from "../src/modules/short-videos/server/runtime.js";
 import { notFound, sendJson } from "../src/platform/server/responses.js";
+import { fixtureListWorker } from "./fixtures/short-video-list-worker.mjs";
 
 // Actual startup queue/copy/runtime lifecycle over real temporary files,
 // FileHandles and pipeline streams. Metadata, native open/close and rename can
@@ -108,7 +109,7 @@ function fixture({ stage = "", closeFailure = false, rollbackFailure = false } =
     sharedCache: { rootDir: path.join(root, "cache"), touch: target => calls.push(["touch", target, stopRequested]), scheduleCleanup: () => calls.push(["cleanup", stopRequested]) },
     runtimeStarted: true, runtimeDesiredStarted: true, runtimeLifecycleGeneration: 0, runtimeStartPromise: null, runtimeStopPromise: null,
     listCacheFiles: null, listCacheAccepting: true,
-    runtimeTestHooks: {}, imageAccepting: true, smoothPlaybackAccepting: true, smoothVideoExecutions: new Set(),
+    imageAccepting: true, smoothPlaybackAccepting: true, smoothVideoExecutions: new Set(),
     beginStopImageRequests: async () => {}, beginStopSmoothPlaybackRequests: async () => {}, stopSmoothVideoQueue: async () => {},
     downloadManagerSync: { start() {}, stop: () => holdOtherStop ? otherStop.promise : Promise.resolve() }, stopListServices: async () => {},
     catalogWorkers: [{ reopen() {} }], smoothWarmupWorker: { reopen() {} }, watchWriter: { start: async () => {} }, autoSmoothWarmup: false
@@ -192,12 +193,12 @@ async function verifyFeedCandidateScan() {
       if (generationPage.includes(id)) generationTouches.push(id);
       if (id === "generation-tail") generationScanned.resolve();
     } },
-    async listQuery(url) {
+    catalogWorkerOptions: { workerFactory: fixtureListWorker(url => {
       const q = url.searchParams.get("q");
       const ids = q === "generation" ? generationPage : q ? [q] : firstPage;
       return { source: "liked", sort: "published", total: ids.length,
         videos: ids.map(id => ({ id, mediaType: "video" })) };
-    }
+    }) }
   });
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://fixture");

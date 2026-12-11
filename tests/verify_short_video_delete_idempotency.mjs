@@ -6,7 +6,7 @@ import { Worker } from "node:worker_threads";
 
 import { routeShortVideoApi } from "../src/modules/short-videos/server/routes.js";
 import { createShortVideoCoverDatabase } from "../src/modules/short-videos/server/cover-database.js";
-import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
+import { createShortVideoStore } from "./fixtures/short-video-delete-faults.mjs";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const WORKER = new URL("./fixtures/short_video_delete_idempotency_worker.mjs", import.meta.url);

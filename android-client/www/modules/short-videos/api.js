@@ -1,11 +1,11 @@
-import { fetchJson } from "../../js/api.js?v=assets-7b1ec4efd8a5";
-import { captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-7b1ec4efd8a5";
+import { fetchJson } from "../../js/api.js?v=assets-c4f42b9a8348";
+import { captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c4f42b9a8348";
 
 const DEFAULT_CACHE_MAX_AGE_MS = 5 * 60 * 1000;
 const AUTHORITATIVE_REFRESH_ATTEMPTS = 3;
 const AUTHORITATIVE_REFRESH_RETRY_MS = [80, 180];
 
-export function createShortVideoApi({ getActiveUrl, writeResponseCache = writeCachedJson }) {
+export function createShortVideoApi({ getActiveUrl }) {
   const refreshes = new Map();
   const refresh = (baseUrl, routePath, fetchOptions, fence = captureCachedJsonFence(baseUrl)) => {
     const signal = fetchOptions?.signal;
@@ -52,7 +52,7 @@ export function createShortVideoApi({ getActiveUrl, writeResponseCache = writeCa
       try {
         // Cache under the canonical route, never under the transport-only
         // refresh=1 URL used to obtain an authoritative server snapshot.
-        await writeResponseCache(baseUrl, routePath, data, { fence, signal });
+        await writeCachedJson(baseUrl, routePath, data, { fence, signal });
       } catch {}
       assertRefreshFence(fence, signal);
       return data;

@@ -1,5 +1,5 @@
 import * as storage from "/android-client/js/local-novels.js";
-export { deleteLocalNovelEntry, loadLocalNovelEntries, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, saveLocalNovelEntry, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "/android-client/js/local-novels.js";
+export { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, saveLocalNovelEntry, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "/android-client/js/local-novels.js";
 
 export async function readLocalNovelEntry(id) {
   if (id === "local:fixture:A" && window.readerFixture.holdRead) {

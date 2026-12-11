@@ -126,7 +126,6 @@ function fixture() {
     startActiveGalleryDrag: () => { call("gallery-start"); return true; },
     updateActiveGalleryDrag: delta => { call("gallery-move", { delta }); return true; },
     finishActiveGalleryDrag: (delta, velocity) => { call("gallery-finish", { delta, velocity }); return true; },
-    cancelActiveGalleryDrag: () => { call("gallery-cancel"); return true; },
     applyDragDelta: delta => call("reel-move", { delta }),
     clearBoundaryPulse() {},
     finishDrag: (delta, velocity) => { state.shortVideo.dragging = false; call("finish", { delta, velocity }); },

@@ -47,13 +47,13 @@ assert.equal(relocationService.resolve({ id: "stale-video", path: staleVideoPath
 assert.equal(relocationDirectoryReads, 1, "cached media relocation must avoid rescanning the drive root");
 assert.equal(relocationService.resolve({ id: "wrong-size", path: staleVideoPath, size: 4096 }), null, "media relocation must not guess when file size differs");
 
-assertPlaybackMode({ ext: ".mp4", videoCodec: "h264", audioCodec: "aac", expected: "direct" });
-assertPlaybackMode({ ext: ".mp4", videoCodec: "hevc", audioCodec: "aac", expected: "direct" });
-assertPlaybackMode({ ext: ".m4v", videoCodec: "hvc1", audioCodec: "aac", expected: "direct" });
-assertPlaybackMode({ ext: ".mp4", videoCodec: "h264", audioCodec: "ac3", expected: "remux" });
-assertPlaybackMode({ ext: ".mkv", videoCodec: "h264", audioCodec: "aac", expected: "remux" });
-assertPlaybackMode({ ext: ".mkv", videoCodec: "hevc", audioCodec: "aac", expected: "transcode" });
-assertPlaybackMode({ ext: ".wmv", videoCodec: "vc1", audioCodec: "wmapro", expected: "transcode" });
+await assertPlaybackMode({ ext: ".mp4", videoCodec: "h264", audioCodec: "aac", expected: "direct" });
+await assertPlaybackMode({ ext: ".mp4", videoCodec: "hevc", audioCodec: "aac", expected: "direct" });
+await assertPlaybackMode({ ext: ".m4v", videoCodec: "hvc1", audioCodec: "aac", expected: "direct" });
+await assertPlaybackMode({ ext: ".mp4", videoCodec: "h264", audioCodec: "ac3", expected: "remux" });
+await assertPlaybackMode({ ext: ".mkv", videoCodec: "h264", audioCodec: "aac", expected: "remux" });
+await assertPlaybackMode({ ext: ".mkv", videoCodec: "hevc", audioCodec: "aac", expected: "transcode" });
+await assertPlaybackMode({ ext: ".wmv", videoCodec: "vc1", audioCodec: "wmapro", expected: "transcode" });
 
 const serverConfigSource = fs.readFileSync(path.join(root, "src", "bootstrap", "server-config.js"), "utf8");
 const routeSource = fs.readFileSync(path.join(root, "src", "modules", "fanhao", "server", "works", "routes-media.js"), "utf8");
@@ -69,7 +69,6 @@ if (process.argv.includes("--legacy-video-forwarding")) {
 const fileServerSource = fs.readFileSync(path.join(root, "src", "platform", "server", "file-server.js"), "utf8");
 const playerHtmlSource = fs.readFileSync(path.join(root, "public", "player.html"), "utf8");
 const playerSource = fs.readFileSync(path.join(root, "public", "js", "player-page.js"), "utf8");
-const workDetailPlayerSource = fs.readFileSync(path.join(root, "public", "modules", "fanhao", "work-detail-page.js"), "utf8");
 const androidWebPlayerSource = fs.readFileSync(path.join(root, "android-client", "www", "js", "android-player.js"), "utf8");
 const nativePlayerSource = fs.readFileSync(
   path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativePlayerActivity.java"),
@@ -99,7 +98,6 @@ assert(playerSource.includes('name === "NotAllowedError" && options.allowMutedFa
 assert(playerSource.includes('dataset.autoplayMuted !== "1"') && playerSource.includes("restoreAutoplayAudioFromInteraction") && playerSource.includes("els.video.muted = false;") && playerSource.includes("requestVideoPlayback();"), "the first trusted interaction should restore sound and keep playing after muted autoplay");
 assert(playerSource.includes('document.addEventListener("click", restoreAutoplayAudioFromInteraction, { capture: true });'), "sound restoration must run during the browser-authorized click phase");
 assert(playerSource.includes("handleVideoPlaybackError") && playerSource.includes("currentPlayInfo?.fallbackStreamUrl") && playerSource.includes("直连失败，正在切换兼容播放"), "standalone playback must retry a failed direct HEVC source through the server-provided compatibility stream");
-assert(workDetailPlayerSource.includes("playInfoOverride = null") && workDetailPlayerSource.includes("playInfo.fallbackStreamUrl") && workDetailPlayerSource.includes("renderPlayer(work, selected.id, fallbackPosition, true, fallbackInfo)"), "work-detail playback must preserve position while falling back from direct decoding to compatibility transcoding");
 assert(androidWebPlayerSource.includes("nativeFallbackInfo") && androidWebPlayerSource.includes("playInfo.fallbackStreamUrl") && androidWebPlayerSource.includes('fallbackStreamUrl: ""'), "Android FanHao playback must give the native player a real compatibility fallback instead of retrying the versioned direct URL");
 const tagSaveSource = playerSource.slice(playerSource.indexOf("async function saveTagCorrection("), playerSource.indexOf("function capturePlaybackSnapshot("));
 assert.match(tagSaveSource, /stopCurrentPlayback\(\);[\s\S]+?await delay\(LOCAL_MARKER_RELEASE_DELAY_MS\);[\s\S]+?await api\(`\$\{owner\.workPath\}\/local-marker`/, "local markers must release the active media handle before renaming its folder");
@@ -471,24 +469,24 @@ class CaptureResponse extends Writable {
   }
 }
 
-function assertPlaybackMode({ ext, videoCodec, audioCodec, expected }) {
+async function assertPlaybackMode({ ext, videoCodec, audioCodec, expected }) {
   const service = createVideoProbeService({
     directVideoExts: new Set([".mp4", ".m4v", ".webm"]),
     ffprobePath: "ffprobe",
     hasNvenc: true,
-    safeStat: () => ({ size: 1, mtimeMs: 1 }),
-    spawnSyncFn: () => ({
-      status: 0,
-      stdout: JSON.stringify({
+    probeWaitMs: 0,
+    statFile: async () => ({ size: 1, mtimeMs: 1 }),
+    execFileFn: (_file, _args, _options, callback) => {
+      callback(null, JSON.stringify({
         format: { duration: 60 },
         streams: [
           { codec_type: "video", codec_name: videoCodec, width: 1920, height: 1080 },
           { codec_type: "audio", codec_name: audioCodec }
         ]
-      })
-    })
+      }));
+    }
   });
-  const info = service.playInfoForFile({ id: `${videoCodec}-${audioCodec}`, path: `sample${ext}`, ext });
+  const info = await service.playInfoForFileAsync({ id: `${videoCodec}-${audioCodec}`, path: `sample${ext}`, ext });
   assert.equal(info.mode, expected, `${ext} ${videoCodec}/${audioCodec}`);
   assert.equal(info.width, 1920);
   assert.equal(info.height, 1080);
@@ -989,7 +987,7 @@ async function verifyWorkPlayInfoSourceChecks() {
     normalizeExt: value => path.extname(value)
   });
   const probe = createVideoProbeService({
-    directVideoExts: new Set([".mp4"]), safeStat: forbidden, spawnSyncFn: forbidden, execFileFn: forbidden,
+    directVideoExts: new Set([".mp4"]), execFileFn: forbidden,
     statTimeoutMs: 4000,
     async statFile(candidate) {
       paths.push(candidate);

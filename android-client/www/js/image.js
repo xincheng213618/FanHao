@@ -1,4 +1,4 @@
-import { captureCachedImageFence, readCachedImage, writeCachedImage } from "./cache.js?v=assets-7b1ec4efd8a5";
+import { captureCachedImageFence, readCachedImage, writeCachedImage } from "./cache.js?v=assets-c4f42b9a8348";
 
 const IMAGE_PREPARE_RETRY_DELAYS_MS = Object.freeze([700, 900, 1200, 1600, 2200, 3000]);
 const PREVIEW_ACCESS_TOUCH_INTERVAL_MS = 30 * 1000;

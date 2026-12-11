@@ -162,63 +162,10 @@
     flex-direction: column;
   }
 
-  .detail-drawer {
-    top: 0;
-    left: 0;
-    width: 100vw;
-    height: 100vh;
-    height: 100dvh;
-    transform: translateY(103%);
-    border-width: 0;
-    border-radius: 0;
-  }
-
-  .drawer-header {
-    padding-top: max(42px, calc(env(safe-area-inset-top) + 14px));
-  }
-
-  .detail-drawer.open {
-    transform: translateY(0);
-  }
-
-  .drawer-content {
-    display: block;
-    overflow: auto;
-    padding: 12px;
-  }
-
-  .drawer-side {
-    display: grid;
-    gap: 16px;
-    overflow: visible;
-    padding-right: 0;
-  }
-
-  .player-area {
-    display: block;
-    aspect-ratio: 16 / 9;
-    margin-bottom: 16px;
-    background: #050806;
-    padding: 0;
-    overflow: hidden;
-  }
-
-  .meta-area,
-  .info-area {
-    margin-bottom: 16px;
-    overflow: visible;
-  }
-
   .video-player {
     height: 100%;
     max-height: none;
     border-radius: 0;
-  }
-
-  .player-actions {
-    position: static;
-    justify-content: flex-end;
-    margin-bottom: 10px;
   }
 
   .web-player-shell {
@@ -239,10 +186,6 @@
 
   .player-chrome-mode {
     grid-column: 1 / -1;
-  }
-
-  .player-chrome-top .player-actions {
-    display: none;
   }
 
   .actor-config-form {
@@ -376,16 +319,6 @@
     position: static;
   }
 
-  .transcode-controls {
-    position: static;
-    grid-template-columns: auto auto minmax(0, 1fr) auto auto;
-    margin-top: 8px;
-    background: #050806;
-  }
-
-  .transcode-mode {
-    grid-column: 1 / -1;
-  }
 }
 
 @media (max-width: 720px) {
@@ -575,18 +508,6 @@
     font-size: 12px;
   }
 
-  .transcode-controls {
-    grid-template-columns: auto minmax(82px, auto) minmax(0, 1fr);
-    gap: 8px;
-    padding: 9px;
-  }
-
-  .transcode-button {
-    min-width: 42px;
-    height: 32px;
-    font-size: 12px;
-  }
-
   .player-chrome-title strong {
     font-size: 13px;
   }
@@ -770,10 +691,6 @@
 
   .badge {
     font-size: 11px;
-  }
-
-  .drawer-content {
-    padding: 12px;
   }
 
   .view-tab {

@@ -1,7 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import path from "node:path";
 
-import { createShortVideoStore } from "../../src/modules/short-videos/server/store.js";
+import { createShortVideoStore } from "./short-video-delete-faults.mjs";
 
 if (!parentPort || !workerData?.dbPath || !workerData?.root || !workerData?.role) {
   throw new Error("short video delete worker fixture requires parentPort, dbPath, root, and role");

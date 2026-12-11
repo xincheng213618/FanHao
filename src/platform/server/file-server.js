@@ -152,9 +152,7 @@ function diagnosticResponseHeaders(headers) {
 }
 
 // Await the response without retaining listeners after finish or disconnect.
-// HEAD-only test adapters may not expose stream events.
 async function finishResponse(res, write) {
-  if (typeof res.once !== "function") { write(); return; }
   let finish;
   const ended = new Promise(resolve => { finish = resolve; });
   res.once("finish", finish);

@@ -11,6 +11,7 @@ import { Worker } from "node:worker_threads";
 import { createShortVideosRuntime } from "../src/modules/short-videos/server/runtime.js";
 import { createShortVideoSmoothWarmupWorkerClient } from "../src/modules/short-videos/server/smooth-warmup-worker-client.js";
 import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
+import { createShortVideosRuntime as createRuntimeWithDeleteFaults } from "./fixtures/short-video-delete-faults.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-short-video-runtime-"));
 const dbPath = path.join(tempDir, "short-videos.sqlite");
@@ -472,7 +473,7 @@ async function verifyActiveDeleteStopDrain() {
   let deletion = null;
   let stopPromise = null;
   try {
-    activeRuntime = createShortVideosRuntime({
+    activeRuntime = createRuntimeWithDeleteFaults({
       dbPath: activeDbPath,
       downloadManagerDbPath: "",
       downloadManagerSyncMs: 0,
@@ -485,12 +486,10 @@ async function verifyActiveDeleteStopDrain() {
       requireLocalAdmin: () => true,
       sendJson(res, status, data) { res.status = status; res.data = data; },
       sharedCache: { rootDir: activeCacheRoot, scheduleCleanup() {}, touch() {} },
-      runtimeTestHooks: {
-        deleteJobTestHooks: {
-          async afterItemIsolationIntent() {
-            signalDeleteEntered();
-            await deleteBlocked;
-          }
+      deleteFaults: {
+        async afterItemIsolationIntent() {
+          signalDeleteEntered();
+          await deleteBlocked;
         }
       }
     });
@@ -566,7 +565,6 @@ async function verifySameTickStartStopLifecycle() {
   const lifecycleCacheRoot = path.join(root, "cache");
   fs.mkdirSync(root, { recursive: true });
   let writerStarts = 0;
-  const runtimeStates = [];
   const lifecycleRuntime = createShortVideosRuntime({
     dbPath: lifecycleDbPath,
     downloadManagerDbPath: "",
@@ -580,9 +578,8 @@ async function verifySameTickStartStopLifecycle() {
     requireLocalAdmin: () => true,
     sendJson(res, status, data) { res.status = status; res.data = data; },
     sharedCache: { rootDir: lifecycleCacheRoot, scheduleCleanup() {}, touch() {} },
-    runtimeTestHooks: {
-      beforeWritersStart() { writerStarts += 1; },
-      onRuntimeStartedChange(value) { runtimeStates.push(Boolean(value)); }
+    watchWriterOptions: {
+      workerFactory(url, options) { writerStarts += 1; return new Worker(url, options); }
     }
   });
   try {
@@ -596,7 +593,6 @@ async function verifySameTickStartStopLifecycle() {
       assert.equal(lifecycleRuntime.catalogWorkerDiagnostics().closed, true, "stop must leave catalog diagnostics closed");
     }
     assert.equal(writerStarts, 0, "an invalidated empty-store start must not launch writers");
-    assert.equal(runtimeStates.includes(true), false, "an invalidated start must never advertise started");
 
     const restarted = lifecycleRuntime.start();
     assert.equal(lifecycleRuntime.start(), restarted, "concurrent repeated start must share one lifecycle operation");
@@ -658,8 +654,7 @@ async function verifyActiveRecoveryStartStopLifecycle() {
   const claimed = new Promise((resolve) => { signalClaimed = resolve; });
   const claimBlocked = new Promise((resolve) => { releaseClaim = resolve; });
   let writerStarts = 0;
-  const runtimeStates = [];
-  const recoveryRuntime = createShortVideosRuntime({
+  const recoveryRuntime = createRuntimeWithDeleteFaults({
     dbPath: recoveryDbPath,
     downloadManagerDbPath: "",
     downloadManagerSyncMs: 0,
@@ -672,14 +667,13 @@ async function verifyActiveRecoveryStartStopLifecycle() {
     requireLocalAdmin: () => true,
     sendJson(res, status, data) { res.status = status; res.data = data; },
     sharedCache: { rootDir: recoveryCacheRoot, scheduleCleanup() {}, touch() {} },
-    runtimeTestHooks: {
-      beforeWritersStart() { writerStarts += 1; },
-      onRuntimeStartedChange(value) { runtimeStates.push(Boolean(value)); },
-      deleteJobTestHooks: {
-        async afterRecoveryClaim() {
-          signalClaimed();
-          await claimBlocked;
-        }
+    watchWriterOptions: {
+      workerFactory(url, options) { writerStarts += 1; return new Worker(url, options); }
+    },
+    deleteFaults: {
+      async afterRecoveryClaim() {
+        signalClaimed();
+        await claimBlocked;
       }
     }
   });
@@ -701,7 +695,6 @@ async function verifyActiveRecoveryStartStopLifecycle() {
     stopping = null;
     assert.equal(startResult, false, "stop must invalidate the start continuation after active recovery");
     assert.equal(writerStarts, 0, "active recovery completion after stop must not launch writers");
-    assert.equal(runtimeStates.includes(true), false, "active recovery completion after stop must stay stopped");
     assert.equal(recoveryRuntime.catalogWorkerDiagnostics().closed, true);
     const probe = new DatabaseSync(recoveryDbPath, { readOnly: true });
     try {
@@ -774,7 +767,6 @@ async function verifyPendingStartupFailsClosed() {
   }
 
   let writerStarts = 0;
-  const runtimeStates = [];
   const pendingRuntime = createShortVideosRuntime({
     dbPath: pendingDbPath,
     downloadManagerDbPath: "",
@@ -789,9 +781,8 @@ async function verifyPendingStartupFailsClosed() {
     requireLocalAdmin: () => true,
     sendJson(res, status, data) { res.status = status; res.data = data; },
     sharedCache: { rootDir: pendingCacheRoot, scheduleCleanup() {}, touch() {} },
-    runtimeTestHooks: {
-      beforeWritersStart() { writerStarts += 1; },
-      onRuntimeStartedChange(value) { runtimeStates.push(Boolean(value)); }
+    watchWriterOptions: {
+      workerFactory(url, options) { writerStarts += 1; return new Worker(url, options); }
     }
   });
 
@@ -801,7 +792,6 @@ async function verifyPendingStartupFailsClosed() {
       (error) => error?.code === "SHORT_VIDEO_DELETE_RECOVERY_PENDING"
     );
     assert.equal(writerStarts, 0, "pending delete recovery must reject before any runtime writer starts");
-    assert.equal(runtimeStates.includes(true), false, "pending delete recovery must never mark the runtime started");
     const failedProbe = new DatabaseSync(pendingDbPath, { readOnly: true });
     try {
       const job = failedProbe.prepare("SELECT status, owner_id FROM short_video_delete_jobs WHERE id = 'runtime-pending-start'").get();
@@ -842,9 +832,8 @@ async function verifyPendingStartupFailsClosed() {
     } finally {
       repair.close();
     }
-    await pendingRuntime.start();
+    assert.equal(await pendingRuntime.start(), true, "a converged retry must start the runtime");
     assert.equal(writerStarts, 1, "a converged retry may start writers exactly once");
-    assert.equal(runtimeStates.includes(true), true, "a converged retry must mark the runtime started");
   } finally {
     await pendingRuntime.stop();
     pendingRuntime.store.close();

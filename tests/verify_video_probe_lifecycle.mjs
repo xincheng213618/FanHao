@@ -21,7 +21,7 @@ function fixture(options = {}) {
   let live = 0, peak = 0;
   const service = createVideoProbeService({
     ffprobePath: "fixture-probe", hasNvenc: false, directVideoExts: new Set([".mp4"]),
-    safeStat: () => ({ ...stat }), statFile: async () => ({ ...stat }),
+    statFile: async () => ({ ...stat }),
     persistentCache: { get: () => ({ hit: false }), set: (...args) => writes.push(args) },
     execFileFn: (_exe, args, opts, callback) => {
       const child = new EventEmitter();
@@ -51,9 +51,9 @@ async function verifySharedCapacity() {
     f.service.prewarm([source("bg-a"), source("bg-b"), source("bg-c")]);
     await until(() => f.calls.length === 2, "prewarm starts only two children");
     for (let i = 0; i < 20; i++) tasks.push(f.service.playInfoForFileAsync(source(`front-${i}`)));
-    for (let i = 0; i < 2; i++) tasks.push(f.service.probeAsync(source(`raw-${i}`)).catch((error) => error.code));
+    for (let i = 0; i < 2; i++) tasks.push(f.service.probeCachedAsync(source(`cache-${i}`)).catch((error) => error.code));
     const results = await Promise.all(tasks);
-    assert.equal(f.calls.length, 2, "foreground and raw probes must share prewarm capacity");
+    assert.equal(f.calls.length, 2, "foreground and cached probes must share prewarm capacity");
     assert.equal(f.peak(), 2);
     assert(f.service.diagnostics().inflight <= 8);
     assert.equal(f.service.asyncDiagnostics().active + f.service.asyncDiagnostics().queued, 8);
@@ -74,33 +74,34 @@ async function verifyDefaultBurst() {
   const f = fixture({ probeWaitMs: 2 });
   f.service.prewarm(Array.from({ length: 6 }, (_, i) => source(`burst-bg-${i}`)));
   await until(() => f.calls.length === 2, "default prewarm begins two children");
-  const raw = [f.service.probeAsync(source("burst-raw-a")), f.service.probeAsync(source("burst-raw-b"))];
+  const cached = [f.service.probeCachedAsync(source("burst-cache-a")), f.service.probeCachedAsync(source("burst-cache-b"))];
   const foreground = Array.from({ length: 20 }, (_, i) => f.service.playInfoForFileAsync(source(`burst-front-${i}`)));
   try {
     const results = await Promise.all(foreground);
     assert(results.every((value) => value.probePending), "the accepted cold burst retains the quick fallback contract");
     assert.equal(f.service.asyncDiagnostics().capacity, 48);
     assert.equal(f.service.asyncDiagnostics().queued, 22);
-    assert.equal(f.calls.length, 2, "twenty foreground and two raw probes cannot bypass the default two-child limit");
+    assert.equal(f.calls.length, 2, "twenty foreground and two cached probes cannot bypass the default two-child limit");
     assert.equal(f.peak(), 2);
   } finally {
     await closeAll(f);
-    assert.deepEqual(await Promise.all(raw), [null, null]);
+    assert.deepEqual(await Promise.all(cached), [null, null]);
   }
 }
 
 async function verifyPromotionAndSnapshot() {
   const f = fixture({ asyncConcurrency: 1 });
-  const first = f.service.probeAsync(source("raw-first"));
-  const mutable = source("raw-snapshot");
-  const second = f.service.probeAsync(mutable); mutable.path = "reassigned";
+  const first = f.service.probeCachedAsync(source("cache-first"));
+  const mutable = source("cache-snapshot");
+  const second = f.service.probeCachedAsync(mutable); mutable.path = "reassigned";
   const backgroundA = f.service.probeCachedAsync(source("background-a"), { background: true });
   const backgroundB = f.service.probeCachedAsync(source("background-b"), { background: true });
   assert.equal(f.service.probeCachedAsync(source("background-b")), backgroundB);
   try {
+    await until(() => f.calls.length === 1, "first cached probe starts");
     f.calls[0].finish(); f.calls[0].close(); await first;
-    await until(() => f.calls.length === 2, "raw queued source starts");
-    assert.equal(f.calls[1].path, source("raw-snapshot").path);
+    await until(() => f.calls.length === 2, "queued cached probe starts");
+    assert.equal(f.calls[1].path, source("cache-snapshot").path);
     f.calls[1].finish(); f.calls[1].close(); await second;
     await until(() => f.calls.length === 3, "promoted source starts");
     assert.equal(f.calls[2].path, source("background-b").path);
@@ -168,12 +169,14 @@ async function verifyRequiredPlaybackSource() {
   let checked = [], actual = live;
   const saved = { duration: 71, videoCodec: "h264", audioCodec: "aac" };
   const f = fixture({ asyncConcurrency: 1, probeWaitMs: 0,
-    statFile: async (filePath) => { checked.push(filePath); return actual; },
+    statFile: async (filePath) => { if (filePath === path) checked.push(filePath); return actual; },
     persistentCache: { get: (_file, identity) => identity.cacheMtime
       ? { hit: true, value: saved } : { hit: false } }
   });
-  const background = f.service.probeAsync(source("occupied-probe"));
+  const background = f.service.probeCachedAsync({ ...source("occupied-probe"), modifiedAt: "" });
   try {
+    await until(() => f.calls.length === 1, "background probe occupies the only child slot");
+    checked = [];
     assert.equal((await f.service.playInfoForFileAsync(file, file.id, { requireSource: true })).duration, 71);
     assert.deepEqual(checked, [path], "a matching validated source reuses warm metadata even while FFprobe is occupied");
     assert.equal(f.calls.length, 1);
@@ -202,9 +205,8 @@ async function verifyRequiredPlaybackSource() {
 
   const restored = { ...file, id: "restored", path: "fixture/restored.mp4" };
   let available = false;
-  const g = fixture({ probeWaitMs: 0, safeStat: () => null, statFile: async () => available ? live : null });
+  const g = fixture({ probeWaitMs: 0, statFile: async () => available ? live : null });
   try {
-    assert.equal(g.service.probeCached(restored), null);
     assert.equal(await g.service.probeCachedAsync(restored), null);
     assert.equal(g.service.diagnostics().resolved, 0, "absence must not occupy the warm probe cache");
     available = true;
@@ -283,8 +285,9 @@ async function verifyPlaybackSourceCancellation() {
 async function verifyProcessClosure() {
   for (const failure of ["callback", "stdout", "stderr", "process", "timeout"]) {
     const f = fixture({ asyncConcurrency: 1, processTimeoutMs: failure === "timeout" ? 20 : 1000 });
-    const first = f.service.probeAsync(source(`error-${failure}`));
-    const second = f.service.probeAsync(source("next"));
+    const first = f.service.probeCachedAsync(source(`error-${failure}`));
+    const second = f.service.probeCachedAsync(source("next"));
+    await until(() => f.calls.length === 1, "failing probe starts");
     if (failure === "callback") f.calls[0].finish(new Error("synthetic callback failure"));
     if (failure === "stdout" || failure === "stderr") f.calls[0][failure].emit("error", new Error("synthetic pipe failure"));
     if (failure === "process") f.calls[0].emit("error", new Error("synthetic process failure"));

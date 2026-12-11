@@ -29,9 +29,9 @@ public final class NativeShortVideoPlaybackHarness {
       require(!f.player.getPlayWhenReady(), "retry discarded the user's pause");
     });
     check("stage tap pauses playback intent while buffering", () -> {
-      Fixture f = new Fixture(); f.schedule(); f.toggleActivePlayback(); f.handler.runPending();
+      Fixture f = new Fixture(); f.schedule(); f.tapStagePlayback(); f.handler.runPending();
       require(!f.player.getPlayWhenReady(), "tap during buffering must pause, not restart playback");
-      f.toggleActivePlayback();
+      f.tapStagePlayback();
       require(f.player.getPlayWhenReady(), "second tap must resume the prepared fallback");
     });
     for (boolean playWhenReady : List.of(false, true)) {
@@ -41,7 +41,7 @@ public final class NativeShortVideoPlaybackHarness {
           Fixture f = new Fixture(); f.player.playbackState = Player.STATE_ENDED;
           f.player.setPlayWhenReady(playWhenReady); f.player.bufferAfterEndedSeek = bufferAfterEndedSeek;
           int seeks = f.player.seeks, plays = f.player.plays, pauses = f.player.pauses;
-          f.toggleActivePlayback();
+          f.tapStagePlayback();
           require(f.player.seeks == seeks + 1 && f.player.position == 0L, "ended video must seek to the start");
           require(f.player.plays == plays + 1 && f.player.getPlayWhenReady(), "ended video must explicitly play");
           require(f.player.pauses == pauses, "replay must not pause after seeking out of ENDED");
@@ -53,7 +53,7 @@ public final class NativeShortVideoPlaybackHarness {
         check("stage tap toggles non-ended playback: state=" + state + ", playWhenReady=" + playWhenReady, () -> {
           Fixture f = new Fixture(); f.player.playbackState = state; f.player.setPlayWhenReady(playWhenReady);
           int seeks = f.player.seeks, plays = f.player.plays, pauses = f.player.pauses;
-          f.toggleActivePlayback();
+          f.tapStagePlayback();
           require(f.player.getPlayWhenReady() != playWhenReady, "stage tap must toggle non-ended playback intent");
           require(f.player.seeks == seeks && f.player.position == 4567L, "pause/resume must not rewind non-ended video");
           require(f.player.plays == plays + (playWhenReady ? 0 : 1), "resume must call play only for paused intent");
@@ -229,7 +229,7 @@ public final class NativeShortVideoPlaybackHarness {
           require(f.activePlayer.position == 12345L, "author return must restore the selected video's position");
           f.selectForTest(0); f.selectForTest(0);
           require(f.activePlayer.getPlayWhenReady() == expected, "duplicate page callbacks overwrote restored intent");
-          f.toggleActivePlayback();
+          f.tapStagePlayback();
           require(f.activePlayer.getPlayWhenReady() != expected, "restored intent must not block explicit stage tap");
           f.selectForTest(0);
           require(f.activePlayer.getPlayWhenReady() != expected, "page callback reversed an explicit post-return tap");
@@ -303,10 +303,10 @@ public final class NativeShortVideoPlaybackHarness {
     check("restored user seek and pause survive duplicate callbacks and lifecycle", () -> {
       FeedFixture f = new FeedFixture(false);
       f.showAuthorPanel(f.videos.get(0)); f.navigateBack(); f.drain();
-      f.activePlayer.seekTo(23456); f.toggleActivePlayback(); f.selectForTest(0); f.onPause(); f.onResume(); f.drain();
+      f.activePlayer.seekTo(23456); f.tapStagePlayback(); f.selectForTest(0); f.onPause(); f.onResume(); f.drain();
       require(!f.activePlayer.getPlayWhenReady(), "lifecycle overwrote the user's new pause");
       require(f.activePlayer.position == 23456, "return snapshot overwrote the user's new seek");
-      f.toggleActivePlayback(); f.onPause(); f.onResume(); f.drain();
+      f.tapStagePlayback(); f.onPause(); f.onResume(); f.drain();
       require(f.activePlayer.getPlayWhenReady(), "lifecycle discarded the user's explicit resume");
       require(f.activePlayer.position == 23456, "explicit resume rewound the user's seek");
     });
@@ -345,7 +345,7 @@ public final class NativeShortVideoPlaybackHarness {
         f.selectForTest(0); f.drain();
         require(f.activePlayer.position == 4567 && !f.activePlayer.getPlayWhenReady(),
             "duplicate page callback rewound a restored ended video");
-        f.toggleActivePlayback();
+        f.tapStagePlayback();
         require(f.activePlayer.getPlayWhenReady() && f.activePlayer.position == 0, "explicit replay must still rewind and play");
       });
     }

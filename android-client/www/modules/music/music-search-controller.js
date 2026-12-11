@@ -1,7 +1,7 @@
-import { fetchJson } from "../../js/api.js?v=assets-7b1ec4efd8a5";
+import { fetchJson } from "../../js/api.js?v=assets-c4f42b9a8348";
 import { formatNumber } from "../../js/format.js";
-import { buildTrackVersionGroups } from "./track-versions.js?v=assets-7b1ec4efd8a5";
-import { writeSearchHistoryPreference } from "./music-state.js?v=assets-7b1ec4efd8a5";
+import { buildTrackVersionGroups } from "./track-versions.js?v=assets-c4f42b9a8348";
+import { writeSearchHistoryPreference } from "./music-state.js?v=assets-c4f42b9a8348";
 
 const SEARCH_DEBOUNCE_MS = 280;
 const SEARCH_SUGGESTION_DEBOUNCE_MS = 90;

@@ -132,7 +132,6 @@ test("existing photo/manga/movie/tv memory and anime memory work without a schem
   for (const value of ["", "invalid", "western", "media"]) {
     const h = harness(input, { storage: new Map([[STORAGE_KEY, value]]) });
     assert.equal(h.context.preferredGalleryMode(), "photo");
-    assert.equal(h.context.alternateGalleryMode(value), "photo");
     h.button().click(); routed(h, "photo");
   }
 });

@@ -98,7 +98,7 @@ for(String overlay:List.of("search","comments"))check("new explicit pause after 
   Fixture f=new Fixture(2);Runnable close=f.open(overlay);f.onPause();f.onResume();close.run();f.player().pause();f.onPause();f.onResume();require(!f.player().getPlayWhenReady(),"consumed overlay restore overrode newer explicit pause");
 });
 for(String overlay:List.of("search","comments"))for(boolean paused:new boolean[]{false,true})check("fresh reused works do not inherit overlay pause "+overlay+" "+paused,()->{
-  Fixture f=new Fixture(0);ExoPlayer player=f.activePlayer;player.playbackState=Player.STATE_READY;if(paused)f.toggleActivePlayback();
+  Fixture f=new Fixture(0);ExoPlayer player=f.activePlayer;player.playbackState=Player.STATE_READY;if(paused)f.tapStagePlayback();
   require(player.getPlayWhenReady()!=paused,"real initial stage toggle did not establish the requested intent");Runnable close=f.open(overlay);close.run();f.reuseActivePlayer=true;
   f.selectForTest(0);require(player.getPlayWhenReady()!=paused,"same-work repeat binding lost the overlay pause/play intent");
   for(String id:List.of("B","C","D"))f.videos.add(new ShortVideoItem(id));f.adapter.notifyDataSetChanged();

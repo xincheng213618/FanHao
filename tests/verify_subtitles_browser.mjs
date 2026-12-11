@@ -39,21 +39,9 @@ function vtt(id, offset) {
   const cues = [[5, 9], [21, 29], [40, 49]].filter(([, end]) => end + offset > 0).map(([start, end]) => `${time(start + offset)} --> ${time(end + offset)}\n${text}\n`);
   return `WEBVTT\n\n${cues.join("\n")}`;
 }
-const drawerHtml = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/css/foundation.css"><link rel="stylesheet" href="/css/player.css"><style>body{margin:0;background:#e8eeeb}.detail-drawer{position:relative;display:block;width:100%;height:100vh;transform:none!important;visibility:visible!important}#playerArea{position:relative;height:70vh;min-height:420px}#drawerSide{height:28vh;overflow:auto}#drawerTitle,#drawerPath{margin:0}.drawer-backdrop{display:none}</style></head><body><div id="backdrop"></div><section id="drawer" class="detail-drawer"><button id="close">关闭播放器</button><h2 id="drawerTitle"></h2><p id="drawerPath"></p><div id="playerArea"></div><div id="drawerSide"><div id="metaArea"></div><div id="infoArea"></div></div></section><script type="module">
-import { createWorkDetailPage } from '/modules/fanhao/work-detail-page.js';
-const ids = {detailDrawer:'drawer',drawerBackdrop:'backdrop',closeDrawer:'close',drawerTitle:'drawerTitle',drawerPath:'drawerPath',playerArea:'playerArea',drawerSide:'drawerSide',metaArea:'metaArea',infoArea:'infoArea'};
-const els = Object.fromEntries(Object.entries(ids).map(([key,id])=>[key,document.getElementById(id)]));
-const state = {works:[],people:[],library:{user:{}},accessHints:{},currentStreamOffset:0,favoriteFolders:[]};
-const api = async (url,opts={}) => { const response=await fetch(url,{...opts,headers:{'Content-Type':'application/json'},body:opts.body?JSON.stringify(opts.body):undefined}); const data=await response.json();if(!response.ok)throw new Error(data.error);return data; };
-const noop=()=>{};
-const detail=createWorkDetailPage({api,state,els,addQueryParam:(url,key,value)=>url+(url.includes('?')?'&':'?')+key+'='+encodeURIComponent(value),coverRetryDelays:[],formatBytes:(v)=>v+' B',formatLibraryPath:(v)=>v||'',formatTime:(v)=>String(Math.floor(v)),goToPerson:noop,searchWorksByText:noop,openWorkCard:noop,renderFavoriteFolderControls:noop,renderStatsForWorks:noop,renderWorks:noop,retryCoverUrl:(v)=>v,syncRouteAfterNavigation:noop,workCoverUrl:()=>'',workPersonDisplayName:()=>''});
-window.fixtureDetail=detail;document.getElementById('close').addEventListener('click',()=>detail.closeDrawer());await detail.openWork('subtitle-work');window.fixtureDrawerProblem=document.getElementById('drawerTitle').textContent==='打开失败'?document.getElementById('playerArea').textContent:'';
-</script></body></html>`.replace(".detail-drawer{position:relative;", ".detail-drawer{position:relative;left:0!important;top:0!important;");
-
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   requests.push({ method: req.method, url });
-  if (url.pathname === "/fixture-drawer") { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(drawerHtml); return; }
   if (url.pathname === "/fixture-account-switch") { res.writeHead(200, { "Content-Type": "text/html" }); res.end("<!doctype html><title>Private account fixture</title>"); return; }
   if (url.pathname === "/fixture-media.mp4") {
     const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range || "");
@@ -125,9 +113,14 @@ try {
     }, { id, offset });
   }
   async function pauseAt(time) { await page.locator("video").evaluate((video, at) => { video.pause(); video.currentTime = at; }, time); }
-  async function openControls() { const details = page.locator(".subtitle-controls"); if (!await details.evaluate((element) => element.open)) await details.locator("summary").click(); }
+  async function openControls() {
+    const details = page.locator(".subtitle-controls");
+    if (!await details.evaluate(element => element.open)) {
+      await clickPlayerControl(details.locator("summary"), page.locator(".player-stage"));
+    }
+  }
   async function checkCaption(text) { await page.waitForFunction((value) => document.querySelector(".fanhao-subtitle-cues")?.textContent.includes(value), text); }
-  async function clickFullscreen(button, surface) {
+  async function clickPlayerControl(button, surface) {
     // Wake the same hover/idle lifecycle a person uses before targeting controls.
     await surface.hover({ position: { x: 40, y: 40 } });
     const element = await button.elementHandle();
@@ -243,7 +236,7 @@ try {
   mode = "direct";
   await page.goto(`${address}/player.html?workId=subtitle-work`); await waitTrack("zh");
   await pauseAt(6); await checkCaption("中文字幕测试");
-  await clickFullscreen(page.locator('[data-plyr="fullscreen"]'), page.locator(".plyr"));
+  await clickPlayerControl(page.locator('[data-plyr="fullscreen"]'), page.locator(".plyr"));
   await page.waitForFunction(() => document.fullscreenElement?.contains(document.querySelector(".fanhao-subtitle-cues")));
   assert(await page.locator(".fanhao-subtitle-cues").isVisible(), "the subtitle overlay remains visible inside Plyr fullscreen");
   await page.keyboard.press("g");
@@ -421,30 +414,17 @@ try {
   await page.locator("#playerSeekRange").evaluate((seek) => { seek.value = "30"; seek.dispatchEvent(new Event("change", { bubbles: true })); });
   assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0, "off remains off across segmented seeks");
 
-  await page.goto(`${address}/fixture-drawer`); await waitTrack("zh"); await pauseAt(6); await checkCaption("中文字幕测试");
-  assert.equal(await page.evaluate(() => window.fixtureDrawerProblem), "", "the drawer fixture must complete its normal work open flow");
-  await openControls(); await page.getByRole("combobox", { name: "字幕轨道" }).selectOption("en"); await waitTrack("en");
-  await page.locator(".player-chrome-seek").evaluate((seek) => { seek.value = "20"; seek.dispatchEvent(new Event("change", { bubbles: true })); });
-  await waitTrack("en", -20); await pauseAt(2); await checkCaption("English subtitle fixture");
-  await openControls();
-  assert.equal(await page.getByRole("combobox", { name: "字幕轨道" }).inputValue(), "en", "drawer stream reconstruction retains selection");
-  {
-    const full = page.locator('.player-chrome-bottom button').filter({ hasText: /^全屏$/ });
-    await clickFullscreen(full, page.locator(".web-player-shell"));
-    await page.waitForFunction(() => document.fullscreenElement?.contains(document.querySelector(".fanhao-subtitle-cues")));
-    assert(await page.locator(".fanhao-subtitle-cues").isVisible(), "drawer fullscreen keeps its subtitle layer");
-    await page.evaluate(() => document.exitFullscreen());
-  }
-  if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "subtitles-drawer-neutral.png") });
-  await page.getByRole("button", { name: "关闭播放器", exact: true }).click();
-  assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0);
   mode = "direct";
-  await page.goto(`${address}/fixture-drawer`); await waitTrack("zh"); await pauseAt(6); await checkCaption("中文字幕测试");
+  await page.goto(`${address}/player.html?workId=subtitle-work`); await waitTrack("zh"); await pauseAt(6); await checkCaption("中文字幕测试");
   await openControls(); await page.getByRole("combobox", { name: "字幕轨道" }).selectOption("en"); await waitTrack("en");
-  await page.locator(".player-chrome-seek").evaluate((seek) => { seek.value = "22"; seek.dispatchEvent(new Event("change", { bubbles: true })); });
+  await page.locator(".subtitle-controls > summary").click();
+  if (await page.locator("#toggleSidebarButton").getAttribute("aria-expanded") === "false") await page.locator("#toggleSidebarButton").click();
+  await page.locator("#playerTimeJumpButton").click();
+  const directJump = page.getByRole("dialog", { name: "跳到时间", exact: true });
+  await directJump.getByLabel("播放位置", { exact: true }).fill("22");
+  await directJump.getByRole("button", { name: "跳转", exact: true }).click();
   await checkCaption("English subtitle fixture"); await waitTrack("en", 0);
-  assert.equal(await page.locator("video").evaluate((video) => video.currentTime), 22, "direct drawer seeks retain the original subtitle timebase");
-  await page.getByRole("button", { name: "关闭播放器", exact: true }).click();
+  assert.equal(await page.locator("video").evaluate((video) => video.currentTime), 22, "direct seeks retain the original subtitle timebase");
   assert.deepEqual(await page.evaluate(() => window.fixtureObjectUrls), { created: 0, revoked: 0 }, "subtitle loading uses server URLs and leaves no object URLs to leak");
   const preview = await browser.newPage();
   try {
@@ -493,7 +473,7 @@ try {
   } finally { await continuous.close(); }
   assert.deepEqual(errors, []);
   assert(requests.some(({ url }) => url.pathname.includes("/subtitles/vtt/en") && url.searchParams.get("offsetSeconds") === "-20"));
-  console.log("Subtitle browser checks passed: both players render real VTT cues on synthetic media, default matched subtitles, off/manual tracks, online search/download, original-byte upload, download, retry, cancellation, file switching, 390px panel and segmented seek offsets.");
+  console.log("Subtitle browser checks passed: the standalone player renders real VTT cues on synthetic media, default matched subtitles, off/manual tracks, online search/download, original-byte upload, download, retry, cancellation, file switching, 390px panel and segmented seek offsets.");
 } finally {
   for (const pending of heldSubtitleSaves) pending.release.resolve();
   await browser?.close(); await new Promise((resolve) => server.close(resolve));

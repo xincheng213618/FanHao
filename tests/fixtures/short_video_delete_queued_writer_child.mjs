@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { createShortVideoStore } from "../../src/modules/short-videos/server/store.js";
 
@@ -14,11 +15,14 @@ const store = createShortVideoStore({
   roots: [root],
   coverCacheDir: path.join(path.dirname(dbPath), "queued-writer-covers"),
   busyTimeoutMs: 10_000,
-  skipStartupMaintenance: true,
-  deleteJobWarn() {},
-  pathWriteTestHooks: {
-    beforeWriterLock({ kind }) {
-      if (kind !== "scan") return;
+  skipStartupMaintenance: true
+});
+const exec = DatabaseSync.prototype.exec;
+try {
+  store.warm();
+  DatabaseSync.prototype.exec = function(sql) {
+    if (sql === "BEGIN IMMEDIATE" && path.resolve(this.location() || "") === path.resolve(dbPath)) {
+      DatabaseSync.prototype.exec = exec;
       fs.writeFileSync(readyPath, "ready", { flag: "wx" });
       const deadline = Date.now() + 10_000;
       while (!fs.existsSync(startPath)) {
@@ -27,9 +31,8 @@ const store = createShortVideoStore({
       }
       fs.writeFileSync(attemptingPath, "attempting", { flag: "wx" });
     }
-  }
-});
-try {
+    return exec.call(this, sql);
+  };
   let result;
   try {
     result = { ok: true, error: "", scan: store.scan(root) };
@@ -39,5 +42,6 @@ try {
   fs.writeFileSync(resultPath, JSON.stringify(result), { encoding: "utf8", flag: "wx" });
   process.stdout.write(`${JSON.stringify(result)}\n`);
 } finally {
+  DatabaseSync.prototype.exec = exec;
   store.close();
 }

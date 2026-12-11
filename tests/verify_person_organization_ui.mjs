@@ -14,6 +14,9 @@ const task = () => ({ id: "synthetic-task", startedAt: "2026-11-27T09:00:00.000Z
 const html = `<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/modules/fanhao/styles.css">
 <main><div id="profile"></div><p id="refreshes">0</p></main><script type="module">
 import { createPersonProfile } from '/modules/fanhao/person-profile.js';
+import { captureWebAccount, checkWebAccountResponse } from '/platform/accounts/session-context.js';
+const status = await fetch('/api/accounts/status');
+checkWebAccountResponse(status, captureWebAccount());
 const person = {id:'1',name:'Synthetic',sourcePaths:['R:/synthetic'],videoCount:3};
 window.fixtureState = {accessMode:'local',selectedPerson:person,people:[person]};
 const api = async (url, options={}) => { const response=await fetch(url,{method:options.method||'GET',headers:{'content-type':'application/json'},body:options.body?JSON.stringify(options.body):undefined}); const data=await response.json(); if(!response.ok)throw new Error(data.error);return data;};
@@ -24,6 +27,11 @@ renderPeople:()=>{},selectPerson:async()=>{document.getElementById('refreshes').
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   if (url.pathname === "/fixture") { res.setHeader("Content-Type", "text/html; charset=utf-8"); res.end(html); return; }
+  if (url.pathname === "/api/accounts/status") {
+    res.writeHead(204, { "X-FanHao-Account-Owner": "fixture-admin", "X-FanHao-Library-Admin": "1" });
+    res.end();
+    return;
+  }
   if (url.pathname === "/api/admin/tasks") {
     polls += 1;
     res.setHeader("Content-Type", "application/json");

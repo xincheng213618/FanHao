@@ -107,14 +107,12 @@ try {
   await select(page, "待观看");
   await page.evaluate(async () => {
     folderFixture.state.library.works = structuredClone(folderFixture.state.works);
-    folderFixture.state.currentWork = structuredClone(folderFixture.state.works[0]);
     await folderFixture.page.prefetch('favorites');
   });
   await promptRename(page, "周末观看");
   await ready(page);
   assert.match(await page.locator('#subtitle').textContent(), /^周末观看/);
   assert.match(await page.locator('.fixture-work').textContent(), /周末观看/);
-  assert.equal(await page.evaluate(() => folderFixture.state.currentWork.favoriteFolderName), "周末观看");
   assert.equal(await page.evaluate(() => folderFixture.state.library.works[0].favoriteFolderName), "周末观看");
   assert.equal((await api("/api/favorite-folders", { token: beta.token })).folders.find(item => item.id === source.id).name, "待观看");
   await page.screenshot({ path: path.join(output, "web-personal-folders.png"), fullPage: true });
@@ -143,7 +141,7 @@ try {
   assert.match(await page.locator('.fixture-work').textContent(), /ABC-101 · 默认收藏/);
   assert.equal((await api("/api/favorites", { token: alpha.token })).works.length, 1);
   assert.equal((await api("/api/favorites", { token: beta.token })).works[0].favoriteFolderId, source.id);
-  assert.equal(await page.evaluate(() => folderFixture.state.currentWork.favoriteFolderId), "default");
+  assert.equal(await page.evaluate(() => folderFixture.state.library.works[0].favoriteFolderId), "default");
 
   // A prefetched pre-mutation payload may complete late, but must not restore the deleted folder.
   page.once("dialog", dialog => dialog.accept("保留记录"));
@@ -165,7 +163,7 @@ try {
   await api("/api/favorites/101/folder", { token: alpha.token, method: "PUT", body: { folderId: mergeSource.id } });
   await page.evaluate(() => { folderFixture.page.invalidatePrefetches(); return folderFixture.page.loadFavorites(); });
   await select(page, mergeSource.name);
-  await page.evaluate(() => { folderFixture.state.currentWork = structuredClone(folderFixture.state.works[0]); });
+  await page.evaluate(() => { folderFixture.state.library.works = structuredClone(folderFixture.state.works); });
   let merges = 0;
   const mergeUrl = `${origin}/api/favorite-folders/${encodeURIComponent(mergeSource.id)}/merge`;
   await page.route(mergeUrl, async (route) => {
@@ -197,7 +195,7 @@ try {
   assert.equal(merges, 2);
   assert.equal(await page.getByRole("button", { name: /^合并源 / }).count(), 0);
   assert.match(await page.locator(".fixture-work").textContent(), /ABC-101 · 已看/);
-  assert.equal(await page.evaluate(() => folderFixture.state.currentWork.favoriteFolderId), mergeTarget.id);
+  assert.equal(await page.evaluate(() => folderFixture.state.library.works[0].favoriteFolderId), mergeTarget.id);
   assert.equal(await page.evaluate(() => document.activeElement.dataset.favoriteFolder), mergeTarget.id);
   await page.unroute(mergeUrl);
   await page.setViewportSize({ width: 1180, height: 780 });

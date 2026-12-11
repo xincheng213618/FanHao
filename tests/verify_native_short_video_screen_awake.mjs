@@ -17,11 +17,11 @@ public final class NativeScreenAwakeHarness {
  static void require(boolean value,String why){if(!value)throw new AssertionError(why);}
  static void check(String name,Runnable test){checks++;try{test.run();}catch(Throwable error){errors.add(name+": "+error.getMessage());}}
  static final class Fixture implements NativeShortVideoScreenAwake.Host,NativeShortVideoScreenAwake.Scheduler {
-  long now;int reads;boolean readThrows;NativeShortVideoScreenAwake.State state;
+  long now;int reads;boolean readThrows,screenOn;NativeShortVideoScreenAwake.State state;
   final List<Boolean> writes=new ArrayList<>();final LinkedHashMap<Runnable,Long> queue=new LinkedHashMap<>();
   final NativeShortVideoScreenAwake policy=new NativeShortVideoScreenAwake(this,this,()->now);
   public NativeShortVideoScreenAwake.State readState(){reads++;if(readThrows)throw new IllegalStateException("retired stage");return state;}
-  public void setKeepScreenOn(boolean keep){writes.add(keep);}
+  public void setKeepScreenOn(boolean keep){screenOn=keep;writes.add(keep);}
   public void postDelayed(Runnable task,long delay){queue.put(task,now+delay);}
   public void removeCallbacks(Runnable task){queue.remove(task);}
   void state(String owner,boolean visible,boolean playing,boolean buffering,boolean image){state=new NativeShortVideoScreenAwake.State(owner,visible,playing,buffering,image);}
@@ -29,7 +29,7 @@ public final class NativeScreenAwakeHarness {
   void tick(long delta){now+=delta;for(int n=0;n<20;n++){Runnable next=null;for(Map.Entry<Runnable,Long> e:queue.entrySet())if(e.getValue()<=now){next=e.getKey();break;}if(next==null)return;queue.remove(next);next.run();}throw new AssertionError("immediate deadline loop");}
   Runnable pending(){require(queue.size()==1,"expected one owned deadline, found "+queue.size());return queue.keySet().iterator().next();}
   long due(){pending();return queue.values().iterator().next();}
-  void keeping(boolean value,String why){require(policy.isKeepingScreenOn()==value,why);}
+  void keeping(boolean value,String why){require(screenOn==value,why);}
  }
  public static void main(String[]args){
   check("visible playing stage owns the view flag",()->{Fixture f=new Fixture();f.update("video:A",true,true,false,false);f.keeping(true,"active video failed to keep the screen on");require(f.writes.equals(List.of(true))&&f.queue.isEmpty(),"playing stage created polling or duplicate flags");});

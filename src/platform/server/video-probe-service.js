@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { createVideoProbeTaskPool } from "./video-probe-task-pool.js";
 
@@ -10,7 +10,6 @@ export function createVideoProbeService({
   directVideoExts,
   ffprobePath,
   hasNvenc,
-  safeStat,
   execFileFn = execFile,
   persistentCache = null,
   asyncConcurrency = 2,
@@ -20,8 +19,7 @@ export function createVideoProbeService({
   processTimeoutMs = 8000,
   stopTimeoutMs = 2000,
   probeWaitMs = DEFAULT_VIDEO_PROBE_WAIT_MS,
-  statFile = (filePath) => fs.promises.stat(filePath),
-  spawnSyncFn = spawnSync
+  statFile = (filePath) => fs.promises.stat(filePath)
 }) {
   const cache = new Map();
   const resolvedProbeByFile = new Map();
@@ -108,51 +106,6 @@ export function createVideoProbeService({
     };
   }
 
-  function probe(file) {
-    if (stopping) return null;
-    try {
-      const result = spawnSyncFn(
-        ffprobePath,
-        ["-v", "error", "-show_entries", "format=duration", "-show_streams", "-of", "json", file.path],
-        { encoding: "utf8", windowsHide: true, timeout: 8000, maxBuffer: 2 * 1024 * 1024 }
-      );
-      if (result.status !== 0 || !result.stdout) return null;
-      return parseProbeOutput(result.stdout);
-    } catch {
-      return null;
-    }
-  }
-
-  function probeCached(file) {
-    if (stopping) return null;
-    const owner = claimSource(file);
-    try {
-      const fileSignature = libraryFileSignature(file);
-      const fileCacheKey = fileSignature ? cacheKeyForSignature(file, fileSignature) : "";
-      if (fileCacheKey && cache.has(fileCacheKey)) return touchCached(fileCacheKey);
-      const persistedFromLibrary = fileSignature ? readPersistentProbe(file, fileSignature) : { hit: false, value: null };
-      if (persistedFromLibrary.hit) {
-        cacheValue(cache, fileCacheKey, persistedFromLibrary.value);
-        cacheValue(resolvedProbeByFile, inflightKey(file), persistedFromLibrary.value);
-        return persistedFromLibrary.value;
-      }
-
-      const stat = safeStat(file.path);
-      if (!stat || stat.isFile?.() === false) return null;
-      const cacheKey = diskCacheKey(file, stat);
-      if (cache.has(cacheKey)) return touchCached(cacheKey);
-
-      const persisted = readPersistentProbe(file, stat);
-      const result = persisted.hit ? persisted.value : probe(file);
-      if (!persisted.hit || (fileSignature && result != null)) writePersistentProbe(file, fileSignature || stat, result);
-      cacheValue(cache, fileCacheKey || cacheKey, result);
-      cacheValue(resolvedProbeByFile, inflightKey(file), result);
-      return result;
-    } finally {
-      releaseSource(file, owner);
-    }
-  }
-
   function runProbeAsync(file, signal) {
     return new Promise((resolve, reject) => {
       let child, returned = false, tracked = false, closed = false, callbackSeen = false;
@@ -203,13 +156,6 @@ export function createVideoProbeService({
         finish();
       }
     });
-  }
-
-  function probeAsync(file) {
-    if (stopping) return Promise.reject(transientError("PROBE_STOPPED"));
-    file = { ...file };
-    try { return taskPool.submit((signal) => runProbeAsync(file, signal)).promise; }
-    catch (error) { return Promise.reject(error); }
   }
 
   function probeCachedAsync(file, { background = false, verifiedStat } = {}) {
@@ -533,10 +479,6 @@ export function createVideoProbeService({
     finally { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); }
   }
 
-  function playInfoForFile(file, publicVideoId = file.id, options = {}) {
-    return playInfoFromProbe(file, publicVideoId, options, probeCached(file) || {});
-  }
-
   async function playInfoForFileAsync(file, publicVideoId = file.id, options = {}) {
     let verifiedStat;
     if (options.requireSource) {
@@ -606,13 +548,9 @@ export function createVideoProbeService({
     beginStop,
     stop,
     clearCache,
-    playInfoForFile,
     playInfoForFileAsync,
     verifyPlaybackSource,
-    probe,
-    probeAsync,
     probeCachedAsync,
-    probeCached,
     prewarm,
     diagnostics: () => ({ cached: cache.size, resolved: resolvedProbeByFile.size, owners: sourceOwners.size, inflight: asyncInflight.size }),
     asyncDiagnostics: () => ({ ...taskPool.diagnostics(), sourceLookup: sourcePool.diagnostics(), children: children.size, physicalStats: physicalStats.size, stopping })
