@@ -113,7 +113,9 @@ for (const group of [DAILY_SCRIPTS, WEB_SCRIPTS, ANDROID_SCRIPTS]) assert(!group
 for (const file of ['src/modules/fanhao/server/catalog/clm-runtime.js', 'tools/clm-catalog.mjs', 'tests/verify_clm_capture_browser.mjs']) {
   assert.deepEqual(selectScripts([file]), { scripts: ['verify:clm-catalog', 'verify:imports'], unknownSourceFiles: [] });
 }
-assert.deepEqual(selectScripts(['public/modules/fanhao/ltx/series-cards.js']).scripts, ['verify:clm-catalog', 'verify:ltx-filter-views-browser', 'verify:imports']);
+for (const file of ['series-cards.js', 'filter-views.js', 'page.js', 'index.html']) {
+  assert.deepEqual(selectScripts([`public/modules/fanhao/ltx/${file}`]).scripts, ['verify:clm-catalog', 'verify:ltx-filter-views-browser', 'verify:imports']);
+}
 assert.deepEqual(selectScripts(['src/modules/fanhao/server/catalog/javdb-prefix-source.js']).scripts, ['verify:code-prefixes', 'verify:imports']);
 const catalogCommands = expandCommands(FULL_SCRIPTS, webPackageScripts);
 for (const file of ['verify_clm_catalog.mjs', 'verify_clm_capture_service.mjs', 'verify_clm_capture_browser.mjs', 'verify_ltx_series_cards_browser.mjs', 'verify_code_prefix_refresh.mjs', 'verify_javdb_prefix_source.mjs']) {
@@ -258,6 +260,8 @@ for (const [file, script] of [
   ['public/modules/fanhao/styles.css', 'verify:fanhao-collection-recovery-browser'],
   ['tests/verify_fanhao_startup_recovery.mjs', 'verify:fanhao-startup-recovery-browser'],
   ['public/modules/fanhao/code-prefix-page.js', 'verify:fanhao-startup-recovery-browser'],
+  ['public/modules/fanhao/work-browse-preferences.js', 'verify:fanhao-prefix-search-browser'],
+  ['public/modules/fanhao/work-browse-preferences.js', 'verify:fanhao-startup-recovery-browser'],
   ['public/modules/fanhao/search-recovery.js', 'verify:fanhao-startup-recovery-browser'],
   ['public/modules/fanhao/styles.css', 'verify:fanhao-startup-recovery-browser'],
   ['tests/verify_fanhao_sort_controls.mjs', 'verify:fanhao-sort-controls-browser'],
@@ -1275,7 +1279,8 @@ for (const file of ['tests/verify_android_photo_viewer_requests.mjs', 'tests/fix
 for (const file of ['tests/verify_android_manga_task_requests.mjs', 'tests/fixtures/android-manga-task-ownership-before-fix.json', 'tests/fixtures/android-manga-delete-navigation-before-fix.json']) {
   assert.deepEqual(selectScripts([file]).scripts, ['verify:android-manga-tasks', 'verify:imports']);
 }
-for (const file of ['src/modules/fanhao/server/library/cache-contracts.js', 'src/modules/fanhao/server/library/table-stamp-query.js', 'src/modules/fanhao/server/catalog/studio-service.js', 'src/modules/fanhao/server/catalog/code-prefix-service.js']) {
+assert.deepEqual(selectScripts(['src/modules/fanhao/server/catalog/code-prefix-service.js']).scripts, ['verify:studio-cache', 'verify:fanhao', 'verify:clm-catalog', 'verify:imports']);
+for (const file of ['src/modules/fanhao/server/library/cache-contracts.js', 'src/modules/fanhao/server/library/table-stamp-query.js', 'src/modules/fanhao/server/catalog/studio-service.js']) {
   assert.deepEqual(selectScripts([file]).scripts, ['verify:studio-cache', 'verify:fanhao', 'verify:imports']);
 }
 assert(selectScripts(['server.js']).scripts.includes('verify:studio-cache'));
