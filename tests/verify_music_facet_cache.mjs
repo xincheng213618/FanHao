@@ -117,7 +117,8 @@ async function verifyCataloguePageSnapshots() {
       }));
     assert.equal(response.status, 200);
     return { ids: response.data[kind].map(row => row.id), total: response.data.total, hasMore: response.data.hasMore,
-      revision: response.data.catalogueRevision, scannedAt: response.data.summary.scannedAt };
+      revision: response.data.catalogueRevision, scannedAt: response.data.summary.scannedAt,
+      totals: response.data.summary.totals, languages: response.data.languages };
   };
   try {
     store.summary();
@@ -127,9 +128,11 @@ async function verifyCataloguePageSnapshots() {
       ["artists", "sort=name", null],
       ["albums", "sort=updated", "music_albums al"],
       ["albums", "sort=title&q=Fixture", "music_albums al"],
-      ["tracks", "sort=title", null]
+      ["tracks", "sort=title", null],
+      ["artists", "sort=count", "music_artists", "cold"],
+      ["albums", "sort=updated", "music_albums al", "cold"]
     ];
-    for (const [index, [kind, params, countSource]] of races.entries()) {
+    for (const [index, [kind, params, countSource, cache]] of races.entries()) {
       writer.exec(`BEGIN;
         DELETE FROM music_tracks; DELETE FROM music_albums; DELETE FROM music_artists;
         INSERT INTO music_artists(id,name,track_count,source_root,source_path,relative_path,updated_at)
@@ -143,22 +146,29 @@ async function verifyCataloguePageSnapshots() {
         COMMIT;`);
       const before = await read(kind, params);
       assert.deepEqual([before.ids, before.total, before.hasMore], [["b"], 2, false], kind + " initial page");
+      // A warm summary can hide a second snapshot opened after the page read.
+      if (cache === "cold") store.invalidate();
+      const nextScan = cache === "cold" ? "2026-12-02" : before.scannedAt;
       interleave = {
         matches: sql => countSource ? sql.includes(`FROM ${countSource}`) && sql.includes("COUNT(*) AS count")
           : sql === "PRAGMA main.data_version",
         publish: () => writer.exec(`BEGIN;
           DELETE FROM music_tracks WHERE id='b'; DELETE FROM music_albums WHERE id='b'; DELETE FROM music_artists WHERE id='b';
           UPDATE music_meta SET value='after-${index}' WHERE key='scan_publication';
+          UPDATE music_meta SET value='${nextScan}' WHERE key='scanned_at';
           COMMIT;`)
       };
       const raced = await read(kind, params);
       assert.equal(interleave, null, kind + " writer must commit inside the request");
-      assert.deepEqual(raced, before, kind + " page rows, count and revision must share one SQLite publication");
+      assert.deepEqual(raced, before, kind + " rows, count, revision, summary and languages must share one SQLite publication");
       assert.equal(typeof before.revision, "string");
       assert.notEqual(before.revision, "");
       const after = await read(kind, params);
       assert.deepEqual([after.ids, after.total, after.hasMore], [[], 1, false], kind + " latest page");
-      assert.equal(after.scannedAt, before.scannedAt, "two publications may report the same timestamp");
+      assert.equal(after.scannedAt, nextScan, "subsequent reads pick up the new scan even for equal timestamps");
+      assert.equal(after.totals.artists, 1);
+      assert.equal(after.totals.albums, 1);
+      assert.notDeepEqual(after.languages, before.languages);
       assert.notEqual(after.revision, before.revision, "an independent rescan changes the opaque revision");
     }
     return { races: races.length };

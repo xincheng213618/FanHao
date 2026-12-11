@@ -90,7 +90,7 @@ const historyRangeSlot = "const boundedCondition = canSeekPlayedHistory(database
 assert.equal(currentSource.split(historyRangeSlot).length, 2);
 const { createMusicStore: scanHistoryStore } = await import(moduleUrl(absolute(
   currentSource.replace(historyRangeSlot, "const boundedCondition = false"), storePath)));
-const summaryRangeSlot = "function readSummaryRecentRows(database, original) {";
+const summaryRangeSlot = "function readSummaryRecentRows(database, original, inCatalogueSnapshot = false) {";
 assert.equal(currentSource.split(summaryRangeSlot).length, 2);
 const { createMusicStore: scanSummaryStore } = await import(moduleUrl(absolute(
   currentSource.replace(summaryRangeSlot, `${summaryRangeSlot}\n  return original.all();`), storePath)));

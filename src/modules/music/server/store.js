@@ -130,10 +130,14 @@ function canSeekPlayedHistory(database) {
   }
 }
 
-function readSummaryRecentRows(database, original) {
-  if (database.isTransaction !== false) return original.all();
-  try { database.exec("BEGIN"); }
-  catch { return original.all(); }
+function readSummaryRecentRows(database, original, inCatalogueSnapshot = false) {
+  // Only reuse the store's own page snapshot. Other callers keep their
+  // existing transaction and query untouched.
+  if (!inCatalogueSnapshot) {
+    if (database.isTransaction !== false) return original.all();
+    try { database.exec("BEGIN"); }
+    catch { return original.all(); }
+  }
   try {
     let bounded;
     try {
@@ -154,10 +158,10 @@ function readSummaryRecentRows(database, original) {
       }
     } catch { /* Unavailable bounds keep the original statement. */ }
     const rows = (bounded ?? original).all();
-    database.exec("COMMIT");
+    if (!inCatalogueSnapshot) database.exec("COMMIT");
     return rows;
   } catch (error) {
-    try { if (database.isTransaction) database.exec("ROLLBACK"); } catch {}
+    try { if (!inCatalogueSnapshot && database.isTransaction) database.exec("ROLLBACK"); } catch {}
     throw error;
   }
 }
@@ -325,14 +329,14 @@ export function createMusicStore(options = {}) {
     const database = dbOrOpen();
     const ownsSnapshot = !database.isTransaction;
     if (ownsSnapshot) database.exec("SAVEPOINT music_catalogue_page");
-    let page, catalogueRevision;
     try {
-      catalogueRevision = pageCatalogueRevision(database, ownsSnapshot);
-      page = read(database, urlOrOptions, ownsSnapshot);
+      const catalogueRevision = pageCatalogueRevision(database, ownsSnapshot);
+      const page = read(database, urlOrOptions, ownsSnapshot);
+      // Uncached facets and totals must see the same scan as the page.
+      return { ...page, catalogueRevision, languages: languageFacet(database), summary: readSummary(database, ownsSnapshot) };
     } finally {
       if (ownsSnapshot) database.exec("RELEASE music_catalogue_page");
     }
-    return { ...page, catalogueRevision, languages: languageFacet(database), summary: readSummary(database) };
   }
 
   function mutate(operation, invalidatesSummary = true) {
@@ -348,7 +352,7 @@ export function createMusicStore(options = {}) {
     return readSummary(catalogueDatabase());
   }
 
-  function readSummary(database) {
+  function readSummary(database, inCatalogueSnapshot = false) {
     if (summaryCache && Date.now() - summaryCachedAt < 5000) return summaryCache;
     const totals =
       database
@@ -390,7 +394,7 @@ export function createMusicStore(options = {}) {
         ORDER BY s.last_played_at DESC
         LIMIT 8
       `
-      ))
+      ), inCatalogueSnapshot)
       .map(publicTrack);
     const topPlayed = prepareTrackList(database,
         `
