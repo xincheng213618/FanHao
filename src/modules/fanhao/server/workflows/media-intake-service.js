@@ -2780,8 +2780,8 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       const waiting = readQueue();
       const owned = db.prepare("SELECT id,owner,updated_at FROM media_intake_jobs WHERE owner<>''").all()
         .filter((row) => ownerAlive(row.owner, row.updated_at)).map(({ id }) => id);
-      const finishing = db.prepare("SELECT id,plan_json FROM media_intake_jobs WHERE state='committed'").all()
-        .filter(({ plan_json }) => hasPublishedFilesToClean(JSON.parse(plan_json))).map(({ id }) => id);
+      // Discards and index refreshes also need a retry entry after leaving recent history.
+      const finishing = db.prepare("SELECT id FROM media_intake_jobs WHERE state='committed'").all().map(({ id }) => id);
       const read = db.prepare("SELECT * FROM media_intake_jobs WHERE id=?");
       return [...new Set([...active.keys(), ...owned, ...waiting.map((entry) => entry.id), ...recent, ...finishing])]
         .map((id) => read.get(id)).filter(Boolean).map((row) => present(decodeJob(row), waiting));

@@ -1389,6 +1389,13 @@ try {
     discardDb.close();
     discardDb = new DatabaseSync(discardRecoveryDbPath);
     discardIntake = createDiscardIntake();
+    // A failed deletion can only finish by retrying the original job, even after it ages out of history.
+    discardDb.prepare("UPDATE media_intake_jobs SET updated_at=? WHERE id=?").run("2000-01-01T00:00:00Z", job.id);
+    const anotherSource = source("DSC-974.mp4");
+    for (let index = 0; index < 30; index++) await discardIntake.prepare({ action: "discard", path: anotherSource });
+    const history = await (await fetch(discardUrl + "jobs")).json();
+    assert.equal(history.jobs.find(({ id }) => id === job.id)?.state, "committed",
+      "partial discard must remain visible for cleanup beyond the recent history window");
     assert.equal((await discardPost(`${route}/run`)).status, 202);
     assert.equal((await settle(job, discardIntake)).state, "completed");
     assert(!fs.existsSync(sidecar));
