@@ -18,6 +18,7 @@ import {
   workServerMoreState
 } from "./modules/fanhao/index.js?v=20261209-prefix-actors";
 import { createBrowseNavigation } from "./modules/fanhao/browse-navigation.js?v=20260919-browse-01";
+import { createWorkBrowsePreferences, isWorkBrowseRoute } from "./modules/fanhao/work-browse-preferences.js";
 import { installWorkSearchShortcut } from "./modules/fanhao/search-shortcut.js?v=20261028-search-shortcut-01";
 import { createWorkSearchSuggestions } from "./modules/fanhao/search-suggestions.js";
 import { createReadRecoveryPanel, createSearchRecoveryPanel } from "./modules/fanhao/search-recovery.js";
@@ -33,7 +34,6 @@ import { canManageWebLibrary, captureWebAccount } from "./platform/accounts/sess
 import { isWatchHistoryChange } from "./js/watch-history-change.js";
 
 const browseTextCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-const workBrowsePreferenceKey = "fanhao.lastWorkBrowse";
 
 prepareAppShell();
 prepareClientShell();
@@ -116,6 +116,8 @@ if (els.classificationLink) {
   els.classificationLink.href = routeUrl({ q: classificationQuery("all") }, { initialParams, hash: "" });
 }
 const isAndroidClient = initialParams.get("client") === "android";
+const { canRestore: canRestoreBrowse, read: readWorkBrowsePreference, remember: rememberWorkBrowse } =
+  createWorkBrowsePreferences({ isAndroidClient, state });
 const api = createWorkLocalMarkerApi(createApiClient({ isAndroidClient }));
 const playbackPrefetch = createPlaybackPrefetch({ api });
 playbackPrefetch.bindContainer(els.workGrid);
@@ -152,7 +154,7 @@ function preferredWorkPageSize(configuredLimit = state.workPageSize) {
 
 async function initializeModuleNavigation() {
   try {
-    const modules = await loadModuleCatalog(() => api("/api/modules"));
+    const modules = await loadModuleCatalog(() => api("/api/modules", { cache: "no-store" }));
     els.productTabs = renderWebModuleNavigation(els.productNav, modules);
     syncNavigationState(state.activeView);
   } catch (error) {
@@ -914,42 +916,6 @@ function currentRouteSnapshot(overrides = {}) {
     videoId: ""
   };
   return normalizeRoute({ ...route, ...overrides });
-}
-
-function isWorkBrowseRoute(route) {
-  return !route.workId && !route.videoId && (route.view === "search" || route.view === "codes"
-    || (route.view === "people" && (route.peopleScope || "main") === "main"));
-}
-
-function readWorkBrowsePreference() {
-  if (isAndroidClient) return null;
-  try {
-    const saved = JSON.parse(window.localStorage.getItem(workBrowsePreferenceKey) || "null");
-    if (typeof saved?.url !== "string") return null;
-    const url = new URL(saved.url, window.location.origin);
-    if (url.origin !== window.location.origin || !["/fanhao", "/fanhao/codes"].includes(url.pathname)) return null;
-    const route = normalizeRoute(routeFromUrl(url));
-    if (!isWorkBrowseRoute(route)) return null;
-    const position = saved.position;
-    const workListPosition = position?.view === route.view && Number.isSafeInteger(position.cardCount) && position.cardCount >= 0
-      && Number.isFinite(position.scrollTop) && position.scrollTop >= 0 && typeof position.filterMode === "string"
-      ? { ...position, sortMode: normalizeFanhaoSearchSort(position.sortMode, true) } : undefined;
-    return { url: `${url.pathname}${url.search}`, route, sort: normalizeFanhaoSearchSort(saved.sort, true),
-      filterMode: typeof saved.filterMode === "string" ? saved.filterMode : "all", workListPosition };
-  } catch { return null; }
-}
-
-function rememberWorkBrowse(route, position) {
-  if (isAndroidClient || !isWorkBrowseRoute(route)) return;
-  const url = routeUrl(route, { initialParams: new URLSearchParams(), hash: "" });
-  try {
-    const previous = readWorkBrowsePreference();
-    const sameList = previous?.url === url && previous.sort === state.sortMode && previous.filterMode === state.filterMode;
-    const savedPosition = position ?? (sameList ? previous.workListPosition : undefined);
-    window.localStorage.setItem(workBrowsePreferenceKey, JSON.stringify({
-      url, sort: state.sortMode, filterMode: state.filterMode, position: savedPosition
-    }));
-  } catch { /* Browsing works when browser storage is unavailable. */ }
 }
 
 function writeRoute(route, mode = "push", options = {}) {
@@ -4295,6 +4261,14 @@ window.addEventListener("popstate", event => {
   });
 });
 
+window.addEventListener("fanhao:account-invalidated", () => {
+  // Account invalidation reloads this tab. Never turn the previous account's
+  // current search into a deep link for the new session.
+  if (!isAndroidClient && isWorkBrowseRoute(currentRouteSnapshot())) {
+    window.history.replaceState(null, "", "/fanhao");
+  }
+});
+
 window.addEventListener("pagehide", () => {
   if (!state.routeReady || state.restoringRoute || isAndroidClient) return;
   const route = currentRouteSnapshot();
@@ -4312,15 +4286,17 @@ document.addEventListener("visibilitychange", collectionPage.refreshChangedHisto
 installAndroidClientReturn({ isAndroidClient, initialParams });
 
 async function bootApp() {
+  const moduleNavigationPromise = initializeModuleNavigation();
+  const restoring = canRestoreBrowse();
+  if (restoring) await moduleNavigationPromise;
   const saved = readWorkBrowsePreference();
-  const restoreBrowse = saved && /^\/fanhao\/?$/.test(window.location.pathname) && !window.location.search && !window.location.hash;
+  const restoreBrowse = restoring && saved && canRestoreBrowse();
   if (restoreBrowse && saved.url !== window.location.pathname) window.history.replaceState(window.history.state, "", saved.url);
   const initialRoute = restoreBrowse ? saved.route : normalizeRoute(routeFromUrl());
   if (!isAndroidClient && isWorkBrowseRoute(initialRoute)) state.sortMode = saved?.sort || DEFAULT_FANHAO_WORK_SORT;
   if (restoreBrowse) state.filterMode = saved.filterMode;
   applyCollectionRoute(initialRoute);
   collectionPage.prefetch(initialRoute.view, { retainFailureForActivation: true });
-  const moduleNavigationPromise = initializeModuleNavigation();
   const routePromise = applyRoute(initialRoute, {
     workListPosition: restoreBrowse ? saved.workListPosition : window.history.state?.workListPosition
   });

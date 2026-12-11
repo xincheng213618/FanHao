@@ -13,6 +13,7 @@ function invalidate() {
   if (context.invalid) return;
   context.invalid = true;
   for (const video of globalThis.document?.querySelectorAll?.("video") || []) video.pause();
+  globalThis.dispatchEvent?.(new Event("fanhao:account-invalidated"));
   globalThis.location?.reload?.();
 }
 

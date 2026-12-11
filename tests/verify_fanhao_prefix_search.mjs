@@ -21,7 +21,7 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
     try {
       const url = new URL(req.url, "http://fixture");
       if (runtime?.libraryAdmin !== undefined && url.pathname.startsWith("/api/")) {
-        res.setHeader("X-FanHao-Account-Owner", "guest");
+        res.setHeader("X-FanHao-Account-Owner", runtime.owner || "guest");
         res.setHeader("X-FanHao-Library-Admin", runtime.libraryAdmin ? "1" : "0");
       }
       const refresh = /^\/api\/code-prefixes\/([^/]+)\/refresh-remote$/.exec(url.pathname);
@@ -56,6 +56,11 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
       }
       assert.equal(req.method, "GET", "index search must not write");
       if (url.pathname === "/api/library") return json(res, { people: [], works: [], totals: {}, user: {}, access: { mode: "local" } });
+      if (runtime.queries && url.pathname === "/api/search") {
+        const q = url.searchParams.get("q");
+        runtime.queries.push([runtime.owner, q]);
+        return json(res, { q, works: [{ id: "result", title: "Sample", videoCount: 1 }], total: 1, people: [] });
+      }
       if (url.pathname === "/api/code-prefixes") {
         runtime.reads++;
         if (runtime.pending) { runtime.pending.arrived(); await runtime.pending.wait; }
@@ -100,6 +105,44 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch({ executablePath, headless: true });
   try {
+    await run("work browse recovery belongs to the confirmed account across tabs and deep links", async () => {
+      runtime = { libraryAdmin: false, owner: "account:A", queries: [] };
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      const open = async suffix => {
+        await page.goto(base + "/fanhao" + suffix);
+        await page.waitForFunction(() => !document.documentElement.classList.contains("app-module-loading"));
+        return new URL(page.url()).searchParams.get("q");
+      };
+      try {
+        assert.equal(await open("?q=alpha"), "alpha");
+        assert.equal(await open(""), "alpha");
+        assert.deepEqual(runtime.queries, [["account:A", "alpha"], ["account:A", "alpha"]]);
+        // Session expiry need not publish an accountRevision in localStorage.
+        runtime.owner = "guest";
+        assert.equal(await open(""), null);
+        runtime.owner = "account:B";
+        assert.equal(await open(""), null);
+        assert.equal(await open("?q=bravo"), "bravo");
+        assert.equal(await open(""), "bravo");
+        const other = await context.newPage();
+        await other.goto(base + "/fanhao");
+        runtime.owner = "account:A";
+        const reload = page.waitForEvent("domcontentloaded");
+        await other.evaluate(async () => {
+          const session = await import("/platform/accounts/session-context.js");
+          session.publishWebAccountChange("account:A");
+        });
+        await reload;
+        await page.waitForFunction(() => !document.documentElement.classList.contains("app-module-loading"));
+        assert.equal(new URL(page.url()).searchParams.get("q"), "alpha");
+        assert(!runtime.queries.some(([owner, q]) => owner !== (q === "alpha" ? "account:A" : "account:B")));
+        assert.equal(await open("?q=explicit"), "explicit");
+        runtime.libraryAdmin = undefined;
+        assert.equal(await open(""), null, "without a confirmed identity no stored search may be replayed");
+      } finally { await context.close(); }
+    });
     await run("work metadata links to a prefix without a standalone sidebar entry", async () => {
       runtime = { reads: 0, details: [], code: "[A].300mium-123" };
       const page = await browser.newPage();
@@ -171,7 +214,7 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
         await reSorted;
         await refreshButton.waitFor();
         await page.waitForFunction(() => {
-          const saved = JSON.parse(localStorage.getItem("fanhao.lastWorkBrowse") || "null");
+          const saved = JSON.parse(localStorage.getItem("fanhao.lastWorkBrowse:guest") || "null");
           return saved?.sort === "releaseAsc" && saved.filterMode === "localOnly";
         });
         const expectedQuery = runtime.detailQueries.at(-1);
