@@ -4,6 +4,10 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { createCodePrefixService } from "../src/modules/fanhao/server/catalog/code-prefix-service.js";
+import { routeCatalogApi } from "../src/modules/fanhao/server/catalog/routes.js";
+import { createWorkClassificationService } from "../src/modules/fanhao/server/works/work-classification-service.js";
+import { createWorkFilterService } from "../src/modules/fanhao/server/works/work-filter-service.js";
 import { sendJson } from "../src/platform/server/responses.js";
 import { createStaticFileServer } from "../src/platform/server/static-files.js";
 
@@ -27,6 +31,18 @@ const nearPrefix = fixtureWork("SONEA-001", "测试人物乙");
 const unresolved = fixtureWork("SNOS-999", "测试人物乙", { unresolved: true });
 const ltxItems = [sone, secondSone, snos, nearPrefix];
 const clmItems = [sone, secondSone, snos, unresolved];
+
+// The series is known to both source catalogs but has no entry in the main library.
+const filters = createWorkFilterService();
+const codePrefixService = createCodePrefixService({
+  getLibrary: () => ({ worksById: new Map() }), getStamp: () => "fixture",
+  getCoreDb: () => ({ prepare: () => ({ all: () => [] }) }),
+  fastMissingCodeSearch: () => [], dedupeWorksForDisplay: (works) => works,
+  workClassificationService: createWorkClassificationService({}),
+  filterWorkList: filters.filter, workFacets: filters.facets, sortWorkList: (works) => works,
+  clampInteger: (value, fallback) => Number(value ?? fallback),
+  pagedWorksPayload: (works, url, extra) => ({ ...extra, works, total: works.length })
+});
 
 const staticFiles = createStaticFileServer({
   publicDir: fileURLToPath(new URL("../public/", import.meta.url)),
@@ -55,9 +71,14 @@ async function handleRequest(request, response) {
     response.writeHead(200, { "Content-Type": "image/svg+xml" });
     return response.end('<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2"/>');
   }
-  if (url.pathname === "/fanhao/codes") {
-    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    return response.end("<title>Fixture full prefix page</title>");
+  if (url.pathname.startsWith("/api/")) {
+    response.setHeader("X-FanHao-Account-Owner", "guest");
+    response.setHeader("X-FanHao-Library-Admin", "1");
+    if (url.pathname === "/api/library") return sendJson(response, 200, { people: [], works: [], totals: {}, user: {}, access: { mode: "local" } });
+    if (await routeCatalogApi(request, response, url, {
+      codePrefixService, sendJson, notFound: (res) => sendJson(res, 404, { error: "Unknown series" })
+    })) return;
+    return sendJson(response, 200, {});
   }
   return staticFiles.serveStatic(request, response, url.pathname);
 }
@@ -127,6 +148,10 @@ try {
   await soneLink.click();
   await page.waitForURL(`${origin}/fanhao/codes?prefix=SONE`);
   assert.equal(new URL(page.url()).search, "?prefix=SONE");
+  await page.getByRole("button", { name: "更新远端资料", exact: true }).waitFor();
+  assert.match(await page.locator("#personProfile").textContent(), /本地作品 0 部 · 未下载 0 部/);
+  assert.equal((await fetch(`${origin}/api/code-prefixes/SONE`)).status, 404, "legacy callers keep the missing-prefix response");
+  assert.equal((await fetch(`${origin}/api/code-prefixes/123?allowEmpty=1`)).status, 404, "invalid prefixes never get an empty series");
   assert.equal(requests.some(({ method }) => method === "POST"), false);
   assert.deepEqual(errors, []);
   console.log("Shared LTX and CLM sidebar series cards, actor selection, search, covers and full-prefix navigation passed");

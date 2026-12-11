@@ -559,6 +559,7 @@ export function createCodePrefixPage(deps) {
 
   function detailPath(prefix, offset, family) {
     const params = new URLSearchParams({
+      allowEmpty: "1",
       limit: String(detailPageSize()),
       offset: String(offset || 0),
       sort: state.sortMode || "releaseDesc",

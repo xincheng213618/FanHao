@@ -135,7 +135,7 @@ export function createCodePrefixService({
     const prefix = normalizeRequestedCodePrefix(rawPrefix);
     if (!prefix) return null;
     const family = url.searchParams.get("family") === "1";
-    const source = detailSource(prefix, family);
+    const source = detailSource(prefix, family, url.searchParams.get("allowEmpty") === "1");
     if (!source) return null;
 
     const filter = String(url.searchParams.get("filter") || "all").trim() || "all";
@@ -179,7 +179,7 @@ export function createCodePrefixService({
     };
   }
 
-  function detailSource(prefix, family) {
+  function detailSource(prefix, family, allowEmpty) {
     const catalog = ensureCatalog();
     const stamp = detailStamp(catalog.stamp);
     if (detailSourceStamp !== stamp) {
@@ -201,7 +201,8 @@ export function createCodePrefixService({
     const remote = remotePrefixMetadata ? remotePrefixMetadata.readPrefix(prefix, { family }) : [];
     const supplemental = remoteMissingWorks(remote, knownWorks, prefix, family);
     const works = supplemental.length ? knownWorks.concat(supplemental) : knownWorks;
-    if (!works.length) return null;
+    // LTX and CLM can link to a valid series before its first metadata refresh.
+    if (!works.length && !allowEmpty) return null;
 
     const missingCount = works.filter(({ missingLocal }) => missingLocal).length;
     const localCount = localWorks.length;
@@ -214,7 +215,7 @@ export function createCodePrefixService({
       missingCount,
       knownCount: works.length
     };
-    const source = { codePrefix, works, cacheable: catalog.cacheable && remote !== null };
+    const source = { codePrefix, works, cacheable: works.length > 0 && catalog.cacheable && remote !== null };
     if (source.cacheable !== false && workSearchReadCacheable()) {
       detailBudget.write(detailSourceCache, cacheKey, source, works.length, DETAIL_SOURCE_CACHE_LIMIT);
     }
