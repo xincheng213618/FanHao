@@ -3,10 +3,11 @@ import { createReadStream, existsSync, statSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { chromium } from "playwright-core";
-import { workCodeKey } from "../lib/code-parser.js";
+import { createLtxCatalogService } from "../src/modules/fanhao/server/catalog/ltx-catalog-service.js";
 import { createCatalogRuntime } from "../src/modules/fanhao/server/catalog/runtime.js";
 import { readJsonBody } from "../src/platform/server/request-io.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
@@ -1737,6 +1738,7 @@ try {
     await independentReloadPage.close();
   }
 
+  temporary = createVerifiedTempDir("fanhao-ltx-sync-");
   const localRemovalPage = await context.newPage();
   localRemovalPage.setDefaultTimeout(5000);
   const releaseOldCatalog = Promise.withResolvers();
@@ -1747,9 +1749,32 @@ try {
     const catalogItems = [item(58, library.size, { local: libraryOnly }), item(59, download.size, {
       local: { library: 1, downloads: 1, marked: 2, ltxLocal: 2, copies: [library, download] }
     }), item(60, library.size, { local: libraryOnly })];
-    for (const number of [61, 62]) {
-      const code = `FIX-000${number}`;
-      catalogItems.push(item(number, library.size, { code, key: workCodeKey(code), local: libraryOnly }));
+    // Use the actual catalog projection so the browser cannot rely on a key absent from the API.
+    const aliasSnapshot = path.join(temporary.tempDir, "alias-catalog.json");
+    const aliases = ["FIX-00061", "FIX-00062"].map((code) => ({ code, actors: [actor], links: ["magnet:?xt=fixture"], score: 8 }));
+    await fs.writeFile(aliasSnapshot, JSON.stringify({ schema_version: 1, items: aliases }));
+    const db = new DatabaseSync(":memory:");
+    const aliasCatalog = createLtxCatalogService({ snapshotPath: aliasSnapshot, getDb: () => db, incomingRoots: [], coverUrl: () => "" });
+    try {
+      db.exec(`
+        CREATE TABLE works (id INTEGER PRIMARY KEY, code_search TEXT);
+        INSERT INTO works VALUES (61, 'fix061'), (62, 'fix062');
+        CREATE TABLE local_works (id INTEGER PRIMARY KEY, local_path TEXT);
+        CREATE TABLE local_files (file_path TEXT, file_id TEXT, size INTEGER, modified_at TEXT,
+          work_id INTEGER, local_work_id INTEGER, file_type TEXT, ext TEXT);
+      `);
+      const insert = db.prepare("INSERT INTO local_files VALUES (?, ?, 1, '', ?, ?, 'video', '.mp4')");
+      for (const number of [61, 62]) {
+        const file = path.join(temporary.tempDir, `FIX-0${number} [LTX 本地].mp4`);
+        await fs.writeFile(file, "x");
+        insert.run(file, String(number), number, number);
+      }
+      const projected = await aliasCatalog.read();
+      assert.deepEqual(projected.items.map(({ key, local }) => [key, local.ltxLocal]), [["fix061", 1], ["fix062", 1]]);
+      catalogItems.push(...projected.items);
+    } finally {
+      await aliasCatalog.stop();
+      db.close();
     }
     let removed = false, localReads = 0;
     await localRemovalPage.route((url) => url.origin === origin && url.pathname === "/api/fanhao/ltx", async (route) => {
@@ -2226,7 +2251,6 @@ try {
     await growthRecoveryPage.close();
   }
 
-  temporary = createVerifiedTempDir("fanhao-ltx-sync-");
   const snapshotPath = path.join(temporary.tempDir, "ltx-catalog.json");
   const original = JSON.stringify({ schema_version: 1, items: [] });
   const publicLink = "magnet:?xt=fixture";

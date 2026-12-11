@@ -589,6 +589,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
         const libraryWorkId = libraryWorkIds.get(key);
         return {
           ...item,
+          key,
           ...(libraryWorkId ? { libraryWorkId } : {}),
           title: metadata?.title || (snapshot.clm ? remoteWork?.title : item.title) || item.title || remoteWork?.title || "",
           date: metadata?.date || item.date || remoteWork?.date || "",
