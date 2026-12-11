@@ -4,11 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { ensureLocalPathIndexes, localPathLookup } from "../src/modules/fanhao/server/library/core-db-service.js";
 import { createWorkLocalMutationService } from "../src/modules/fanhao/server/works/work-local-mutation-service.js";
 import { ensureRealPathWithinRoots } from "../src/platform/server/library-path-safety.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
-function mutations(db, root) {
+function mutations(db, root, overrides = {}) {
   return createWorkLocalMutationService({
     getCoreDb: () => db, hasCoreDb: () => true, libraryOpenRoots: () => [root],
     ensureLibraryDirectoryPath: value => ensureRealPathWithinRoots(value, [root]),
@@ -16,7 +17,9 @@ function mutations(db, root) {
     relativeFromRoot: value => path.relative(root, value),
     resolveLibraryWorkByPublicId: id => ({ id }), publicWork: work => work,
     invalidateWorkCodeIndex() {}, resetWorkSearch() {}, invalidateTableStamp() {},
-    reconcileDeletedLocalWorks() {}, uniqueTextArray: values => [...new Set(values)]
+    resolveLibraryPersonByPublicId: () => ({ id: "fixture" }), getWorkById: id => ({ id }),
+    reconcileDeletedLocalWorks() {}, uniqueTextArray: values => [...new Set(values)],
+    ...overrides
   });
 }
 
@@ -114,7 +117,66 @@ try {
   assert(!fs.existsSync(committed));
   assert.equal(read(single), "new file");
   assert.deepEqual(pending(), []);
-  console.log("work-local-delete: transaction rollback, shared ownership, interruption, replacement and committed cleanup passed");
+
+  // Migrate existing rows after exercising the same service without optional indexes.
+  ensureLocalPathIndexes(db);
+  ensureLocalPathIndexes(db);
+  const irregular = db.prepare(`SELECT (${localPathLookup("local_path").irregular}) AS value FROM (SELECT ? AS local_path)`);
+  assert.equal(irregular.get("//server/资料/Shared").value, 0);
+  assert.equal(irregular.get("//server/资料/other/../Shared").value, 1);
+  const protectedFiles = [];
+  const selected = [];
+  function sharedDirectory(id, name, otherPath) {
+    const parent = path.join(root, name);
+    const child = path.join(parent, "child");
+    fs.mkdirSync(child, { recursive: true });
+    const keep = path.join(child, "keep.txt");
+    const remove = path.join(parent, "selected.txt");
+    fs.writeFileSync(keep, "preserve");
+    fs.writeFileSync(remove, "selected");
+    db.prepare("INSERT INTO works(id) VALUES (?),(?)").run(id, id + 1);
+    local.run(id, id, parent);
+    add.run(id, id, remove);
+    otherPath({ parent, child, keep, owner: id + 1 });
+    selected.push(String(id));
+    protectedFiles.push({ keep, remove });
+  }
+  sharedDirectory(5, "shared-alias", ({ parent, owner }) => local.run(owner, owner, parent + path.sep + "."));
+  sharedDirectory(7, "nested", ({ child, owner }) => local.run(owner, owner, child));
+  sharedDirectory(9, "Ä-目录", ({ parent, owner }) => local.run(owner, owner, parent.replace("Ä", "ä")));
+  sharedDirectory(11, "files-only", ({ keep, owner }) => {
+    const alias = root + "/other/../files-only//child/./keep.txt";
+    add.run(owner, null, alias);
+    add.run(11, 11, keep);
+  });
+  const batch = service.deletePersonLocalFiles("fixture", { workIds: selected });
+  assert.deepEqual(batch.failed, []);
+  assert.equal(batch.deletedCount, selected.length);
+
+  // The first transaction has already indexed both targets when a second
+  // connection registers a new owner for the later directory.
+  sharedDirectory(13, "first-in-batch", ({ parent, owner }) => local.run(owner, owner, parent));
+  sharedDirectory(15, "late-claim", () => {});
+  const concurrent = new DatabaseSync(path.join(root, "fixture.sqlite"));
+  try {
+    const changing = mutations(db, root, {
+      resolveLibraryWorkByPublicId(id) {
+        if (id === "15") concurrent.prepare("INSERT INTO local_works VALUES (16, 16, ?)").run(path.join(root, "late-claim"));
+        return { id };
+      }
+    });
+    const result = changing.deletePersonLocalFiles("fixture", { workIds: ["13", "15"] });
+    assert.deepEqual(result.failed, []);
+    assert.equal(result.deletedCount, 2);
+  } finally {
+    concurrent.close();
+  }
+  for (const { keep, remove } of protectedFiles) {
+    assert.equal(read(keep), "preserve");
+    assert(!fs.existsSync(remove));
+  }
+  assert.deepEqual(pending(), []);
+  console.log("work-local-delete: rollback, shared and nested ownership, alias paths, interruption and committed cleanup passed");
 } finally {
   db.close();
   fixture.cleanup();

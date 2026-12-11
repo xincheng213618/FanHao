@@ -1,7 +1,85 @@
 import fs from "node:fs";
-import { createWorkDeleteJournal } from "./work-delete-journal.js";
 import path from "node:path";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
+import { localPathLookup } from "../library/core-db-service.js";
+import { createWorkDeleteJournal } from "./work-delete-journal.js";
+
+function deletePathKey(value) {
+  return path.resolve(value.trim().replaceAll("/", path.sep)).toLowerCase();
+}
+
+// SQLite lower() only folds ASCII. Widen the indexed range before a non-ASCII
+// letter with case variants and compare the complete path in JavaScript.
+function ownershipRange(key) {
+  const normalized = key.replaceAll("\\", "/");
+  let length = 0;
+  for (const letter of normalized) {
+    if (letter > "\x7f" && letter.toUpperCase() !== letter.toLowerCase()) {
+      const prefix = normalized.slice(0, length);
+      return [prefix, prefix + "\u{10ffff}"];
+    }
+    length += letter.length;
+  }
+  // '0' immediately follows '/' in SQLite's binary ordering.
+  return [normalized, normalized + "0"];
+}
+
+function readDeleteOwnership(db, workIds) {
+  const byWork = new Map();
+  const subtrees = new Map();
+  const exact = new Map();
+  const removed = new Set();
+  const rows = db.prepare(`SELECT id, work_id, local_path FROM local_works
+    WHERE work_id IN (SELECT value FROM json_each(?)) AND local_path <> '' ORDER BY id`).all(JSON.stringify(workIds));
+  for (const row of rows) {
+    if (!byWork.has(row.work_id)) byWork.set(row.work_id, []);
+    byWork.get(row.work_id).push(row);
+    subtrees.set(deletePathKey(row.local_path), []);
+  }
+
+  function record(row, value) {
+    const key = deletePathKey(value);
+    for (let end = key.length; end > 0; end = key.lastIndexOf(path.sep, end - 1)) {
+      const owners = subtrees.get(key.slice(0, end));
+      if (!owners) continue;
+      owners.push(row);
+      if (!exact.has(key)) exact.set(key, new Set());
+      exact.get(key).add(row);
+    }
+  }
+  let loaded = false;
+  function loadClaims() {
+    if (loaded) return;
+    const ranges = new Map([...subtrees.keys()].map(ownershipRange));
+    for (const [select, column] of [
+      ["SELECT id, work_id, local_path FROM local_works", "local_path"],
+      ["SELECT local_work_id AS id, work_id, file_path FROM local_files", "file_path"]
+    ]) {
+      const { key, irregular } = localPathLookup(column);
+      const scoped = db.prepare(`${select} WHERE ${key} >= ? AND ${key} < ? AND NOT (${irregular})`);
+      for (const [start, end] of ranges) {
+        for (const row of scoped.iterate(start, end)) record(row, row[column]);
+      }
+      for (const row of db.prepare(`${select} WHERE ${irregular}`).iterate()) {
+        if (row[column]) record(row, row[column]);
+      }
+    }
+    loaded = true;
+  }
+
+  return {
+    rowsFor: workId => (byWork.get(workId) || []).filter(row => !removed.has(row.id)),
+    at(file) {
+      loadClaims();
+      return [...(exact.get(deletePathKey(file)) || [])].filter(row => !removed.has(row.id));
+    },
+    shared(folder, workId) {
+      loadClaims();
+      return subtrees.get(deletePathKey(folder)).some(row => row.work_id !== workId && !removed.has(row.id));
+    },
+    forget: rows => rows.forEach(row => removed.add(row.id))
+  };
+}
 
 export function assertWorkTagCorrectionIdle(db, workId) {
   const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_intake_jobs'").get();
@@ -240,21 +318,16 @@ export function createWorkLocalMutationService({
     for (const workId of new Set(rows.map(row => row.work_id))) updateWork.run(now, workId);
   }
 
-  function planLocalDelete(db, coreWorkId, stage, rowsToClear, deletedPaths, missingPaths) {
-    const rows = db.prepare(`SELECT id, work_id, local_path FROM local_works
-      WHERE work_id = ? AND local_path IS NOT NULL AND local_path <> '' ORDER BY id`).all(coreWorkId);
+  function planLocalDelete(db, coreWorkId, ownership, stage, rowsToClear, deletedPaths, missingPaths) {
+    const rows = ownership.rowsFor(coreWorkId);
     if (!rows.length) throw Object.assign(new Error("这个作品没有本地文件夹"), { statusCode: 404 });
     assertLocalPathsNotReserved(db, rows);
-    const atPath = db.prepare(`SELECT id, work_id, local_path FROM local_works
-      WHERE lower(replace(local_path, char(92), '/')) IN (lower(?), lower(?) || '/')`);
-    const hasOtherOwner = db.prepare(`SELECT 1 FROM local_files WHERE work_id <> ?
-      AND lower(replace(file_path, char(92), '/')) = lower(replace(?, char(92), '/')) LIMIT 1`);
     const workFiles = db.prepare(`SELECT file_path FROM local_files
       WHERE local_work_id=? AND file_path IS NOT NULL AND file_path<>'' ORDER BY id`);
     const roots = libraryOpenRoots();
     const statOf = file => fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
     const stageFile = file => {
-      if (hasOtherOwner.get(coreWorkId, file)) return;
+      if (ownership.at(file).some(row => row.work_id !== coreWorkId)) return;
       const stat = statOf(file);
       if (!stat) return missingPaths.push(relativeFromRoot(file));
       if (!stat.isFile()) throw Object.assign(new Error("作品文件记录不是普通文件"), { statusCode: 400 });
@@ -263,19 +336,18 @@ export function createWorkLocalMutationService({
     };
 
     rowsToClear.push(...rows);
-    for (const row of rows) {
-      const target = ensureLibraryDirectoryPath(row.local_path, "作品文件夹");
+    const stagedFolders = [];
+    const targets = rows.map(row => ({ row, target: ensureLibraryDirectoryPath(row.local_path, "作品文件夹") }));
+    for (const { row, target } of targets.sort((a, b) => a.target.length - b.target.length)) {
+      if (stagedFolders.some(folder => pathWithinRoot(target, folder))) continue;
       if (roots.some(root => path.relative(root, target) === "" || pathWithinRoot(root, target))) {
         throw Object.assign(new Error("拒绝删除资料库根目录"), { statusCode: 400 });
       }
       const stat = statOf(target);
-      const normalized = target.replaceAll("\\", "/");
-      const owners = atPath.all(normalized, normalized);
-      const shared = owners.some(owner => owner.work_id !== coreWorkId);
       if (!stat) {
         missingPaths.push(relativeFromRoot(target));
-        rowsToClear.push(...owners);
-      } else if (stat.isDirectory() && shared) {
+        rowsToClear.push(...ownership.at(target).filter(owner => owner.local_path));
+      } else if (stat.isDirectory() && ownership.shared(target, coreWorkId)) {
         for (const { file_path } of workFiles.all(row.id)) {
           const file = ensureLibraryDirectoryPath(file_path, "作品文件");
           if (!pathWithinRoot(file, target)) {
@@ -285,12 +357,14 @@ export function createWorkLocalMutationService({
         }
       } else if (stat.isDirectory()) {
         stage(target, stat);
+        stagedFolders.push(target);
         deletedPaths.push(relativeFromRoot(target));
-      } else if (!shared) stageFile(target);
+      } else stageFile(target);
     }
     if (rowsToClear.length > rows.length) assertLocalPathsNotReserved(db, rowsToClear.slice(rows.length));
   }
-  function deleteWorkLocalFiles(workId, options = {}) {
+
+  function deleteWorkLocalFiles(workId, options = {}, batch) {
     const work = resolveLibraryWorkByPublicId(workId);
     if (!work || work.missingLocal) {
       const error = new Error("作品本地文件不存在");
@@ -314,9 +388,19 @@ export function createWorkLocalMutationService({
     const deletedPaths = [];
     const missingPaths = [];
     const localWorkRowsToClear = [];
-    const emptyRemovedPaths = deleteJournal.execute(db, coreWorkId,
-      stage => planLocalDelete(db, coreWorkId, stage, localWorkRowsToClear, deletedPaths, missingPaths),
-      () => clearLocalDbRows(db, localWorkRowsToClear));
+    let ownership;
+    const emptyRemovedPaths = deleteJournal.execute(db, coreWorkId, stage => {
+      if (batch) {
+        const version = db.prepare("PRAGMA main.data_version").get().data_version;
+        if (batch.version !== version) {
+          batch.ownership = readDeleteOwnership(db, batch.ids);
+          batch.version = version;
+        }
+      }
+      ownership = batch?.ownership ?? readDeleteOwnership(db, [coreWorkId]);
+      planLocalDelete(db, coreWorkId, ownership, stage, localWorkRowsToClear, deletedPaths, missingPaths);
+    }, () => clearLocalDbRows(db, localWorkRowsToClear));
+    ownership.forget(localWorkRowsToClear);
     invalidateWorkCodeIndex();
     resetWorkSearch();
     invalidateTableStamp("local_works", "local_files", "work_info");
@@ -390,11 +474,12 @@ export function createWorkLocalMutationService({
     const failed = [];
     const emptyRemovedPaths = [];
     const clearedWorkIds = new Set();
+    const batch = { ids: workIds.map(id => Number(getWorkById(id).id)) };
     for (const workId of workIds) {
       if (clearedWorkIds.has(String(workId))) continue;
       const work = getWorkById(workId);
       try {
-        const result = deleteWorkLocalFiles(workId, { refresh: false });
+        const result = deleteWorkLocalFiles(workId, { refresh: false }, batch);
         for (const clearedWorkId of result.clearedWorkIds || []) clearedWorkIds.add(String(clearedWorkId));
         deleted.push({
           workId: String(workId),

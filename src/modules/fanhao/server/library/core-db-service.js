@@ -15,6 +15,28 @@ function ensureColumn(db, table, column, definition) {
   }
 }
 
+// Keep the partial-index predicate identical at schema creation and lookup.
+// Ordinary UNC paths start with two slashes. Only repeated separators after
+// that prefix, dot segments and non-absolute paths require a separate pass.
+export function localPathLookup(column) {
+  const key = `lower(replace(${column}, char(92), '/'))`;
+  const absolute = process.platform === "win32" ? `(${key} GLOB '[a-z]:/*' OR ${key} GLOB '//*')` : `${key} GLOB '/*'`;
+  const irregular = `NOT ${absolute} OR instr(substr(${key}, 2), '//') OR instr(${key}, '/./')
+    OR instr(${key}, '/../') OR substr(${key}, -3) = '/..' OR ${column} <> rtrim(${column})`;
+  return { key, irregular };
+}
+
+export function ensureLocalPathIndexes(db) {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_local_works_normalized_path ON local_works(lower(replace(local_path, char(92), '/')));
+    CREATE INDEX IF NOT EXISTS idx_local_files_normalized_path ON local_files(lower(replace(file_path, char(92), '/')));
+    CREATE INDEX IF NOT EXISTS idx_local_works_path_aliases ON local_works(work_id)
+      WHERE ${localPathLookup("local_path").irregular};
+    CREATE INDEX IF NOT EXISTS idx_local_files_path_aliases ON local_files(work_id)
+      WHERE ${localPathLookup("file_path").irregular};
+  `);
+}
+
 function ensureCoreTables(db) {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_works_updated_at ON works(updated_at);
@@ -50,11 +72,9 @@ function ensureCoreTables(db) {
     CREATE INDEX IF NOT EXISTS idx_local_files_work ON local_files(work_id, file_type, sort_order);
     CREATE INDEX IF NOT EXISTS idx_local_files_local_work ON local_files(local_work_id);
     CREATE INDEX IF NOT EXISTS idx_local_files_path ON local_files(file_path);
-    -- Match media intake's path-ownership and subtitle descriptor lookups.
-    CREATE INDEX IF NOT EXISTS idx_local_works_normalized_path ON local_works(lower(replace(local_path, char(92), '/')));
-    CREATE INDEX IF NOT EXISTS idx_local_files_normalized_path ON local_files(lower(replace(file_path, char(92), '/')));
     CREATE INDEX IF NOT EXISTS idx_local_files_video_name_size ON local_files(name COLLATE NOCASE, size) WHERE file_type = 'video';
   `);
+  ensureLocalPathIndexes(db);
 }
 
 function ensureCoreSchema(db) {
