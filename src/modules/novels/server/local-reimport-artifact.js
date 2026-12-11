@@ -17,13 +17,17 @@ export function samePath(left, right) {
   return normalize(left) === normalize(right);
 }
 
+export function isSourceDescendant(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
 export function assertSourceSnapshot(descriptor) {
   try {
     const filePath = fs.realpathSync(descriptor.sourcePath);
     const root = fs.realpathSync(descriptor.sourceRoot);
-    const relative = path.relative(root, filePath);
     if (!samePath(filePath, descriptor.sourcePath) || !samePath(root, descriptor.sourceRoot)
-      || !relative || relative.startsWith("..") || path.isAbsolute(relative) || path.extname(filePath).toLowerCase() !== ".txt"
+      || !isSourceDescendant(root, filePath) || path.extname(filePath).toLowerCase() !== ".txt"
       || JSON.stringify(sourceIdentity(filePath)) !== JSON.stringify(descriptor.sourceIdentity)) throw conflict("原始 TXT 文件或来源目录已变化，请重新打开后再导入");
   } catch (error) { if (error.statusCode === 409) throw error; throw conflict("原始 TXT 文件或来源目录已变化，请重新打开后再导入"); }
 }

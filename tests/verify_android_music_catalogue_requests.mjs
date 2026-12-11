@@ -25,7 +25,7 @@ function fixture() {
     mode: "library", query: "kept-query", offset: 48, playing: true
   };
   state.smartPlaylist = state.smartPlaylists[0]; state.playlist = state.playlists[0];
-  const requests = [], refreshes = [], selections = { smart: 0, playlists: 0 };
+  const requests = [], refreshes = [], refreshOptions = [], selections = { smart: 0, playlists: 0 };
   const module = createMusicCatalogueRequests({
     state, getActiveUrl: () => activeUrl, isActive: () => active,
     fetchJson(url, endpoint, options) {
@@ -36,7 +36,7 @@ function fixture() {
     },
     selectedSmartPlaylist() { selections.smart += 1; return state.smartPlaylists.find((row) => row.id === state.smartId) || null; },
     selectedPlaylist() { selections.playlists += 1; return state.playlists.find((row) => row.id === state.playlistId) || null; },
-    refreshMusicCatalogueUi(kind) { refreshes.push(kind); }
+    refreshMusicCatalogueUi(kind, options) { refreshes.push(kind); refreshOptions.push(options); }
   });
   function assertPrimary() {
     assert.strictEqual(state.data, primary, "catalogue requests must preserve primary track data");
@@ -52,7 +52,8 @@ function fixture() {
     assert.strictEqual(state.smartPlaylist, before.smartSelected); assert.strictEqual(state.playlist, before.playlistSelected);
     assert.strictEqual(state.summary, before.summary); assertPrimary();
   }
-  return { state, requests, refreshes, selections, load, capture, assertPrimary, assertUnchanged,
+  return { state, requests, refreshes, refreshOptions, selections, load, capture, assertPrimary, assertUnchanged,
+    publishPlaylistReceipts: module.publishPlaylistReceipts,
     setActive: (value) => { active = value; }, setUrl: (value) => { activeUrl = value; } };
 }
 
@@ -197,6 +198,50 @@ cases.push({ name: "independent-kinds:fresh-error-keeps-other-owner", async run(
   assert.deepEqual(f.state.smartPlaylists, []); assert.equal(f.state.smartPlaylist, null);
   const body = payload(kinds[1], "playlist-still-current"); f.requests[1].resolve(body); await playlist;
   assertApplied(f, kinds[1], body); assert.deepEqual(f.refreshes, ["smart", "playlists"]);
+} });
+
+cases.push({ name: "playlists:overlapping-receipt-retains-full-list-and-recovered-songlists", async run() {
+  const f = fixture();
+  const pending = f.load(kinds[1]);
+  const recovered = { id: "recovered", name: "Recovered", updatedAt: "2026-11-30T00:00:00Z" };
+  const receiptVersion = { id: "playlist-selected", name: "Receipt name", updatedAt: "2026-11-29T00:00:00Z" };
+  const newerListVersion = { id: "playlist-selected", name: "Later rename", updatedAt: "2026-12-01T00:00:00Z" };
+  const otherPlaylist = { id: "other", name: "Other", updatedAt: "2026-11-28T00:00:00Z" };
+  assert.deepEqual(f.publishPlaylistReceipts([recovered, receiptVersion]), [recovered, receiptVersion]);
+  assert.deepEqual(f.state.playlists, [recovered, receiptVersion]);
+  f.requests[0].resolve({ playlists: [newerListVersion, otherPlaylist] });
+  await pending;
+  assert.deepEqual(f.state.playlists, [newerListVersion, recovered, otherPlaylist]);
+  assert.strictEqual(f.state.playlist, newerListVersion);
+  assert.deepEqual(f.refreshOptions, [{ keepShell: true }, { keepShell: true }]);
+  f.assertPrimary();
+} });
+
+cases.push({ name: "playlists:overlapping-catalogue-failure-preserves-recovered-data", async run() {
+  const f = fixture();
+  const pending = f.load(kinds[1]);
+  const recovered = { id: "recovered" };
+  f.publishPlaylistReceipts([recovered]);
+  const accepted = f.capture();
+  f.requests[0].reject(new Error("catalogue unavailable"));
+  await pending;
+  f.assertUnchanged(accepted);
+  assert.deepEqual(f.refreshes, ["playlists"]);
+} });
+
+cases.push({ name: "playlists:post-receipt-catalogue-remains-authoritative", async run() {
+  const f = fixture();
+  const old = f.load(kinds[1]);
+  f.publishPlaylistReceipts([{ id: "recovered-and-deleted" }]);
+  const current = f.load(kinds[1]);
+  const authoritative = payload(kinds[1], "after-recovery");
+  f.requests[1].resolve(authoritative);
+  await current;
+  const accepted = f.capture();
+  f.requests[0].resolve({ playlists: [{ id: "recovered-and-deleted" }] });
+  await old;
+  assertApplied(f, kinds[1], authoritative);
+  f.assertUnchanged(accepted);
 } });
 
 export async function runAndroidMusicCatalogueRequestsFixture({ caseName = "" } = {}) {

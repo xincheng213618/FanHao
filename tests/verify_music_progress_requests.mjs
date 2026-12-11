@@ -145,6 +145,76 @@ export async function runMusicProgressFixture({ legacy = false, sourceOverrides 
       } finally { await page.close(); }
     });
 
+    for (const seconds of [92, 0]) await run(`rapid switch back to a song retains a pending position of ${seconds}s`, async test => {
+      test.store.saveProgress("A", { positionMs: 56000, durationMs: 180000 });
+      const pending = hold(test, entry => entry.method === "POST" && entry.trackId === "A" && entry.body.positionMs === seconds * 1000);
+      const page = await newPage(test);
+      try {
+        await open(page, "A");
+        await position(page, seconds);
+        await open(page, "B");
+        await requested(pending);
+        assert.equal(saved(test, "A").positionMs, 56000, "the departure write is still pending");
+        await open(page, "A");
+        assert.equal((await audioState(page)).currentTime, seconds, "returning to A must restore its latest sampled position");
+        pending.release();
+        await completed(pending);
+        await stable(test);
+        assert.equal(saved(test, "A").positionMs, seconds * 1000);
+      } finally { pending.release(); await page.close(); }
+    });
+
+    for (const outcome of ["accepted", "superseded", "expired"]) await run(`rapid switch back while the ${outcome} receipt arrives during the detail read`, async test => {
+      test.store.saveProgress("A", { positionMs: 56000, durationMs: 180000 });
+      const pending = hold(test, entry => entry.method === "POST" && entry.trackId === "A" && entry.body.positionMs === 92000);
+      const read = Promise.withResolvers(), releaseDetail = Promise.withResolvers();
+      const page = await newPage(test);
+      let reopen;
+      try {
+        await page.evaluate(() => {
+          const fetcher = window.fetch;
+          window.fetch = async (url, options) => {
+            const response = await fetcher(url, options);
+            const path = new URL(String(url), location.href).pathname;
+            if (path !== "/api/music/tracks/A/progress" || JSON.parse(options.body).positionMs !== 92000) return response;
+            const parse = response.json.bind(response);
+            response.json = async () => { const body = await parse(); window.__heldProgressReceipt = body; return body; };
+            return response;
+          };
+        });
+        await open(page, "A");
+        await position(page, 92);
+        await open(page, "B");
+        await requested(pending);
+        if (outcome === "superseded") {
+          const newOwner = test.store.claimProgressSession("A");
+          const received = test.store.saveProgressOutcome("A", { ...newOwner, progressSequence: 1, positionMs: 61000, durationMs: 180000 });
+          assert.equal(received.progressApplied, true);
+        } else if (outcome === "expired") {
+          advanceClock(test, pending.entry.body.progressSessionStartedAt + 24 * 60 * 60 * 1000 + 1);
+        }
+        const serverSeconds = outcome === "superseded" ? 61 : 56;
+        await page.route(url => url.pathname === "/api/music/tracks/A", async route => {
+          try {
+            const response = await route.fetch();
+            const json = await response.json();
+            read.resolve(json.track.positionMs);
+            await releaseDetail.promise;
+            await route.fulfill({ response, json });
+          } catch (error) { read.reject(error); }
+        });
+        reopen = open(page, "A");
+        assert.equal(await read.promise, serverSeconds * 1000);
+        pending.release();
+        await page.waitForFunction(() => Boolean(window.__heldProgressReceipt));
+        if (outcome === "expired") assert.equal(pending.entry.result.code, "MUSIC_PROGRESS_SESSION_EXPIRED");
+        else assert.equal(pending.entry.result.progressApplied, outcome === "accepted");
+        releaseDetail.resolve();
+        await reopen;
+        assert.equal((await audioState(page)).currentTime, outcome === "accepted" ? 92 : serverSeconds);
+      } finally { pending.release(); releaseDetail.resolve(); await page.close(); await reopen?.catch(() => {}); }
+    });
+
     for (const first of ["play", "metadata"]) await run(`switching unready songs preserves both positions and counts playback once with ${first} first`, async test => {
       test.store.saveProgress("A", { positionMs: 56000, durationMs: 180000 });
       test.store.saveProgress("B", { positionMs: 21000, durationMs: 180000 });

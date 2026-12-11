@@ -115,9 +115,9 @@ async function sampleFile(filePath, size) {
   }
 }
 
-function sameVersion(stat, before) {
+function sameVersion(stat, before, relocated = false) {
   return stat?.ino && stat.ino === before.ino && stat.dev === before.dev && stat.size === before.size
-    && stat.mtimeNs === before.mtimeNs && stat.ctimeNs === before.ctimeNs;
+    && stat.mtimeNs === before.mtimeNs && (relocated || stat.ctimeNs === before.ctimeNs);
 }
 
 function readChunk(handle, buffer, length, position) {
@@ -229,8 +229,8 @@ async function verifyTrees(sourcePath, targetPath, { allowExtraTarget = false, s
     ? { sourcePath, targetPath, targetRoot, directories, files } : null;
 }
 
-function assertVerifiedTreeCurrent(proof, targetPath = proof.targetPath) {
-  const { sourcePath, directories, files } = proof;
+function assertVerifiedTreeCurrent(proof, targetPath = proof.targetPath, sourcePath = proof.sourcePath) {
+  const { directories, files } = proof;
   validateWorkerPaths(sourcePath, targetPath);
   const remaining = new Set([...directories.map(({ relative }) => relative).filter(Boolean), ...files.map(({ sourceRelative }) => sourceRelative)]);
   const changed = () => { throw new Error("文件或目录在校验期间发生变化，已拒绝删除或发布"); };
@@ -240,7 +240,8 @@ function assertVerifiedTreeCurrent(proof, targetPath = proof.targetPath) {
     || targetDirectory.dev !== proof.targetRoot.dev) changed();
   for (const { relative, stat: before } of directories) {
     const directory = path.join(sourcePath, relative), current = stat(directory);
-    if (!current?.isDirectory() || !sameVersion(current, before)) changed();
+    // Renaming a verified root can advance its ctime without changing its tree.
+    if (!current?.isDirectory() || !sameVersion(current, before, relative === "" && sourcePath !== proof.sourcePath)) changed();
     for (const name of fs.readdirSync(directory)) if (!remaining.delete(path.join(relative, name))) changed();
   }
   if (remaining.size) changed();
@@ -413,11 +414,35 @@ async function restoreIsolatedSource() {
   return { restored: true };
 }
 
+async function retireRollbackCopy(proof, restoredSource, quarantinePath) {
+  await renameWithRetry(proof.sourcePath, quarantinePath, process.platform === "win32" ? 8 : 2, 450, () => {
+    assertVerifiedTreeCurrent(proof, restoredSource);
+    if (fs.lstatSync(quarantinePath, { throwIfNoEntry: false })) throw new Error("回滚隔离路径已被占用，已保留目标副本");
+  });
+  assertVerifiedTreeCurrent(proof, restoredSource, quarantinePath);
+  await fs.promises.rm(quarantinePath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
+}
+
 async function rollbackMove() {
   const { sourcePath, targetPath, stagingPath } = workerData;
   const quarantinePath = workerData.quarantinePath || path.join(path.dirname(sourcePath), `.${path.basename(sourcePath)}.fanhao-quarantine-${workerData.jobId}`);
-  validateWorkerPaths(sourcePath, targetPath, stagingPath, quarantinePath);
+  const rollbackQuarantinePath = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.fanhao-rollback-quarantine-${workerData.jobId}`);
+  validateWorkerPaths(sourcePath, targetPath, stagingPath, quarantinePath, rollbackQuarantinePath);
   await delay(Number(workerData.delayBeforeRollbackMs || 0));
+  const rollbackQuarantineType = await pathType(rollbackQuarantinePath);
+  if (rollbackQuarantineType !== "missing") {
+    if (rollbackQuarantineType !== "directory" || await pathType(sourcePath) !== "directory"
+      || fs.lstatSync(targetPath, { throwIfNoEntry: false })) {
+      throw new Error("回滚隔离目录、源目录或目标路径状态异常，已保留所有副本");
+    }
+    // Only an isolated rollback copy can be partially removed. Check every
+    // remaining file against the intact source before finishing removal.
+    const proof = await verifyTrees(rollbackQuarantinePath, sourcePath, { allowExtraTarget: true });
+    if (!proof) throw new Error("回滚隔离副本与源目录不一致，拒绝自动删除");
+    assertVerifiedTreeCurrent(proof);
+    await fs.promises.rm(rollbackQuarantinePath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
+    return { rolledBack: true, mode: "remove-copy" };
+  }
   if (await pathType(quarantinePath) === "directory") {
     if (await pathType(sourcePath) !== "missing") throw new Error("源目录与隔离目录同时存在，拒绝自动回滚");
     await renameWithRetry(quarantinePath, sourcePath, process.platform === "win32" ? 8 : 2, 450);
@@ -434,8 +459,7 @@ async function rollbackMove() {
   if (sourceType === "directory" && targetType === "directory") {
     const proof = await verifyTrees(targetPath, sourcePath);
     if (!proof) throw new Error("目标副本与源目录不一致，拒绝自动删除目标目录");
-    assertVerifiedTreeCurrent(proof);
-    await fs.promises.rm(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await retireRollbackCopy(proof, sourcePath, rollbackQuarantinePath);
     return { rolledBack: true, mode: "remove-copy" };
   }
   if (sourceType === "missing" && targetType === "directory") {
@@ -452,8 +476,7 @@ async function rollbackMove() {
     const proof = await verifyTrees(targetPath, rollbackStaging);
     if (!proof) throw new Error("跨卷回滚校验失败");
     await renameWithRetry(rollbackStaging, sourcePath, process.platform === "win32" ? 8 : 2, 450, () => assertReadyToPublish(proof, sourcePath));
-    assertVerifiedTreeCurrent(proof, sourcePath);
-    await fs.promises.rm(targetPath, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 });
+    await retireRollbackCopy(proof, sourcePath, rollbackQuarantinePath);
     return { rolledBack: true, mode: "copy" };
   }
   if (sourceType === "directory" && targetType === "missing") return { rolledBack: true, mode: "already-source" };

@@ -4,6 +4,27 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 
+const runnerPath = fileURLToPath(new URL('./run_verification.mjs', import.meta.url));
+const explicitPlayerPath = fileURLToPath(new URL('./verify_web_player_time_links.mjs', import.meta.url));
+const scopedPlan = spawnSync(process.execPath, [runnerPath, 'changed', '--plan', '--files', explicitPlayerPath,
+  '--files', './tests/verify_web_settings_drafts.mjs', 'tests/verify_web_settings_drafts.mjs'], { encoding: 'utf8' });
+assert.equal(scopedPlan.status, 0, scopedPlan.stderr);
+assert.match(scopedPlan.stdout, /Changed files \(2\)/);
+assert.match(scopedPlan.stdout, /^  - tests\/verify_web_player_time_links\.mjs$/m);
+assert.match(scopedPlan.stdout, /^  - tests\/verify_web_settings_drafts\.mjs$/m);
+assert.match(scopedPlan.stdout, /Checks \(3 entry points, \d+ unique commands\)/);
+assert.match(scopedPlan.stdout, /^  - verify:web-player-time-links$/m);
+assert.match(scopedPlan.stdout, /^  - verify:web-settings-browser$/m);
+assert(!scopedPlan.stdout.includes('Planned generated-file write'));
+assert.equal(scopedPlan.stderr, '');
+
+for (const outsidePath of ['../unrelated.mjs', fileURLToPath(new URL('../../unrelated.mjs', import.meta.url))]) {
+  const outsidePlan = spawnSync(process.execPath, [runnerPath, 'changed', '--plan', '--files', outsidePath], { encoding: 'utf8' });
+  assert.notEqual(outsidePlan.status, 0, 'explicit paths must belong to the project');
+  assert.match(outsidePlan.stderr, /--files expects a path inside the repository/);
+  assert(!outsidePlan.stdout.includes('Checks ('));
+}
+
 const commands = expandCommands(
   ['verify:first', 'verify:second'],
   {
@@ -24,6 +45,94 @@ assert(!WEB_SCRIPTS.includes('verify:web-settings-browser'), 'admin settings kee
 for (const script of FULL_SCRIPTS) assert(selectScripts(['public/admin.js']).scripts.includes(script), 'admin host changes retain their full verification policy');
 
 const webPackageScripts = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).scripts;
+for (const [fixture, entry] of [
+  ['verify_work_move_jobs', 'verify:work-move-jobs'],
+  ['verify_work_move_ops_ui', 'verify:work-move-jobs'],
+  ['verify_person_folder_mutations', 'verify:work-move-jobs'],
+  ['verify_photo_catalog_store', 'verify:photo-catalog'],
+  ['verify_photo_catalog_browser', 'verify:photo-catalog'],
+  ['verify_music_rescan_worker', 'verify:music-rescan-worker'],
+  ['verify_music_scale', 'verify:music-scale'],
+  ['verify_short_video_collections', 'verify:short-video-collections'],
+  ['verify_short_video_collection_busy', 'verify:short-video-collections'],
+  ['verify_short_video_delete_jobs', 'verify:short-video-delete-jobs'],
+  ['verify_short_video_delete_idempotency', 'verify:short-video-delete-jobs'],
+  ['verify_short_video_gallery_checkpoint', 'verify:short-video-playback'],
+  ['verify_system_control', 'verify:system-control'],
+]) {
+  const plan = selectScripts([`tests/${fixture}.mjs`]);
+  assert.deepEqual(plan, { scripts: [entry, 'verify:imports'], unknownSourceFiles: [] }, fixture);
+  assert(!expandCommands(plan.scripts, webPackageScripts).includes('npm --prefix android-client run sync:cache'));
+}
+for (const file of ['public/short-video-app.js', 'public/short-video-app.min.js', 'tools/build_short_video_web.mjs']) {
+  const plan = selectScripts([file]);
+  assert.deepEqual(plan.unknownSourceFiles, []);
+  for (const check of ['verify:short-video-build', 'verify:short-video-collection-rendering', 'verify:short-video-author-rendering', 'verify:web-bootstrap-browser', 'verify:short-video-web-structure', 'verify:short-video-web-controls']) {
+    assert(plan.scripts.includes(check), `${file} must select ${check}`);
+  }
+  assert(!expandCommands(plan.scripts, webPackageScripts).includes('npm --prefix android-client run sync:cache'));
+}
+const shortVideoWebStructure = 'node tests/verify_short_video_client_structure.mjs --web-only';
+const shortVideoWebControls = 'node tests/verify_browser_behavior.mjs --short-video-controls';
+const shortVideoCrossClientControls = 'node tests/verify_browser_behavior.mjs --short-video-search';
+for (const file of ['collections-controller.js', 'short-video-page.js', 'author-pages.js', 'styles/list.css', 'router.js']) {
+  const plan = selectScripts([`public/modules/short-videos/${file}`]);
+  assert.deepEqual(plan.unknownSourceFiles, []);
+  const commands = expandCommands(plan.scripts, webPackageScripts);
+  assert(commands.includes(shortVideoWebStructure), `${file} must keep its Web structure assertions`);
+  assert(commands.includes(shortVideoWebControls), `${file} must exercise Web search and player controls`);
+  for (const serverCheck of ['verify:short-video-collections', 'verify:short-video-delete-jobs', 'verify:short-video-watch-write', 'verify:short-video-runtime']) {
+    assert(plan.scripts.includes(serverCheck), `${file} must keep ${serverCheck}`);
+  }
+  assert(!commands.some(command => /sync:cache|verify_native_short_video|verify_android_short_video/.test(command)), `${file} must not run Android verification or regenerate assets`);
+}
+for (const file of ['src/modules/short-videos/server/collections-repository.js', 'android-client/www/modules/short-videos/player/native-feed.js', 'tests/verify_short_video_client_structure.mjs', 'tests/verify_short_video_delete_clients.mjs']) {
+  const plan = selectScripts([file]);
+  assert.deepEqual(plan.unknownSourceFiles, []);
+  assert(plan.scripts.includes('verify:short-video-client'), `${file} still spans the cross-client contract`);
+  const commands = expandCommands(plan.scripts, webPackageScripts);
+  assert(commands.includes('node tests/verify_short_video_client_structure.mjs'));
+  assert.equal(commands.filter(command => command === 'npm --prefix android-client run sync:cache').length, 1);
+}
+const shortVideoMixedCommands = expandCommands(selectScripts(['public/modules/short-videos/collections-controller.js', 'android-client/www/modules/short-videos/index.js']).scripts, webPackageScripts);
+assert(shortVideoMixedCommands.includes('node tests/verify_short_video_client_structure.mjs'));
+assert(!shortVideoMixedCommands.includes(shortVideoWebStructure) && !shortVideoMixedCommands.includes(shortVideoWebControls), 'mixed plans must not repeat the Web fixtures');
+assert.equal(shortVideoMixedCommands.filter(command => command === shortVideoCrossClientControls).length, 1,
+  'mixed plans must retain the combined Web and Android browser profile');
+assert.equal(shortVideoMixedCommands.filter(command => command === 'npm --prefix android-client run sync:cache').length, 1);
+for (const file of ['public/js/player-episode-navigation.js', 'public/js/player-episode-picker.js']) {
+  assert.deepEqual(selectScripts([file]), selectScripts(['public/js/player-page.js']));
+}
+assert.equal(webPackageScripts['verify:ltx-catalog-sync'], 'node tests/verify_ltx_catalog_sync.mjs');
+for (const file of ['tools/sync_ltx_catalog.ps1', 'tests/verify_ltx_catalog_sync.ps1', 'tests/verify_ltx_catalog_sync.mjs']) {
+  assert.deepEqual(selectScripts([file]), { scripts: ['verify:ltx-catalog-sync', 'verify:imports'], unknownSourceFiles: [] });
+}
+assert(FULL_SCRIPTS.includes('verify:ltx-catalog-sync'));
+for (const group of [DAILY_SCRIPTS, WEB_SCRIPTS, ANDROID_SCRIPTS]) assert(!group.includes('verify:ltx-catalog-sync'));
+for (const file of ['src/modules/fanhao/server/catalog/clm-runtime.js', 'tools/clm-catalog.mjs', 'tests/verify_clm_capture_browser.mjs']) {
+  assert.deepEqual(selectScripts([file]), { scripts: ['verify:clm-catalog', 'verify:imports'], unknownSourceFiles: [] });
+}
+assert.deepEqual(selectScripts(['public/modules/fanhao/ltx/series-cards.js']).scripts, ['verify:clm-catalog', 'verify:ltx-filter-views-browser', 'verify:imports']);
+assert.deepEqual(selectScripts(['src/modules/fanhao/server/catalog/javdb-prefix-source.js']).scripts, ['verify:code-prefixes', 'verify:imports']);
+const catalogCommands = expandCommands(FULL_SCRIPTS, webPackageScripts);
+for (const file of ['verify_clm_catalog.mjs', 'verify_clm_capture_service.mjs', 'verify_clm_capture_browser.mjs', 'verify_ltx_series_cards_browser.mjs', 'verify_code_prefix_refresh.mjs', 'verify_javdb_prefix_source.mjs']) {
+  assert(catalogCommands.includes(`node tests/${file}`));
+}
+
+const fanhaoCatalogChecks = [
+  'verify:fanhao', 'verify:person-work-associations', 'verify:person-identity', 'verify:work-move-jobs',
+  'verify:fanhao-requests-browser', 'verify:works-performance', 'verify:imports',
+];
+for (const file of ['ltx-catalog-service.js', 'ltx-snapshot-import.js', 'runtime.js']) {
+  const changed = selectScripts([`src/modules/fanhao/server/catalog/${file}`]);
+  assert.deepEqual(changed.scripts, [...fanhaoCatalogChecks, 'verify:ltx-filter-views-browser']);
+  assert.deepEqual(changed.unknownSourceFiles, []);
+}
+assert.deepEqual(selectScripts(['src/modules/fanhao/server/catalog/routes.js']).scripts, fanhaoCatalogChecks);
+for (const file of ['catalog-pagination.js', 'catalog-validation.js']) {
+  assert.deepEqual(selectScripts([`public/modules/fanhao/ltx/${file}`]).scripts, ['verify:ltx-filter-views-browser', 'verify:imports']);
+}
+
 const webCommands = expandCommands(WEB_SCRIPTS, webPackageScripts);
 assert.equal(webPackageScripts['verify:web-core'], 'node tests/run_verification.mjs web');
 assert.equal(webCommands.length, new Set(webCommands).size, 'Web verification must execute shared commands once');
@@ -514,6 +623,26 @@ const androidUpdate = selectScripts(['src/modules/system/server/android-update/s
 assert(androidUpdate.scripts.includes('verify:android-release-workflow'));
 assert(androidUpdate.scripts.includes('verify:android-update-streams'));
 assert(androidUpdate.scripts.includes('verify:android-security'));
+const androidSecurityCommand = 'npm --prefix android-client run verify:security';
+const androidCacheSync = 'npm --prefix android-client run sync:cache';
+assert.deepEqual(expandCommands(['verify:android-security'], webPackageScripts), [androidSecurityCommand],
+  'Android security validation must run without rewriting the Android WebView sources');
+for (const entries of [androidUpdate.scripts, ['verify:android-release']]) {
+  const checks = expandCommands(entries, webPackageScripts);
+  assert(checks.includes(androidSecurityCommand));
+  assert(!checks.includes(androidCacheSync), 'update verification must not regenerate Android cache references');
+}
+for (const entries of [ANDROID_SCRIPTS, FULL_SCRIPTS]) {
+  assert.equal(expandCommands(entries, webPackageScripts).filter(command => command === androidCacheSync).length, 1,
+    'Android client groups must still prepare the generated references once');
+}
+const androidStartupCommand = 'node tests/verify_browser_behavior.mjs --android-startup';
+assert.deepEqual(expandCommands(['verify:android-startup-browser'], webPackageScripts), [androidStartupCommand]);
+for (const entries of [ANDROID_SCRIPTS, selectScripts(['android-client/www/app.js']).scripts]) {
+  assert.equal(expandCommands(entries, webPackageScripts).filter(command => command === androidStartupCommand).length, 1);
+}
+assert(!WEB_SCRIPTS.includes('verify:android-startup-browser'));
+assert(FULL_SCRIPTS.includes('verify:browser-behavior'), 'the combined browser entry retains Android startup coverage');
 
 const sharedPublicShell = selectScripts(['public/app.js']);
 assert(sharedPublicShell.scripts.includes('verify:startup'));
@@ -593,7 +722,22 @@ for (const entries of [FULL_SCRIPTS, ['verify:accounts'], ['verify:account-folde
     'account revision body budget runs once through its existing personal-state gate');
 }
 assert.deepEqual(selectScripts(['src/modules/fanhao/server/playback/playback-progress-service.js']).scripts,
-  ['verify:collection-history-window', 'verify:fanhao', 'verify:works-performance', 'verify:mutation-auth', 'verify:imports']);
+  ['command:node tests/verify_account_personal_state.mjs', 'verify:collection-history-window', 'verify:fanhao', 'verify:works-performance', 'verify:mutation-auth', 'verify:imports']);
+assert.deepEqual(selectScripts(['tests/verify_account_personal_state.mjs']), {
+  scripts: ['command:node tests/verify_account_personal_state.mjs', 'verify:imports'],
+  unknownSourceFiles: [],
+});
+const progressAndStatePlan = selectScripts([
+  'src/modules/fanhao/server/playback/playback-progress-service.js',
+  'src/modules/fanhao/server/user-state/routes.js',
+  'tests/verify_account_personal_state.mjs',
+]);
+assert.equal(expandCommands(progressAndStatePlan.scripts, webPackageScripts)
+  .filter(command => command === 'node tests/verify_account_personal_state.mjs').length, 1);
+assert.deepEqual(selectScripts(['public/modules/fanhao/work-move-completion.js']), {
+  scripts: ['verify:work-move-jobs', 'verify:web-player-browser', 'verify:imports'],
+  unknownSourceFiles: [],
+});
 assert.deepEqual(selectScripts(['tests/verify_music_state_filter.mjs']).scripts, ['verify:music-state-filter', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_music_empty_pages.mjs']).scripts, ['verify:music-empty-pages', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_music_duration_sort.mjs']).scripts, ['verify:music-duration-sort', 'verify:music-scale', 'verify:imports']);
@@ -615,6 +759,10 @@ assert.deepEqual(selectScripts(['tests/verify_code_prefix_cache_budget.mjs']).sc
 assert.deepEqual(selectScripts(['tests/diagnose_work_cache_heap.mjs']).scripts, ['verify:work-cache-budget', 'verify:work-facets', 'verify:code-prefixes', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_file_stream_lifecycle.mjs']).scripts, ['verify:file-streams', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_work_cover_async.mjs']).scripts, ['verify:work-cover-async', 'verify:imports']);
+assert.deepEqual(selectScripts(['src/modules/fanhao/server/works/manual-cover-state-service.js']), {
+  scripts: ['verify:work-cover-async', 'verify:core-images', 'verify:mutation-auth', 'verify:imports'],
+  unknownSourceFiles: [],
+});
 assert.deepEqual(selectScripts(['lib/cover-frame.js']).scripts, ['verify:work-cover-async', 'verify:gallery-cover-async', 'verify:image-library', 'verify:short-video-store', 'verify:short-video-runtime', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_gallery_cover_async.mjs']).scripts, ['verify:gallery-cover-async', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_image_query_correctness.mjs']).scripts, ['verify:image-query', 'verify:imports']);
@@ -677,6 +825,13 @@ assert.deepEqual(selectScripts(['tests/verify_media_stream_lifecycle.mjs']).scri
 assert(selectScripts(['src/platform/server/remote-image-warm-queue.js']).scripts.includes('verify:media-images'));
 assert(selectScripts(['public/modules/content-index/gallery-page.js']).scripts.includes('verify:photo-reader-browser'));
 assert(selectScripts(['public/modules/content-index/gallery-renderer.js']).scripts.includes('verify:photo-reader-browser'));
+const galleryImageOverviewPlan = selectScripts(['public/modules/content-index/gallery-image-overview.js']);
+assert.deepEqual(galleryImageOverviewPlan.unknownSourceFiles, []);
+assert.deepEqual(expandCommands(galleryImageOverviewPlan.scripts, webPackageScripts), [
+  'node tests/verify_web_gallery_requests.mjs "--case=photo overview"',
+  'node tests/verify_web_gallery_requests.mjs "--case=pager slideshow pauses on image"',
+  'node tests/verify_relative_imports.mjs',
+]);
 assert.deepEqual(selectScripts(['tests/verify_gallery_reader_progress.mjs']).scripts, ['verify:gallery-reader-progress', 'verify:imports']);
 assert.equal(webPackageScripts['verify:gallery-reader-progress'], 'node tests/verify_gallery_reader_progress.mjs');
 for (const entries of [FULL_SCRIPTS, WEB_SCRIPTS, ['verify:photo-reader-browser'],
@@ -686,7 +841,8 @@ for (const entries of [FULL_SCRIPTS, WEB_SCRIPTS, ['verify:photo-reader-browser'
 }
 for (const file of ['public/modules/content-index/gallery-page.js', 'public/modules/content-index/gallery-renderer.js']) {
   assert(selectScripts([file]).scripts.includes('verify:gallery-rendering'));
-  assert(selectScripts([file]).scripts.includes('verify:browser-behavior'));
+  assert(selectScripts([file]).scripts.includes('verify:web-browser-behavior'), 'Web gallery changes must keep standalone style and mobile gallery checks');
+  assert(!selectScripts([file]).scripts.includes('verify:browser-behavior'), 'Web gallery changes must not invoke the Android standalone shell');
 }
 assert.deepEqual(selectScripts(['tests/verify_gallery_list_rendering.mjs']).scripts, ['verify:gallery-rendering', 'verify:gallery-control-construction', 'verify:gallery-search-input', 'verify:gallery-list-return', 'verify:photo-reader-browser', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_gallery_list_return.mjs']).scripts, ['verify:gallery-list-return', 'verify:imports']);
@@ -723,6 +879,13 @@ assert.deepEqual(selectScripts(['tests/verify_manga_directory_search.mjs']).scri
 for (const file of ["public/modules/photos/manga-page.js", "public/modules/photos/manga.css", "tests/verify_manga_reader_requests.mjs"]) assert(selectScripts([file]).scripts.includes('verify:manga-directory-search-browser'));
 assert(FULL_SCRIPTS.includes('verify:manga-directory-search-browser'));
 assert(!DAILY_SCRIPTS.includes('verify:manga-directory-search-browser'));
+const mangaChapterPickerPlan = selectScripts(['public/modules/photos/manga-chapter-picker.js']);
+assert.deepEqual(mangaChapterPickerPlan.unknownSourceFiles, []);
+assert.deepEqual(expandCommands(mangaChapterPickerPlan.scripts, webPackageScripts), [
+  'node tests/verify_manga_reader_requests.mjs "--case=reader chapter picker:"',
+  'node tests/verify_manga_directory_search.mjs',
+  'node tests/verify_relative_imports.mjs',
+]);
 assert.deepEqual(selectScripts(['tests/verify_manga_library_cards.mjs']).scripts, ['verify:manga-library-cards-browser', 'verify:imports']);
 for (const file of ['public/modules/photos/manga-page.js', 'public/modules/photos/manga.css', 'tests/verify_manga_reader_requests.mjs']) {
   assert(selectScripts([file]).scripts.includes('verify:manga-library-cards-browser'));
@@ -822,6 +985,9 @@ assert.deepEqual(selectScripts(['tests/verify_music_browse_navigation.mjs']).scr
 assert.deepEqual(selectScripts(['tests/verify_music_library_recovery.mjs']).scripts, ['verify:music-library-recovery-browser', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_music_track_context.mjs']).scripts, ['verify:music-track-context-browser', 'verify:imports']);
 assert.deepEqual(selectScripts(['public/modules/novels/list-return.js']).scripts, ['verify:novels', 'verify:novel-summary-cache', 'verify:novel-list-return-browser', 'verify:novel-reader-browser', 'verify:imports']);
+for (const file of ['book-text-search.js', 'read-later.js']) {
+  assert.deepEqual(selectScripts([`public/modules/novels/${file}`]).scripts, ['verify:novel-reader-browser', 'verify:novel-reader', 'verify:imports']);
+}
 assert.deepEqual(selectScripts(['tests/verify_android_channel_rendering.mjs']).scripts, ['verify:android-channel-rendering', 'verify:photo-search', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_android_channel_paging_mount.mjs']).scripts, ['verify:android-channel-paging-mount', 'verify:imports']);
 assert.equal(webPackageScripts['verify:android-channel-paging-mount'], 'node tests/verify_android_channel_paging_mount.mjs');
@@ -850,7 +1016,7 @@ for (const file of ['src/modules/content-index/server/image-library-service.js',
   for (const script of ['verify:image-library', 'verify:gallery-rendering', 'verify:android-channel-rendering']) assert(selectScripts([file]).scripts.includes(script));
 }
 for (const file of ['public/modules/content-index/catalog.css', 'public/modules/content-index/styles.css']) {
-  assert.deepEqual(selectScripts([file]).scripts, ['verify:gallery-rendering', 'verify:gallery-control-construction', 'verify:gallery-search-input', 'verify:photo-reader', 'verify:photo-reader-browser', 'verify:gallery-image-retry', 'verify:gallery-page-jump', 'verify:gallery-reader-width', 'verify:gallery-visible-loading', 'verify:gallery-image-pan', 'verify:gallery-fullscreen-browser', 'verify:gallery-catalog-recovery-browser', 'verify:gallery-summary-recovery-browser', 'verify:gallery-list-return', 'verify:photo-search', 'verify:browser-behavior', 'verify:imports']);
+  assert.deepEqual(selectScripts([file]).scripts, ['verify:gallery-rendering', 'verify:gallery-control-construction', 'verify:gallery-search-input', 'verify:photo-reader', 'verify:photo-reader-browser', 'verify:gallery-image-retry', 'verify:gallery-page-jump', 'verify:gallery-reader-width', 'verify:gallery-visible-loading', 'verify:gallery-image-pan', 'verify:gallery-fullscreen-browser', 'verify:gallery-catalog-recovery-browser', 'verify:gallery-summary-recovery-browser', 'verify:gallery-list-return', 'verify:photo-search', 'verify:web-browser-behavior', 'verify:imports']);
 }
 assert.deepEqual(selectScripts(['tests/verify_short_video_quality_queries.mjs']).scripts, ['verify:short-video-quality', 'verify:short-video-store', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_short_video_store.mjs']).scripts, ['verify:short-video-store', 'verify:imports']);
@@ -974,6 +1140,7 @@ assert.equal(fullCommands.filter(command => command === fileWorkflowCommand).len
 const fileWorkflowUiCommand = 'node tests/verify_media_intake.mjs';
 assert.equal(fullCommands.filter(command => command === fileWorkflowUiCommand).length, 1, 'full verification must exercise media intake');
 const fileWorkflowUiFiles = ['intake.js', 'intake.html', 'intake.css', 'styles.css'].map(name => `public/modules/fanhao/file-workflows/${name}`);
+fileWorkflowUiFiles.push('src/modules/fanhao/server/workflows/media-intake-service.js');
 for (const file of fileWorkflowUiFiles) {
   const plan = selectScripts([file]);
   assert.deepEqual(plan.unknownSourceFiles, []);
@@ -1164,6 +1331,9 @@ assert.deepEqual(selectScripts(['tests/fixtures/novel-write-worker-fault.mjs']).
 assert.deepEqual(selectScripts(['tests/verify_novel_credentials_async.mjs']).scripts, ['verify:novel-credentials-async', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_novel_collection_worker.mjs']).scripts, ['verify:novel-collection-worker', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/fixtures/novel-collection-worker-fault.mjs']).scripts, ['verify:novel-collection-worker', 'verify:imports']);
+for (const fixture of ['verify_novel_collection.mjs', 'verify_novel_library_identity.mjs']) {
+  assert.deepEqual(selectScripts([`tests/${fixture}`]), { scripts: ['verify:novels', 'verify:imports'], unknownSourceFiles: [] });
+}
 for (const file of ['tests/verify_novel_reimport_async.mjs', 'tests/verify_novel_text_formatter.py', 'tools/novel_text_formatter.py']) {
   assert.deepEqual(selectScripts([file]).scripts, ['verify:novel-reimport-async', 'verify:imports']);
 }

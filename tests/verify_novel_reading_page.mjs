@@ -259,6 +259,39 @@ function verifyReadingStatus() {
   assert.equal(profile.author.bookCount, 11, "the author profile still describes all of the author's works");
 }
 
+function verifySparseChapterReadingStatus() {
+  seed(2, 0);
+  writer.exec(`UPDATE novel_books SET catalog_revision = 'sparse', chapter_count = 3;
+    UPDATE novel_books SET latest_chapter_id = 'b0-7' WHERE id = 'b0';`);
+  const insert = writer.prepare(`INSERT INTO novel_chapters
+    (id, book_id, chapter_index, title, content, char_count, updated_at) VALUES (?, ?, ?, '章', '示例', 2, '2026')`);
+  const save = (id, index, ratio) => current.saveProgress(id, {
+    catalogRevision: "sparse", chapterId: `${id}-${index}`, chapterIndex: index, scrollRatio: ratio
+  });
+  const list = (readingStatus, params = {}) => current.listBooks(url({ readingStatus, sort: "title", ...params }));
+  const ids = page => page.books.map(book => book.id);
+  try {
+    for (const id of ["b0", "b1"]) {
+      for (const index of [1, 3, 7]) insert.run(`${id}-${index}`, id, index);
+      assert.equal(save(id, 3, 1).chapterIndex, 3);
+    }
+    assert.deepEqual(ids(list("reading")), ["b0", "b1"], "a middle chapter with the same index as the chapter count is not the last chapter");
+    assert.equal(list("finished").total, 0);
+
+    save("b0", 7, 0.99);
+    assert.deepEqual(ids(list("reading")), ["b0", "b1"], "the last chapter still has to be read to the end");
+    assert.equal(list("finished").total, 0);
+    save("b0", 7, 1);
+    save("b1", 7, 1);
+    const first = list("finished", { limit: 1 });
+    assert.deepEqual([first.total, first.nextOffset, ids(first)], [2, 1, ["b0"]]);
+    assert.deepEqual(ids(list("finished", { limit: 1, offset: first.nextOffset })), ["b1"], "older rows without a last chapter ID use the catalog order");
+    assert.equal(list("reading").total, 0);
+  } finally {
+    writer.exec("DELETE FROM novel_chapters WHERE book_id IN ('b0', 'b1')");
+  }
+}
+
 function verifyReviewPage() {
   // verifyScale has already populated the real 100,000-book catalogue.
   writer.exec("BEGIN"); states(36); writer.exec("COMMIT; ANALYZE");
@@ -312,7 +345,7 @@ function verifyReviewPage() {
 try {
   current.bookMeta("missing"); writer = new DatabaseSync(dbPath);
   definitions = writer.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('table','index')").all();
-  verifyResponses(); verifyLegacy(); verifyErrors(); verifyWal(); verifyReadingStatus(); verifyScale();
+  verifyResponses(); verifyLegacy(); verifyErrors(); verifyWal(); verifyReadingStatus(); verifySparseChapterReadingStatus(); verifyScale();
   if (!negative) verifyReviewPage();
   console.log(JSON.stringify({ fixture: "novel-reading-page", responseOracles, errorOracles, measurements }, null, 2));
 } finally {

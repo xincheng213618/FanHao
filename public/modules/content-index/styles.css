@@ -732,6 +732,21 @@ body.gallery-view .gallery-controls {
 
 .gallery-summary-recovery { flex-wrap: wrap; }
 .gallery-summary-recovery > span { min-width: 0; overflow-wrap: anywhere; }
+.gallery-photo-open-recovery {
+  position: fixed;
+  z-index: 5;
+  inset: auto 12px max(12px, env(safe-area-inset-bottom)) 12px;
+  max-width: 560px;
+  margin-inline: auto;
+  padding: 10px 14px;
+  border: 1px solid var(--gallery-line);
+  border-radius: var(--radius);
+  background: var(--gallery-panel);
+  box-shadow: 0 4px 20px rgb(37 39 51 / 16%);
+}
+
+.gallery-photo-open-retry { min-height: 44px; }
+
 .gallery-summary-retry {
   min-height: 44px;
   border: 1px solid var(--gallery-accent);

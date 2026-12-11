@@ -472,7 +472,9 @@ export async function routeWorksApi(req, res, url, deps) {
   if (workMoveJobRetryMatch && req.method === "POST") {
     if (!requireLocalAdmin(req, res)) return true;
     try {
-      sendJson(res, 202, publicWorkMoveJobPayload(workMutationService.retryMoveJob(decodeURIComponent(workMoveJobRetryMatch[1]))));
+      const expectedAttempts = url.searchParams.get("expectedAttempts") ?? undefined;
+      const job = workMutationService.retryMoveJob(decodeURIComponent(workMoveJobRetryMatch[1]), { expectedAttempts });
+      sendJson(res, 202, publicWorkMoveJobPayload(job));
     } catch (error) {
       sendJson(res, error.statusCode || 500, safeWorkMoveRouteError(error, "恢复迁移任务失败", { retry: true }));
     }

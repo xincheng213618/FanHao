@@ -1,6 +1,10 @@
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
 
 const PLAYLIST_TRACK_LIMIT = 2000;
+
+export function newPlaylistCreationKey() {
+  return crypto.getRandomValues(new Uint32Array(4)).join("-");
+}
 
 export function createMusicBatchQueue({
   isCurrent, appendTracks, createPlaylist, listPlaylists, addToPlaylist, openPlaylist, defaultPlaylistName, formatNumber
@@ -64,7 +68,9 @@ export function createMusicBatchQueue({
     showPlaylist.addEventListener("click", () => {
       if (current() && feedback?.owner === owner && feedback.playlist?.id) openPlaylist(feedback.playlist);
     });
-    cancel.addEventListener("click", () => { if (current() && selection?.owner === owner) finish(view); });
+    cancel.addEventListener("click", () => {
+      if (current() && selection?.owner === owner && !selection.saving) finish(view);
+    });
   }
 
   function finish(view, restoreFocus = true) {
@@ -258,12 +264,18 @@ export function createMusicBatchQueue({
       status.textContent = draft.saving;
       refresh(draft.view.list);
       try {
-        const playlist = await createPlaylist(draft.owner, clean, trackIds);
+        const requestedTracks = JSON.stringify(trackIds);
+        if (draft.creation?.name !== clean || draft.creation.requestedTracks !== requestedTracks) {
+          draft.creation = { name: clean, requestedTracks, idempotencyKey: newPlaylistCreationKey() };
+        }
+        const result = await createPlaylist(draft.owner, clean, trackIds, draft.creation.idempotencyKey);
+        const playlist = result?.playlist;
         if (!current() || !playlist) return;
         const count = Number.isSafeInteger(playlist.trackCount) ? playlist.trackCount : trackIds.length;
         const skipped = Math.max(0, trackIds.length - count);
         feedback = { owner: draft.owner, playlist,
           message: `已创建「${playlist.name || clean}」 · ${formatNumber(count)} 首${skipped ? `，${formatNumber(skipped)} 首未加入` : ""}` };
+        result.acknowledge();
         finish(draft.view, sheet.overlay.contains(document.activeElement));
       } catch (error) {
         if (!current()) return;
@@ -343,7 +355,7 @@ export function createMusicBatchQueue({
     const count = selection.keys.size;
     view.all.textContent = count && count === view.total ? "取消全选" : "全选已加载";
     const overLimit = count > PLAYLIST_TRACK_LIMIT;
-    view.all.disabled = Boolean(selection.saving);
+    view.all.disabled = view.cancel.disabled = Boolean(selection.saving);
     view.add.disabled = !count || Boolean(selection.saving);
     view.create.disabled = view.addPlaylist.disabled = view.add.disabled || overLimit;
     const note = selection.saving || selection.playlistError
@@ -362,6 +374,7 @@ export function createMusicBatchQueue({
   function cancel(root) {
     if (!selection) return false;
     if (selection.sheet?.close()) return true;
+    if (selection.saving && ownsDraft(selection)) return true;
     const owner = selection.owner;
     for (const list of root.querySelectorAll(".music-mobile-list")) {
       const view = lists.get(list);

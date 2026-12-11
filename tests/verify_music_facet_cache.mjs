@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { createMusicStore } from "../src/modules/music/server/store.js";
+import { routeMusicApi } from "../src/modules/music/server/routes.js";
 import { cachedMusicFacet, albumFacet, genreFacet, artistFacet } from "../src/modules/music/server/facets.js";
 import {
   MUSIC_FACET_CACHE,
@@ -30,6 +31,7 @@ assert(process.argv.slice(2).every(argument => ["--legacy-album-count", "--legac
 
 // This preflight uses actual store-owned :memory: connections only. Its
 // old-response/error/schema oracles finish before any existing disk fixture.
+const cataloguePageSnapshots = await verifyCataloguePageSnapshots();
 const albumFacetProjection = await verifyAlbumFacetProjection();
 const albumListProjection = await verifyAlbumListProjection();
 const updatedAlbumPage = await verifyUpdatedAlbumPage();
@@ -76,7 +78,7 @@ try {
   verifyWeakOwnership();
   await verifyAlbumCountJoins();
   await verifyArtistCacheProjection();
-  console.log(JSON.stringify({ ok: true, scenarios: 14, ...metrics, albumFacetProjection, albumListProjection, updatedAlbumPage }, null, 2));
+  console.log(JSON.stringify({ ok: true, scenarios: 14, ...metrics, cataloguePageSnapshots, albumFacetProjection, albumListProjection, updatedAlbumPage }, null, 2));
 } finally {
   DatabaseSync.prototype.prepare = originalPrepare;
   await store.stop();
@@ -84,6 +86,88 @@ try {
   // Flat, owned fixture directory; remove individual SQLite files only.
   for (const name of fs.readdirSync(directory)) fs.unlinkSync(path.join(directory, name));
   fs.rmdirSync(directory);
+}
+
+async function verifyCataloguePageSnapshots() {
+  const fixture = createVerifiedTempDir("fanhao-music-page-snapshots-");
+  const dbPath = path.join(fixture.tempDir, "catalog.sqlite");
+  const store = createMusicStore({ dbPath });
+  const prepare = DatabaseSync.prototype.prepare;
+  let writer, interleave;
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    const statement = prepare.call(this, sql, ...args);
+    if (this === writer || !(sql === "PRAGMA main.data_version" || sql.includes("COUNT(*) AS count"))) return statement;
+    const get = statement.get.bind(statement);
+    statement.get = (...parameters) => {
+      const row = get(...parameters);
+      if (interleave?.matches(sql)) {
+        const { publish } = interleave;
+        interleave = null;
+        publish();
+      }
+      return row;
+    };
+    return statement;
+  };
+  const read = async (kind, params) => {
+    const response = {};
+    assert(await routeMusicApi({ method: "GET" }, response,
+      new URL(`http://fixture/api/music/${kind}?limit=1&offset=1&${params}`), {
+        musicStore: store, sendJson: (res, status, data) => Object.assign(res, { status, data })
+      }));
+    assert.equal(response.status, 200);
+    return { ids: response.data[kind].map(row => row.id), total: response.data.total, hasMore: response.data.hasMore,
+      revision: response.data.catalogueRevision, scannedAt: response.data.summary.scannedAt };
+  };
+  try {
+    store.summary();
+    writer = new DatabaseSync(dbPath);
+    const races = [
+      ["artists", "sort=count", "music_artists"],
+      ["artists", "sort=name", null],
+      ["albums", "sort=updated", "music_albums al"],
+      ["albums", "sort=title&q=Fixture", "music_albums al"],
+      ["tracks", "sort=title", null]
+    ];
+    for (const [index, [kind, params, countSource]] of races.entries()) {
+      writer.exec(`BEGIN;
+        DELETE FROM music_tracks; DELETE FROM music_albums; DELETE FROM music_artists;
+        INSERT INTO music_artists(id,name,track_count,source_root,source_path,relative_path,updated_at)
+        VALUES ('a','Fixture A',2,'','','','2026-02'),('b','Fixture B',1,'','','','2026-01');
+        INSERT INTO music_albums(id,artist_id,title,track_count,source_root,source_path,relative_path,updated_at)
+        VALUES ('a','a','Fixture A',2,'','','','2026-02'),('b','b','Fixture B',1,'','','','2026-01');
+        INSERT INTO music_tracks(id,artist_id,album_id,title,source_root,source_path,relative_path,file_name,ext,status,updated_at)
+        VALUES ('a','a','a','Fixture A','','a','','a.mp3','.mp3','ok','2026-02'),
+               ('b','b','b','Fixture B','','b','','b.mp3','.mp3','ok','2026-01');
+        INSERT OR REPLACE INTO music_meta VALUES ('scanned_at','2026-12-01'),('scan_publication','before-${index}');
+        COMMIT;`);
+      const before = await read(kind, params);
+      assert.deepEqual([before.ids, before.total, before.hasMore], [["b"], 2, false], kind + " initial page");
+      interleave = {
+        matches: sql => countSource ? sql.includes(`FROM ${countSource}`) && sql.includes("COUNT(*) AS count")
+          : sql === "PRAGMA main.data_version",
+        publish: () => writer.exec(`BEGIN;
+          DELETE FROM music_tracks WHERE id='b'; DELETE FROM music_albums WHERE id='b'; DELETE FROM music_artists WHERE id='b';
+          UPDATE music_meta SET value='after-${index}' WHERE key='scan_publication';
+          COMMIT;`)
+      };
+      const raced = await read(kind, params);
+      assert.equal(interleave, null, kind + " writer must commit inside the request");
+      assert.deepEqual(raced, before, kind + " page rows, count and revision must share one SQLite publication");
+      assert.equal(typeof before.revision, "string");
+      assert.notEqual(before.revision, "");
+      const after = await read(kind, params);
+      assert.deepEqual([after.ids, after.total, after.hasMore], [[], 1, false], kind + " latest page");
+      assert.equal(after.scannedAt, before.scannedAt, "two publications may report the same timestamp");
+      assert.notEqual(after.revision, before.revision, "an independent rescan changes the opaque revision");
+    }
+    return { races: races.length };
+  } finally {
+    DatabaseSync.prototype.prepare = prepare;
+    writer?.close();
+    await store.stop();
+    fixture.cleanup();
+  }
 }
 
 function verifyEquivalentLetters(target) {
@@ -1178,7 +1262,7 @@ async function verifyAlbumListProjection() {
     "      tracks: \"al.track_count DESC, al.title COLLATE NOCASE ASC\",",
     "      updated: \"al.updated_at DESC, al.title COLLATE NOCASE ASC\"",
     "    }[sort] || \"al.updated_at DESC, al.title COLLATE NOCASE ASC\";",
-    "    const database = dbOrOpen();",
+    "    const database = catalogueDatabase();",
     "    // Search can match the artist name, language belongs to the artist, and",
     "    // the 待 letter checks its name. Other album count filters only use al.",
     "    const countArtistJoin = filter.q || filter.language || letter === \"待\"",
@@ -1220,7 +1304,7 @@ async function verifyAlbumListProjection() {
     "      sort,",
     "      searchMode: filter.searchKind,",
     "      languages: languageFacet(database),",
-    "      summary: summary()",
+    "      summary: readSummary(database)",
     "    };",
     "  }"
   ].join("\n");
@@ -1255,6 +1339,8 @@ async function verifyAlbumListProjection() {
   };
   DatabaseSync.prototype.prepare = function(sql, ...parameters) {
     const page = pageQuery(sql), db = this;
+    const versionCheck = sql === "PRAGMA main.data_version";
+    const publicationCheck = sql.includes("FROM main.music_meta WHERE key = 'scan_publication'");
     const summaryPlan = sql.includes("WHERE type = 'table' AND name = 'music_track_state'")
       || (sql.startsWith("EXPLAIN QUERY PLAN ") && sql.includes("ORDER BY s.last_played_at DESC") && sql.includes("LIMIT 8"));
     if (page && measurement?.db === db) measurement.prepares++;
@@ -1270,7 +1356,9 @@ async function verifyAlbumListProjection() {
           if (page && beforeRead) { const action = beforeRead; beforeRead = null; action(); }
           const result = value.apply(target, values);
           if (measurement?.db === db) {
-            if (summaryPlan) measurement.summaryPlanReads++;
+            if (versionCheck) measurement.versionChecks++;
+            else if (publicationCheck) measurement.publicationChecks++;
+            else if (summaryPlan) measurement.summaryPlanReads++;
             else measurement.sqlReads++;
             if (page) {
               measurement.pageReads++;
@@ -1300,6 +1388,9 @@ async function verifyAlbumListProjection() {
       const coldBefore = read(previous), coldAfter = read(current);
       equal(coldAfter, coldBefore, "complete cold default page " + bytes);
       assert.equal(coldBefore.sqlReads, 9); assert.equal(coldAfter.sqlReads, 9);
+      assert.equal(coldBefore.versionChecks, 1); assert.equal(coldAfter.versionChecks, 1);
+      assert.equal(coldAfter.publicationChecks, bytes === 0 ? 1 : 0);
+      assert.equal(coldBefore.publicationChecks, coldAfter.publicationChecks);
       assert.equal(coldAfter.summaryPlanReads, coldBefore.summaryPlanReads);
       assert(coldAfter.summaryPlanReads <= 3, "the cold summary can verify its seek and compare the two query plans");
       const warmTimes = [];
@@ -1307,6 +1398,8 @@ async function verifyAlbumListProjection() {
         const before = read(previous), after = read(current);
         equal(after, before, "complete warm default page " + bytes + "/" + index);
         assert.equal(before.sqlReads, 2); assert.equal(after.sqlReads, 2);
+        assert.equal(before.versionChecks, 1); assert.equal(after.versionChecks, 1);
+        assert.equal(before.publicationChecks + after.publicationChecks, 0, "warm pages reuse the observed publication");
         assert.equal(before.summaryPlanReads + after.summaryPlanReads, 0, "warm pages reuse the summary");
         assert.equal(before.pageReads, 1); assert.equal(after.pageReads, 1);
         warmTimes.push({ formerMs: before.ms, ms: after.ms });
@@ -1327,7 +1420,8 @@ async function verifyAlbumListProjection() {
         formerMaximumIntroBytes: before.introBytes, maximumIntroBytes: after.introBytes,
         formerMaximumMs: before.ms, maximumMs: after.ms,
         coldSqlReads: coldAfter.sqlReads, coldSummaryPlanReads: coldAfter.summaryPlanReads,
-        warmSqlReads: after.sqlReads });
+        coldVersionChecks: coldAfter.versionChecks, coldPublicationChecks: coldAfter.publicationChecks,
+        warmSqlReads: after.sqlReads, warmVersionChecks: after.versionChecks });
       if (bytes === MAX_INTRO_BYTES) payloadWork = { albums: 320, defaultRows: 80, maximumRows: 300,
         formerDefaultIntroBytes: coldBefore.introBytes, defaultIntroBytes: coldAfter.introBytes,
         formerIntroBytes: before.introBytes, introBytes: after.introBytes,
@@ -1497,7 +1591,8 @@ async function verifyAlbumListProjection() {
   }
   function albumUrl(parameters = {}) { return new URL("http://fixture.invalid/api/music/albums?" + new URLSearchParams(parameters)); }
   function read(owner, parameters) {
-    measurement = { db: owner.db, sqlReads: 0, summaryPlanReads: 0, pageReads: 0, prepares: 0, rows: 0, rawFields: 0, introBytes: 0, unusedBytes: 0, queries: [] };
+    measurement = { db: owner.db, sqlReads: 0, summaryPlanReads: 0, versionChecks: 0, publicationChecks: 0,
+      pageReads: 0, prepares: 0, rows: 0, rawFields: 0, introBytes: 0, unusedBytes: 0, queries: [] };
     const started = performance.now();
     try {
       const response = owner.store.listAlbums(albumUrl(parameters)), ms = performance.now() - started;
@@ -1507,8 +1602,16 @@ async function verifyAlbumListProjection() {
     } finally { measurement = null; }
   }
   function equal(after, before, label) {
-    assert.deepEqual(after.response, before.response, label);
-    assert.equal(JSON.stringify(after.response), JSON.stringify(before.response), label + " JSON"); fullResponseOracles++;
+    // The previous full response has no publication marker. The WAL route
+    // fixture above checks that new field separately against real revisions.
+    const previousFields = response => {
+      if (Object.hasOwn(response, "payload")) return { ...response, payload: previousFields(response.payload) };
+      const { catalogueRevision, ...fields } = response;
+      return fields;
+    };
+    const current = previousFields(after.response), previous = previousFields(before.response);
+    assert.deepEqual(current, previous, label);
+    assert.equal(JSON.stringify(current), JSON.stringify(previous), label + " JSON"); fullResponseOracles++;
     if (after.plan && before.plan) {
       assert.deepEqual(after.plan, before.plan, "same actual SQLite plan: " + label);
       assert.deepEqual(after.queries[0].values, before.queries[0].values);
@@ -1717,7 +1820,22 @@ async function verifyUpdatedAlbumPage() {
     assert.equal(tableBefore.plan[0], "SCAN al");
     assert(tableAfter.plan.includes("MATERIALIZE page"));
     assert.deepEqual(tableAfter.result, tableBefore.result, "table scans preserve rowid tie order");
-    for (const { db } of owners) db.exec("ALTER TABLE music_albums ADD COLUMN _rowid_ TEXT GENERATED ALWAYS AS (title)");
+    for (const { db } of owners) {
+      // Some SQLite releases reject adding a rowid alias to an existing table.
+      // Create the same shadowed schema and preserve its row and index order.
+      const { sql } = db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='music_albums'").get();
+      const columns = db.prepare("PRAGMA table_info(music_albums)").all().map(({ name }) => `"${name}"`).join(", ");
+      const indexes = db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='music_albums' AND sql IS NOT NULL").all();
+      const shadowed = sql.replace(/\)\s*$/u, ", _rowid_ TEXT GENERATED ALWAYS AS (title))");
+      assert.notEqual(shadowed, sql);
+      db.exec(`BEGIN;
+        ALTER TABLE music_albums RENAME TO fixture_original_albums;
+        ${shadowed};
+        INSERT INTO music_albums (rowid, ${columns}) SELECT rowid, ${columns} FROM fixture_original_albums;
+        DROP TABLE fixture_original_albums;
+        ${indexes.map(({ sql }) => sql + ";").join("\n")}
+        COMMIT;`);
+    }
     const shadowBefore = await measure(previous), shadowAfter = await measure(current);
     assert.deepEqual(shadowAfter.result, shadowBefore.result);
     assert.deepEqual(shadowAfter.plan, shadowBefore.plan, "a generated rowid shadow keeps the original query");

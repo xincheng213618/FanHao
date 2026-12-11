@@ -23,6 +23,18 @@ export function createSettingsController({ api, root, summary, status, onSaved, 
       if (type === "compositionend") binding.composing = false;
     });
   }
+  root?.addEventListener("keydown", event => {
+    const binding = fields.get(event.target);
+    if (!binding) return;
+    // Some engines report the IME's trailing Enter after compositionend.
+    binding.candidateSubmit = event.keyCode === 229 || (event.key === "Enter" && (binding.composing || event.isComposing));
+  });
+  for (const type of ["keyup", "focusout"]) {
+    root?.addEventListener(type, event => {
+      const binding = fields.get(event.target);
+      if (binding) binding.candidateSubmit = false;
+    });
+  }
 
   async function load(options = {}) {
     if (!root) return false;
@@ -303,7 +315,7 @@ export function createSettingsController({ api, root, summary, status, onSaved, 
 
     const control = createControl(module, field);
     control.dataset.settingKey = key;
-    fields.set(control, { field, baseline: controlValue(control), revision: 0, composing: false });
+    fields.set(control, { field, baseline: controlValue(control), revision: 0, composing: false, candidateSubmit: false });
     wrapper.append(control);
 
     const help = [field.help || field.description || "", statusSummary(fieldStatus)].filter(Boolean).join(" · ");
@@ -382,6 +394,9 @@ export function createSettingsController({ api, root, summary, status, onSaved, 
     if (!form) return;
     event.preventDefault();
     if (!currentForm(form)) return;
+    const activeControl = document.activeElement;
+    const activeField = fields.get(activeControl);
+    if (form.contains(activeControl) && (activeField?.composing || activeField?.candidateSubmit)) return;
     const module = modules.find((item) => item.id === form.dataset.settingsModule);
     const section = sectionsOf(module).find((item) => item.id === form.dataset.settingsSection);
     if (!module || !section || mutationBlocked(module.id, section, false)) return;

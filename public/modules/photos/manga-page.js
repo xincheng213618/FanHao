@@ -1,5 +1,5 @@
 import { routeUrl } from "../../js/router.js?v=20261113-manga-shelf-filters-01";
-import { createMangaTaskPanel, mangaJobNeedsLibraryRefresh } from "./manga-task-panel.js";
+import { createMangaTaskPanel, mangaJobNeedsLibraryRefresh, mangaJobReadRetryDelay } from "./manga-task-panel.js";
 import { createMangaChapterPicker, normalizeChapterQuery } from "./manga-chapter-picker.js";
 import { canManageWebLibrary, captureWebAccount } from "../../platform/accounts/session-context.js";
 
@@ -7,6 +7,7 @@ const FAVORITES_KEY = "fanhao.manga.favorites";
 const PROGRESS_KEY = "fanhao.manga.progress";
 const POSITION_KEY = "fanhao.manga.positions";
 const RECENT_KEY = "fanhao.manga.recent";
+const JOB_STATUS_POLL_INTERVAL_MS = 1200;
 
 export function createMangaPage(deps) {
   const {
@@ -25,6 +26,7 @@ export function createMangaPage(deps) {
     writeStoredFlag
   } = deps;
   const updatePolls = new Map();
+  const comicRefreshes = new Map();
   let readerOwner = null;
   let readerGeneration = 0;
   let readerView = null;
@@ -38,6 +40,7 @@ export function createMangaPage(deps) {
   let libraryComicRead = null;
   let libraryComicFeedback = null;
   let userPage = null;
+  let addCatalogRefresh = null;
   const taskPanel = createMangaTaskPanel({
     api, formatDateTime, formatNumber,
     openComic: id => void openComic(id, { libraryView }),
@@ -152,15 +155,49 @@ export function createMangaPage(deps) {
     return currentReaderView(view) || currentDetailView(view);
   }
 
+  function mangaDirectoryHistory(comicId) {
+    const entry = window.history.state;
+    const directory = entry?.mangaDirectory;
+    if (entry?.standaloneRoute && entry.view === "manga" && entry.mangaComicId === comicId
+        && directory?.accountOwner === captureWebAccount().owner) return directory;
+    return null;
+  }
+
+  function rememberMangaDirectory(comicId, directory) {
+    const entry = window.history.state;
+    if (entry?.standaloneRoute && entry.view === "manga" && entry.mangaComicId === comicId) {
+      window.history.replaceState({ ...entry, mangaDirectory: directory }, "");
+    }
+  }
+
+  function revealDirectoryChapter(chapterIndex, focus, fallbackIndex) {
+    const visibleRow = index => {
+      const record = detailView?.rows.get(String(index));
+      return record?.row.isConnected && !record.row.hidden ? record : null;
+    };
+    const target = visibleRow(chapterIndex) || visibleRow(fallbackIndex);
+    if (!target) {
+      window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+      return;
+    }
+    target.row.scrollIntoView({ block: "center", behavior: "instant" });
+    if (focus) {
+      const node = target.button.disabled ? target.row : target.button;
+      if (node === target.row) node.tabIndex = -1;
+      node.focus({ preventScroll: true });
+    }
+  }
+
   function beginReaderRequest(type, comicId = "", source = null) {
     ensureState();
     taskPanel.close({ restoreFocus: false });
     const keepReader = type === "chapter" && currentReaderView(source) && source.comicId === comicId;
     const keepDetail = type === "chapter" && currentDetailView(source) && source.comicId === comicId;
     const keepLibrary = type === "comic" && currentLibraryView(source);
+    const keepShelf = keepLibrary || type === "library" && currentLibraryView(source);
     directoryReturn = null;
     if (keepLibrary) clearLibraryComicRead({ keepFeedback: true });
-    else clearLibraryView();
+    else if (!keepShelf) clearLibraryView();
     if (!keepDetail) clearDetailView();
     if (keepReader) readerPosition?.retain();
     else { readerView?.chapterPicker?.close({ restoreFocus: false }); stopReaderPosition(); readerView = null; }
@@ -168,7 +205,7 @@ export function createMangaPage(deps) {
     const owner = { type, comicId, generation: ++readerGeneration, controller: new AbortController() };
     readerOwner = owner;
     if (keepReader || keepDetail) source.generation = readerGeneration;
-    if (keepLibrary) {
+    if (keepShelf) {
       source.generation = readerGeneration;
       source.page.dataset.readerGeneration = String(readerGeneration);
       owner.libraryView = source;
@@ -210,7 +247,13 @@ export function createMangaPage(deps) {
       const data = await api("/api/manga", options);
       const current = removed.size && Array.isArray(data.comics)
         ? { ...data, comics: data.comics.filter(comic => !removed.has(comic.id)) } : data;
-      if (version === libraryVersion && !options.signal?.aborted && state.activeView === "manga") state.manga.data = current;
+      if (version === libraryVersion && !options.signal?.aborted && state.activeView === "manga") {
+        state.manga.data = current;
+        if (addCatalogRefresh && addCatalogRefresh.job === state.manga.addJob && version >= addCatalogRefresh.version) {
+          setAddCatalogReadError("");
+          addCatalogRefresh = null;
+        }
+      }
       return current;
     } finally {
       libraryReads.delete(removed);
@@ -320,7 +363,7 @@ export function createMangaPage(deps) {
       return;
     }
     if (route.mangaComicId) {
-      await openComic(route.mangaComicId, { skipRoute: true });
+      await openComic(route.mangaComicId, { skipRoute: true, directory: mangaDirectoryHistory(route.mangaComicId) });
       return;
     }
     await loadLibrary({ skipRoute: true });
@@ -346,8 +389,8 @@ export function createMangaPage(deps) {
     renderView();
   }
 
-  async function loadLibrary(options = {}) {
-    const owner = beginReaderRequest("library");
+  async function loadLibrary(options = {}, source = null) {
+    const owner = beginReaderRequest("library", "", source);
     state.manga.comic = null;
     state.manga.chapter = null;
     state.manga.loading = true;
@@ -359,6 +402,7 @@ export function createMangaPage(deps) {
       state.manga.status = "";
     } catch (error) {
       if (!readerRequestCurrent(owner)) return null;
+      owner.libraryReadFailed = true;
       state.manga.status = error.message || "漫画书库读取失败";
     } finally {
       if (readerRequestCurrent(owner)) {
@@ -389,9 +433,12 @@ export function createMangaPage(deps) {
       state.manga.updates[comicId] = data.update || { status: "idle" };
       state.manga.chapter = null;
       state.manga.status = "";
+      if (options.directory) directoryReturn = { ...options.directory, comicId, generation: readerGeneration };
       if (options.render !== false) renderView();
       syncRouteAfterNavigation(options);
-      window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+      if (options.render !== false && directoryReturn) {
+        revealDirectoryChapter(directoryReturn.chapterIndex, directoryReturn.focus, directoryReturn.fallbackIndex);
+      } else window.scrollTo({ top: 0, left: 0, behavior: "auto" });
       if (data.update?.status === "running") void watchComicUpdate(comicId);
       return state.manga.comic;
     } catch (error) {
@@ -416,6 +463,14 @@ export function createMangaPage(deps) {
     return ["starting", "running"].includes(String(job?.status || ""));
   }
 
+  function isNewerMangaJob(candidate, receipt) {
+    if (!candidate?.id || !receipt?.id || candidate.id === receipt.id) return false;
+    const currentTime = Date.parse(candidate.startedAt), receiptTime = Date.parse(receipt.startedAt);
+    if (currentTime !== receiptTime) return currentTime > receiptTime;
+    const sequence = /^manga-update-\d+-(\d+)$/u;
+    return Number(sequence.exec(candidate.id)?.[1]) > Number(sequence.exec(receipt.id)?.[1]);
+  }
+
   function updateButtonLabel(job) {
     if (isUpdateRunning(job)) {
       const completed = Number(job.completedChapters || 0);
@@ -438,7 +493,7 @@ export function createMangaPage(deps) {
     return "漫画更新完成";
   }
 
-  function jobProgressMarkup(job) {
+  function jobProgressMarkup(job, refreshFailed = false) {
     if (!job || job.status === "idle") return "";
     const percent = Math.max(0, Math.min(100, Number(job.progressPercent || (job.status === "complete" ? 100 : 0))));
     const totalChapters = Math.max(0, Number(job.totalChapters || 0));
@@ -455,11 +510,13 @@ export function createMangaPage(deps) {
     const current = job.currentChapterTitle
       ? `<span class="manga-job-current">${escapeHtml(job.currentChapterTitle)}</span>`
       : "";
+    const interrupted = job.statusReadInterrupted ? '<span class="manga-job-current">状态暂时无法读取，正在重试。</span>' : "";
+    const refreshError = refreshFailed ? '<span class="manga-job-current">任务结果已确认，目录暂时无法刷新。</span>' : "";
     return `
       <div class="manga-job-progress is-${escapeAttr(job.status)}" role="status">
         <div class="manga-job-progress-head"><strong>${escapeHtml(updateStatusText(job))}</strong><span>${Math.round(percent)}%</span></div>
         <div class="manga-job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}"><i style="width:${percent}%"></i></div>
-        ${current}<div class="manga-job-progress-meta">${stats.map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div>
+        ${current}${interrupted}${refreshError}<div class="manga-job-progress-meta">${stats.map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div>
       </div>
     `;
   }
@@ -484,6 +541,11 @@ export function createMangaPage(deps) {
 
   async function startComicUpdate(comicId) {
     if (!comicId || isUpdateRunning(comicUpdate(comicId))) return;
+    const refresh = comicRefreshes.get(comicId);
+    if (refresh) {
+      if (!refresh.pending) await refreshComicAfterUpdate(comicId, refresh.job);
+      return;
+    }
     state.manga.updates[comicId] = { status: "starting", message: "正在启动增量更新" };
     refreshBackgroundView();
     try {
@@ -508,8 +570,16 @@ export function createMangaPage(deps) {
     if (updatePolls.has(comicId)) return updatePolls.get(comicId);
     const polling = (async () => {
       while (isUpdateRunning(comicUpdate(comicId))) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1200));
-        const data = await api(`/api/manga/${encodeURIComponent(comicId)}/update`);
+        const jobId = comicUpdate(comicId).id;
+        const isCurrent = () => {
+          const current = comicUpdate(comicId);
+          return isUpdateRunning(current) && (!jobId || jobId === current.id);
+        };
+        const data = await readRunningMangaJob(`/api/manga/${encodeURIComponent(comicId)}/update`, isCurrent, () => {
+          state.manga.updates[comicId] = { ...comicUpdate(comicId), statusReadInterrupted: true };
+          if (state.manga.comic?.id === comicId) refreshBackgroundView();
+        });
+        if (!data || !isCurrent()) continue;
         state.manga.updates[comicId] = data.job || { status: "idle" };
         if (state.manga.comic?.id === comicId) refreshBackgroundView();
       }
@@ -529,20 +599,26 @@ export function createMangaPage(deps) {
   }
 
   async function refreshComicAfterUpdate(comicId, finishedJob) {
+    const previous = state.manga.updates[comicId];
+    if (isUpdateRunning(previous) || isNewerMangaJob(previous, finishedJob) || comicRefreshes.get(comicId)?.pending) return;
     const generation = readerGeneration;
-    const refreshed = await Promise.all([
+    const refresh = { job: finishedJob, pending: true };
+    comicRefreshes.set(comicId, refresh);
+    if (state.manga.comic?.id === comicId) refreshBackgroundView();
+    const [detailRead, libraryRead] = await Promise.allSettled([
       api(`/api/manga/${encodeURIComponent(comicId)}`),
       readLibrary()
-    ]).catch(error => {
-      if (finishedJob.status !== "failed") throw error;
-      return null;
-    });
-    if (!refreshed) return;
-    const [detail] = refreshed;
-    state.manga.updates[comicId] = detail.update?.status === "running"
-      ? detail.update
-      : finishedJob;
-    if (generation === readerGeneration && state.manga.comic?.id === comicId) {
+    ]);
+    if (comicRefreshes.get(comicId) !== refresh) return;
+    const detail = detailRead.status === "fulfilled" ? detailRead.value : null;
+    if (state.manga.updates[comicId] === previous) {
+      const current = detail?.update;
+      state.manga.updates[comicId] = isUpdateRunning(current) || isNewerMangaJob(current, finishedJob) ? current : finishedJob;
+    }
+    if (isUpdateRunning(comicUpdate(comicId)) || (detail && libraryRead.status === "fulfilled")) {
+      comicRefreshes.delete(comicId);
+    } else refresh.pending = false;
+    if (detail && generation === readerGeneration && state.manga.comic?.id === comicId) {
       state.manga.comic = { ...state.manga.comic, ...detail.comic };
     }
     refreshBackgroundView();
@@ -554,6 +630,7 @@ export function createMangaPage(deps) {
     state.manga.addUrl = value;
     state.manga.addError = "";
     state.manga.addCatalogSyncedJobId = "";
+    addCatalogRefresh = null;
     state.manga.addJob = { status: "starting", message: "正在启动漫画采集", progressPercent: 1 };
     refreshBackgroundView();
     try {
@@ -572,23 +649,33 @@ export function createMangaPage(deps) {
   function watchAddJob(jobId) {
     const pollKey = `add:${jobId}`;
     if (updatePolls.has(pollKey)) return updatePolls.get(pollKey);
+    const isCurrent = () => state.manga.addJob?.id === jobId && isUpdateRunning(state.manga.addJob);
     const polling = (async () => {
-      while (isUpdateRunning(state.manga.addJob)) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1200));
-        const data = await api(`/api/manga/jobs/${encodeURIComponent(jobId)}`);
+      let readingPreview = false;
+      while (isCurrent()) {
+        const data = await readRunningMangaJob(`/api/manga/jobs/${encodeURIComponent(jobId)}`, isCurrent, () => {
+          state.manga.addJob = { ...state.manga.addJob, statusReadInterrupted: true };
+          if (!state.manga.comic) refreshBackgroundView();
+        });
+        if (!data || !isCurrent()) break;
         state.manga.addJob = data.job;
         if (data.job?.comicId) state.manga.updates[data.job.comicId] = data.job;
-        if (data.job?.totalChapters != null && state.manga.addCatalogSyncedJobId !== jobId) {
-          const library = await readLibrary();
-          if (library.comics?.some((comic) => comic.id === data.job.comicId)) {
-            state.manga.addCatalogSyncedJobId = jobId;
-          }
+        if (!readingPreview && isUpdateRunning(data.job) && data.job.totalChapters != null && state.manga.addCatalogSyncedJobId !== jobId) {
+          readingPreview = true;
+          void readLibrary().then(library => {
+            const current = state.manga.addJob;
+            if (current?.id !== jobId || !isUpdateRunning(current)) return;
+            if (library.comics?.some(comic => comic.id === data.job.comicId)) state.manga.addCatalogSyncedJobId = jobId;
+            if (!state.manga.comic) refreshBackgroundView();
+          }).catch(() => {}).finally(() => { readingPreview = false; });
         }
         if (!state.manga.comic) refreshBackgroundView();
       }
-      if (mangaJobNeedsLibraryRefresh(state.manga.addJob)) await refreshLibraryAfterAdd(state.manga.addJob);
-      return state.manga.addJob;
+      const job = state.manga.addJob;
+      if (job?.id === jobId && mangaJobNeedsLibraryRefresh(job)) await refreshLibraryAfterAdd(job);
+      return job;
     })().catch((error) => {
+      if (!isCurrent()) return state.manga.addJob;
       state.manga.addJob = { status: "failed", message: error.message || "漫画采集状态读取失败" };
       state.manga.addError = state.manga.addJob.message;
       if (!state.manga.comic) refreshBackgroundView();
@@ -598,11 +685,38 @@ export function createMangaPage(deps) {
     return polling;
   }
 
+  async function readRunningMangaJob(url, isCurrent, onRetry) {
+    let delay = JOB_STATUS_POLL_INTERVAL_MS;
+    while (isCurrent()) {
+      await new Promise(resolve => window.setTimeout(resolve, delay));
+      if (!isCurrent()) break;
+      try {
+        return await api(url);
+      } catch (error) {
+        if (!isCurrent()) break;
+        const retryDelay = mangaJobReadRetryDelay(error);
+        if (!retryDelay) throw error;
+        if (delay === JOB_STATUS_POLL_INTERVAL_MS) onRetry();
+        delay = retryDelay;
+      }
+    }
+    return null;
+  }
+
   async function refreshLibraryAfterAdd(job) {
-    await readLibrary().catch(error => {
-      if (job.status !== "failed") throw error;
-    });
+    const refresh = { job, version: libraryVersion + 1 };
+    addCatalogRefresh = refresh;
+    await readLibrary().catch(() => {});
+    if (state.manga.addJob === job && addCatalogRefresh === refresh) {
+      setAddCatalogReadError("书库暂时无法刷新。");
+    }
     if (!state.manga.comic) refreshBackgroundView();
+  }
+
+  function setAddCatalogReadError(error) {
+    const input = currentLibraryView(libraryView) && libraryView.page.querySelector(".manga-add-panel input:not(:disabled)");
+    if (input) state.manga.addUrl = input.value;
+    state.manga.addError = error;
   }
 
   async function deleteComicFromLibrary(comic) {
@@ -624,6 +738,7 @@ export function createMangaPage(deps) {
         state.manga.data.comics = state.manga.data.comics.filter((item) => item.id !== comic.id);
       }
       delete state.manga.updates[comic.id];
+      comicRefreshes.delete(comic.id);
       forgetComicState(comic.id);
       if (state.manga.comic?.id === comic.id || readerOwner?.comicId === comic.id) {
         resetReader();
@@ -676,6 +791,12 @@ export function createMangaPage(deps) {
         const olderSnapshot = earlyData && Date.parse(earlyData.comic?.updatedAt) < Date.parse(comic.updatedAt);
         const data = earlyData && !olderSnapshot ? earlyData : await readChapter(comic.id, chapterIndex, owner.controller.signal);
         if (!readerRequestCurrent(owner) || state.manga.comic?.id !== comic.id) return null;
+        let directory = mangaDirectoryHistory(comic.id);
+        if (!options.skipRoute && currentDetailView(read.view)) {
+          directory = { chapterIndex, query: read.view.input.value, accountOwner: captureWebAccount().owner,
+            focus: read.view.rows.get(String(chapterIndex))?.button === document.activeElement };
+          rememberMangaDirectory(comic.id, directory);
+        }
         // Flush the visible source chapter before changing its identity.
         readerPosition?.retain();
         stopReaderPosition();
@@ -687,6 +808,7 @@ export function createMangaPage(deps) {
         saveProgress(comic.id, data.chapter?.index);
         renderView({ position: options.restorePosition ? readingPositionFor(comic.id, data.chapter?.index) : null });
         syncRouteAfterNavigation(options);
+        if (!options.skipRoute && directory) rememberMangaDirectory(comic.id, directory);
         return state.manga.chapter;
       } catch (error) {
         if (!readerRequestCurrent(owner)) return null;
@@ -979,6 +1101,7 @@ export function createMangaPage(deps) {
       addPanel.className = "manga-add-panel";
       const addRunning = isUpdateRunning(state.manga.addJob);
       const addedComic = state.manga.data?.comics?.find((comic) => comic.id === state.manga.addJob?.comicId);
+      const canRetryCatalog = state.manga.addError && mangaJobNeedsLibraryRefresh(state.manga.addJob);
       const progress = jobProgressMarkup(state.manga.addJob);
       if (!addRunning) addPanel.dataset.addViewKey = JSON.stringify([state.manga.addUrl, state.manga.addJob?.id || "", progress, state.manga.addError, addedComic?.id || ""]);
       const currentAdd = () => !state.manga.query && addPanel.isConnected && currentLibraryView(libraryView)
@@ -986,7 +1109,12 @@ export function createMangaPage(deps) {
       addPanel.innerHTML = `
         <div class="manga-add-panel-head"><div><p class="manga-kicker">ADD TO LIBRARY</p><h2>添加新的漫画</h2></div><button type="button" data-action="close" ${addRunning ? "disabled" : ""}>关闭</button></div>
         <label><span>作品链接</span><input type="url" value="${escapeAttr(state.manga.addUrl)}" placeholder="粘贴 smtt6、jmd9/91jmd 或 55comic 作品链接" required ${addRunning ? "disabled" : ""}></label>
-        <div class="manga-add-actions"><button class="manga-primary" type="submit" ${addRunning ? "disabled" : ""}>${state.manga.addJob?.status === "failed" ? "重新添加" : "开始采集"}</button>${addedComic ? '<button class="manga-catalog-button" type="button" data-action="catalog">查看目录</button>' : ""}<small>重复链接会转为增量更新，不会建立重复作品。</small></div>
+        <div class="manga-add-actions">
+          <button class="manga-primary" type="submit" ${addRunning ? "disabled" : ""}>${state.manga.addJob?.status === "failed" ? "重新添加" : "开始采集"}</button>
+          ${addedComic ? '<button class="manga-catalog-button" type="button" data-action="catalog">查看目录</button>' : ""}
+          ${canRetryCatalog ? '<button class="manga-catalog-button" type="button" data-action="reload-catalog">重读书库</button>' : ""}
+          <small>重复链接会转为增量更新，不会建立重复作品。</small>
+        </div>
         ${progress}
         ${state.manga.addError ? `<p class="manga-delete-error" role="alert">${escapeHtml(state.manga.addError)}</p>` : ""}
       `;
@@ -1000,13 +1128,25 @@ export function createMangaPage(deps) {
         state.manga.addOpen = false;
         state.manga.addJob = null;
         state.manga.addError = "";
+        addCatalogRefresh = null;
         renderView();
       });
       addPanel.querySelector('[data-action="catalog"]')?.addEventListener("click", () => { if (currentAdd()) void openComic(addedComic.id); });
+      const catalogRetry = addPanel.querySelector('[data-action="reload-catalog"]');
+      catalogRetry?.addEventListener("click", async () => {
+        if (!currentAdd()) return;
+        catalogRetry.disabled = true;
+        try {
+          await refreshLibraryAfterAdd(state.manga.addJob);
+        } finally {
+          catalogRetry.disabled = false;
+        }
+      });
       page.append(addPanel);
     }
 
-    const status = currentLibraryComicRead() ? null : renderStatus();
+    const failedRead = readerOwner?.type === "library" && readerOwner.libraryReadFailed ? readerOwner : null;
+    const status = currentLibraryComicRead() ? null : renderStatus(failedRead);
     if (status) page.append(status);
     if (comics.length) {
       const grid = document.createElement("div");
@@ -1016,7 +1156,7 @@ export function createMangaPage(deps) {
         updateLibraryCards(view, comics);
       }
       page.append(grid);
-    } else if (!state.manga.loading) {
+    } else if (state.manga.data && !state.manga.loading) {
       const empty = document.createElement("div");
       empty.className = "manga-empty";
       empty.innerHTML = hasLibraryFilters() ? `<strong>没有符合当前筛选的漫画</strong><span>可调整筛选后再试。</span>`
@@ -1045,7 +1185,7 @@ export function createMangaPage(deps) {
       if (!record) {
         record = renderComicCard(comic, view);
         view.cards.set(id, record);
-      } else updateComicCard(record, comic);
+      } else if (record.comic !== comic) updateComicCard(record, comic);
       return record.card;
     });
     const anchor = document.activeElement?.closest?.(".manga-card");
@@ -1084,7 +1224,7 @@ export function createMangaPage(deps) {
       </button>
     `;
     const button = card.querySelector("button"), body = card.querySelector(".manga-card-body");
-    const record = { card, button, cover: card.querySelector(".manga-card-cover"), site: card.querySelector(".manga-card-site"),
+    const record = { comic, card, button, cover: card.querySelector(".manga-card-cover"), site: card.querySelector(".manga-card-site"),
       title: body.querySelector("strong"), author: body.querySelector("span"), chapters: card.querySelector(".manga-card-chapters"), coverUrl: String(comic.coverUrl || "") };
     button.addEventListener("click", () => {
       const id = card.dataset.comicId;
@@ -1122,12 +1262,16 @@ export function createMangaPage(deps) {
     if (image && image.alt !== `《${title}》封面`) image.alt = `《${title}》封面`;
     const caption = placeholder?.querySelector("small");
     if (caption && caption.textContent !== title) caption.textContent = title;
+    record.comic = comic;
   }
 
   function renderDetailHero(comic) {
     const canManage = canManageWebLibrary();
     const update = comicUpdate(comic.id);
     const updateRunning = isUpdateRunning(update);
+    const refresh = comicRefreshes.get(comic.id);
+    const updateLabel = refresh?.pending ? "正在刷新目录" : refresh ? "重试刷新目录" : updateButtonLabel(update);
+    const updateDisabled = updateRunning || (!comic.sourceUrl && !refresh);
     const deleting = state.manga.deletingComicId === comic.id;
     const availableChapters = comic.chapters?.filter(chapterAvailable) || [];
     const wholeDownloadReady = mangaWholeDownloadReady(comic);
@@ -1152,7 +1296,7 @@ export function createMangaPage(deps) {
         <p class="manga-synopsis">${escapeHtml(comic.description || "采集器尚未补齐简介。重新采集元数据后，这里会显示作品剧情简介。")}</p>
         <div class="manga-detail-actions">
           <button class="manga-primary" type="button" data-action="read" ${availableChapters.length ? "" : "disabled"}>${availableChapters.length ? (progressFor(comic.id) ? "继续阅读" : "开始阅读") : "等待首章下载"}</button>
-          ${canManage ? `<button class="manga-update-button" type="button" data-action="update" ${updateRunning || !comic.sourceUrl ? "disabled" : ""}>${escapeHtml(updateButtonLabel(update))}</button>` : ""}
+          ${canManage ? `<button class="manga-update-button" type="button" data-action="update" ${updateDisabled ? "disabled" : ""} ${refresh?.pending ? 'aria-disabled="true" aria-busy="true"' : ""}>${escapeHtml(updateLabel)}</button>` : ""}
           <button type="button" data-action="favorite">${isFavorite(comic.id) ? "已收藏" : "加入收藏"}</button>
           ${wholeDownloadReady
             ? `<a href="/api/manga/${encodeURIComponent(comic.id)}/download">下载整本</a>`
@@ -1160,7 +1304,7 @@ export function createMangaPage(deps) {
           ${comic.sourceUrl ? `<a href="${escapeAttr(comic.sourceUrl)}" target="_blank" rel="noreferrer">查看来源</a>` : ""}
           ${canManage ? `<button class="manga-delete-button" type="button" data-action="delete" ${updateRunning || deleting ? "disabled" : ""}>${deleting ? "正在删除" : "删除漫画"}</button>` : ""}
         </div>
-        ${jobProgressMarkup(update)}
+        ${jobProgressMarkup(update, Boolean(refresh && !refresh.pending))}
         ${state.manga.deleteError ? `<p class="manga-delete-error" role="alert">${escapeHtml(state.manga.deleteError)}</p>` : ""}
       </div>
     `;
@@ -1202,6 +1346,8 @@ export function createMangaPage(deps) {
       <button type="button" class="manga-directory-search-clear" aria-label="清除章节搜索" title="清除章节搜索">×</button>
     `;
     const input = form.querySelector("input"), count = form.querySelector("[role=status]");
+    input.value = directoryReturn?.comicId === comic.id && directoryReturn.generation === readerGeneration
+      ? directoryReturn.query || "" : "";
     const [previous, next, clear] = form.querySelectorAll("button");
     const empty = document.createElement("p");
     empty.className = "manga-directory-search-empty";
@@ -1212,8 +1358,8 @@ export function createMangaPage(deps) {
     list.className = "manga-chapter-list";
     catalog.append(empty, list);
     page.append(header, form, renderDetailHero(comic), catalog);
-    const view = { page, catalog, count, previous, next, empty, list, catalogRows: [], matches: [], matchIndex: -1, rows: new Map(), comicId: comic.id,
-      generation: readerGeneration, query: "", composing: false, candidateSubmit: false, observer: null };
+    const view = { page, catalog, input, count, previous, next, empty, list, catalogRows: [], matches: [], matchIndex: -1, rows: new Map(), comicId: comic.id,
+      generation: readerGeneration, query: normalizeChapterQuery(input.value), composing: false, candidateSubmit: false, observer: null };
     detailView = view;
     const commit = () => {
       if (!currentDetailView(view) || view.composing) return;
@@ -1298,7 +1444,7 @@ export function createMangaPage(deps) {
       if (!retained || retained.tagName !== node.tagName) return node;
       retained.textContent = node.textContent;
       retained.className = node.className;
-      for (const attribute of ["disabled", "title", "aria-label"]) {
+      for (const attribute of ["disabled", "title", "aria-label", "aria-disabled", "aria-busy"]) {
         if (node.hasAttribute(attribute)) retained.setAttribute(attribute, node.getAttribute(attribute));
         else retained.removeAttribute(attribute);
       }
@@ -1466,20 +1612,16 @@ export function createMangaPage(deps) {
     }
     page.querySelectorAll('[data-action="detail"]').forEach((button) => button.addEventListener("click", (event) => {
       if (!currentReaderView(view)) return;
+      const origin = mangaDirectoryHistory(comic.id);
       readerPosition?.retain();
       resetReader({ keepComic: true });
-      directoryReturn = { comicId: comic.id, chapterIndex: chapter.index, generation: readerGeneration };
+      directoryReturn = { comicId: comic.id, chapterIndex: chapter.index, query: origin?.query, generation: readerGeneration,
+        fallbackIndex: origin?.fallbackIndex || origin?.chapterIndex, focus: event.detail === 0, accountOwner: captureWebAccount().owner };
       renderView();
       pushRoute({ mangaComicId: comic.id, mangaChapterIndex: "" });
-      const target = els.workGrid.querySelector('.manga-catalog [aria-current="true"]');
-      if (target) {
-        target.closest(".manga-chapter-row").scrollIntoView({ block: "center", behavior: "instant" });
-        if (event.detail === 0) {
-          const focus = target.disabled ? target.closest(".manga-chapter-row") : target;
-          if (focus !== target) focus.tabIndex = -1;
-          focus.focus({ preventScroll: true });
-        }
-      } else window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+      const { chapterIndex, fallbackIndex, focus, query, accountOwner } = directoryReturn;
+      rememberMangaDirectory(comic.id, { chapterIndex, fallbackIndex, focus, query, accountOwner });
+      revealDirectoryChapter(chapterIndex, focus, fallbackIndex);
     }));
     for (const action of ["previous", "next"]) page.querySelectorAll(`[data-action="${action}"]`).forEach(button => button.addEventListener("click", () => {
       if (!page.isConnected || state.activeView !== "manga" || state.manga.chapter !== chapter
@@ -1552,7 +1694,7 @@ export function createMangaPage(deps) {
     chooseChapter.dataset.action = "choose-chapter";
     chooseChapter.textContent = "选章节";
     chooseChapter.setAttribute("aria-haspopup", "dialog");
-    chooseChapter.addEventListener("click", () => {
+    chooseChapter.addEventListener("click", event => {
       if (!current()) return;
       view.chapterPicker ||= createMangaChapterPicker({
         container: page, trigger: chooseChapter, currentChapter: chapter.index, current,
@@ -1564,7 +1706,7 @@ export function createMangaPage(deps) {
           }
         }
       });
-      view.chapterPicker.open();
+      view.chapterPicker.open({ focusSearch: event.detail === 0 });
     });
     const close = () => {
       if (!current()) return;
@@ -1620,14 +1762,30 @@ export function createMangaPage(deps) {
     return getComputedStyle(bar).position === "sticky" ? Math.max(0, bar.getBoundingClientRect().bottom) : 0;
   }
 
-  function readerPageAt(figures, top = 0) {
-    let start = 0, end = figures.length;
+  function readerPageAt(figures, top, hint) {
+    let start = 0, end = figures.length - 1, rect;
+    // A page number is only a hint. Image loads and viewport changes can move its edges.
+    const hinted = figures[hint].getBoundingClientRect();
+    if (hinted.bottom <= top) {
+      if (hint === end) return { index: hint, rect: hinted };
+      start = hint + 1;
+      const next = figures[start].getBoundingClientRect();
+      if (next.bottom > top || start === end) return { index: start, rect: next };
+      start++;
+    } else {
+      if (hint === 0) return { index: hint, rect: hinted };
+      const previous = figures[hint - 1].getBoundingClientRect();
+      if (previous.bottom <= top) return { index: hint, rect: hinted };
+      end = hint - 1;
+      rect = previous;
+    }
     while (start < end) {
       const middle = Math.floor((start + end) / 2);
-      if (figures[middle].getBoundingClientRect().bottom <= top) start = middle + 1;
-      else end = middle;
+      const candidate = figures[middle].getBoundingClientRect();
+      if (candidate.bottom <= top) start = middle + 1;
+      else { end = middle; rect = candidate; }
     }
-    return Math.min(start, figures.length - 1);
+    return { index: start, rect: rect ?? figures[start].getBoundingClientRect() };
   }
 
   function trackReaderPosition(page, position, { keepScroll = false } = {}) {
@@ -1637,6 +1795,7 @@ export function createMangaPage(deps) {
     if (!figures.length || position?.atStart) position = null;
     const events = new AbortController(), restoreEvents = new AbortController();
     let restoring = Boolean(position), canSave = !position, stopped = false, timer = null, frame = null, settleFrame = null, indicatorFrame = null, observer = null;
+    let indicatorIndex = 0, savedIndex = 0;
     const current = () => !stopped && view?.page === page && currentReaderView(view);
     const indicator = page.querySelector(".manga-page-indicator");
     const updateIndicator = () => {
@@ -1648,7 +1807,9 @@ export function createMangaPage(deps) {
       const readingLine = readerTopInset(page) + 1;
       const lastPage = atEnd && figures.at(-1).getBoundingClientRect();
       const lastVisible = lastPage && lastPage.top < clientHeight && lastPage.bottom > readingLine;
-      const number = lastVisible ? figures.length : readerPageAt(figures, readingLine) + 1;
+      const index = lastVisible ? figures.length - 1 : readerPageAt(figures, readingLine, indicatorIndex).index;
+      indicatorIndex = index;
+      const number = index + 1;
       if (indicator.dataset.page === String(number)) return;
       indicator.dataset.page = String(number);
       indicator.textContent = `第 ${number} / ${figures.length} 页`;
@@ -1660,7 +1821,7 @@ export function createMangaPage(deps) {
     };
     const capture = (inset = 0) => {
       if (!current() || !figures.length) return null;
-      const index = readerPageAt(figures, inset + 1), rect = figures[index].getBoundingClientRect();
+      const { index, rect } = readerPageAt(figures, inset + 1, indicatorIndex);
       if (!rect.height) return null;
       return { page: index, ratio: Math.max(0, Math.min(1, (inset - rect.top) / rect.height)),
         atStart: window.scrollY < 1 || index === 0 && rect.top > inset };
@@ -1669,7 +1830,8 @@ export function createMangaPage(deps) {
       if (position?.fitChange && restoring) finishRestore(true);
       if (!current() || restoring || !canSave || !figures.length) return;
       // Manga pages scroll with the document; the inner pages container only pans horizontally.
-      const index = readerPageAt(figures), rect = figures[index].getBoundingClientRect();
+      const { index, rect } = readerPageAt(figures, 0, savedIndex);
+      savedIndex = index;
       if (!rect.height) return;
       writeReadingPosition(positionKey, comicId, { chapter: Number(chapter.index), page: index,
         ratio: Math.round(Math.max(0, Math.min(1, -rect.top / rect.height)) * 1e6) / 1e6,
@@ -1957,11 +2119,26 @@ export function createMangaPage(deps) {
     return { source, query, sort, favoritesOnly, reading, favoriteSnapshot, progressSnapshot, comics };
   }
 
-  function renderStatus() {
+  function renderStatus(failedLibraryOwner = null) {
     if (!state.manga.loading && !state.manga.status) return null;
     const node = document.createElement("div");
     node.className = "manga-status";
+    node.setAttribute("role", failedLibraryOwner ? "alert" : "status");
     node.textContent = state.manga.status || "正在加载";
+    if (failedLibraryOwner) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "manga-library-open-retry";
+      retry.textContent = "重读书库";
+      retry.addEventListener("click", () => {
+        const source = libraryView;
+        if (!retry.isConnected || !readerRequestCurrent(failedLibraryOwner) || !currentLibraryView(source)
+          || retry.closest(".manga-library") !== source.page) return;
+        if (document.activeElement === retry) source.page.querySelector(".manga-search input")?.focus({ preventScroll: true });
+        void loadLibrary({ skipRoute: true }, source);
+      });
+      node.append(" ", retry);
+    }
     return node;
   }
 

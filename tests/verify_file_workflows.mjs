@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { createFileWorkflowService } from "../src/modules/fanhao/server/workflows/file-workflow-service.js";
@@ -12,6 +12,7 @@ import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const temporary = createVerifiedTempDir("fanhao-file-workflows-");
 const root = temporary.tempDir;
+const cli = fileURLToPath(new URL("../tools/fanhao_file_workflows.mjs", import.meta.url));
 const source = path.join(root, "incoming"), target = path.join(root, "organized"), state = path.join(root, "state");
 fs.mkdirSync(source); fs.mkdirSync(target);
 const indexed = [];
@@ -63,8 +64,11 @@ try {
   await restored.close();
 
   await assert.rejects(service.preview({ kind: "migrate", source: {}, target }), /完整路径/);
-  for (const phase of ["copying", "copied", "published", "source-removed", "done"]) await verifyRecovery(phase);
+  for (const phase of ["copying", "copied", "copied-before-link", "published", "source-removed", "done"]) await verifyRecovery(phase);
+  await verifyNativeCopyRecovery();
+  await verifyReplacedTemporary();
   await verifyStopAndLocks();
+  await verifyUnrelatedLockStatus();
   for (const versioned of [true, false]) await verifyIndexChangeDuringCopy(versioned);
   for (const changed of ["source", "target"]) await verifyFileChangeDuringFinalHash(changed);
   for (const phase of ["stat", "scan", "stat-error"]) await verifyPreviewShutdown(phase);
@@ -154,7 +158,6 @@ function verifyCliIndexedGuard() {
   const file = path.join(incoming, "ABC-123.mp4"); fs.writeFileSync(file, "indexed-cli-fixture");
   const database = path.join(fixture, "core.sqlite"), db = new DatabaseSync(database);
   db.exec("CREATE TABLE local_files(file_path TEXT)"); db.prepare("INSERT INTO local_files VALUES (?)").run(file); db.close();
-  const cli = fileURLToPath(new URL("../tools/fanhao_file_workflows.mjs", import.meta.url));
   const output = execFileSync(process.execPath, [cli, "--data-dir", data, "--core-db", database, "--root", incoming, "--root", destination, "--source", incoming, "--target", destination], { encoding: "utf8", windowsHide: true });
   assert.equal(JSON.parse(output).totalFiles, 0); assert(fs.existsSync(file));
 }
@@ -169,10 +172,14 @@ async function verifyRecovery(phase) {
   const journal = path.join(dataDir, "file-workflows", `${plan.id}.json`);
   const job = JSON.parse(fs.readFileSync(journal, "utf8")), item = job.items[0];
   const temporaryFile = `${item.target}.fanhao-${plan.id}-0.partial`;
-  fs.copyFileSync(file, temporaryFile);
-  item.hash = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-  item.phase = phase === "source-removed" ? "published" : phase;
-  if (phase !== "copying") fs.linkSync(temporaryFile, item.target);
+  const legacyPartial = "recovery";
+  if (phase === "copying") fs.writeFileSync(temporaryFile, legacyPartial);
+  else {
+    fs.copyFileSync(file, temporaryFile);
+    item.hash = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  }
+  item.phase = phase === "source-removed" ? "published" : phase === "copied-before-link" ? "copied" : phase;
+  if (!["copying", "copied-before-link"].includes(phase)) fs.linkSync(temporaryFile, item.target);
   if (["source-removed", "done"].includes(phase)) fs.unlinkSync(file);
   job.status = "running"; fs.writeFileSync(journal, JSON.stringify(job));
   const recovered = createFileWorkflowService(options);
@@ -181,8 +188,70 @@ async function verifyRecovery(phase) {
     recovered.run(plan.id);
     assert.equal((await settle(plan.id, recovered)).status, "completed", phase);
     assert.equal(fs.readFileSync(item.target, "utf8"), "recovery-fixture");
-    assert(!fs.existsSync(file)); assert(!fs.existsSync(temporaryFile), `${phase} must clean its publication link`);
+    assert(!fs.existsSync(file));
+    if (phase === "copying") {
+      assert.equal(fs.readFileSync(temporaryFile, "utf8"), legacyPartial, "legacy recovery preserves its unverified partial");
+      assert.deepEqual(fs.readdirSync(destination).sort(), [path.basename(item.target), path.basename(temporaryFile)].sort());
+    } else assert(!fs.existsSync(temporaryFile), `${phase} must clean its publication link`);
   } finally { await recovered.close(); }
+}
+
+async function verifyNativeCopyRecovery() {
+  const fixture = path.join(root, "native-copy"), dataDir = path.join(fixture, "state");
+  const incoming = path.join(fixture, "incoming"), destination = path.join(fixture, "destination");
+  fs.mkdirSync(incoming, { recursive: true }); fs.mkdirSync(destination);
+  const source = path.join(incoming, "fixture.txt"), target = path.join(destination, "fixture.txt");
+  const contents = "original fixture bytes";
+  const alternate = ":fanhaoFixture", metadata = "alternate stream fixture";
+  fs.writeFileSync(source, contents);
+  if (process.platform === "win32") fs.writeFileSync(`${source}${alternate}`, metadata);
+  fs.chmodSync(source, process.platform === "win32" ? 0o444 : 0o540);
+  const mode = fs.statSync(source).mode & 0o7777;
+  const options = { dataDir, roots: [incoming, destination] };
+  const first = createFileWorkflowService(options), resumed = createFileWorkflowService(options);
+  const copyFile = fsp.copyFile;
+  try {
+    const plan = await first.preview({ kind: "migrate", source: incoming, target: destination });
+    const stage = `${target}.fanhao-${plan.id}-0.partial`;
+    const journal = path.join(dataDir, "file-workflows", `${plan.id}.json`);
+    fsp.copyFile = async (file, temporary, flags) => {
+      if (file !== source) return copyFile(file, temporary, flags);
+      const [item] = JSON.parse(fs.readFileSync(journal, "utf8")).items;
+      assert.equal(item.phase, "copying");
+      assert.equal(item.temporaryIdentity, null, "a partial must not claim a file identity before the native copy returns");
+      assert.equal(temporary, stage);
+      assert.equal(flags, fs.constants.COPYFILE_EXCL);
+      fs.writeFileSync(temporary, contents.slice(0, 7), { flag: "wx" });
+      throw new Error("controlled copy interruption");
+    };
+    first.run(plan.id);
+    const interrupted = await settle(plan.id, first);
+    assert.equal(interrupted.status, "blocked");
+    assert.match(interrupted.error, /controlled copy interruption/);
+    await first.close();
+    assert.equal(fs.readFileSync(stage, "utf8"), contents.slice(0, 7));
+    assert.equal(fs.readFileSync(source, "utf8"), contents);
+    fsp.copyFile = copyFile;
+    resumed.run(plan.id);
+    assert.equal((await settle(plan.id, resumed)).status, "completed");
+    const [completed] = JSON.parse(fs.readFileSync(journal, "utf8")).items;
+    const { dev, ino, birthtimeNs } = fs.lstatSync(target, { bigint: true });
+    assert.notEqual(completed.temporaryId, plan.id);
+    assert.equal(completed.temporaryIdentity, `${dev}:${ino}:${birthtimeNs}`);
+    assert.equal(fs.readFileSync(target, "utf8"), contents);
+    assert.equal(fs.statSync(target).mode & 0o7777, mode, "the verified destination keeps the source mode");
+    if (process.platform === "win32") {
+      assert.equal(fs.existsSync(`${target}${alternate}`), true, "migration must not drop the source's NTFS alternate stream");
+      assert.equal(fs.readFileSync(`${target}${alternate}`, "utf8"), metadata);
+    }
+    assert.equal(fs.readFileSync(stage, "utf8"), contents.slice(0, 7), "recovery preserves the unverified partial");
+    assert.equal(fs.existsSync(`${target}.fanhao-${completed.temporaryId}-0.partial`), false);
+    assert.equal(fs.existsSync(source), false);
+  } finally {
+    fsp.copyFile = copyFile;
+    await first.close();
+    await resumed.close();
+  }
 }
 
 async function verifyStopAndLocks() {
@@ -203,8 +272,120 @@ async function verifyStopAndLocks() {
     const remaining = stopped.items.find((item) => item.phase !== "done"); indexedNow.push(remaining.source);
     first.run(plan.id); assert.equal((await settle(plan.id, first)).status, "blocked");
     assert(fs.existsSync(remaining.source), "newly indexed source must be kept"); indexedNow.length = 0;
-    first.run(plan.id); assert.equal((await settle(plan.id, first)).status, "completed");
+    first.run(plan.id);
+    const resumed = await settle(plan.id, first);
+    assert.equal(resumed.status, "completed", resumed.error);
   } finally { await first.close(); await second.close(); }
+}
+
+async function verifyReplacedTemporary() {
+  for (const phase of ["copying", "copied", "planned"]) {
+    const fixture = path.join(root, `temp-collision-${phase}`), dataDir = path.join(fixture, "state");
+    const incoming = path.join(fixture, "incoming"), destination = path.join(fixture, "destination");
+    fs.mkdirSync(incoming, { recursive: true }); fs.mkdirSync(destination);
+    const source = path.join(incoming, "fixture.txt");
+    const sourceBytes = "original fixture bytes", replacementBytes = "different saved bytes";
+    fs.writeFileSync(source, sourceBytes);
+    const owner = createFileWorkflowService({ dataDir, roots: [incoming, destination] });
+    try {
+      const plan = await owner.preview({ kind: "migrate", source: incoming, target: destination });
+      const journalPath = path.join(dataDir, "file-workflows", `${plan.id}.json`);
+      const job = JSON.parse(fs.readFileSync(journalPath, "utf8"));
+      const [item] = job.items;
+      const stage = `${item.target}.fanhao-${plan.id}-0.partial`;
+      if (phase === "copied") {
+        item.hash = crypto.createHash("sha256").update(sourceBytes).digest("hex");
+        item.phase = "copied";
+        job.status = "running";
+        fs.writeFileSync(journalPath, JSON.stringify(job));
+      } else if (phase === "copying") {
+        fs.writeFileSync(stage, sourceBytes.slice(0, 7));
+        const { dev, ino, birthtimeNs } = fs.lstatSync(stage, { bigint: true });
+        item.temporaryIdentity = `${dev}:${ino}:${birthtimeNs}`;
+        item.phase = "copying";
+        job.status = "running";
+        fs.writeFileSync(journalPath, JSON.stringify(job));
+        fs.renameSync(stage, `${stage}.earlier`);
+      }
+      fs.writeFileSync(stage, replacementBytes);
+      let blocked;
+      if (phase !== "planned") {
+        const database = path.join(fixture, "core.sqlite"), db = new DatabaseSync(database);
+        db.exec("CREATE TABLE local_files(file_path TEXT)");
+        db.close();
+        const processResult = spawnSync(process.execPath,
+          [cli, "--data-dir", dataDir, "--core-db", database, "--root", incoming, "--root", destination, "--run", plan.id],
+          { encoding: "utf8", windowsHide: true, timeout: 5000 });
+        assert.ifError(processResult.error);
+        assert.equal(fs.existsSync(stage), true, `${phase}: the CLI must preserve the different staged file`);
+        assert.equal(processResult.status, 1, processResult.stderr);
+        blocked = JSON.parse(processResult.stdout);
+      } else {
+        owner.run(plan.id);
+        blocked = await settle(plan.id, owner);
+      }
+      assert.equal(blocked.status, "blocked", `${phase}: an unrelated staging-path file must stop publication`);
+      assert.match(blocked.error, /临时文件/);
+      assert.equal(fs.readFileSync(stage, "utf8"), replacementBytes);
+      assert.equal(fs.readFileSync(source, "utf8"), sourceBytes);
+      assert.equal(fs.existsSync(item.target), false);
+      const saved = `${stage}.preserved`;
+      fs.renameSync(stage, saved);
+      owner.run(plan.id);
+      assert.equal((await settle(plan.id, owner)).status, "completed");
+      assert.equal(fs.readFileSync(saved, "utf8"), replacementBytes);
+      assert.equal(fs.readFileSync(item.target, "utf8"), sourceBytes);
+    } finally { await owner.close(); }
+  }
+}
+
+async function verifyUnrelatedLockStatus() {
+  const fixture = path.join(root, "execution-owner"), dataDir = path.join(fixture, "state");
+  const abandoned = path.join(fixture, "abandoned"), incoming = path.join(fixture, "incoming"), destination = path.join(fixture, "destination");
+  for (const folder of [abandoned, incoming, destination]) fs.mkdirSync(folder, { recursive: true });
+  const oldFile = path.join(abandoned, "old.txt"), newFile = path.join(incoming, "new.txt");
+  fs.writeFileSync(oldFile, "interrupted fixture");
+  fs.writeFileSync(newFile, "running fixture");
+  const options = { dataDir, roots: [abandoned, incoming, destination] };
+  const runner = createFileWorkflowService(options), observer = createFileWorkflowService(options);
+  const oldPlan = await runner.preview({ kind: "migrate", source: abandoned, target: destination });
+  const journal = path.join(dataDir, "file-workflows", `${oldPlan.id}.json`);
+  const crashed = JSON.parse(fs.readFileSync(journal, "utf8"));
+  fs.writeFileSync(journal, JSON.stringify({ ...crashed, status: "running" }));
+  assert.equal(observer.detail(oldPlan.id).status, "interrupted");
+  const newPlan = await runner.preview({ kind: "migrate", source: incoming, target: destination });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const copyFile = fsp.copyFile;
+  fsp.copyFile = async (from, ...args) => {
+    if (from === newFile) {
+      entered.resolve();
+      await release.promise;
+    }
+    return copyFile(from, ...args);
+  };
+  try {
+    runner.run(newPlan.id);
+    await Promise.race([entered.promise, delay(3000, undefined, { ref: false }).then(() => assert.fail("expected the active job to own the copy"))]);
+    assert.equal(observer.detail(newPlan.id).status, "running");
+    assert.equal(observer.detail(oldPlan.id).status, "interrupted", "a live lock for a different job cannot revive an interrupted journal");
+    const statuses = new Map(observer.list().map(({ id, status }) => [id, status]));
+    assert.equal(statuses.get(newPlan.id), "running");
+    assert.equal(statuses.get(oldPlan.id), "interrupted");
+    assert.throws(() => observer.run(oldPlan.id), /另一个服务/, "interrupted status cannot bypass the active execution lock");
+    release.resolve();
+    assert.equal((await settle(newPlan.id, runner)).status, "completed");
+    await runner.close();
+    assert.equal(fs.readFileSync(oldFile, "utf8"), "interrupted fixture");
+    observer.run(oldPlan.id);
+    assert.equal((await settle(oldPlan.id, observer)).status, "completed");
+    assert.equal(fs.readFileSync(path.join(destination, "new.txt"), "utf8"), "running fixture");
+    assert.equal(fs.readFileSync(path.join(destination, "old.txt"), "utf8"), "interrupted fixture");
+  } finally {
+    release.resolve();
+    fsp.copyFile = copyFile;
+    await runner.close();
+    await observer.close();
+  }
 }
 
 async function verifyIndexChangeDuringCopy(versioned) {

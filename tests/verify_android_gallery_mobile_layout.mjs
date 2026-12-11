@@ -327,6 +327,93 @@ try {
       await shelf.waitFor({ state: "hidden" });
     } finally { releaseOld(); await page.close(); }
   });
+  for (const selection of ["continue watching", "episode picker", "cached manual override", "retired route"]) {
+    await run(`media: detail retry preserves only the current ${selection} playback action`, async () => {
+      const page = await newPage(viewports[0]);
+      const picker = selection === "episode picker", cached = selection === "cached manual override";
+      const id = picker ? "fixture-media-layout-episode-2" : "fixture-media-layout-movie-1";
+      let detailReads = 0, failed = false, releaseRetry, markRetry, retryFinished;
+      const retryGate = new Promise(resolve => { releaseRetry = resolve; });
+      const retryStarted = new Promise(resolve => { markRetry = resolve; });
+      const retryDone = new Promise(resolve => { retryFinished = resolve; });
+      await page.addInitScript(() => {
+        window.resumeBridgeCalls = [];
+        window.Capacitor = { Plugins: { FanHaoPlayer: {
+          async play(options) { window.resumeBridgeCalls.push(options); return { opened: true }; }
+        } } };
+      });
+      await page.route(url => url.pathname === "/api/gallery-media/continue-watching", route => route.fulfill({
+        json: { items: [{ id, title: "重试后继续观看的电影", percent: 46 }] }
+      }));
+      await page.route(url => url.pathname === `/api/gallery-media/${id}`, async route => {
+        detailReads++;
+        if (!failed && (!cached || detailReads > 1)) {
+          failed = true;
+          await route.fulfill({ status: 503, json: { error: "合成详情暂时失效" } });
+          return;
+        }
+        if (selection === "retired route" && detailReads === 2) {
+          markRetry();
+          await retryGate;
+          try { await route.fulfill({ json: { item: { id, mediaKind: "movie", exists: true,
+            streamUrl: "/fixture/resume.mp4", progress: { position: 55, duration: 120 } } } }); }
+          catch { /* The real client may abort the retired fetch. */ }
+          finally { retryFinished(); }
+          return;
+        }
+        const response = await route.fetch(), { item } = await response.json();
+        await route.fulfill({ json: { item: { ...item, exists: true, streamUrl: "/fixture/resume.mp4",
+          progress: { position: 55, duration: 120 } } } });
+      });
+      await page.route(url => url.pathname.startsWith("/api/playinfo/"), route => route.fulfill({ json: { mode: "direct", duration: 120 } }));
+      try {
+        await launch(page, "影视布局压力（长片名、剧名与文件信息）", { reuseMediaFixture: true });
+        if (picker) {
+          await galleryMode(page, "电视剧");
+          await page.locator(".media-poster-card").click();
+          await page.locator(".media-episode-card").first().click();
+          await page.getByRole("button", { name: "选集", exact: true }).click();
+          await page.getByRole("dialog", { name: "选集" }).locator(".media-episode-picker-choice").nth(1).click();
+        } else {
+          if (cached) {
+            await page.locator(".media-poster-card").first().click();
+            await page.locator(".media-native-play-surface").waitFor();
+            await page.locator(".media-back-action").click();
+          }
+          await page.getByRole("button", { name: /重试后继续观看的电影/ }).click();
+        }
+        const retry = page.getByRole("button", { name: "重新读取详情" });
+        await retry.waitFor({ timeout: 5000 });
+        const oldRetry = await retry.elementHandle();
+        assert.equal(await page.evaluate(() => window.resumeBridgeCalls.length), 0);
+        if (cached) await page.getByRole("button", { name: "从头播放", exact: true }).click();
+        else await retry.click();
+        if (selection === "retired route") {
+          const waitLimit = AbortSignal.timeout(5000);
+          await Promise.race([retryStarted, new Promise((_, reject) => waitLimit.addEventListener("abort",
+            () => reject(new Error("The detail retry never reached the held read")), { once: true }))]);
+          await page.evaluate(() => history.back());
+          await page.locator(".media-poster-card").first().waitFor();
+          releaseRetry();
+          await retryDone;
+          await page.locator(".media-poster-card").first().click();
+          await page.locator(".media-native-play-surface").waitFor();
+          await frames(page);
+          assert.deepEqual(await page.evaluate(() => window.resumeBridgeCalls), [], "ordinary reopening must not resume the retired attempt");
+          assert.equal(detailReads, 3);
+        } else {
+          await page.waitForFunction(() => window.resumeBridgeCalls.length === 1, null, { timeout: 5000 });
+          const [call] = await page.evaluate(() => window.resumeBridgeCalls);
+          assert.deepEqual([call.videoId, call.position], [id, cached ? 0 : 55]);
+          assert.equal(detailReads, cached || picker ? 3 : 2, "keep the shelf's single fresh-detail read and the picker's existing playback confirmation");
+        }
+        await oldRetry.evaluate(button => button.click());
+        await frames(page);
+        assert.equal(await page.evaluate(() => window.resumeBridgeCalls.length), selection === "retired route" ? 0 : 1,
+          "a displaced retry control cannot open a second player");
+      } finally { releaseRetry(); await page.close(); }
+    });
+  }
   await run("media: 320px older server without continue watching still opens an ordinary catalogue detail", async () => {
     const page = await newPage(viewports[0]);
     let reads = 0;
@@ -809,17 +896,27 @@ try {
       await search.fill("没有这条记录");
       await dialog.getByText("没有匹配的套图", { exact: true }).waitFor();
       await search.fill("合成浏览记录 19");
-      await page.evaluate(() => {
+      const updateHistoryPage = index => page.evaluate(index => {
         const key = `fanhao.android.photoReadingPositions.v1:${JSON.stringify([location.origin, "guest"])}`;
         const history = JSON.parse(localStorage.getItem(key));
-        history.find(record => record.id === "history-19").page = 27;
+        history.find(record => record.id === "history-19").page = index;
         localStorage.setItem(key, JSON.stringify(history));
-      });
-      await dialog.getByRole("button", { name: "移除「合成浏览记录 19」的浏览记录", exact: true }).click();
-      await dialog.getByText("无法移除这条浏览记录，请重新打开后重试", { exact: true }).waitFor();
-      await dialog.getByRole("button", { name: /合成浏览记录 19.*第 20 张/u }).click();
-      await dialog.getByText("浏览位置已更新，请重新选择", { exact: true }).waitFor();
-      await dialog.getByRole("button", { name: /合成浏览记录 19.*第 27 张/u }).waitFor();
+      }, index);
+      await updateHistoryPage(27);
+      const staleRemove = dialog.getByRole("button", { name: "移除「合成浏览记录 19」的浏览记录", exact: true });
+      await staleRemove.click();
+      assert.equal(await dialog.getByRole("status").textContent(), "浏览位置已更新，请重新选择");
+      assert.equal(await search.inputValue(), "合成浏览记录 19");
+      assert.equal(await search.evaluate(node => node === document.activeElement), true);
+      const updatedResume = dialog.getByRole("button", { name: /合成浏览记录 19.*第 27 张/u });
+      assert.equal(await updatedResume.isVisible(), true);
+      await updateHistoryPage(28);
+      await updatedResume.click();
+      assert.equal(await dialog.getByRole("status").textContent(), "浏览位置已更新，请重新选择");
+      assert.equal(await dialog.getByRole("button", { name: /合成浏览记录 19.*第 28 张/u }).isVisible(), true);
+      await staleRemove.click();
+      await dialog.getByText("已移除浏览记录 · 剩余 38 条", { exact: true }).waitFor();
+      assert.equal(await dialog.locator("li").count(), 0, "only a new click may remove the updated record");
       await search.fill(" album 湖畔 ");
       assert.equal(await dialog.locator("li").count(), 1);
       assert.deepEqual(requests, [], "reading, filtering and removing positions use device storage");
@@ -831,6 +928,75 @@ try {
       assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
       assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
       await shelf.getByText(title, { exact: true }).waitFor();
+    } finally { await page.close(); }
+  });
+  for (const fromHistory of [false, true]) await run(`photo: failed album open retries in place from ${fromHistory ? "history" : "collection"}`, async () => {
+    const page = await newPage(viewports[0]);
+    const id = "fixture-photo-album", title = "合成套图：湖畔晨光";
+    const revision = "d".repeat(24), total = 30;
+    if (fromHistory) await page.addInitScript(record => {
+      const run = /^\/run\/([a-f0-9-]{36})\//.exec(location.pathname);
+      if (!run) return;
+      const key = `gallery-navigation-fixture:${run[1]}:fanhao.android.photoReadingPositions.v1:${JSON.stringify([location.origin, "guest"])}`;
+      localStorage.setItem(key, JSON.stringify([record]));
+    }, { id, title, page: 22, revision });
+    const metadataRequests = [];
+    await page.route(url => url.origin === origin && url.pathname === `/api/photo-sets/${id}`, async route => {
+      const params = new URL(route.request().url()).searchParams;
+      const offset = Number(params.get("imageOffset") || 0), limit = params.get("imageLimit");
+      metadataRequests.push({ offset, limit });
+      if (offset === 0 && metadataRequests.length <= 2) {
+        await route.fulfill({ status: 503, json: { error: "合成套图暂时读取失败" } });
+        return;
+      }
+      const length = Math.min(total - offset, limit === "all" ? total : Number(limit || 12));
+      await route.fulfill({ json: { album: { id, title, type: "photo", category: "我喜欢的", size: 1024,
+        updatedAt: "2026-01-01T00:00:00.000Z", imageCount: total, imageRevision: revision,
+        imageOffset: offset, imageLimit: length, imagesTruncated: length < total,
+        coverUrl: "/fixture/poster/photo-one.svg",
+        images: Array.from({ length }, (_, index) => ({ index: offset + index + 1,
+          name: `合成图片 ${offset + index + 1}`, url: `/media/gallery/${id}/${offset + index + 1}` })) } } });
+    });
+    await page.route(url => url.origin === origin && url.pathname.startsWith(`/media/gallery/${id}/`), route => route.fulfill({
+      contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>'
+    }));
+    try {
+      await launch(page, "新建隔离运行并打开真实页面", { reusePhotoFixture: true });
+      if (!fromHistory) await page.locator(".photo-collection-card").click();
+      const origin = fromHistory ? page.getByRole("region", { name: "继续浏览套图" }).getByRole("button", { name: /第 22 张/u })
+        : page.locator(".photo-album-card");
+      const originHash = new URL(page.url()).hash;
+      const back = () => page.evaluate(() => window.fanhaoHandleNativeBack());
+      const retry = page.getByRole("button", { name: "重新读取套图", exact: true });
+      const openAndFail = async () => {
+        await origin.click();
+        await page.getByText("合成套图暂时读取失败", { exact: true }).waitFor();
+        assert.equal(await retry.isVisible(), true, "the failed detail exposes an in-place retry");
+      };
+      await openAndFail();
+      const retired = await retry.elementHandle();
+      assert.equal(await back(), true);
+      await origin.waitFor();
+      await retired.evaluate(button => button.click());
+      assert.equal(metadataRequests.length, 1, "the retired retry cannot start another read");
+      await openAndFail();
+      const failedHash = new URL(page.url()).hash;
+      await visibleTail(retry, "the retry button is fully reachable at 320px");
+      assert((await retry.boundingBox()).height >= 44);
+      await retry.evaluate(button => { button.click(); button.click(); });
+      if (fromHistory) {
+        await page.locator('.media-viewer-stage[data-image-state="ready"]').waitFor();
+        assert.equal(await page.locator(".media-viewer-count").textContent(), "22 / 30");
+        assert.equal(await back(), true);
+      } else {
+        await page.locator(".photo-preview-tile").first().waitFor();
+      }
+      assert.equal(new URL(page.url()).hash, failedHash, "retry keeps the current route");
+      assert.equal(metadataRequests.filter(({ offset }) => offset === 0).length, 3, "two opens and one retry read the original album once each");
+      assert(metadataRequests.every(({ limit }) => limit !== "all"));
+      assert.equal(await back(), true);
+      await origin.waitFor();
+      assert.equal(new URL(page.url()).hash, originHash, "retry does not add a duplicate Back entry");
     } finally { await page.close(); }
   });
   await run("default: 320x568 original photo, movies and series remain reachable", async () => {

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import { assertSourceSnapshot, LOCAL_REIMPORT_TEMP_PREFIX, MAX_LOCAL_REIMPORT_ARTIFACT_BYTES, samePath, sourceIdentity } from "./local-reimport-artifact.js";
+import { assertSourceSnapshot, isSourceDescendant, LOCAL_REIMPORT_TEMP_PREFIX, MAX_LOCAL_REIMPORT_ARTIFACT_BYTES, samePath, sourceIdentity } from "./local-reimport-artifact.js";
 
 const MAX_PROCESS_OUTPUT_BYTES = 2 * 1024 * 1024;
 
@@ -31,21 +31,29 @@ export function createNovelReimportService({
     stopTask = null; accepting = true;
   }
 
-  async function reimport(bookId, body = {}, { signal } = {}) {
+  async function reimport(bookId, body = {}, { signal, sourceRealm, catalogRevision } = {}) {
     if (!accepting) throw stopped();
     if (signal?.aborted) throw cancelled();
     const metadata = novelStore.bookMeta(bookId);
     const current = metadata?.book;
+    if ((sourceRealm !== undefined && sourceRealm !== metadata?.sourceRealm)
+        || (catalogRevision !== undefined && catalogRevision !== metadata?.catalogRevision)) {
+      throw failure("NOVEL_REIMPORT_BOOK_CHANGED", "书籍或书库已变化，请重新打开后再导入", 409);
+    }
     if (!current) return null;
     if (["text", "content", "contentBase64", "content_base64"].some((key) => Object.hasOwn(body || {}, key))) {
-      const imported = await novelStore.reimportBook(bookId, body);
+      const imported = await novelStore.reimportBook(bookId, body, {
+        sourceRealm: metadata.sourceRealm, catalogRevision: metadata.catalogRevision
+      });
       return imported ? result(imported.book) : null;
     }
     const sourcePath = String(current.sourcePath || "");
     if (sourcePath.startsWith("collector://")) {
       const sourceUrl = String(current.relativePath || "").trim();
       if (!sourceUrl) throw failure("NOVEL_REIMPORT_SOURCE", "这本书没有可用的采集来源网址", 400);
-      const queued = await collectionService.createTask({ name: `重新采集：${current.title || "网页小说"}`, url: sourceUrl, adapterId: "auto", mode: "collect" });
+      const queued = await collectionService.createTask({ name: `重新采集：${current.title || "网页小说"}`, url: sourceUrl, adapterId: "auto", mode: "collect" }, {
+        expectedBook: { bookId: current.id, sourceRealm: metadata.sourceRealm, catalogRevision: metadata.catalogRevision }
+      });
       return { kind: "collection", book: current, task: queued.task, message: "已创建重新采集任务" };
     }
     if (sourcePath.startsWith("upload://")) throw failure("NOVEL_REIMPORT_SOURCE", "这本书由浏览器上传，请选择 TXT 文件重新导入", 400);
@@ -223,8 +231,8 @@ function resolveLocalSource(book) {
   const sourcePath = String(book.sourcePath || "").trim(), sourceRoot = String(book.sourceRoot || "").trim();
   if (!path.isAbsolute(sourcePath) || !path.isAbsolute(sourceRoot)) throw failure("NOVEL_REIMPORT_SOURCE", "这本书没有有效的本地 TXT 来源目录", 400);
   if (!fs.existsSync(sourcePath) || !fs.existsSync(sourceRoot)) throw failure("NOVEL_REIMPORT_SOURCE", "原始 TXT 文件或所在目录不存在", 404);
-  const resolvedPath = fs.realpathSync(sourcePath), resolvedRoot = fs.realpathSync(sourceRoot), relative = path.relative(resolvedRoot, resolvedPath);
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative) || path.extname(resolvedPath).toLowerCase() !== ".txt" || !fs.statSync(resolvedPath).isFile()) throw failure("NOVEL_REIMPORT_SOURCE", "原始 TXT 不在登记目录内或不是有效 TXT 文件", 400);
+  const resolvedPath = fs.realpathSync(sourcePath), resolvedRoot = fs.realpathSync(sourceRoot);
+  if (!isSourceDescendant(resolvedRoot, resolvedPath) || path.extname(resolvedPath).toLowerCase() !== ".txt" || !fs.statSync(resolvedPath).isFile()) throw failure("NOVEL_REIMPORT_SOURCE", "原始 TXT 不在登记目录内或不是有效 TXT 文件", 400);
   return { sourcePath: resolvedPath, sourceRoot: resolvedRoot };
 }
 function defer() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }

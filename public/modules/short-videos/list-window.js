@@ -184,8 +184,9 @@ export function createShortVideoListWindow(dependencies) {
       if (coverUrl && wasCoverLoaded(video.id)) {
         rememberLoadedCoverId(video.id);
         const image = card.querySelector("img.short-video-cover-image");
-        if (image) {
-          image.src = coverUrl;
+        const mountedSource = image?.getAttribute("src");
+        if (image && (mountedSource !== coverUrl || !image.classList.contains("is-loaded"))) {
+          if (mountedSource !== coverUrl) image.src = coverUrl;
           image.dataset.loaded = "1";
           image.classList.add("is-loaded");
           delete image.dataset.src;

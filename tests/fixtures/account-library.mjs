@@ -126,18 +126,31 @@ export function createAccountLibraryFixture() {
     userStateSummary: progress.userStateSummary
   };
   let holdBody = null;
+  let favoriteReplay = null;
   const auth = createAuthServices({ authSecretPath: path.join(root, "auth-secret.txt"), accountsDbPath: path.join(root, "accounts.sqlite"),
     remoteWebPassword: "", ensureDataDir: noop, readBodyText, sendJson, sendHtml, redirect });
   const errors = [];
   const app = createRequestHandler({ ...auth, runForUser: scoped.runForUser, attachAccessAnalytics: noop, attachAccessLogger: noop,
     async routeApi(req, res, url) {
+      const replay = req.method === "POST" && url.pathname === favoriteReplay?.endpoint ? favoriteReplay : null;
+      const warmingReplay = favoriteReplay && url.pathname === "/api/favorite-folders" && url.searchParams.has("fixtureReplayWarm");
+      if (warmingReplay) favoriteReplay.warmSocket = req.socket;
+      // The replay probe needs a reused socket. Leave only its warm request in the browser's idle pool.
+      else if (favoriteReplay && !replay) res.setHeader("Connection", "close");
+      let dropFavoriteReceipt = false;
       const readJsonBody = async () => {
         const body = JSON.parse((await readBodyText(req)) || "{}");
+        if (replay) dropFavoriteReceipt = replay.requests.push({ body, socket: req.socket }) === 1;
         if (holdBody && body.fixtureHold) { const hold = holdBody; holdBody = null; hold.enter(); await hold.promise; }
         return body;
       };
       if (await routeUserStateApi(req, res, url, { ...shared, collectionQueryService: collection, readJsonBody,
-        resolvePlayableVideoFile: (id) => library.filesById.get(id), sendJson, notFound: () => sendText(res, 404, "missing") })) return true;
+        resolvePlayableVideoFile: (id) => library.filesById.get(id),
+        sendJson: (response, status, payload) => {
+          if (dropFavoriteReceipt && status === 200) return response.destroy();
+          sendJson(response, status, payload);
+        },
+        notFound: () => sendText(res, 404, "missing") })) return true;
       if (await routeLibraryReadApi(req, res, url, libraryReadDeps)) return true;
       let result;
       if (url.pathname === "/api/works") result = query.listPayload(url);
@@ -153,6 +166,12 @@ export function createAccountLibraryFixture() {
     sendJson, sendHtml, sendText, logError: (...args) => { errors.push(args); console.error(...args); } });
   let server;
   return { root, legacy, scoped, favorite, progress, query, detail, people, collection, presenter, ranking, studio, prefix, library, errors, originalLegacy,
+    dropFirstFavoriteToggleReceipt(workId) {
+      const probe = { endpoint: `/api/favorites/${encodeURIComponent(workId)}`, requests: [], warmSocket: null,
+        finish() { if (favoriteReplay === probe) favoriteReplay = null; } };
+      favoriteReplay = probe;
+      return probe;
+    },
     pauseNextBody() {
       let release, enter;
       const promise = new Promise((resolve) => { release = resolve; });

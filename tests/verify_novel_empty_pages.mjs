@@ -30,8 +30,10 @@ async function factoryFromSource(text) {
 const previousFactory = await factoryFromSource(source), zeroOnlyFactory = await factoryFromSource(zeroOnlySource);
 const countFirstFactory = await factoryFromSource(countFirstSource);
 const recentPageChoice = "? prepareRecentBookPage(database, pageSql, limit, offset) : null";
+const searchTailChoice = "? prepareRecentBookPage(database, pageSql, limit, offset, { where, params }) : null";
 assert.equal(currentSource.split(recentPageChoice).length, 2);
-const unrankedFactory = await factoryFromSource(currentSource.replace(recentPageChoice, "? null : null"));
+assert.equal(currentSource.split(searchTailChoice).length, 2);
+const unrankedFactory = await factoryFromSource(currentSource.replace(recentPageChoice, "? null : null").replace(searchTailChoice, "? null : null"));
 assert.ok(process.argv.slice(2).every(value => ["--legacy", "--legacy-zero-only"].includes(value)));
 const factory = process.argv.includes("--legacy") ? previousFactory : process.argv.includes("--legacy-zero-only") ? zeroOnlyFactory : createNovelStore;
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-novel-empty-pages-"));
@@ -243,7 +245,8 @@ try {
     assert.equal(next.visits, old.visits, "nonempty pages must retain their original SQLite work");
   }
   const recentPages = verifyRecentPages();
-  console.log(JSON.stringify({ ok: true, responseOracles, errorOracles, books: 50000, metrics, recentPages }, null, 2));
+  const searchTail = verifySearchTails();
+  console.log(JSON.stringify({ ok: true, responseOracles, errorOracles, books: 50000, metrics, recentPages, searchTail }, null, 2));
 } finally {
   work = null; beforePage = null; fault = null;
   DatabaseSync.prototype.prepare = originalPrepare; crypto.randomUUID = originalUuid;
@@ -324,4 +327,43 @@ function verifyRecentPages() {
   try { check({ limit: "48" }, false); }
   finally { fault = null; }
   return budgets;
+}
+
+function verifySearchTails() {
+  const query = "Sparse 100%_\\合成";
+  const update = writer.prepare("UPDATE novel_books SET summary=?, title=?, updated_at='2099-01-01' WHERE id=?");
+  update.run(query, "AA Search Tie", "b1067");
+  update.run(query, "aa search tie", "b1164");
+  const check = (params, ranked) => {
+    const before = measure(unranked, "listBooks", params, true);
+    const after = measure(current, "listBooks", params, true);
+    assert.equal(JSON.stringify(after.result), JSON.stringify(before.result), "complete book search response and previous sort ties");
+    assert.equal(Boolean(after.ranked), ranked, "only a bounded final search page may use table-order selection");
+    if (ranked) {
+      assert.match(after.pageSql, /FROM novel_books b NOT INDEXED/u);
+      assert.deepEqual(after.pageArgs, before.pageArgs, "search parameters and pagination bindings are unchanged");
+      assert.equal(after.progressLookups, after.result.books.length, "the tail joins reading state only for returned books");
+    }
+    responseOracles++;
+    return { before, after };
+  };
+  const { after } = check({ q: query, limit: 48 }, true);
+  assert.deepEqual(after.result.books.map(book => book.id), ["b1164", "b1067"]);
+  assert.ok(after.result.books[0].progressRecovery && after.result.books[1].progress);
+  const tail = check({ q: query, offset: 1, limit: 48 }, true);
+  assert.equal(tail.before.progressLookups, 2);
+  assert.deepEqual(check({ q: query, category: "分类2", limit: 48 }, true).after.result.books.map(book => book.id), ["b1067"]);
+  for (const params of [
+    { q: query, limit: 2 }, { q: query, offset: 2, limit: 48 },
+    { q: "Book", limit: 48 }, { q: query, sort: "title", limit: 48 },
+    { q: query, limit: 257 }, { q: query, reading: "1", limit: 48 }
+  ]) check(params, false);
+  writer.exec("CREATE INDEX fixture_custom_book_index ON novel_books(chapter_count)");
+  try { check({ q: query, limit: 48 }, false); }
+  finally { writer.exec("DROP INDEX fixture_custom_book_index"); }
+  fault = "ranked-plan";
+  try { check({ q: query, limit: 48 }, false); }
+  finally { fault = null; }
+  return { total: after.result.total, previousTailProgressLookups: tail.before.progressLookups,
+    currentTailProgressLookups: tail.after.progressLookups };
 }

@@ -39,6 +39,7 @@ import { createPersonMergeService } from "./src/modules/fanhao/server/people/per
 import { bindPersonLocation, canonicalPersonId, createCanonicalPersonReader } from "./src/modules/fanhao/server/people/person-identity.js";
 import { createPlaybackProgressService } from "./src/modules/fanhao/server/playback/playback-progress-service.js";
 import { createCodePrefixService } from "./src/modules/fanhao/server/catalog/code-prefix-service.js";
+import { createJavdbPrefixMetadata } from "./src/modules/fanhao/server/catalog/javdb-prefix-metadata.js";
 import { createRankingService } from "./src/modules/fanhao/server/catalog/ranking-service.js";
 import { createStudioService } from "./src/modules/fanhao/server/catalog/studio-service.js";
 import { createUserStateService } from "./src/modules/fanhao/server/collections/user-state-service.js";
@@ -678,6 +679,10 @@ const missingCodeSearchService = createMissingCodeSearchService({
   storedWorkCodeKey
 });
 missingCodeSearchService.prewarm();
+const javdbPrefixMetadata = createJavdbPrefixMetadata({
+  databaseFile: path.join(DATA_DIR, "javdb-prefix-metadata.sqlite"),
+  onReadError: (error) => console.warn("[fanhao-javdb-prefix-metadata]", error?.code ?? error?.name)
+});
 const codePrefixService = createCodePrefixService({
   withWorkInfoReadStatus,
   workInfoReadCacheable,
@@ -696,6 +701,11 @@ const codePrefixService = createCodePrefixService({
   localSearchWorkByCodeKey: () => workCodeIndexService.localSearchWorkByCodeKey(),
   maxWorkLimit: MAX_WORK_LIMIT,
   pagedWorksPayload,
+  remotePrefixMetadata: javdbPrefixMetadata,
+  remotePrefixCoverUrl: (value) => {
+    const cover = value ? URL.parse(value) : null;
+    return cover?.protocol === "https:" && isAllowedRemoteImageUrl(cover) ? proxiedRemoteImageUrl(cover.href) : "";
+  },
   sortWorkList,
   userStateStamp: () => accountUserStateService.revision(),
   workClassificationService,
@@ -1112,10 +1122,33 @@ const moduleRegistry = await discoverFanHaoModules({
         }
       },
       fanhao: createFanhaoDependencies({
+        prefixRefresh: {
+          metadata: javdbPrefixMetadata,
+          profileDir: path.join(DATA_DIR, "selenium-profile-runs", "javdb-prefix"),
+          requestAccess: (req) => requestAccess(req),
+          requireLocalAdmin,
+          requireTrustedNetworkPage
+        },
+        clmCatalog: {
+          databaseFile: path.join(DATA_DIR, "clm-catalog", "clm-catalog.sqlite"),
+          profileDir: path.join(DATA_DIR, "selenium-profile-runs", "clm-catalog"),
+          requireTrustedNetworkPage
+        },
         ltxCatalog: {
           snapshotPath: path.join(DATA_DIR, "ltx-catalog.json"),
           getDb: () => hasCoreDb() ? getCoreDb() : null,
-          getLibraryStamp: () => hasCoreDb() ? tableDataStamp("local_works") : "",
+          getLibraryStamp: () => hasCoreDb() ? `${library.scannedAt || ""}:${compositeTableStamp(tableDataStamp, [
+            "works", "local_works", "work_info", "work_people", "people", "person_aliases", "person_redirects"
+          ])}` : "",
+          hasLibraryWork: (id) => library.worksById.has(id),
+          normalizePersonName: normalizePersonSearchValue,
+          createPersonLinkCheck: () => {
+            const matchesMain = peopleScopeService.personMatcher("main");
+            return (id) => {
+              const rawPerson = library.peopleById.get(id) || coreLibraryService.personFallbackRecord(id);
+              return Boolean(rawPerson && matchesMain(mergedPersonRecord(rawPerson)));
+            };
+          },
           incomingRoots: SERVER_CONFIG.MEDIA_INTAKE_ROOTS,
           libraryRoots: LIBRARY_ROOTS,
           videoProbeService,
@@ -1252,7 +1285,7 @@ const moduleRegistry = await discoverFanHaoModules({
         publicPerson,
         publicWork,
         publicWorkAvailability,
-        publicWorkPeopleCountRecord: workPresenterService.publicWorkPeopleCountRecord,
+        createWorkPeopleCountPresenter: workPresenterService.createWorkPeopleCountPresenter,
         rankingMissingSearchResult: rankingService.missingSearchResult,
         rankingMissingSearchWorks,
         rankingService,

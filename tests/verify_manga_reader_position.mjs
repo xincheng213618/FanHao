@@ -5,7 +5,7 @@ import { runMangaReaderFixture } from "./verify_manga_reader_requests.mjs";
 // Actual standalone manga host, document scrolling and native image decoding.
 // Chapters, local progress and success/error responses are all synthetic.
 const current = await runMangaReaderFixture({ casePattern: "reader position:" });
-assert.equal(current.checks, 11);
+assert.equal(current.checks, 12);
 const source = fs.readFileSync(new URL("../public/modules/photos/manga-page.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 for (const negative of [
   {
@@ -28,6 +28,13 @@ for (const negative of [
     replacement: "// Negative control: keep applying the old restore after new input.",
     casePattern: "reader position: missing geometry waits for images and respects wheel",
     failure: /late image geometry must yield to newer user scrolling or focus instead of pulling back to the saved position/
+  },
+  {
+    name: "nearby page reuse",
+    marker: "function readerPageAt(figures, top, hint) {",
+    replacement: "function readerPageAt(figures, top, hint) {\n    hint = 0;",
+    casePattern: "reader position: long chapter scrolling",
+    failure: /same-page scrolling must reuse the current figure for live measurement/
   }
 ]) {
   assert.equal(source.split(negative.marker).length, 2, `negative must alter only ${negative.name}`);
@@ -36,4 +43,4 @@ for (const negative of [
   }), { name: "AssertionError", message: negative.failure });
   console.log(`PASS negative control detects missing ${negative.name}`);
 }
-console.log("Manga reader position passed (11 private Chromium scenarios + 3 independent negative controls)");
+console.log("Manga reader position passed (12 private Chromium scenarios + 4 independent negative controls)");

@@ -38,6 +38,24 @@ public final class NativeVideoProgressHarness {
     check("legacy unbounded queue regression is detectable", () -> rejectLegacy("bounded queue", NativeVideoProgressHarness::boundedQueue));
     check("destroy preserves the final accepted player position", () -> finalProgress(new Fixture(false)));
     check("pause removes the background ticker", () -> backgroundTicker(new Fixture(false)));
+    check("replacing a failed source preserves manual and lifecycle pause", () -> {
+      Fixture f = new Fixture(false);
+      try {
+        NativeVideoProgressHost host = (NativeVideoProgressHost) f.host;
+        ExoPlayer player = host.player;
+        player.setPlayWhenReady(true);
+        host.playUrl("http://progress.test/replacement-while-playing", 0);
+        require(!player.paused, "an active player must continue on the replacement source");
+        player.pause();
+        host.playUrl("http://progress.test/replacement-after-manual-pause", 0);
+        require(player.paused, "the replacement source restarted a manually paused player");
+        player.setPlayWhenReady(true);
+        host.onPause();
+        host.playUrl("http://progress.test/replacement-in-background", 0);
+        require(player.paused, "the replacement source restarted playback in the background");
+        require(player.preparations == 3, "replacements must still prepare while paused");
+      } finally { f.finish(); }
+    });
     check("queued snapshot does not retain mutable Activity fields", () -> snapshotIdentity(new Fixture(false)));
     check("rapid reports retain only one bounded latest task", () -> boundedQueue(new Fixture(false)));
     check("settled paused ticks do not resend identical committed progress", () -> {

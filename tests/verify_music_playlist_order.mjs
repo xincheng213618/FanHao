@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { routeMusicApi } from "../src/modules/music/server/routes.js";
 import { publicPlaylist } from "../src/modules/music/server/serializers.js";
@@ -73,6 +74,7 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
         if (name === "get" || name === "all") measuring.reads++;
         if (name === "all" && sql.includes("FROM music_playlist_items i") && sql.includes("ORDER BY i.sort_order")) measuring.playlistDetails++;
         if (name === "all" && sql.includes("FROM music_playlists p")) measuring.playlistListSql = sql;
+        if (name === "all" && measuring.adjacentQueries && sql.trimStart().startsWith("SELECT t.id FROM music_playlist_items i")) measuring.adjacentQueries.push(sql);
         if (name === "run" && kind) measuring[kind]++;
       }
       if (fault?.db === db && name === "run" && kind === fault.kind && --fault.remaining === 0) throw fault.error;
@@ -180,6 +182,88 @@ async function verifyPlaylistListing() {
   db.exec("DELETE FROM temp.music_playlists");
   const empty = await compareList("orphan memberships cannot create playlists");
   assert.deepEqual(empty.playlists, []);
+}
+
+async function verifyPlaylistAdjacency() {
+  const tracks = 30_000;
+  const { store, db } = open(createMusicStore, tracks);
+  db.exec(`INSERT INTO music_playlist_items
+    SELECT 'sparse', track_id, CASE WHEN sort_order % 791 = 0 THEN NULL ELSE sort_order % 11 END,
+      'day' || (sort_order % 3) FROM music_playlist_items WHERE playlist_id='p' AND sort_order % 113 = 0;
+    INSERT INTO music_playlist_items VALUES('sparse','orphan',0,'added');
+    UPDATE music_tracks SET duration_ms=(CAST(substr(id,2) AS INTEGER) % 7),
+      title='Title ' || (CAST(substr(id,2) AS INTEGER) % 5);
+    UPDATE music_tracks SET status='missing' WHERE id IN ('t225','t338');`);
+  const oldSql = `SELECT t.id FROM music_playlist_items i JOIN music_tracks t ON t.id = i.track_id
+    WHERE i.playlist_id = ? AND t.status = 'ok' ORDER BY i.sort_order ASC, i.added_at ASC LIMIT 2000`;
+  const sequence = db.prepare(oldSql).all("sparse").map(row => row.id);
+  const tiedPosition = sequence[Math.floor(sequence.length / 2)];
+  const movePlan = sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("sparse").map(row => row.detail);
+  assert.match(movePlan(oldSql)[0], /^SEARCH t USING COVERING INDEX idx_music_tracks_duration_sort \(status=\?\)$/u);
+  let comparisons = 0, candidateSql = "";
+  async function read(track, playlist, legacy = false) {
+    const response = {}, observed = { db, adjacentQueries: [] };
+    if (legacy) db.exec("BEGIN");
+    measuring = observed;
+    const started = performance.now();
+    try {
+      const url = new URL(`/api/music/tracks/${track}?playlist=${playlist}`, "http://fixture");
+      assert(await routeMusicApi({ method: "GET" }, response, url, {
+        musicStore: store, sendJson: (res, status, data) => Object.assign(res, { status, data }),
+        notFound: res => Object.assign(res, { status: 404, data: { error: "未找到" } })
+      }));
+      return { response, elapsed: performance.now() - started, sql: observed.adjacentQueries[0] || "" };
+    } finally {
+      measuring = null;
+      if (legacy) db.exec("ROLLBACK");
+    }
+  }
+  for (const [id, playlist, expected, status = 200] of [
+    [sequence[0], "sparse", { prevId: "", nextId: sequence[1] }],
+    [tiedPosition, "sparse"], [sequence.at(-1), "sparse", { nextId: "" }],
+    ["t1", "unknown", { prevId: "", nextId: "" }],
+    ["t1999", "p", { prevId: "t1998", nextId: "t2000" }],
+    ["t2001", "p", { prevId: "t2000", nextId: "" }],
+    ["t2002", "p", { prevId: "", nextId: "" }],
+    ["t225", "sparse", null, 404]
+  ]) {
+    const before = await read(id, playlist, true), after = await read(id, playlist);
+    assert.equal(after.response.status, status);
+    assert.equal(JSON.stringify(after.response), JSON.stringify(before.response), `${playlist}/${id} full response`);
+    for (const [key, value] of Object.entries(expected || {})) assert.equal(after.response.data[key], value, `${playlist}/${id} ${key}`);
+    if (after.response.status === 200) {
+      assert.match(after.sql, /CROSS JOIN music_tracks/u, "the eligible query reads the known playlist first");
+      candidateSql = after.sql;
+    }
+    comparisons++;
+  }
+  assert.match(movePlan(candidateSql)[0], /^SEARCH i USING INDEX sqlite_autoindex_music_playlist_items_1 \(playlist_id=\?\)$/u);
+  for (const playlist of ["sparse", "p", "unknown"]) {
+    assert.deepEqual(db.prepare(candidateSql).all(playlist), db.prepare(oldSql).all(playlist), `${playlist} complete bounded ID order`);
+  }
+  const samples = [[], []];
+  for (let pass = 0; pass < 11; pass++) {
+    for (const option of pass % 2 ? [0, 1] : [1, 0]) {
+      const sample = await read(tiedPosition, "sparse", option === 0);
+      if (pass >= 2) samples[option].push(sample.elapsed);
+    }
+  }
+  const [beforeMs, afterMs] = samples.map(values => values.sort((a, b) => a - b)[values.length >> 1]);
+
+  db.exec("PRAGMA reverse_unordered_selects=ON");
+  const reversed = await read(tiedPosition, "sparse");
+  assert.doesNotMatch(reversed.sql, /CROSS JOIN music_tracks/u);
+  assert.equal(JSON.stringify(reversed.response), JSON.stringify((await read(tiedPosition, "sparse", true)).response));
+  comparisons++;
+  db.exec("PRAGMA reverse_unordered_selects=OFF");
+
+  db.exec(`DROP INDEX idx_music_tracks_duration_sort;
+    CREATE INDEX idx_music_tracks_duration_sort ON music_tracks(status, duration_ms ASC, title COLLATE NOCASE, id COLLATE BINARY)`);
+  const differentIndex = await read(tiedPosition, "sparse");
+  assert.doesNotMatch(differentIndex.sql, /CROSS JOIN music_tracks/u);
+  assert.equal(JSON.stringify(differentIndex.response), JSON.stringify((await read(tiedPosition, "sparse", true)).response));
+  comparisons++;
+  return { tracks, playlistTracks: sequence.length, comparisons, beforeMs, afterMs };
 }
 
 async function membershipRoute(owner, method, playlistId, trackId, query = "", operation = "") {
@@ -385,8 +469,9 @@ try {
     await verifyBatchMembership();
     await verifyPlaylistListing();
   }
+  const playlistAdjacency = negative ? null : await verifyPlaylistAdjacency();
   const largeOrderTracks = negative ? 0 : await verifyOrderBeyondCreationLimit();
-  console.log(JSON.stringify({ musicPlaylistOrder: "ok", comparisons, privateDatabases: owners.length, metrics, membership, largeOrderTracks }));
+  console.log(JSON.stringify({ musicPlaylistOrder: "ok", comparisons, privateDatabases: owners.length, metrics, membership, largeOrderTracks, playlistAdjacency }));
 } finally {
   fault = null; measuring = null;
   try { for (const owner of owners) await owner.store.stop(); }

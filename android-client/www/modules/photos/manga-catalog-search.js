@@ -1,5 +1,5 @@
 import { formatNumber } from "../../js/format.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
 
 const PAGE_SIZE = 40;
 
@@ -39,9 +39,12 @@ export function openMangaCatalogSearch({ trigger, isCurrent, readChapters, canOp
       && searchResults?.chapters === chapters && searchResults?.query === query;
     if (!append) {
       const number = /^(?:第\s*)?(\d+)(?:\s*[话話章节集])?$/u.exec(query);
-      const matches = query ? chapters.filter(chapter => number ? Number(chapter.index) === Number(number[1])
-        : normalize(chapter.title).includes(query)) : [];
-      searchResults = { chapters, query, matches };
+      // A catalogue refresh replaces the array, so the normalized titles belong to this snapshot.
+      let titles = searchResults?.chapters === chapters ? searchResults.titles : null;
+      if (query && !number) titles ||= chapters.map(chapter => normalize(chapter.title));
+      const matches = query ? chapters.filter((chapter, index) => number ? Number(chapter.index) === Number(number[1])
+        : titles[index].includes(query)) : [];
+      searchResults = { chapters, query, matches, titles };
     }
     const { matches } = searchResults;
     status.textContent = !query ? `可搜索全部 ${formatNumber(chapters.length)} 话`

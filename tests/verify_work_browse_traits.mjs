@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { deriveWorkTraits, mediaClassificationSearch } from "../lib/work-traits.js";
@@ -27,7 +28,7 @@ function editionCount(payload, key) {
   return payload.traitFacets.editions.find((item) => item.key === key)?.count || 0;
 }
 
-function fixture(count = 50, workHasCoreCover = () => true, reads = null) {
+function fixture(count = 50, workHasCoreCover = () => true, reads = null, people = {}) {
   const rows = new Map();
   const works = Array.from({ length: count }, (_, index) => {
     const code = `AB-${100 + index}`;
@@ -68,9 +69,9 @@ function fixture(count = 50, workHasCoreCover = () => true, reads = null) {
   };
   const presenter = reads && createWorkPresenterService({
     ...common,
-    actorProfileRow: () => ({ aliases: ["全宽别名"] }),
+    actorProfileRow: people.actorProfileRow || (() => ({ aliases: ["全宽别名"] })),
     dbBoolOrNull: () => null,
-    displayPersonForWork: () => ({ id: "person-merged", name: "Merged Person" }),
+    displayPersonForWork: people.displayPersonForWork || (() => ({ id: "person-merged", name: "Merged Person" })),
     displayWorkTitle: value => String(value || "").replace(/^\[A\]\./, ""),
     firstPresentValue: (...values) => values.find(value => value != null),
     getLibrary: () => library,
@@ -104,14 +105,14 @@ function fixture(count = 50, workHasCoreCover = () => true, reads = null) {
     prewarmCoreWorkCovers: () => { if (reads) reads.prewarm += 1; },
     prewarmRemoteImagesForWorks: () => { if (reads) reads.prewarm += 1; },
     publicWork: presenter?.publicWork || (work => ({ id: work.id, title: work.title })),
-    publicWorkPeopleCountRecord: presenter?.publicWorkPeopleCountRecord,
+    createWorkPeopleCountPresenter: presenter?.createWorkPeopleCountPresenter,
     localSearchWorkByCodeKey: () => new Map(works.map((work) => [work.infoSummary.code.replace("-", "").toLowerCase(), work])),
     localWorksByCodePrefix: () => works, fastMissingCodeSearch: () => [],
     storedWorkCodeKey: (value) => String(value).replace(/[^A-Z0-9]/gi, "").toLowerCase(),
     dedupeWorksForDisplay: (values) => values,
     withWorkInfoReadStatus: scoped, workInfoReadCacheable: () => state.cacheable
   });
-  return { works, rows, state, scoped, workInfoFacetRow, service, filterService: createWorkFilterService(common) };
+  return { works, rows, library, state, scoped, workInfoFacetRow, service, filterService: createWorkFilterService(common) };
 }
 
 function collectionFor(env) {
@@ -196,6 +197,63 @@ check("workbench count projection preserves membership and cursor without card r
   assert.deepEqual(brief(modes.list, { offset: regularRows.length + 1, limit: 1 }), { rows: [], nextOffset: null });
   assert.equal(brief(modes.list, { sort: "updated", limit: 64 }).rows.length,
     regularRows.slice(0, 64).filter(work => work.videoCount > 0).length, "ordinary page cache does not satisfy projected reads");
+});
+
+check("workbench people count resolves each person only once per projection page", () => {
+  const workCount = 4096;
+  const ownerCount = 128;
+  const people = Array.from({ length: 64 }, (_, index) => ({ id: `merged-${index}`, name: `Merged ${index}` }));
+  let personReads = 0;
+  let profileReads = 0;
+  let hasAlias = true;
+  const env = fixture(workCount, () => true, { card: 0, prewarm: 0, presenterFacets: 0 }, {
+    displayPersonForWork(id) {
+      personReads++;
+      return people[Number(id.slice(4)) % people.length];
+    },
+    actorProfileRow(id) {
+      profileReads++;
+      return { aliases: hasAlias && Number(id.slice(7)) % 2 === 0 ? ["精选别名"] : [] };
+    }
+  });
+  for (const [index, work] of env.works.entries()) work.personId = `raw-${index % ownerCount}`;
+  const base = { sort: "updated", projection: "people-counts", excludeWestern: "1", limit: workCount };
+  for (const personQuery of ["", "精选别名 ＤＢ_９８７"]) {
+    const url = request("localOnly", { ...base, personQuery });
+    env.service.listPayload(url);
+    const samples = [];
+    let rows, nextOffset, signature;
+    for (let sample = 0; sample < 7; sample++) {
+      personReads = 0;
+      profileReads = 0;
+      const start = performance.now();
+      const page = env.service.listPayload(url);
+      const json = JSON.stringify(page);
+      samples.push(performance.now() - start);
+      signature = createHash("sha256").update(json).digest("hex");
+      ({ rows, nextOffset } = page);
+    }
+    assert.equal(rows.length, workCount);
+    assert.equal(nextOffset, null);
+    assert.equal(rows.filter(([, id]) => id).length, personQuery ? workCount / 2 : workCount);
+    for (const [workId, personId] of rows) {
+      const id = Number(workId.slice(5)) % people.length;
+      assert.equal(personId, !personQuery || id % 2 === 0 ? people[id].id : "");
+    }
+    samples.sort((a, b) => a - b);
+    console.log(`workbench people counts (${personQuery ? "query" : "no query"}, ${workCount} rows): ${personReads} person reads, ${profileReads} profile reads, median ${samples[3].toFixed(2)}ms, sha256 ${signature}`);
+    assert.equal(personReads, ownerCount, "each raw owner must be resolved once per page");
+    assert.equal(profileReads, personQuery ? people.length : 0, "profile labels are read once per displayed person only when queried");
+  }
+  hasAlias = false;
+  const updated = env.service.listPayload(request("localOnly", { ...base, personQuery: "精选别名 ＤＢ_９８７" }));
+  assert(updated.rows.every(([, id]) => !id), "a later request must see updated aliases even with the same work snapshot");
+  people[0].name = "";
+  env.works[0].personName = "第一来源标签";
+  env.works[ownerCount].personName = "另一来源标签";
+  const fallback = env.service.listPayload(request("localOnly", { ...base, personQuery: "第一来源标签" }));
+  assert.deepEqual(fallback.rows.filter(([, id]) => id).map(([id]) => id), [env.works[0].id],
+    "a missing catalogue name must still match against each individual work's source label");
 });
 
 check("favorite title/code search intersects the folder and filters before pagination", () => {
@@ -301,6 +359,37 @@ check("classification combines A and 4K with LTX exclusion before pagination", (
   assert.equal(search("ltx,not:ltx").total, 0);
 });
 
+check("LTX pagination identifies equal-total local index replacements", () => {
+  const { works, library, state, service } = fixture(6);
+  const setLocal = (work, local) => { work.videos = [{ name: `${work.title}${local ? " [LTX 本地]" : ""}.mp4` }]; };
+  for (const [index, work] of works.entries()) setLocal(work, [1, 3, 4].includes(index));
+  const page = (offset, extra = {}) => service.searchPayload(request("localOnly", { q: "class:ltx-local", offset, ...extra }));
+  const versioned = (offset) => page(offset, { indexRevision: 1 });
+  const first = versioned(0);
+  const tail = versioned(2);
+  assert.match(first.indexRevision, /^[a-f0-9]{64}$/);
+  assert.equal(tail.indexRevision, first.indexRevision);
+  assert.deepEqual(first.works.map(({ id }) => id), ["work-1", "work-3"]);
+  assert.equal(Object.hasOwn(page(0), "indexRevision"), false, "ordinary consumers keep the existing response shape");
+
+  setLocal(works[0], true);
+  setLocal(works[1], false);
+  library.scannedAt = "2026-12-01T00:00:01.000Z";
+  const changedTail = versioned(2);
+  assert.equal(changedTail.total, tail.total);
+  assert.deepEqual(changedTail.works, tail.works, "membership changes can be invisible in the next page and total");
+  assert.notEqual(changedTail.indexRevision, tail.indexRevision, "a local index refresh must change the revision");
+  const changedFirst = versioned(0);
+  assert.equal(changedFirst.indexRevision, changedTail.indexRevision);
+  assert.deepEqual(changedFirst.works.map(({ id }) => id), ["work-0", "work-3"]);
+
+  state.fail = true;
+  state.stamp++;
+  assert.equal(versioned(0).indexRevision, null, "an incomplete metadata read cannot certify a revision");
+  state.fail = false;
+  assert.match(versioned(0).indexRevision, /^[a-f0-9]{64}$/);
+});
+
 check("classification and opt-in catalogue reads exclude Western works before pagination and facets", () => {
   const { works, rows, service } = fixture(4);
   works[0].westernFixture = true;
@@ -356,8 +445,10 @@ check("library hydration preserves natural person order and reads only version-m
     db.exec(`
       CREATE TABLE people(id, name, display_name, folder_path);
       CREATE TABLE work_people(work_id, person_id, role, sort_order);
-      CREATE TABLE works(id, code, title, release_date, duration_minutes, rating, rating_count,
+      CREATE TABLE works(id, code, code_search, title, release_date, duration_minutes, rating, rating_count,
         has_magnet, is_streamable, has_subtitles, javdb_tags_json, director, raw_text, updated_at);
+      CREATE TABLE work_external_refs(work_id, provider, url);
+      CREATE TABLE person_external_refs(id, person_id, provider, url);
       CREATE TABLE local_works(id, work_id, local_path, source_mtime);
       CREATE TABLE local_files(local_work_id, file_id, file_type, file_path, name, title, ext,
         relative_path, size INTEGER, modified_at, playable, sort_order);
@@ -383,6 +474,8 @@ check("library hydration preserves natural person order and reads only version-m
         people: [], peopleById: new Map(), totals: {} }),
       fileBase: String, getCoreDb: () => db, hasCoreDb: () => true, libraryRoots,
       normalizePersonSearchValue: String, parseJsonTextArray: () => [], dbBoolOrNull: () => null,
+      normalizeWorkCode: String, storedWorkCodeKey: (value) => value || "", looseWorkCodeKey: () => "",
+      proxiedRemoteImageUrl: () => "",
       personRecordFromWorks: (entry) => entry, publicRemoteUrl: String,
       relativeFromRoot(value) {
         relativePathReads.set(value, (relativePathReads.get(value) || 0) + 1);
@@ -445,6 +538,23 @@ check("library hydration preserves natural person order and reads only version-m
     assert.equal(relativePathReads.get(personPath), 1, "works in the same person directory share its display path projection");
     assert.equal(service.localPathPersonName(workPath), "Echo 10", "management readers still accept a work path alone");
     assert.equal(service.localPersonSourcePath(workPath), personPath);
+
+    db.exec(`
+      INSERT INTO works(id, code, code_search, title) VALUES (106, 'AB-106', 'ab106', 'Remote work');
+      INSERT INTO work_people VALUES (106, 1, 'actor', 0);
+      INSERT INTO work_external_refs VALUES (106, 'javdb-video', 'https://example.invalid/v/remote');
+    `);
+    insertLocalWork.run(7, 106, String.raw`https:\example.invalid\v`);
+    insertLocalWork.run(8, 104, "HTTPS://example.invalid/v/already-local");
+    const withLegacyUrls = service.loadLibrary();
+    assert.deepEqual(withLegacyUrls.peopleById.get("1").sourcePaths, nested.peopleById.get("1").sourcePaths,
+      "legacy web URLs must not become folders that block a person rescan");
+    assert.equal(withLegacyUrls.worksById.has("106"), false);
+    assert.equal(withLegacyUrls.worksById.get("104").relativePath, workPath);
+    const missing = service.missingWorksForPerson(withLegacyUrls.peopleById.get("1"));
+    assert.deepEqual(missing.map(({ id, missingLocal, javdbUrl }) => [id, missingLocal, javdbUrl]), [
+      ["106", true, "https://example.invalid/v/remote"]
+    ], "metadata-only works must remain visible as missing local media");
 
     const updateRaw = db.prepare("UPDATE works SET raw_text = ? WHERE id = 100");
     const cover = "https://cover.example/AB-100.jpg";

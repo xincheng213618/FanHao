@@ -2,6 +2,10 @@
 // 把 music-page.js 里散落的 api(...) 调用集中为命名方法，便于复用与单测。
 // 不触碰 DOM、不持有状态；只依赖宿主注入的 api(path, options) 包装器。
 
+export function newPlaylistCreationKey() {
+  return crypto.getRandomValues(new Uint32Array(4)).join("-");
+}
+
 /**
  * @param {(path: string, options?: object) => Promise<any>} api 宿主 fetch 包装器
  * @returns 命名 API 方法集合
@@ -75,7 +79,10 @@ export function createMusicApi(api) {
       return api(`/api/music/tracks/${encodeURIComponent(id)}/progress`, { method: "POST", body, keepalive: true });
     },
     createPlaylist(body, signal) {
-      return send("/api/music/playlists", "POST", body, signal);
+      return send("/api/music/playlists", "POST", { ...body, idempotencyKey: body.idempotencyKey || newPlaylistCreationKey() }, signal);
+    },
+    getPlaylistCreationReceipt(key, signal) {
+      return api(`/api/music/playlists/creation-receipts/${encodeURIComponent(key)}`, { cache: "no-store", signal });
     },
     addTrackToPlaylist(id, body, signal) {
       return send(`/api/music/playlists/${encodeURIComponent(id)}/tracks?return=receipt`, "POST", body, signal);

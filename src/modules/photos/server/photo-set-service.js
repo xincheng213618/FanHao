@@ -374,13 +374,16 @@ export function createPhotoSetService({
     return { coverImageIndex: row.image_index, coverUrl: versionedCoverUrl(album.coverUrl, row.revision) };
   }
 
-  async function setCover(albumId, { imageIndex, memberPath } = {}, { signal } = {}) {
+  async function setCover(albumId, { imageIndex, memberPath, imageRevision } = {}, { signal } = {}) {
     if (!Number.isSafeInteger(imageIndex) || imageIndex < 1 || typeof memberPath !== "string" || !memberPath || memberPath.length > 4096) {
       throw Object.assign(new Error("请选择有效的封面图片"), { statusCode: 400 });
     }
+    if (imageRevision !== undefined && (typeof imageRevision !== "string" || !/^[a-f0-9]{24}$/u.test(imageRevision))) {
+      throw Object.assign(new Error("套图版本无效"), { statusCode: 400 });
+    }
     const album = byId(albumId);
     if (!album) throw Object.assign(new Error("套图不存在"), { statusCode: 404 });
-    const requestKey = JSON.stringify([album.id, imageIndex, memberPath]);
+    const requestKey = JSON.stringify([album.id, imageIndex, memberPath, imageRevision]);
     return coverPool.run(`cover-edit:${requestKey}`, async context => {
       const db = getImageGalleryDb();
       const previous = coverOverride(album, db);
@@ -388,7 +391,8 @@ export function createPhotoSetService({
       const request = { signal: context.signal, waitForCloseOnAbort: true };
       const changed = () => Object.assign(new Error("套图或封面已变更，请刷新后重试"), { statusCode: 409 });
       const signature = await archiveSignature(target, request);
-      if (!signature || !matchesPublishedArchive(album, signature)) throw changed();
+      if (!signature || !matchesPublishedArchive(album, signature)
+          || (imageRevision !== undefined && archiveImageRevision(signature.archiveIdentity) !== imageRevision)) throw changed();
       const images = await listArchiveImages(target, request);
       const image = images[imageIndex - 1];
       if (!image?.path || image.path !== memberPath) throw changed();

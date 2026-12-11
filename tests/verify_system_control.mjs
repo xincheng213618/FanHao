@@ -274,6 +274,7 @@ console.log(`System control verification passed: ${cases.length * 3} actual netw
 const taskFixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-admin-tasks-"));
 const taskPaths = {
   history: path.join(taskFixtureDir, "tasks.json"),
+  restartedHistory: path.join(taskFixtureDir, "restarted-tasks.json"),
   hold: path.join(taskFixtureDir, "hold.mjs"),
   quick: path.join(taskFixtureDir, "quick.mjs")
 };
@@ -300,10 +301,10 @@ const adminScriptService = createAdminScriptService({ definitions: [
 ] });
 const adminTaskOrchestrationService = createAdminTaskOrchestrationService({ adminScriptService, adminTaskService: taskService });
 
-async function taskApi(method, pathname, body) {
+async function taskApi(method, pathname, body, orchestration = adminTaskOrchestrationService) {
   let response;
   await routeAdminApi({ method }, {}, new URL(pathname, "http://fixture"), {
-    adminTaskOrchestrationService, requireLocalAdmin: () => true, readJsonBody: async () => body,
+    adminTaskOrchestrationService: orchestration, requireLocalAdmin: () => true, readJsonBody: async () => body,
     sendJson: (_res, status, payload) => { response = { status, payload }; }
   });
   return response;
@@ -317,9 +318,44 @@ async function startTask(scriptId) {
   return task;
 }
 
+async function verifyRestartTaskIdentity() {
+  const options = { ...tasksOptions, tasksPath: taskPaths.restartedHistory };
+  fs.writeFileSync(options.tasksPath, JSON.stringify([{ id: "task_39", status: "done", label: "Legacy fixture" }]));
+  const previous = createAdminTaskService(options);
+  assert.equal(previous.list()[0].id, "task_39", "legacy numeric IDs remain readable");
+  assert.throws(() => previous.stopTask("task_39"), { statusCode: 400 }, "legacy IDs still resolve to their completed task");
+  const start = (service, script) => service.startProcessTask({ type: "fixture", label: "restart fixture",
+    command: process.execPath, args: [script] });
+  const held = start(previous, taskPaths.hold);
+  let quick;
+  try {
+    quick = start(previous, taskPaths.quick);
+    await waitForTask(quick);
+    assert.equal(quick.status, "done");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } finally {
+    await previous.stop();
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(options.tasksPath, "utf8")).tasks.map(task => task.id), [held.id],
+    "a long-running task can finish after a newer one and displace it from history");
+
+  const restarted = createAdminTaskService(options);
+  const task = start(restarted, taskPaths.hold);
+  try {
+    const orchestration = createAdminTaskOrchestrationService({ adminTaskService: restarted });
+    const stale = await taskApi("POST", "/api/admin/tasks/stop", { taskId: quick.id }, orchestration);
+    assert.equal(stale.status, 404, "stale commands for a trimmed task must not stop a new task after restart");
+    assert.notEqual(task.id, quick.id);
+    assert.equal(task.status, "running");
+  } finally {
+    await restarted.stop();
+  }
+}
+
 try {
   fs.writeFileSync(taskPaths.hold, "setTimeout(() => {}, 12000);\n");
   fs.writeFileSync(taskPaths.quick, "console.log('fixture complete');\n");
+  await verifyRestartTaskIdentity();
   const gallery = await startTask("image-library-rescan");
   const local = await startTask("core-local-scan");
   const quick = await startTask("fixture-quick");
@@ -440,13 +476,13 @@ try {
   const finalHistory = JSON.parse(fs.readFileSync(taskPaths.history, "utf8")).tasks;
   assert.equal(finalHistory.length, 1);
   assert.equal(finalHistory[0].status, "stopped", "shutdown persists the terminal task state before returning");
-  console.log("Admin task verification passed: retained live tasks, exclusive scans, failure receipts and physical shutdown drain.");
+  console.log("Admin task verification passed: retained live tasks, restart identity, exclusive scans, failure receipts and physical shutdown drain.");
 } finally {
   for (const child of taskChildren.keys()) {
     if (child.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
   }
   await Promise.all(taskChildren.values());
-  for (const file of [...Object.values(taskPaths), `${taskPaths.history}.tmp`]) {
+  for (const file of [...Object.values(taskPaths), `${taskPaths.history}.tmp`, `${taskPaths.restartedHistory}.tmp`]) {
     if (fs.existsSync(file)) fs.unlinkSync(file);
   }
   fs.rmdirSync(taskFixtureDir);

@@ -608,6 +608,8 @@ def write_records(
             conn.execute("DELETE FROM novel_books WHERE id = ?", (missing_id,))
             # Keep the old reading anchor, but never present an absent snapshot as resolved.
             conn.execute("UPDATE novel_reading_state SET status = 'unresolved', reason = 'book_missing', candidate_json = NULL WHERE book_id = ?", (missing_id,))
+        # A saved correction can precede or follow parsing. The two writers may
+        # also store different UTC offsets, so compare the represented times.
         conn.execute(
             """
             UPDATE novel_books
@@ -616,7 +618,12 @@ def write_records(
               author = (SELECT author FROM novel_book_overrides WHERE book_id = novel_books.id),
               category = (SELECT category FROM novel_book_overrides WHERE book_id = novel_books.id),
               summary = (SELECT summary FROM novel_book_overrides WHERE book_id = novel_books.id),
-              updated_at = (SELECT updated_at FROM novel_book_overrides WHERE book_id = novel_books.id)
+              updated_at = CASE
+                WHEN julianday((SELECT updated_at FROM novel_book_overrides WHERE book_id = novel_books.id))
+                     > COALESCE(julianday(novel_books.updated_at), -1)
+                THEN (SELECT updated_at FROM novel_book_overrides WHERE book_id = novel_books.id)
+                ELSE novel_books.updated_at
+              END
             WHERE EXISTS (SELECT 1 FROM novel_book_overrides WHERE book_id = novel_books.id)
             """
         )

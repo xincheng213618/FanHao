@@ -10,17 +10,22 @@ import { chromium } from "playwright-core";
 import { runGalleryReaderFixture } from "./verify_web_gallery_requests.mjs";
 
 const args = process.argv.slice(2);
-assert(args.length <= 1 && args.every(value => ["--linear-progress", "--repeat-progress-writes"].includes(value)), "known single negative control");
+assert(args.length <= 1 && args.every(value => ["--linear-progress", "--ignore-progress-hint", "--repeat-progress-writes"].includes(value)), "known single negative control");
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(project, "public");
 const owner = "public/modules/content-index/gallery-renderer.js";
 const beforeSource = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13812feb92405:${owner}`], { cwd: project, encoding: "utf8" }).replace(/\r\n/g, "\n");
 assert.equal(crypto.createHash("sha256").update(beforeSource).digest("hex"), "1e5c4b9cf39924d46ce2e036e4facd0bbe70bf1e7fd0778b7cd2ba58d1da2982", "fixed complete original renderer");
 let currentSource = fs.readFileSync(path.join(project, owner), "utf8").replace(/\r\n/g, "\n");
-if (args.includes("--linear-progress")) {
-  const binary = "const current = firstGalleryReaderFigureAtLine(figures, readingLine) || figures.at(-1);";
-  assert.equal(currentSource.split(binary).length, 2, "one binary selection boundary");
-  currentSource = currentSource.replace(binary, "const current = figures.find((figure) => figure.getBoundingClientRect().bottom >= readingLine) || figures.at(-1);");
+if (args.includes("--linear-progress") || args.includes("--ignore-progress-hint")) {
+  const hinted = "firstGalleryReaderFigureIndexAtLine(figures, readingLine, true, progressFigureIndex)";
+  const selection = `progressFigureIndex = Math.min(${hinted}, figures.length - 1);`;
+  assert.equal(currentSource.split(selection).length, 2, "one hinted progress selection boundary");
+  if (args.includes("--linear-progress")) {
+    currentSource = currentSource.replace(selection, "progressFigureIndex = figures.findIndex(figure => figure.getBoundingClientRect().bottom >= readingLine);\n    if (progressFigureIndex < 0) progressFigureIndex = figures.length - 1;");
+  } else {
+    currentSource = currentSource.replace(hinted, "firstGalleryReaderFigureIndexAtLine(figures, readingLine, true)");
+  }
 }
 if (args.includes("--repeat-progress-writes")) for (const [checked, unconditional] of [
   ["if (progress.dataset.currentIndex !== indexValue) progress.dataset.currentIndex = indexValue;", "progress.dataset.currentIndex = indexValue;"],
@@ -35,8 +40,8 @@ function observedSource(source) {
   const start = source.indexOf("  const reportProgress = () => {"), end = source.indexOf("  const requestProgress = () => {", start);
   assert(start >= 0 && end > start);
   let report = source.slice(start, end);
-  report = report.replace("    progressTicking = false;", "    const measured = window.__progressMeter?.enabled;\n    if (measured) { __progressMeter.reports++; window.__progressReporting = true; }\n    try {\n    progressTicking = false;");
-  report = report.replace(/  \};\s*$/u, "    } finally { window.__progressReporting = false; }\n  };\n");
+  report = report.replace("  const reportProgress = () => {", "  const reportProgress = () => {\n    const meter = window.__progressMeter;\n    const measured = meter?.enabled;\n    const readsBefore = meter?.rectReads;\n    if (measured) { meter.reports++; window.__progressReporting = true; }\n    try {");
+  report = report.replace(/  \};\s*$/u, "    } finally {\n      if (measured) meter.maxRectReads = Math.max(meter.maxRectReads, meter.rectReads - readsBefore);\n      window.__progressReporting = false;\n    }\n  };\n");
   source = source.slice(0, start) + report + "  window.__progressReport = reportProgress;\n" + source.slice(end);
   const slot = "  return {\n    mediaKindForMode:";
   assert.equal(source.split(slot).length, 2);
@@ -86,24 +91,29 @@ try {
       const previous = await measure(before, count), next = await measure(current, count);
       measurements.push({ count, before: previous, after: next });
     }
-    // Both controls run every output/lifecycle contract before these independent
-    // work budgets fail. Time is diagnostic and has no pass/fail threshold.
+    const jumpMeasurements = await measureJumps(current, 1000);
+    await verifyPendingReportCleanup(current);
+    // Controls run every output contract before their work budget fails.
+    // Time is diagnostic and has no pass/fail threshold.
     for (const row of measurements) {
       assert(row.before.rectReads > row.before.reports * row.count / 2, "original actual rAF callback scans the late reading position");
       assert(row.after.rectReads <= row.after.reports * (Math.ceil(Math.log2(row.count)) + 1), "live progress geometry reads are logarithmic per rAF report");
+      assert(row.after.maxRectReads <= 2, "same-page progress reports use at most two live figure bounds");
       assert.equal(row.after.mutations, 0, "same index/total creates no repeated native toolbar mutations");
       assert(row.before.mutations >= row.before.reports, "original actual DOM writes are observable independently of geometry");
     }
+    assert(jumpMeasurements.every(sample => sample.rectReads <= 13), "distant progress jumps keep bounded live figure reads");
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-reader-progress-")); screenshotPath = path.join(folder, "reader-progress-320.png");
     await current.setViewportSize({ width: 320, height: 640 }); await reset(current, 12); await current.screenshot({ path: screenshotPath });
-    console.log(JSON.stringify({ fixture: "gallery-reader-progress", comparisons, measurements, screenshotPath }, null, 2));
+    console.log(JSON.stringify({ fixture: "gallery-reader-progress", comparisons, measurements, jumpMeasurements, screenshotPath }, null, 2));
   } finally { await before.close(); await current.close(); }
   assert.deepEqual(unexpected, []); assert(imageRequests.length > 0, "native SVG loader really requested private images");
 } finally { await browser?.close(); await new Promise(resolve => server.close(resolve)); }
 // Reuse the existing private original-index/standalone-module composition,
 // synthetic API and native image transport instead of duplicating its server.
 assert.equal((await runGalleryReaderFixture({ casePattern: "host late album success" })).checks, 1);
-console.log("Gallery reader progress: actual standalone entry PASS");
+assert.equal((await runGalleryReaderFixture({ casePattern: "photo reading resume follows scroll and single-page reading across reload" })).checks, 1);
+console.log("Gallery reader progress: actual standalone entry and stored position PASS");
 
 async function open(version) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -145,7 +155,7 @@ async function contracts(page) {
   assert.equal(output.at(-1).figures.length, 24);
   await reset(page, 0); output.push(await check(page));
   await reset(page, 8); await page.evaluate(() => fixture.leave()); await tick(page);
-  assert.deepEqual(await page.evaluate(async () => { fixture.startMeter(); dispatchEvent(new Event("scroll")); dispatchEvent(new Event("resize")); await fixture.tick(); return fixture.stopMeter(); }), { reports: 0, rectReads: 0, mutations: 0, addedText: 0 }, "leaving removes native progress listeners");
+  assert.deepEqual(await page.evaluate(async () => { fixture.startMeter(); dispatchEvent(new Event("scroll")); dispatchEvent(new Event("resize")); await fixture.tick(); return fixture.stopMeter(); }), { reports: 0, rectReads: 0, maxRectReads: 0, mutations: 0, addedText: 0 }, "leaving removes native progress listeners");
   return output;
 }
 async function measure(page, count) {
@@ -160,6 +170,57 @@ async function measure(page, count) {
     if (result.reports < 24) throw Error("actual rAF progress reports were not observed");
     return { ...result, instrumentedDiagnosticMs: performance.now() - started };
   });
+}
+
+async function measureJumps(page, count) {
+  await reset(page, count);
+  await tick(page);
+  return page.evaluate(() => {
+    const viewer = document.querySelector(".gallery-reader-images");
+    const figures = [...viewer.querySelectorAll(".gallery-reader-figure")];
+    const spacer = document.createElement("div");
+    spacer.style.height = `${innerHeight}px`;
+    viewer.after(spacer);
+    const nativeRaf = window.requestAnimationFrame, callbacks = [];
+    window.requestAnimationFrame = callback => callbacks.push(callback);
+    try {
+      const jumps = [0, 796, 797, 796, 12, 989, 150, 999, "past last"];
+      return jumps.map(target => {
+        const line = Math.max(1, innerHeight * 0.46);
+        const box = figures[target]?.getBoundingClientRect();
+        const top = target === "past last" ? document.documentElement.scrollHeight
+          : scrollY + box.top + box.height / 2 - line;
+        scrollTo({ top, behavior: "instant" });
+        fixture.startMeter();
+        dispatchEvent(new Event("scroll"));
+        for (const report of callbacks.splice(0)) report(performance.now());
+        const { reports, rectReads } = fixture.stopMeter();
+        if (reports !== 1) throw Error(`expected one reader progress frame at ${target}, got ${reports}`);
+        const { index } = fixture.check(false);
+        if (target === "past last" && (figures.at(-1).getBoundingClientRect().bottom >= line || Number(index) !== figures.length)) {
+          throw Error("the last figure must remain selected even past the final figure's reading line");
+        }
+        return { target, index: Number(index), rectReads };
+      });
+    } finally {
+      window.requestAnimationFrame = nativeRaf;
+      spacer.remove();
+    }
+  });
+}
+
+async function verifyPendingReportCleanup(page) {
+  await reset(page, 12);
+  await tick(page);
+  const result = await page.evaluate(async () => {
+    fixture.startMeter();
+    dispatchEvent(new Event("scroll"));
+    fixture.leave();
+    await fixture.tick();
+    return fixture.stopMeter();
+  });
+  assert.deepEqual(result, { reports: 0, rectReads: 0, maxRectReads: 0, mutations: 0, addedText: 0 },
+    "leaving must cancel a pending progress frame before it reads or writes the old reader");
 }
 
 async function harness(version) {
@@ -185,7 +246,7 @@ async function harness(version) {
   let observer;
   const tick = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); };
   function startMeter() {
-    observer?.disconnect(); window.__progressMeter = { enabled: true, reports: 0, rectReads: 0, mutations: 0, addedText: 0 };
+    observer?.disconnect(); window.__progressMeter = { enabled: true, reports: 0, rectReads: 0, maxRectReads: 0, mutations: 0, addedText: 0 };
     observer = new MutationObserver(records => { if (!__progressMeter.enabled) return; __progressMeter.mutations += records.length;
       for (const record of records) __progressMeter.addedText += [...record.addedNodes].filter(node => node.nodeType === Node.TEXT_NODE).length; });
     const toolbar = workGrid.querySelector(".gallery-reader-toolbar"); if (toolbar) observer.observe(toolbar, { subtree: true, attributes: true, childList: true, characterData: true });
@@ -196,14 +257,14 @@ async function harness(version) {
     state.gallery.album = { id: "A", title: "Synthetic album", category: "Private", imageCount: total, images: images(count) };
     renderer.renderView(); scrollTo(0, 0);
   }
-  function check() {
+  function check(invokeReport = true) {
     const figures = [...workGrid.querySelectorAll(".gallery-reader-figure")], viewer = workGrid.querySelector(".gallery-reader-images"), progress = workGrid.querySelector(".gallery-reader-progress"), toolbar = progress?.closest(".gallery-reader-toolbar");
     const bottoms = figures.map(figure => figure.getBoundingClientRect().bottom);
     if (!bottoms.every((value, index) => index === 0 || value >= bottoms[index - 1])) throw Error("actual single-column figure bottoms ceased to be monotonic");
     if (figures.length) {
       const line = Math.max(1, innerHeight * 0.46), current = figures.find(figure => figure.getBoundingClientRect().bottom >= line) || figures.at(-1);
       const index = Math.max(1, Number(current?.dataset.imageIndex || 1)), total = Math.max(index, Number(viewer.dataset.totalCount || figures.length));
-      window.__progressReport();
+      if (invokeReport) window.__progressReport();
       if (progress.dataset.currentIndex !== String(index) || progress.textContent !== `${formatNumber(index)} / ${formatNumber(total)}` || toolbar.style.getPropertyValue("--reader-progress") !== `${Math.min(100, index / Math.max(1, total) * 100)}%`) throw Error("real current DOM disagrees with the complete original first-bottom>=readingLine rule");
     } else if (!progress.hidden || progress.textContent !== "" || progress.dataset.currentIndex !== "1") throw Error("empty reader retains the original hidden initial counter");
     return { index: progress?.dataset.currentIndex, text: progress?.textContent, percentage: toolbar?.style.getPropertyValue("--reader-progress"), hidden: progress?.hidden,

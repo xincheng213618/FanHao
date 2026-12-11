@@ -14,6 +14,7 @@ const MANGA_DOWNLOAD_PREFLIGHT_CONCURRENCY = 2;
 const MANGA_DOWNLOAD_PREFLIGHT_CAPACITY = 8;
 const MANGA_DOWNLOAD_CHAPTER_BATCH = 64;
 const MANGA_JOB_HISTORY_SCHEMA_VERSION = 1;
+const MANGA_JOB_ID_PATTERN = /^manga-update-\d+-\d+$/u;
 const MAX_MANGA_JOB_HISTORY = 50;
 const MANGA_METADATA_CACHE_MAX_ENTRIES = 2048;
 const MANGA_METADATA_CACHE_MAX_BYTES = 16 * 1024 * 1024;
@@ -24,6 +25,7 @@ const MANGA_NAVIGATION_CACHE_MAX_CHAPTERS = 10000;
 const MANGA_NAVIGATION_CACHE_MAX_TEXT_UNITS = 256 * 1024;
 const MANGA_IMAGE_CHAPTER_CACHE_MAX_IMAGES = 512;
 const MANGA_IMAGE_CHAPTER_CACHE_MAX_TEXT_UNITS = 128 * 1024;
+const mangaDirectoryCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const mangaCatalogMetadataFields = ["description", "author", "status", "cover_url", "cover_path", "region"];
 
 function imageDimensionStamp(stat) {
@@ -496,7 +498,7 @@ export function createMangaService({
       .slice(0, MAX_MANGA_JOB_HISTORY * 2)
       .map(restoreJobHistoryRecord)
       .filter(Boolean)
-      .sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")));
+      .sort(compareMangaJobRecency);
     for (const job of restored) {
       if (jobsById.has(job.id)) continue;
       if (job.status === "running") {
@@ -519,7 +521,7 @@ export function createMangaService({
       jobsById.set(job.id, job);
       const cacheKey = databaseKey(job.cacheDir);
       if (!updateJobs.has(cacheKey)) updateJobs.set(cacheKey, job);
-      const sequence = Number(String(job.id).match(/-(\d+)$/u)?.[1] || 0);
+      const sequence = mangaJobSequence(job);
       if (Number.isSafeInteger(sequence)) updateSequence = Math.max(updateSequence, sequence);
     }
     trimJobHistory();
@@ -529,7 +531,7 @@ export function createMangaService({
   function restoreJobHistoryRecord(record) {
     if (!record || typeof record !== "object") return null;
     const id = String(record.id || "").trim();
-    if (!/^manga-update-\d+-\d+$/u.test(id)) return null;
+    if (!MANGA_JOB_ID_PATTERN.test(id)) return null;
     const cacheDirectory = String(record.cacheDirectory || "").trim();
     if (!cacheDirectory || path.basename(cacheDirectory) !== cacheDirectory || !isMangaCacheDirName(cacheDirectory)) return null;
     const cacheDir = safeChildPath(resolvedRoot, cacheDirectory);
@@ -543,8 +545,11 @@ export function createMangaService({
     const failed = historyIndexSet(record.failed);
     const completed = historyIndexSet(record.completed);
     for (const index of failed) completed.delete(index);
+    const retryJobId = typeof record.retryJobId === "string" && record.retryJobId !== id
+      && MANGA_JOB_ID_PATTERN.test(record.retryJobId) ? record.retryJobId : "";
     return {
       id,
+      ...(retryJobId ? { retryJobId } : {}),
       kind: record.kind === "add" ? "add" : "update",
       comicId: stableMangaId(sourceUrl, cacheDir),
       cacheDir,
@@ -581,6 +586,7 @@ export function createMangaService({
     if (path.dirname(cacheDir) !== resolvedRoot || !isMangaCacheDirName(path.basename(cacheDir))) return null;
     return {
       id: job.id,
+      ...(job.retryJobId ? { retryJobId: job.retryJobId } : {}),
       kind: job.kind,
       cacheDirectory: path.basename(cacheDir),
       sourceUrl: job.sourceUrl,
@@ -613,9 +619,8 @@ export function createMangaService({
     const now = Date.now();
     if (!force && now - lastJobHistorySave < 1000) return false;
     if (!safeStat(resolvedRoot)?.isDirectory()) return false;
-    trimJobHistory();
     const jobs = [...jobsById.values()]
-      .sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")))
+      .sort(compareMangaJobRecency)
       .slice(0, MAX_MANGA_JOB_HISTORY)
       .map(persistedJobRecord)
       .filter(Boolean);
@@ -627,23 +632,31 @@ export function createMangaService({
         jobs
       }, null, 2)}\n`, "utf8");
       fs.renameSync(tempPath, jobHistoryPath);
-      lastJobHistorySave = now;
-      return true;
     } catch {
       try { fs.rmSync(tempPath, { force: true }); } catch {}
       return false;
     }
+    lastJobHistorySave = now;
+    trimJobHistory();
+    return true;
   }
 
   function trimJobHistory() {
-    const ordered = [...jobsById.values()]
-      .sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")));
+    const ordered = [...jobsById.values()].sort(compareMangaJobRecency);
     for (const job of ordered.slice(MAX_MANGA_JOB_HISTORY)) {
       if (job.status === "running") continue;
       jobsById.delete(job.id);
       const cacheKey = databaseKey(job.cacheDir);
       if (updateJobs.get(cacheKey) === job) updateJobs.delete(cacheKey);
     }
+  }
+
+  function compareMangaJobRecency(a, b) {
+    return b.startedAt.localeCompare(a.startedAt) || mangaJobSequence(b) - mangaJobSequence(a);
+  }
+
+  function mangaJobSequence(job) {
+    return Number(job.id.match(/-(\d+)$/u)?.[1] || 0);
   }
 
   function validPersistedSourceUrl(value) {
@@ -704,6 +717,7 @@ export function createMangaService({
     const presentation = jobPresentation(job);
     return {
       id: job.id,
+      ...(job.retryJobId ? { retryJobId: job.retryJobId } : {}),
       kind: job.kind,
       comicId: job.comicId,
       comicAvailable: presentation.comicAvailable,
@@ -1092,8 +1106,8 @@ export function createMangaService({
 
     const directories = entries
       .filter((entry) => entry.isDirectory() && isMangaCacheDirName(entry.name))
-      .map((entry) => path.join(resolvedRoot, entry.name))
-      .sort((a, b) => path.basename(a).localeCompare(path.basename(b), undefined, { numeric: true, sensitivity: "base" }));
+      .sort((a, b) => mangaDirectoryCollator.compare(a.name, b.name))
+      .map((entry) => path.join(resolvedRoot, entry.name));
     const candidates = directories.filter(dirPath => fs.existsSync(path.join(dirPath, "manifest.json")));
     const rows = database.comics();
     const comicsByKey = new Map();
@@ -1178,7 +1192,7 @@ export function createMangaService({
       .sort((a, b) => {
         const runningDelta = Number(b.status === "running") - Number(a.status === "running");
         if (runningDelta) return runningDelta;
-        return String(b.startedAt || "").localeCompare(String(a.startedAt || ""));
+        return compareMangaJobRecency(a, b);
       })
       .slice(0, safeLimit)
       .map(publicUpdateJob);
@@ -1212,6 +1226,11 @@ export function createMangaService({
     if (previous.status !== "failed") {
       throw updateError("只有失败的漫画任务可以重试", 409);
     }
+    if (previous.retryJobId) {
+      const retry = jobsById.get(previous.retryJobId);
+      if (!retry || retry.cacheDir !== previous.cacheDir) throw updateError("这条漫画任务已有重试，但重试记录已不在历史中", 409);
+      return { started: false, job: publicUpdateJob(retry) };
+    }
     if (previous.kind === "update" && !cacheById(previous.comicId)) {
       throw updateError("这本漫画已不在资料库，不能继续更新", 409);
     }
@@ -1219,8 +1238,16 @@ export function createMangaService({
       cacheDir: previous.cacheDir,
       sourceUrl: previous.sourceUrl,
       kind: previous.kind,
-      recordSource: previous.kind === "add"
+      recordSource: previous.kind === "add",
+      retryOf: previous
     });
+  }
+
+  function rememberRetryJob(previous, next) {
+    previous.retryJobId = next.id;
+    if (persistJobHistory(true)) return;
+    delete previous.retryJobId;
+    throw updateError("无法保存漫画重试记录，请稍后重试", 503);
   }
 
   function parseCatalogSource(value) {
@@ -1261,10 +1288,11 @@ export function createMangaService({
     };
   }
 
-  function startCollectorJob({ cacheDir, sourceUrl, kind = "update", recordSource = false }) {
+  function startCollectorJob({ cacheDir, sourceUrl, kind = "update", recordSource = false, retryOf }) {
     const cacheKey = databaseKey(cacheDir);
     const current = updateJobs.get(cacheKey);
     if (current?.status === "running") {
+      if (retryOf) rememberRetryJob(retryOf, current);
       return { started: false, job: publicUpdateJob(current) };
     }
     if (!/^https?:\/\//i.test(sourceUrl)) {
@@ -1309,8 +1337,20 @@ export function createMangaService({
     };
     updateJobs.set(cacheKey, job);
     jobsById.set(job.id, job);
-    trimJobHistory();
-    persistJobHistory(true);
+    if (retryOf) {
+      try {
+        // Record the new job and the original retry before starting the collector.
+        rememberRetryJob(retryOf, job);
+      } catch (error) {
+        jobsById.delete(job.id);
+        if (current) updateJobs.set(cacheKey, current);
+        else updateJobs.delete(cacheKey);
+        throw error;
+      }
+    } else {
+      trimJobHistory();
+      persistJobHistory(true);
+    }
 
     const args = [
       collectorPath,
@@ -1724,7 +1764,7 @@ export function createMangaService({
     if (dbChapters.length) {
       const createdAt = String(database.comic(databaseKey(cacheDir))?.created_at || "").trim();
       const chapters = dbChapters.map(chapterFromDatabase);
-      const covers = database.detailFirstImages(databaseKey(cacheDir), chapters.map(chapter => chapter.index));
+      const covers = database.detailFirstImages(databaseKey(cacheDir), chapters.map(chapter => chapter.index), { indexOnly: true });
       return {
         ...summary,
         createdAt,

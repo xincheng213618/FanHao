@@ -102,7 +102,7 @@ function seedDatabase(db, fixture) {
   );
 }
 
-function createFixture(label, { createSource = true, createTarget = false, completeTarget = true } = {}) {
+function createFixture(label, { createSource = true, createTarget = false, completeTarget = true, fileSystem = fs } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), `fanhao-person-folder-${label}-`));
   const root = path.join(temp, "library");
   const source = path.join(root, "Old Person");
@@ -125,6 +125,7 @@ function createFixture(label, { createSource = true, createTarget = false, compl
   seedDatabase(db, fixture);
   let refreshCount = 0;
   const service = createPersonFolderMutationService({
+    fileSystem,
     ensureLibraryDirectoryPath(value, label) {
       const resolved = path.resolve(value);
       if (!withinRoot(resolved, root)) {
@@ -179,6 +180,14 @@ function cleanup(fixture) {
   fs.rmSync(fixture.temp, { recursive: true, force: true });
 }
 
+function addMissingRelinkVideo(fixture) {
+  const sourceFile = path.join(fixture.source, "WORK-001", "missing.mp4");
+  fixture.db.prepare(`INSERT INTO local_files (id, local_work_id, file_path, file_type, size, relative_path, updated_at)
+    VALUES (23, 11, ?, 'video', 12, ?, '')`)
+    .run(sourceFile, path.relative(fixture.root, sourceFile).replaceAll(path.sep, "/"));
+  return path.join(fixture.target, "WORK-001", "missing.mp4");
+}
+
 {
   const fixture = createFixture("rename");
   try {
@@ -218,10 +227,12 @@ function cleanup(fixture) {
 {
   const fixture = createFixture("incomplete", { createSource: false, createTarget: true, completeTarget: false });
   try {
-    assert.throws(
-      () => fixture.service.relinkPersonFolder({ personId: "1", sourcePath: fixture.source, targetPath: fixture.target }),
-      (error) => error?.code === "PERSON_FOLDER_RELINK_INCOMPLETE"
-    );
+    for (const allowMissingVideos of [false, true]) {
+      assert.throws(
+        () => fixture.service.relinkPersonFolder({ personId: "1", sourcePath: fixture.source, targetPath: fixture.target, allowMissingVideos }),
+        (error) => error?.code === "PERSON_FOLDER_RELINK_INCOMPLETE"
+      );
+    }
     assert.equal(fixture.db.prepare("SELECT folder_path FROM people WHERE id = 1").get().folder_path, fixture.source);
     assert.equal(fixture.db.prepare("SELECT COUNT(*) AS count FROM person_folder_operations").get().count, 0);
   } finally {
@@ -263,6 +274,104 @@ function cleanup(fixture) {
     fs.writeFileSync(targetVideo, "fixture");
     const [result] = fixture.service.recoverPendingOperations();
     assert.equal(result.recovered, true);
+    assertDatabasePaths(fixture, fixture.target);
+    assert.equal(fixture.refreshCount, 1);
+  } finally {
+    cleanup(fixture);
+  }
+}
+
+{
+  let deniedFile;
+  const fixture = createFixture("allow-missing-indexed-video", {
+    createSource: false, createTarget: true,
+    fileSystem: {
+      ...fs,
+      lstatSync(file, options) {
+        if (file === deniedFile) throw Object.assign(new Error("fixture permission denied"), { code: "EACCES" });
+        return fs.lstatSync(file, options);
+      }
+    }
+  });
+  try {
+    const missingFile = addMissingRelinkVideo(fixture);
+    const retainedFile = path.join(fixture.target, "WORK-001", "video.mp4");
+    const relink = { personId: "1", sourcePath: fixture.source, targetPath: fixture.target };
+    const incomplete = (error) => error?.code === "PERSON_FOLDER_RELINK_INCOMPLETE";
+    assert.throws(() => fixture.service.relinkPersonFolder(relink), incomplete);
+    assert.throws(() => fixture.service.relinkPersonFolder({ ...relink, allowMissingVideos: "true" }), incomplete);
+    const acceptMissing = () => fixture.service.relinkPersonFolder({ ...relink, allowMissingVideos: true });
+    fs.writeFileSync(missingFile, "wrong size");
+    assert.throws(acceptMissing, (error) => incomplete(error) && error.message.includes("大小"));
+    fs.writeFileSync(missingFile, "");
+    assert.throws(acceptMissing, incomplete, "a zero-byte file is not missing");
+    fs.unlinkSync(missingFile);
+    fs.mkdirSync(missingFile);
+    assert.throws(acceptMissing, incomplete, "a directory at the indexed path is not missing");
+    fs.rmdirSync(missingFile);
+    fs.symlinkSync(fixture.root, missingFile, process.platform === "win32" ? "junction" : "dir");
+    assert.throws(acceptMissing, incomplete, "a link at the indexed path is not missing");
+    fs.unlinkSync(missingFile);
+    deniedFile = missingFile;
+    assert.throws(acceptMissing, incomplete, "an inaccessible path is not confirmed missing");
+    deniedFile = undefined;
+    fs.unlinkSync(retainedFile);
+    assert.throws(acceptMissing, incomplete, "the destination must still hold at least one verified video");
+    assertDatabasePaths(fixture, fixture.source);
+    assert.equal(fixture.db.prepare("SELECT COUNT(*) AS count FROM person_folder_operations").get().count, 0);
+    assert.equal(fixture.refreshCount, 0);
+
+    fs.writeFileSync(retainedFile, "fixture");
+    const result = acceptMissing();
+    assert.deepEqual(result.missingVideos, ["WORK-001/missing.mp4"]);
+    assertDatabasePaths(fixture, fixture.target);
+    const missing = fixture.db.prepare("SELECT local_work_id, file_path, size, relative_path FROM local_files WHERE id=23").get();
+    assert.equal(missing.local_work_id, 11);
+    assert.equal(missing.file_path, missingFile);
+    assert.equal(missing.size, 12);
+    assert.equal(missing.relative_path, path.relative(fixture.root, missingFile).replaceAll(path.sep, "/"));
+    assert.equal(fs.existsSync(missingFile), false);
+    assert.equal(fs.readFileSync(retainedFile, "utf8"), "fixture");
+    const operation = fixture.db.prepare("SELECT status, allow_missing_videos FROM person_folder_operations").get();
+    assert.equal(operation.status, "completed");
+    assert.equal(operation.allow_missing_videos, 1);
+    assert.equal(fixture.refreshCount, 1);
+  } finally {
+    cleanup(fixture);
+  }
+}
+
+{
+  const fixture = createFixture("allow-missing-recovery", { createSource: false, createTarget: true });
+  try {
+    const missingFile = addMissingRelinkVideo(fixture);
+    fixture.db.exec(`CREATE TABLE person_folder_operations (
+      operation_id TEXT PRIMARY KEY,
+      person_id TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      source_path TEXT NOT NULL,
+      target_path TEXT NOT NULL,
+      status TEXT NOT NULL,
+      error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT NOT NULL DEFAULT ''
+    )`);
+    const timestamp = new Date().toISOString();
+    fixture.db.prepare(`INSERT INTO person_folder_operations VALUES ('relink-recovery', '1', 'relink', ?, ?, 'prepared', '', ?, ?, '')`)
+      .run(fixture.source, fixture.target, timestamp, timestamp);
+    assert.deepEqual(fixture.service.recoverPendingOperations(), [], "legacy operations still require every indexed video");
+    const legacy = fixture.db.prepare("SELECT status, allow_missing_videos FROM person_folder_operations").get();
+    assert.equal(legacy.status, "blocked");
+    assert.equal(legacy.allow_missing_videos, 0);
+    assertDatabasePaths(fixture, fixture.source);
+    assert.equal(fixture.refreshCount, 0);
+
+    fixture.db.exec("UPDATE person_folder_operations SET status='prepared', allow_missing_videos=1 WHERE operation_id='relink-recovery'");
+    const [result] = fixture.service.recoverPendingOperations();
+    assert.equal(result.recovered, true);
+    assert.deepEqual(result.missingVideos, ["WORK-001/missing.mp4"]);
+    assert.equal(fixture.db.prepare("SELECT file_path FROM local_files WHERE id=23").get().file_path, missingFile);
     assertDatabasePaths(fixture, fixture.target);
     assert.equal(fixture.refreshCount, 1);
   } finally {

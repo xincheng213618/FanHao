@@ -8,7 +8,7 @@ export function createWorkActions({
   showError = (message) => globalThis.alert?.(message),
   state
 }) {
-  const favoriteWrites = new Set();
+  const favoriteWrites = new Map();
   const directFavoriteWrites = new Set();
   const isFavoritePending = (workId) => favoriteWrites.has(String(workId)) || directFavoriteWrites.has(String(workId));
   const favoriteFolderWrites = new Set();
@@ -16,7 +16,8 @@ export function createWorkActions({
   async function toggleFavorite(workId, control = null) {
     const writeKey = String(workId);
     if (isFavoritePending(writeKey)) return null;
-    favoriteWrites.add(writeKey);
+    const write = { confirmedFolder: null };
+    favoriteWrites.set(writeKey, write);
     let released = false;
     const releaseOnce = () => {
       if (released) return;
@@ -35,7 +36,8 @@ export function createWorkActions({
       }
 
       try {
-        const data = await api(`/api/favorites/${encodeURIComponent(workId)}`, { method: "POST" });
+        const operationId = Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join("");
+        const data = await api(`/api/favorites/${encodeURIComponent(workId)}`, { method: "POST", body: { operationId } });
         state.favoriteFolders = data.folders || state.favoriteFolders;
         updateWorkFavorite(workId, data.favorite, data.favoriteFolder);
         if (control) syncFavoriteControl(control, data.favorite, false);
@@ -57,7 +59,7 @@ export function createWorkActions({
         }
         return data;
       } catch (error) {
-        restoreFavoriteSnapshot(snapshot);
+        restoreFavoriteSnapshot(snapshot, write.confirmedFolder);
         if (control) syncFavoriteControl(control, snapshot.works[0]?.favorite, false);
         releaseOnce();
         if (ui?.settle({ error }) !== true) {
@@ -86,6 +88,9 @@ export function createWorkActions({
       const data = await api(`/api/favorites/${encodeURIComponent(work.id)}/folder`, { method: "PUT", body: { folderId } });
       state.favoriteFolders = data.folders || state.favoriteFolders;
       updateWorkFavoriteFolder(work.id, data.favorite);
+      // A failed membership toggle must preserve a separate confirmed move.
+      const pendingToggle = favoriteWrites.get(String(work.id));
+      if (pendingToggle && data.favorite?.folderId) pendingToggle.confirmedFolder = data.favorite;
       if (state.library) state.library.user = data.user;
 
       let removedWorkIds = [];
@@ -174,18 +179,19 @@ export function createWorkActions({
     };
   }
 
-  function restoreFavoriteSnapshot(snapshot) {
-    for (const item of snapshot.works) Object.assign(item.work, pickFavoriteState(item));
+  function restoreFavoriteSnapshot(snapshot, confirmedFolder) {
+    for (const item of snapshot.works) Object.assign(item.work, pickFavoriteState(item, confirmedFolder));
   }
 
   return { isFavoriteFolderPending, isFavoritePending, moveFavoriteToFolder, removeFavorites, syncFavoriteControl, toggleFavorite };
 }
 
-function pickFavoriteState(work) {
+function pickFavoriteState(work, confirmedFolder) {
+  const folder = work?.favorite ? confirmedFolder : null;
   return {
     favorite: Boolean(work?.favorite),
-    favoriteFolderId: work?.favoriteFolderId || "",
-    favoriteFolderName: work?.favoriteFolderName || ""
+    favoriteFolderId: folder?.folderId ?? work?.favoriteFolderId ?? "",
+    favoriteFolderName: folder?.folderName ?? work?.favoriteFolderName ?? ""
   };
 }
 

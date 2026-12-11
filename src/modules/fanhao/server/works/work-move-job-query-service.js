@@ -81,6 +81,7 @@ export function safeWorkMoveRetryError(error) {
   if (error?.code === "WORK_MOVE_RETRY_CONFLICT") {
     return "迁移任务状态已变化，请刷新后重试";
   }
+  if (error?.code === "WORK_MOVE_ATTEMPTS_INVALID") return "迁移任务尝试次数无效";
   if (error?.code === "WORK_MOVE_SQLITE_BUSY") {
     return "迁移任务 journal 正忙，请稍后重试";
   }

@@ -24,6 +24,7 @@ const legacyDetailCatalog = process.argv.includes("--legacy-detail-catalog");
 const unguardedDetailQuery = process.argv.includes("--unguarded-detail-query");
 const unguardedDetailOwner = process.argv.includes("--unguarded-detail-catalog-owner");
 const detailOnly = process.argv.includes("--detail-catalog-only") || legacyDetailCatalog || unguardedDetailQuery || unguardedDetailOwner;
+const detailTransportOnly = process.argv.includes("--detail-transport-only");
 const legacyReaderEvents = process.argv.includes("--legacy-reader-events");
 const unguardedReaderBack = process.argv.includes("--unguarded-reader-back");
 const unguardedReaderContent = process.argv.includes("--unguarded-reader-content");
@@ -33,7 +34,7 @@ const unguardedProgressHandle = process.argv.includes("--unguarded-reader-progre
 const readerEventsOnly = process.argv.includes("--reader-events-only") || legacyReaderEvents || unguardedReaderBack || unguardedReaderContent
   || unguardedProgressEntry || unguardedProgressDelivery || unguardedProgressHandle;
 const autoScrollOnly = process.argv.includes("--auto-scroll-only");
-const focused = catalogOnly || menuOnly || overlayOnly || inputOnly || detailOnly || readerEventsOnly || autoScrollOnly;
+const focused = catalogOnly || menuOnly || overlayOnly || inputOnly || detailOnly || readerEventsOnly || autoScrollOnly || detailTransportOnly;
 let viewsSource = fs.readFileSync(path.join(assets, "modules/novels/novel-views.js"), "utf8").replace(/\r\n/g, "\n");
 const screenClick = `    screen.addEventListener("click", ownAction((event) => {
       const target = event.target instanceof Element ? event.target : null;
@@ -434,7 +435,8 @@ try {
     console.log(`PASS ${width}px: library/detail navigation without progress writes, summary, catalog, reader settings, night mode, search, offline shelf without network`);
   }
   if (autoScrollOnly || !focused) await verifyReaderAutoScroll();
-  if (!autoScrollOnly) {
+  if (detailTransportOnly || !focused) await verifyDetailTransportOverlap();
+  if (!autoScrollOnly && !detailTransportOnly) {
     if (!menuOnly && !overlayOnly && !inputOnly && !detailOnly && !readerEventsOnly) await verifyFirstCatalogRendering();
     if (!catalogOnly && !overlayOnly && !inputOnly && !detailOnly && !readerEventsOnly) await verifyReaderMenuReuse();
     if (!catalogOnly && !menuOnly && !inputOnly && !detailOnly && !readerEventsOnly) await verifyOverlayReuse();
@@ -446,6 +448,51 @@ try {
   for (const gate of catalogGates) gate.released.resolve();
   await browser.close();
   await new Promise(resolve => server.close(resolve));
+}
+
+async function verifyDetailTransportOverlap() {
+  const cacheSource = fs.readFileSync(path.join(assets, "js/cache.js"), "utf8");
+  const cacheRead = "export async function readCachedJson(baseUrl, path, { fence, touchIntervalMs = 0, scheduleTouch } = {}) {";
+  assert.equal(cacheSource.split(cacheRead).length, 2, "the fixture can gate the actual legacy detail cache read");
+  const cacheBody = cacheSource.replace(cacheRead, `${cacheRead}\n  if (globalThis.__holdNovelDetailCache) await globalThis.__holdNovelDetailCache(path);`);
+  const detailPath = `/api/novels/${catalogBook.id}`;
+  const isMetadata = url => url.pathname === detailPath && url.search === "?catalog=0";
+  for (const offline of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const errors = [];
+    const title = offline ? "Synthetic offline detail" : catalogBook.title;
+    page.on("pageerror", error => errors.push(error.message));
+    try {
+      await page.route(url => url.pathname === "/js/cache.js", route => route.fulfill({ contentType: "text/javascript", body: cacheBody }));
+      await page.goto(baseUrl);
+      await page.locator(".novel-mobile-book-detail").first().waitFor();
+      if (offline) {
+        await page.evaluate(async ({ detailPath, book, chapters }) => {
+          const { writeCachedJson } = await import("/js/cache.js");
+          await writeCachedJson(location.origin, detailPath, { book, chapters, sourceRealm: book.sourceRealm });
+        }, { detailPath, book: { ...catalogBook, title }, chapters });
+        await page.route(isMetadata, route => route.fulfill({ status: 503, json: { error: "Synthetic metadata unavailable" } }));
+      }
+      const read = page.waitForResponse(response => isMetadata(new URL(response.url())), { timeout: 2500 });
+      const [response] = await Promise.all([read, page.evaluate(({ id, detailPath }) => {
+        window.__holdNovelDetailCache = path => {
+          if (path !== detailPath) return;
+          return new Promise(resolve => { window.__releaseNovelDetailCache = resolve; });
+        };
+        window.__novelDetailOpening = __novelUiFixture.showView("novelDetail", { id });
+      }, { id: catalogBook.id, detailPath })]);
+      assert.equal(response.status(), offline ? 503 : 200);
+      await page.waitForFunction(() => typeof window.__releaseNovelDetailCache === "function");
+      await page.evaluate(async () => { __releaseNovelDetailCache(); await __novelDetailOpening; });
+      assert.equal(await page.locator(".novel-mobile-detail-body h1").textContent(), title);
+      assert.equal(await page.locator("#novelDetailCatalog .novel-mobile-chapter").count(), 80);
+      assert.deepEqual(errors, []);
+      console.log(`PASS Android novel detail overlaps metadata with cache and renders the ${offline ? "offline fallback" : "live detail"}`);
+    } finally {
+      await page.evaluate(() => window.__releaseNovelDetailCache?.()).catch(() => {});
+      await page.close();
+    }
+  }
 }
 
 function holdCatalog(error = "", offset = null, query = null) {

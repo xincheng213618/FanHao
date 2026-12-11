@@ -4,7 +4,7 @@ import {
   workCodePrefixForWork
 } from "../works/work-code-prefix.js";
 import { createWeightedCacheBudget } from "../works/work-cache-budget.js";
-import { lookupWorkCodes } from "./code-batch-lookup.js";
+import { lookupWorkCodes, parseLookupCode } from "./code-batch-lookup.js";
 
 const DETAIL_SOURCE_CACHE_LIMIT = 96;
 const DETAIL_RESULT_CACHE_LIMIT = 96;
@@ -30,6 +30,8 @@ export function createCodePrefixService({
   localSearchWorkByCodeKey,
   maxWorkLimit,
   pagedWorksPayload,
+  remotePrefixMetadata,
+  remotePrefixCoverUrl = () => "",
   sortWorkList,
   userStateStamp = () => "",
   workClassificationService,
@@ -54,7 +56,11 @@ export function createCodePrefixService({
   }
 
   function responseStamp() {
-    return `${sourceStamp()}:${workQueryStamp()}:${workClassificationService.visibilityStamp()}:${userStateStamp()}`;
+    return `${detailStamp()}:${workQueryStamp()}:${workClassificationService.visibilityStamp()}:${userStateStamp()}`;
+  }
+
+  function detailStamp(stamp = sourceStamp()) {
+    return remotePrefixMetadata ? `${stamp}:${remotePrefixMetadata.revision()}` : stamp;
   }
 
   function ensureCatalog() {
@@ -84,7 +90,7 @@ export function createCodePrefixService({
     };
     if (catalog.cacheable) catalogCache = catalog;
     detailBudget.clear();
-    detailSourceStamp = stamp;
+    detailSourceStamp = "";
     detailResultStamp = "";
     return catalog;
   }
@@ -174,7 +180,8 @@ export function createCodePrefixService({
   }
 
   function detailSource(prefix, family) {
-    const stamp = sourceStamp();
+    const catalog = ensureCatalog();
+    const stamp = detailStamp(catalog.stamp);
     if (detailSourceStamp !== stamp) {
       detailSourceStamp = stamp;
       detailBudget.clear();
@@ -184,46 +191,62 @@ export function createCodePrefixService({
     const cached = detailBudget.read(detailSourceCache, cacheKey);
     if (cached) return cached;
 
-    const catalog = ensureCatalog();
     const localGroups = family
       ? [...catalog.groups.values()].filter((group) => prefixMatchesFamily(group.prefix, prefix))
       : [catalog.groups.get(prefix)].filter(Boolean);
     const localWorks = localGroups.flatMap((group) => group.works);
     const missingWorks = (fastMissingCodeSearch(prefix) || [])
       .filter((work) => codePrefixMatches(work, prefix, family));
-    const works = dedupeWorksForDisplay([...localWorks, ...missingWorks]);
-    if (!works.length && !localWorks.length) return null;
+    const knownWorks = dedupeWorksForDisplay([...localWorks, ...missingWorks]);
+    const remote = remotePrefixMetadata ? remotePrefixMetadata.readPrefix(prefix, { family }) : [];
+    const supplemental = remoteMissingWorks(remote, knownWorks, prefix, family);
+    const works = supplemental.length ? knownWorks.concat(supplemental) : knownWorks;
+    if (!works.length) return null;
 
+    const missingCount = works.filter(({ missingLocal }) => missingLocal).length;
+    const localCount = localWorks.length;
     const exactSummary = family ? null : catalog.items.find((item) => item.prefix === prefix);
-    const codePrefix = family
-      ? familySummary(prefix, localGroups, missingWorks)
-      : {
-          ...(exactSummary || { prefix, localCount: localWorks.length, maker: null, makers: [] }),
-          family: false,
-          missingCount: missingWorks.length,
-          knownCount: works.length
-        };
-    const source = { codePrefix, works, cacheable: catalog.cacheable };
+    const platform = family && prefix === "FC2" ? { ...FC2_PLATFORM, localCount } : null;
+    const codePrefix = {
+      ...(exactSummary || { prefix, maker: platform, makers: platform ? [platform] : [] }),
+      family,
+      localCount,
+      missingCount,
+      knownCount: works.length
+    };
+    const source = { codePrefix, works, cacheable: catalog.cacheable && remote !== null };
     if (source.cacheable !== false && workSearchReadCacheable()) {
       detailBudget.write(detailSourceCache, cacheKey, source, works.length, DETAIL_SOURCE_CACHE_LIMIT);
     }
     return source;
   }
 
-  function familySummary(prefix, localGroups, missingWorks) {
-    const localCount = localGroups.reduce((sum, group) => sum + group.works.length, 0);
-    const platform = prefix === "FC2"
-      ? { ...FC2_PLATFORM, localCount }
-      : null;
-    return {
-      prefix,
-      family: true,
-      localCount,
-      maker: platform,
-      makers: platform ? [platform] : [],
-      missingCount: missingWorks.length,
-      knownCount: localCount + missingWorks.length
-    };
+  function remoteMissingWorks(rows, knownWorks, prefix, family) {
+    if (!rows?.length) return [];
+    const keys = new Set(knownWorks.flatMap((work) =>
+      [work.indexedCode, work.infoSummary?.code || work.code || work.directoryName || work.title]
+        .map((code) => parseLookupCode(code)?.key).filter(Boolean)));
+    const works = [];
+    for (const row of rows) {
+      const parsed = parseLookupCode(row.code);
+      if (!parsed || keys.has(parsed.key) || !codePrefixMatches({ code: row.code }, prefix, family)) continue;
+      keys.add(parsed.key);
+      const code = row.code;
+      const title = row.title || code;
+      const javdbUrl = row.detailUrl || `https://javdb.com/search?${new URLSearchParams({ q: code, f: "all" })}`;
+      works.push({
+        id: `remote-prefix:${parsed.key}`,
+        title,
+        directoryName: code,
+        modifiedAt: row.updatedAt || "",
+        missingLocal: true,
+        remotePrefixOnly: true,
+        remoteCoverUrl: remotePrefixCoverUrl(row.coverUrl),
+        javdbUrl,
+        infoSummary: { code, title, releaseDate: row.date || "", actors: row.actors || [], javdbUrl }
+      });
+    }
+    return works;
   }
 
   function publicPrefixSummary(group, makersByWork) {

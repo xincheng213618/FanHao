@@ -11,11 +11,11 @@ const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome
 assert(executablePath, "Chrome or Edge required for the actual Android manga fixture");
 const caseFilter = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
 const measureSerialChapter = process.argv.includes("--measure-serial-chapter");
-const negative = ["description", "touch", "reader-width", "title-wrap", "panels-touch", "panels-wrap", "panels-focus", "panels-label", "panels-poll-focus",
+const negative = ["description", "touch", "reader-width", "title-wrap", "panels-touch", "panels-wrap", "panels-focus", "panels-label", "panels-poll-focus", "panels-stale-error",
   "recovery-form", "recovery-readonly", "recovery-alert", "recovery-submit-focus", "recovery-shell-retain", "recovery-final-retain"].find(key => process.argv.includes(`--legacy-${key}`));
 const panelsOnly = process.argv.includes("--panels-only") || negative?.startsWith("panels-");
 const recoveryOnly = Boolean(process.argv.includes("--recovery-only") || negative?.startsWith("recovery-"));
-const sourceNegative = ["panels-focus", "panels-label", "panels-poll-focus"].includes(negative) || negative?.startsWith("recovery-");
+const sourceNegative = ["panels-focus", "panels-label", "panels-poll-focus", "panels-stale-error"].includes(negative) || negative?.startsWith("recovery-");
 const recoveryUrl = "https://manga-recovery.invalid/comic/synthetic-recovery";
 const recoveryProfiles = ["immediate-failure", "delayed-failure", "retry-complete"];
 const service = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
@@ -314,7 +314,30 @@ try {
         await input.fill("第２２０話");
         const unavailable = dialog.getByRole("button", { name: /合成章节 220.*等待下载/ });
         assert.equal(await unavailable.isDisabled(), true);
-        await input.fill("合成章节");
+        const typed = await input.evaluate(node => {
+          const panel = node.closest(".manga-catalog-search");
+          const normalize = String.prototype.normalize;
+          let normalizedTitles = 0;
+          String.prototype.normalize = function (...args) {
+            if (args[0] === "NFKC" && String(this).startsWith("合成章节 ")) normalizedTitles++;
+            return normalize.apply(this, args);
+          };
+          try {
+            const results = ["合", "合成", "合成章", "章节 ２２", "合成章节"].map(query => {
+              node.value = query;
+              node.dispatchEvent(new Event("input", { bubbles: true }));
+              return {
+                status: panel.querySelector('[role="status"]').textContent,
+                indexes: Array.from(panel.querySelectorAll("li button"), button => Number(button.dataset.chapterIndex))
+              };
+            });
+            return { results, normalizedTitles };
+          } finally { String.prototype.normalize = normalize; }
+        });
+        const initialMatches = { status: "匹配 239 话", indexes: Array.from({ length: 40 }, (_, index) => index + 1) };
+        assert.deepEqual(typed.results, [initialMatches, initialMatches, initialMatches,
+          { status: "匹配 11 话", indexes: [22, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229] }, initialMatches]);
+        assert.equal(typed.normalizedTitles, 239, "different text queries normalize the current catalogue titles only once");
         await dialog.getByText("匹配 239 话", { exact: true }).waitFor();
         assert.equal(await dialog.locator("li").count(), 40);
         const continued = await dialog.locator(".manga-catalog-search-results ul").evaluate(list => {
@@ -395,6 +418,51 @@ try {
         assert.equal(page.url(), url, "a retired search result cannot open a chapter");
       } finally { hold?.release.resolve(); await page.close(); }
     });
+    if (viewport.width === 320) await run("details: a missing remote manga retires the cached directory while offline fallback stays usable", async () => {
+      const page = await launch(viewport, "manga-layout", "", { isMobile: true, hasTouch: true, reuseFrozen: true });
+      const detailPath = "/api/manga/fixture-manga-layout-1";
+      const card = page.locator(".channel-card.manga").first();
+      const chapter = page.locator(".manga-chapter-open").first();
+      const offline = page.getByText("电脑端暂时未连接，当前书籍资料和目录来自手机缓存。", { exact: true });
+      let gate;
+      await page.route(url => url.pathname === detailPath, async route => {
+        const held = gate;
+        if (!held) { await route.continue(); return; }
+        held.started.resolve();
+        await held.release.promise;
+        await route.fulfill({ status: held.status, json: { error: "Synthetic manga detail unavailable" } });
+      });
+      const receive = async (status) => {
+        gate = { status, started: Promise.withResolvers(), release: Promise.withResolvers() };
+        await card.tap(); await gate.started.promise;
+        await chapter.waitFor();
+      };
+      const returnToLibrary = async () => {
+        assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
+        await card.waitFor();
+      };
+      try {
+        await card.tap(); await chapter.waitFor(); await page.waitForLoadState("networkidle");
+        await returnToLibrary();
+        await receive(404);
+        await page.getByRole("button", { name: "搜索章节", exact: true }).tap();
+        const dialog = page.getByRole("dialog", { name: "搜索漫画章节", exact: true });
+        await dialog.waitFor();
+        const response = page.waitForResponse(result => new URL(result.url()).pathname === detailPath && result.status() === 404);
+        gate.release.resolve(); await response; await frames(page);
+        assert.equal(await offline.count(), 0, "an authoritative 404 must not be presented as a transient disconnection");
+        await page.getByText("这部漫画已从本地书库移除，或书籍资料尚未建立。", { exact: true }).waitFor();
+        assert.equal(await chapter.count(), 0, "a missing remote manga must retire its current cached directory");
+        assert.equal(await dialog.count(), 0, "the previous directory search must retire with the missing details");
+        await page.getByRole("button", { name: "返回书库", exact: true }).click();
+        await card.waitFor();
+
+        await receive(503);
+        gate.release.resolve();
+        await offline.waitFor();
+        assert.equal(await chapter.isVisible(), true, "a transient failure must preserve locally cached chapters");
+      } finally { gate?.release.resolve(); await page.close(); }
+    });
     await run(`reader: ${profile} full chapter heading, real next/catalog and saved-page resume stay usable`, async () => {
       const page = await launch(viewport);
       try {
@@ -429,6 +497,100 @@ try {
         await page.waitForFunction(() => document.querySelector("[data-manga-progress-current]")?.textContent === "第 2 / 3 张");
         await assertHorizontalBounds(page, true); profiles.push({ profile, case: "reader", heading, resumedPage: 2 });
       } finally { await page.close(); }
+    });
+    if (viewport.width === 320) await run("reader: explicit directory return retains the filtered library parent", async () => {
+      const page = await launch(viewport, "manga-layout", "", { reuseFrozen: true, isMobile: true, hasTouch: true });
+      const cards = page.locator(".channel-card.manga");
+      const chapter = page.locator(".manga-chapter-open").last();
+      const back = () => page.evaluate(() => window.fanhaoHandleNativeBack());
+      const catalog = () => page.getByRole("navigation", { name: "章节导航", exact: true })
+        .getByRole("button", { name: "返回章节目录", exact: true }).click();
+      try {
+        const query = (await cards.first().locator("strong").textContent()).slice(0, 16);
+        await page.evaluate(query => { location.hash = `channel?mode=manga&query=${encodeURIComponent(query)}`; }, query);
+        await page.waitForURL(url => new URLSearchParams(url.hash.split("?")[1]).get("query") === query);
+        await page.waitForFunction(() => document.querySelectorAll(".channel-card.manga").length === 1);
+        const libraryUrl = page.url();
+        await cards.first().tap(); await chapter.waitFor();
+        await chapter.scrollIntoViewIfNeeded(); await frames(page);
+        const position = await page.evaluate(() => scrollY);
+        assert(position > 0, "the original chapter directory is scrolled");
+        await chapter.tap(); await waitReader(page, 3);
+        await scrollToSecondPage(page, viewport);
+        await catalog(); await chapter.waitFor(); await frames(page);
+        assert(Math.abs(await page.evaluate(() => scrollY) - position) < 3, "the directory button must recover the mounted parent's scroll");
+        assert.equal(await back(), true);
+        await cards.first().waitFor();
+        assert.equal(page.url(), libraryUrl, "the next Back must restore the filtered book list");
+        assert.equal(await cards.count(), 1);
+
+        await page.evaluate(() => { location.hash = "channel?mode=manga&sort=title"; });
+        await page.waitForURL(url => new URLSearchParams(url.hash.split("?")[1]).get("sort") === "title");
+        const sortedLibraryUrl = page.url();
+        const resume = page.getByRole("region", { name: "继续阅读", exact: true }).getByRole("button");
+        await resume.tap(); await waitReader(page, 3);
+        await catalog(); await chapter.waitFor();
+        assert.equal(await back(), true);
+        await cards.first().waitFor();
+        assert.equal(page.url(), sortedLibraryUrl, "a chapter opened directly by resume retains its library sort");
+      } finally { await page.close(); }
+    });
+    if (viewport.width === 390) await run("reader: native Back from a cold chapter returns through manga parents", async () => {
+      for (const entry of ["direct link", "saved route"]) {
+        const page = await launch(viewport, "manga-layout", "", { reuseFrozen: true, isMobile: true, hasTouch: true });
+        const id = "fixture-manga-layout-1";
+        const back = () => page.evaluate(() => window.fanhaoHandleNativeBack());
+        try {
+          // The next document starts without an in-memory navigation stack.
+          await page.evaluate(({ entry, id }) => {
+            const url = new URL(location.href);
+            url.hash = entry === "direct link" ? `mangaChapter?id=${id}&chapterIndex=1` : "";
+            if (entry === "saved route") localStorage.setItem("fanhao.android.lastView", JSON.stringify({
+              view: "mangaChapter", params: { id, chapterIndex: "1" }
+            }));
+            history.replaceState(null, "", url);
+          }, { entry, id });
+          await page.reload();
+          await waitReader(page, 1);
+          assert.equal(await back(), true);
+          assert.equal(new URL(page.url()).hash, `#mangaDetail?id=${id}`, `${entry} returns to the same comic`);
+          await page.locator(".manga-chapter-open").first().waitFor();
+          assert.equal(await back(), true);
+          assert.match(new URL(page.url()).hash, /^#channel\?mode=manga(&|$)/, `${entry} returns from the comic to the manga library`);
+          await page.locator(".channel-card.manga").first().waitFor();
+          assert.equal(await back(), false, "only the manga library hands Back to Android");
+        } finally { await page.close(); }
+      }
+    });
+    if (viewport.width === 390) await run("reader: failed continuation only restores the saved page on retry", async () => {
+      for (const recovery of ["返回目录", "Android Back", "重新读取"]) {
+        const page = await launch(viewport, "manga-layout", "", { reuseFrozen: true, isMobile: true, hasTouch: true });
+        try {
+          const id = "fixture-manga-layout-1";
+          const endpoint = `/api/manga/${id}/chapters/1`;
+          let chapterReads = 0;
+          await page.route(url => url.pathname === endpoint, route => {
+            if (++chapterReads === 1) return route.fulfill({ status: 503, json: { error: "合成离线" } });
+            return route.continue();
+          });
+          await page.evaluate(id => {
+            const key = `fanhao.android.mangaReadingProgress.v2:${JSON.stringify([location.origin, "guest"])}`;
+            localStorage.setItem(key, JSON.stringify({ [id]: { chapterIndex: 1, pageIndex: 2, pageTotal: 3 } }));
+          }, id);
+          await page.locator(".channel-card.manga").first().tap();
+          await page.locator(".manga-continue").tap();
+          const failure = page.locator(".manga-connection-failure");
+          await failure.getByText("章节暂时打不开", { exact: true }).waitFor();
+          const retry = recovery === "重新读取";
+          if (recovery === "Android Back") assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
+          else await failure.getByRole("button", { name: recovery, exact: true }).tap();
+          if (!retry) await page.locator(".manga-chapter-open").first().tap();
+          await waitReader(page, 1);
+          assert.equal(await page.locator("[data-manga-progress-current]").textContent(), `第 ${retry ? 2 : 1} / 3 张`, recovery);
+          if (!retry) await page.getByRole("button", { name: "回到第 2 张", exact: true }).waitFor();
+          assert.equal(chapterReads, 2);
+        } finally { await page.close(); }
+      }
     });
     if (viewport.width === 390) await run(`reader: ${profile} image retry keeps the current chapter and retires old controls`, async () => {
       const page = await launch(viewport, "manga-layout", "", { isMobile: true, hasTouch: true });
@@ -555,6 +717,69 @@ try {
         profiles.push({ profile, case: "panels", taskCount: 3, textLayouts, sameActionFocusAfterPoll: true, newerInputFocusPreserved: true });
       } finally { await page.close(); }
     });
+    if (viewport.width === 390 && (!negative || negative === "panels-stale-error")) await run("panels: history keeps the new task list after an older poll fails", async () => {
+      const page = await launch(viewport, "manga-panels");
+      const release = Promise.withResolvers();
+      const jobsPath = url => url.origin === origin && url.pathname === "/api/manga/jobs";
+      const job = { id: "fixture-manga-panels-running", status: "running", kind: "update", title: "合成最新进度", progressPercent: 67 };
+      let reads = 0;
+      try {
+        await page.locator(`[data-manga-task-id="${job.id}"]`).waitFor();
+        const oldStarted = page.waitForRequest(request => jobsPath(new URL(request.url())));
+        await page.route(jobsPath, async route => {
+          if (++reads === 1) {
+            await release.promise;
+            await route.fulfill({ status: 503, json: { error: "合成迟到失败" } });
+          } else {
+            await route.fulfill({ json: { jobs: [job] } });
+          }
+        });
+        await oldStarted;
+        await page.locator(".manga-task-history-toggle").click();
+        const acceptedTask = page.getByText(job.title, { exact: true });
+        await acceptedTask.waitFor();
+        const acceptedPanel = await page.locator(".manga-task-manager").elementHandle();
+        const oldResponse = page.waitForResponse(response => jobsPath(new URL(response.url())) && response.status() === 503);
+        release.resolve(); await (await oldResponse).finished(); await frames(page);
+        assert.equal(await page.getByText("连接中断", { exact: true }).count(), 0, "A status failure from before opening history is obsolete");
+        assert.equal(await acceptedTask.count(), 1);
+        assert.equal(await acceptedPanel.evaluate(node => node.isConnected), true, "The late status failure cannot rebuild the connected task panel");
+      } finally { release.resolve(); await page.close(); }
+    });
+    if (viewport.width === 390 && !negative) await run("recovery: accepted manga add recovers after a temporary status response", async () => {
+      const page = await launch(viewport, "manga-recovery", "retry-complete");
+      const job = { id: "fixture-manga-poll-recovery", kind: "add", status: "running", title: "合成断线恢复", progressPercent: 20 };
+      const routeIs = pathname => url => url.origin === origin && url.pathname === pathname && !url.search;
+      let polls = 0;
+      try {
+        await page.route(routeIs("/api/manga/add"), async route => {
+          assert.equal(route.request().method(), "POST");
+          assert.deepEqual(route.request().postDataJSON(), { url: recoveryUrl });
+          await route.fulfill({ status: 202, json: { job } });
+        });
+        await page.route(routeIs(`/api/manga/jobs/${job.id}`), async route => {
+          assert.equal(route.request().method(), "GET");
+          if (++polls === 1) await route.fulfill({ status: 503, json: { error: "合成任务状态暂不可读" } });
+          else await route.fulfill({ status: 200, json: { job: { ...job, status: "complete", progressPercent: 100 } } });
+        });
+        await page.clock.install();
+        await page.locator("[data-manga-add-toggle]").click();
+        const form = page.locator(".manga-add-form"), input = form.locator("input"), submit = form.locator('button[type="submit"]');
+        await input.fill(recoveryUrl); await submit.click();
+        await page.locator(".manga-task-card.is-running").waitFor();
+        await page.clock.fastForward(1300);
+        const notice = page.getByText("状态暂时无法读取，正在重试。", { exact: true });
+        await notice.waitFor();
+        assert(await submit.isDisabled());
+        assert.equal(await input.evaluate(node => node.readOnly), true);
+        assert.equal(await input.inputValue(), recoveryUrl);
+        await page.clock.fastForward(4100);
+        await page.getByText("《合成断线恢复》下载完成", { exact: true }).waitFor();
+        assert.equal(await notice.count(), 0);
+        assert.equal(polls, 2);
+        assert.equal(network.get(page).filter(request => request.method === "POST" && new URL(request.url).pathname === "/api/manga/add").length, 1);
+      } finally { await page.close(); }
+    });
     for (const recoveryProfile of recoveryProfiles) await run(`recovery: ${profile} ${recoveryProfile} preserves real form ownership through synthetic receipts`, async () => {
       await verifyRecovery(viewport, recoveryProfile);
     });
@@ -616,6 +841,7 @@ async function launch(viewport, scenario = "manga-layout", profile = "", { reuse
         "panels-focus": ["      target?.focus({ preventScroll: true });", "/* add-toggle focus omitted */"],
         "panels-label": ['    input.setAttribute("aria-label", "漫画作品链接");', "/* URL accessible name omitted */"],
         "panels-poll-focus": ["      if (target?.isConnected && !target.disabled && els.viewContent.contains(target)) target.focus({ preventScroll: true });", "/* task poll focus omitted */"],
+        "panels-stale-error": ["      if (!ownsRead()) return false;", "      if (!isMangaTaskScopeCurrent(scope)) return false;"],
         "recovery-form": ["    if (view.open === mangaAddOpen) {", "    if (false && view.open === mangaAddOpen) {"],
         "recovery-alert": ['        view.error.setAttribute("role", "alert");', "/* error alert role omitted */"],
         "recovery-submit-focus": ["      input.focus({ preventScroll: true });", "/* explicit submit input focus omitted */"],

@@ -75,6 +75,7 @@ try {
   const deleted = await route("DELETE", `/api/novels/${book.id}?sourceRealm=${encodeURIComponent(book.sourceRealm)}`);
   assert.equal(deleted.status, 200); assert.equal(deleted.data.deleted.id, book.id);
   assert.equal(reader.bookMeta(book.id), null);
+  await verifyAuthorWriteBoundaries();
 
   blocker = new DatabaseSync(dbPath); blocker.exec("BEGIN IMMEDIATE");
   const disconnected = { status: 0, data: null, destroyed: false };
@@ -184,6 +185,40 @@ function route(method, routePath, body = {}, res = { status: 0, data: null }) {
     notFound: (response) => { response.status = 404; },
     sendJson: (response, status, data) => { response.status = status; response.data = data; }
   }).then(() => res);
+}
+async function verifyAuthorWriteBoundaries() {
+  const author = (character) => `${character.repeat(79)}𠮷`;
+  const request = async (method, endpoint, body, status) => {
+    const response = await route(method, endpoint, body);
+    assert.equal(response.status, status);
+    return response.data.book;
+  };
+  const uploaded = await request("POST", "/api/novels/upload", { fileName: "author-explicit.txt", author: ` ${author("甲")} `, text }, 201);
+  const inferred = await request("POST", "/api/novels/upload", { fileName: "author-inferred.txt", text: `作者：${author("乙")}\n\n${text}` }, 201);
+  const corrected = await request("PATCH", `/api/novels/${uploaded.id}`, { author: author("丙") }, 200);
+  const reimported = await request("POST", `/api/novels/${inferred.id}/reimport`, { author: `${author("丁")}截掉`, text }, 200);
+  const detectedOnReimport = await request("POST", `/api/novels/${inferred.id}/reimport`, { text: `作者：${author("戊")}\n\n${text}` }, 200);
+  const collected = (await writer.importCollectedBook({ sourceUrl: "https://fixture.invalid/author-write-boundary", author: author("己"),
+    chapters: [{ title: "章节", content: "合成采集正文" }] })).book;
+  const reimportedCorrection = await request("POST", `/api/novels/${uploaded.id}/reimport`, { text }, 200);
+  const committed = await Promise.all([uploaded, inferred, collected].map(({ id }) => request("GET", `/api/novels/${id}?catalog=0`, undefined, 200)));
+  const actual = {
+    uploaded: uploaded.author, inferred: inferred.author, corrected: corrected.author, reimported: reimported.author,
+    detectedOnReimport: detectedOnReimport.author, collected: collected.author, reimportedCorrection: reimportedCorrection.author,
+    committed: committed.map(book => book.author)
+  };
+  assert.deepEqual(actual, {
+    uploaded: author("甲"), inferred: author("乙"), corrected: author("丙"), reimported: author("丁"),
+    detectedOnReimport: author("戊"), collected: author("己"), reimportedCorrection: author("丙"),
+    committed: [author("丙"), author("戊"), author("己")]
+  }, "the 80th code point must remain intact in the write reply, corrections and persisted author names");
+
+  const ascii = await request("POST", "/api/novels/upload", {
+    fileName: "author-ascii.txt", text: `作者：${author("庚")}过长\nAuthor: ASCII Writer\n\n${text}`
+  }, 201);
+  assert.equal(ascii.author, "ASCII Writer", "detection still skips an overlong header and accepts an ordinary author");
+  const cleared = await request("PATCH", `/api/novels/${ascii.id}`, { author: "" }, 200);
+  assert.equal(cleared.author, "", "an explicit empty correction still clears the author");
 }
 async function verifyCleanupNoCreate() {
   for (const fault of ["", "exit-after-commit"]) {
@@ -401,7 +436,7 @@ async function verifyImportDrain() {
 async function verifyRuntimeWiring(bookId) {
   let body = { title: "真实runtime Worker接线" };
   const runtime = createNovelsRuntime({
-    dbPath, projectRoot: process.cwd(), readJsonBody: async () => body,
+    dbPath, projectRoot: process.cwd(), readJsonBody: async ({ suppliedBody }) => suppliedBody ?? body,
     notFound: (res) => { res.status = 404; }, sendJson: (res, status, data) => { res.status = status; res.data = data; },
     // This fixture isolates the six book-write operations; collection RPC has
     // its own controlled-child runtime fixture, never a production fallback.
@@ -410,15 +445,111 @@ async function verifyRuntimeWiring(bookId) {
   });
   try {
     await runtime.start();
-    const res = {};
-    await runtime.routeApi({ method: "PATCH" }, res, new URL(`http://fixture/api/novels/${bookId}`));
+    const route = async (method, pathname, suppliedBody) => {
+      const response = {};
+      assert.equal(await runtime.routeApi({ method, suppliedBody }, response, new URL(`http://fixture${pathname}`)), true);
+      return response;
+    };
+    const res = await route("PATCH", `/api/novels/${bookId}`);
     assert.equal(res.status, 200); assert.equal(res.data.book.title, body.title);
+    const ordinary = await route("GET", `/api/novels/${bookId}/chapters/1`);
+    assert.equal(ordinary.status, 200);
+    assert.equal(ordinary.data.book.charCount, text.length);
+    assert.equal(ordinary.data.chapter.content, "合成正文第一章。");
+    assert.equal(ordinary.data.chapter.charCount, ordinary.data.chapter.content.length);
+
+    const unicodeBody = "𠀀𠀁🙂甲";
+    const unicodeText = `第一章 开始\n\n${unicodeBody}`;
+    body = { fileName: "unicode-count.txt", text: unicodeText };
+    const uploaded = await route("POST", "/api/novels/upload");
+    assert.equal(uploaded.status, 201);
+    const unicodeBook = `/api/novels/${uploaded.data.book.id}`;
+    const uploadedChapter = (await route("GET", `${unicodeBook}/chapters/1`)).data.chapter;
+    const newerBody = `${unicodeBody}𠀂`;
+    const newerText = `第一章 开始\n\n${newerBody}`;
+    body = { text: newerText };
+    const reimported = await route("POST", `${unicodeBook}/reimport`);
+    assert.equal(reimported.status, 200);
+    const reimportedChapter = (await route("GET", `${unicodeBook}/chapters/1`)).data.chapter;
+    const collected = await runtime.store.importCollectedBook({ sourceUrl: "https://fixture.invalid/unicode-count", chapters: [
+      { title: "第一章 开始", content: unicodeBody }, { title: "第二章 继续", content: newerBody }
+    ] });
+    assert.equal(uploadedChapter.content, unicodeBody);
+    assert.equal(reimportedChapter.content, newerBody);
+    assert.deepEqual([
+      uploaded.data.book.charCount, uploadedChapter.charCount,
+      reimported.data.book.charCount, reimportedChapter.charCount,
+      collected.book.charCount, ...collected.chapters.map(chapter => chapter.charCount)
+    ], [[...unicodeText].length, 4, [...newerText].length, 5, 9, 4, 5], "all runtime write paths store code-point counts for valid supplementary characters");
+    await verifyClearedCategoryFacets(route, uploaded.data.book.id, bookId, collected.book.id);
+    await verifyBase64TextImport(route);
+
     await runtime.beginStop();
     body = { title: "停机后不会写入" };
-    const stopped = {};
-    await runtime.routeApi({ method: "PATCH" }, stopped, new URL(`http://fixture/api/novels/${bookId}`));
+    const stopped = await route("PATCH", `/api/novels/${bookId}`);
     assert.equal(stopped.status, 503);
   } finally { await runtime.stop(); }
+}
+async function verifyClearedCategoryFacets(route, clearedId, legacyId, otherId) {
+  const explicit = await route("POST", "/api/novels/upload", { fileName: "default-category.txt", category: "全部", text });
+  assert.equal(explicit.status, 201);
+  const cleared = await route("PATCH", `/api/novels/${clearedId}`, { category: "  " });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.data.book.category, "全部");
+  // A preexisting NULL category and a normal correction can coexist.
+  const database = new DatabaseSync(dbPath);
+  try { database.prepare("UPDATE novel_books SET category = NULL WHERE id = ?").run(legacyId); }
+  finally { database.close(); }
+
+  const summary = await route("GET", "/api/novels/summary");
+  const filtered = await route("GET", `/api/novels?${new URLSearchParams({ category: "全部" })}`);
+  const all = await route("GET", "/api/novels?category=all");
+  assert.equal(summary.status, 200);
+  assert.equal(filtered.status, 200);
+  assert.equal(all.status, 200);
+  assert.ok(all.data.books.some(book => book.id === otherId), "the all sentinel includes named categories too");
+  assert.deepEqual({
+    matchingIds: filtered.data.books.map(book => book.id).sort(), total: filtered.data.total,
+    categories: summary.data.categories.filter(item => item.name === "全部"),
+    facets: filtered.data.facets.filter(item => item.name === "全部")
+  }, {
+    matchingIds: [clearedId, legacyId, explicit.data.book.id].sort(), total: 3,
+    categories: [{ name: "全部", count: 3 }], facets: [{ name: "全部", count: 3 }]
+  }, "cleared, legacy and explicit default categories share one count and filter");
+}
+async function verifyBase64TextImport(route) {
+  const encoded = Buffer.from(`\uFEFF${text}`, "utf8").toString("base64url").replace(/.{24}/gu, "$&\r\n");
+  const original = await route("POST", "/api/novels/upload", {
+    fileName: "base64-original.txt", content_base64: `data:text/plain;charset=utf-8;base64,${encoded}`
+  });
+  assert.equal(original.status, 201, "legacy wrapped, whitespace-separated Base64URL remains accepted");
+  const book = original.data.book;
+  const bookPath = `/api/novels/${book.id}`;
+  const saved = await route("POST", `${bookPath}/progress`, modern(original.data, 0.45));
+  assert.equal(saved.status, 200);
+  const before = (await route("GET", bookPath)).data;
+  const beforeBody = (await route("GET", `${bookPath}/chapters/1`)).data.chapter;
+  const beforeTotal = (await route("GET", "/api/novels/summary")).data.totals.books;
+  const malformed = Buffer.concat([Buffer.from("第一章 截断\n\n合成损坏正文", "utf8"), Buffer.from([0xe8, 0xaf])]).toString("base64");
+  const upload = await route("POST", "/api/novels/upload", { fileName: "base64-damaged.txt", contentBase64: malformed });
+  const replacement = await route("POST", `${bookPath}/reimport`, { content_base64: malformed });
+  const after = (await route("GET", bookPath)).data;
+  const afterBody = (await route("GET", `${bookPath}/chapters/1`)).data.chapter;
+  const afterTotal = (await route("GET", "/api/novels/summary")).data.totals.books;
+  assert.deepEqual({
+    statuses: [upload.status, replacement.status], addedBooks: afterTotal - beforeTotal,
+    revision: after.catalogRevision, progress: after.book.progress, body: afterBody.content
+  }, {
+    statuses: [400, 400], addedBooks: 0,
+    revision: before.catalogRevision, progress: before.book.progress, body: beforeBody.content
+  }, "invalid UTF-8 within valid Base64 must not create a book or replace the current chapter and progress");
+  assert.match(upload.data.error, /UTF-8/);
+  assert.match(replacement.data.error, /UTF-8/);
+
+  const validBody = "合成有效正文𠮷，含显式替换符\ufffd。";
+  const retried = await route("POST", `${bookPath}/reimport`, { contentBase64: Buffer.from(`第一章 有效\n\n${validBody}`).toString("base64") });
+  assert.equal(retried.status, 200);
+  assert.equal((await route("GET", `${bookPath}/chapters/1`)).data.chapter.content, validBody);
 }
 function deferred() {
   let resolve;

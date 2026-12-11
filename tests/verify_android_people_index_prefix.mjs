@@ -6,8 +6,9 @@ import { chromium } from "playwright-core";
 const chrome = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(chrome, "Chrome or Edge required for Android people fixture");
-assert(process.argv.slice(2).every(value => value === "--baseline"), "known fixture arguments");
+assert(process.argv.slice(2).length <= 1 && process.argv.slice(2).every(value => ["--baseline", "--uncached-revisits"].includes(value)), "known fixture arguments");
 const baseline = process.argv.includes("--baseline");
+const uncachedRevisits = process.argv.includes("--uncached-revisits");
 const count = 24000;
 const people = Array.from({ length: count }, (_, index) => ({
   id: `synthetic-person-${index}`, name: `合成人物 ${(index * 7919) % count}`,
@@ -43,6 +44,7 @@ try {
   browser = await chromium.launch({ executablePath: chrome, headless: true });
   for (const rate of [1, 4]) {
     const samples = [];
+    const revisits = [];
     for (let iteration = 0; iteration < 4; iteration++) {
       const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
       const errors = [], reads = [];
@@ -72,6 +74,7 @@ try {
             const marker = "const rankUntil = createPeopleRanker(people, compare, validCounts ? limit + PEOPLE_PAGE_SIZE : people.length);";
             replace(marker, "people.sort(compare); const rankUntil = () => people;");
           }
+          if (baseline || uncachedRevisits) replace("const cached = rankings.get(key);", "const cached = null;");
           replace("import { createFallbackCover, portraitUrlForPerson } from ",
             "import { createFallbackCover, portraitUrlForPerson as readPersonPortrait } from ");
           replace("const PEOPLE_SORT_STORAGE_KEY =", `function portraitUrlForPerson(person) {
@@ -115,6 +118,18 @@ const PEOPLE_SORT_STORAGE_KEY =`);
         const metrics = await page.evaluate(() => peopleIndexSamples.filter(sample => sample.comparisons > 0));
         assert.equal(metrics.length, 3);
         if (iteration > 0) samples.push(metrics.map(({ ms, visibleMs, comparisons }) => ({ ms, visibleMs, comparisons })));
+        const visitStart = await page.evaluate(() => peopleIndexSamples.length);
+        for (const [option, sort] of [[/^推荐排序/, "smart"], [/^名称排序/, "name"]]) {
+          await page.getByRole("button", { name: /^排序，当前/ }).click();
+          await page.getByRole("button", { name: option }).click();
+          assert.deepEqual(await ids(), expected("all", sort, 64), `returning to ${sort} keeps the same first page and tie order`);
+        }
+        const revisit = await page.evaluate(start => peopleIndexSamples.slice(start).map(({ ms, comparisons }) => ({ ms, comparisons })), visitStart);
+        assert.equal(revisit.length, 2);
+        if (iteration > 0) revisits.push(revisit);
+        if (!baseline && !uncachedRevisits) assert.deepEqual(revisit.map(({ comparisons }) => comparisons), [0, 0],
+          "returning to two ranked views on the same snapshot must not compare the catalogue again");
+        if (uncachedRevisits) assert(revisit.every(({ comparisons }) => comparisons > count), "uncached revisits must rebuild both rankings");
         if (iteration === 0 && rate === 1) {
           const derivation = metrics.map(({ eligibilityChecks, portraitReads }) => ({ eligibilityChecks, portraitReads }));
           console.log(JSON.stringify({ catalogueDerivation: derivation, baseline }));
@@ -183,7 +198,9 @@ const PEOPLE_SORT_STORAGE_KEY =`);
       } finally { await page.close(); }
     }
     const actions = ["initial recommended", "filter all", "sort by name"];
-    console.log(JSON.stringify({ baseline, rate, count, actions, samples,
+    const revisitMedians = [0, 1].map(index => ({ ms: median(revisits.map(sample => sample[index].ms)),
+      comparisons: median(revisits.map(sample => sample[index].comparisons)) }));
+    console.log(JSON.stringify({ baseline, uncachedRevisits, rate, count, actions, samples, revisitMedians,
       medians: actions.map((_name, index) => ({ ms: median(samples.map(sample => sample[index].ms)), visibleMs: median(samples.map(sample => sample[index].visibleMs)),
         comparisons: median(samples.map(sample => sample[index].comparisons)) })) }));
   }

@@ -12,12 +12,19 @@ const MAX_CHAPTER_CHARS = 12000;
 const MAX_UPLOAD_TEXT_CHARS = 50 * 1024 * 1024;
 const MAX_CATALOG_SEARCH_MATCHES = 20000;
 const MAX_SPARSE_REVIEW_ROWS = 1024;
+const MAX_AUTHOR_CHARS = 80;
+const DEFAULT_CATEGORY = "全部";
 const UPLOAD_SOURCE_ROOT = "上传";
 const COLLECTION_SOURCE_ROOT = "网页采集";
 const LIBRARY_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const PROGRESS_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const PROGRESS_SESSION_LIMIT = 8192;
 const PROGRESS_BOOK_SESSION_LIMIT = 32;
+const OBSERVED_PROGRESS_EXPIRY = Symbol("observed progress expiry");
+// The native SQLite text result can stop at an embedded NUL. Quote only
+// affected text so the rest reaches JavaScript without changing stored data.
+const CHAPTER_FULL_TEXT_SQL = `CASE WHEN typeof(content) = 'text' AND instr(content, char(0)) > 0
+  THEN json_quote(content) END AS quoted_content`;
 const AUTHOR_INDEX_NAME = "idx_novel_books_author_updated";
 const MAX_AUTHOR_PROFILE_INDEX_ROWS = 8192;
 const AUTHOR_INDEX_SQL = `CREATE INDEX IF NOT EXISTS main.idx_novel_books_author_updated
@@ -133,10 +140,11 @@ function hasUniqueReviewOrder(database, where, params, order) {
   }
 }
 
-function prepareRecentBookPage(database, pageSql, limit, offset) {
+function prepareRecentBookPage(database, pageSql, limit, offset, search = null) {
   if (!hasStandardIndexedBookSchema(database)) return null;
   try {
-    const plan = database.prepare(`EXPLAIN QUERY PLAN ${pageSql}`).all(limit, offset).map(row => row.detail);
+    if (search && !database.prepare("SELECT 1 FROM novel_books LIMIT 1 OFFSET 4095").get()) return null;
+    const plan = database.prepare(`EXPLAIN QUERY PLAN ${pageSql}`).all(...(search?.params ?? []), limit, offset).map(row => row.detail);
     // The old partial sort reads the updated_at index backwards. Its implicit
     // rowid order breaks equal timestamp/title ties, and state is one-to-one.
     if (plan.length !== 3 || plan[0] !== "SCAN b USING INDEX idx_novel_books_updated"
@@ -146,8 +154,8 @@ function prepareRecentBookPage(database, pageSql, limit, offset) {
     return database.prepare(`
       WITH page AS MATERIALIZED (
         SELECT b.rowid AS book_rowid
-        FROM novel_books b
-        WHERE b.status = 'ok'
+        FROM novel_books b${search ? " NOT INDEXED" : ""}
+        ${search?.where ?? "WHERE b.status = 'ok'"}
         ${order}
         LIMIT ? OFFSET ?
       )
@@ -167,7 +175,13 @@ const PROGRESS_COLUMNS = `s.chapter_id AS progress_chapter_id, s.chapter_index A
   s.catalog_revision AS progress_revision, s.status AS progress_status,
   s.reason AS progress_reason, s.anchor_json AS progress_anchor, s.candidate_json AS progress_candidate`;
 const CURRENT_READING = "(s.status = 'resolved' AND s.catalog_revision IS b.catalog_revision AND COALESCE(s.chapter_index, 0) > 0)";
-const FINISHED_READING = "(s.chapter_index = COALESCE(b.chapter_count, 0) AND COALESCE(s.scroll_ratio, 0) >= 1)";
+// Legacy catalogs can have gaps between chapter indexes.
+const FINISHED_READING = `(CASE
+  WHEN COALESCE(s.scroll_ratio, 0) < 1 THEN 0
+  WHEN NULLIF(s.chapter_id, '') IS NOT NULL AND NULLIF(b.latest_chapter_id, '') IS NOT NULL
+    THEN s.chapter_id = b.latest_chapter_id
+  ELSE s.chapter_index = COALESCE((SELECT MAX(c.chapter_index) FROM novel_chapters c WHERE c.book_id = b.id), b.chapter_count, 0)
+END)`;
 const READING_FILTERS = new Map([
   ["unread", "s.book_id IS NULL"],
   ["reading", `${CURRENT_READING} AND NOT ${FINISHED_READING}`],
@@ -314,7 +328,7 @@ export function createNovelStore(options = {}) {
 
   function summaryFromDb(database, cached = null) {
     const sourceRealm = sourceRealmFromDb(database);
-    const summaryStatic = cached ?? staticSummaryFromDb(database, sourceRealm);
+    const { value: summaryStatic } = cached ?? staticSummaryFromDb(database, sourceRealm);
     const recentJoin = canDriveRecentReadingFromState(database) ? "CROSS JOIN" : "JOIN";
     const recent = database
       .prepare(
@@ -344,7 +358,7 @@ export function createNovelStore(options = {}) {
     const schemaVersion = metaValue(database, "schema_version");
     const stamp = `${readStorageStamp}:${dataVersion}:${sourceRealm}:${schemaVersion}:${scannedAt}`;
     const storageUnchanged = readSummaryCacheStable && storageStamp() === readStorageStamp;
-    if (storageUnchanged && summaryStaticCache?.stamp === stamp) return summaryStaticCache.value;
+    if (storageUnchanged && summaryStaticCache?.stamp === stamp) return summaryStaticCache.summary;
     if (cachedOnly) return null;
     const totals =
       database
@@ -362,13 +376,15 @@ export function createNovelStore(options = {}) {
         `
         )
         .get() || {};
+    const categoryLabel = categoryLabelSql("category");
     const categories = database
       .prepare(
         `
-        SELECT COALESCE(category, '全部') AS name, COUNT(*) AS count
+        SELECT ${categoryLabel} AS name, COUNT(*) AS count,
+          CASE WHEN typeof(${categoryLabel}) = 'text' THEN hex(${categoryLabel}) END AS category_key
         FROM novel_books
         WHERE status = 'ok'
-        GROUP BY COALESCE(category, '全部')
+        GROUP BY ${categoryLabel}
         ORDER BY count DESC, name COLLATE NOCASE
       `
       )
@@ -396,12 +412,17 @@ export function createNovelStore(options = {}) {
         bytes: Number(totals.bytes || 0),
         updatedAt: totals.updated_at || ""
       },
-      categories: categories.map((row) => ({ name: row.name || "全部", count: Number(row.count || 0) }))
+      categories: categories.map((row) => ({ name: row.name || DEFAULT_CATEGORY, count: Number(row.count || 0) }))
     };
+    // A SQLite text label can contain NUL or invalid UTF bytes that the JS
+    // display value loses. Match the bytes of the bound TEXT parameter.
+    const categoryCounts = new Map(categories.filter(row => row.category_key !== null)
+      .map(row => [row.category_key, Number(row.count || 0)]));
+    const summary = { value, categoryCounts };
     summaryStaticCache = storageUnchanged && storageStamp() === readStorageStamp
-      ? { stamp, value }
+      ? { stamp, summary }
       : null;
-    return value;
+    return summary;
   }
 
   function listBooks(url, existingDatabase = null, authorIndexAvailable = null) {
@@ -425,7 +446,7 @@ export function createNovelStore(options = {}) {
       if (readingOnly) conditions.push("EXISTS (SELECT 1 FROM novel_reading_state rs WHERE rs.book_id = b.id)");
       if (readingCondition) conditions.push(readingCondition);
       if (category !== "all") {
-        conditions.push("COALESCE(b.category, '全部') = ?");
+        conditions.push(`${categoryLabelSql("b.category")} = ?`);
         params.push(category);
       }
       if (author) {
@@ -459,12 +480,20 @@ export function createNovelStore(options = {}) {
             ? "novel_reading_state rs CROSS JOIN novel_books b ON b.id = rs.book_id"
             : "novel_books b";
       let cachedSummary = null;
-      if (!query && !author && !readingOnly && !readingCondition && category === "all" && summaryStaticCache && readSummaryCacheStable) {
-        // The static summary counts the same active books in this snapshot.
-        try { cachedSummary = staticSummaryFromDb(database, sourceRealm, { cachedOnly: true }); }
-        catch {}
+      let cachedTotal = null;
+      if (!query && !author && !readingOnly && !readingCondition && summaryStaticCache && readSummaryCacheStable) {
+        try {
+          cachedSummary = staticSummaryFromDb(database, sourceRealm, { cachedOnly: true });
+          if (cachedSummary) {
+            if (category === "all") cachedTotal = cachedSummary.value.totals.books;
+            else {
+              const { key } = database.prepare("SELECT hex(?) AS key").get(category);
+              cachedTotal = cachedSummary.categoryCounts.get(key) ?? 0;
+            }
+          }
+        } catch {}
       }
-      const countRow = cachedSummary ? { count: cachedSummary.totals.books }
+      const countRow = cachedTotal !== null ? { count: cachedTotal }
         : database.prepare(`SELECT COUNT(*) AS count FROM ${countFrom} ${where}`).get(...params);
       const total = Number(countRow?.count || 0);
       let stateDrivenPage = sparseReview && total > offset && hasUniqueReviewOrder(database, where, params, order);
@@ -491,7 +520,12 @@ export function createNovelStore(options = {}) {
       const rankedPage = sort === "updated" && !query && !author && !readingOnly && !readingCondition && category === "all"
         && total >= 4096 && offset < total && limit <= 256
         ? prepareRecentBookPage(database, pageSql, limit, offset) : null;
-      const rows = (rankedPage ?? page).all(...params, limit, offset);
+      // An under-full search page must visit the whole catalogue. Read book
+      // rows in table order, then fetch reading state only for the page.
+      const searchTail = sort === "updated" && query && !author && !readingOnly && !readingCondition
+        && total <= 4096 && total > offset && total - offset < limit && limit <= 256
+        ? prepareRecentBookPage(database, pageSql, limit, offset, { where, params }) : null;
+      const rows = (rankedPage ?? searchTail ?? page).all(...params, limit, offset);
       const summary = summaryFromDb(database, cachedSummary);
       return {
         sourceRealm,
@@ -573,7 +607,7 @@ export function createNovelStore(options = {}) {
   }
 
   function authorDetail(authorName, url) {
-    const author = String(authorName || "").trim().slice(0, 80);
+    const author = normalizeAuthorName(authorName);
     if (!author) throw httpError(400, "作者名不能为空");
     const requestUrl = new URL(url.toString());
     requestUrl.searchParams.set("author", author);
@@ -654,83 +688,68 @@ export function createNovelStore(options = {}) {
     });
   }
 
-  function updateBookMetadata(bookId, body = {}) {
-    return withDb((database) => {
+  function updateBookMetadata(bookId, body = {}, { sourceRealm } = {}) {
+    return withDb((database) => inTransaction(database, "BEGIN IMMEDIATE", () => {
+      if (sourceRealm !== undefined && sourceRealmFromDb(database) !== sourceRealm) {
+        throw Object.assign(httpError(409, "小说库来源已变化，请重新打开这本书后再校正"), { code: "NOVEL_BOOK_REALM_CHANGED" });
+      }
       const current = bookRecordFromDb(database, bookId);
       if (!current) return null;
       const title = Object.hasOwn(body, "title") ? String(body.title || "").trim().slice(0, 180) : current.title;
-      const author = Object.hasOwn(body, "author") ? String(body.author || "").trim().slice(0, 80) : current.author;
+      const author = Object.hasOwn(body, "author") ? normalizeAuthorName(body.author) : current.author;
       const category = Object.hasOwn(body, "category") ? String(body.category || "").trim().slice(0, 80) : current.category;
       const summary = Object.hasOwn(body, "summary") ? String(body.summary || "").trim().slice(0, 2000) : current.summary;
       if (!title) throw httpError(400, "书名不能为空");
       const updatedAt = new Date().toISOString();
-      const transaction = beginTransaction(database, "BEGIN IMMEDIATE");
-      try {
-        database
-          .prepare(
-            `
-            INSERT INTO novel_book_overrides (book_id, title, author, category, summary, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(book_id) DO UPDATE SET
-              title = excluded.title,
-              author = excluded.author,
-              category = excluded.category,
-              summary = excluded.summary,
-              updated_at = excluded.updated_at
+      database
+        .prepare(
           `
-          )
-          .run(bookId, title, author, category, summary, updatedAt);
-        database
-          .prepare("UPDATE novel_books SET title = ?, author = ?, category = ?, summary = ?, updated_at = ? WHERE id = ?")
-          .run(title, author, category, summary, updatedAt, bookId);
-        commitTransaction(database, transaction);
-      } catch (error) {
-        try {
-          rollbackTransaction(database, transaction);
-        } catch {}
-        throw error;
-      }
+          INSERT INTO novel_book_overrides (book_id, title, author, category, summary, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(book_id) DO UPDATE SET
+            title = excluded.title,
+            author = excluded.author,
+            category = excluded.category,
+            summary = excluded.summary,
+            updated_at = excluded.updated_at
+        `
+        )
+        .run(bookId, title, author, category, summary, updatedAt);
+      database
+        .prepare("UPDATE novel_books SET title = ?, author = ?, category = ?, summary = ?, updated_at = ? WHERE id = ?")
+        .run(title, author, category, summary, updatedAt, bookId);
       return bookRecordFromDb(database, bookId);
-    });
+    }));
   }
 
   function deleteBook(bookId, { sourceRealm } = {}) {
-    return withDb((database) => {
+    return withDb((database) => inTransaction(database, "BEGIN IMMEDIATE", () => {
       if (sourceRealm !== undefined && sourceRealm !== sourceRealmFromDb(database)) {
-        throw httpError(409, "小说库来源已变化，请重新打开这本书后再删除");
+        throw Object.assign(httpError(409, "小说库来源已变化，请重新打开这本书后再删除"), { code: "NOVEL_BOOK_REALM_CHANGED" });
       }
       const book = database
         .prepare("SELECT id, title, source_path FROM novel_books WHERE id = ? AND status = 'ok'")
         .get(bookId);
       if (!book) return null;
       const deletedAt = new Date().toISOString();
-      const transaction = beginTransaction(database, "BEGIN IMMEDIATE");
-      try {
-        database
-          .prepare(
-            `
-            INSERT INTO novel_book_deletions (book_id, source_path, title, deleted_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(book_id) DO UPDATE SET
-              source_path = excluded.source_path,
-              title = excluded.title,
-              deleted_at = excluded.deleted_at
+      database
+        .prepare(
           `
-          )
-          .run(book.id, book.source_path || "", book.title || "", deletedAt);
-        database.prepare("DELETE FROM novel_chapters WHERE book_id = ?").run(book.id);
-        database.prepare("DELETE FROM novel_reading_state WHERE book_id = ?").run(book.id);
-        database.prepare("DELETE FROM novel_book_overrides WHERE book_id = ?").run(book.id);
-        database.prepare("DELETE FROM novel_books WHERE id = ?").run(book.id);
-        commitTransaction(database, transaction);
-      } catch (error) {
-        try {
-          rollbackTransaction(database, transaction);
-        } catch {}
-        throw error;
-      }
+          INSERT INTO novel_book_deletions (book_id, source_path, title, deleted_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(book_id) DO UPDATE SET
+            source_path = excluded.source_path,
+            title = excluded.title,
+            deleted_at = excluded.deleted_at
+        `
+        )
+        .run(book.id, book.source_path || "", book.title || "", deletedAt);
+      database.prepare("DELETE FROM novel_chapters WHERE book_id = ?").run(book.id);
+      database.prepare("DELETE FROM novel_reading_state WHERE book_id = ?").run(book.id);
+      database.prepare("DELETE FROM novel_book_overrides WHERE book_id = ?").run(book.id);
+      database.prepare("DELETE FROM novel_books WHERE id = ?").run(book.id);
       return { id: book.id, title: book.title || "", sourcePath: book.source_path || "", deletedAt };
-    });
+    }));
   }
 
   function bookDetailFromDb(database, bookId) {
@@ -770,7 +789,7 @@ export function createNovelStore(options = {}) {
       const chapter = database
         .prepare(
           `
-          SELECT id, book_id, chapter_index, title, content, char_count, updated_at
+          SELECT id, book_id, chapter_index, title, content, char_count, updated_at, ${CHAPTER_FULL_TEXT_SQL}
           FROM novel_chapters
           WHERE book_id = ? AND chapter_index = ?
         `
@@ -844,19 +863,20 @@ export function createNovelStore(options = {}) {
         contentFilter = ` AND (typeof(content) <> 'text' OR instr(${foldedContent}, ?) > 0)`;
         params.push(literal);
       }
-      const chapters = database.prepare(`SELECT id, chapter_index, title, content FROM novel_chapters
+      const chapters = database.prepare(`SELECT id, chapter_index, title, content, ${CHAPTER_FULL_TEXT_SQL} FROM novel_chapters
         WHERE book_id = ? AND chapter_index > ?${contentFilter} ORDER BY chapter_index`).iterate(...params);
       for (const chapter of chapters) {
-        const match = pattern.exec(chapter.content);
+        const content = chapterTextForRead(chapter);
+        const match = pattern.exec(content);
         if (!match) continue;
         if (matches.length === limit) { hasMore = true; break; }
         const start = Math.max(0, match.index - 42);
         const matchEnd = match.index + match[0].length;
-        const end = Math.min(chapter.content.length, matchEnd + 64);
+        const end = Math.min(content.length, matchEnd + 64);
         const display = value => value.toWellFormed().replace(/\s+/gu, " ");
         matches.push({ id: chapter.id, index: chapter.chapter_index, title: chapter.title,
-          before: (start ? "…" : "") + display(chapter.content.slice(start, match.index)),
-          match: display(match[0]), after: display(chapter.content.slice(matchEnd, end)) + (end < chapter.content.length ? "…" : "") });
+          before: (start ? "…" : "") + display(content.slice(start, match.index)),
+          match: display(match[0]), after: display(content.slice(matchEnd, end)) + (end < content.length ? "…" : "") });
       }
       return { bookId, sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision,
         query: text, matches, nextAfter: hasMore ? matches.at(-1).index : null };
@@ -887,15 +907,21 @@ export function createNovelStore(options = {}) {
       }
       const selected = query && book.chapterCount >= 4096 && book.chapterCount <= MAX_CATALOG_SEARCH_MATCHES
         ? readCatalogSearchPage(database, where, params, direction, all, requestedLimit, requestedOffset) : null;
-      const filteredTotal = selected?.total ?? Number(
-        database.prepare(`SELECT COUNT(*) AS count FROM novel_chapters WHERE ${where.join(" AND ")}`).get(...params)?.count || 0
-      );
+      const anchored = !all && !query && anchor > 0;
+      // Older libraries can have gaps in chapter indexes. Rank the anchor in
+      // the requested order while counting the same snapshot's chapters.
+      const anchorColumn = anchored
+        ? `, COUNT(*) FILTER (WHERE chapter_index ${order === "desc" ? ">" : "<"} ?) AS anchor_position`
+        : "";
+      const countRow = selected ? null : database.prepare(
+        `SELECT COUNT(*) AS count${anchorColumn} FROM novel_chapters WHERE ${where.join(" AND ")}`
+      ).get(...(anchored ? [anchor, ...params] : params));
+      const filteredTotal = selected?.total ?? Number(countRow?.count || 0);
       if (filteredTotal === 0) where.push("0");
       const limit = all ? Math.max(1, filteredTotal) : requestedLimit;
       let offset = all ? 0 : requestedOffset;
-      if (!all && !query && anchor > 0 && filteredTotal > 0) {
-        const clampedAnchor = Math.max(1, Math.min(filteredTotal, anchor));
-        const position = order === "desc" ? filteredTotal - clampedAnchor : clampedAnchor - 1;
+      if (anchored && filteredTotal > 0) {
+        const position = Math.min(countRow.anchor_position, filteredTotal - 1);
         offset = Math.floor(position / limit) * limit;
       }
       const lastPageOffset = filteredTotal > 0 ? Math.floor((filteredTotal - 1) / limit) * limit : 0;
@@ -938,7 +964,7 @@ export function createNovelStore(options = {}) {
   }
 
   function saveProgress(bookId, body = {}) {
-    return withDb((database) => inTransaction(database, "BEGIN IMMEDIATE", () => {
+    const write = (database) => inTransaction(database, "BEGIN IMMEDIATE", () => {
       const session = progressSession(body);
       if (body.sourceRealm !== undefined && body.sourceRealm !== sourceRealmFromDb(database)) {
         throw httpError(409, "小说库来源已变化，请重新打开这本书后再保存进度");
@@ -973,7 +999,7 @@ export function createNovelStore(options = {}) {
         return { bookId, status: current.status, chapterId: current.chapter_id, chapterIndex: current.chapter_index,
           scrollRatio: current.scroll_ratio, updatedAt: current.updated_at, catalogRevision: current.catalog_revision, applied: false };
       }
-      const updatedAt = new Date().toISOString();
+      const updatedAt = nextProgressUpdatedAt(database);
       database
         .prepare(
           `
@@ -990,7 +1016,14 @@ export function createNovelStore(options = {}) {
         .run(bookId, chapter.id, Number(chapter.chapter_index), ratio, updatedAt, book.catalog_revision);
       return { bookId, status: "resolved", chapterId: chapter.id, chapterIndex: Number(chapter.chapter_index), scrollRatio: ratio, updatedAt, catalogRevision: book.catalog_revision,
         ...(session ? { applied: true } : {}) };
-    }), { changesCatalog: false });
+    });
+    return withDb((database) => {
+      try { return write(database); }
+      catch (error) {
+        if (!writeOperationActive) persistObservedProgressExpiry(database, error);
+        throw error;
+      }
+    }, { changesCatalog: false });
   }
 
   function openDownload(bookId) {
@@ -1009,7 +1042,7 @@ export function createNovelStore(options = {}) {
       const iterator = database
         .prepare(
           `
-          SELECT chapter_index, title, content
+          SELECT chapter_index, title, content, ${CHAPTER_FULL_TEXT_SQL}
           FROM novel_chapters
           WHERE book_id = ?
           ORDER BY chapter_index
@@ -1028,7 +1061,7 @@ export function createNovelStore(options = {}) {
           if (result.done) return null;
           const chapter = result.value;
           const title = chapter.title || `第 ${chapter.chapter_index} 章`;
-          const content = String(chapter.content || "").trim().replace(/\n{3,}/g, "\n\n");
+          const content = String(chapterTextForRead(chapter) || "").replace(/\u0000/g, "").trim().replace(/\n{3,}/g, "\n\n");
           const prefix = firstChapter ? "" : "\n\n";
           firstChapter = false;
           return `${prefix}${title}${content ? `\n\n${content}` : ""}`;
@@ -1060,16 +1093,25 @@ export function createNovelStore(options = {}) {
     });
   }
 
-  function reimportBook(bookId, body = {}) {
+  function reimportBook(bookId, body = {}, expectedBook) {
     return withDb((database) => {
-      const importedBookId = reimportBookIntoDb(database, bookId, body);
+      const importedBookId = reimportBookIntoDb(database, bookId, body, expectedBook);
       return importedBookId ? inReadSnapshot(database, () => bookDetailFromDb(database, importedBookId)) : null;
     });
   }
 
-  function importCollectedBook(body = {}) {
+  function collectedBookSnapshot(sourceUrl) {
+    const { bookId } = collectedBookSource(collectionRunnerSourceUrl(sourceUrl));
+    return withReadDb((database) => ({
+      bookId,
+      sourceRealm: sourceRealmFromDb(database),
+      ...collectedBookState(database, bookId)
+    }));
+  }
+
+  function importCollectedBook(body = {}, { expectedBook } = {}) {
     return withDb((database) => {
-      const bookId = importCollectedBookIntoDb(database, body);
+      const bookId = importCollectedBookIntoDb(database, body, expectedBook);
       return inReadSnapshot(database, () => bookDetailFromDb(database, bookId));
     });
   }
@@ -1145,6 +1187,7 @@ export function createNovelStore(options = {}) {
           });
         }
       } else if (!error.outcome) Object.assign(error, { outcome: "not_committed" });
+      persistObservedProgressExpiry(database, error);
       throw error;
     } finally {
       writeOperationActive = false;
@@ -1203,6 +1246,7 @@ export function createNovelStore(options = {}) {
     bookmarkBooks,
     catalog,
     chapterDetail,
+    collectedBookSnapshot,
     deleteBook,
     dbPath,
     executeWriteOperation,
@@ -1353,6 +1397,32 @@ function progressServerClock(database) {
   return Math.max(Date.now(), floor);
 }
 
+function advanceProgressClock(database, now) {
+  database.prepare(`INSERT INTO novel_meta(key, value) VALUES ('progress_clock_ms', ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    WHERE CAST(excluded.value AS INTEGER) > CAST(novel_meta.value AS INTEGER)`).run(String(now));
+}
+
+function persistObservedProgressExpiry(database, error) {
+  // A rejection can advance only the clock, after the cursor transaction rolls back.
+  if (error[OBSERVED_PROGRESS_EXPIRY] !== undefined && !database.isTransaction) {
+    advanceProgressClock(database, error[OBSERVED_PROGRESS_EXPIRY]);
+  }
+}
+
+function nextProgressUpdatedAt(database) {
+  // Keep accepted reading positions strictly ordered independently of session expiry.
+  const stored = metaValue(database, "progress_updated_at_ms");
+  const previous = stored ? Number(stored)
+    : Date.parse(database.prepare("SELECT MAX(updated_at) AS latest FROM novel_reading_state").get().latest || "");
+  const now = Date.now();
+  const next = previous >= now ? previous + 1 : now;
+  const updatedAt = new Date(next).toISOString();
+  database.prepare("INSERT INTO novel_meta(key, value) VALUES ('progress_updated_at_ms', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .run(String(next));
+  return updatedAt;
+}
+
 function progressSession(body) {
   const fields = ["progressSessionId", "progressSessionStartedAt", "progressSequence"];
   if (!fields.some(field => Object.hasOwn(body, field))) return null;
@@ -1370,13 +1440,22 @@ function progressSession(body) {
 function acceptProgressSequence(database, bookId, revision, session) {
   const now = progressServerClock(database);
   if (session.startedAt > now) throw httpError(400, "阅读进度会话时间无效，请重新打开这本书");
-  if (session.startedAt <= now - PROGRESS_SESSION_TTL_MS) throw Object.assign(httpError(409, "阅读进度会话已过期，请重新打开这本书"), { code: "NOVEL_PROGRESS_SESSION_EXPIRED" });
+  if (session.startedAt <= now - PROGRESS_SESSION_TTL_MS) {
+    const error = Object.assign(httpError(409, "阅读进度会话已过期，请重新打开这本书"), { code: "NOVEL_PROGRESS_SESSION_EXPIRED" });
+    const hasLedger = database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='novel_progress_sessions'").get();
+    if (hasLedger && database.prepare(`SELECT 1 FROM novel_progress_sessions
+      WHERE book_id=? AND catalog_revision=? AND session_id=? AND started_at=? AND expires_at<=?`)
+      .get(bookId, revision, session.id, session.startedAt, now)) {
+      error[OBSERVED_PROGRESS_EXPIRY] = now;
+    }
+    throw error;
+  }
   database.exec(`CREATE TABLE IF NOT EXISTS novel_progress_sessions (
     book_id TEXT NOT NULL, catalog_revision TEXT NOT NULL, session_id TEXT NOT NULL,
     started_at INTEGER NOT NULL, max_sequence INTEGER NOT NULL, expires_at INTEGER NOT NULL,
     PRIMARY KEY (book_id, catalog_revision, session_id)
   ); CREATE INDEX IF NOT EXISTS idx_novel_progress_sessions_expiry ON novel_progress_sessions(expires_at)`);
-  database.prepare("INSERT INTO novel_meta(key, value) VALUES ('progress_clock_ms', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(now));
+  advanceProgressClock(database, now);
   // Never evict a valid high-water mark: an evicted session could otherwise
   // return as a new writer and resurrect a delayed packet.
   database.prepare(`DELETE FROM novel_progress_sessions WHERE expires_at <= ? OR NOT EXISTS (
@@ -1402,6 +1481,10 @@ function acceptProgressSequence(database, bookId, revision, session) {
 
 export function novelWriteOperationHash(method, args) {
   return crypto.createHash("sha256").update(JSON.stringify([method, args])).digest("hex");
+}
+
+export function collectedBookWriteArgs(book, expectedBook) {
+  return expectedBook ? [book, { expectedBook }] : [book];
 }
 
 function ensureWriteReceiptSchema(database) {
@@ -1585,9 +1668,10 @@ function uploadBookIntoDb(database, body = {}) {
   const text = normalizeUploadText(body.text ?? body.content ?? decodeBase64Text(body.contentBase64 ?? body.content_base64));
   if (!text) throw httpError(400, "上传内容为空");
   if (text.length > MAX_UPLOAD_TEXT_CHARS) throw httpError(413, "上传文本太大");
+  const charCount = countNovelCharacters(text);
 
   const title = cleanTitle(body.title || path.parse(fileName).name);
-  const author = String(body.author || detectAuthor(text) || "").trim().slice(0, 80);
+  const author = normalizeAuthorName(body.author || detectAuthor(text));
   const category = String(body.category || UPLOAD_SOURCE_ROOT).trim().slice(0, 80) || UPLOAD_SOURCE_ROOT;
   const now = new Date().toISOString();
   const uploadKey = `${Date.now()}-${crypto.randomBytes(5).toString("hex")}`;
@@ -1625,7 +1709,7 @@ function uploadBookIntoDb(database, body = {}) {
         sizeBytes,
         Date.now(),
         body.encoding || "browser-text",
-        text.length,
+        charCount,
         chapters.length,
         chapters[0]?.id || "",
         chapters[chapters.length - 1]?.id || "",
@@ -1645,7 +1729,7 @@ function uploadBookIntoDb(database, body = {}) {
     );
     for (const chapter of chapters) {
       const id = chapter.id;
-      insertChapter.run(id, bookId, chapter.index, chapter.title, chapter.content, chapter.content.length, now);
+      insertChapter.run(id, bookId, chapter.index, chapter.title, chapter.content, countNovelCharacters(chapter.content), now);
     }
     finishChapterReplacement(database, bookId, replacement);
     database.prepare("INSERT OR REPLACE INTO novel_meta (key, value) VALUES ('scanned_at', ?)").run(now);
@@ -1664,9 +1748,9 @@ function uploadBookIntoDb(database, body = {}) {
 function reimportLocalBookIntoDb(database, bookId, descriptor, record) {
   const transaction = beginTransaction(database, "BEGIN IMMEDIATE");
   try {
-    if (descriptor.bookId !== bookId || descriptor.sourceRealm !== sourceRealmFromDb(database)) throw httpError(409, "小说库来源已变化，请重新打开后再导入");
+    if (descriptor.bookId !== bookId || descriptor.sourceRealm !== sourceRealmFromDb(database)) throw reimportBookChanged("小说库来源已变化，请重新打开后再导入");
     const current = database.prepare("SELECT * FROM novel_books WHERE id=? AND status='ok'").get(bookId);
-    if (!current || current.catalog_revision !== descriptor.catalogRevision) throw httpError(409, "书籍已删除或目录已更新，请重新打开后再导入");
+    if (!current || current.catalog_revision !== descriptor.catalogRevision) throw reimportBookChanged("书籍已删除或目录已更新，请重新打开后再导入");
     try {
       if (!samePath(fs.realpathSync(current.source_path), descriptor.sourcePath) || !samePath(fs.realpathSync(current.source_root), descriptor.sourceRoot)) throw new Error("changed");
     } catch { throw httpError(409, "书籍来源路径已变化，请重新打开后再导入"); }
@@ -1680,8 +1764,7 @@ function reimportLocalBookIntoDb(database, bookId, descriptor, record) {
       .run(...columns.map((key) => record[key]), chapters[0].id, chapters.at(-1).id, chapters.at(-1).title, bookId);
     const insert = database.prepare("INSERT INTO novel_chapters (id,book_id,chapter_index,title,content,char_count,updated_at) VALUES (?,?,?,?,?,?,?)");
     for (const chapter of chapters) {
-      const chars = chapter.content.length - (chapter.content.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length || 0);
-      insert.run(chapter.id, bookId, chapter.index, chapter.title, chapter.content, chars, record.updated_at);
+      insert.run(chapter.id, bookId, chapter.index, chapter.title, chapter.content, countNovelCharacters(chapter.content), record.updated_at);
     }
     const override = database.prepare("SELECT title,author,category,summary FROM novel_book_overrides WHERE book_id=?").get(bookId);
     if (override) database.prepare("UPDATE novel_books SET title=?,author=?,category=?,summary=? WHERE id=?")
@@ -1694,31 +1777,16 @@ function reimportLocalBookIntoDb(database, bookId, descriptor, record) {
   } catch (error) { try { rollbackTransaction(database, transaction); } catch {} throw error; }
 }
 
-function reimportBookIntoDb(database, bookId, body = {}) {
-  const current = database.prepare("SELECT * FROM novel_books WHERE id = ? AND status = 'ok'").get(bookId);
+function reimportBookIntoDb(database, bookId, body = {}, expectedBook) {
+  const current = database.prepare("SELECT catalog_revision FROM novel_books WHERE id = ? AND status = 'ok'").get(bookId);
+  if (expectedBook && current?.catalog_revision !== expectedBook.catalogRevision) throw reimportBookChanged("书籍已删除或目录已更新，请重新打开后再导入");
   if (!current) return null;
 
   const text = normalizeUploadText(body.text ?? body.content ?? decodeBase64Text(body.contentBase64 ?? body.content_base64));
   if (!text) throw httpError(400, "重新导入内容为空");
   if (text.length > MAX_UPLOAD_TEXT_CHARS) throw httpError(413, "重新导入文本太大");
+  const charCount = countNovelCharacters(text);
 
-  const browserUpload = String(current.source_path || "").startsWith("upload://");
-  const fileName = safeFileName(
-    browserUpload
-      ? body.fileName || body.file_name || body.name || current.file_name
-      : current.file_name
-  );
-  const title = cleanTitle(body.title || (browserUpload ? path.parse(fileName).name : current.title));
-  const author = String(
-    Object.hasOwn(body, "author")
-      ? body.author || ""
-      : detectAuthor(text) || current.author || ""
-  ).trim().slice(0, 80);
-  const category = String(
-    Object.hasOwn(body, "category")
-      ? body.category || ""
-      : current.category || UPLOAD_SOURCE_ROOT
-  ).trim().slice(0, 80) || UPLOAD_SOURCE_ROOT;
   let chapters = splitUploadedChapters(text);
   const latestChapter = chapters[chapters.length - 1];
   const summary = String(
@@ -1732,16 +1800,33 @@ function reimportBookIntoDb(database, bookId, body = {}) {
     0,
     Number.MAX_SAFE_INTEGER
   );
-  const tags = [...new Set([...parseJsonArray(current.tags_json), category, current.source_root].filter(Boolean))];
-  const override = database
-    .prepare("SELECT title, author, category, summary FROM novel_book_overrides WHERE book_id = ?")
-    .get(bookId);
-  const now = new Date().toISOString();
-
   const transaction = beginTransaction(database, "BEGIN IMMEDIATE");
   try {
-    const lockedBook = database.prepare("SELECT catalog_revision FROM novel_books WHERE id = ? AND status = 'ok'").get(bookId);
-    if (!lockedBook || lockedBook.catalog_revision !== current.catalog_revision) throw httpError(409, "书籍已删除或目录已更新，请重新打开后再导入");
+    if (expectedBook && expectedBook.sourceRealm !== sourceRealmFromDb(database)) throw reimportBookChanged("小说库来源已变化，请重新打开后再导入");
+    const lockedBook = database.prepare("SELECT * FROM novel_books WHERE id = ? AND status = 'ok'").get(bookId);
+    if (!lockedBook || lockedBook.catalog_revision !== current.catalog_revision) throw reimportBookChanged("书籍已删除或目录已更新，请重新打开后再导入");
+    const browserUpload = String(lockedBook.source_path || "").startsWith("upload://");
+    const fileName = safeFileName(
+      browserUpload
+        ? body.fileName || body.file_name || body.name || lockedBook.file_name
+        : lockedBook.file_name
+    );
+    const title = cleanTitle(body.title || (browserUpload ? path.parse(fileName).name : lockedBook.title));
+    const author = normalizeAuthorName(
+      Object.hasOwn(body, "author")
+        ? body.author
+        : detectAuthor(text) || lockedBook.author
+    );
+    const category = String(
+      Object.hasOwn(body, "category")
+        ? body.category || ""
+        : lockedBook.category || UPLOAD_SOURCE_ROOT
+    ).trim().slice(0, 80) || UPLOAD_SOURCE_ROOT;
+    const tags = [...new Set([...parseJsonArray(lockedBook.tags_json), category, lockedBook.source_root].filter(Boolean))];
+    const override = database
+      .prepare("SELECT title, author, category, summary FROM novel_book_overrides WHERE book_id = ?")
+      .get(bookId);
+    const now = new Date().toISOString();
     const replacement = prepareChapterReplacement(database, bookId, chapters);
     chapters = replacement.chapters;
     database.prepare("DELETE FROM novel_chapters WHERE book_id = ?").run(bookId);
@@ -1761,12 +1846,12 @@ function reimportBookIntoDb(database, bookId, body = {}) {
         title,
         author,
         category,
-        browserUpload ? fileName : current.relative_path,
+        browserUpload ? fileName : lockedBook.relative_path,
         fileName,
         sizeBytes,
         Date.now(),
-        body.encoding || current.encoding || "browser-text",
-        text.length,
+        body.encoding || lockedBook.encoding || "browser-text",
+        charCount,
         chapters.length,
         chapters[0].id,
         chapters[chapters.length - 1].id,
@@ -1790,7 +1875,7 @@ function reimportBookIntoDb(database, bookId, body = {}) {
         chapter.index,
         chapter.title,
         chapter.content,
-        chapter.content.length,
+        countNovelCharacters(chapter.content),
         now
       );
     }
@@ -1819,17 +1904,47 @@ function reimportBookIntoDb(database, bookId, body = {}) {
   return bookId;
 }
 
-function importCollectedBookIntoDb(database, body = {}) {
-  const sourceUrl = normalizeCollectionUrl(body.sourceUrl || body.source_url || body.url);
+function reimportBookChanged(message) {
+  return Object.assign(httpError(409, message), { code: "NOVEL_REIMPORT_BOOK_CHANGED" });
+}
+
+function collectedBookSource(value) {
+  const sourceUrl = normalizeCollectionUrl(value);
+  const sourcePath = `collector://${crypto.createHash("sha1").update(sourceUrl).digest("hex")}`;
+  const bookId = crypto.createHash("sha1").update(sourcePath).digest("hex").slice(0, 20);
+  return { sourceUrl, sourcePath, bookId };
+}
+
+export function collectionRunnerSourceUrl(value) {
+  const url = new URL(normalizeCollectionUrl(value));
+  const { pathname, search } = url;
+  // urllib.parse omits empty query and final path-parameter delimiters.
+  if (!search) url.search = "";
+  if (!pathname.endsWith(";") || pathname.indexOf(";", pathname.lastIndexOf("/") + 1) !== pathname.length - 1) {
+    return url.href;
+  }
+  // Preserve a literal dot segment exposed by removing the delimiter.
+  return `${url.href.slice(0, -1 - search.length)}${search}`;
+}
+
+function collectedBookState(database, bookId) {
+  const book = database.prepare("SELECT catalog_revision FROM novel_books WHERE id = ? AND status = 'ok'").get(bookId);
+  if (book) return { catalogRevision: book.catalog_revision || null };
+  const removal = database.prepare("SELECT deleted_at FROM novel_book_deletions WHERE book_id = ?").get(bookId);
+  return { catalogRevision: null, deletedAt: removal?.deleted_at ?? null };
+}
+
+function importCollectedBookIntoDb(database, body = {}, expectedBook) {
+  const { sourceUrl, sourcePath, bookId } = collectedBookSource(body.sourceUrl || body.source_url || body.url);
   const title = cleanTitle(body.title || "网页小说");
-  const author = String(body.author || "").trim().slice(0, 80);
+  const author = normalizeAuthorName(body.author);
   const category = String(body.category || COLLECTION_SOURCE_ROOT).trim().slice(0, 80) || COLLECTION_SOURCE_ROOT;
   const adapterName = String(body.adapterName || body.adapter_name || body.adapterId || "").trim().slice(0, 80);
   let chapters = normalizeCollectedChapters(body.chapters);
-  const totalChars = chapters.reduce((total, chapter) => total + chapter.content.length, 0);
-  if (totalChars > MAX_UPLOAD_TEXT_CHARS) throw httpError(413, "采集正文超过 50 MiB 上限");
-  const sourcePath = `collector://${crypto.createHash("sha1").update(sourceUrl).digest("hex")}`;
-  const bookId = crypto.createHash("sha1").update(sourcePath).digest("hex").slice(0, 20);
+  const totalCodeUnits = chapters.reduce((total, chapter) => total + chapter.content.length, 0);
+  if (totalCodeUnits > MAX_UPLOAD_TEXT_CHARS) throw httpError(413, "采集正文超过 50 MiB 上限");
+  const chapterCharCounts = chapters.map((chapter) => countNovelCharacters(chapter.content));
+  const charCount = chapterCharCounts.reduce((total, count) => total + count, 0);
   const latestChapter = chapters[chapters.length - 1];
   const summary = String(body.summary || summarizeNovelText(chapters.slice(0, 2).map((chapter) => chapter.content).join("\n\n")))
     .replace(/\s+/g, " ")
@@ -1844,6 +1959,15 @@ function importCollectedBookIntoDb(database, body = {}) {
 
   const transaction = beginTransaction(database, "BEGIN IMMEDIATE");
   try {
+    if (expectedBook) {
+      const current = collectedBookState(database, bookId);
+      if (expectedBook.bookId !== bookId || expectedBook.sourceRealm !== sourceRealmFromDb(database)
+          || expectedBook.catalogRevision !== current.catalogRevision || expectedBook.deletedAt !== current.deletedAt) {
+        throw Object.assign(httpError(409, "采集期间书库或书籍已变化，请确认后重新采集"), {
+          code: "NOVEL_COLLECTION_BOOK_CHANGED", outcome: "not_committed"
+        });
+      }
+    }
     const replacement = prepareChapterReplacement(database, bookId, chapters);
     chapters = replacement.chapters;
     database.prepare("DELETE FROM novel_chapters WHERE book_id = ?").run(bookId);
@@ -1891,7 +2015,7 @@ function importCollectedBookIntoDb(database, body = {}) {
         Buffer.byteLength(chapters.map((chapter) => `${chapter.title}\n\n${chapter.content}`).join("\n\n"), "utf8"),
         Date.now(),
         "utf-8",
-        totalChars,
+        charCount,
         chapters.length,
         chapters[0].id,
         chapters[chapters.length - 1].id,
@@ -1914,7 +2038,7 @@ function importCollectedBookIntoDb(database, body = {}) {
         chapter.index,
         chapter.title,
         chapter.content,
-        chapter.content.length,
+        chapterCharCounts[chapter.index - 1],
         now
       );
     }
@@ -1945,7 +2069,10 @@ function importCollectedBookIntoDb(database, body = {}) {
 
 function prepareChapterReplacement(database, bookId, incomingChapters) {
   const book = database.prepare("SELECT catalog_revision FROM novel_books WHERE id = ?").get(bookId);
-  const chapters = database.prepare("SELECT id, chapter_index AS 'index', title, content FROM novel_chapters WHERE book_id = ? ORDER BY chapter_index");
+  // A re-added source retains its public ID, including across manual deletion.
+  const existed = Boolean(book || database.prepare("SELECT 1 FROM novel_book_deletions WHERE book_id = ?").get(bookId));
+  const chapters = database.prepare(`SELECT id, chapter_index AS 'index', title, content, ${CHAPTER_FULL_TEXT_SQL}
+    FROM novel_chapters WHERE book_id = ? ORDER BY chapter_index`);
   const row = database.prepare("SELECT * FROM novel_reading_state WHERE book_id = ?").get(bookId);
   const oldChapters = compactOldChapterSnapshot(database, chapters, bookId, incomingChapters, row?.chapter_id);
   const previousChapter = row && oldChapters.find(chapter => chapter.id === row.chapter_id);
@@ -1957,23 +2084,26 @@ function prepareChapterReplacement(database, bookId, incomingChapters) {
     ...(previousChapter ? { title: previousChapter.title } : {})
   } : null;
   const result = reconcileChapters({ oldChapters, incomingChapters, oldRevision: book?.catalog_revision, newRevision: revision, progress });
-  return { ...result, revision, existed: Boolean(book) };
+  return { ...result, revision, existed };
 }
 
 function compactOldChapterSnapshot(database, chapters, bookId, incomingChapters, anchorId) {
+  const readFullSnapshot = () => chapters.all(bookId).map(chapterSnapshotRow);
   let anchor;
   if (typeof anchorId === "string" && anchorId) {
     try {
-      anchor = database.prepare("SELECT id, content FROM novel_chapters WHERE book_id = ? AND id = ?").get(bookId, anchorId);
+      anchor = database.prepare(`SELECT id, content, ${CHAPTER_FULL_TEXT_SQL}
+        FROM novel_chapters WHERE book_id = ? AND id = ?`).get(bookId, anchorId);
     } catch {
-      return chapters.all(bookId);
+      return readFullSnapshot();
     }
   }
-  const anchorBody = anchor && anchor.id === anchorId ? anchor.content : undefined;
+  const anchorBody = anchor && anchor.id === anchorId ? chapterTextForRead(anchor) : undefined;
   const snapshot = [];
   let incomingBodies;
   let anchorMismatch = false;
-  for (const chapter of chapters.iterate(bookId)) {
+  for (const row of chapters.iterate(bookId)) {
+    const chapter = chapterSnapshotRow(row);
     // Native SQL comparison can differ from decoded JavaScript text on old
     // data. Keep the original snapshot when the point read cannot prove it.
     if (chapter.id === anchorId && chapter.content !== anchorBody) {
@@ -1989,7 +2119,13 @@ function compactOldChapterSnapshot(database, chapters, bookId, incomingChapters,
     }
     snapshot.push(chapter);
   }
-  return anchorMismatch ? chapters.all(bookId) : snapshot;
+  return anchorMismatch ? readFullSnapshot() : snapshot;
+}
+
+function chapterSnapshotRow(row) {
+  row.content = chapterTextForRead(row);
+  delete row.quoted_content;
+  return row;
 }
 
 function finishChapterReplacement(database, bookId, replacement) {
@@ -2047,6 +2183,10 @@ function validIsoDate(value) {
   return new Date(text).toISOString();
 }
 
+function categoryLabelSql(column) {
+  return `COALESCE(NULLIF(${column}, ''), '${DEFAULT_CATEGORY}')`;
+}
+
 function publicBook(row, sourceRealm) {
   const resolved = row.progress_status === "resolved" && row.progress_revision === row.catalog_revision;
   const recovery = row.progress_status && !resolved ? {
@@ -2064,7 +2204,7 @@ function publicBook(row, sourceRealm) {
     catalogRevision: row.catalog_revision || null,
     title: row.title || "",
     author: row.author || "",
-    category: row.category || "全部",
+    category: row.category || DEFAULT_CATEGORY,
     sourceRoot: row.source_root || "",
     sourcePath: row.source_path || "",
     relativePath: row.relative_path || "",
@@ -2094,13 +2234,17 @@ function publicBook(row, sourceRealm) {
   };
 }
 
+function chapterTextForRead(row) {
+  return row.quoted_content == null ? row.content : JSON.parse(row.quoted_content);
+}
+
 function publicChapter(row, includeContent) {
   return {
     id: row.id,
     bookId: row.book_id,
     index: Number(row.chapter_index || 0),
     title: row.title || `第 ${row.chapter_index || ""} 章`,
-    content: includeContent ? row.content || "" : "",
+    content: includeContent ? chapterTextForRead(row) || "" : "",
     charCount: Number(row.char_count || 0),
     updatedAt: row.updated_at || ""
   };
@@ -2149,11 +2293,19 @@ function escapeLike(value) {
 function decodeBase64Text(value) {
   if (!value) return "";
   const payload = String(value).replace(/^data:[^,]+,/, "");
+  const bytes = Buffer.from(payload, "base64");
   try {
-    return Buffer.from(payload, "base64").toString("utf8");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
-    return "";
+    throw httpError(400, "Base64 正文不是有效的 UTF-8 文本，请转换编码后重试");
   }
+}
+
+export function countNovelCharacters(text) {
+  const surrogatePair = /[\uD800-\uDBFF][\uDC00-\uDFFF]/g;
+  let count = text.length;
+  while (surrogatePair.test(text)) count -= 1;
+  return count;
 }
 
 function normalizeUploadText(value) {
@@ -2181,15 +2333,29 @@ function cleanTitle(value) {
 function safeFileName(value) {
   const parsed = path.basename(String(value || "小说.txt")).replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").trim();
   const fileName = parsed || "小说.txt";
-  const baseName = path.parse(fileName).name || "小说";
-  return `${baseName.slice(0, 176)}.txt`;
+  // Keep the bounded filename valid for the UTF-8 attachment header.
+  const baseName = path.parse(fileName).name.slice(0, 176).replace(/[\uD800-\uDBFF]$/, "").toWellFormed();
+  return `${baseName || "小说"}.txt`;
+}
+
+function normalizeAuthorName(value) {
+  const author = String(value || "").trim();
+  // The scanner's 80-character limit counts Unicode code points.
+  let count = 0;
+  let end = 0;
+  for (const character of author) {
+    end += character.length;
+    if (++count === MAX_AUTHOR_CHARS) return author.slice(0, end);
+  }
+  return author;
 }
 
 function detectAuthor(text) {
   const lines = String(text || "").split("\n").slice(0, 120);
   for (const line of lines) {
     const match = line.trim().match(/^(?:作者|原作者|Author|writer)\s*[:：]\s*(.+)$/iu);
-    if (match?.[1] && match[1].trim().length <= 80) return match[1].trim();
+    const author = match?.[1]?.trim();
+    if (author && normalizeAuthorName(author) === author) return author;
   }
   return "";
 }

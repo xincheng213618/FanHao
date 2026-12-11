@@ -20,6 +20,10 @@ let failStudioSearch = false;
 let failPersonSearch = false;
 let failSearchReturn = false;
 let failSearchReturnAppend = false;
+let failFavoriteReturn = false;
+let studioReturnFailures = 0;
+let extraSearchWorks = [];
+const studioReturnSeries = { id: "fixture-series", name: "测试系列", localWorkCount: 96 };
 const works = Array.from({ length: 96 }, (_, id) => ({
   id: `trait-${id}`, title: `ZZZ-${100 + id} 测试作品`, personId: "trait-person", videoCount: 1, playableCount: 1,
   favorite: id >= 70, infoCount: 1, modifiedAt: "2026-10-23", infoSummary: { rating: 4, releaseDate: "2026-10-23" },
@@ -80,7 +84,8 @@ function matches(work, filter) {
 function paged(url, extra = {}, source = works) {
   const filters = (url.searchParams.get("filter") || "all").split(",");
   const classification = url.pathname === "/api/search" && mediaClassificationSearch(url.searchParams.get("q"));
-  const query = url.pathname.startsWith("/api/people/") || (url.pathname === "/api/history" && !legacyHistorySearch)
+  const query = url.pathname.startsWith("/api/people/") || url.pathname === "/api/favorites"
+    || (url.pathname === "/api/history" && !legacyHistorySearch)
     ? url.searchParams.get("q") || "" : "";
   const selected = source.filter((work) => filters.every((filter) => matches(work, filter)) && (!classification
     || ((classification.key === "all" || work.traits.flags[classification.key]) && (!classification.query || work.title.includes(classification.query))))
@@ -124,7 +129,7 @@ const server = createServer((req, res) => {
       }
       data = url.searchParams.get("q") === "remote-fixture"
         ? { people: [], works: remoteWorks, total: remoteWorks.length }
-        : paged(url, { people: [] });
+        : paged(url, { people: [] }, [...extraSearchWorks, ...works]);
     }
     if (url.pathname === "/api/code-prefixes") data = { prefixes: [{ prefix: "ZZZ", localCount: 96 }], localWorkCount: 96 };
     if (url.pathname === "/api/code-prefixes/ZZZ") data = paged(url, { codePrefix: { prefix: "ZZZ", localCount: 96 } });
@@ -139,10 +144,26 @@ const server = createServer((req, res) => {
       const makers = query ? [...studios, hiddenStudio].filter(studio => studio.name.toLowerCase().includes(query.toLowerCase())) : studios;
       data = { makers, total: query ? makers.length : 501 };
     }
-    if (url.pathname.startsWith("/api/studios/")) data = paged(url, { studio: { ...studios.find((item) => item.id === url.pathname.split("/").at(-1)), series: [] } });
-    if (url.pathname === "/api/favorites") data = legacyCollections
-      ? { total: 96, works: works.slice(0, 8), folders: [], selectedFolderId: "all" }
-      : paged(url, { folders: [], selectedFolderId: "all" });
+    if (url.pathname.startsWith("/api/studios/")) {
+      if (studioReturnFailures && !Number(url.searchParams.get("offset"))) {
+        studioReturnFailures -= 1;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Synthetic studio return failure" }));
+        return;
+      }
+      const studio = studios.find((item) => item.id === url.pathname.split("/").at(-1));
+      data = paged(url, { studio: { ...studio, series: studio?.id === "beta" ? [studioReturnSeries] : [] } });
+    }
+    if (url.pathname === "/api/favorites") {
+      if (failFavoriteReturn && !Number(url.searchParams.get("offset"))) {
+        failFavoriteReturn = false;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Synthetic favorite return failure" }));
+        return;
+      }
+      data = legacyCollections ? { total: 96, works: works.slice(0, 8), folders: [], selectedFolderId: "all" }
+        : paged(url, { folders: [], selectedFolderId: "all" });
+    }
     if (url.pathname === "/api/history") {
       const watch = url.searchParams.get("watch");
       if (url.searchParams.get("q") && failHistorySearch) {
@@ -288,7 +309,7 @@ try {
   }, tags.length + 1);
   assert(await page.evaluate(() => {
     const scopes = document.querySelector('.browse-filter-scopes');
-    const extras = document.querySelector('.browse-filter-controls > [data-work-filter="favorite"]');
+    const extras = document.querySelector('.browse-filter-extras [data-work-filter="favorite"]');
     return Math.abs(scopes.getBoundingClientRect().top - extras.getBoundingClientRect().top) < 3;
   }), "desktop scope and extra filters share one row when they fit");
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "browse-traits-desktop.png"), fullPage: false });
@@ -379,7 +400,12 @@ try {
   console.log("Person work search browser checks passed: complete candidate set, IME, retry, filtered search, reload, Back/Forward and phone-width clear.");
 
   for (const [route, pathname] of [["/fanhao?q=测试", "/api/search"], ["/fanhao/codes?prefix=ZZZ", "/api/code-prefixes/ZZZ"]]) {
-    await page.goto(`${address}${route}`); await traitButton("美少女电影").waitFor();
+    await page.goto(`${address}${route}`);
+    if (pathname.startsWith("/api/code-prefixes/")) {
+      const advanced = page.locator('.browse-advanced-toggle[aria-expanded="false"]');
+      await advanced.click();
+    }
+    await traitButton("美少女电影").waitFor();
     await traitButton("美少女电影").click(); await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
     assert(filteredRequest(pathname, `tag:${encodeURIComponent("美少女电影")}`), `${pathname} must refetch with its tag filter`);
   }
@@ -465,7 +491,7 @@ try {
   specialSearch.search = new URLSearchParams({ q: "测试", filter: `tag:${encodeURIComponent(specialTag)},unknown-filter`, sort: "invalid" });
   await page.goto(specialSearch.href);
   await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
-  assert.equal(await page.locator("#sortSelect").inputValue(), "releaseDesc");
+  assert.equal(await page.locator("#sortSelect").inputValue(), "popularityDesc");
   assert.equal(new URL(page.url()).searchParams.get("filter"), `tag:${encodeURIComponent(specialTag)}`);
   assert.equal(await page.locator(`[data-work-filter="tag:${encodeURIComponent(specialTag)}"]`).getAttribute("aria-pressed"), "true");
   console.log("Search links passed: combined scope and encoded tags, clipboard and manual copy, Back/Forward, reload and isolated display preferences.");
@@ -659,21 +685,34 @@ try {
     "classification actions share a vertical centerline");
   assert(Math.abs(toolbarBoxes[0].height - toolbarBoxes[2].height) < 1, "classification action buttons share a height");
   const scopedSearch = page.getByRole("combobox", { name: "搜索本地馆藏番号、标题或人物" });
+  const quickEdition = (key) => page.locator(`.browse-filter-controls [data-work-filter="${key}"]`);
+  const synchronizedEdition = (key, { excluded, focusFrom }) => page.waitForFunction(({ key, excluded, focusFrom }) => {
+    const selector = `[data-work-filter="${key}"]`;
+    const quick = document.querySelector(`.browse-filter-controls ${selector}`);
+    const advanced = document.querySelector(`.browse-traits ${selector}`);
+    const focused = focusFrom === "quick" ? quick : advanced;
+    return [quick, advanced].every((button) => button?.getAttribute("aria-pressed") === "true"
+      && button.classList.contains("excluded") === excluded) && document.activeElement === focused;
+  }, { key, excluded, focusFrom });
   await scopedSearch.fill("ZZZ-100");
   await scopedSearch.press("Enter");
   await page.waitForURL(`${address}/fanhao?classification=all&q=ZZZ-100&missing=1&compilations=0`);
   assert(requests.some((url) => url.pathname === "/api/search" && url.searchParams.get("q") === "class:all ZZZ-100"));
   assert.equal(await page.locator(".work-card").count(), 1);
+  await quickEdition("quality4k").waitFor();
+  await quickEdition("ltx").waitFor();
   await scopedSearch.press("Escape");
   await page.waitForURL(`${address}/fanhao?classification=all&missing=1&compilations=0`);
   await advancedSearch.click();
   assert.equal(await traitButton("LTX").getAttribute("aria-pressed"), "false");
-  await traitButton("LTX").click();
+  await quickEdition("ltx").press("Enter");
   await page.waitForURL(`${address}/fanhao?classification=all&filter=ltx&missing=1&compilations=0`);
   await page.locator(".work-card .work-cover .cover-marker").filter({ hasText: /^本机LTX$/ }).waitFor();
-  await traitButton("LTX").click();
+  await synchronizedEdition("ltx", { excluded: false, focusFrom: "quick" });
+  await traitButton("LTX").press("Enter");
   await page.waitForURL((url) => url.searchParams.get("filter") === "not:ltx");
-  const excludedLtx = page.getByRole("button", { name: "排除 LTX", exact: true });
+  await synchronizedEdition("ltx", { excluded: true, focusFrom: "advanced" });
+  const excludedLtx = page.locator(".browse-traits").getByRole("button", { name: "排除 LTX", exact: true });
   assert.equal(await excludedLtx.getAttribute("aria-pressed"), "true");
   assert.equal(await excludedLtx.evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(255, 240, 237)");
   await excludedLtx.click();
@@ -688,6 +727,15 @@ try {
   await markerFilter.click();
   await page.waitForURL((url) => !url.searchParams.has("filter"));
   await markerFilter.click();
+  await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA");
+  await traitButton("4K").press("Enter");
+  await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA,quality4k");
+  await synchronizedEdition("quality4k", { excluded: false, focusFrom: "advanced" });
+  await quickEdition("quality4k").press("Enter");
+  await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA,not:quality4k");
+  await page.getByText("没有搜到结果", { exact: true }).waitFor();
+  await synchronizedEdition("quality4k", { excluded: true, focusFrom: "quick" });
+  await quickEdition("quality4k").press("Enter");
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA");
   await traitButton("4K").click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA,quality4k");
@@ -840,6 +888,23 @@ try {
     assert.deepEqual(continuationOffsets(), [0, failedOffset, failedOffset], "retry must resume at the failed list offset");
   }
 
+  const shiftedPosition = await openActorFromDeepList();
+  extraSearchWorks = Array.from({ length: 56 }, (_, index) => ({
+    ...works[0], id: `new-trait-${index}`, title: `AAA-${100 + index} 测试作品`
+  }));
+  try {
+    await page.goBack();
+    await expectRestoredPosition(shiftedPosition);
+    assert.equal(new URL(page.url()).searchParams.get("filter"), listFilter);
+    const restored = await page.evaluate(() => {
+      const ids = [...document.querySelectorAll(".work-card")].map(card => card.dataset.workId);
+      return { index: ids.indexOf("trait-90"), originalCount: history.state?.workListPosition?.cardCount };
+    });
+    assert(restored.index >= restored.originalCount, "the clicked work moved beyond the old visible prefix");
+  } finally {
+    extraSearchWorks = [];
+  }
+
   await page.goto(address + "/fanhao?personId=trait-person&workQuery=" + encodeURIComponent("测试作品"));
   await advancedSearch.waitFor();
   if (await advancedSearch.getAttribute("aria-expanded") === "false") await advancedSearch.click();
@@ -854,7 +919,85 @@ try {
   assert.equal(await personQuery.inputValue(), "测试作品");
   assert.equal(await advancedSearch.getAttribute("aria-expanded"), "true");
   assert.equal(await traitButton("单体作品").getAttribute("aria-pressed"), "true");
-  console.log("Actor list return preserves filters, paging and scroll from search and another person's works, including first-page and continuation retry.");
+
+  for (const keyboard of [false, true]) {
+    const interruptedReturn = await openActorFromDeepList();
+    failPersonSearch = true;
+    await page.getByRole("button", { name: "返回原列表" }).click();
+    await page.getByRole("alert").filter({ hasText: "Synthetic person search failure" }).waitFor();
+    const retry = page.getByRole("button", { name: "重新载入", exact: true });
+    if (keyboard) {
+      await retry.focus();
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Shift+Tab");
+      assert(await retry.evaluate(button => button === document.activeElement));
+      await page.keyboard.press("Enter");
+    } else await retry.click();
+    await expectRestoredPosition(interruptedReturn);
+    assert.equal(await personQuery.inputValue(), "测试作品");
+    assert.equal(await advancedSearch.getAttribute("aria-expanded"), "true");
+    assert.equal(await traitButton("单体作品").getAttribute("aria-pressed"), "true");
+  }
+
+  legacyCollections = false;
+  await page.goto(`${address}/fanhao/favorites?q=${encodeURIComponent("测试作品")}`);
+  await page.locator(".work-card").first().waitFor();
+  for (const keyboard of [false, true]) {
+    const interruptedReturn = await openActorFromDeepList();
+    if (!keyboard) works[0].title += " 已修订";
+    failFavoriteReturn = true;
+    await page.goBack();
+    await page.getByRole("alert").filter({ hasText: "Synthetic favorite return failure" }).waitFor();
+    const retry = page.getByRole("button", { name: "重新读取", exact: true });
+    if (keyboard) {
+      await retry.focus();
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Shift+Tab");
+      assert(await retry.evaluate(button => button === document.activeElement));
+      await page.keyboard.press("Enter");
+    } else await retry.click();
+    await expectRestoredPosition(interruptedReturn);
+    assert.equal(new URL(page.url()).searchParams.get("q"), "测试作品");
+    assert.match(await page.locator('.work-card[data-work-id="trait-0"]').textContent(), /已修订/,
+      "returning from the actor must refresh the old prefetched first page");
+  }
+  await page.goto(`${address}/fanhao/studios`);
+  await page.locator('.studio-card[data-studio-id="beta"]').click();
+  const series = page.locator(`[data-series-id="${studioReturnSeries.id}"]`);
+  await series.click();
+  await page.locator(`[data-series-id="${studioReturnSeries.id}"][aria-pressed="true"]`).waitFor();
+  await page.locator("#sortSelect").selectOption("title");
+  await traitButton("单体作品").click();
+  await page.waitForFunction(() => document.querySelector('.browse-traits [data-work-filter^="tag:"][aria-pressed="true"]')?.textContent.includes("单体作品"));
+  const studioPosition = await openActorFromDeepList();
+  studioReturnFailures = 2;
+  const studioReads = requests.length;
+  const waitForStudioFailure = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/studios/beta" && response.status() === 503);
+  const failedStudioPage = waitForStudioFailure();
+  await page.goBack();
+  await failedStudioPage;
+  await page.getByRole("alert").filter({ hasText: "Synthetic studio return failure" }).waitFor({ timeout: 4000 });
+  const studioRetry = page.getByRole("button", { name: "重新读取", exact: true });
+  await studioRetry.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  assert(await studioRetry.evaluate(button => button === document.activeElement));
+  const failedStudioRetry = waitForStudioFailure();
+  await page.keyboard.press("Enter");
+  await failedStudioRetry;
+  await page.waitForFunction(() => document.activeElement.matches(".studio-detail-retry") && !document.activeElement.disabled);
+  await page.keyboard.press("Enter");
+  await expectRestoredPosition(studioPosition);
+  assert.equal(await series.getAttribute("aria-pressed"), "true");
+  assert.equal(await traitButton("单体作品").getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator("#sortSelect").inputValue(), "title");
+  const recoveredStudioReads = requests.slice(studioReads).filter(url => url.pathname === "/api/studios/beta");
+  assert(recoveredStudioReads.length >= 4, "studio return must retry the failed first page and rebuild the saved prefix");
+  assert(recoveredStudioReads.slice(0, 3).every(url => url.href === recoveredStudioReads[0].href), "each retry must reissue the same studio request");
+  assert(recoveredStudioReads.every(url => url.searchParams.get("seriesId") === studioReturnSeries.id
+    && url.searchParams.get("filter") === listFilter && url.searchParams.get("sort") === "title"));
+
+  console.log("Actor list return preserves filters, paging and scroll from search, favorites, studio series and another person's works, including first-page and continuation retry.");
   assert.deepEqual(errors, []);
   console.log("Browse traits browser checks passed: full-result facets, AND request filters across seven paged views, safe tag text, compact cards and remote magnet source, clear, keyboard, 390px layout, classification navigation and scoped search, studio search/sort/logos and old-API loaded-only scope.");
 } finally { await browser?.close(); await new Promise((resolve) => server.close(resolve)); }

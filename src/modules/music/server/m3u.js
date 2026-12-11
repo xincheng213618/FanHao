@@ -4,7 +4,7 @@ import { MAX_LIMIT, MAX_M3U_BYTES } from "./constants.js";
 import { httpError, safeStat } from "./helpers.js";
 import { readSmallText } from "./scan.js";
 
-export function readM3uInput(input = {}) {
+export function describeM3uInput(input = {}) {
   const rawContent = typeof input.content === "string" ? input.content : "";
   if (rawContent.trim()) {
     return {
@@ -17,15 +17,20 @@ export function readM3uInput(input = {}) {
   const rawPath = String(input.path || input.filePath || "").trim();
   if (!rawPath) throw httpError(400, "缺少 M3U 文件路径或内容");
   const filePath = path.resolve(rawPath);
-  const stat = safeStat(filePath);
-  if (!stat?.isFile()) throw httpError(404, "M3U 文件不存在");
-  if (stat.size > MAX_M3U_BYTES) throw httpError(400, "M3U 文件过大");
   return {
-    content: readSmallText(filePath, MAX_M3U_BYTES),
     baseDir: path.dirname(filePath),
     name: path.basename(filePath, path.extname(filePath)),
     source: filePath
   };
+}
+
+export function readM3uInput(input = {}) {
+  const source = describeM3uInput(input);
+  if (source.source === "content") return source;
+  const stat = safeStat(source.source);
+  if (!stat?.isFile()) throw httpError(404, "M3U 文件不存在");
+  if (stat.size > MAX_M3U_BYTES) throw httpError(400, "M3U 文件过大");
+  return { ...source, content: readSmallText(source.source, MAX_M3U_BYTES) };
 }
 
 export function parseM3u(content = "") {

@@ -2,7 +2,7 @@ import { mergeShortVideoWatchPayload } from "./watch-write-payload.js";
 
 // The server accepts positions in request order, including backward seeks.
 // Keep one request per video in flight and retain its latest local intent until
-// acknowledged. Failed writes wait for another user event or an explicit flush.
+// acknowledged. Failed writes wait for another user event, a flush, or reconnection.
 export function createShortVideoWatchWriteController({
   write,
   onUpdate = () => {},
@@ -65,7 +65,8 @@ export function createShortVideoWatchWriteController({
   function submit(videoId, value, { force = false, exact = false, watch = {} } = {}) {
     const id = String(videoId || "").trim();
     if (!id) return false;
-    if (exact) seekCheckpoints?.save(id, value.progressMs);
+    const savedSeek = exact ? seekCheckpoints?.save(id, value.progressMs) : null;
+    const sendImmediately = force || Boolean(savedSeek);
     let entry = entries.get(id);
     if (!entry) {
       if (!trim("", 1)) {
@@ -75,8 +76,8 @@ export function createShortVideoWatchWriteController({
         return false;
       }
       entry = { id, version: 0, desired: null, watch, inFlight: null, ready: false,
-        dirty: false, failed: false, lastSavedAt: null, lastAttemptAt: null,
-        lastPayload: null, order: ++sequence };
+        dirty: false, failure: null, lastSavedAt: null, lastAttemptAt: null,
+        lastPayload: null, seekCheckpoint: null, order: ++sequence };
       entries.set(id, entry);
     } else {
       entries.delete(id);
@@ -85,13 +86,14 @@ export function createShortVideoWatchWriteController({
     const payload = mergeShortVideoWatchPayload({ completed: entry.watch?.completed
       || Number(entry.watch?.completedCount) > 0 || entry.desired?.completed
       || watch?.completed || Number(watch?.completedCount) > 0 }, value);
-    if (!entry.desired || payload.progressMs !== entry.desired.progressMs
+    if (savedSeek || !entry.desired || payload.progressMs !== entry.desired.progressMs
       || payload.completed !== entry.desired.completed) entry.version += 1;
     entry.desired = payload;
+    if (savedSeek) entry.seekCheckpoint = savedSeek;
     entry.watch = completedWatch(entry.watch, watch, payload.progressMs);
     entry.watch = completedWatch(entry.watch, payload, payload.progressMs);
     const timestamp = now();
-    const sameAsSent = entry.inFlight && payload.progressMs === entry.inFlight.payload.progressMs
+    const sameAsSent = !savedSeek && entry.inFlight && payload.progressMs === entry.inFlight.payload.progressMs
       && payload.completed === entry.inFlight.payload.completed;
     const recentlyAcknowledged = !exact && entry.lastSavedAt !== null && timestamp - entry.lastSavedAt < forceDedupeMs
       && entry.lastPayload?.completed === payload.completed
@@ -99,9 +101,9 @@ export function createShortVideoWatchWriteController({
     entry.dirty = Boolean(entry.inFlight) || !entry.lastPayload
       || payload.progressMs !== entry.lastPayload.progressMs || payload.completed !== entry.lastPayload.completed;
     if (entry.inFlight) {
-      if (!sameAsSent && (force || timestamp - entry.inFlight.startedAt >= saveIntervalMs)) entry.ready = true;
-    } else if (force ? entry.failed || !recentlyAcknowledged
-      : entry.failed ? timestamp - entry.lastAttemptAt >= saveIntervalMs
+      if (!sameAsSent && (sendImmediately || timestamp - entry.inFlight.startedAt >= saveIntervalMs)) entry.ready = true;
+    } else if (sendImmediately ? entry.failure || !recentlyAcknowledged
+      : entry.failure ? timestamp - entry.lastAttemptAt >= saveIntervalMs
         : entry.lastSavedAt === null || timestamp - entry.lastSavedAt >= saveIntervalMs) {
       entry.ready = entry.dirty || !recentlyAcknowledged;
     }
@@ -124,12 +126,18 @@ export function createShortVideoWatchWriteController({
   }
 
   function dispatch(entry) {
+    const ownedSeek = entry.seekCheckpoint;
+    const pendingSeek = seekCheckpoints?.read(entry.id);
+    // A later sample may confirm this queue's own seek. After reload, only
+    // a write reaching the recovered position can confirm that checkpoint.
+    let seekCheckpoint = pendingSeek?.checkpoint.progressMs === entry.desired.progressMs ? pendingSeek : null;
+    if (ownedSeek) seekCheckpoint = ownedSeek.key === pendingSeek?.key ? ownedSeek : null;
     const request = { payload: { ...entry.desired }, version: entry.version,
-      startedAt: now(), seekCheckpoint: seekCheckpoints?.read(entry.id) };
+      startedAt: now(), ownedSeek, seekCheckpoint, reconnected: false };
     entry.inFlight = request;
     entry.lastAttemptAt = request.startedAt;
     entry.ready = false;
-    entry.failed = false;
+    entry.failure = null;
     inFlightCount += 1;
     // keepalive also covers an already-sent request when the page becomes
     // inactive before its response. The bounded payload is only two scalars.
@@ -151,15 +159,20 @@ export function createShortVideoWatchWriteController({
       if (entry.watch.completed) entry.desired = { ...entry.desired, completed: true };
       entry.dirty = !current;
       if (current) entry.ready = false;
+      else if (request.reconnected) entry.ready = true;
       if (request.seekCheckpoint) seekCheckpoints.acknowledge(request.seekCheckpoint);
+      if (entry.seekCheckpoint === request.ownedSeek) entry.seekCheckpoint = null;
       publish(entry, false);
     }).catch((error) => {
       if (entries.get(entry.id) !== entry || entry.inFlight !== request) return;
-      entry.failed = true;
+      const status = Number(error?.status || error?.statusCode || 0);
+      const canReconnect = !status || status === 408 || status === 429 || (status >= 500 && error?.payload?.retryable !== false);
+      entry.failure = { canReconnect };
       entry.dirty = true;
-      // A newer explicitly queued intent may run once. Do not loop on the
-      // failed request itself, including ambiguous transport failures.
-      if (entry.version === request.version) entry.ready = false;
+      // A newer queued intent or a reconnect that arrived during this write
+      // may run once. A failure of that attempt waits for another event.
+      const retry = request.reconnected && canReconnect;
+      entry.ready = retry || (entry.version !== request.version && entry.ready);
       notifyError(error, entry.id);
     }).finally(() => {
       if (entry.inFlight !== request) return;
@@ -193,9 +206,19 @@ export function createShortVideoWatchWriteController({
     pump();
   }
 
+  function reconnect() {
+    for (const entry of entries.values()) {
+      if (!entry.dirty) continue;
+      if (entry.inFlight) entry.inFlight.reconnected = true;
+      else if (!entry.failure || entry.failure.canReconnect) entry.ready = true;
+    }
+    pump();
+  }
+
   return {
     submit,
     flush,
+    reconnect,
     latestWatch: (videoId, fallback = null) => {
       const entry = entries.get(String(videoId || "").trim());
       if (!entry) return null;

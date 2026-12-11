@@ -67,13 +67,14 @@ const server = createServer(async (req, res) => {
       const pending = nextSubtitleSave?.kind === (upload ? "upload" : "download") ? nextSubtitleSave : null;
       if (pending) nextSubtitleSave = null;
       const saved = track(pending?.id || (upload ? "uploaded" : "online"), upload ? "本地导入字幕" : "在线下载中文");
-      extraTracks.set(saved.id, saved);
+      if (!pending?.error) extraTracks.set(saved.id, saved);
       if (pending) {
         pending.started.resolve(data);
         await pending.release.promise;
         heldSubtitleSaves.delete(pending);
       }
-      payload = { track: saved, tracks: tracks(data.videoId), sidecarName: saved.name || `${saved.id}.srt`, savedBesideVideo: true };
+      if (pending?.error) { payload = { error: pending.error }; status = 503; }
+      else payload = { ...(pending?.omitTrack ? {} : { track: saved }), tracks: tracks(data.videoId), sidecarName: saved.name || `${saved.id}.srt`, savedBesideVideo: true };
     } else if (url.pathname.startsWith("/api/progress/")) payload = { progress: {} };
     if (res.destroyed) return;
     res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...(owner ? { "X-FanHao-Account-Owner": owner } : {}) });
@@ -282,6 +283,92 @@ try {
 
   const chooseTrack = page.getByRole("combobox", { name: "字幕轨道" });
   const downloadAndUse = page.getByRole("button", { name: /下载并使用/ });
+  const saveRequests = () => requests.filter(({ method, url }) => method === "POST" && /\/subtitles\/(?:download|upload)$/.test(url.pathname)).length;
+  for (const kind of ["download", "upload"]) {
+    const savedId = `saved-with-pending-${kind}`;
+    const pending = holdSubtitleSave(kind, savedId);
+    const reloadTracks = page.getByRole("button", { name: "重新读取", exact: true });
+    const searchTracks = page.getByRole("button", { name: "搜索字幕", exact: true });
+    const uploadTrack = page.getByLabel("加载本地字幕", { exact: true });
+    const cancelRequest = page.getByText("取消请求", { exact: true });
+    const trackReads = () => requests.filter(({ url }) => url.pathname.endsWith("/subtitles")).length;
+    const beforeWrites = saveRequests(), beforeReads = trackReads();
+    try {
+      if (kind === "download") await downloadAndUse.click();
+      else await uploadTrack.setInputFiles({ name: "pending-local.srt", mimeType: "application/x-subrip", buffer: gbBytes });
+      assert.equal((await waitForSubtitleSave(pending)).videoId, "subtitle-a");
+
+      const cancelVisible = await cancelRequest.isVisible();
+      await cancelRequest.evaluate((control) => control.click());
+      await reloadTracks.evaluate((control) => control.click());
+      if (kind === "download") await downloadAndUse.evaluate((control) => control.click());
+      else await uploadTrack.setInputFiles({ name: "pending-local.srt", mimeType: "application/x-subrip", buffer: gbBytes });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(saveRequests(), beforeWrites + 1, "a pending subtitle save must not be submitted again");
+      assert.equal(cancelVisible, false, "a pending save must not offer the cancel control for reads");
+      assert.equal(trackReads(), beforeReads, "reading must not interrupt a subtitle save still waiting for its receipt");
+      assert(await reloadTracks.isDisabled() && await downloadAndUse.isDisabled() && await searchTracks.isDisabled() && await uploadTrack.isDisabled(),
+        "controls that would replace the request must show the save is in progress");
+
+      pending.release.resolve();
+      await waitTrack(savedId);
+      assert(await reloadTracks.isEnabled() && await downloadAndUse.isEnabled() && await uploadTrack.isEnabled());
+    } finally {
+      pending.release.resolve();
+      extraTracks.delete(savedId);
+    }
+  }
+  console.log("PASS read cancellation and repeated activation preserve pending subtitle download and upload receipts");
+
+  const failedSave = holdSubtitleSave("download", "failed-subtitle-save");
+  failedSave.error = "合成字幕保存未完成";
+  try {
+    const beforeWrites = saveRequests();
+    await downloadAndUse.click();
+    await waitForSubtitleSave(failedSave);
+    failedSave.release.resolve();
+    await page.getByText(failedSave.error, { exact: true }).waitFor();
+    assert(await downloadAndUse.isEnabled(), "a failed save must release its action controls");
+    await page.getByRole("button", { name: "重试", exact: true }).click();
+    await waitTrack("online");
+    assert.equal(saveRequests(), beforeWrites + 2, "a failed save can be explicitly retried once");
+  } finally { failedSave.release.resolve(); }
+
+  for (const failure of ["dropReceipt", "omitTrack"]) {
+    const savedId = `save-with-unconfirmed-${failure}`;
+    const pending = holdSubtitleSave("download", savedId);
+    pending.omitTrack = failure === "omitTrack";
+    const downloadRoute = "**/api/works/subtitle-work/subtitles/download";
+    const dropReceipt = async (route) => {
+      // Let the server finish the write, then fail the browser request without delivering its response.
+      await route.fetch();
+      await route.abort("failed");
+    };
+    if (!pending.omitTrack) await page.route(downloadRoute, dropReceipt);
+    const beforeWrites = saveRequests();
+    const trackReads = () => requests.filter(({ url }) => url.pathname.endsWith("/subtitles")).length;
+    try {
+      await chooseTrack.selectOption("en");
+      await waitTrack("en");
+      await downloadAndUse.click();
+      await waitForSubtitleSave(pending);
+      pending.release.resolve();
+      await page.getByText("字幕保存结果尚未确认，请重新读取字幕轨道。", { exact: true }).waitFor();
+      assert.equal(await chooseTrack.inputValue(), "en", "an unconfirmed save must leave the current track intact");
+      const beforeReads = trackReads();
+      await page.getByRole("button", { name: "重试", exact: true }).click();
+      await page.locator(`option[value="${savedId}"]`).waitFor({ state: "attached" });
+      assert.equal(trackReads(), beforeReads + 1, "retry after an unconfirmed result must re-read tracks");
+      assert.equal(saveRequests(), beforeWrites + 1, "retry must not repeat the uncertain save");
+      assert.equal(await chooseTrack.inputValue(), "en");
+    } finally {
+      pending.release.resolve();
+      if (!pending.omitTrack) await page.unroute(downloadRoute, dropReceipt);
+      extraTracks.delete(savedId);
+    }
+  }
+  console.log("PASS unconfirmed subtitle saves re-read the saved track instead of sending another write");
+
   const slowDownload = holdSubtitleSave("download", "saved-after-off");
   try {
     await downloadAndUse.click();

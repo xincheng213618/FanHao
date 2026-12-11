@@ -127,6 +127,14 @@ export function ensureSchema(db, options = {}) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS music_playlist_creation_receipts (
+      owner TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      playlist_id TEXT NOT NULL,
+      import_summary_json TEXT,
+      PRIMARY KEY (owner, idempotency_key)
+    );
     CREATE TABLE IF NOT EXISTS music_playlist_items (
       playlist_id TEXT NOT NULL,
       track_id TEXT NOT NULL,
@@ -157,6 +165,7 @@ export function ensureSchema(db, options = {}) {
   ensureColumn(db, "music_tracks", "language", "TEXT NOT NULL DEFAULT '其他'");
   ensureColumn(db, "music_artists", "language", "TEXT NOT NULL DEFAULT '其他'");
   ensureColumn(db, "music_track_state", "rating", "INTEGER DEFAULT 0");
+  ensureColumn(db, "music_playlist_creation_receipts", "import_summary_json", "TEXT");
   db.exec("CREATE INDEX IF NOT EXISTS idx_music_tracks_genre ON music_tracks(genre);");
   db.exec("CREATE INDEX IF NOT EXISTS idx_music_tracks_language ON music_tracks(language, artist_id, album_id);");
   db.exec("CREATE INDEX IF NOT EXISTS idx_music_artists_language ON music_artists(language, track_count DESC, name);");

@@ -17,10 +17,6 @@
     min-height: 52px;
   }
 
-  .short-video-follow-button.is-rail {
-    top: 34px;
-  }
-
   .short-video-rail-button.is-icon-only {
     min-height: 44px;
   }
@@ -34,10 +30,6 @@
   .short-video-rail-button span {
     font-size: 12px;
     line-height: 1.1;
-  }
-
-  .short-video-rail-button.is-ai {
-    margin-bottom: 4px;
   }
 
   .short-video-rail-button.is-listen {
@@ -356,11 +348,6 @@
   .short-video-rail-button:not(.is-author):not(.is-listen):active:not(:disabled) strong {
     background: rgba(255, 255, 255, .14);
   }
-}
-
-.short-video-rail-button.is-ai .short-video-icon {
-  width: 32px;
-  height: 32px;
 }
 
 .short-video-rail-button.is-more .short-video-icon {

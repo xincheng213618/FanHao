@@ -13,6 +13,7 @@ const makeItem = (number, directory = "X:\\Fixture") => {
   return { path: `${directory}\\${name}`, code, name, size: 200 + number };
 };
 const file = makeItem(1);
+const scanSignature = (item) => item.signature ?? [1, item.size, item.size, 1795766460000];
 const folder = "X:\\Fixture\\Bundle";
 const bundle = makeItem(2, folder);
 bundle.package = { folder, videos: [{ path: bundle.path, name: bundle.name }], ads: [], subtitles: [], extras: 0 };
@@ -29,6 +30,16 @@ const restoredParts = await restoreIntakeQueueDraft([bundle, { ...secondPart, co
   scan: async () => ({ items: [recognizedBundle] }), hasJob: () => false, signal: new AbortController().signal
 });
 assert.deepEqual(restoredParts.map(({ item }) => [item.path, item.code]), [[bundle.path, bundle.code], [bundle.path, bundle.code]]);
+const abandonedCheck = Promise.withResolvers();
+const restoreController = new AbortController();
+const abandonedRestore = restoreIntakeQueueDraft([file], {
+  hasJob: () => abandonedCheck.promise,
+  scan: () => assert.fail("an abandoned ownership read must not start a scan"),
+  signal: restoreController.signal
+});
+restoreController.abort();
+abandonedCheck.resolve(false);
+assert.deepEqual(await abandonedRestore, []);
 const items = new Map([[file.path, file], [bundle.path, bundle], [folder, bundle], [active.path, active], [unavailable.path, unavailable]]);
 const batchFolder = "X:\\Fixture\\MetadataBatch";
 const batchTailFolder = "X:\\Fixture\\MetadataTail";
@@ -51,7 +62,7 @@ let failBatchTail = true;
 let jobFixture = null, holdJobs = null, failJobs = false;
 let lostRunReceipt = null, failJobDetail = false, showLostReceiptInList = false;
 let lostCancel = "", cancelReceipt, failCancelDetail = false;
-let holdCancellation = null;
+let holdSubmission = null, holdCancellation = null;
 let movedSource = null;
 let unlistedMigration = null;
 let inFlightJobs = 0, maxJobReads = 0;
@@ -62,8 +73,8 @@ function holdNextJobs() {
   jobGates.add(gate);
   return gate;
 }
-async function waitForJobsRead(gate) {
-  const timer = setTimeout(() => gate.arrived.reject(new Error("Expected execution queue read did not arrive")), 5000);
+async function waitForJobsRead(gate, expected = "execution queue read") {
+  const timer = setTimeout(() => gate.arrived.reject(new Error(`Expected ${expected} did not arrive`)), 5000);
   try { await gate.arrived.promise; } finally { clearTimeout(timer); }
 }
 const server = createServer(async (request, response) => {
@@ -109,7 +120,7 @@ const server = createServer(async (request, response) => {
       } else if (!item || failUnavailable && body.path === unavailable.path) {
         payload = { error: "测试文件暂时不可读。" };
         status = 503;
-      } else payload = { items: [item], unmatched: [] };
+      } else payload = { items: [item.package || body.subtitleMode ? item : { ...item, signature: scanSignature(item) }], unmatched: [] };
     }
     if (action === "compare" && body.path === movedSource?.source) {
       status = 409;
@@ -117,13 +128,16 @@ const server = createServer(async (request, response) => {
     } else if (action === "compare") {
       const item = items.get(body.path);
       const sourceDuration = body.phase === "source" ? item.fixtureSourceDuration : null;
-      const source = { ...item, flags: {}, subtitles: [], available: true, signature: [1, item.size, item.size, 1795766460000],
+      const source = { ...item, flags: {}, subtitles: [], available: true, signature: scanSignature(item),
         probe: { width: 1920, height: 1080, duration: sourceDuration || item.fixtureDuration || 90 } };
+      if (item.fixtureIndexPending) source.probePending = body.phase === "index";
       const migration = runningJobs.find((job) => job.source === item.path && job.action === "new")
         || (unlistedMigration?.marker.source === item.path ? unlistedMigration.marker : null);
       if (migration && body.phase === "source") source.migration = { jobId: migration.id, state: migration.state, target: "" };
       const actors = jobFixture ? [{ name: "Fixture Actor", folder: "X:\\FixtureLibrary" }] : [];
-      payload = { code: body.code || item.code, source, files: [], works: [], actors, package: item.package };
+      const staleDraftCode = body.phase === "index" && body.draftCodeSignature
+        && body.draftCodeSignature.some((value, index) => value !== source.signature[index]);
+      payload = { code: (!staleDraftCode && body.code) || item.code, source, files: [], works: [], actors, package: item.package };
     }
     if (action === "metadata-batch" && body.items.length > 120) {
       payload = { error: "请选择 1 到 120 项待核对视频" };
@@ -150,6 +164,12 @@ const server = createServer(async (request, response) => {
     }
     if (jobFixture && action === "run") {
       assert.equal(url.pathname.split("/").at(-2), jobFixture.id);
+      const pending = holdSubmission;
+      holdSubmission = null;
+      if (pending) {
+        pending.arrived.resolve();
+        await pending.release.promise;
+      }
       if (lostRunReceipt) {
         if (showLostReceiptInList) runningJobs = [lostRunReceipt];
         response.writeHead(202, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -200,7 +220,8 @@ const server = createServer(async (request, response) => {
       } else {
         assert.ok(job?.state === "blocked" || (held && (job?.state === "queued" || (job?.state === "prepared" && body.remove))));
         runningJobs = runningJobs.filter((job) => job.id !== id);
-        payload = { id, cancelled: true, retainedFiles: ["X:\\FixtureLibrary\\.fh-fixture.part"] };
+        payload = { id, cancelled: true, retainedFiles: ["X:\\FixtureLibrary\\.fh-fixture.part"],
+          ...(job.sourceSignature ? { source: job.source, code: job.code, sourceSignature: job.sourceSignature } : {}) };
         if (held || lostCancel === "deleted") cancelReceipt = payload;
       }
       held?.applied.resolve();
@@ -240,19 +261,647 @@ try {
   assert.ok(executablePath, "Chrome or Chromium is required for the intake queue draft fixture");
   browser = await chromium.launch({ executablePath });
   const origin = `http://127.0.0.1:${server.address().port}`;
-  if (!process.argv.includes("--queue-surface")) await verifyIntakeQueueDraft(origin);
-  await verifyQueueSurface(origin);
-  const source = readFileSync(path.join(root, "modules/fanhao/file-workflows/intake.js"), "utf8");
-  const marker = "if (queue.get(path) === parts.item) continue;";
-  assert.equal(source.split(marker).length, 2, "queue row retention control must target the current renderer");
-  await assert.rejects(verifyQueueSurface(origin, source.replace(marker, "if (false && queue.get(path) === parts.item) continue;")),
-    /unchanged pending rows must stay mounted/);
-  console.log("Intake pending queue row retention passed with a remount negative control.");
+  if (process.argv.includes("--terminal-before-submit-response")) {
+    await verifyTerminalBeforeSubmitResponse(origin);
+  } else if (process.argv.includes("--prepare-receipt")) {
+    await verifyPreparationReceiptRecovery(origin);
+    await verifyLibraryPreparationSelection(origin);
+    await verifyPreparationAfterReload(origin);
+  } else if (process.argv.includes("--partial-discard-recovery")) {
+    await verifyPartialDiscardRecovery(origin);
+  } else if (process.argv.includes("--library-retry-refresh-order")) {
+    await verifyLibraryRetryRefreshOrder(origin);
+  } else if (process.argv.includes("--retry-library-details")) {
+    await verifyRetryLibraryDetails(origin);
+  } else if (process.argv.includes("--replacement-refreshes-target")) {
+    await verifyReplacementRefreshesTarget(origin);
+  } else if (process.argv.includes("--cancelled-source-revision")) {
+    await verifyCancelledSourceRevision(origin);
+    await verifyCancelledDraftSourceCode(origin);
+  } else if (process.argv.includes("--live-source-revision")) {
+    await verifyLiveStandaloneRevision(origin);
+  } else if (process.argv.includes("--draft-source-revision")) {
+    await verifyDraftSourceRevision(origin);
+  } else if (process.argv.includes("--draft-storage-failure")) {
+    await verifyDraftStorageFailure(origin);
+  } else if (process.argv.includes("--bound-draft-direct-scan")) {
+    await verifyBoundDraftDirectScan(origin);
+  } else if (process.argv.includes("--scan-path-aliases")) {
+    await verifyScanPathAliases(origin);
+    await verifyScanPathAliases(origin, true);
+  } else if (process.argv.includes("--metadata-batch-return")) {
+    await verifyMetadataBatchReturn(origin);
+  } else {
+    if (!process.argv.includes("--queue-surface")) {
+      await verifyScanPathAliases(origin);
+      await verifyScanPathAliases(origin, true);
+      await verifyHistoryRefresh(origin);
+      await verifyDiscardStatsNavigation(origin);
+      await verifyPartialDiscardRecovery(origin);
+      await verifyTaskTrayLatestActionReceipt(origin);
+      await verifyDraftSourceRevision(origin);
+      await verifyDraftStorageFailure(origin);
+      await verifyBoundDraftDirectScan(origin);
+      await verifyLiveStandaloneRevision(origin);
+      await verifyCancelledSourceRevision(origin);
+      await verifyCancelledDraftSourceCode(origin);
+      await verifyTerminalBeforeSubmitResponse(origin);
+      await verifyPreparationReceiptRecovery(origin);
+      await verifyLibraryPreparationSelection(origin);
+      await verifyPreparationAfterReload(origin);
+      await verifyRetryLibraryDetails(origin);
+      await verifyLibraryRetryRefreshOrder(origin);
+      await verifyReplacementRefreshesTarget(origin);
+      await verifyIntakeQueueDraft(origin);
+      await verifyMetadataBatchReturn(origin);
+    }
+    await verifyQueueSurface(origin);
+    const source = readFileSync(path.join(root, "modules/fanhao/file-workflows/intake.js"), "utf8");
+    const marker = "if (queue.get(path) === parts.item) continue;";
+    assert.equal(source.split(marker).length, 2, "queue row retention control must target the current renderer");
+    await assert.rejects(verifyQueueSurface(origin, source.replace(marker, "if (false && queue.get(path) === parts.item) continue;")),
+      /unchanged pending rows must stay mounted/);
+    console.log("Intake pending queue row retention passed with a remount negative control.");
+  }
 } finally {
   for (const gate of jobGates) gate.release.resolve();
   await browser?.close();
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
+}
+
+async function verifyMetadataBatchReturn(origin) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const batches = [];
+  const previous = Promise.withResolvers();
+  const retry = Promise.withResolvers();
+  await page.addInitScript(() => {
+    const fetchNormally = window.fetch.bind(window);
+    let metadataReads = 0;
+    window.fetch = (url, options) => {
+      if (!String(url).endsWith("/intake/metadata-batch") || ++metadataReads !== 2) return fetchNormally(url, options);
+      const { signal, ...transport } = options;
+      signal?.addEventListener("abort", () => { window.cancelledMetadataRead = true; });
+      return fetchNormally(url, transport);
+    };
+  });
+  await page.route("**/intake/metadata-batch", async (route) => {
+    const { items } = route.request().postDataJSON();
+    const number = batches.push(items);
+    if (number === 2) await previous.promise;
+    if (number === 3) await retry.promise;
+    const results = items.map(({ path, code }) => ({ path, code, metadata: { title: `查询 ${number}` }, actors: [] }));
+    await route.fulfill({ json: { results } });
+  });
+  const request = () => page.waitForRequest((request) => request.url().endsWith("/intake/metadata-batch"));
+  try {
+    await page.goto(origin + route);
+    const source = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    for (const [folder, count] of [[batchFolder, 120], [batchTailFolder, 121]]) {
+      await source.fill(folder);
+      await source.press("Enter");
+      await page.locator("#queueCount").getByText(String(count), { exact: true }).waitFor();
+    }
+    const start = page.locator("#fetchQueueMeta");
+    const tailRequest = page.waitForRequest((request) => request.url().endsWith("/intake/metadata-batch")
+      && request.postDataJSON().items.length === 1);
+    await start.click();
+    await tailRequest;
+    const matched = page.getByText("资料已匹配", { exact: true });
+    assert.equal(await matched.count(), 120);
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    assert.equal(await start.isEnabled(), true, "returning to the queue must allow retry without waiting for the abandoned batch");
+    assert.equal(await page.evaluate(() => window.cancelledMetadataRead), true, "leaving aborts the old read");
+    await page.locator("#notice").getByText(/查询已中断.*未匹配项/).waitFor();
+
+    const retried = request();
+    await start.click();
+    assert.deepEqual((await retried).postDataJSON().items, [{ path: lastBatchItem.path, code: lastBatchItem.code }]);
+    const late = page.waitForResponse((response) => response.url().endsWith("/intake/metadata-batch"));
+    previous.resolve();
+    await (await late).finished();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await matched.count(), 120, "an abandoned result cannot match the remaining row");
+    assert.equal(await start.isDisabled(), true, "an abandoned result cannot unlock a newer lookup");
+    await page.locator("#notice").getByText(/正在用 115Chrome 查询 1 项资料/).waitFor();
+
+    retry.resolve();
+    await page.locator("#notice").getByText("已找到 1 个番号的资料。", { exact: true }).waitFor();
+    assert.equal(await matched.count(), 121);
+    assert.deepEqual(batches.map((items) => items.length), [120, 1, 1]);
+    console.log("Intake batch lookup resumes unmatched rows after page return and ignores the old response.");
+  } finally {
+    previous.resolve();
+    retry.resolve();
+    await page.close();
+  }
+}
+
+async function verifyPreparationReceiptRecovery(origin) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const previousFixture = jobFixture;
+  jobFixture = { id: "fixture-prepared-plan", action: "new", source: file.path, code: file.code,
+    target: "X:\\FixtureLibrary\\FIX-001.mp4", state: "prepared", active: false, items: [] };
+  const preparations = [], accepted = new Map();
+  const previousPreview = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  let cancelled = 0;
+  await page.route("**/intake/config", route => route.fulfill({ json: { metadataBatch: true },
+    headers: { "X-FanHao-Account-Owner": "account:fixture-intake" } }));
+  await page.route("**/intake/prepare", async request => {
+    const body = request.request().postDataJSON();
+    preparations.push({ body, owner: request.request().headers()["x-fanhao-account-owner"] });
+    const key = body.idempotencyKey || `legacy-${preparations.length}`;
+    if (!accepted.has(key)) accepted.set(key, { ...jobFixture, id: `prepared-${accepted.size + 1}` });
+    if (preparations.length === 1) return request.fulfill({ contentType: "application/json", body: '{"incomplete":' });
+    if (preparations.length === 4) {
+      previousPreview.started.resolve();
+      await previousPreview.release.promise;
+      return request.abort("failed");
+    }
+    return request.fulfill({ json: accepted.get(key) });
+  });
+  await page.route("**/intake/jobs/*/cancel", request => {
+    const id = new URL(request.request().url()).pathname.split("/").at(-2);
+    cancelled++;
+    return request.fulfill({ json: { id, cancelled: true } });
+  });
+  try {
+    await page.goto(`${origin}${route}`);
+    const manualPath = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    await manualPath.fill(file.path);
+    await manualPath.press("Enter");
+    const action = page.locator("#addNew");
+    await action.click();
+    await page.waitForFunction(() => document.getElementById("notice").textContent !== "" && !document.getElementById("addNew").disabled);
+    assert.equal(await page.locator("#confirm").isVisible(), false);
+    await action.click();
+    const confirmation = page.locator("#confirm");
+    await confirmation.waitFor({ timeout: 5000 });
+    assert.equal(accepted.size, 1, "a second preview must recover the first prepared job after a lost receipt");
+    assert.match(preparations[0].body.idempotencyKey, /^[a-f0-9]{32}$/u);
+    assert.deepEqual(preparations[1], preparations[0], "both attempts retain their exact input and account scope");
+    assert.equal(preparations[0].owner, "account:fixture-intake");
+    await confirmation.getByRole("button", { name: "返回核对", exact: true }).click();
+    await page.waitForFunction(() => !document.getElementById("addNew").disabled);
+    await action.click();
+    await confirmation.waitFor({ timeout: 5000 });
+    assert.notEqual(preparations[2].body.idempotencyKey, preparations[0].body.idempotencyKey,
+      "a new preview after cancelling a confirmed prepare uses a new key");
+    assert.equal(cancelled, 1);
+    assert.equal(accepted.size, 2);
+    await confirmation.getByRole("button", { name: "返回核对", exact: true }).click();
+    await action.click();
+    await waitForJobsRead({ arrived: previousPreview.started }, "previous prepare request");
+    await page.locator(".open-history:visible").click();
+    await page.locator("#history").waitFor();
+    const notice = page.locator("#notice");
+    const currentNotice = await notice.textContent();
+    previousPreview.release.resolve();
+    await page.waitForFunction(() => !document.getElementById("addNew").disabled);
+    assert.equal(await notice.textContent(), currentNotice, "a failed obsolete preview must not replace the latest dialog's notice");
+    await page.keyboard.press("Escape");
+    await action.click();
+    await confirmation.waitFor();
+    assert.deepEqual(preparations[4], preparations[3], "an obsolete dialog response does not discard the unresolved key");
+    assert.equal(accepted.size, 3);
+    console.log("Intake preparation retries recover the same plan, fence the account, and preserve newer dialogs.");
+  } finally {
+    previousPreview.release.resolve();
+    await page.close();
+    jobFixture = previousFixture;
+  }
+}
+
+async function verifyLibraryPreparationSelection(origin) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(5000);
+  const first = { id: "fixture-first", title: "馆藏甲", videoCount: 2 };
+  const second = { id: "fixture-second", title: "馆藏乙", videoCount: 2 };
+  const video = (name, path) => ({ id: name, name, sourcePath: path, size: 100 });
+  first.videos = [video("缺失视频.mp4", file.path), video("保留视频.mp4", active.path)];
+  second.videos = [video("新版视频 1.mp4", bundle.path), video("新版视频 2.mp4", unavailable.path)];
+  const preview = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  const selection = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  const decision = Promise.withResolvers();
+  const plan = { id: "fixture-missing-library-file", action: "discardLibraryVideo", workId: first.id,
+    source: file.path, state: "prepared", active: false, missingSource: true, items: [] };
+  await page.route("**/api/works?**", route => route.fulfill({ json: { works: [first, second], total: 2 } }));
+  await page.route("**/api/works/fixture-first", route => route.fulfill({ json: { work: first } }));
+  await page.route("**/api/works/fixture-second", async route => {
+    selection.started.resolve();
+    await selection.release.promise;
+    return route.fulfill({ json: { work: second } });
+  });
+  await page.route("**/intake/config", route => route.fulfill({ json: { libraryVideoDeletion: true } }));
+  await page.route("**/intake/prepare", async route => {
+    preview.started.resolve();
+    await preview.release.promise;
+    return route.fulfill({ json: plan });
+  });
+  await page.route(`**/intake/jobs/${plan.id}/*`, route => {
+    decision.resolve({ action: new URL(route.request().url()).pathname.split("/").at(-1), body: route.request().postDataJSON() });
+    return route.fulfill({ json: { ...plan, cancelled: true, state: "completed" } });
+  });
+  try {
+    await page.goto(`${origin}${route}?mode=subtitle`);
+    const card = title => page.locator(".work-card").filter({ hasText: title });
+    await card(first.title).click();
+    await page.getByRole("button", { name: "删除此文件：缺失视频.mp4", exact: true }).click();
+    await waitForJobsRead({ arrived: preview.started }, "old delete preview");
+    await card(second.title).click();
+    await waitForJobsRead({ arrived: selection.started }, "new library selection");
+    preview.release.resolve();
+    await waitForJobsRead({ arrived: decision }, "retirement of old delete preview");
+    assert.deepEqual(await decision.promise, { action: "cancel", body: { remove: true, preparedOnly: true } },
+      "a stale missing-file preview must be retired before it can submit a library deletion");
+    selection.release.resolve();
+    await page.locator("#libraryFilePickerTitle").getByText(second.title, { exact: true }).waitFor();
+    assert.equal(await page.locator("#confirm").isVisible(), false);
+    console.log("Intake library deletion retires an old missing-file preview after a new selection starts.");
+  } finally {
+    preview.release.resolve();
+    selection.release.resolve();
+    await page.close();
+  }
+}
+
+async function verifyPreparationAfterReload(origin) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const previous = jobFixture;
+  jobFixture = { id: "fixture-recovered-plan", action: "new", source: file.path, code: file.code,
+    target: "X:\\FixtureLibrary\\recovered-preview.mp4", state: "prepared", active: false, updatedAt: "2026-12-01T01:00:00Z", items: [] };
+  let account = "account:intake-owner", readStatus = 404;
+  let listedJobs = [], holdReceipt = false, runs = 0;
+  const oldReceipt = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  const receipts = [], preparations = [];
+  await page.route("**/intake/config", route => route.fulfill({ json: { metadataBatch: true }, headers: { "X-FanHao-Account-Owner": account } }));
+  await page.route("**/intake/prepare", route => {
+    preparations.push(route.request().postDataJSON());
+    return route.abort("failed");
+  });
+  await page.route("**/intake/jobs", route => route.fulfill({ json: { jobs: listedJobs } }));
+  await page.route("**/intake/prepare-receipts/*", async route => {
+    const request = route.request();
+    receipts.push({ method: request.method(), key: new URL(request.url()).pathname.split("/").at(-1), owner: request.headers()["x-fanhao-account-owner"] });
+    if (holdReceipt) {
+      oldReceipt.started.resolve();
+      await oldReceipt.release.promise;
+    }
+    return readStatus === 200 ? route.fulfill({ json: jobFixture }) : route.fulfill({ status: readStatus, json: {} });
+  });
+  await page.route("**/intake/jobs/*/run", route => {
+    runs++;
+    return route.fulfill({ status: 409, json: { error: "暂时未接单，预览仍可核对。" } });
+  });
+  try {
+    await page.goto(`${origin}${route}`);
+    const manualPath = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    await manualPath.fill(file.path);
+    await manualPath.press("Enter");
+    await page.locator("#addNew").click();
+    await page.locator("#notice").getByText("预览回执未收到，可按原内容重试。", { exact: true }).waitFor();
+    const key = preparations[0].idempotencyKey;
+    const saved = await page.evaluate(() => sessionStorage.getItem("fanhao.intake.pending-preparations.v1"));
+    assert(saved?.includes(key), "the pending prepare key must survive a document reload");
+    assert.equal(saved.includes("FIX-001"), false, "a pending record stores no raw file path");
+
+    account = "account:other-intake";
+    await page.reload();
+    await page.waitForFunction(owner => globalThis.__fanhaoWebAccountContext?.owner === owner, account);
+    const check = page.getByRole("button", { name: "核对预览回执", exact: true });
+    assert.equal(await check.isVisible(), false, "another account must not be offered the old recovery key");
+    assert.deepEqual(receipts, []);
+
+    account = "account:intake-owner";
+    await page.reload();
+    await page.getByRole("button", { name: "恢复待核对清单", exact: true }).click();
+    await page.locator("#addNew").click();
+    await page.locator("#notice").getByText("预览回执未收到，可按原内容重试。", { exact: true }).waitFor();
+    assert.deepEqual(preparations[1], preparations[0], "manual retry of the same restored draft must keep its operation key");
+    await check.click();
+    await page.getByText("暂未查到原预览，可以稍后再核对。", { exact: true }).waitFor();
+    assert.equal(preparations.length, 2, "receipt lookup must not replay a prepare POST");
+    readStatus = 200;
+    await check.click();
+    const confirmation = page.locator("#confirm");
+    await confirmation.getByText(jobFixture.target, { exact: true }).waitFor();
+    assert.deepEqual(receipts, Array.from({ length: 2 }, () => ({ method: "GET", key, owner: account })));
+    assert.equal(preparations.length, 2);
+    assert.equal(runs, 0, "receipt recovery alone must not submit a recovered plan");
+    assert((await page.evaluate(() => sessionStorage.getItem("fanhao.intake.pending-preparations.v1")))?.includes(key),
+      "returning to review must leave the prepared plan recoverable");
+    await confirmation.getByRole("button", { name: "返回核对", exact: true }).click();
+    await check.click();
+    await confirmation.getByText(jobFixture.target, { exact: true }).waitFor();
+    await confirmation.locator("#confirmRun").click();
+    await page.getByText("暂时未接单，预览仍可核对。", { exact: true }).waitFor();
+    assert.equal(runs, 1, "only an explicit confirmation may submit the recovered plan");
+    assert((await page.evaluate(() => sessionStorage.getItem("fanhao.intake.pending-preparations.v1")))?.includes(key),
+      "a rejected run must preserve the original preparation key");
+    holdReceipt = true;
+    await check.click();
+    await waitForJobsRead({ arrived: oldReceipt.started }, "earlier prepared receipt");
+    listedJobs = [{ ...jobFixture, state: "blocked", updatedAt: "2026-12-01T01:00:01Z" }];
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.locator("#tasks").getByText(/待处理/).waitFor();
+    oldReceipt.release.resolve();
+    await page.waitForFunction(() => !document.getElementById("checkPrepareReceipts").disabled);
+    assert.equal(await confirmation.isVisible(), false, "a stale prepared response cannot reopen confirmation after the job has already run");
+    await check.waitFor({ state: "hidden" });
+    await page.getByText("原预览对应任务 · 待处理。", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("fanhao.intake.pending-preparations.v1")), null);
+    console.log("Intake reload recovers the original preview by GET and keeps another account's recovery private.");
+  } finally {
+    oldReceipt.release.resolve();
+    await page.close();
+    jobFixture = previous;
+  }
+}
+
+async function verifyPartialDiscardRecovery(origin) {
+  const job = { id: "fixture-partial-source-discard", code: file.code, source: file.path, action: "discard",
+    state: "committed", active: false, canRemove: false, error: "合成字幕正在使用" };
+  runningJobs = [job];
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  try {
+    await page.goto(`${origin}${route}`);
+    const task = page.locator("#tasks .task").filter({ hasText: file.code });
+    await task.getByText("丢弃已开始 · 待收尾", { exact: true }).waitFor();
+    assert.deepEqual(await task.getByRole("button").allTextContents(), ["重试收尾"]);
+    await page.locator(".open-history:visible").click();
+    await page.locator("#jobs").getByText(`${file.code} · 丢弃源视频 · 丢弃已开始 · 待收尾`, { exact: true }).waitFor();
+    console.log("Intake partial discard uses the cleanup-only state in both task views.");
+  } finally {
+    runningJobs = [];
+    await page.close();
+  }
+}
+
+async function verifyScanPathAliases(origin, subtitleMode = false) {
+  const directory = "X:\\Fixture\\ScanAliases";
+  const scanned = makeItem(951, directory);
+  const pasted = { ...scanned, path: scanned.path.toLowerCase(), name: scanned.name.toLowerCase() };
+  items.set(pasted.path, pasted);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  try {
+    const refreshed = { ...scanned, size: scanned.size + 1, fixtureDuration: 120 };
+    await page.route(`${origin}/api/fanhao/file-workflows/intake/scan`, async (intercepted) => {
+      if (intercepted.request().postDataJSON().path !== directory) return intercepted.continue();
+      await intercepted.fulfill({ json: { items: [refreshed], unmatched: [] } });
+    });
+    const subtitlePaths = [];
+    if (subtitleMode) {
+      await page.route(`${origin}/api/fanhao/file-workflows/intake/subtitle-source`, async (intercepted) => {
+        const { path } = intercepted.request().postDataJSON();
+        subtitlePaths.push(path);
+        const item = items.get(path);
+        await intercepted.fulfill({ json: { code: item.code, source: { path, name: item.name, subtitles: [] } } });
+      });
+    }
+    await page.goto(`${origin}${route}${subtitleMode ? "?mode=subtitle" : ""}`);
+    const input = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    const rows = page.locator("#queue .queue-row");
+    const localFiles = page.locator("#libraryLocalFiles > summary");
+    if (subtitleMode) await localFiles.click();
+    await input.fill(pasted.path); await input.press("Enter");
+    if (subtitleMode) {
+      await page.locator("#subtitleVideoName").getByText(pasted.name, { exact: true }).waitFor();
+      await page.locator("#closeSubtitleDrawer").click();
+      await localFiles.click();
+    } else {
+      await page.locator("#compareTable").getByText("1 分 30 秒", { exact: true }).waitFor();
+      await page.locator("#tagU").check();
+    }
+    const originalRow = await rows.first().elementHandle();
+
+    items.set(pasted.path, { ...refreshed, path: pasted.path });
+    await input.fill(directory); await input.press("Enter");
+    await page.locator("#notice").getByText("识别 1 项。", { exact: true }).waitFor();
+    assert.equal(await rows.count(), 1, "a directory scan must reuse the review row for a differently cased Windows path");
+    if (subtitleMode) {
+      await page.locator("#subtitleVideoName").getByText(refreshed.name, { exact: true }).waitFor();
+      assert.deepEqual(subtitlePaths, [pasted.path, pasted.path], "subtitle mode must reopen the retained source after a directory rescan");
+    } else {
+      await page.locator("#compareTable").getByText("2 分 0 秒", { exact: true }).waitFor();
+      assert.equal(await page.locator("#tagU").isChecked(), true, "a rescan must preserve the selected review decisions");
+    }
+    assert.equal(await originalRow.evaluate(row => row.isConnected && row.getAttribute("aria-current") === "true"), true,
+      "a rescan of the selected physical file must keep its existing review row");
+    assert.equal(await originalRow.evaluate(row => row.querySelector(".queue-pick").title), pasted.path);
+    console.log(`Intake directory scan reuses the selected ${subtitleMode ? "subtitle" : "review"} row for a Windows path alias.`);
+  } finally {
+    items.delete(pasted.path);
+    await page.close();
+  }
+}
+
+async function verifyHistoryRefresh(origin) {
+  const prepared = { id: "fixture-history-prepared", code: file.code, action: "new", state: "prepared", active: false,
+    source: file.path, target: "X:\\FixtureLibrary\\FIX-001.mp4", items: [] };
+  const activeJob = { id: "fixture-history-active", code: active.code, action: "replace", state: "queued", active: true,
+    source: active.path, position: 1 };
+  runningJobs = [prepared, activeJob];
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  let polling;
+  try {
+    await page.goto(`${origin}${route}`);
+    // The startup jobs read switches from the drop pane to the work pane.
+    await page.locator("#tasksPanel").waitFor();
+    const openHistory = page.locator(".side .open-history");
+    await openHistory.click();
+    const history = page.locator("#history"), review = history.getByRole("button", { name: "查看确认", exact: true });
+    await review.waitFor();
+    await review.evaluate((element) => { window.fixtureHistoryReview = element; });
+    const bounds = await review.boundingBox();
+    assert.ok(bounds);
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await page.mouse.down();
+    runningJobs = [prepared, { ...activeJob, state: "working" }];
+    polling = holdNextJobs();
+    await waitForJobsRead(polling);
+    polling.release.resolve();
+    await history.getByText(new RegExp(`${active.code}.*迁移中`)).waitFor();
+    assert.deepEqual(await review.evaluate((element) => [element === window.fixtureHistoryReview, element === document.activeElement]),
+      [true, true], "a polling response must retain the unchanged history action and its focus");
+    await page.mouse.up();
+    const confirmation = page.locator("#confirm");
+    await confirmation.getByText(prepared.target, { exact: true }).waitFor();
+    await confirmation.locator("#confirmBack").click();
+    await openHistory.click();
+    const abandon = history.getByRole("button", { name: "放弃", exact: true });
+    await abandon.waitFor();
+    await abandon.evaluate((element) => { window.fixtureHistoryAbandon = element; });
+    const readsBeforeCompletion = reads.length;
+    runningJobs = [{ ...prepared, state: "completed" }, { ...activeJob, state: "working" }];
+    polling = holdNextJobs();
+    await waitForJobsRead(polling);
+    polling.release.resolve();
+    await history.getByText(new RegExp(`${file.code}.*已完成`)).waitFor();
+    assert.equal(await abandon.count(), 0);
+    assert.equal(await page.evaluate(() => {
+      const control = window.fixtureHistoryAbandon;
+      control.click();
+      return control.isConnected;
+    }), false, "completion must retire the old prepared action");
+    assert.ok(reads.slice(readsBeforeCompletion).every(({ method }) => method === "GET"));
+    const openRequest = page.waitForRequest((request) => request.url().endsWith("/intake/open") && request.method() === "POST");
+    await history.getByRole("button", { name: "打开目录", exact: true }).click();
+    assert.deepEqual((await openRequest).postDataJSON(), { path: prepared.target, folder: true, subtitleMode: false });
+    console.log("Intake history polling preserves the focused action and its in-progress click, then retires the action after completion.");
+  } finally {
+    polling?.release.resolve();
+    await page.close();
+    runningJobs = [];
+  }
+}
+
+async function verifyDiscardStatsNavigation(origin) {
+  const jobs = [file, active, bundle].map((item, index) => ({ id: `fixture-discard-${index}`, code: item.code,
+    action: "discard", state: "queued", active: true, source: item.path, target: `X:\\FixtureDiscard\\${item.name}`, position: index + 1 }));
+  runningJobs = jobs;
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  let heldStats, heldJobs, pagesInUnfilteredStats = 3;
+  try {
+    await page.addInitScript(() => {
+      const fetchRequest = window.fetch.bind(window);
+      window.fixtureDiscardReads = [];
+      window.fetch = (input, ...args) => {
+        const url = new URL(input, location.href);
+        if (url.pathname.endsWith("/discard-stats")) window.fixtureDiscardReads.push(url.search);
+        return fetchRequest(input, ...args);
+      };
+    });
+    await page.route(url => url.origin === origin && url.pathname.endsWith("/intake/discard-stats"), async (intercepted) => {
+      const query = new URL(intercepted.request().url()).searchParams;
+      const requestedPage = Number(query.get("page")), onlyLtx = query.get("ltx") === "1";
+      const completed = runningJobs.filter((job) => job.state === "completed").length;
+      const pages = onlyLtx ? 1 : pagesInUnfilteredStats;
+      const currentPage = Math.min(requestedPage, pages);
+      const record = { code: `STATS-${onlyLtx ? "LTX" : "ALL"}-${currentPage}-${completed}`, reasons: [], completedAt: "2026-01-01T00:00:00Z" };
+      if (heldStats) {
+        const gate = heldStats;
+        heldStats = null;
+        gate.arrived.resolve();
+        await gate.release.promise;
+      }
+      await intercepted.fulfill({ json: { total: 100 + completed, ltxCount: 9, matched: onlyLtx ? 9 : 100 + completed,
+        counts: {}, unrecorded: 0, page: currentPage, pages, records: [record] } });
+    });
+    const reads = () => page.evaluate(() => window.fixtureDiscardReads);
+    await page.goto(`${origin}${route}`);
+    await page.locator("#tasksPanel").waitFor();
+    await page.locator(".side .open-history").click();
+    await page.locator("#discardStatsToggle").click();
+    await page.getByText(/^STATS-ALL-1-0/).waitFor();
+
+    let expectedReads = ["?reason=&ltx=0&page=1"];
+    const completeDuringRead = async (index, control, query, record, refreshQuery = query) => {
+      const stats = heldStats = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+      try {
+        await page.locator(control).click();
+        const timer = setTimeout(() => stats.arrived.reject(new Error("Expected held discard statistics read")), 5000);
+        try { await stats.arrived.promise; } finally { clearTimeout(timer); }
+        runningJobs = runningJobs.map((job, jobIndex) => jobIndex === index ? { ...job, state: "completed", active: false } : job);
+        heldJobs = holdNextJobs();
+        await waitForJobsRead(heldJobs);
+        heldJobs.release.resolve();
+        await page.locator("#notice").filter({ hasText: `丢弃源视频完成 · ${jobs[index].target}。` }).waitFor();
+        expectedReads = [...expectedReads, query];
+        assert.deepEqual(await reads(), expectedReads, "a completed job must not supersede a pending explicit discard statistics request");
+      } finally { stats.release.resolve(); }
+      await page.getByText(new RegExp(`^${record}`)).waitFor();
+      expectedReads = [...expectedReads, refreshQuery];
+      assert.deepEqual(await reads(), expectedReads, "the deferred refresh must use the server-accepted page and current filters");
+    };
+    await completeDuringRead(0, "#discardNext", "?reason=&ltx=0&page=2", "STATS-ALL-2-1");
+    await completeDuringRead(1, "#onlyLtx", "?reason=&ltx=1&page=1", "STATS-LTX-1-2");
+    await page.locator("#onlyLtx").uncheck();
+    await page.getByText(/^STATS-ALL-1-2/).waitFor();
+    expectedReads.push("?reason=&ltx=0&page=1");
+    pagesInUnfilteredStats = 1;
+    await completeDuringRead(2, "#discardNext", "?reason=&ltx=0&page=2", "STATS-ALL-1-3", "?reason=&ltx=0&page=1");
+    assert.equal(await page.locator("#discardPage").textContent(), "1 / 1");
+    console.log("Intake discard statistics keep pending pagination and filters through job completion.");
+  } finally {
+    heldStats?.release.resolve();
+    heldJobs?.release.resolve();
+    await page.close();
+    runningJobs = [];
+  }
+}
+
+async function verifyTaskTrayLatestActionReceipt(origin) {
+  const firstFailure = { id: "0474fbab-192e-453a-8a10-a6c913303c07", code: file.code, action: "new", state: "blocked",
+    active: false, source: file.path, error: "首次迁移失败", updatedAt: "2026-11-27T08:00:00.000Z" };
+  const latestFailure = { ...firstFailure, error: "另一窗口的迁移重试失败", updatedAt: "2026-11-27T08:01:00.000Z" };
+  jobFixture = firstFailure;
+  runningJobs = [firstFailure];
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  try {
+    await page.addInitScript(() => {
+      const fetchRequest = window.fetch.bind(window);
+      window.fixtureTaskRuns = 0;
+      window.fetch = (input, ...args) => {
+        if (String(input).endsWith("/run") && args[0]?.method === "POST") window.fixtureTaskRuns++;
+        return fetchRequest(input, ...args);
+      };
+    });
+    await page.goto(`${origin}${route}`);
+    const tray = page.locator("#tasks .task").filter({ hasText: file.code });
+    await tray.getByText(firstFailure.error, { exact: true }).waitFor();
+    const source = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    await source.fill(file.path);
+    await source.press("Enter");
+    const row = page.locator("#queue .queue-pick").filter({ hasText: file.name });
+    await row.waitFor();
+    const retry = tray.getByRole("button", { name: "重试", exact: true });
+    await retry.focus();
+    await retry.evaluate((element) => { window.fixtureTaskRetry = element; });
+    runningJobs = [latestFailure];
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await tray.getByText(latestFailure.error, { exact: true }).waitFor();
+    assert.deepEqual(await retry.evaluate((element) => [element === window.fixtureTaskRetry, element === document.activeElement]),
+      [true, true], "refreshing an unchanged task action should preserve its button and focus");
+
+    lostRunReceipt = latestFailure;
+    const exactReceipt = page.waitForResponse((response) => response.url().endsWith(`/jobs/${latestFailure.id}`));
+    await retry.click();
+    assert.equal((await exactReceipt).status(), 200);
+    const expectedNotice = "未确认重新接单，可在执行队列查看原任务。";
+    await page.waitForFunction(([expected, staleError]) => [expected, staleError].includes(document.getElementById("notice").textContent),
+      [expectedNotice, latestFailure.error]);
+    assert.equal(await page.locator("#notice").textContent(), expectedNotice,
+      "an unchanged exact receipt must not count as acceptance of a retry started after a newer list record");
+    assert.equal(await row.isVisible(), true, "an unconfirmed retry must retain its source in the queue");
+    assert.deepEqual(await page.evaluate(() => {
+      window.fixtureTaskRetry.click();
+      return [window.fixtureTaskRetry.isConnected, window.fixtureTaskRuns];
+    }), [false, 1], "a retired retry control must not submit the task again");
+    console.log("Intake task tray retains its Retry button and uses the latest receipt baseline.");
+  } finally {
+    lostRunReceipt = null;
+    runningJobs = [];
+    jobFixture = null;
+    await page.close();
+  }
 }
 
 async function verifyQueueSurface(origin, overriddenSource) {
@@ -340,6 +989,911 @@ async function verifyQueueSurface(origin, overriddenSource) {
     assert.equal(reads.slice(beforeRetired).some(({ action }) => action === "compare"), false);
     assert.deepEqual(errors, []);
   } finally {
+    await page.close();
+  }
+}
+
+async function verifyDraftStorageFailure(origin) {
+  const storageKey = "fanhao.intake.wash-queue.v1";
+  const page = await browser.newPage();
+  const mutations = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && /\/intake\/(?:prepare|run|cancel)$/u.test(path)) mutations.push(path);
+  });
+  page.setDefaultTimeout(5000);
+  try {
+    await page.goto(`${origin}${route}`);
+    await page.evaluate((key) => {
+      const save = Storage.prototype.setItem, remove = Storage.prototype.removeItem;
+      window.__failIntakeDraftStorage = "save";
+      Storage.prototype.setItem = function (name, value) {
+        if (this === sessionStorage && name === key && window.__failIntakeDraftStorage === "save") {
+          throw new DOMException("Fixture quota", "QuotaExceededError");
+        }
+        return save.call(this, name, value);
+      };
+      Storage.prototype.removeItem = function (name) {
+        if (this === sessionStorage && name === key && window.__failIntakeDraftStorage === "remove") {
+          throw new DOMException("Fixture unavailable storage", "SecurityError");
+        }
+        return remove.call(this, name);
+      };
+    }, storageKey);
+    const persisted = () => page.evaluate((key) => sessionStorage.getItem(key), storageKey);
+    const fault = (kind) => page.evaluate((value) => { window.__failIntakeDraftStorage = value; }, kind);
+    const input = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    const alert = page.locator("#queueDraftPersistence [role=alert]");
+    const retry = page.getByRole("button", { name: "重试保存草稿", exact: true });
+
+    await input.fill(file.path);
+    await input.press("Enter");
+    await page.locator("#queue .queue-pick strong").getByText(file.code, { exact: true }).waitFor();
+    assert.equal(await persisted(), null);
+    assert.equal(await alert.isVisible(), true, "a failed draft write must be visible while the queued file remains usable");
+    assert.match(await alert.textContent(), /草稿未保存.*刷新/);
+    await retry.click();
+    assert.equal(await alert.isVisible(), true, "another failure must retain the warning and retry action");
+    await fault(null);
+    await retry.click();
+    assert.deepEqual(JSON.parse(await persisted()).entries.map(entry => entry.path), [file.path]);
+    assert.equal(await alert.isVisible(), false);
+
+    await fault("save");
+    await page.locator("#code").fill("FIX-098");
+    await page.getByRole("button", { name: "重新匹配", exact: true }).click();
+    await page.locator("#queue .queue-pick strong").getByText("FIX-098", { exact: true }).waitFor();
+    assert.equal(JSON.parse(await persisted()).entries[0].code, file.code);
+    assert.equal(await alert.isVisible(), true);
+    await fault(null);
+    await retry.click();
+    assert.equal(JSON.parse(await persisted()).entries[0].code, "FIX-098");
+    assert.equal(await alert.isVisible(), false);
+
+    await fault("remove");
+    await page.getByRole("button", { name: `从待核对移除 ${file.name}`, exact: true }).click();
+    assert.equal(await page.locator("#queueCount").textContent(), "0");
+    assert.deepEqual(JSON.parse(await persisted()).entries.map(entry => entry.path), [file.path]);
+    assert.equal(await alert.isVisible(), true, "removing the last row must still warn if the old storage entry would return");
+    assert.match(await alert.textContent(), /旧草稿.*刷新/);
+    await page.evaluate(() => {
+      dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    assert.equal(await page.locator("#restoreQueueDraft").isVisible(), false, "history return must not resurrect an unpersisted clear");
+    assert.equal(await alert.isVisible(), true);
+    await fault(null);
+    await retry.click();
+    assert.equal(await persisted(), null);
+    assert.equal(await alert.isVisible(), false);
+
+    await page.reload();
+    assert.equal(await page.locator("#queueDraft").isVisible(), false);
+    assert.deepEqual(mutations, [], "draft storage retries must not submit source changes from this page");
+    console.log("Intake draft storage failure and explicit retry passed.");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyDraftSourceRevision(origin) {
+  const original = { ...makeItem(88), fixtureIndexPending: true };
+  const alias = { ...original, path: original.path.toLowerCase() };
+  const manualCode = "FIX-089";
+  const storageKey = "fanhao.intake.wash-queue.v1";
+  const previousJobs = runningJobs;
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  items.set(alias.path, original);
+  items.set(original.path, original);
+  try {
+    await page.goto(`${origin}${route}`);
+    const pathInput = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    const codeInput = page.locator("#code");
+    await pathInput.fill(alias.path);
+    await pathInput.press("Enter");
+    await codeInput.waitFor();
+    await codeInput.fill(manualCode);
+    await page.getByRole("button", { name: "重新匹配", exact: true }).click();
+    await page.locator("#queue .queue-pick strong").getByText(manualCode, { exact: true }).waitFor();
+    const initialDraft = await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), storageKey);
+
+    async function reloadAndRestore(expected) {
+      await page.reload();
+      await page.locator("#restoreQueueDraft").click();
+      await page.locator("#notice").getByText("已恢复 1 项。", { exact: true }).waitFor();
+      await codeInput.waitFor();
+      assert.equal(await codeInput.inputValue(), expected);
+      assert.equal(await page.locator("#queueCount").textContent(), "1");
+    }
+
+    await reloadAndRestore(manualCode);
+    await reloadAndRestore(manualCode);
+    await page.reload();
+    await page.route("**/intake/scan", (scan) => scan.fulfill({ json: { items: [{ path: alias.path,
+      name: original.name, error: "测试视频此刻无法读取。" }], unmatched: [] } }), { times: 1 });
+    await pathInput.fill(alias.path);
+    await pathInput.press("Enter");
+    await page.locator("#queue .queue-pick").getByText("测试视频此刻无法读取。", { exact: true }).waitFor();
+    const savedAfterFailedScan = await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), storageKey);
+    assert.deepEqual(savedAfterFailedScan, initialDraft, "an unreadable scan result cannot replace a previously confirmed draft");
+    await page.locator("#restoreQueueDraft").click();
+    await page.locator("#notice").getByText("已恢复 1 项。", { exact: true }).waitFor();
+    await codeInput.waitFor();
+    assert.equal(await codeInput.inputValue(), manualCode);
+    assert.equal(await page.locator("#queueCount").textContent(), "1");
+
+    const changed = { ...original, signature: [1, original.size, original.size, 1795766465000] };
+    items.set(original.path, changed);
+    items.set(alias.path, changed);
+    await reloadAndRestore(original.code);
+    assert.deepEqual(initialDraft.entries[0].signature, scanSignature(original));
+
+    const legacyDraft = { ...initialDraft, entries: [{ ...initialDraft.entries[0], signature: undefined }] };
+    await page.evaluate(([key, draft]) => sessionStorage.setItem(key, JSON.stringify(draft)), [storageKey, legacyDraft]);
+    await reloadAndRestore(original.code);
+
+    await page.evaluate(([key, draft]) => sessionStorage.setItem(key, JSON.stringify(draft)), [storageKey, initialDraft]);
+    items.set(original.path, original);
+    await page.route("**/intake/scan", async (heldScan) => {
+      const response = await heldScan.fetch();
+      items.set(original.path, changed);
+      await heldScan.fulfill({ response });
+    }, { times: 1 });
+    const compare = page.waitForRequest((request) => request.url().endsWith("/intake/compare") && request.postDataJSON().phase === "index");
+    await reloadAndRestore(original.code);
+    assert.deepEqual((await compare).postDataJSON().draftCodeSignature, scanSignature(original));
+
+    await page.evaluate(([key, draft]) => sessionStorage.setItem(key, JSON.stringify(draft)), [storageKey, initialDraft]);
+    items.set(original.path, original);
+    let replaceOnSource = true;
+    await page.route("**/intake/compare", async (intercepted) => {
+      if (replaceOnSource && intercepted.request().postDataJSON().phase === "source") {
+        replaceOnSource = false;
+        items.set(original.path, changed);
+      }
+      await intercepted.continue();
+    });
+    await page.reload();
+    await page.locator("#restoreQueueDraft").click();
+    await page.waitForFunction(() => !document.getElementById("actionHint").textContent.includes("正在读取源视频参数")
+      && !document.getElementById("compareBody").hidden);
+    assert.ok(await page.locator("#addNew").isDisabled(), "a source replaced between the two comparison phases must not be actionable with the old code");
+    await page.locator("#notice").getByText("源视频已改变，请从待核对列表重新选择此视频。", { exact: true }).waitFor();
+    await page.locator("#queue .queue-pick").click();
+    await page.waitForFunction((expected) => document.getElementById("code").value === expected
+      && !document.getElementById("addNew").disabled, original.code);
+
+    const save = (draft = initialDraft) => page.evaluate(([key, value]) => sessionStorage.setItem(key, JSON.stringify(value)), [storageKey, draft]);
+    const scanDirectly = async (scanPath, file, draft, expected) => {
+      await save(draft);
+      items.set(scanPath, { ...file, path: scanPath });
+      await page.reload();
+      await page.locator("#restoreQueueDraft").waitFor();
+      const beforeScan = reads.length;
+      const checked = page.waitForRequest((request) => request.url().endsWith("/intake/compare") && request.postDataJSON().phase === "index");
+      await pathInput.fill(scanPath);
+      await pathInput.press("Enter");
+      const body = (await checked).postDataJSON();
+      await codeInput.waitFor();
+      assert.equal(await codeInput.inputValue(), expected, "direct scanning must preserve the draft code only for the same file signature");
+      assert.equal(body.path, scanPath);
+      assert.equal(await page.locator("#queueCount").textContent(), "1");
+      assert.deepEqual(body.draftCodeSignature, expected === manualCode ? scanSignature(original) : undefined);
+      assert.ok(!reads.slice(beforeScan).some(({ action, body }) => action === "subtitle-download-direct" && body.code === manualCode),
+        "the restored draft code cannot authorize automatic subtitle writing");
+    };
+    await scanDirectly(original.path, original, initialDraft, manualCode);
+    await scanDirectly(alias.path, alias, initialDraft, manualCode);
+    await scanDirectly(alias.path, changed, initialDraft, original.code);
+    await scanDirectly(alias.path, alias, legacyDraft, original.code);
+
+    const occupied = { id: "fixture-active-draft-revision", action: "new", code: original.code,
+      state: "queued", active: true, position: 1, source: original.path };
+    await save();
+    runningJobs = [occupied];
+    await page.reload();
+    await page.locator("#tasks").getByText(`${original.code} · 新番号入库`, { exact: true }).waitFor();
+    await pathInput.fill(alias.path);
+    await pathInput.press("Enter");
+    await page.locator("#notice").getByText(`${original.code} 已在执行队列。`, { exact: true }).waitFor();
+    assert.equal(await page.locator("#queueCount").textContent(), "0");
+    assert.deepEqual(await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), storageKey), initialDraft);
+    runningJobs = previousJobs;
+
+    await page.route("**/intake/subtitle-source", (request) => request.fulfill({ json: { code: original.code,
+      source: { path: alias.path, name: alias.name, subtitles: [] } } }));
+    await page.goto(`${origin}${route}?mode=subtitle`);
+    items.set(alias.path, { ...alias, signature: scanSignature(original) });
+    await page.locator("#libraryLocalFiles > summary").click();
+    const subtitleSource = page.waitForRequest((request) => request.url().endsWith("/intake/subtitle-source"));
+    await pathInput.fill(alias.path);
+    await pathInput.press("Enter");
+    assert.equal((await subtitleSource).postDataJSON().code, original.code, "subtitle mode keeps its own scan code");
+    await page.locator("#subtitleVideoName").getByText(alias.name, { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), storageKey), initialDraft);
+    console.log("Intake draft retains a manual code only for the file revision confirmed by the user.");
+  } finally {
+    runningJobs = previousJobs;
+    items.delete(alias.path);
+    items.delete(original.path);
+    await page.close();
+  }
+}
+
+async function verifyBoundDraftDirectScan(origin) {
+  const original = makeItem(95);
+  const alias = { ...original, path: original.path.toLowerCase() };
+  const job = { id: "86205782-aa8c-4d25-9b18-c28c2dbef525", action: "new", source: original.path, code: "FIX-096" };
+  const storageKey = "fanhao.intake.wash-queue.v1";
+  const draft = { selected: original.path, entries: [{ path: original.path, code: job.code, size: original.size,
+    signature: scanSignature(original), packageFolder: "", jobId: job.id }] };
+  const page = await browser.newPage();
+  const delayedReceipt = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  page.setDefaultTimeout(5000);
+  items.set(original.path, original);
+  items.set(alias.path, alias);
+  try {
+    let listed = [], exactStatus = 503, exactBody = { error: "测试原任务暂不可读。" }, receiptReads = 0, holdNextReceipt = false;
+    await page.addInitScript(([key, value]) => sessionStorage.setItem(key, JSON.stringify(value)), [storageKey, draft]);
+    await page.route("**/intake/jobs", (route) => route.fulfill({ json: { jobs: listed } }));
+    await page.route(`**/intake/jobs/${job.id}`, async (route) => {
+      receiptReads++;
+      const receipt = { status: exactStatus, json: exactBody };
+      if (holdNextReceipt) {
+        holdNextReceipt = false;
+        delayedReceipt.arrived.resolve();
+        await delayedReceipt.release.promise;
+      }
+      return route.fulfill(receipt);
+    });
+    await page.goto(`${origin}${route}`);
+    const input = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    const saved = () => page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), storageKey);
+    const rows = () => page.locator("#queueCount").textContent();
+    const scan = async (notice) => {
+      const scanned = page.waitForResponse((response) => response.url().endsWith("/intake/scan"));
+      await input.fill(alias.path);
+      await input.press("Enter");
+      await (await scanned).finished();
+      await page.locator("#notice").getByText(notice).waitFor();
+    };
+    await scan(/^识别 1 项/);
+    assert.deepEqual({ count: await rows(), saved: await saved() }, { count: "0", saved: draft },
+      "an omitted job with an unavailable exact receipt must keep its bound draft and source out of review");
+    assert.equal(receiptReads, 1);
+    await page.locator("#notice").getByText(/仍需核对原任务.*恢复待核对清单/).waitFor();
+
+    exactStatus = 404;
+    exactBody = { error: "迁移记录不存在" };
+    await scan("识别 1 项。");
+    await page.locator("#code").waitFor();
+    assert.equal(await page.locator("#code").inputValue(), job.code, "an exact missing task releases the draft and its confirmed code");
+    assert.equal(await rows(), "1");
+    assert.deepEqual((await saved()).entries.map(({ jobId, code, signature }) => [jobId, code, signature]), [["", job.code, scanSignature(original)]]);
+    assert.equal(receiptReads, 2);
+
+    for (const state of ["blocked", "completed", "prepared"]) {
+      exactStatus = 200;
+      exactBody = { ...job, state, active: false, target: "X:\\FixtureLibrary\\FIX-096.mp4" };
+      await page.reload();
+      const notice = state === "blocked" ? /仍需核对原任务/ : state === "completed" ? /原任务已完成/ : "识别 1 项。";
+      await scan(notice);
+      if (state === "prepared") {
+        await page.locator("#code").waitFor();
+        assert.equal(await page.locator("#code").inputValue(), job.code);
+        assert.equal((await saved()).entries[0].jobId, "");
+      } else {
+        assert.equal(await rows(), "0", "an owning task does not put its source back in review");
+        assert.deepEqual(await saved(), state === "completed" ? null : draft);
+      }
+    }
+    assert.equal(receiptReads, 5);
+
+    listed = [{ ...job, state: "queued", active: true, position: 1 }];
+    await page.reload();
+    await page.locator("#tasks").getByText(`${job.code} · 新番号入库`, { exact: true }).waitFor();
+    await scan(`${original.code} 已在执行队列。`);
+    assert.equal(await rows(), "0");
+    assert.deepEqual(await saved(), draft);
+    assert.equal(receiptReads, 5, "already listed active tasks avoid an extra exact read");
+
+    listed = [];
+    const bulkPath = "X:\\Fixture\\BoundDownloads";
+    const bulk = Array.from({ length: 6 }, (_, index) => ({ ...makeItem(400 + index, bulkPath),
+      jobId: `86205782-aa8c-4d25-9b18-c28c2dbef72${index}` }));
+    const bulkIds = new Set(bulk.map(({ jobId }) => jobId));
+    let inFlight = 0, peak = 0, bulkReads = 0;
+    await page.route("**/intake/jobs/*", async (route) => {
+      if (!bulkIds.has(new URL(route.request().url()).pathname.split("/").at(-1))) return route.fallback();
+      inFlight++;
+      bulkReads++;
+      peak = Math.max(peak, inFlight);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        await route.fulfill({ status: 503, json: { error: "测试原任务暂不可读。" } });
+      } finally { inFlight--; }
+    });
+    await page.route("**/intake/scan", (route) => route.request().postDataJSON().path === bulkPath
+      ? route.fulfill({ json: { items: bulk, unmatched: [] } }) : route.continue());
+    await page.evaluate(([key, entries]) => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      sessionStorage.setItem(key, JSON.stringify({ entries, selected: "" }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    }, [storageKey, bulk]);
+    await page.locator("#bench[data-view=drop]").waitFor();
+    await input.fill(bulkPath);
+    await input.press("Enter");
+    await page.locator("#notice").getByText(/^识别 6 项.*6 项仍需核对原任务/).waitFor();
+    assert.equal(bulkReads, bulk.length);
+    assert.equal(peak, 3, "direct scan receipt reads use the same three-way limit as draft restore");
+
+    listed = [];
+    exactStatus = 503;
+    exactBody = { error: "测试原任务暂不可读。" };
+    const ambiguous = "X:\\Fixture\\AmbiguousDraftCandidate";
+    await page.route("**/intake/scan", (route) => route.request().postDataJSON().path === ambiguous
+      ? route.fulfill({ json: { items: [], unmatched: [{ name: alias.name, candidates: [alias.path] }] } })
+      : route.continue());
+    await page.reload();
+    await input.fill(ambiguous);
+    await input.press("Enter");
+    const candidate = page.locator("#unmatched").getByRole("button", { name: alias.path, exact: true });
+    await candidate.click();
+    await page.locator("#notice").getByText(/仍需核对原任务/).waitFor();
+    assert.equal(await candidate.isVisible(), true, "temporarily unavailable exact receipts must keep the candidate available for retry");
+    assert.equal(await candidate.isEnabled(), true);
+    exactStatus = 200;
+    exactBody = { ...job, state: "completed", active: false };
+    await candidate.click();
+    await page.locator("#notice").getByText(/原任务已完成/).waitFor();
+    await candidate.waitFor({ state: "detached" });
+    assert.equal(await saved(), null);
+
+    await page.reload();
+    exactStatus = 404;
+    exactBody = { error: "迁移记录不存在" };
+    holdNextReceipt = true;
+    await input.fill(original.path);
+    await input.press("Enter");
+    await waitForJobsRead(delayedReceipt, "the original scan's exact receipt");
+    exactStatus = 200;
+    exactBody = { ...job, state: "completed", active: false };
+    await scan(/原任务已完成/);
+    const obsolete = page.waitForResponse((response) => response.url().endsWith(`/intake/jobs/${job.id}`) && response.status() === 404);
+    delayedReceipt.release.resolve();
+    await (await obsolete).finished();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await rows(), "0", "an earlier path alias scan cannot apply a delayed release after a newer completed receipt");
+    assert.equal(await saved(), null);
+    assert.match(await page.locator("#notice").textContent(), /原任务已完成/);
+    console.log("Direct intake scans honor bound draft receipts before placing the source back in review.");
+  } finally {
+    delayedReceipt.release.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+    items.delete(original.path);
+    items.delete(alias.path);
+    await page.close();
+  }
+}
+
+async function verifyLiveStandaloneRevision(origin) {
+  const selected = { ...makeItem(90), fixtureIndexPending: true };
+  const other = { ...makeItem(91), fixtureIndexPending: true };
+  const folder = "X:\\Fixture\\LiveRecheck";
+  const selectedManualCode = "FIX-092", otherManualCode = "FIX-093";
+  const withRevision = (item, revision, fixtureDuration) => ({ ...item, fixtureDuration,
+    signature: [1, item.size, item.size, 1795766460000 + revision] });
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  for (const item of [selected, other]) items.set(item.path, item);
+  try {
+    await page.route("**/intake/scan", (route) => route.request().postDataJSON().path === folder
+      ? route.fulfill({ json: { items: [selected, other].map(({ path }) => {
+        const item = items.get(path);
+        return { ...item, signature: scanSignature(item) };
+      }), unmatched: [] } }) : route.continue());
+    await page.goto(`${origin}${route}`);
+    const field = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    const code = page.locator("#code");
+    const row = (item) => page.locator("#queue .queue-pick").filter({ hasText: item.name });
+    async function scan(path) {
+      await field.fill(path);
+      await field.press("Enter");
+    }
+    async function rematch(item, value) {
+      await row(item).click();
+      await code.fill(value);
+      await page.getByRole("button", { name: "重新匹配", exact: true }).click();
+      await row(item).getByText(value, { exact: true }).waitFor();
+      await page.waitForFunction(() => !document.getElementById("addNew").disabled);
+    }
+
+    for (const item of [selected, other]) {
+      await scan(item.path);
+      await row(item).waitFor();
+    }
+    await rematch(other, otherManualCode);
+    await rematch(selected, selectedManualCode);
+    await page.locator("#tagU").check();
+
+    const scanFolder = async () => {
+      const response = page.waitForResponse((response) => response.url().endsWith("/intake/scan")
+        && response.request().postDataJSON().path === folder);
+      await scan(folder);
+      await (await response).finished();
+      await page.locator("#notice").getByText("识别 2 项。", { exact: true }).waitFor();
+    };
+    await scanFolder();
+    assert.equal(await code.inputValue(), selectedManualCode);
+    assert.equal(await row(other).locator("strong").textContent(), otherManualCode);
+    assert.ok(await page.locator("#tagU").isChecked());
+
+    items.set(selected.path, withRevision(selected, 5000, 120));
+    items.set(other.path, withRevision(other, 6000, 150));
+    await scanFolder();
+    assert.equal(await row(other).locator("strong").textContent(), other.code, "a folder rescan must retire the old code of a replaced nonselected video");
+    await page.locator("#compareTable").getByText("2 分 0 秒", { exact: true }).waitFor();
+    assert.equal(await code.inputValue(), selected.code, "a folder rescan must refresh the selected video with its currently identified code");
+    assert.equal(await page.locator("#queueCount").textContent(), "2");
+    assert.equal(await page.locator("#tagU").isChecked(), false, "tags from the obsolete work must not carry onto the replacement");
+
+    await rematch(selected, selectedManualCode);
+    const jobId = "a89585e6-ae54-47c4-8843-35c765f64445";
+    const draft = { path: selected.path, code: selectedManualCode, size: selected.size, signature: scanSignature(items.get(selected.path)),
+      jobId, requeueAfterCancellation: true };
+    await page.route(`**/jobs/${jobId}?cancelReceipt=1`, (route) => route.fulfill({ json: { id: jobId, cancelled: true } }));
+    await page.evaluate((entry) => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      sessionStorage.setItem("fanhao.intake.wash-queue.v1", JSON.stringify({ entries: [entry], selected: entry.path }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    }, draft);
+    items.set(selected.path, withRevision(selected, 10000, 180));
+    await page.locator("#restoreQueueDraft").click();
+    await page.locator("#queueDraft").waitFor({ state: "hidden" });
+    assert.equal(await row(selected).locator("strong").textContent(), selected.code, "a completed cancellation restore must recheck an already queued source version");
+    await page.locator("#compareTable").getByText("3 分 0 秒", { exact: true }).waitFor();
+    assert.equal(await code.inputValue(), selected.code);
+    assert.equal(await page.locator("#queueCount").textContent(), "2");
+    console.log("Intake live rescans and cancellation restores refresh replaced same-size sources, including unselected rows.");
+  } finally {
+    items.delete(selected.path);
+    items.delete(other.path);
+    await page.close();
+  }
+}
+
+async function verifyCancelledSourceRevision(origin) {
+  const original = { ...makeItem(161), fixtureIndexPending: true };
+  const other = { ...makeItem(164), fixtureIndexPending: true };
+  const manualCode = "FIX-162";
+  const previousFixture = jobFixture;
+  for (const state of ["changed", "unchanged", "changed-exact-receipt", "deferred-unchanged", "deferred-legacy-receipt"]) {
+    const changed = state.startsWith("changed"), deferred = state.startsWith("deferred"), legacy = state.endsWith("legacy-receipt");
+    const current = changed ? { ...original, signature: [1, original.size, original.size, 1795766466000] } : original;
+    const blocked = { id: "5e842ee2-1988-4606-9fa0-61d5212022b2", action: "new", state: "blocked", active: false,
+      source: original.path, code: manualCode, sourceSignature: legacy ? undefined : scanSignature(original), items: [] };
+    jobFixture = blocked;
+    runningJobs = [blocked];
+    if (state === "changed-exact-receipt") lostCancel = "deleted";
+    items.set(current.path, current);
+    items.set(other.path, other);
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    try {
+      await page.goto(`${origin}${route}`);
+      const selectedCode = () => page.locator("#code").inputValue();
+      const actionable = (expected) => page.waitForFunction((value) => !document.getElementById("compareBody").hidden
+        && !document.getElementById("addNew").disabled && (!value || document.getElementById("code").value === value), expected);
+      const row = (item) => page.locator("#queue .queue-pick").filter({ hasText: item.name });
+      if (deferred) {
+        const field = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+        await field.fill(other.path);
+        await field.press("Enter");
+        await actionable(other.code);
+        assert.equal(await selectedCode(), other.code);
+      }
+      const before = reads.length;
+      const expected = !changed && !legacy ? manualCode : current.code;
+      await page.locator("#tasks").getByRole("button", { name: "放弃并重新核对", exact: true }).click();
+      if (deferred) {
+        await row(current).getByText("待确认番号", { exact: true }).waitFor();
+        assert.equal(await selectedCode(), other.code, "requeueing must leave the other source selected");
+        const draft = await page.evaluate((path) => JSON.parse(sessionStorage.getItem("fanhao.intake.wash-queue.v1"))
+          .entries.find((entry) => entry.path === path), current.path);
+        assert.equal(draft.code, legacy ? "" : manualCode);
+        assert.deepEqual(draft.signature, blocked.sourceSignature);
+        await page.reload();
+        await page.locator("#restoreQueueDraft").click();
+        await row(current).getByText(expected, { exact: true }).waitFor();
+        await actionable(other.code);
+        assert.equal(await selectedCode(), other.code);
+        await row(current).click();
+      }
+      await actionable(deferred ? expected : undefined);
+      assert.equal(await selectedCode(), expected, `cancellation review must use the right code for ${state}`);
+      assert.equal(await row(current).locator("strong").textContent(), expected);
+      const index = reads.slice(before).find(({ action, body }) => action === "compare" && body.phase === "index" && body.path === current.path);
+      assert.deepEqual(index.body.draftCodeSignature, blocked.sourceSignature);
+      assert.deepEqual(reads.slice(before).filter(({ action }) => action === "prepare" || action === "run"), []);
+    } finally {
+      items.delete(current.path);
+      items.delete(other.path);
+      runningJobs = [];
+      lostCancel = "";
+      cancelReceipt = undefined;
+      jobFixture = previousFixture;
+      await page.close();
+    }
+  }
+  console.log("Intake confirmed cancellation carries a manual code forward only for the same source revision.");
+}
+
+async function verifyCancelledDraftSourceCode(origin) {
+  const original = { ...makeItem(167), fixtureIndexPending: true };
+  const reviewedCode = "FIX-168";
+  const previousFixture = jobFixture, previousJobs = runningJobs;
+  for (const mode of ["same", "different-version", "different-path", "legacy"]) {
+    const current = mode === "different-version" ? { ...original, signature: [1, original.size, original.size, 1795766473000] } : original;
+    const job = { id: "b79585e6-ae54-47c4-8843-35c765f65856", action: "new", state: "blocked", active: false,
+      source: original.path, code: reviewedCode, sourceSignature: mode === "legacy" ? undefined : scanSignature(original), items: [] };
+    jobFixture = job;
+    runningJobs = [job];
+    items.set(current.path, current);
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const gate = { arrived: Promise.withResolvers(), release: Promise.withResolvers(), applied: Promise.withResolvers() };
+    try {
+      await page.goto(`${origin}${route}`);
+      holdCancellation = gate;
+      lostCancel = "deleted";
+      await page.locator("#tasks").getByRole("button", { name: "放弃并重新核对", exact: true }).click();
+      await waitForJobsRead(gate, "cancellation before reload");
+      await page.reload();
+      const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem("fanhao.intake.wash-queue.v1")).entries[0]);
+      assert.equal(saved.code, reviewedCode);
+      assert.equal(saved.signature, undefined, "there is no reviewed queue row to provide an identity before the receipt");
+      assert.equal(saved.requeueAfterCancellation, true);
+
+      gate.release.resolve();
+      await gate.applied.promise;
+      if (mode === "different-path") cancelReceipt = { ...cancelReceipt, source: active.path };
+      if (mode === "legacy") cancelReceipt = { ...cancelReceipt, sourceSignature: scanSignature(original) };
+      const exact = page.waitForResponse((response) => response.url().endsWith(`/jobs/${job.id}?cancelReceipt=1`));
+      await page.locator("#restoreQueueDraft").click();
+      assert.equal((await (await exact).json()).cancelled, true);
+      await page.locator("#queueDraft").waitFor({ state: "hidden" });
+      const expected = mode === "same" ? reviewedCode : original.code;
+      assert.equal(await page.locator("#queue .queue-pick strong").textContent(), expected,
+        `a cancellation draft must use the proved code for ${mode}`);
+      await page.waitForFunction((code) => !document.getElementById("compareBody").hidden
+        && document.getElementById("code").value === code, expected);
+      assert.equal(await page.locator("#queueCount").textContent(), "1");
+    } finally {
+      gate.release.resolve();
+      holdCancellation = null;
+      lostCancel = "";
+      cancelReceipt = undefined;
+      items.delete(current.path);
+      jobFixture = previousFixture;
+      runningJobs = previousJobs;
+      await page.close();
+    }
+  }
+  console.log("Intake cancellation drafts use the exact receipt to restore a same-version manual code.");
+}
+
+async function verifyTerminalBeforeSubmitResponse(origin) {
+  const accepted = { id: "a89585e6-ae54-47c4-8843-35c765f64856", action: "new", state: "queued", active: true, position: 1,
+    source: file.path, code: file.code, target: "X:\\FixtureLibrary\\FIX-001.mp4", items: [],
+    createdAt: "2026-11-26T08:00:00.000Z", updatedAt: "2026-11-26T08:00:01.000Z" };
+  const terminal = { ...accepted, state: "completed", active: false, position: 0, updatedAt: "2026-11-26T08:00:02.000Z" };
+  const previousFixture = jobFixture, previousJobs = runningJobs;
+  jobFixture = accepted;
+  runningJobs = [];
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const held = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  try {
+    let submissions = 0;
+    await page.route(`**/intake/jobs/${accepted.id}/run`, async (intercepted) => {
+      submissions++;
+      held.arrived.resolve();
+      await held.release.promise;
+      await intercepted.fulfill({ status: 202, json: accepted });
+    });
+    await page.goto(`${origin}${route}`);
+    const field = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    const pending = (item) => page.locator("#queue .queue-pick").filter({ hasText: item.name });
+    for (const item of [file, active]) {
+      await field.fill(item.path);
+      await field.press("Enter");
+      await pending(item).waitFor();
+    }
+    await page.locator("#addNew").click();
+    await page.getByRole("button", { name: "确认提交", exact: true }).click();
+    await waitForJobsRead(held, "the held submission response");
+    await page.locator("#actionHint").getByText("正在确认任务提交状态。", { exact: true }).waitFor();
+    await pending(active).click();
+    await page.waitForFunction((code) => document.getElementById("code").value === code, active.code);
+
+    const listed = page.waitForResponse((response) => response.url().endsWith("/intake/jobs"));
+    runningJobs = [terminal];
+    await page.evaluate(() => { window.dispatchEvent(new Event("blur")); window.dispatchEvent(new Event("focus")); });
+    assert.deepEqual((await (await listed).json()).jobs, [terminal]);
+    const render = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await render();
+    assert.equal(await page.locator("#doneCount").textContent(), "本次完成 1",
+      "a definitive list receipt settles the submission while its original POST response is still pending");
+    assert.equal(await pending(file).count(), 0);
+    assert.equal(await page.locator("#code").inputValue(), active.code);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("fanhao.intake.detached-submissions.v1")), null);
+
+    const delivered = page.waitForResponse((response) => response.url().endsWith(`/intake/jobs/${accepted.id}/run`));
+    held.release.resolve();
+    assert.equal((await (await delivered).json()).state, "queued");
+    await render();
+    assert.equal(await page.locator("#doneCount").textContent(), "本次完成 1", "the delayed queued reply cannot regress or duplicate completion");
+    assert.equal(await page.locator("#tasksPanel").isVisible(), false);
+    assert.equal(await page.locator("#queueCount").textContent(), "1");
+    assert.equal(submissions, 1);
+    console.log("Intake terminal jobs list receipts settle in-flight submissions without accepting a delayed active reply.");
+  } finally {
+    held.release.resolve();
+    jobFixture = previousFixture;
+    runningJobs = previousJobs;
+    await page.close();
+  }
+}
+
+async function verifyReplacementRefreshesTarget(origin) {
+  const selectedSource = makeItem(165);
+  const libraryFile = (id, name, partIds) => ({ id, name, partIds, path: `X:\\FixtureLibrary\\${name}`,
+    size: 200 + id, available: true, signature: [1, id, 200 + id, 1795766460000],
+    probe: { width: 1920, height: 1080, duration: 90 } });
+  const first = libraryFile(1651, "FIX-165-CD1.mp4", [1651, 1652]);
+  const second = libraryFile(1652, "FIX-165-CD2.mp4", [1651, 1652]);
+  const replacement = libraryFile(1653, "FIX-165-LTX.mp4");
+  const working = { id: "fixture-replace-other-source", action: "replace", code: selectedSource.code,
+    state: "working", active: true, source: selectedSource.path.replace(".mp4", " (1).mp4"),
+    old: first.path, oldPaths: [first.path, second.path.toLowerCase()], target: replacement.path, items: [],
+    createdAt: "2026-11-26T08:00:00.000Z", updatedAt: "2026-11-26T08:00:01.000Z" };
+  const completed = { ...working, state: "completed", active: false, updatedAt: "2026-11-26T08:00:02.000Z" };
+  items.set(selectedSource.path, selectedSource);
+  try {
+    for (const knownActive of [true, false]) {
+      let job = knownActive ? working : null;
+      const gate = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+      const page = await browser.newPage();
+      page.setDefaultTimeout(5000);
+      try {
+        await page.route("**/intake/jobs", (route) => route.fulfill({ json: { jobs: job ? [job] : [] } }));
+        await page.route("**/intake/compare", async (route) => {
+          const original = await route.fetch();
+          const data = await original.json();
+          if (route.request().postDataJSON().phase !== "source") {
+            data.files = job === completed ? [replacement] : [first, second];
+            if (job === completed) {
+              gate.arrived.resolve();
+              await gate.release.promise;
+            }
+          }
+          await route.fulfill({ response: original, json: data });
+        });
+        const initial = page.waitForResponse((response) => response.url().endsWith("/intake/jobs"));
+        await page.goto(origin + route);
+        await initial;
+        const field = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+        await field.fill(selectedSource.path);
+        await field.press("Enter");
+        const replace = page.locator("#replace");
+        await page.locator("#replace:enabled").waitFor();
+        await page.locator("#versions label").filter({ hasText: second.name }).getByRole("radio").check();
+        const target = page.locator("#compareTable");
+        await target.getByText(second.path, { exact: true }).waitFor();
+
+        const listed = page.waitForResponse((response) => response.url().endsWith("/intake/jobs"));
+        job = completed;
+        await page.evaluate(() => { window.dispatchEvent(new Event("blur")); window.dispatchEvent(new Event("focus")); });
+        assert.deepEqual((await (await listed).json()).jobs, [completed]);
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await replace.isDisabled(), true,
+          "a completed replacement from another source must disable stale multipart target actions before refreshing");
+        await waitForJobsRead(gate, "the updated replacement comparison");
+        gate.release.resolve();
+        await target.getByText(replacement.path, { exact: true }).waitFor();
+        await page.locator("#replace:enabled").waitFor();
+        assert.equal(await target.getByText(second.path, { exact: true }).count(), 0);
+        assert.equal(await target.getByText(selectedSource.path, { exact: true }).count(), 1);
+        assert.equal(await page.locator("#code").inputValue(), selectedSource.code);
+        assert.equal(await page.locator("#queueCount").textContent(), "1");
+      } finally {
+        gate.release.resolve();
+        await page.close();
+      }
+    }
+  } finally { items.delete(selectedSource.path); }
+  console.log("Intake completed replacement receipts refresh stale multipart targets for another selected source.");
+}
+
+async function verifyRetryLibraryDetails(origin) {
+  const source = makeItem(166), other = makeItem(169);
+  const target = { id: 1661, name: "FIX-166-Library.mp4", path: "X:\\FixtureLibrary\\FIX-166-Library.mp4",
+    size: 300, signature: [1, 1661, 300, 1795766460000], available: true,
+    probe: { width: 1920, height: 1080, duration: 90 } };
+  const failure = "测试馆藏文件暂时不可读。";
+  const held = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  const compares = [];
+  let failLibrary = false, holdLibrary = false;
+  for (const item of [source, other]) items.set(item.path, item);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  try {
+    await page.addInitScript(() => {
+      const original = window.fetch;
+      window.fetch = (url, options) => original(url, String(url).endsWith("/intake/compare")
+        && JSON.parse(options?.body || "{}").phase === "library" ? { ...options, signal: undefined } : options);
+    });
+    await page.route("**/intake/compare", async (route) => {
+      const { phase, path } = route.request().postDataJSON();
+      compares.push({ phase, path });
+      if (path === source.path && phase === "library" && failLibrary) {
+        failLibrary = false;
+        await route.fulfill({ status: 503, json: { error: failure } });
+        return;
+      }
+      const original = await route.fetch();
+      const data = await original.json();
+      if (path === source.path && phase !== "source") {
+        data.files = [phase === "index" ? { ...target, available: undefined, probePending: true } : target];
+        if (phase === "library" && holdLibrary) {
+          held.arrived.resolve();
+          await held.release.promise;
+        }
+      }
+      await route.fulfill({ response: original, json: data });
+    });
+    await page.goto(origin + route);
+    const field = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    const row = (item) => page.locator("#queue .queue-pick").filter({ hasText: item.name });
+    for (const item of [source, other]) {
+      await field.fill(item.path);
+      await field.press("Enter");
+      await row(item).waitFor();
+    }
+    const notice = page.locator("#notice");
+    await page.locator("#replace:enabled").waitFor();
+    failLibrary = true;
+    await row(source).click();
+    await notice.getByText(failure, { exact: true }).waitFor();
+    assert.equal(await page.locator("#replace").isDisabled(), true);
+    const tags = [page.locator("#tagU"), page.locator("#tagC")];
+    for (const tag of tags) await tag.check();
+    const before = compares.length;
+    const retry = page.getByRole("button", { name: "重试馆藏对照", exact: true });
+    const rematch = page.getByRole("button", { name: "重新匹配", exact: true });
+    await (await retry.isVisible() ? retry : rematch).click();
+    await page.locator("#replace:enabled").waitFor();
+    assert.deepEqual(await Promise.all(tags.map((tag) => tag.isChecked())), [true, true],
+      "recovering a temporary library error must retain manual intake marks on the unchanged source");
+    assert.deepEqual(compares.slice(before), [{ phase: "library", path: source.path }],
+      "retrying the failed library phase does not reselect or reprobe the source");
+    assert.equal(await notice.isVisible(), false);
+    assert.equal(await page.locator("#code").inputValue(), source.code);
+
+    failLibrary = true;
+    await row(source).click();
+    await notice.getByText(failure, { exact: true }).waitFor();
+    holdLibrary = true;
+    await retry.click();
+    await waitForJobsRead(held, "the held library retry");
+    await row(other).click();
+    await page.locator("#compareTable").getByText(other.path, { exact: true }).waitFor();
+    const delivered = page.waitForResponse((response) => response.url().endsWith("/intake/compare")
+      && response.request().postDataJSON().phase === "library");
+    held.release.resolve();
+    await (await delivered).finished();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator("#code").inputValue(), other.code);
+    assert.equal(await page.locator("#compareTable").getByText(target.path, { exact: true }).count(), 0,
+      "a late retry must not restore the previous source's library target");
+  } finally {
+    held.release.resolve();
+    for (const item of [source, other]) items.delete(item.path);
+    await page.close();
+  }
+  console.log("Intake retries a failed library detail read without clearing the reviewed marks or retaking source selection.");
+}
+
+async function verifyLibraryRetryRefreshOrder(origin) {
+  for (const startsWithRetry of [true, false]) await verifyLibraryRefreshSupersedesRead(origin, startsWithRetry);
+  console.log("Intake keeps library recovery available after a mark refresh supersedes older library reads.");
+}
+
+async function verifyLibraryRefreshSupersedesRead(origin, startsWithRetry) {
+  const source = makeItem(171);
+  const target = { id: 1711, name: "FIX-171-Library.mp4", path: "X:\\FixtureLibrary\\FIX-171-Library.mp4",
+    signature: [1, 1711, 300, 1795766460000], size: 300, available: true,
+    probe: { width: 1920, height: 1080, duration: 90 } };
+  const renamed = { ...target, name: "FIX-171-Library-LTX.mp4", path: "X:\\FixtureLibrary\\FIX-171-Library-LTX.mp4" };
+  const job = { id: "fixture-library-retry-mark", action: "mark", code: source.code, source: target.path, target: renamed.path,
+    state: "completed", active: false, updatedAt: "2026-11-26T08:00:02.000Z", items: [] };
+  const oldRetry = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  const refresh = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  items.set(source.path, source);
+  try {
+    let marked = false, libraryReads = 0, fullReads = 0;
+    const responseFor = (phase) => page.waitForResponse((response) => response.url().endsWith("/intake/compare")
+      && response.request().postDataJSON().phase === phase);
+    await page.route("**/intake/jobs", (route) => route.fulfill({ json: { jobs: marked ? [job] : [] } }));
+    await page.route("**/intake/compare", async (route) => {
+      const { phase } = route.request().postDataJSON();
+      if (phase === "library" && ++libraryReads === 1 && startsWithRetry) {
+        await route.fulfill({ status: 503, json: { error: "测试初始馆藏详情不可读。" } });
+        return;
+      }
+      if (phase === undefined && ++fullReads === 1) {
+        refresh.arrived.resolve();
+        await refresh.release.promise;
+        await route.fulfill({ status: 503, json: { error: "测试重命名后刷新暂时失败。" } });
+        return;
+      }
+      const original = await route.fetch();
+      const data = await original.json();
+      if (phase === "index") data.files = [{ ...target, available: undefined, probePending: true }];
+      if (phase === undefined) {
+        data.files = [renamed];
+        if (!startsWithRetry) data.source.signature = [1, source.size + 1, source.size, 1795766460000];
+      }
+      if (phase === "library") {
+        data.files = [marked ? renamed : target];
+        if (libraryReads === (startsWithRetry ? 2 : 1)) {
+          oldRetry.arrived.resolve();
+          await oldRetry.release.promise;
+        }
+      }
+      await route.fulfill({ response: original, json: data });
+    });
+    const initial = page.waitForResponse((response) => response.url().endsWith("/intake/jobs"));
+    await page.goto(origin + route);
+    await initial;
+    const field = page.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    await field.fill(source.path);
+    await field.press("Enter");
+    const retry = page.getByRole("button", { name: "重试馆藏对照", exact: true });
+    if (startsWithRetry) await retry.click();
+    await waitForJobsRead(oldRetry, "the older library read before the mark receipt");
+    marked = true;
+    await page.evaluate(() => { window.dispatchEvent(new Event("blur")); window.dispatchEvent(new Event("focus")); });
+    await waitForJobsRead(refresh, "the newer automatic library refresh");
+    const autoReply = responseFor(undefined);
+    refresh.release.resolve();
+    assert.equal((await autoReply).status(), 503);
+    const oldReply = responseFor("library");
+    oldRetry.release.resolve();
+    await (await oldReply).finished();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator("#replace").isDisabled(), true, "the renamed result must be checked before re-enabling replacement");
+    assert.equal(await retry.isEnabled({ timeout: 1000 }).catch(() => false), true, startsWithRetry
+      ? "an older library retry cannot clear the recovery entry after a newer refresh fails"
+      : "a newer refresh that supersedes the first library read must expose recovery if it fails");
+
+    await retry.click();
+    await page.locator("#compareTable").getByText(renamed.path, { exact: true }).waitFor();
+    if (startsWithRetry) await page.locator("#replace:enabled").waitFor();
+    else {
+      await page.locator("#notice").getByText("源视频已改变，请从待核对列表重新选择此视频。", { exact: true }).waitFor();
+      assert.equal(await page.locator("#replace").isDisabled(), true, "a successful library refresh cannot authorize a changed source");
+    }
+    assert.equal(await page.locator("#code").inputValue(), source.code);
+    assert.equal(libraryReads, startsWithRetry ? 2 : 1);
+    assert.equal(fullReads, 2, "retrying a superseding full refresh keeps its source identity check");
+  } finally {
+    oldRetry.release.resolve();
+    refresh.release.resolve();
+    items.delete(source.path);
     await page.close();
   }
 }
@@ -439,6 +1993,7 @@ async function verifyIntakeQueueDraft(origin) {
   };
   runningJobs = [];
   maxJobReads = 0;
+  const queueRunStart = reads.length;
   const jobsReadCount = () => reads.filter(({ action, method }) => action === "jobs" && method === "GET").length;
   const jobsBefore = jobsReadCount();
   const initialJobs = holdNextJobs();
@@ -490,7 +2045,7 @@ async function verifyIntakeQueueDraft(origin) {
   await page.waitForTimeout(1100);
   assert.equal(await task.count(), 0, "a late read from the disposed page cannot resurrect the old active task");
   assert.equal(jobsReadCount(), readsAfterReopen, "a retired read never restarts the poll timer");
-  assert.equal(reads.filter(({ action, method }) => action === "run" && method === "POST").length, 1);
+  assert.equal(reads.slice(queueRunStart).filter(({ action, method }) => action === "run" && method === "POST").length, 1);
   assert.deepEqual(errors, []);
 
   await page.close();
@@ -1144,8 +2699,9 @@ async function verifyIntakeQueueDraft(origin) {
   await review.locator("#notice").getByText(/保留了 1 个暂存文件/).waitFor();
   await review.close();
 
-  for (const mode of ["deleted", "kept", "gone", "stalled"]) {
+  for (const mode of ["deleted", "kept", "gone", "gone-visible", "stalled"]) {
     const queued = mode === "kept" || mode === "stalled";
+    const sourceVisible = mode === "gone-visible";
     runningJobs = [{ ...jobFixture, state: queued ? "queued" : "blocked", active: queued }];
     lostCancel = mode;
     failCancelDetail = mode === "deleted";
@@ -1154,6 +2710,13 @@ async function verifyIntakeQueueDraft(origin) {
     try {
       await cancelPage.goto(`${origin}${route}`);
       const task = cancelPage.locator("#tasks .task").filter({ hasText: file.code });
+      if (sourceVisible) {
+        await task.waitFor();
+        const field = cancelPage.locator(".side").getByRole("textbox", { name: "视频或文件夹完整路径" });
+        await field.fill(file.path);
+        await field.press("Enter");
+        await cancelPage.locator("#compareTable").getByText("文件存在，迁移待处理", { exact: true }).waitFor();
+      }
       const beforeCancel = reads.length;
       const firstDetail = cancelPage.waitForResponse((response) => response.url().endsWith(`/jobs/${jobFixture.id}?cancelReceipt=1`));
       await task.getByRole("button", { name: queued ? "取消" : "放弃并重新核对", exact: true }).click();
@@ -1171,11 +2734,32 @@ async function verifyIntakeQueueDraft(origin) {
           await cancelPage.evaluate(() => { const now = Date.now.bind(Date); Date.now = () => now() + 31_000; });
         }
         await cancelPage.locator("#notice").getByText(/未查到取消回执/).waitFor();
-        assert.equal(await cancelPage.locator("#queueCount").textContent(), "0");
+        assert.equal(await cancelPage.locator("#queueCount").textContent(), sourceVisible ? "1" : "0");
       }
       assert.equal(reads.slice(beforeCancel).filter(({ action, method }) => action === "cancel" && method === "POST").length, 1);
       assert.equal(reads.slice(beforeCancel).filter(({ action, method }) => action === jobFixture.id && method === "GET").length,
         mode === "deleted" || mode === "stalled" ? 2 : 1);
+      if (mode === "gone" || sourceVisible || mode === "stalled") {
+        const restore = cancelPage.locator("#restoreQueueDraft");
+        await restore.waitFor();
+        const stored = await cancelPage.evaluate(() => JSON.parse(sessionStorage.getItem("fanhao.intake.wash-queue.v1")));
+        assert.equal(stored.entries[0].jobId, jobFixture.id);
+        assert.equal(stored.entries[0].requeueAfterCancellation, true);
+        if (sourceVisible) assert.equal(await cancelPage.locator("#discard").isDisabled(), true);
+        await restore.click();
+        await cancelPage.locator("#queueDraftStatus").getByText(/还有 1 项未恢复/).waitFor();
+        assert.ok(reads.slice(beforeCancel).every(({ action }) => action !== "scan"));
+
+        runningJobs = [];
+        cancelReceipt = { id: jobFixture.id, cancelled: true };
+        if (mode === "stalled") await cancelPage.reload();
+        await restore.click();
+        await restore.waitFor({ state: "hidden" });
+        assert.equal(await cancelPage.locator("#queueCount").textContent(), "1");
+        if (sourceVisible) assert.equal(await cancelPage.locator("#discard").isEnabled(), true);
+        assert.deepEqual(reads.slice(beforeCancel).filter(({ method, action }) => method === "POST" && action !== "compare")
+          .map(({ action }) => action), ["cancel", "scan"]);
+      }
     } finally {
       lostCancel = "";
       cancelReceipt = undefined;
@@ -1219,6 +2803,530 @@ async function verifyIntakeQueueDraft(origin) {
       lostRunReceipt = null;
       showLostReceiptInList = false;
       await receiptPage.close();
+    }
+  }
+
+  runningJobs = [];
+  const unresolvedSubmission = await browser.newPage();
+  unresolvedSubmission.setDefaultTimeout(5000);
+  let receiptReads = 0;
+  let receiptAvailable = false;
+  try {
+    await unresolvedSubmission.route(`**/jobs/${jobFixture.id}`, (route) => {
+      receiptReads++;
+      return receiptAvailable ? route.fulfill({ json: lostRunReceipt })
+        : route.fulfill({ status: 503, json: { error: "测试提交回执暂时不可读。" } });
+    });
+    const isJobsList = (response) => response.url().endsWith("/intake/jobs");
+    const initial = unresolvedSubmission.waitForResponse(isJobsList);
+    await unresolvedSubmission.goto(`${origin}${route}`);
+    await (await initial).finished();
+    const field = unresolvedSubmission.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    await field.fill(file.path);
+    await field.press("Enter");
+    const intakeButton = unresolvedSubmission.getByRole("button", { name: "作为新番号入库", exact: true });
+    await intakeButton.click();
+    lostRunReceipt = { ...jobFixture, state: "completed", active: false, position: 0 };
+    const confirmSubmit = unresolvedSubmission.getByRole("button", { name: "确认提交", exact: true });
+    await confirmSubmit.waitFor();
+    const beforeSubmit = reads.length;
+    const firstReceipt = unresolvedSubmission.waitForResponse((response) => response.url().endsWith(`/jobs/${jobFixture.id}`));
+    await confirmSubmit.click();
+    await (await firstReceipt).finished();
+    assert.equal(await intakeButton.isDisabled(), true);
+    await unresolvedSubmission.evaluate(() => { const now = Date.now.bind(Date); Date.now = () => now() + 31_000; });
+    const recheck = unresolvedSubmission.getByRole("button", { name: "重新核对接单状态", exact: true });
+    await recheck.waitFor();
+    const afterExpiry = receiptReads;
+    const refreshed = unresolvedSubmission.waitForResponse(isJobsList);
+    await unresolvedSubmission.evaluate(() => {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await (await refreshed).finished();
+    assert.equal(receiptReads, afterExpiry, "a paused receipt must not restart its automatic exact check on an unrelated list refresh");
+    const saved = await unresolvedSubmission.evaluate(() => JSON.parse(sessionStorage.getItem("fanhao.intake.wash-queue.v1")));
+    assert.equal(saved.entries.find((entry) => entry.path === file.path)?.jobId, jobFixture.id);
+    assert.equal(await intakeButton.isDisabled(), true, "an unresolved source must stay protected after automatic receipt checking expires");
+    receiptAvailable = true;
+    await recheck.click();
+    await unresolvedSubmission.getByText("本次完成 1", { exact: true }).waitFor({ state: "attached" });
+    await recheck.waitFor({ state: "hidden" });
+    assert.equal(receiptReads, afterExpiry + 1);
+    assert.equal(await unresolvedSubmission.locator("#queueCount").textContent(), "0");
+    assert.deepEqual(reads.slice(beforeSubmit).filter(({ action, method }) => method === "POST" && ["prepare", "run", "cancel"].includes(action))
+      .map(({ action }) => action), ["run"], "checking the receipt must not submit the operation again");
+  } finally {
+    lostRunReceipt = null;
+    await unresolvedSubmission.close();
+  }
+
+  for (const [removed, state] of [[true, "prepared"], [true, "completed"], [false, "prepared"], [false, "completed"]]) {
+    const resumedSubmission = await browser.newPage();
+    resumedSubmission.setDefaultTimeout(5000);
+    let receiptAvailable = false;
+    try {
+      runningJobs = [];
+      await resumedSubmission.route(`**/jobs/${jobFixture.id}`, (route) => receiptAvailable
+        ? route.fulfill({ json: lostRunReceipt })
+        : route.fulfill({ status: 503, json: { error: "测试回执暂不可读。" } }));
+      await resumedSubmission.goto(`${origin}${route}`);
+      const field = resumedSubmission.getByRole("textbox", { name: "视频或文件夹完整路径" });
+      await field.fill(file.path);
+      await field.press("Enter");
+      await resumedSubmission.getByRole("button", { name: "作为新番号入库", exact: true }).click();
+      lostRunReceipt = { ...jobFixture, state, active: false, position: 0 };
+      const confirmSubmit = resumedSubmission.getByRole("button", { name: "确认提交", exact: true });
+      await confirmSubmit.waitFor();
+      const beforeSubmit = reads.length;
+      const firstReceipt = resumedSubmission.waitForResponse((response) => response.url().endsWith(`/jobs/${jobFixture.id}`));
+      await confirmSubmit.click();
+      await (await firstReceipt).finished();
+      const row = resumedSubmission.locator("#queue .queue-pick");
+      if (removed) await resumedSubmission.locator("#queue .queue-drop").click();
+      assert.equal(await row.count(), removed ? 0 : 1);
+      await resumedSubmission.reload();
+
+      const recheck = resumedSubmission.getByRole("button", { name: "重新核对接单状态", exact: true });
+      await recheck.waitFor();
+      assert.equal(await resumedSubmission.locator("#queueDraft").isVisible(), !removed,
+        "only a source kept in the queue appears as a restorable queue draft");
+      await field.fill(file.path);
+      await field.press("Enter");
+      await resumedSubmission.locator("#notice").getByText(/已在执行队列/).waitFor();
+      assert.equal(await row.count(), 0,
+        "an unresolved receipt must protect the source even after a document reload");
+
+      if (!removed) {
+        const beforeRestore = reads.length;
+        await resumedSubmission.locator("#restoreQueueDraft").click();
+        await resumedSubmission.locator("#queueDraftStatus").getByText(/还有 1 项未恢复/).waitFor();
+        assert.ok(reads.slice(beforeRestore).every(({ method }) => method === "GET"));
+      }
+      if (removed && state === "prepared") {
+        // Simulate a newer attempt recorded by another document in the same tab.
+        const newerKey = await resumedSubmission.evaluate(async (job) => {
+          const { rememberPendingIntakeSubmission } = await import("/modules/fanhao/file-workflows/intake-queue-draft.js");
+          return rememberPendingIntakeSubmission(job);
+        }, { ...jobFixture, state: "prepared" });
+        assert.ok(newerKey);
+      }
+      receiptAvailable = true;
+      await recheck.click();
+      await recheck.waitFor({ state: "hidden" });
+      assert.equal(await row.count(), 0, "a receipt check must not restore a queue row on its own");
+      await resumedSubmission.reload();
+      if (removed && state === "prepared") {
+        await recheck.waitFor();
+        await recheck.click();
+        await recheck.waitFor({ state: "hidden" });
+        await resumedSubmission.reload();
+      }
+      assert.equal(await recheck.isVisible(), false, "a settled receipt must not return after a second reload");
+      if (!removed) {
+        await resumedSubmission.locator("#restoreQueueDraft").click();
+        if (state === "prepared") await row.waitFor();
+        else await resumedSubmission.locator("#notice").getByText(/执行记录中已有 1 项/).waitFor();
+        assert.equal(await row.count(), state === "prepared" ? 1 : 0);
+      }
+      assert.deepEqual(reads.slice(beforeSubmit).filter(({ action, method }) => method === "POST" && ["prepare", "run", "cancel"].includes(action))
+        .map(({ action }) => action), ["run"]);
+    } finally {
+      lostRunReceipt = null;
+      await resumedSubmission.close();
+    }
+  }
+
+  const pendingPost = await browser.newPage();
+  pendingPost.setDefaultTimeout(5000);
+  const heldSubmission = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  try {
+    runningJobs = [];
+    await pendingPost.goto(`${origin}${route}`);
+    const field = pendingPost.getByRole("textbox", { name: "视频或文件夹完整路径" });
+    await field.fill(file.path);
+    await field.press("Enter");
+    await pendingPost.getByRole("button", { name: "作为新番号入库", exact: true }).click();
+    lostRunReceipt = { ...jobFixture, state: "prepared", active: false, position: 0 };
+    holdSubmission = heldSubmission;
+    const confirmSubmit = pendingPost.getByRole("button", { name: "确认提交", exact: true });
+    await confirmSubmit.waitFor();
+    const beforeSubmit = reads.length;
+    await confirmSubmit.click();
+    await waitForJobsRead(heldSubmission, "held submission");
+    await pendingPost.reload();
+    const recheck = pendingPost.getByRole("button", { name: "重新核对接单状态", exact: true });
+    await recheck.click();
+    await pendingPost.locator("#notice").getByText(/原提交仍可能在处理/).waitFor();
+    assert.equal(await recheck.isVisible(), true, "the prepared record is not final while the first POST is still in flight");
+    lostRunReceipt = null;
+    heldSubmission.release.resolve();
+    await recheck.click();
+    await recheck.waitFor({ state: "hidden" });
+    await pendingPost.locator("#tasks .task").getByText("排队中", { exact: true }).waitFor();
+    assert.deepEqual(reads.slice(beforeSubmit).filter(({ method }) => method === "POST").map(({ action }) => action), ["run"]);
+  } finally {
+    holdSubmission = lostRunReceipt = null;
+    heldSubmission.release.resolve();
+    await pendingPost.close();
+  }
+
+  for (const obsoletePost of [false, true]) {
+    const cached = await browser.newPage();
+    cached.setDefaultTimeout(5000);
+    const held = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+    const prepared = { ...jobFixture, state: "prepared", active: false, position: 0 };
+    try {
+      runningJobs = [];
+      await cached.route(`**/jobs/${jobFixture.id}`, (route) => route.fulfill({ json: prepared }));
+      await cached.goto(`${origin}${route}`);
+      const source = cached.getByRole("textbox", { name: "视频或文件夹完整路径" });
+      const row = cached.locator("#queue .queue-pick");
+      if (obsoletePost) {
+        unlistedMigration = { marker: { source: active.path }, hideAfterRun: true };
+        await source.fill(file.path);
+        await source.press("Enter");
+        await cached.getByRole("button", { name: "作为新番号入库", exact: true }).click();
+        holdSubmission = held;
+        await cached.getByRole("button", { name: "确认提交", exact: true }).click();
+        await waitForJobsRead(held, "submission by the older document");
+      }
+
+      const latestKey = await cached.evaluate(async (job) => {
+        const { rememberPendingIntakeSubmission } = await import("/modules/fanhao/file-workflows/intake-queue-draft.js");
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        const key = rememberPendingIntakeSubmission(job);
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        return key;
+      }, prepared);
+      assert.ok(latestKey);
+      const recheck = cached.getByRole("button", { name: "重新核对接单状态", exact: true });
+      await recheck.waitFor();
+
+      if (obsoletePost) {
+        const late = cached.waitForResponse((response) => response.url().endsWith(`/jobs/${jobFixture.id}/run`));
+        held.release.resolve();
+        await (await late).finished();
+        await cached.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await row.count(), 1, "an older POST response cannot use the newer receipt to remove a queue row");
+        assert.equal(await recheck.isVisible(), true, "the newer recovery still belongs to the same job");
+      } else {
+        await source.fill(file.path);
+        await source.press("Enter");
+        await cached.locator("#notice").getByText(/已在执行队列/).waitFor();
+        assert.equal(await row.count(), 0, "a restored document immediately protects a newly claimed source");
+      }
+
+      const beforeCheck = reads.length;
+      const exact = cached.waitForResponse((response) => response.url().endsWith(`/jobs/${jobFixture.id}`)
+        && response.request().method() === "GET");
+      await recheck.click();
+      await (await exact).finished();
+      await recheck.waitFor({ state: "hidden" });
+      assert.ok(reads.slice(beforeCheck).every(({ method }) => method === "GET"));
+    } finally {
+      holdSubmission = unlistedMigration = null;
+      held.release.resolve();
+      await cached.close();
+    }
+  }
+
+  for (const outcome of ["prepared", "completed", "transient", "corrupt-storage"]) {
+    const cached = await browser.newPage();
+    cached.setDefaultTimeout(5000);
+    const key = "fanhao.intake.detached-submissions.v1";
+    const prepared = { ...jobFixture, state: "prepared", active: false, position: 0 };
+    let exactReads = 0;
+    let available = outcome !== "transient";
+    try {
+      runningJobs = [];
+      await cached.addInitScript(({ key, prepared }) => {
+        sessionStorage.setItem(key, JSON.stringify([{ ...prepared, receiptKey: "fixture-settled-elsewhere" }]));
+      }, { key, prepared });
+      await cached.route(`**/jobs/${jobFixture.id}`, (route) => {
+        exactReads++;
+        return available ? route.fulfill({ json: { ...prepared, state: outcome === "completed" ? "completed" : "prepared" } })
+          : route.fulfill({ status: 503, json: { error: "测试任务回执暂时不可读。" } });
+      });
+      await cached.goto(`${origin}${route}`);
+      const recheck = cached.getByRole("button", { name: "重新核对接单状态", exact: true });
+      await recheck.waitFor();
+
+      const beforeReturn = reads.length;
+      const response = cached.waitForResponse((result) => result.request().method() === "GET"
+        && result.url().endsWith(outcome === "corrupt-storage" ? "/intake/jobs" : `/jobs/${jobFixture.id}`));
+      await cached.evaluate(({ key, outcome }) => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        if (outcome === "corrupt-storage") sessionStorage.setItem(key, "{");
+        else sessionStorage.removeItem(key);
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      }, { key, outcome });
+      await (await response).finished();
+
+      if (outcome === "corrupt-storage") {
+        assert.equal(await recheck.isVisible(), true, "unreadable storage must not retire a still-unknown attempt");
+        assert.equal(exactReads, 0);
+      } else if (outcome === "transient") {
+        await recheck.waitFor();
+        assert.equal(exactReads, 1);
+        available = true;
+        await recheck.click();
+        await recheck.waitFor({ state: "hidden" });
+        assert.equal(exactReads, 2, "a temporary error allows one explicit check without repeating the return load");
+      } else {
+        await recheck.waitFor({ state: "hidden" });
+        assert.equal(exactReads, 1, "a settled receipt is automatically verified once after returning");
+        if (outcome === "completed") await cached.getByText("本次完成 1", { exact: true }).waitFor({ state: "attached" });
+      }
+      assert.ok(reads.slice(beforeReturn).every(({ method }) => method === "GET"), "verifying a settled receipt performs no writes");
+    } finally {
+      await cached.close();
+    }
+  }
+
+  for (const changed of ["added", "cleared", "replaced-cancellation"]) {
+    const cached = await browser.newPage();
+    cached.setDefaultTimeout(5000);
+    const held = { arrived: Promise.withResolvers(), release: Promise.withResolvers(), applied: Promise.withResolvers() };
+    const key = "fanhao.intake.wash-queue.v1";
+    const saved = () => cached.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), key);
+    const marked = { path: file.path, code: file.code, size: file.size, jobId: jobFixture.id, requeueAfterCancellation: true };
+    const current = changed === "cleared" ? { path: file.path, code: file.code, size: file.size, jobId: "" }
+      : changed === "replaced-cancellation" ? { ...marked, cancellationReceiptKey: "fixture-newer-cancel" } : marked;
+    try {
+      runningJobs = changed === "replaced-cancellation" ? [{ ...jobFixture, state: "blocked", active: false }] : [];
+      if (changed === "cleared") await cached.addInitScript(({ key, marked }) => {
+        sessionStorage.setItem(key, JSON.stringify({ entries: [marked], selected: marked.path }));
+      }, { key, marked });
+      await cached.goto(`${origin}${route}`);
+      if (changed === "replaced-cancellation") {
+        holdCancellation = held;
+        await cached.getByRole("button", { name: "放弃并重新核对", exact: true }).click();
+        await waitForJobsRead(held, "cancellation by the older document");
+        assert.equal((await saved()).entries[0].jobId, jobFixture.id);
+      }
+
+      await cached.evaluate(({ key, current }) => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        sessionStorage.setItem(key, JSON.stringify({ entries: [current], selected: current.path }));
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      }, { key, current });
+      const restore = cached.locator("#restoreQueueDraft");
+      await restore.waitFor();
+
+      if (changed === "replaced-cancellation") {
+        const late = cached.waitForResponse((response) => response.url().endsWith(`/jobs/${jobFixture.id}/cancel`));
+        held.release.resolve();
+        await held.applied.promise;
+        await (await late).finished();
+        await cached.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await cached.locator("#queueCount").textContent(), "0",
+          "an old cancellation response must not requeue into the restored document");
+        assert.equal((await saved()).entries[0].cancellationReceiptKey, current.cancellationReceiptKey);
+      }
+
+      const source = cached.getByRole("textbox", { name: "视频或文件夹完整路径" });
+      await source.fill(active.path);
+      await source.press("Enter");
+      await cached.locator("#queue .queue-pick").filter({ hasText: active.name }).waitFor();
+      const cachedEntry = (await saved()).entries.find(({ path }) => path === file.path);
+      assert.equal(cachedEntry.jobId, current.jobId);
+      assert.equal(cachedEntry.requeueAfterCancellation, current.requeueAfterCancellation);
+      assert.equal(cachedEntry.cancellationReceiptKey, current.cancellationReceiptKey);
+
+      await source.fill(file.path);
+      await source.press("Enter");
+      if (changed === "cleared") await cached.locator("#queue .queue-pick").filter({ hasText: file.name }).waitFor();
+      else {
+        await cached.locator("#notice").getByText(/取消结果尚未确认.*恢复待核对清单/).waitFor();
+        assert.equal(await cached.locator("#queueCount").textContent(), "1");
+      }
+    } finally {
+      holdCancellation = null;
+      held.release.resolve();
+      await cached.close();
+      cancelReceipt = undefined;
+    }
+  }
+
+  const restoredPage = await browser.newPage();
+  restoredPage.setDefaultTimeout(5000);
+  const abandonedScan = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  try {
+    runningJobs = [];
+    await restoredPage.addInitScript((entry) => {
+      sessionStorage.setItem("fanhao.intake.wash-queue.v1", JSON.stringify({ entries: [entry], selected: entry.path }));
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = (url, options) => originalFetch(url,
+        String(url).endsWith("/intake/scan") ? { ...options, signal: undefined } : options);
+    }, file);
+    await restoredPage.route("**/intake/scan", async (route) => {
+      if (route.request().postDataJSON().path !== file.path) return route.continue();
+      const response = await route.fetch();
+      abandonedScan.arrived.resolve();
+      await abandonedScan.release.promise;
+      await route.fulfill({ response });
+    });
+    await restoredPage.goto(`${origin}${route}`);
+    const restore = restoredPage.locator("#restoreQueueDraft");
+    const clear = restoredPage.locator("#clearQueueDraft");
+    await restore.click();
+    await waitForJobsRead(abandonedScan, "draft scan before navigation");
+    assert.ok(await restore.isDisabled());
+
+    await restoredPage.evaluate((entry) => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      sessionStorage.setItem("fanhao.intake.wash-queue.v1", JSON.stringify({ entries: [entry], selected: entry.path }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    }, active);
+    assert.ok(await restore.isEnabled(), "the returned draft should be restorable while the previous scan is still held");
+    assert.ok(await clear.isEnabled(), "clearing the returned draft must not wait for a retired scan either");
+    await restore.click();
+    const rows = restoredPage.locator("#queue .queue-pick");
+    await rows.filter({ hasText: active.name }).waitFor();
+    const lateScan = restoredPage.waitForResponse((response) => response.url().endsWith("/intake/scan")
+      && response.request().postDataJSON().path === file.path);
+    abandonedScan.release.resolve();
+    await (await lateScan).finished();
+    await restoredPage.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await rows.count(), 1, "the retired scan cannot restore an older entry into the current queue");
+    assert.equal(await rows.filter({ hasText: active.name }).count(), 1);
+    assert.equal(await restore.isVisible(), false);
+  } finally {
+    abandonedScan.release.resolve();
+    await restoredPage.unrouteAll({ behavior: "wait" });
+    await restoredPage.close();
+  }
+
+  for (const returnBeforeResponse of [false, true]) {
+    const scanPage = await browser.newPage();
+    scanPage.setDefaultTimeout(5000);
+    const oldScan = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+    try {
+      runningJobs = [];
+      await scanPage.addInitScript(() => {
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = (url, options) => originalFetch(url,
+          String(url).endsWith("/intake/scan") ? { ...options, signal: undefined } : options);
+      });
+      await scanPage.route("**/intake/scan", async (route) => {
+        if (route.request().postDataJSON().path !== file.path) return route.continue();
+        const response = await route.fetch();
+        oldScan.arrived.resolve();
+        await oldScan.release.promise;
+        await route.fulfill({ response });
+      });
+      await scanPage.goto(`${origin}${route}`);
+      const input = scanPage.getByRole("textbox", { name: "视频或文件夹完整路径" });
+      const rows = scanPage.locator("#queue .queue-pick");
+      const returnToPage = () => scanPage.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+      const scanCurrent = async () => {
+        await input.fill(active.path);
+        await input.press("Enter");
+        await rows.filter({ hasText: active.name }).waitFor();
+      };
+      await input.fill(file.path);
+      await input.press("Enter");
+      await waitForJobsRead(oldScan, "manual scan before navigation");
+      await scanPage.evaluate((entry) => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        sessionStorage.setItem("fanhao.intake.wash-queue.v1", JSON.stringify({ entries: [entry], selected: entry.path }));
+      }, active);
+
+      if (returnBeforeResponse) {
+        await returnToPage();
+        await scanCurrent();
+      }
+      const lateScan = scanPage.waitForResponse((response) => response.url().endsWith("/intake/scan")
+        && response.request().postDataJSON().path === file.path);
+      oldScan.release.resolve();
+      await (await lateScan).finished();
+      await scanPage.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const savedPaths = await scanPage.evaluate(() => JSON.parse(sessionStorage.getItem("fanhao.intake.wash-queue.v1")).entries.map(({ path }) => path));
+      assert.deepEqual(savedPaths, [active.path], "a retired manual scan must not overwrite the latest draft");
+      assert.equal(await rows.filter({ hasText: file.name }).count(), 0,
+        "a retired manual scan must not add a row, even when the page has returned");
+      if (!returnBeforeResponse) {
+        await returnToPage();
+        await scanCurrent();
+      }
+      assert.equal(await rows.count(), 1);
+    } finally {
+      oldScan.release.resolve();
+      await scanPage.unrouteAll({ behavior: "wait" });
+      await scanPage.close();
+    }
+  }
+
+  for (const phase of ["index", "source"]) {
+    const comparePage = await browser.newPage();
+    comparePage.setDefaultTimeout(5000);
+    const oldCompare = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+    const returnBeforeResponse = phase === "source";
+    let held = false, sourceReads = 0;
+    try {
+      runningJobs = [];
+      await comparePage.addInitScript(() => {
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = (url, options) => originalFetch(url,
+          String(url).endsWith("/intake/compare") ? { ...options, signal: undefined } : options);
+      });
+      await comparePage.route("**/intake/compare", async (route) => {
+        const request = route.request().postDataJSON();
+        if (request.path !== file.path) return route.continue();
+        const holdResponse = request.phase === phase && !held;
+        if (holdResponse) held = true;
+        if (request.phase === "source") sourceReads++;
+        const received = await route.fetch();
+        const result = await received.json();
+        if (request.phase === "source") result.source.probe.duration = holdResponse ? 225 : 120;
+        if (holdResponse) {
+          oldCompare.arrived.resolve();
+          await oldCompare.release.promise;
+        }
+        return route.fulfill({ json: result });
+      });
+      await comparePage.goto(`${origin}${route}`);
+      const pathInput = comparePage.getByRole("textbox", { name: "视频或文件夹完整路径" });
+      const comparisonTable = comparePage.locator("#compareTable");
+      await pathInput.fill(file.path);
+      await pathInput.press("Enter");
+      await waitForJobsRead(oldCompare, `comparison ${phase} before navigation`);
+      if (returnBeforeResponse) await comparePage.locator("#tagU").check();
+      await comparePage.evaluate((entry) => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        sessionStorage.setItem("fanhao.intake.wash-queue.v1", JSON.stringify({ entries: [entry], selected: entry.path }));
+      }, active);
+      const returnToPage = () => comparePage.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+      if (returnBeforeResponse) {
+        await returnToPage();
+        await comparisonTable.getByText("2 分 0 秒", { exact: true }).waitFor();
+      }
+      const late = comparePage.waitForResponse((response) => response.url().endsWith("/intake/compare")
+        && response.request().postDataJSON().phase === phase);
+      oldCompare.release.resolve();
+      await (await late).finished();
+      await comparePage.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const savedPaths = await comparePage.evaluate(() => JSON.parse(sessionStorage.getItem("fanhao.intake.wash-queue.v1")).entries.map(({ path }) => path));
+      assert.ok(savedPaths.includes(active.path), "late comparison results must preserve a newer document's draft");
+      if (returnBeforeResponse) {
+        assert.equal(sourceReads, 2, "returning should start only one replacement source comparison");
+        assert.equal(await comparisonTable.getByText("3 分 45 秒", { exact: true }).count(), 0);
+        assert.equal(await comparePage.locator("#tagU").isChecked(), true);
+      } else {
+        assert.deepEqual(savedPaths, [active.path]);
+        assert.equal(sourceReads, 0, "an inactive index response must not start source details");
+        await returnToPage();
+        await comparisonTable.getByText("2 分 0 秒", { exact: true }).waitFor();
+      }
+    } finally {
+      oldCompare.release.resolve();
+      await comparePage.unrouteAll({ behavior: "wait" });
+      await comparePage.close();
     }
   }
 
@@ -1300,7 +3408,9 @@ async function verifyIntakeQueueDraft(origin) {
     }
   }
 
-  for (const initiallyActive of [false, true]) {
+  for (const outcome of ["blocked", "queued", "kept"]) {
+    const initiallyActive = outcome !== "blocked";
+    const kept = outcome === "kept";
     runningJobs = initiallyActive ? [] : [{ ...jobFixture, state: "blocked", active: false }];
     const restoredAfterCancel = await browser.newPage();
     restoredAfterCancel.setDefaultTimeout(5000);
@@ -1318,6 +3428,7 @@ async function verifyIntakeQueueDraft(origin) {
         await restoredAfterCancel.locator("#tasks .task").filter({ hasText: file.code }).getByText("排队中", { exact: true }).waitFor();
       }
       holdCancellation = cancellation;
+      if (kept) lostCancel = "kept";
       const before = reads.length;
       await restoredAfterCancel.getByRole("button", { name: initiallyActive ? "取消" : "放弃并重新核对", exact: true }).click();
       await waitForJobsRead(cancellation);
@@ -1325,6 +3436,7 @@ async function verifyIntakeQueueDraft(origin) {
       const restore = restoredAfterCancel.locator("#restoreQueueDraft");
       const draft = () => restoredAfterCancel.evaluate(() => JSON.parse(sessionStorage.getItem("fanhao.intake.wash-queue.v1")));
       assert.equal((await draft()).entries[0].jobId, jobFixture.id);
+      assert.equal((await draft()).entries[0].requeueAfterCancellation, true, "cancellation must also protect an existing draft row");
       await restore.click();
       await restoredAfterCancel.locator("#queueDraftStatus").getByText("还有 1 项未恢复，可重试或清除。", { exact: true }).waitFor();
       assert.equal((await draft()).entries[0].jobId, jobFixture.id, "a reload must not consume an exact draft while its original task still owns the source");
@@ -1333,6 +3445,16 @@ async function verifyIntakeQueueDraft(origin) {
       cancellation.release.resolve();
       await cancellation.applied.promise;
       await restore.click();
+      if (kept) {
+        await restore.waitFor({ state: "hidden" });
+        const task = restoredAfterCancel.locator("#tasks .task").filter({ hasText: file.code });
+        await task.getByText("待处理", { exact: true }).waitFor();
+        assert.equal(await task.getByRole("button", { name: "重试", exact: true }).isEnabled(), true);
+        assert.equal(await restoredAfterCancel.locator("#queueCount").textContent(), "0");
+        assert.equal(await draft(), null, "the retained plan retires its provisional cancellation binding");
+        assert.deepEqual(reads.slice(before).filter(({ method }) => method === "POST").map(({ action }) => action), ["cancel"]);
+        continue;
+      }
       await restoredAfterCancel.locator("#queue .queue-pick").filter({ hasText: file.name }).waitFor();
       await restore.waitFor({ state: "hidden" });
       assert.equal(await restoredAfterCancel.locator("#queueCount").textContent(), "1");
@@ -1342,12 +3464,19 @@ async function verifyIntakeQueueDraft(origin) {
       holdCancellation = null;
       cancellation.release.resolve();
       cancelReceipt = undefined;
+      lostCancel = "";
       await restoredAfterCancel.close();
     }
   }
 
   for (const mode of ["recover", "refused", "discard-prepared"]) {
     const prepared = mode === "discard-prepared";
+    const originalJob = jobFixture;
+    const member = makeItem(73);
+    if (mode === "recover") {
+      items.set(member.path, member);
+      jobFixture = { ...jobFixture, package: { loose: true, videos: [file, member] } };
+    }
     runningJobs = prepared ? [{ ...jobFixture, state: "prepared", active: false }] : [];
     const recovery = await browser.newPage();
     recovery.setDefaultTimeout(5000);
@@ -1400,6 +3529,22 @@ async function verifyIntakeQueueDraft(origin) {
           await (await unknown).finished();
           await waiting.waitFor();
           assert.ok(reads.slice(before).every(({ action }) => action !== "scan"), "a missing job without a cancellation receipt is not proof to requeue");
+
+          const source = recovery.getByRole("textbox", { name: "视频或文件夹完整路径" });
+          await source.fill(file.path);
+          await source.press("Enter");
+          await recovery.locator("#notice").getByText(/取消结果尚未确认.*恢复待核对清单/).waitFor();
+          assert.equal(await row.count(), 0, "manual add must not bypass the exact cancellation receipt");
+          assert.equal((await draft()).entries[0].jobId, jobFixture.id);
+          assert.equal((await draft()).entries[0].requeueAfterCancellation, true);
+          assert.deepEqual((await draft()).entries[0].cancellationPaths, [file.path, member.path]);
+
+          await source.fill(member.path);
+          await source.press("Enter");
+          await recovery.locator("#notice").getByText(/取消结果尚未确认.*恢复待核对清单/).waitFor();
+          assert.equal(await recovery.locator("#queue .queue-pick").count(), 0,
+            "a former member scanned on its own still belongs to the pending cancellation");
+
           cancelReceipt = confirmed;
           await restore.click();
           await row.waitFor();
@@ -1409,13 +3554,15 @@ async function verifyIntakeQueueDraft(origin) {
         }
       }
       assert.deepEqual(reads.slice(before).filter(({ method, action }) => method === "POST" && action !== "compare").map(({ action }) => action),
-        mode === "recover" ? ["cancel", "scan"] : ["cancel"]);
+        mode === "recover" ? ["cancel", "scan", "scan", "scan"] : ["cancel"]);
     } finally {
       holdCancellation = null;
       cancellation.release.resolve();
       if (cancelStarted) await cancellation.applied.promise;
       cancelReceipt = undefined;
       await recovery.close();
+      jobFixture = originalJob;
+      if (mode === "recover") items.delete(member.path);
     }
   }
 
@@ -1432,7 +3579,8 @@ async function verifyIntakeQueueDraft(origin) {
     aliasReview.setDefaultTimeout(5000);
     try {
       await aliasReview.goto(`${origin}${route}`);
-      const source = aliasReview.getByRole("textbox", { name: "视频或文件夹完整路径" });
+      await aliasReview.locator("#tasksPanel").waitFor();
+      const source = aliasReview.locator(".side").getByRole("textbox", { name: "视频或文件夹完整路径" });
       await source.fill(reviewItem.path);
       await source.press("Enter");
       await aliasReview.locator("#compareTable").getByText("1 分 30 秒", { exact: true }).waitFor();
@@ -1839,7 +3987,7 @@ async function verifyIntakeQueueDraft(origin) {
     await personRelinkPage.route("**/api/admin/person-folder/relink", (route) => {
       relinkRequests.push({ method: route.request().method(), payload: route.request().postDataJSON() });
       personRelinked = true;
-      return route.fulfill({ json: { newPath: personRelink.targetPath } });
+      return route.fulfill({ json: { newPath: personRelink.targetPath, missingVideos: ["FIX-091 Archive/FIX-091 Archive.mp4"] } });
     });
     await personRelinkPage.goto(origin + route);
     const field = personRelinkPage.getByRole("textbox", { name: "视频或文件夹完整路径" });
@@ -1847,8 +3995,10 @@ async function verifyIntakeQueueDraft(origin) {
     await field.press("Enter");
     const row = personRelinkPage.locator("#queue .queue-pick").filter({ hasText: movedPersonSource.name });
     const relink = personRelinkPage.locator("#versions").getByRole("button", { name: "重新关联人物目录…", exact: true });
+    const relinkNotice = personRelinkPage.locator("#personRelinkNotice");
     await relink.waitFor();
     assert.deepEqual(relinkRequests, [], "reading the comparison does not edit the index");
+    assert.equal(await relinkNotice.isHidden(), true);
     const [confirmationText] = await Promise.all([
       personRelinkPage.waitForEvent("dialog").then(async (dialog) => {
         const message = dialog.message();
@@ -1865,9 +4015,16 @@ async function verifyIntakeQueueDraft(origin) {
     ]);
     await personRelinkPage.locator("#compareTable").getByText(indexedFile(personRelink.targetPath), { exact: true }).waitFor();
     await personRelinkPage.locator("#replace:enabled").waitFor();
-    assert.deepEqual(relinkRequests, [{ method: "POST", payload: personRelink }]);
+    assert.deepEqual(relinkRequests, [{ method: "POST", payload: { ...personRelink, allowMissingVideos: true } }]);
     assert.equal(await relink.count(), 0);
     assert.equal(await row.locator("..").getAttribute("aria-current"), "true", "relinking keeps the original source selected for review");
+    await relinkNotice.getByText(/缺少 1 个已登记视频/).waitFor();
+    assert.equal(
+      await relinkNotice.getByRole("link", { name: "打开人物页" }).getAttribute("href"),
+      `/fanhao?personId=${personRelink.personId}`
+    );
+    await relinkNotice.getByRole("button", { name: "关闭提示" }).click();
+    await relinkNotice.waitFor({ state: "hidden" });
   } finally {
     await personRelinkPage.close();
     items.delete(movedPersonSource.path);
@@ -2055,6 +4212,17 @@ async function verifyIntakeQueueDraft(origin) {
     });
     const rescanFolder = "X:\\Fixture\\ManualRescan";
     let holdRescan;
+    let compareFailure;
+    const indexReads = [];
+    await manual.route("**/intake/compare", (route) => {
+      const body = route.request().postDataJSON();
+      if (body.phase !== "index") return route.continue();
+      indexReads.push(body);
+      if (!compareFailure) return route.continue();
+      const response = compareFailure;
+      compareFailure = null;
+      return route.fulfill(response);
+    });
     await manual.route("**/intake/scan", async (route) => {
       const { path } = route.request().postDataJSON();
       if (path === selectedFile.path && holdRescan) {
@@ -2078,18 +4246,34 @@ async function verifyIntakeQueueDraft(origin) {
     await manual.locator("#workMetadata").getByText("手动核对 1", { exact: true }).waitFor();
     const target = manual.getByRole("combobox", { name: "归档人物和目录" });
     await target.selectOption({ label: `${alternative.name} · ${alternative.folder}` });
+    const code = manual.locator("#code");
+    const tagControls = ["#tagLtx", "#tagU", "#tagC", "#tagA"].map((id) => manual.locator(id));
+    const readTags = () => Promise.all(tagControls.map((control) => control.isChecked()));
+    for (const control of tagControls) await control.check();
+    await code.fill("FIX-950");
     items.set(selectedFile.path, { ...selectedFile, fixtureDuration: 120 });
+    compareFailure = { status: 503, json: { error: "测试比较索引暂时不可读。" } };
     await manualPath.fill(selectedFile.path);
     await manualPath.press("Enter");
+    await manual.locator("#compareEmpty").getByText("测试比较索引暂时不可读。", { exact: false }).waitFor();
+    assert.equal(await manual.locator("#compareBody").isVisible(), false);
+    const selectedRow = manual.locator("#queue .queue-pick").filter({ hasText: selectedFile.name });
+    assert.equal(await selectedRow.locator("..").getAttribute("aria-current"), "true");
+    await selectedRow.click();
     await manual.locator("#compareTable").getByText("2 分 0 秒", { exact: true }).waitFor();
     assert.equal(await target.locator("option:checked").textContent(), `${alternative.name} · ${alternative.folder}`,
-      "re-adding the same selected source must re-read its details and preserve the selected directory");
+      "retrying a failed same-source rescan must retain the selected directory");
+    assert.deepEqual([await code.inputValue(), ...await readTags()], ["FIX-950", true, true, true, true],
+      "retrying a failed same-source rescan must retain the unfinished code and archive tags");
     items.set(selectedFile.path, { ...selectedFile, size: 2 * 1024 ** 2, fixtureDuration: 180 });
     await manualPath.fill(rescanFolder);
     await manualPath.press("Enter");
     await manual.locator("#compareTable").getByText("3 分 0 秒", { exact: true }).waitFor();
     assert.equal(await target.locator("option:checked").textContent(), `${alternative.name} · ${alternative.folder}`,
       "a changed source in a folder scan must refresh the active comparison");
+    assert.deepEqual([await code.inputValue(), ...await readTags()], ["FIX-950", true, true, true, true],
+      "a folder rescan must use the same review choices for its unchanged selected work");
+    await code.fill(selectedFile.code);
     await lookup.click();
     await manual.locator("#workMetadata").getByText("手动核对 2", { exact: true }).waitFor();
     assert.equal(await target.locator("option:checked").textContent(), `${alternative.name} · ${alternative.folder}`,
@@ -2109,14 +4293,16 @@ async function verifyIntakeQueueDraft(origin) {
     });
     await manual.route("**/jobs/*/cancel", (route) => {
       const id = new URL(route.request().url()).pathname.split("/").at(-2);
-      assert.deepEqual(route.request().postDataJSON(), { remove: true });
+      assert.deepEqual(route.request().postDataJSON(), { remove: true, preparedOnly: true });
       cancelledPlans.push(id);
       return route.fulfill({ json: { id, cancelled: true } });
     });
     await manual.route("**/jobs/*/run", (route) => { runs++; return route.abort(); });
     try {
       await manual.locator("#addNew").click();
-      assert.equal((await prepareStarted.promise).actorFolder, alternative.folder);
+      const prepared = await prepareStarted.promise;
+      assert.equal(prepared.actorFolder, alternative.folder);
+      assert.deepEqual(prepared.tags, { ltx: true, u: true, c: true, a: true });
       await target.selectOption({ label: `${primary.name} · ${primary.folder}` });
       releasePrepare.resolve();
       await manual.waitForFunction(() => document.getElementById("confirm").open
@@ -2214,6 +4400,26 @@ async function verifyIntakeQueueDraft(origin) {
       "a matched detail URL receipt is excluded from follow-up queue lookups");
     await manual.locator("#notice").getByText("已找到 1 个番号的资料。", { exact: true }).waitFor();
     assert.equal(await manual.locator("#workMetadata strong").textContent(), "手动核对 3");
+    await code.fill("FIX-950");
+    compareFailure = { status: 200, json: { code: "FIX-950", source: {}, files: [] } };
+    await manual.getByRole("button", { name: "重新匹配", exact: true }).click();
+    await manual.locator("#compareEmpty").getByText("馆藏对照响应不完整，请重试读取。", { exact: false }).waitFor();
+    assert.equal(await manual.locator("#compareBody").isVisible(), false);
+    const retryMatch = manual.locator("#compareEmpty").getByRole("button", { name: "重试读取", exact: true });
+    const retiredRetry = await retryMatch.elementHandle();
+    await retryMatch.click();
+    await code.waitFor();
+    assert.equal(await code.inputValue(), "FIX-950");
+    assert.deepEqual([indexReads.at(-1).path, indexReads.at(-1).code, indexReads.at(-1).confirmSubtitleCode],
+      [selectedFile.path, "FIX-950", true], "retry must keep the explicit rematch request");
+    await manual.locator("#queue .queue-pick").filter({ hasText: unmatchedFile.name }).click();
+    await manual.locator("#compareTable").getByText("1 分 30 秒", { exact: true }).waitFor();
+    assert.deepEqual([await code.inputValue(), ...await readTags()], [unmatchedFile.code, false, false, false, false],
+      "selecting another source must use its own code and defaults");
+    const indexReadCount = indexReads.length;
+    await retiredRetry.evaluate((button) => button.click());
+    await nextFrame();
+    assert.equal(indexReads.length, indexReadCount, "a detached retry cannot reopen its previous source");
   } finally {
     await manual.close();
   }

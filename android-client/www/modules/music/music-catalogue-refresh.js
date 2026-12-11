@@ -7,14 +7,16 @@ export function createMusicCatalogueRefresh(deps) {
     renderPlaylistActionsSheet, musicTitle, musicMeta, updatePlaybackUi
   } = deps;
 
-  function refreshMusicCatalogueUi(kind) {
+  function refreshMusicCatalogueUi(kind, { keepShell = false } = {}) {
     if (!isActive() || !els.viewContent || !["smart", "playlists"].includes(kind)) return false;
     if (state.searchOpen || state.query) {
+      if (keepShell) return false;
       renderMusicUiPreservingSearch();
       return true;
     }
     const shell = els.viewContent.querySelector(".music-mobile-shell");
     if (!shell) {
+      if (keepShell) return false;
       renderShell();
       return true;
     }
@@ -88,7 +90,7 @@ export function createMusicCatalogueRefresh(deps) {
 
     const knownView = home || shell.querySelector(":scope > .music-mobile-list, :scope > .music-mobile-collection-browser, :scope > .music-mobile-playlist-hero, :scope > .music-mobile-auto-hero, :scope > .music-mobile-focused-library-head");
     if (missingConsumer || !knownView) {
-      renderShell();
+      if (!keepShell) renderShell();
     } else {
       const title = musicTitle();
       const meta = state.status || musicMeta(state.data);

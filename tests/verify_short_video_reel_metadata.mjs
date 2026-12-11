@@ -6,7 +6,7 @@ import { createShortVideoCaptionText, captionTitleWithTags } from "../public/mod
 import { railButton } from "../public/modules/short-videos/icons.js";
 
 // Execute the actual reel/author renderers and their metadata hooks. Caption
-// parsing/controller and rail badge rendering are real; media and layout are
+// parsing/controller and rail rendering are real; media and layout are
 // controlled without a browser, service, database or actual media file.
 class Element extends EventTarget {
   constructor(tag = "div") {
@@ -112,7 +112,6 @@ function fixture({ canonical = null } = {}) {
   const state = { activeView: "shortVideos", shortVideo: { current: canonical ? { ...cached, ...canonical } : cached, muted: false, playbackRate: 1 } };
   const context = vm.createContext({
     state, Date, Promise, document: doc, window: win, createShortVideoCaptionController, captionTitleWithTags,
-    wheelLocked: false, shortVideoOpeningId: "",
     appendCaptionText: createShortVideoCaptionText({ normalizeTopic: value => String(value || ""), openTopic: (video, topic) => calls.push({ kind: "topic", video, topic }) }),
     setReelPanelInteractionState() {}, isGalleryPost: () => false, takePrewarmedShortVideoPlayer: () => null,
     shortVideoWatchWrites: new Map(), holdShortVideoWatchPresentation: () => false,
@@ -126,22 +125,13 @@ function fixture({ canonical = null } = {}) {
     applyVideoOrientation() {}, markShortVideoPerformance() {}, isCurrentShortVideo: video => video.id === state.shortVideo.current.id,
     scheduleShortVideoPlaybackSettingsWarmup() {}, railButton, createIcon: () => create("span"), formatCompact: value => String(value),
     shortVideoAuthorHandle: value => `@${value || "unknown"}`, formatDate: value => value || "", initials: value => String(value).slice(0, 2),
-    createAuthorFollowButton(video) {
-      const button = create("button"); button.className = "short-video-follow-button";
-      button.shortVideoUpdateMetadata = next => {
-        calls.push({ kind: "follow-metadata", video: next });
-        if (button.getAttribute("aria-busy") !== "true") button.textContent = next.author?.following ? "已关注" : "关注";
-      };
-      return button;
-    },
     toggleShortVideoAction: (video, kind) => calls.push({ kind, video }), showHeartBurst() {},
     showAuthorPanel: (video, options) => { calls.push({ kind: "author", video, options }); return Promise.resolve(); },
     shareShortVideo: video => calls.push({ kind: "share", video }),
-    showPlaybackSettings: video => calls.push({ kind: "settings", video }),
+    showPlaybackSettings: (video, options) => calls.push({ kind: "settings", video, options }),
     openDouyinLink: video => calls.push({ kind: "external", video }),
     openShortVideoAuthorPage: (author, video) => calls.push({ kind: "author-page", author, video }),
-    collectionsController: { showPicker: async (video, options) => { calls.push({ kind: "collection", video, options }); } },
-    showBrowserToast() {}, showError(error) { throw error; }
+    showError(error) { throw error; }
   });
   vm.runInContext(`${implementation}\nglobalThis.render = renderReelPanel;`, context);
   const rendered = context.render(cached), root = create("root");
@@ -167,7 +157,12 @@ try {
     const f = fixture(); f.flushFrames();
     const panel = f.panel, stage = panel.querySelector(".short-video-stage"), player = f.player;
     const caption = panel.querySelector(".short-video-caption-copy"), paragraph = caption.querySelector("p");
-    const author = panel.querySelector(".short-video-caption-author"), like = panel.querySelector(".is-like"), follow = panel.querySelector(".short-video-follow-button");
+    const author = panel.querySelector(".short-video-caption-author"), like = panel.querySelector(".is-like"),
+      authorRail = panel.querySelector(".short-video-rail-button.is-author");
+    const rail = panel.querySelector(".short-video-rail");
+    const railActions = () => rail.querySelectorAll("button").map(button => button.className.split(/\s+/).find(name => name.startsWith("is-")));
+    const expectedActions = ["is-author", "is-like", "is-comment", "is-collect", "is-share", "is-listen", "is-more"];
+    assert.deepEqual(railActions(), expectedActions, "the rail exposes only its seven primary actions");
     panel.querySelector(".is-share").click();
     const record = f.calls.find(call => call.kind === "share").video;
     const identities = { author: record.author, stats: record.stats, actions: record.actions };
@@ -186,7 +181,8 @@ try {
     assert.equal(caption.querySelector("p"), paragraph);
     assert.equal(panel.querySelector(".short-video-caption-author"), author);
     assert.equal(panel.querySelector(".is-like"), like);
-    assert.equal(panel.querySelector(".short-video-follow-button"), follow);
+    assert.equal(panel.querySelector(".short-video-rail-button.is-author"), authorRail);
+    assert.deepEqual(railActions(), expectedActions, "hydrating follow state must not add a rail badge");
     assert.equal(document.activeElement, like);
     assert.deepEqual({ src: player.src, time: player.currentTime, paused: player.paused, poster: player.poster, loads: player.loadCalls, plays: player.playCalls, pauses: player.pauseCalls }, before,
       "late metadata cannot reload, seek, pause, play, replace or change the native video poster");
@@ -206,18 +202,18 @@ try {
     assert.equal(soundButton.getAttribute("aria-label"), "原声：Hydrated sound");
     assert.equal(panel.querySelector(".short-video-backdrop-video").src, "/fixture/new-cover");
     assert.equal(panel.querySelector(".short-video-author-avatar").querySelector("img").src, "/fixture/avatar");
-    panel.querySelector(".is-share").click(); panel.querySelector(".is-more").click(); panel.querySelector(".is-listen").click();
-    panel.querySelector(".is-collection").click(); author.click();
+    panel.querySelector(".is-share").click(); panel.querySelector(".is-more").click();
+    authorRail.click(); panel.querySelector(".is-listen").click(); author.click();
     panel.querySelector(".short-video-caption-tag").click();
-    for (const kind of ["share", "settings", "author", "collection", "author-page"]) {
+    for (const kind of ["share", "settings", "author", "author-page"]) {
       const call = f.calls.filter(value => value.kind === kind).at(-1);
       assert.equal(call.video, record, `${kind}: handlers keep one updated panel-local metadata record`);
       assert.equal(call.video.title, rich.title);
     }
-    const picker = f.calls.find(value => value.kind === "collection");
-    assert.equal(picker.options.playerBrowser, f.root);
-    assert.equal(picker.options.trigger, panel.querySelector(".is-collection"));
-    assert.equal(picker.options.isPlayerCurrent(), true);
+    const authorOpen = f.calls.find(call => call.kind === "author");
+    assert.equal(authorOpen.video, record);
+    assert.equal(authorOpen.options.trigger, authorRail);
+    assert.equal(f.calls.find(call => call.kind === "settings").options.trigger, panel.querySelector(".is-more"));
     assert.equal(f.calls.findLast(call => call.kind === "author").options.initialTab, "sound");
     assert.equal(f.calls.findLast(call => call.kind === "author-page").author.name, "Hydrated author");
     assert.equal(f.calls.findLast(call => call.kind === "topic").topic, "new-topic");
@@ -229,13 +225,13 @@ try {
   }
   {
     const f = fixture(); f.flushFrames();
-    for (const selector of [".is-like", ".is-collect", ".short-video-follow-button"]) {
+    for (const selector of [".is-like", ".is-collect"]) {
       const button = f.panel.querySelector(selector); button.setAttribute("aria-busy", "true");
       const label = button.querySelector(":scope > span") || button; label.textContent = "pending-local-state";
     }
     const like = f.panel.querySelector(".is-like"); like.focus();
     f.panel.shortVideoUpdateMetadata(f.rich()); f.flushFrames();
-    for (const selector of [".is-like", ".is-collect", ".short-video-follow-button"]) {
+    for (const selector of [".is-like", ".is-collect"]) {
       const button = f.panel.querySelector(selector);
       assert.equal(button.getAttribute("aria-busy"), "true");
       assert.equal((button.querySelector(":scope > span") || button).textContent, "pending-local-state", "metadata cannot replace or redraw a busy local action");

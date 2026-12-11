@@ -3802,10 +3802,6 @@ public class NativeShortVideoActivity extends Activity {
     return item != null && item.authorFollowing;
   }
 
-  private void toggleFollowingAuthor(ShortVideoItem item) {
-    toggleFollowingAuthor(item, null);
-  }
-
   private void toggleFollowingAuthor(ShortVideoItem item, @Nullable Runnable onChange) {
     String key = authorInteractionKey(item);
     if (key.length() == 0) {
@@ -6794,28 +6790,6 @@ public class NativeShortVideoActivity extends Activity {
       setCircleClip(avatar);
       button.addView(avatar, avatarParams);
       loadImageInto(avatar, item.authorAvatarUrl, item.authorSecUid.length() > 0 ? "avatar:" + item.authorSecUid : item.authorAvatarUrl);
-    }
-    if (!isFollowingAuthor(item) && authorInteractionKey(item).length() > 0) {
-      FrameLayout followTarget = new FrameLayout(this);
-      followTarget.setClickable(true);
-      followTarget.setFocusable(true);
-      followTarget.setContentDescription("关注 " + displayAuthor(item));
-      followTarget.setOnClickListener(view -> {
-        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-        toggleFollowingAuthor(item);
-      });
-      ImageView followIcon = new ImageView(this);
-      followIcon.setImageResource(android.R.drawable.ic_input_add);
-      followIcon.setColorFilter(Color.WHITE);
-      followIcon.setPadding(dp(3), dp(3), dp(3), dp(3));
-      followIcon.setBackground(circleDrawable(0xFFFE2C55));
-      followIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-      FrameLayout.LayoutParams iconParams = new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-      iconParams.bottomMargin = dp(1);
-      followTarget.addView(followIcon, iconParams);
-      FrameLayout.LayoutParams followParams = new FrameLayout.LayoutParams(dp(32), dp(32), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-      followParams.bottomMargin = dp(-5);
-      button.addView(followTarget, followParams);
     }
     return button;
   }

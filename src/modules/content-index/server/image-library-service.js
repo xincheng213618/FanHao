@@ -857,8 +857,8 @@ export function createImageLibraryService({
     const searchSpec = createImageSearchQuery(query);
     let people = sort === "title" ? (directory.byName ||= [...directory.facets]
       .sort((a, b) => comparePhotoPersonFacetValues(a.value, b.value))) : directory.facets;
-    if (searchSpec) people = people.filter(({ value }) => {
-      const name = compactImageSearchValue(value);
+    if (searchSpec) people = people.filter(facet => {
+      const name = facet.searchName ??= compactImageSearchValue(facet.value);
       return searchSpec.terms.every(term => name.includes(term));
     });
     const reverseEnd = Math.max(0, people.length - offset);

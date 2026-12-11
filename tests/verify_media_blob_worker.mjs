@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createMediaBlobWorkerClient } from "../src/platform/server/media-blob-worker-client.js";
 import { createMediaResponseService } from "../src/platform/server/media-response-service.js";
 import { attachCoreImageStore } from "../src/platform/server/core-image-store.js";
+import { routeWorksMedia } from "../src/modules/fanhao/server/works/routes-media.js";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 class HeldWorker extends EventEmitter {
@@ -138,12 +139,18 @@ async function verifyColdSingleFlightAndAuthority() {
 
   let finishOld, lateCalls = 0;
   const lateService = imageService({ coreImage: () => new Promise((resolve) => { lateCalls += 1; finishOld = resolve; }) });
-  const late = lateService.serveCoreImage(response(), 2); await tick();
+  const oldResponse = response();
+  const late = assert.rejects(lateService.serveCoreImage(oldResponse, 2), { code: "MEDIA_IMAGE_STOPPED", statusCode: 503 });
+  await tick();
   await lateService.stop(); await lateService.start();
   finishOld({ image_blob: Buffer.from([9]) }); await late;
-  const fresh = lateService.serveCoreImage(response(), 2); await tick();
+  assert.equal(oldResponse.status, null);
+  const freshResponse = response();
+  const fresh = lateService.serveCoreImage(freshResponse, 2); await tick();
   assert.equal(lateCalls, 2, "a late result from an old generation must not refill a restarted hot cache");
-  finishOld({ image_blob: Buffer.from([10]) }); await fresh; await lateService.stop();
+  finishOld({ image_blob: Buffer.from([10]) }); await fresh;
+  assert.deepEqual(freshResponse.body, Buffer.from([10]));
+  await lateService.stop();
 }
 
 async function verifyActualSqliteWorker() {
@@ -185,6 +192,89 @@ async function avatarResponse(service, personId = 1, version = "avatar-v1") {
   const res = response();
   await service.serveActorAvatar(res, personId, { version });
   return { status: res.status, headers: res.headers, body: res.body == null ? null : Buffer.from(res.body) };
+}
+
+async function verifyStoppedImageResponses() {
+  const oldRow = { cover_blob: Buffer.from([1]), image_blob: Buffer.from([1]) };
+  const newRow = { cover_blob: Buffer.from([2]), image_blob: Buffer.from([2]) };
+  const stopped = { code: "MEDIA_IMAGE_STOPPED", statusCode: 503 };
+  for (const [storeMethod, serveMethod] of [
+    ["workCover", "serveWorkCover"],
+    ["actorAvatar", "serveActorAvatar"]
+  ]) {
+    let finishOld;
+    const service = imageService({
+      [storeMethod]: () => finishOld ? Promise.resolve(newRow) : new Promise((resolve) => { finishOld = resolve; })
+    });
+    try {
+      const oldResponse = response();
+      const old = assert.rejects(service[serveMethod](oldResponse, 1), stopped);
+      await tick();
+      await service.stop();
+      await service.start();
+      const fresh = response();
+      await service[serveMethod](fresh, 1);
+      finishOld(oldRow);
+      await old;
+      assert.equal(oldResponse.status, null);
+      assert.equal(fresh.status, 200);
+      assert.deepEqual(fresh.body, Buffer.from([2]));
+    } finally { await service.stop(); }
+  }
+
+  for (const stale of [
+    { status: "available", row: oldRow, cacheToken: "old" },
+    { status: "revoked" },
+    { status: "missing" },
+    new Error("fixture authority failed")
+  ]) {
+    const tokens = [];
+    let finishOld;
+    const service = imageService({
+      cachedActorAvatarVersion: async (_personId, _version, token) => {
+        tokens.push(token);
+        if (!finishOld) {
+          return new Promise((resolve, reject) => {
+            finishOld = () => stale instanceof Error ? reject(stale) : resolve(stale);
+          });
+        }
+        return { status: "available", row: token === "new" ? null : newRow, cacheToken: "new" };
+      }
+    });
+    try {
+      const oldResponse = response();
+      const old = assert.rejects(service.serveActorAvatar(oldResponse, 1, { version: "avatar-v1" }), stopped);
+      await service.stop();
+      await service.start();
+      const fresh = await avatarResponse(service);
+      finishOld();
+      await old;
+      assert.equal(oldResponse.status, null);
+      assert.equal(fresh.status, 200);
+      assert.deepEqual(fresh.body, Buffer.from([2]));
+      assert.deepEqual(await avatarResponse(service), fresh);
+      assert.deepEqual(tokens, ["", "", "new"], "an obsolete result must not evict the current avatar");
+    } finally { await service.stop(); }
+  }
+}
+
+async function verifyStoppedImageRoutes() {
+  const normalError = new Error("fixture BLOB read failure");
+  const service = imageService({ coreImage: async () => { throw normalError; } });
+  await service.stop();
+  for (const path of ["/media/core-image/1", "/media/work/1/cover", "/media/actor/1/avatar?v=avatar-v1"]) {
+    const url = new URL(path, "http://fixture");
+    const res = response();
+    assert.equal(await routeWorksMedia({ method: "GET" }, res, url, { mediaResponseService: service }), true);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers["Cache-Control"], "no-store");
+    assert.equal(res.writableEnded, true);
+  }
+  await service.start();
+  try {
+    const url = new URL("http://fixture/media/core-image/1");
+    await assert.rejects(routeWorksMedia({ method: "GET" }, response(), url, { mediaResponseService: service }), normalError);
+  } finally { await service.stop(); }
 }
 
 async function verifyAvatarCacheLifetime() {
@@ -426,6 +516,8 @@ await verifyPriorityAndSnapshot();
 await verifyFailureOwner();
 await verifyStartIntentFence();
 await verifyColdSingleFlightAndAuthority();
+await verifyStoppedImageResponses();
+await verifyStoppedImageRoutes();
 await verifyActualSqliteWorker();
 await verifyAvatarCacheLifetime();
 await verifyVersionedAvatarTransfers();

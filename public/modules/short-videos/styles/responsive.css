@@ -209,26 +209,22 @@
     height: 52px;
   }
 
+  .short-video-home.is-author-page {
+    width: 100%;
+  }
+
   .short-video-home.is-author-page .short-video-author-page-head {
-    grid-template-columns: 82px minmax(0, 1fr);
-    min-height: 220px;
-    gap: 14px;
-    padding: 66px 18px 22px;
+    --short-video-author-avatar-size: 64px;
+    grid-template-areas: "back back" "avatar profile" "actions actions";
+    gap: 9px 12px;
   }
 
   .short-video-author-page-back {
-    top: 14px;
-    left: 18px;
     min-height: 38px;
   }
 
-  .short-video-home.is-author-page .short-video-author-page-avatar {
-    width: 82px;
-    height: 82px;
-  }
-
   .short-video-home.is-author-page .short-video-author-page-name-row > strong {
-    font-size: 25px;
+    font-size: 22px;
   }
 
   .short-video-author-page-stats > span {
@@ -239,25 +235,24 @@
     font-size: 18px;
   }
 
-  .short-video-author-page-stats small,
-  .short-video-author-page-identity,
-  .short-video-author-page-signature {
-    font-size: 13px;
-  }
-
   .short-video-author-page-actions {
-    grid-column: 2;
     justify-self: start;
   }
 
+  .short-video-author-page-action-buttons {
+    justify-content: flex-start;
+  }
+
   .short-video-author-page-actions button {
-    min-width: 94px;
-    height: 40px;
-    padding: 0 16px;
+    min-height: 40px;
+  }
+
+  .short-video-author-collector-status {
+    text-align: left;
   }
 
   .short-video-author-filters {
-    grid-template-columns: 1fr auto;
+    justify-content: flex-start;
   }
 
   .short-video-search.is-compact {
@@ -265,7 +260,12 @@
   }
 
   .short-video-author-filters .short-video-delete-actions {
+    flex-wrap: wrap;
     min-width: 0;
+  }
+
+  .short-video-author-filters :is(.short-video-sort-control, .short-video-delete-tool) {
+    white-space: nowrap;
   }
 
   .short-video-head {
@@ -731,12 +731,16 @@
     gap: 9px;
   }
 
-  .short-video-rail {
+  .short-video-reel-panel > .short-video-rail {
     right: 10px;
     top: auto;
     bottom: max(70px, calc(env(safe-area-inset-bottom) + 66px));
     gap: 5px;
     transform: none;
+  }
+
+  .short-video-reel-panel:not(.is-gallery-post) > .short-video-rail {
+    bottom: max(94px, calc(env(safe-area-inset-bottom) + 90px));
   }
 
   .short-video-browser.is-volume-open .short-video-rail {
@@ -880,10 +884,6 @@
     min-height: 46px;
   }
 
-  .short-video-follow-button.is-rail {
-    top: 32px;
-  }
-
   .short-video-rail-button strong {
     width: 40px;
     height: 40px;
@@ -895,7 +895,6 @@
     border-width: 2px;
   }
 
-  .short-video-rail-button.is-ai,
   .short-video-rail-button.is-listen {
     margin-top: 0;
     margin-bottom: 0;
@@ -1071,7 +1070,7 @@
     bottom: max(68px, calc(env(safe-area-inset-bottom) + 64px));
   }
 
-  .short-video-rail {
+  .short-video-reel-panel > .short-video-rail {
     bottom: max(68px, calc(env(safe-area-inset-bottom) + 64px));
     gap: 1px;
   }
@@ -1094,15 +1093,11 @@
     width: 32px;
     height: 32px;
   }
-
-  .short-video-follow-button.is-rail {
-    top: 25px;
-  }
 }
 
 /* A phone turned sideways still needs every action inside the short viewport. */
 @media (max-width: 1024px) and (max-height: 520px) and (orientation: landscape) {
-  .short-video-rail {
+  .short-video-reel-panel > .short-video-rail {
     top: max(12px, env(safe-area-inset-top));
     right: max(12px, env(safe-area-inset-right));
     bottom: max(52px, calc(env(safe-area-inset-bottom) + 48px));
@@ -1137,10 +1132,6 @@
   .short-video-rail .short-video-rail-button > span {
     font-size: 12px;
     line-height: 1.1;
-  }
-
-  .short-video-rail .short-video-follow-button.is-rail {
-    top: 22px;
   }
 
   .short-video-rail .short-video-rail-button.is-delete,
@@ -1182,10 +1173,6 @@
   .short-video-reel-panel:not(.is-gallery-post) > .short-video-rail :is(.short-video-rail-button strong, .short-video-author-avatar, .short-video-sound-rail-cover) {
     width: 32px;
     height: 32px;
-  }
-
-  .short-video-reel-panel:not(.is-gallery-post) > .short-video-rail .short-video-follow-button.is-rail {
-    top: 25px;
   }
 }
 
@@ -1268,11 +1255,6 @@
     width: 28px;
     height: 28px;
   }
-
-  .short-video-reel-panel.is-gallery-post > .short-video-rail .short-video-follow-button.is-rail {
-    top: 22px;
-  }
-
 }
 
 @keyframes shortVideoMoreSheetEnter {

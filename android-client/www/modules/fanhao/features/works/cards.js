@@ -1,6 +1,6 @@
 import { formatNumber } from "../../../../js/format.js";
-import { imageUrlForWork } from "../../../../js/image.js?v=assets-c4f42b9a8348";
-import { getWorkSource } from "../../../../js/work-source.js?v=assets-c4f42b9a8348";
+import { imageUrlForWork } from "../../../../js/image.js?v=assets-c54e60da5230";
+import { getWorkSource } from "../../../../js/work-source.js?v=assets-c54e60da5230";
 import {
   compactWorkCardTitle,
   compactWorkCode,
@@ -14,8 +14,8 @@ import {
   workGridMeta,
   workGridPerson,
   workGridRankBadge
-} from "./card-presentation.js?v=assets-c4f42b9a8348";
-import { createWorkCoverLoader } from "./cover-loader.js?v=assets-c4f42b9a8348";
+} from "./card-presentation.js?v=assets-c54e60da5230";
+import { createWorkCoverLoader } from "./cover-loader.js?v=assets-c54e60da5230";
 
 const compactRatingCount = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
@@ -271,7 +271,7 @@ function createWorkCoverFrame(thumb, work) {
       [flags.ltxLocal, "本机LTX", "本机 LTX 处理完成"],
       [flags.ltx && !flags.ltxLocal, "LTX", "LTX 版本标记"],
       [flags.embeddedChinese, "C", "视频文件名或目录名标记为内嵌中字"],
-      [flags.uncensored, "U", "无码版本标记"],
+      [flags.localUncensoredMarker, "U", "本地视频文件名含 U 标记"],
       [flags.hasChineseSidecar, "中字", "有外挂中文字幕文件"],
       [flags.hasSidecar && !flags.hasChineseSidecar, "外挂字幕", "有独立字幕文件"]
     ]) {

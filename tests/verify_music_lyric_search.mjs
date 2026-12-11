@@ -310,7 +310,57 @@ function verifyIndexedCountWork(db, run) {
   console.log(`music-lyric-search: indexed count MATCH loop position ${precedingPlan.findIndex(step => step.includes("VIRTUAL TABLE INDEX")) + 1} -> 1 within COUNT; empty active range skips FTS, duplicate/stale, state, equal NOCASE titles, deep/EOF/miss bytes match`);
 }
 
+async function verifyIndexedLyricSnapshot() {
+  const temp = createVerifiedTempDir("fanhao-lyric-search-snapshot-");
+  const dbPath = path.join(temp.tempDir, "library.sqlite");
+  let owner, writer;
+  try {
+    owner = openStore(createMusicStore, dbPath);
+    const { db, store } = owner;
+    assert.equal(db.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+    writeScanRecords(db, snapshot(4), [], "2026-10-04");
+    writer = new DatabaseSync(dbPath);
+    const url = request("爱你在天空", 1, 1);
+    async function page() {
+      let response;
+      assert.equal(await routeMusicApi({ method: "GET" }, {}, url, { musicStore: store,
+        sendJson(_res, status, value) { response = { status, value }; } }), true);
+      assert.equal(response.status, 200);
+      return response.value;
+    }
+    const before = await page();
+    assert.deepEqual([before.total, before.matches.length, before.hasMore], [4, 1, true]);
+
+    const prepare = db.prepare;
+    let committed = false;
+    db.prepare = function (sql, ...args) {
+      const statement = prepare.call(this, sql, ...args);
+      if (sql !== indexedCountSql) return statement;
+      return { get(...input) {
+        const count = statement.get(...input);
+        writer.exec("UPDATE music_tracks SET status='missing' WHERE id <> 'track-0'");
+        committed = true;
+        return count;
+      } };
+    };
+    let interleaved;
+    try { interleaved = await page(); }
+    finally { delete db.prepare; }
+    assert.equal(committed, true);
+    assert.deepEqual(interleaved, before, "an indexed page and total must use one pre-commit snapshot");
+    assert.equal(db.isTransaction, false);
+    const after = await page();
+    assert.deepEqual([after.total, after.matches.length, after.hasMore], [1, 0, false],
+      "the next HTTP request sees the committed catalogue change");
+  } finally {
+    writer?.close();
+    await owner?.store.stop();
+    temp.cleanup();
+  }
+}
+
 try {
+  await verifyIndexedLyricSnapshot();
   let oracles = 0;
   let bounded;
   for (let variant = 0; variant < 5; variant++) {

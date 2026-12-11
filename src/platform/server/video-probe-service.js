@@ -161,10 +161,7 @@ export function createVideoProbeService({
   function probeCachedAsync(file, { background = false, verifiedStat } = {}) {
     if (stopping) return Promise.reject(transientError("PROBE_STOPPED"));
     file = { ...file };
-    const indexed = libraryFileSignature(file);
-    const indexMatches = !verifiedStat || (indexed?.size === Number(verifiedStat.size) &&
-      Date.parse(file.modifiedAt) === Math.trunc(verifiedStat.mtimeMs));
-    const signature = indexMatches ? indexed : null;
+    const signature = matchingLibrarySignature(file, verifiedStat);
     const fileCacheKey = signature ? cacheKeyForSignature(file, signature) : verifiedStat ? diskCacheKey(file, verifiedStat) : "";
     const key = fileCacheKey || inflightKey(file);
     if (fileCacheKey && resolvedProbeByFile.has(key)) {
@@ -208,6 +205,19 @@ export function createVideoProbeService({
     };
     task.then(settled, settled);
     return task;
+  }
+
+  function peekCached(file, { verifiedStat } = {}) {
+    if (stopping) return null;
+    const signature = matchingLibrarySignature(file, verifiedStat);
+    if (signature) {
+      const key = cacheKeyForSignature(file, signature);
+      const known = resolvedProbeByFile.get(key) ?? cache.get(key) ?? readPersistentProbe(file, signature).value;
+      if (known) return known;
+    }
+    if (!verifiedStat) return null;
+    const key = diskCacheKey(file, verifiedStat);
+    return resolvedProbeByFile.get(key) ?? cache.get(key) ?? readPersistentProbe(file, verifiedStat).value;
   }
 
   async function loadProbeAsync(file, lookup, owner, generation, signal) {
@@ -273,6 +283,13 @@ export function createVideoProbeService({
     const modifiedAt = String(file?.modifiedAt || "").trim();
     if (!Number.isFinite(size) || size < 0 || !modifiedAt) return null;
     return { size, cacheMtime: `library:${modifiedAt}` };
+  }
+
+  function matchingLibrarySignature(file, verifiedStat) {
+    const indexed = libraryFileSignature(file);
+    if (!verifiedStat || (indexed?.size === Number(verifiedStat.size) &&
+      Date.parse(file.modifiedAt) === Math.trunc(verifiedStat.mtimeMs))) return indexed;
+    return null;
   }
 
   function cacheKeyForSignature(file, signature) {
@@ -551,6 +568,7 @@ export function createVideoProbeService({
     playInfoForFileAsync,
     verifyPlaybackSource,
     probeCachedAsync,
+    peekCached,
     prewarm,
     diagnostics: () => ({ cached: cache.size, resolved: resolvedProbeByFile.size, owners: sourceOwners.size, inflight: asyncInflight.size }),
     asyncDiagnostics: () => ({ ...taskPool.diagnostics(), sourceLookup: sourcePool.diagnostics(), children: children.size, physicalStats: physicalStats.size, stopping })

@@ -141,8 +141,8 @@ export function createShortVideoAuthorPanel(deps) {
       ? `话题 ${selectedTopic}`
       : options.initialTab === "comments"
       ? "评论与视频详情"
-      : options.initialTab === "ai"
-      ? "本地内容识别"
+      : options.initialTab === "insight"
+      ? "内容线索"
       : (options.initialTab === "related" ? "相关推荐" : "作者作品"));
     panel.addEventListener("click", (event) => {
       if (event.target === panel && isCurrentPanel(panel)) closeAuthorPanel(panel);
@@ -176,7 +176,7 @@ export function createShortVideoAuthorPanel(deps) {
     const contextTabItems = [
       ["works", "作品"],
       ["detail", "详情"],
-      ["ai", "识别"]
+      ["insight", "内容线索"]
     ];
     if (selectedTopic) contextTabItems.push(["topic", `#${selectedTopic}`]);
     if (selectedSound) contextTabItems.push(["sound", "原声"]);
@@ -288,7 +288,7 @@ export function createShortVideoAuthorPanel(deps) {
     let authorWorksRequestId = 0;
     let authorWorksSort = normalizeShortVideoSortValue(state.shortVideo.sort || "published");
     let authorFeedSwitchRequested = false;
-    let activeTab = ["detail", "works", "comments", "ai", "sound", "topic", "related"].includes(options.initialTab)
+    let activeTab = ["detail", "works", "comments", "insight", "sound", "topic", "related"].includes(options.initialTab)
       && (options.initialTab !== "topic" || selectedTopic)
       && (options.initialTab !== "sound" || selectedSound)
       ? options.initialTab
@@ -350,7 +350,7 @@ export function createShortVideoAuthorPanel(deps) {
         relatedError = shortVideoFriendlyError(error, "相关推荐读取失败");
       } finally {
         relatedLoading = false;
-        if (isCurrentPanel(panel) && ["related", "ai"].includes(activeTab)) renderAuthorTab(activeTab);
+        if (isCurrentPanel(panel) && ["related", "insight"].includes(activeTab)) renderAuthorTab(activeTab);
       }
     };
     const loadTopicWorks = async (force = false) => {
@@ -485,7 +485,7 @@ export function createShortVideoAuthorPanel(deps) {
         content.append(lazyShortVideoCommentsView(video, panel));
         return;
       }
-      if (tab === "ai") {
+      if (tab === "insight") {
         content.append(shortVideoInsightView({
           videos: relatedItems,
           basis: relatedBasis,
@@ -1095,14 +1095,11 @@ export function createShortVideoAuthorPanel(deps) {
     heroCopy.className = "short-video-insight-hero-copy";
     const eyebrow = document.createElement("span");
     eyebrow.className = "short-video-insight-eyebrow";
-    eyebrow.append(createIcon("ai"), document.createTextNode("本地内容识别"));
-    const privacy = document.createElement("em");
-    privacy.textContent = "未上传云端";
-    eyebrow.append(privacy);
+    eyebrow.textContent = "作品信息";
     const title = document.createElement("strong");
     title.textContent = cardTitle(video);
     const note = document.createElement("p");
-    note.textContent = "根据本地标题、标签、作者与媒体信息整理，不虚构画面结论。";
+    note.textContent = "根据作品标题、标签、作者和媒体信息整理。";
     heroCopy.append(eyebrow, title, note);
     hero.append(media, heroCopy);
 

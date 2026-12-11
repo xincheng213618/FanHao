@@ -6,12 +6,96 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
+import { createAccessAnalyticsController } from "../public/modules/system/access-analytics-controller.js";
 import { createAccessAnalyticsService } from "../src/modules/system/server/access-analytics-service.js";
 import { createIpRegionService, parseIp2Region } from "../src/modules/system/server/ip-region-service.js";
 import { routeAdminApi } from "../src/modules/system/server/admin/routes.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+async function verifyAccessStatsClient() {
+  const nodes = Object.fromEntries(["Refresh", "Network", "VisitorRows", "Status", "Prev", "Next", "PageLabel"].map(key =>
+    [`#access${key}`, Object.assign(new EventTarget(), { textContent: "", innerHTML: "", disabled: false })]));
+  const { "#accessNetwork": network, "#accessVisitorRows": rows, "#accessStatus": status,
+    "#accessPrev": previous, "#accessNext": next, "#accessPageLabel": label } = nodes;
+  network.value = "remote";
+  const calls = [];
+  const controller = createAccessAnalyticsController({
+    root: { querySelector: selector => nodes[selector] },
+    api(path, { signal } = {}) {
+      const url = new URL(path, "http://fixture");
+      return new Promise((resolve, reject) => calls.push({ params: url.searchParams, signal, resolve, reject }));
+    }
+  });
+  const click = button => { if (!button.disabled) button.dispatchEvent(new Event("click")); };
+  const reply = async (call, ip, total) => {
+    call.resolve({ visitors: [{ ip }], pagination: { total, limit: 50, offset: Number(call.params.get("offset")) } });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+
+  const first = controller.load();
+  const loadingControls = [previous.disabled, next.disabled];
+  await reply(calls[0], "fixture-page-1", 120); await first;
+  assert.deepEqual([label.textContent, previous.disabled, next.disabled], ["1 / 3", true, false], "page one enables Next after its response");
+  assert.deepEqual(loadingControls, [true, true], "visitor page controls lock during the request");
+  click(next);
+  assert.equal(calls[1].params.get("offset"), "50");
+  assert.deepEqual([label.textContent, previous.disabled, next.disabled], ["1 / 3", true, true]);
+  await reply(calls[1], "fixture-page-2", 120);
+  assert.match(rows.innerHTML, /fixture-page-2/);
+  assert.deepEqual([label.textContent, previous.disabled, next.disabled], ["2 / 3", false, false]);
+
+  click(next);
+  calls[2].reject(new Error("fixture page failed"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(status.textContent, "fixture page failed");
+  assert.match(rows.innerHTML, /fixture-page-2/);
+  assert.deepEqual([label.textContent, previous.disabled, next.disabled], ["2 / 3", false, false]);
+  click(next);
+  assert.equal(calls[3].params.get("offset"), "100", "retry advances from the displayed page, without skipping the failed page");
+  await reply(calls[3], "fixture-page-3", 120);
+  assert.deepEqual([label.textContent, previous.disabled, next.disabled], ["3 / 3", false, true]);
+
+  const old = controller.load({ quiet: true });
+  network.value = "lan";
+  network.dispatchEvent(new Event("change"));
+  assert.equal(calls.length, 6, "switching filters during a refresh starts the new read immediately");
+  assert.equal(calls[4].signal.aborted, true);
+  assert.deepEqual([calls[5].params.get("access"), calls[5].params.get("offset")], ["lan", "0"]);
+  await reply(calls[5], "fixture-lan", 1);
+  await reply(calls[4], "fixture-old-remote", 120); await old;
+  assert.match(rows.innerHTML, /fixture-lan/);
+  assert.doesNotMatch(rows.innerHTML, /fixture-old-remote/);
+  assert.deepEqual([label.textContent, previous.disabled, next.disabled], ["1 / 1", true, true]);
+
+  const failing = controller.load({ quiet: true });
+  network.value = "local";
+  network.dispatchEvent(new Event("change"));
+  calls[6].reject(new Error("fixture obsolete failure")); await failing;
+  assert.equal(status.textContent, "正在汇总访问记录…", "an obsolete error cannot replace the new request's pending status");
+  assert.equal(nodes["#accessRefresh"].disabled, true, "an obsolete error cannot unlock the new request's controls");
+  await reply(calls[7], "fixture-local", 60);
+  assert.match(rows.innerHTML, /fixture-local/);
+  assert.equal(nodes["#accessRefresh"].disabled, false);
+  assert.equal(next.disabled, false);
+
+  network.value = "remote";
+  network.dispatchEvent(new Event("change"));
+  calls[8].reject(new Error("fixture filter unavailable"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(rows.innerHTML, /fixture-local/, "a failed filter refresh retains its last successful rows");
+  assert.equal(next.disabled, true, "rows from an old filter cannot provide paging for the new filter");
+  click(nodes["#accessRefresh"]);
+  assert.deepEqual([calls[9].params.get("access"), calls[9].params.get("offset")], ["remote", "0"]);
+  await reply(calls[9], "fixture-remote", 120);
+  assert.match(rows.innerHTML, /fixture-remote/);
+  assert.equal(next.disabled, false);
+  console.log("access analytics client: pagination, retry and latest filter ownership verified");
+}
+
+await verifyAccessStatsClient();
+
 const LEGACY_STATS_PAYLOAD = `  async function statsPayload(url) {
     await queueFlush();
     const filters = parseFilters(url);

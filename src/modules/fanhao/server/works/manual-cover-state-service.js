@@ -48,24 +48,29 @@ export function createManualCoverStateService({
     }
 
     const id = String(imageId || "").trim();
-    userState.manualCovers = userState.manualCovers && typeof userState.manualCovers === "object" ? userState.manualCovers : {};
-
-    if (!id) {
-      delete userState.manualCovers[work.id];
-    } else {
-      const image = (work.images || []).find((item) => item.id === id);
-      if (!image) {
-        const error = new Error("只能选择这个作品自己的图片作为封面");
-        error.statusCode = 400;
-        throw error;
-      }
-      userState.manualCovers[work.id] = {
-        imageId: image.id,
-        updatedAt: new Date().toISOString()
-      };
+    const image = id ? (work.images || []).find((item) => item.id === id) : null;
+    if (id && !image) {
+      const error = new Error("只能选择这个作品自己的图片作为封面");
+      error.statusCode = 400;
+      throw error;
     }
 
-    userStateService.save();
+    // Keep the previous map intact so a failed removal can restore its original order.
+    const previous = userState.manualCovers;
+    const covers = previous && typeof previous === "object" ? { ...previous } : {};
+    if (image) {
+      covers[work.id] = { imageId: image.id, updatedAt: new Date().toISOString() };
+    } else {
+      delete covers[work.id];
+    }
+
+    userState.manualCovers = covers;
+    try {
+      userStateService.save({ strict: true });
+    } catch (cause) {
+      userState.manualCovers = previous;
+      throw Object.assign(new Error("保存封面失败，请重试", { cause }), { statusCode: 503 });
+    }
     return {
       manualCoverId: manualCoverRecord(work.id)?.imageId || "",
       work: publicWork(work, true),

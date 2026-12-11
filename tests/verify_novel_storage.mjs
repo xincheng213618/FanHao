@@ -36,7 +36,7 @@ assert.ok(clientSource.includes('correct.textContent = "校正信息"'), "book d
 assert.ok(clientSource.includes('["books", "书库"], ["mine", "我的"], ["rankings", "排行榜"], ["manage", "管理"]'), "novel navigation must keep only primary library destinations");
 assert.ok(!clientSource.includes('["authors", "作者"]') && !clientSource.includes('["search", "搜索"]'), "author index and standalone search must not remain as navigation destinations");
 assert.ok(clientSource.includes('search.className = "novel-section-search"') && clientSource.includes('input.setAttribute("aria-label", "搜索小说")'), "novel navigation must expose a direct search field");
-assert.ok(clientSource.includes('renderHomeLoading("正在读取小说书库")'), "novel section loading must keep the home shell instead of replacing it with a bare loading state");
+assert.match(clientSource, /renderHomeLoading\((?:state\.novel\.status \|\| )?"正在读取小说书库"(?:, staging)?\)/, "novel section loading must keep the home shell instead of replacing it with a bare loading state");
 assert.match(clientSource, /function renderHomeLoading\(message(?:, target = els\.workGrid)?\)[\s\S]*?shell\.append\(renderNovelMenu\(\)\)/, "novel section loading must preserve the top menu");
 assert.ok(routerSource.includes('/novels/authors/${encodeRouteSegment(route.novelAuthor)}'), "author profiles must use standalone paths");
 assert.ok(clientSource.includes("new IntersectionObserver"), "novel lists must continue loading near the bottom");
@@ -79,15 +79,16 @@ assert.ok(collectionClientSource.includes('details.addEventListener("toggle"'), 
 assert.ok(collectionClientSource.includes("taskLogViews: new Map()"), "collection state must remember each task log viewport");
 assert.ok(collectionClientSource.includes("followLatest: maxScrollTop - log.scrollTop <= 24"), "task logs must follow new lines only while the reader remains near the bottom");
 assert.ok(collectionClientSource.includes("queueMicrotask(restoreTaskLogView)"), "expanded task logs must restore their viewport after polling renders");
-assert.ok(collectionClientSource.includes("function patchPolledTaskRows(collection)"), "collection polling must patch existing task rows");
+assert.ok(collectionClientSource.includes("function patchPolledTaskRows(collection,"), "collection polling must patch existing task rows");
 assert.ok(collectionClientSource.includes("log.append(document.createTextNode(nextText.slice(currentText.length)))"), "collection polling must append new log text when the tail is continuous");
 assert.ok(collectionClientSource.includes("function updateFactValue(item, value)"), "collection polling must update progress facts without rebuilding task details");
-assert.match(collectionClientSource, /if \(canPatchPolledTasks\(previousTasks, collection\.tasks\)\) \{\s*patchPolledTaskRows\(collection\);\s*\} else \{\s*rerender\(\);/, "collection polling must rebuild only when task structure changes");
+assert.match(collectionClientSource, /patchPolledTaskRows\(collection, \{ rebuildTaskList: !canPatchPolledTasks\(previousTasks, collection\.tasks\) \}\)/, "collection polling must rebuild only the task list when task structure changes");
 assert.ok(collectionClientSource.includes('listDescription.textContent = `共 ${formatNumber(collection.tasks.length)} 条任务记录'), "task list must show the total record count");
 assert.ok(collectionClientSource.includes('aria-label", "任务记录分页"'), "collection history must expose accessible pagination");
 assert.ok(collectionClientSource.includes('actionButton("打开验证页"'), "AliceSW captcha failures must expose the manual verification page");
-assert.ok(collectionClientSource.includes('openAliceswCredentialEditor({') && collectionClientSource.includes("retryTaskId: task.id"), "AliceSW captcha failures must connect credential setup to the original task");
-assert.ok(collectionClientSource.includes('await mutateTask(retryTaskId, "run")'), "successful AliceSW credential checks must resume the original task");
+assert.ok(collectionClientSource.includes('openAliceswCredentialEditor({') && collectionClientSource.includes("retryTaskId: task.id")
+  && collectionClientSource.includes("retryRunId: task.runId"), "AliceSW captcha failures must connect credential setup to the chosen task run");
+assert.ok(collectionClientSource.includes('await mutateTask(retryTaskId, "run", { runId: options.retryRunId })'), "successful AliceSW credential checks must resume only the originally chosen run");
 assert.ok(collectionClientSource.includes("function aliceswVerificationUrl(task = {})"), "collection tasks must diagnose AliceSW verification failures before offering retry");
 assert.ok(collectionClientSource.includes('renderAdapters(collection, { embedded: true })'), "configuration must render adapters in its own primary section");
 assert.ok(clientSource.includes('overview.className = "novel-management-overview"'), "novel management maintenance actions must use a compact overview");
@@ -356,7 +357,6 @@ async function verifyChapterCatalogPaging(dbPath, novelStore) {
   const prepare = DatabaseSync.prototype.prepare;
   const bookId = "chapter-page-fixture";
   const total = 12003;
-  const countSql = "SELECT COUNT(*) AS count FROM novel_chapters WHERE book_id = ?";
   let visits = 0, oldPath = false, createShadow = false, afterCount = null;
   try {
     writer.prepare(`INSERT INTO novel_books(id,title,source_root,source_path,relative_path,file_name,
@@ -366,11 +366,13 @@ async function verifyChapterCatalogPaging(dbPath, novelStore) {
       INSERT INTO novel_chapters(id,book_id,chapter_index,title,content,char_count,updated_at)
       SELECT ? || '-' || n, ?, n + n / 11, 'Chapter ' || n, 'fixture', 7, '2026' FROM positions`)
       .run(total, bookId, bookId);
+    const sortedIndexes = writer.prepare("SELECT chapter_index FROM novel_chapters WHERE book_id=? ORDER BY chapter_index")
+      .all(bookId).map(row => row.chapter_index);
     DatabaseSync.prototype.prepare = function (sql, ...args) {
       if (oldPath && sql.includes("SELECT sql FROM main.sqlite_schema") && sql.includes("name = 'novel_chapters'")) {
         throw new Error("fixture disables the optional ordered chapter proof");
       }
-      if (sql.includes(countSql)) {
+      if (sql.startsWith("SELECT COUNT(*) AS count") && sql.includes("FROM novel_chapters WHERE book_id = ?")) {
         if (createShadow) {
           this.exec("CREATE TEMP VIEW novel_chapters AS SELECT * FROM main.novel_chapters");
           createShadow = false;
@@ -413,16 +415,25 @@ async function verifyChapterCatalogPaging(dbPath, novelStore) {
       [{ offset: 0 }, 120, 120], [{ offset: 6000 }, 6120, 6120],
       [{ offset: 11000 }, 11120, 1003], [{ offset: 11000, order: "desc" }, 11120, 1003],
       [{ offset: 11990 }, total, 13], [{ offset: 999999 }, total, 3],
-      [{ anchor: 11722 }, 11760, 363], [{ anchor: 120, order: "desc" }, 12000, 123]
+      [{ anchor: 11722 }, 10800, 1323], [{ anchor: 134, order: "desc" }, 12000, 123],
+      [{ anchor: 999999 }, total, 3], [{ anchor: 999999, order: "desc" }, 120, 120]
     ]) {
       oldPath = true;
       const before = await page(params);
       oldPath = false;
       const after = await page(params);
       assert.equal(after.wire, before.wire);
-      assert.deepEqual([before.visits, after.visits], [beforeVisits, afterVisits]);
       const body = JSON.parse(after.wire);
       assert.deepEqual([body.total, body.filteredTotal], [9, total], "offset uses the exact snapshot count, not stale book metadata");
+      if (params.anchor) {
+        const descending = params.order === "desc";
+        const ordered = descending ? sortedIndexes.toReversed() : sortedIndexes;
+        const earlier = ordered.filter(index => descending ? index > params.anchor : index < params.anchor).length;
+        const expectedOffset = Math.floor(Math.min(earlier, total - 1) / body.limit) * body.limit;
+        assert.equal(body.offset, expectedOffset, `the ${params.order || "asc"} anchor page uses the sorted chapter rank`);
+        assert.deepEqual(body.chapters.map(chapter => chapter.index), ordered.slice(expectedOffset, expectedOffset + body.limit));
+      }
+      assert.deepEqual([before.visits, after.visits], [beforeVisits, afterVisits]);
     }
     const lastPage = { offset: 999999 };
     const beforeCommit = await page(lastPage);
@@ -435,6 +446,15 @@ async function verifyChapterCatalogPaging(dbPath, novelStore) {
     const afterCommit = JSON.parse((await page(lastPage)).wire);
     assert.equal(afterCommit.filteredTotal, total + 1);
     assert.equal(afterCommit.chapters.at(-1).index, 999999);
+
+    const anchorPage = { anchor: 135, order: "desc" };
+    const beforeRankChange = await page(anchorPage);
+    assert.equal(JSON.parse(beforeRankChange.wire).offset, 11880);
+    afterCount = () => writer.prepare("DELETE FROM novel_chapters WHERE book_id=? AND id=?").run(bookId, `${bookId}-next`);
+    assert.deepEqual(await page(anchorPage), beforeRankChange, "anchor rank and page share the snapshot during a WAL commit");
+    const afterRankChange = JSON.parse((await page(anchorPage)).wire);
+    assert.equal(afterRankChange.offset, 11760);
+    assert.ok(afterRankChange.chapters.some(chapter => chapter.index === anchorPage.anchor));
   } finally {
     DatabaseSync.prototype.prepare = prepare;
     writer.prepare("DELETE FROM novel_chapters WHERE book_id=?").run(bookId);
@@ -448,7 +468,7 @@ function verifyBookTextSearchMaterialization(dbPath, novelStore, book) {
   let chapterRows = 0;
   DatabaseSync.prototype.prepare = function (sql, ...args) {
     const statement = prepare.call(this, sql, ...args);
-    if (!sql.includes("SELECT id, chapter_index, title, content FROM novel_chapters")) return statement;
+    if (!sql.includes("SELECT id, chapter_index, title, content") || !sql.includes("FROM novel_chapters")) return statement;
     const iterate = statement.iterate;
     statement.iterate = function* (...params) {
       for (const row of iterate.call(this, ...params)) {
@@ -477,17 +497,15 @@ function verifyBookTextSearchMaterialization(dbPath, novelStore, book) {
 
     // Existing SQLite files can contain text with NULs and values stored as BLOBs.
     const db = new DatabaseSync(dbPath);
-    let visibleNulText;
     try {
       const update = db.prepare("UPDATE novel_chapters SET content = ? WHERE book_id = ? AND chapter_index = ?");
       update.run("入夜　𠀀星 　晴。abc[.+]", book.id, 242);
       update.run("折叠字母 KELVIN ſOUL 以及 1076。", book.id, 243);
       update.run("前缀\0𠀀星 ASCII Marker", book.id, 244);
       update.run(new Uint8Array([65, 0, 66]), book.id, 245);
-      visibleNulText = db.prepare("SELECT content FROM novel_chapters WHERE book_id = ? AND chapter_index = 244").get(book.id).content;
     } finally { db.close(); }
     const supplementary = search("𠀀星", 241);
-    assert.deepEqual(supplementary.matches.map(row => row.index), visibleNulText.includes("𠀀星") ? [242, 244] : [242]);
+    assert.deepEqual(supplementary.matches.map(row => row.index), [242, 244]);
     const [match] = supplementary.matches;
     assert.deepEqual([match.before, match.match, match.after], ["入夜 ", "𠀀星", " 晴。abc[.+]"]);
     assert.equal(chapterRows, 3, "both SQL candidates and the legacy non-text row keep the JavaScript check");
@@ -501,7 +519,7 @@ function verifyBookTextSearchMaterialization(dbPath, novelStore, book) {
     assert.deepEqual(numeric.matches.map(row => [row.index, row.match]), [[243, "1076"]]);
     assert.equal(chapterRows, 2);
     const nulTail = search("ascii marker", 243);
-    assert.deepEqual(nulTail.matches.map(row => row.index), visibleNulText.includes("ASCII Marker") ? [244] : []);
+    assert.deepEqual(nulTail.matches.map(row => row.index), [244]);
     assert.equal(chapterRows, 2, "the SQLite prefilter keeps candidate text after an embedded NUL");
     assert.deepEqual(search("No ASCII value matches").matches, []);
     assert.equal(chapterRows, 1, "an ASCII miss materializes only the legacy non-text row");

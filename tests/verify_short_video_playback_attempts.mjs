@@ -196,6 +196,16 @@ for (const { seen, retained, expected } of [
   assert.equal(f.player.paused, seen, "a pending promoted resume leaves native media paused");
 }
 
+for (const progressMs of [0, 850]) {
+  const f = fixture();
+  f.context.shortVideoSeekCheckpoints.read = id => id === "a" ? { checkpoint: { progressMs } } : null;
+  delete f.player.dataset.primaryControlsBound;
+  f.start("promote", { expectPlay: progressMs === 0 });
+  assert.deepEqual(f.calls.filter(Array.isArray), [["attach-controls", "a", true], ["playback-intent", true, true]],
+    "swiping to a pending seek after reopening must preserve resume without an in-memory write");
+  assert.equal(f.player.dataset.shortVideoWatchGated, progressMs > 0 ? "1" : undefined);
+}
+
 for (const paintedTime of [6.533, .1]) {
   const f = fixture();
   const previousPlayer = {

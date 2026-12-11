@@ -321,9 +321,12 @@ function verifyIncompleteSourceScan() {
     fs.readdirSync = readDirectory;
   }
 
+  const metadataUrl = "https://example.invalid/v/metadata";
+  db.prepare("INSERT INTO local_works(work_id, local_path) VALUES(9, ?)").run(metadataUrl);
   fs.unlinkSync(videoPath);
   const result = sync(sources);
   assert.deepEqual(result.removedWorkIds, ["9"], "a complete scan still removes confirmed missing media");
   assert.equal(library.worksById.has("9"), false);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM local_files WHERE work_id=9").get().count, 0);
+  assert.deepEqual(db.prepare("SELECT local_path FROM local_works WHERE work_id=9").all().map((row) => row.local_path), [metadataUrl]);
 }

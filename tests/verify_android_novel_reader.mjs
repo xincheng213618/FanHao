@@ -286,6 +286,177 @@ test("remote progress timeout is finite and its rejection drains the latest samp
   await h.resolvePost(1);
 }, true);
 
+test("remote progress queues keep newer optimistic progress when the older write succeeds", async (h) => {
+  const entry = localEntry("remote-one");
+  entry.book.catalogRevision = "33333333-3333-4333-8333-333333333333";
+  const opening = h.api.renderNovelReader("remote-one", 1);
+  await settle();
+  h.fetches[0].wait.resolve(h.ownRemotePayload({ book: entry.book, chapter: entry.chapters[0] }));
+  await opening;
+  h.runFrames();
+  h.setRatio(0.2);
+  h.api.__test.saveReaderProgress();
+  h.setRatio(0.8);
+  h.api.__test.saveReaderProgress();
+  assert.equal(h.posts.length, 1);
+  const older = h.posts[0];
+  older.wait.resolve({ progress: older.data });
+  await settle();
+  assert.equal(h.posts.length, 2);
+  assertNear(h.state.book.progress.scrollRatio, 0.8, "an older success must not roll back current progress while the next write is pending");
+  h.posts[1].wait.reject(new Error("Synthetic temporary write failure"));
+  await settle();
+  assertNear(h.state.book.progress.scrollRatio, 0.8, "the latest position remains available after a failed save");
+});
+
+for (const [name, status, nextOwner, savedAt, expectedRatio] of [
+  ["temporary failure", 503, "account:first", "2026-01-01T00:00:00.000Z", 0.8],
+  ["different account", 503, "account:second", "2026-01-01T00:00:00.000Z", 0.25],
+  ["same account after re-login", 503, "re-login", "2026-01-01T00:00:00.000Z", 0.25],
+  ["catalog conflict", 409, "account:first", "2026-01-01T00:00:00.000Z", 0.25],
+  ["newer server progress", 503, "account:first", "9999-01-01T00:00:00.000Z", 0.25]
+]) {
+  test(`remote progress resume after navigation respects ${name}`, async (h) => {
+    const entry = localEntry("remote-one");
+    const chapter = entry.chapters[0];
+    const catalogRevision = "33333333-3333-4333-8333-333333333333";
+    const sourceRealm = "server:00000000-0000-4000-8000-000000000001";
+    const anchor = { chapterId: chapter.id, catalogRevision, sourceRealm };
+    entry.book = {
+      ...entry.book, catalogRevision, sourceRealm,
+      progress: { ...entry.book.progress, chapterId: chapter.id, catalogRevision }
+    };
+    const openChapter = async (book) => {
+      const opening = h.api.renderNovelReader(book.id, 1, undefined, anchor);
+      await settle();
+      h.fetches.at(-1).wait.resolve(h.ownRemotePayload({ book, chapter }));
+      await opening;
+      h.runFrames();
+    };
+    h.setAccount("account:first");
+    await openChapter(entry.book);
+    h.setRatio(0.8);
+    h.api.__test.saveReaderProgress();
+    h.leave();
+    h.posts[0].wait.reject(Object.assign(new Error("Synthetic failed progress write"), { status }));
+    await settle();
+    assert.equal(h.posts.length, 2, "leaving the reader flushes the visible position");
+    h.posts[1].wait.reject(Object.assign(new Error("Synthetic failed route flush"), { status }));
+    await settle();
+    if (nextOwner === "re-login") {
+      h.setAccount("guest");
+      h.setAccount("account:first");
+    } else if (nextOwner !== "account:first") h.setAccount(nextOwner);
+
+    await openChapter({ ...entry.book, progress: { ...entry.book.progress, updatedAt: savedAt } });
+    assertNear(h.api.__test.captureReaderRatio(), expectedRatio, `restored ratio after ${name}`);
+  }, name === "temporary failure" && mutate(
+    "const candidate = failedRemoteProgress.get(key);", "const candidate = null;"
+  ));
+}
+
+for (const [name, displayCacheFirst, userRatio, expectedRatio, control, serverChapterIndex = 1] of [
+  ["untouched cached position", true, null, 0.4, mutate(
+    "if (isAtPassiveResumePosition(session.passiveResumePosition, ratio)) return;", ""
+  )],
+  ["fast live response", false, null, 0.4, mutate(
+    "const restoreRatio = restoreConfirmedProgress ? undefined : cachedRatio;", "const restoreRatio = cachedRatio;"
+  )],
+  ["user movement in cached chapter", true, 0.6, 0.6],
+  ["leaving before the live response", true, null, null],
+  ["server progress in a different chapter", true, null, 0, mutate(
+    "session.passiveResumePosition = restoreConfirmedProgress && !progressMatchesChapter(data.book, data.chapter) ? { ratio: null } : null;",
+    "session.passiveResumePosition = null;"
+  ), 2]
+]) {
+  test(`remote progress resume with a newer live position after ${name}`, async (h) => {
+    const entry = localEntry("remote-one");
+    const chapter = entry.chapters[0];
+    const firstOpen = h.api.renderNovelReader(entry.book.id, 1);
+    await settle();
+    const initial = h.ownRemotePayload({ book: entry.book, chapter });
+    const path = h.fetches[0].path;
+    h.fetches[0].wait.resolve(initial);
+    await firstOpen;
+    h.runFrames();
+    h.setRatio(0.8);
+    h.api.__test.saveReaderProgress();
+    h.leave();
+    for (let index = 0; index < 2; index += 1) {
+      h.posts[index].wait.reject(Object.assign(new Error("Synthetic unavailable progress API"), { status: 503 }));
+      await settle();
+    }
+
+    h.cached.set(path, { updatedAt: "2026-01-01", payload: initial });
+    const reopened = h.api.renderNovelReader(entry.book.id, 1);
+    await settle();
+    if (displayCacheFirst) {
+      h.runFrames();
+      assertNear(h.api.__test.captureReaderRatio(), 0.8, "a cached chapter can show the unsynced position while the live read is pending");
+      if (userRatio === null) {
+        h.runTimers(80);
+        assert.equal(h.posts.length, 2, "automatic restoration must not upload the speculative cached position");
+      } else h.setRatio(userRatio);
+    }
+    if (expectedRatio === null) h.leave();
+    h.fetches.at(-1).wait.resolve(h.ownRemotePayload({
+      book: {
+        ...entry.book,
+        progress: { ...entry.book.progress, chapterIndex: serverChapterIndex, scrollRatio: 0.4, updatedAt: "9999-01-01T00:00:00.000Z" }
+      }, chapter
+    }));
+    await reopened;
+    h.runFrames();
+    if (expectedRatio === null) {
+      assert.equal(h.posts.length, 2, "leaving untouched cache before a live read must not write the speculative position");
+      return;
+    }
+    assertNear(h.api.__test.captureReaderRatio(), expectedRatio, `restored ratio after ${name}`);
+    if (serverChapterIndex !== 1) {
+      assert.equal(h.state.book.progress.chapterIndex, serverChapterIndex);
+      h.runTimers(80);
+      h.leave();
+      assert.equal(h.posts.length, 2, "a passive restore must not replace newer server progress in another chapter");
+      return;
+    }
+    h.leave();
+    assertNear(h.posts.at(-1).data.scrollRatio, expectedRatio, "leaving saves the visible position");
+  }, control);
+}
+
+for (const nextOwner of ["account:second", "account:first"]) {
+  test(`remote progress queues retire unsent positions after account change to ${nextOwner}`, async (h) => {
+    const entry = localEntry("remote-one");
+    const openChapter = async () => {
+      const opening = h.api.renderNovelReader("remote-one", 1);
+      await settle();
+      h.fetches.at(-1).wait.resolve(h.ownRemotePayload({ book: entry.book, chapter: entry.chapters[0] }));
+      await opening;
+      h.runFrames();
+    };
+    h.setAccount("account:first");
+    await openChapter();
+    h.setRatio(0.2);
+    h.api.__test.saveReaderProgress();
+    h.setRatio(0.8);
+    h.api.__test.saveReaderProgress();
+    assert.equal(h.posts.length, 1);
+    h.leave();
+    h.setAccount("guest");
+    h.setAccount(nextOwner);
+    await openChapter();
+    h.setRatio(0.35);
+    h.api.__test.saveReaderProgress();
+    assert.equal(h.posts.length, 2, "the current account can submit independently");
+    await h.resolvePost(1);
+    await h.resolvePost(0);
+    assert.equal(h.posts.length, 2, "a queued sample from an old session must not be sent after the current session's save");
+    assert.deepEqual(h.posts.map(post => post.options.accountScope?.owner), ["account:first", nextOwner]);
+    assert.notEqual(h.posts[0].options.accountScope.revision, h.posts[1].options.accountScope.revision);
+    assertNear(h.state.book.progress.scrollRatio, 0.35, "current session keeps its reading position");
+  });
+}
+
 test("remote refresh preserves the visible cached chapter position", async (h) => {
   const entry = localEntry("remote-one", 0.25);
   const chapter = entry.chapters[0];
@@ -426,6 +597,33 @@ test("failed prefetch during chapter cache read falls back to foreground loading
   assert.equal(h.state.chapter.content, body.chapter.content);
 });
 
+test("pending prefetch failure after the chapter joins it falls back to foreground loading", async (h) => {
+  const { path, cache, opening, prefetch, body } = await readerWaitingOnChapterCache(h);
+  cache.resolve(null);
+  await settle();
+  assert.equal(h.fetches.filter(request => request.path === path).length, 1, "a viable prefetch does not start another GET");
+  prefetch.wait.reject(new Error("Synthetic late prefetch failure"));
+  await settle();
+  const requests = h.fetches.filter(request => request.path === path);
+  assert.equal(requests.length, 2, "the current chapter must try its own read after the joined prefetch fails");
+  requests[1].wait.resolve(body);
+  await opening;
+  assert.equal(h.state.chapter.content, body.chapter.content);
+});
+
+test("account change after joining a prefetch retires its foreground fallback", async (h) => {
+  h.setAccount("account:old-reader");
+  const { path, cache, opening, prefetch } = await readerWaitingOnChapterCache(h);
+  cache.resolve(null);
+  await settle();
+  h.setAccount("account:new-reader");
+  const previousView = h.els.viewContent.innerHTML;
+  prefetch.wait.reject(new Error("Synthetic retired owner's prefetch failure"));
+  await opening;
+  assert.equal(h.fetches.filter(request => request.path === path).length, 1, "a retired reader must not start a fetch for the new account");
+  assert.equal(h.els.viewContent.innerHTML, previousView, "a retired prefetch must not replace the current surface with its error");
+});
+
 test("account change during chapter cache read does not join a previous owner's prefetch", async (h) => {
   h.setAccount("account:old-reader");
   const { path, cache, opening, prefetch, body } = await readerWaitingOnChapterCache(h);
@@ -554,6 +752,64 @@ test("a late summary lookup after deletion cannot repopulate the shelf cache", a
   assert.equal(await pending, null);
   assert.equal(h.api.__test.localBooks.has("local:a"), false);
   assert.equal(h.books.has("local:a"), false);
+});
+
+test("a late local removal does not pull a newer reader back to the shelf", async (h) => {
+  await h.api.renderNovelDetail("local:a");
+  const remove = h.els.viewContent.querySelectorAll("button").find((button) => button.textContent === "移除本地");
+  assert(remove, "the actual local detail must expose a removal button");
+  const deletion = h.queueDelete("local:a");
+  remove.click();
+  await settle();
+  assert(h.storageCalls.some((call) => call.kind === "delete" && call.id === "local:a"));
+  await h.api.renderNovelReader("local:b", 1);
+  const before = h.statuses.length;
+  deletion.resolve();
+  await settle();
+  assert.equal(h.books.has("local:a"), false, "the confirmed storage operation must still commit");
+  assert.equal(h.api.__test.localBooks.has("local:a"), false);
+  assert.equal(h.state.book.id, "local:b");
+  assert.equal(h.navigations.length, 0, "the older detail must not reset the active navigation stack");
+  assert.equal(h.statuses.length, before, "the older detail must not overwrite current reader feedback");
+}, mutate("const current = page?.isActive();", "const current = Boolean(page);"));
+
+test("a failed local removal keeps the current detail usable for retry", async (h) => {
+  await h.api.renderNovelDetail("local:a");
+  const remove = h.els.viewContent.querySelectorAll("button").find((button) => button.textContent === "移除本地");
+  const failed = h.queueDelete("local:a");
+  remove.click();
+  failed.reject(new Error("synthetic storage failure"));
+  await settle();
+  assert.equal(h.books.has("local:a"), true);
+  assert.equal(h.navigations.length, 0);
+  assert.deepEqual(h.statuses.at(-1), ["移除失败：synthetic storage failure", "error"]);
+  const retry = h.queueDelete("local:a");
+  remove.click();
+  retry.resolve();
+  await settle();
+  assert.equal(h.books.has("local:a"), false);
+  assert.equal(h.navigations.at(-1)?.[0], "novels");
+});
+
+test("a late local removal refreshes the returned shelf without resetting navigation", async (h) => {
+  await h.api.renderNovelDetail("local:a");
+  const remove = h.els.viewContent.querySelectorAll("button").find((button) => button.textContent === "移除本地");
+  const deletion = h.queueDelete("local:a");
+  remove.click();
+  await settle();
+  h.api.__test.listState.source = "local";
+  await h.api.renderNovelList();
+  assert(h.els.viewContent.textContent.includes("Book local:a"), "the returned shelf loaded before the deletion committed");
+  const before = h.statuses.length;
+  deletion.resolve();
+  await settle();
+  assert.equal(h.books.has("local:a"), false);
+  assert.equal(h.books.has("local:b"), true);
+  assert.deepEqual(h.viewRenders, ["preserving"]);
+  assert.equal(h.navigations.length, 0);
+  assert.equal(h.statuses.length, before);
+  await h.api.renderNovelList();
+  assert(!h.els.viewContent.textContent.includes("Book local:a"));
 });
 
 test("a late shelf list after deletion cannot restore a deleted summary", async (h) => {
@@ -696,7 +952,7 @@ let layeredControls = 0;
 const failures = [];
 const optionsFor = (item) => ({
   deferSaves: /late .*save|late local progress|local progress responses/.test(item.name),
-  deferPosts: /remote progress writes serialize|remote progress queues|remote progress timeout/.test(item.name)
+  deferPosts: /remote progress writes serialize|remote progress queues|remote progress timeout|remote progress resume/.test(item.name)
 });
 for (const item of tests) {
   if (!process.argv.includes("--negative-only")) {

@@ -26,6 +26,8 @@ const store = createMusicStore({ dbPath, roots: [] });
 const originalPrepare = DatabaseSync.prototype.prepare;
 let measuring = false;
 let executions = 0;
+let versionChecks = 0;
+let publicationChecks = 0;
 let connection = null;
 let serial = 0;
 let scenarios = 0;
@@ -40,7 +42,9 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
       if (typeof value !== "function") return value;
       if (key !== "get" && key !== "all") return value.bind(target);
       return (...parameters) => {
-        executions += 1;
+        if (sql === "PRAGMA main.data_version") versionChecks += 1;
+        else if (sql.includes("FROM main.music_meta WHERE key = 'scan_publication'")) publicationChecks += 1;
+        else executions += 1;
         return value.apply(target, parameters);
       };
     }
@@ -51,6 +55,8 @@ try {
   store.saveProgress("track-0", { position_ms: 42000, played: true });
   const cold = readSummary();
   assert.ok(cold.sql > 0, "the counter observes actual SQLite executions on a cold read");
+  assert.equal(cold.versionChecks, 1);
+  assert.equal(cold.publicationChecks, 1);
   const facets = store.facets();
   const facetCache = MUSIC_FACET_CACHE.get(connection);
   assertCacheHit(cold.value);
@@ -548,14 +554,18 @@ async function verifyTopPlayedJoinWork() {
 
 function readSummary() {
   executions = 0;
+  versionChecks = 0;
+  publicationChecks = 0;
   measuring = true;
-  try { return { value: store.summary(), sql: executions }; }
+  try { return { value: store.summary(), sql: executions, versionChecks, publicationChecks }; }
   finally { measuring = false; }
 }
 
 function assertCacheHit(previous, message = "a write with no public track effect must preserve the warm cache") {
   const result = readSummary();
   assert.equal(result.sql, 0, message);
+  assert.equal(result.versionChecks, 1, "warm reads still check whether another connection committed");
+  assert.ok(result.publicationChecks <= 1, "a commit can require at most one publication lookup");
   assert.strictEqual(result.value, previous, message);
 }
 

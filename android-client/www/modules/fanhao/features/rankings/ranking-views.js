@@ -1,7 +1,7 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-c4f42b9a8348";
-import { cacheAgeText, captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../../../js/cache.js?v=assets-c4f42b9a8348";
+import { fetchJson } from "../../../../js/api.js?v=assets-c54e60da5230";
+import { cacheAgeText, captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../../../js/cache.js?v=assets-c54e60da5230";
 import { formatDate, formatNumber } from "../../../../js/format.js";
-import { absoluteUrl, imageUrlForWork, precacheImage } from "../../../../js/image.js?v=assets-c4f42b9a8348";
+import { absoluteUrl, imageUrlForWork, precacheImage } from "../../../../js/image.js?v=assets-c54e60da5230";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
 
 const STORAGE_KEY = "fanhao.android.rankingKey";

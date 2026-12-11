@@ -12,13 +12,13 @@ if (!negativeOnly) {
 }
 if (!caseOption) {
   const source = fs.readFileSync(new URL("../public/modules/novels/novel-page.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-  const catchOwner = 'if (!isCurrentNavigation(navigation)) return false;\n      finishNavigation(navigation);\n      state.novel.loading = false;\n      state.novel.status = error.message || "书籍详情读取失败";';
+  const catchOwner = 'if (!isCurrentNavigation(navigation) || retireRemovedEntry()) return false;\n      finishNavigation(navigation);\n      state.novel.loading = false;\n      state.novel.status = error.message || "书籍详情读取失败";';
   for (const control of [
     { name: "visible target metadata failure", pattern: "book metadata recovery exposes a failed direct link and retries its target ignore-abort",
       marker: "bookRecovery = { owner: navigation.id, bookId: String(bookId), message: state.novel.status,", replacement: "if (false) bookRecovery = { owner: navigation.id, bookId: String(bookId), message: state.novel.status,",
       failure: /a failed direct book link must expose its metadata error instead of claiming that the library is empty/ },
     { name: "obsolete retry failure ownership", pattern: "book metadata recovery retires late retry failure after newer navigation ignore-abort",
-      marker: catchOwner, replacement: catchOwner.replace("if (!isCurrentNavigation(navigation)) return false;", ""),
+      marker: catchOwner, replacement: catchOwner.replace("!isCurrentNavigation(navigation) || ", ""),
       failure: /late metadata retry completion must preserve the newer reader DOM and status/ },
     { name: "new composing search preservation", pattern: "book metadata recovery keeps newer composing search and focus on retry success ignore-abort",
       marker: "if (reuseBookRecoveryMenu()) return;", replacement: "",

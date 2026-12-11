@@ -585,7 +585,33 @@ try {
     await assert.rejects(f.service.start(), { code: "TRANSCODE_CLOSE_UNCONFIRMED" });
     const rejected = f.request().res; await until(() => rejected.writableFinished, "new request rejected"); assert.equal(rejected.status, 503);
     await closeFake(f.children[0], null, "SIGKILL");
+    assert.equal(f.service.diagnostics().accepting, false, "late close cannot undo an explicit stop");
     await f.service.start(); assert.equal(f.service.diagnostics().active, 0);
+  });
+
+  await scenario("late child closes recover playback without an explicit restart", async () => {
+    const f = fixture({ concurrency: 2, capacity: 3, childCloseTimeoutMs: 20 });
+    const first = f.request();
+    const second = f.request().res;
+    const queued = f.request().res;
+    await f.child(1);
+    first.res.destroy();
+    await until(() => second.writableFinished && queued.writableFinished, "a close timeout cancels existing requests");
+    assert.equal(second.status, 503);
+    assert.equal(queued.status, 503);
+    await closeFake(f.children[0], null, "SIGKILL");
+    const blocked = f.request().res;
+    assert.equal(blocked.status, 503, "another cancelled child still owns a slot");
+    assert.equal(f.children.length, 2);
+
+    await closeFake(f.children[1], null, "SIGKILL");
+    const recovered = f.request().res;
+    const child = await f.child(2);
+    child.stdout.write("recovered");
+    await closeFake(child);
+    await until(() => recovered.writableFinished, "the first request after recovery completes");
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.body, "recovered");
   });
 
   await scenario("bounded stderr logging and unchanged codec/remux arguments", async () => {

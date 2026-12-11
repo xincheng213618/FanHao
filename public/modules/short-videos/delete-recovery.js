@@ -3,6 +3,13 @@ const PENDING_STORAGE_KEY = "fanhao.short-video.delete.pending.v1";
 const PENDING_STORAGE_VERSION = 1;
 const PENDING_STATUSES = new Set(["running", "cleanup_pending", "rollback_pending"]);
 const TERMINAL_STATUSES = new Set(["completed", "rolled_back"]);
+const activeDeleteActions = new WeakSet();
+
+export function beginShortVideoDeleteAction(recovery) {
+  if (activeDeleteActions.has(recovery) || recovery.hasPending()) return null;
+  activeDeleteActions.add(recovery);
+  return () => activeDeleteActions.delete(recovery);
+}
 
 export function createShortVideoDeleteRecoveryController(options = {}) {
   const api = options.api;
@@ -49,7 +56,7 @@ export function createShortVideoDeleteRecoveryController(options = {}) {
 
   async function pollNow() {
     const current = active;
-    if (!current || current.terminal || disposed) return snapshot();
+    if (!current || current.terminal || current.recovering || disposed) return snapshot();
     const { token, jobId } = current;
     cancelPoll();
     try {
@@ -76,7 +83,9 @@ export function createShortVideoDeleteRecoveryController(options = {}) {
   async function recover() {
     const current = active;
     if (!current || current.terminal || current.manualIntervention || !current.recoverable || current.recovering || disposed) return snapshot();
-    const { token, jobId } = current;
+    const { jobId } = current;
+    const token = ++generation;
+    current.token = token;
     cancelPoll();
     active.recovering = true;
     active.error = "";
@@ -122,6 +131,8 @@ export function createShortVideoDeleteRecoveryController(options = {}) {
 
   function applyJob(job, token) {
     if (!isCurrent(token, job.id)) return;
+    const manualIntervention = job.manualInterventionRequired || job.processRestartRequired;
+    active.waitingForOwner = job.pending && job.stalled && !job.recoverable && !manualIntervention;
     if (job.status === "completed") {
       active = {
         ...active,
@@ -155,7 +166,7 @@ export function createShortVideoDeleteRecoveryController(options = {}) {
         : active.kind;
     active.recoverable = job.recoverable;
     active.recovering = false;
-    active.manualIntervention = job.manualInterventionRequired || (job.stalled && !job.recoverable);
+    active.manualIntervention = manualIntervention;
     active.processRestartRequired = job.processRestartRequired;
     active.error = job.error;
     persistActive();
@@ -283,10 +294,10 @@ function pendingMessage(state) {
   const base = state.kind === "cleanup"
     ? `资料库记录已移除，正在安全清理${state.cleanupPendingFiles > 0 ? `${state.cleanupPendingFiles} 个文件` : "文件"}（任务 #${state.jobId}）`
     : `删除尚未生效，正在安全恢复（任务 #${state.jobId}）`;
-  const manual = state.manualIntervention
-    ? state.processRestartRequired ? "\n需要人工处理，请重启服务后再恢复。" : "\n需要人工处理，请人工检查后再恢复。"
-    : "";
-  return state.error ? `${base}${manual}\n${state.error}` : `${base}${manual}`;
+  const detail = state.manualIntervention
+    ? state.processRestartRequired ? "需要人工处理，请重启服务后再恢复。" : "需要人工处理，请人工检查后再恢复。"
+    : state.waitingForOwner ? "任务仍由原进程持有，正在等待状态更新。" : "";
+  return [base, detail, state.error].filter(Boolean).join("\n");
 }
 
 function parseStoredPendingJob(raw) {

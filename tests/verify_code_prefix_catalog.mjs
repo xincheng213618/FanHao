@@ -6,7 +6,9 @@ import { routeCatalogApi } from "../src/modules/fanhao/server/catalog/routes.js"
 import { readJsonBody } from "../src/platform/server/request-io.js";
 import { createStudioService } from "../src/modules/fanhao/server/catalog/studio-service.js";
 import { createWorkClassificationService } from "../src/modules/fanhao/server/works/work-classification-service.js";
+import { createWorkFilterService } from "../src/modules/fanhao/server/works/work-filter-service.js";
 import { createMissingCodeSearchService } from "../src/modules/fanhao/server/works/missing-code-search-service.js";
+import { createWorkPresenterService } from "../src/modules/fanhao/server/works/presenter-service.js";
 import {
   codePrefixMatches,
   normalizeRequestedCodePrefix,
@@ -313,7 +315,106 @@ service.detailPayload("IPX", prefixUrl("sort=videos&probe=oldest"));
 assert.equal(sortCalls, beforeInvalidation + 1);
 verifyStudioVisibility();
 verifyStudioCacheBounds();
+verifyRemotePrefixCatalogue();
 console.log("code-prefix-catalog: ok (paging reuse, fresh metadata/visibility/library, account isolation, bounded invalidation, studio visibility and bounded sources)");
+
+function verifyRemotePrefixCatalogue() {
+  let libraryStamp = 0;
+  let makerReads = 0;
+  let remoteReads = 0;
+  let revision = 0;
+  const remoteA = { code: "IPX-004", title: "Remote catalogue title", date: "2026-11-24",
+    updatedAt: "2026-12-09T01:02:03.000Z", coverUrl: "https://covers.invalid/a.jpg",
+    detailUrl: "https://javdb.com/v/test", actors: ["Fixture actor"] };
+  const remoteB = { code: "IPX-005", date: "2026-10-24" };
+  const native = [localWork("1", "IPX-001"), localWork("2", "IPX-02")];
+  const missing = [missingWork("101", "IPX-003")];
+  let remote = [{ code: "IPX-002" }, { code: "IPX-003" }, remoteA, { code: "PXV-004" }, remoteB];
+  const filters = createWorkFilterService();
+  const service = createCodePrefixService({
+    clampInteger: (value, fallback) => Number(value || fallback),
+    dedupeWorksForDisplay: (works) => works,
+    fastMissingCodeSearch: (prefix) => prefix === "IPX" ? missing : [],
+    filterWorkList: filters.filter,
+    getCoreDb: () => ({ prepare: () => ({ all: () => { makerReads++; return []; } }) }),
+    getLibrary: () => ({ worksById: new Map(native.map((work) => [work.id, work])) }),
+    getStamp: () => libraryStamp,
+    pagedWorksPayload(works, url, extra) {
+      const limit = Number(url.searchParams.get("limit") || 48);
+      const offset = Number(url.searchParams.get("offset") || 0);
+      return { ...extra, total: works.length, works: works.slice(offset, offset + limit) };
+    },
+    remotePrefixMetadata: {
+      revision: () => revision,
+      readPrefix(prefix, { family }) {
+        remoteReads++;
+        if (prefix === "IPX") return remote;
+        if (prefix === "SNOS") return [{ code: "SNOS-001" }];
+        if (prefix === "FC2" && family) return [{ code: "FC2-PPV-100001" }];
+        return [];
+      }
+    },
+    remotePrefixCoverUrl: (url) => url ? `/media/remote-image?url=${encodeURIComponent(url)}` : "",
+    sortWorkList: (works) => [...works].sort((a, b) => String(b.infoSummary?.releaseDate || "").localeCompare(a.infoSummary?.releaseDate || "")),
+    workClassificationService: createWorkClassificationService({}),
+    workFacets: filters.facets
+  });
+  const index = () => service.summaries(new URL("http://fixture/api/code-prefixes"));
+  const detail = (query = "", prefix = "IPX") => service.detailPayload(prefix, new URL(`http://fixture/api/code-prefixes/${prefix}?${query}`));
+  assert.deepEqual(index().prefixes.map(({ prefix, localCount }) => [prefix, localCount]), [["IPX", 2]]);
+  const available = detail("includeMissingLocal=0");
+  assert.deepEqual(available.works.map(({ id }) => id), ["1", "2"]);
+  assert.deepEqual([available.codePrefix.localCount, available.codePrefix.missingCount, available.codePrefix.knownCount], [2, 3, 5]);
+  assert.deepEqual([available.facets.missingLocal, available.facets.info], [3, 2]);
+  const first = detail("includeMissingLocal=0&filter=missingLocal&limit=1");
+  const second = detail("includeMissingLocal=0&filter=missingLocal&limit=1&offset=1");
+  assert.equal(first.total, 3);
+  assert.equal(first.works[0].id, "remote-prefix:ipx004");
+  assert.equal(first.works[0].remotePrefixOnly, true);
+  assert.equal(first.works[0].missingLocal, true);
+  assert.equal(first.works[0].modifiedAt, remoteA.updatedAt);
+  assert.deepEqual(first.works[0].infoSummary.actors, remoteA.actors);
+  assert.ok(first.works[0].remoteCoverUrl.startsWith("/media/remote-image?"));
+  assert.equal(first.works[0].javdbUrl, remoteA.detailUrl);
+  assert.equal(second.works[0].javdbUrl, "https://javdb.com/search?q=IPX-005&f=all");
+  const presenter = createWorkPresenterService({
+    dbBoolOrNull: () => null,
+    displayPersonForWork: () => null,
+    displayWorkTitle: (value) => value,
+    firstPresentValue: (...values) => values.find((value) => value != null) ?? null,
+    localWorkMarkers: () => [],
+    proxiedRemoteImageUrl: (url) => url,
+    publicActorProfile: () => null,
+    publicCoreWorkCover: () => assert.fail("a metadata-only prefix card has no local cover ID"),
+    uniqueTextArray: () => [],
+    workInfoFacetRow: () => assert.fail("a metadata-only prefix card has no core work ID")
+  });
+  const dto = presenter.publicWork(first.works[0], true);
+  assert.equal(dto.remotePrefixOnly, true);
+  assert.equal(dto.javdbUrl, remoteA.detailUrl);
+  assert.deepEqual(dto.infoSummary.actors, remoteA.actors);
+  assert.deepEqual([dto.videoCount, dto.playableCount, dto.canGenerateCover, dto.videos], [0, 0, false, []]);
+  assert.deepEqual(detail("filter=info,missingLocal").works.map(({ id }) => id), ["remote-prefix:ipx004", "remote-prefix:ipx005"]);
+  assert.equal(remoteReads, 1, "all requests for one prefix share the same source until refresh");
+  assert.equal(detail("", "SNOS").codePrefix.localCount, 0);
+  assert.equal(detail("family=1", "FC2").codePrefix.missingCount, 1);
+
+  revision++;
+  remote = null;
+  assert.equal(detail().total, 3, "an unavailable sidecar still shows core results");
+  remote = [remoteA, remoteB, { code: "IPX-006" }];
+  assert.equal(detail().total, 6, "restore sidecar results on the next read without a cache stamp change");
+  assert.match(detail().responseStamp, /:1:/);
+  assert.equal(makerReads, 1, "remote refresh must not rebuild the local index");
+  assert.equal(index().localWorkCount, 2);
+
+  libraryStamp++;
+  native.push(localWork("4", "IPX-004"));
+  const downloaded = detail();
+  assert.deepEqual([downloaded.codePrefix.localCount, downloaded.codePrefix.missingCount, downloaded.total], [3, 3, 6]);
+  assert.ok(downloaded.works.some(({ id }) => id === "4"));
+  assert.ok(!downloaded.works.some(({ id }) => id === "remote-prefix:ipx004"));
+}
 
 function verifyStudioCacheBounds() {
   const works = [localWork("cache-work", "IPX-001")];

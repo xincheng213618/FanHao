@@ -50,11 +50,12 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 | `npm run setup:android-verification` | 显式在 Android 目录执行 `ci --include=dev --ignore-scripts --no-audit --no-fund`；需要包源访问并改写其依赖目录。首次运行或锁文件变化后执行。 |
 | `npm run verify:android-security` | 使用已有 Android 依赖运行安全检查；不会自动执行 `npm ci`。依赖缺失时先运行上面的 setup。 |
 | `npm run verify:android-gradle-config` | 调用 Android 工程自己的 Gradle 配置检查。 |
+| `npm run verify:android-startup-browser` | 私有 Chromium 和合成接口验证 Android 冷启动、离线恢复、切换服务器及冷重启缓存。可用 `-- --android-startup=surface` 等参数单独复查，缓存版本文件保持原样。 |
 | `npm run verify:short-video-client` | 短视频客户端检查入口；包含下述原生 JVM fixture，但不覆盖整个 Android 应用。 |
 | `npm run verify:android-release` | 发布所需的工作流、鉴权、写权限、安全、Gradle 配置和导入门禁；不包含所有 Android UI 回归。 |
 | `npm run verify:android-full` | 显式运行完整 Android 客户端、system control、作品移动、小说 UI、短视频原生、安全、鉴权和导入回归；runner 会把重复的缓存同步和叶子检查去重。 |
 
-`verify:android-security`、`verify:android-client` 和 `verify:short-video-client` 会先运行幂等的 `sync:cache`，同步 Android Web 缓存版本引用；这会改写需要更新的生成引用，但不会重装依赖。`verify:android-client` 继续作为客户端行为聚合入口使用，也不能替代真机验收。
+`verify:android-security` 直接检查当前源码，并在临时工程中验证 Capacitor 配置。`verify:android-client` 和 `verify:short-video-client` 会先运行 `sync:cache`，改写需要更新的 Android Web 缓存版本引用。APK 构建会自动同步缓存引用和打包资源。
 
 不要把 `install:debug`、`publish:debug` 等发布/安装脚本混进普通检查。它们的写入对象与授权要求不同，见[开发流程](../guide/development.md)。
 

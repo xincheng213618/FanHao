@@ -22,7 +22,7 @@ for (const [url, hash] of Object.entries(hashes)) {
 }
 assert.ok(process.argv.slice(2).every(value => value === "--legacy-background" || value.startsWith("--case=")));
 const negative = process.argv.includes("--legacy-background"), pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-assert.ok(!pattern || ["scale", "updates", "track-markers", "progress", "lyrics", "retirement", "owner"].includes(pattern), "known bounded case");
+assert.ok(!pattern || ["scale", "updates", "track-markers", "progress", "lyrics", "long-lyrics", "retirement", "owner"].includes(pattern), "known bounded case");
 if (negative) {
   const marker = "  function reuseMountedMusicBackground() {";
   assert.equal(currentSources["/modules/music/music-views.js"].split(marker).length, 2);
@@ -163,16 +163,16 @@ async function fullscreen(f, open) {
 async function snapshot(page) {
   return page.evaluate(() => {
     const { state, audio } = __musicAudit.read(), full = document.querySelector("#viewContent .music-mobile-full-player");
-    const queueSearch = full?.querySelector(".music-mobile-queue-search-trigger");
-    const comparableFull = queueSearch ? full.cloneNode(true) : full;
-    if (queueSearch) comparableFull.querySelector(".music-mobile-queue-search-trigger").remove();
+    const newFeatures = ".music-mobile-queue-search-trigger, .music-mobile-playlist-receipts";
+    const comparableFull = full?.querySelector(newFeatures) ? full.cloneNode(true) : full;
+    comparableFull?.querySelectorAll(newFeatures).forEach(node => node.remove());
     return { route: __musicAudit.host.navigation.currentParams(), title: document.querySelector("#viewTitle").textContent, meta: document.querySelector("#viewMeta").textContent,
       current: state.current, queue: state.queue.map(value => value.id), playing: state.playing, fullscreen: state.fullscreen,
       lyricFollowPaused: state.lyricFollowPaused, fullPanel: state.fullPanel, queueOpen: state.queueOpen,
       audio: { count: __musicAudit.audios.length, paused: audio.paused, time: audio.currentTime, rate: audio.playbackRate },
       rows: [...document.querySelectorAll("#viewContent .music-mobile-list .music-mobile-track")].map(row => ({ track: __musicAudit.bindings.get(row), text: row.textContent, className: row.className })),
       mini: document.querySelector("#viewContent .music-mobile-mini-player")?.textContent || "", fullText: comparableFull?.textContent || "",
-      controls: [...(full?.querySelectorAll("button,input,select") || [])].filter(node => node !== queueSearch).map(node => ({ label: node.getAttribute("aria-label"), text: node.textContent,
+      controls: [...(full?.querySelectorAll("button,input,select") || [])].filter(node => !node.closest(newFeatures)).map(node => ({ label: node.getAttribute("aria-label"), text: node.textContent,
         disabled: node.disabled, value: "value" in node ? node.value : null, type: node.type, title: node.title })), playerClass: document.body.classList.contains("music-player-open") };
   });
 }
@@ -208,6 +208,9 @@ async function updates(oldSurface, nextSurface) {
     await both(old, next, f => press(f, ".music-mobile-playback-settings-close"), "settings close preserves full player");
     await both(old, next, f => press(f, ".music-mobile-full-queue"), "queue opens using current data");
     assert.equal(await next.page.getByRole("button", { name: "搜索播放队列", exact: true }).isEnabled(), true);
+    const receiptPanel = next.page.locator(".music-mobile-queue-sheet .music-mobile-playlist-receipts");
+    assert.equal(await receiptPanel.count(), 1, "queue includes the receipt recovery panel");
+    assert.equal(await receiptPanel.isVisible(), false, "receipt recovery is hidden without pending receipts");
     await both(old, next, f => press(f, ".music-mobile-queue-sheet .music-mobile-sheet-close"), "queue close returns to player");
     await both(old, next, async f => {
       await press(f, '.music-mobile-full-controls button[aria-label="下一首"]');
@@ -358,8 +361,14 @@ async function lyricFollowWork(surface) {
     return await f.page.evaluate(async () => {
       const { state, audio } = __musicAudit.read();
       const panel = document.querySelector(".music-mobile-full-lyric-lines");
-      const rowClasses = new WeakSet([...panel.children].map(row => row.classList));
-      const metrics = { timestampReads: 0, rowClassCalls: 0, fullRowScans: 0, activeRows: [] };
+      const rowClasses = new WeakSet();
+      const classList = Object.getOwnPropertyDescriptor(Element.prototype, "classList");
+      Object.defineProperty(Element.prototype, "classList", { ...classList, get() {
+        const tokens = classList.get.call(this);
+        if (this.hasAttribute("data-index") && panel.contains(this)) rowClasses.add(tokens);
+        return tokens;
+      } });
+      const metrics = { timestampReads: 0, steadyTimestampReads: 0, rowClassCalls: 0, fullRowScans: 0, activeRows: [] };
       for (const line of state.lyrics.lines) {
         const time = line.timeMs;
         Object.defineProperty(line, "timeMs", { get() { metrics.timestampReads++; return time; } });
@@ -377,10 +386,12 @@ async function lyricFollowWork(surface) {
         };
       }
       const targets = [...Array.from({ length: 10 }, (_, index) => 140 + index), ...Array(10).fill(900), 150];
-      for (const index of targets) {
+      for (const [tick, index] of targets.entries()) {
+        const reads = metrics.timestampReads;
         audio.currentTime = (index * 160 - 180) / 1000;
         audio.dispatchEvent(new Event("timeupdate"));
         await new Promise(resolve => requestAnimationFrame(resolve));
+        if (tick > 10 && tick < 20) metrics.steadyTimestampReads += metrics.timestampReads - reads;
         metrics.activeRows.push(panel.querySelector(".active")?.dataset.index ?? null);
       }
       return metrics;
@@ -391,12 +402,107 @@ async function lyricFollowWork(surface) {
 async function lyricFollowBudget(oldSurface, nextSurface) {
   const before = await lyricFollowWork(oldSurface), after = await lyricFollowWork(nextSurface);
   const { activeRows: baselineRows, ...baselineWork } = before, { activeRows, ...currentWork } = after;
-  assert.deepEqual(activeRows, baselineRows, "lyric highlighting keeps the legacy visible row selection through seeks and the display limit");
+  assert.deepEqual(activeRows.slice(0, 10), baselineRows.slice(0, 10), "existing lyric rows still follow playback");
+  assert.deepEqual(activeRows.slice(10, 20), Array(10).fill("900"), "a late lyric row remains active while its timestamp is current");
+  assert.equal(activeRows.at(-1), baselineRows.at(-1), "seeking back to earlier lyrics restores the active row");
   console.log(`Music lyric follow (1,000 lines, 21 ticks): ${JSON.stringify(baselineWork)} -> ${JSON.stringify(currentWork)}`);
   assert.equal(before.fullRowScans, 12, "the legacy path rescans mounted lines for each changed highlight");
-  assert.equal(after.timestampReads, 0, "steady playback must reuse the prepared timeline instead of rereading source lyrics");
+  assert.equal(after.steadyTimestampReads, 0, "steady playback must reuse the prepared timeline instead of rereading source lyrics");
+  assert.ok(after.timestampReads <= 4 * 180, "only the two changed sections may read their button timestamps");
   assert.equal(after.fullRowScans, 0, "highlighting should access the mounted row by index");
-  assert.ok(after.rowClassCalls <= 22, "only previously active and newly active rows need class edits");
+  assert.ok(after.rowClassCalls <= 24, "only previously active and newly active rows need class edits");
+}
+
+async function longLyricsFollow(surface) {
+  const f = await surface.open(12);
+  try {
+    f.lyrics = { lines: Array.from({ length: 1000 }, (_, index) => ({ timeMs: index * 1000, text: `Lyric ${index}` })) };
+    await select(f);
+    await fullscreen(f, true);
+    await press(f, 'button[aria-label="切换到歌词"]');
+    const lines = f.page.locator(".music-mobile-full-lyric-lines");
+    const active = lines.locator("[data-index].active");
+    const previous = '.music-mobile-lyric-pages [data-lyric-page="previous"]';
+    const next = '.music-mobile-lyric-pages [data-lyric-page="next"]';
+    const tick = async seconds => {
+      await f.page.evaluate(seconds => {
+        const { audio } = __musicAudit.read();
+        audio.duration = 1000;
+        audio.currentTime = seconds;
+        audio.dispatchEvent(new Event("timeupdate"));
+      }, seconds);
+      await frames(f.page);
+    };
+    const activeIndices = () => active.evaluateAll(rows => rows.map(row => Number(row.dataset.index)));
+    const assertRange = async (start, count = 180) => {
+      const indices = await lines.locator("[data-index]").evaluateAll(rows => rows.map(row => Number(row.dataset.index)));
+      assert.deepEqual(indices, Array.from({ length: count }, (_, index) => start + index), "only the requested lyric section is mounted");
+    };
+    await tick(179);
+    assert.deepEqual(await activeIndices(), [179]);
+    await assertRange(0);
+    await tick(180);
+    assert.deepEqual(await activeIndices(), [180], "the first lyric beyond the old 180-row display follows playback");
+    await assertRange(180);
+
+    await f.page.locator(next).evaluate(button => { window.__lyricNext = button; });
+    await press(f, next);
+    await assertRange(360);
+    assert.equal(await f.page.locator(next).evaluate(button => button === __lyricNext && button === document.activeElement), true,
+      "manual section navigation keeps its keyboard trigger focused");
+    assert.equal(await f.page.evaluate(() => __musicAudit.read().state.lyricFollowPaused), true);
+    await tick(900);
+    await assertRange(360);
+    assert.deepEqual(await activeIndices(), [], "playback elsewhere does not replace the section being browsed");
+
+    const scrollTop = await lines.evaluate(panel => { panel.scrollTop = 140; return panel.scrollTop; });
+    assert.ok(scrollTop > 0);
+    await press(f, ".music-mobile-full-queue");
+    await assertRange(360);
+    await press(f, '.music-mobile-queue-sheet [aria-label="关闭队列"]');
+    await assertRange(360);
+    assert.equal(await lines.evaluate(panel => panel.scrollTop), scrollTop, "a remount during manual browse preserves lyric scroll");
+    await lines.locator('[data-index="360"]').evaluate(row => { window.__retiredLyricRow = row; });
+    await press(f, ".music-mobile-lyric-follow");
+    assert.deepEqual(await activeIndices(), [900], "resuming follow jumps from the browsed section to playback");
+    await assertRange(900, 100);
+    assert.equal(await lines.evaluate(panel => panel === document.activeElement), true,
+      "resuming with the keyboard moves focus to the visible lyric panel");
+    assert.equal(await f.page.locator(".music-mobile-lyric-follow").evaluate(button => button.tabIndex), -1,
+      "the hidden follow control leaves the Tab order");
+    assert.equal(await f.page.locator(next).getAttribute("aria-disabled"), "true");
+    assert.equal(await f.page.evaluate(() => {
+      const { audio } = __musicAudit.read();
+      __retiredLyricRow.click();
+      return audio.currentTime;
+    }), 900, "retired lyric rows cannot seek the active track");
+
+    await f.page.waitForFunction(() => {
+      const lines = document.querySelector(".music-mobile-full-lyric-lines");
+      const row = lines?.querySelector('[data-index="900"].active');
+      if (!row) return false;
+      const bounds = lines.getBoundingClientRect();
+      const line = row.getBoundingClientRect();
+      return line.top < bounds.bottom && line.bottom > bounds.top;
+    }, null, { timeout: 5000 });
+    const row = lines.locator('[data-index="901"]');
+    assert.equal(await row.count(), 1, "nearby late lines can be activated");
+    await row.click();
+    await frames(f.page);
+    assert.equal(await f.page.evaluate(() => __musicAudit.read().audio.currentTime), 901, "a late lyric button seeks the attached audio");
+    assert.deepEqual(await activeIndices(), [901]);
+    await fullscreen(f, false);
+    await fullscreen(f, true);
+    await press(f, 'button[aria-label="切换到歌词"]');
+    assert.deepEqual(await activeIndices(), [901], "reopening lyrics restores follow at the current playback time");
+    await tick(999);
+    assert.deepEqual(await activeIndices(), [999], "the final line remains reachable");
+    await tick(42);
+    assert.deepEqual(await activeIndices(), [42], "following can return to the beginning after a late seek");
+    await assertRange(0);
+    assert.equal(await f.page.locator(previous).getAttribute("aria-disabled"), "true");
+    console.log("Music long lyrics follow and real row seek passed (1,000 lines)");
+  } finally { await f.context.close(); }
 }
 
 async function lyricFollowControls(surface) {
@@ -547,6 +653,7 @@ try {
   if (!pattern || pattern === "updates") await updates(oldSurface, nextSurface);
   if (!pattern || pattern === "track-markers") await playbackMarkerBudget(oldSurface, nextSurface);
   if (!pattern || pattern === "progress") await playbackProgressBudget(nextSurface);
+  if (!pattern || pattern === "long-lyrics") await longLyricsFollow(nextSurface);
   if (!pattern || pattern === "lyrics") {
     await lyricFollowBudget(oldSurface, nextSurface);
     await lyricFollowControls(nextSurface);

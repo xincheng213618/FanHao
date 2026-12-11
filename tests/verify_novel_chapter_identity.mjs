@@ -219,7 +219,7 @@ test("a real SQLite writer between book and chapter SELECTs cannot mix old revis
   const writer=createNovelStore({dbPath});
   const original=DatabaseSync.prototype.prepare; let armed=true, committed=false;
   DatabaseSync.prototype.prepare=function(query,...args) {
-    if(armed && /SELECT id, book_id, chapter_index, title, content, char_count, updated_at\s+FROM novel_chapters\s+WHERE book_id = \? AND chapter_index = \?/.test(query)) {
+    if(armed && /SELECT id, book_id, chapter_index, title, content, char_count, updated_at\b[\s\S]*?FROM novel_chapters\s+WHERE book_id = \? AND chapter_index = \?/.test(query)) {
       armed=false; writer.importCollectedBook(collected([chapter("A","replacement A"),base[1],base[2]])); committed=true;
     }
     return original.call(this,query,...args);
@@ -335,6 +335,26 @@ Path.read_text = reject_affected
   scan(dbPath, source);
   assert.equal(store.bookDetail(affectedId), null, "complete scans still retire actually missing source files");
   assert.equal(affectedState().progress.reason, "book_missing");
+});
+
+test("explicit Python re-add requires chapter identity after a manual deletion", () => {
+  const { store, dbPath } = fresh(), source = owned(`source-${++number}`);
+  fs.mkdirSync(source);
+  const file = path.join(source, "synthetic.txt");
+  fs.writeFileSync(file, "第一章 甲\n\n原始合成正文。\n\n第二章 乙\n\n第二篇合成正文。");
+  scan(dbPath, source);
+  const bookId = store.listBooks(new URL("http://synthetic.invalid")).books[0].id;
+  const original = store.bookDetail(bookId);
+  assert.equal(store.saveProgress(bookId, { chapterIndex: 2, scrollRatio: .2 }).scrollRatio, .2);
+  assert.equal(store.deleteBook(bookId, { sourceRealm: original.sourceRealm }).id, bookId);
+  fs.writeFileSync(file, "第一章 丙\n\n另一篇合成正文。\n\n第二章 甲\n\n原始合成正文。");
+  scan(dbPath, source, file);
+  const restored = store.bookDetail(bookId);
+  assert.notEqual(restored.catalogRevision, original.catalogRevision);
+  assert.throws(() => store.saveProgress(bookId, { chapterIndex: 2, scrollRatio: .85 }), error => error.statusCode === 409,
+    "a locally restored book must reject a reading position that proves only the previous ordinal");
+  assert.equal(store.bookMeta(bookId).book.progress, null);
+  assert.equal(writeProgress(store, restored, 2, .42).scrollRatio, .42);
 });
 
 test("Python replacement failure rolls back both full-scan and single-book paths", () => {

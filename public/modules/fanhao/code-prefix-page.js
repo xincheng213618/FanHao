@@ -4,6 +4,7 @@ import { createCodeBatchLookup } from "./code-batch-lookup.js?v=20261113-code-ba
 
 const PREFIX_INDEX_DESKTOP_PAGE_SIZE = 96;
 const PREFIX_INDEX_MOBILE_PAGE_SIZE = 64;
+const PREFIX_REFRESH_POLL_MS = 750;
 
 export function createCodePrefixPage(deps) {
   const {
@@ -11,10 +12,12 @@ export function createCodePrefixPage(deps) {
     appendEmpty,
     appendLoadedWorkPage,
     appendWorkControls,
+    canManageWebLibrary = () => false,
     clearWorkFilter,
     clearWorkSearch,
     els,
     formatNumber,
+    getNavigationIntent = () => null,
     hidePersonProfile,
     isNavigationCurrent,
     onNavigationStarted,
@@ -24,7 +27,8 @@ export function createCodePrefixPage(deps) {
     setMainHeader,
     state,
     syncNavigationState,
-    syncRouteAfterNavigation
+    syncRouteAfterNavigation,
+    workCoverUrl = () => ""
   } = deps;
 
   const detailRequests = createLatestRequestGate();
@@ -37,6 +41,7 @@ export function createCodePrefixPage(deps) {
   let renderedPrefixes = [];
   let detailPageOwner = null;
   let batchLookup = null;
+  let seriesProfile = null;
 
   state.codePrefixSortMode = readPrefixSortMode();
 
@@ -470,7 +475,7 @@ export function createCodePrefixPage(deps) {
       if (!isCurrent()) return;
       applyDetailPayload(data, false);
       resetWorkPaging();
-      renderPrefixHeader();
+      renderPrefixHeader(options.prefixRefreshFeedback);
       renderDetailStats();
       renderWorks("这个番号暂无作品。");
       syncRouteAfterNavigation({
@@ -589,16 +594,151 @@ export function createCodePrefixPage(deps) {
     state.codePrefixTraitFacets = data.traitFacets || (append ? state.codePrefixTraitFacets : null) || null;
   }
 
-  function renderPrefixHeader() {
+  function renderPrefixHeader(refreshFeedback) {
     const meta = state.selectedCodePrefixMeta || {};
+    const prefix = meta.prefix || state.selectedCodePrefix || "番号";
+    const family = state.selectedCodePrefixFamily;
     const maker = meta.maker?.name
       ? `${meta.maker.name}${meta.maker.kind === "platform" ? "（平台）" : ""}`
       : "厂商待识别";
-    const missing = Number(meta.missingCount || 0);
+    const local = formatNumber(meta.localCount ?? state.codePrefixFacets?.localOnly ?? 0);
+    const missing = formatNumber(meta.missingCount ?? state.codePrefixFacets?.missingLocal ?? 0);
     setMainHeader(
-      meta.prefix || state.selectedCodePrefix || "番号",
-      `${maker} · ${formatNumber(meta.localCount || 0)} 部本地${missing ? ` · ${formatNumber(missing)} 部未下载` : ""}`
+      prefix,
+      `${maker} · ${local} 部本地 · ${missing} 部未下载`
     );
+    if (!els.personProfile) return;
+    if (!seriesProfile?.copy.isConnected || seriesProfile.prefix !== prefix || seriesProfile.family !== family) {
+      seriesProfile = buildSeriesProfile(prefix, family);
+    }
+    seriesProfile.summary.textContent = `${maker} · 本地作品 ${local} 部 · 未下载 ${missing} 部`;
+    if (!seriesProfile.cover) {
+      for (const work of state.works) {
+        const cover = workCoverUrl(work);
+        if (!cover) continue;
+        const image = document.createElement("img");
+        image.alt = "";
+        image.addEventListener("error", () => {
+          seriesProfileCoverFallback(image.parentElement, prefix);
+        }, { once: true });
+        image.src = cover;
+        seriesProfile.cover = cover;
+        seriesProfile.avatar.classList.remove("empty");
+        seriesProfile.avatar.replaceChildren(image);
+        break;
+      }
+    }
+    if (refreshFeedback) seriesProfile.status.textContent = refreshFeedback;
+  }
+
+  function seriesProfileCoverFallback(avatar, prefix) {
+    if (!avatar) return;
+    avatar.classList.add("empty");
+    avatar.textContent = prefix.slice(0, 2);
+  }
+
+  function buildSeriesProfile(prefix, family) {
+    const avatar = document.createElement("div");
+    avatar.className = "person-avatar";
+    seriesProfileCoverFallback(avatar, prefix);
+
+    const copy = document.createElement("div");
+    copy.className = "person-profile-copy";
+    const nameRow = document.createElement("div");
+    nameRow.className = "person-profile-name-row";
+    const title = document.createElement("h3");
+    title.textContent = prefix;
+    nameRow.append(title);
+    if (/^[A-Z0-9]+(?:-[A-Z0-9]+)*$/.test(prefix)) {
+      const link = document.createElement("a");
+      link.className = "person-profile-link";
+      link.href = `https://javdb.com/video_codes/${encodeURIComponent(prefix)}`;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.title = "打开 JavDB 番号系列资料页";
+      link.textContent = "资料页";
+      nameRow.append(link);
+    }
+
+    const summary = document.createElement("p");
+    summary.className = "person-profile-summary";
+    const actions = document.createElement("div");
+    actions.className = "person-profile-actions";
+    const status = document.createElement("span");
+    status.className = "person-profile-source-note";
+    status.dataset.prefixRefreshStatus = "";
+    status.setAttribute("role", "status");
+
+    const profile = { avatar, copy, family, prefix, status, summary };
+    if (canManageWebLibrary()) {
+      const refresh = document.createElement("button");
+      refresh.type = "button";
+      refresh.className = "folder-button";
+      refresh.dataset.prefixRemoteRefresh = "";
+      refresh.textContent = "更新远端资料";
+      refresh.title = "从 JavDB 更新这个番号系列的封面和作品资料";
+      const browserLabel = document.createElement("label");
+      browserLabel.className = "toggle-control";
+      const showBrowser = document.createElement("input");
+      showBrowser.type = "checkbox";
+      browserLabel.append(showBrowser, "显示抓取浏览器");
+      refresh.addEventListener("click", () => refreshRemoteSeries(profile, refresh, showBrowser));
+      actions.append(refresh, browserLabel, status);
+    }
+
+    copy.append(nameRow, summary, actions);
+    els.personProfile.replaceChildren(avatar, copy);
+    els.personProfile.hidden = false;
+    return profile;
+  }
+
+  async function refreshRemoteSeries(profile, button, showBrowser) {
+    const { prefix, family, status, copy } = profile;
+    const navigation = getNavigationIntent();
+    const current = () => copy.isConnected && state.activeView === "codes"
+      && state.selectedCodePrefix === prefix && state.selectedCodePrefixFamily === family
+      && navigation === getNavigationIntent();
+    if (!current() || button.disabled) return;
+    const endpoint = `/api/code-prefixes/${encodeURIComponent(prefix)}/refresh-remote`;
+    button.disabled = true;
+    showBrowser.disabled = true;
+    button.textContent = "更新中";
+    status.textContent = "正在打开 JavDB 系列页…";
+    try {
+      const receipt = await api(endpoint, { method: "POST", body: showBrowser.checked ? { showBrowser: true } : {} });
+      let job = receipt?.job;
+      const id = job?.id;
+      while (current() && job?.state === "running") {
+        const progress = job.progress;
+        if (progress?.phase === "save") status.textContent = "正在保存封面和作品资料…";
+        else if (progress?.phase === "actors") {
+          status.textContent = `正在补全人物资料 · ${progress.current ?? 0} / ${progress.total} 部`;
+        }
+        else if (progress?.current > 0 || progress?.total > 0) {
+          const pages = progress.total > 0 ? `${progress.current ?? 0} / ${progress.total}` : progress.current;
+          status.textContent = `正在读取 JavDB · ${pages} 页`;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, PREFIX_REFRESH_POLL_MS));
+        if (!current()) return;
+        job = (await api(endpoint))?.job;
+        if (!job || job.id !== id) throw new Error("无法找到当前远端资料更新任务");
+      }
+      if (!current()) return;
+      if (job?.state !== "succeeded" && job?.state !== "partial") throw new Error(job?.message || "远端资料更新失败");
+      const message = job.message || (job.state === "partial" ? "已保存部分远端资料" : "远端资料已更新");
+      await reloadSelected({ prefixRefreshFeedback: message });
+    } catch (error) {
+      if (current() && error?.code !== "ACCOUNT_CHANGED") {
+        status.textContent = [404, 405].includes(error?.status)
+          ? "主服务加载新版本后即可更新远端资料。" : error.message || "远端资料更新失败";
+      }
+    } finally {
+      if (button.isConnected) {
+        button.disabled = false;
+        showBrowser.disabled = false;
+        button.textContent = "更新远端资料";
+      }
+    }
   }
 
   function createStat(label, value) {
@@ -616,14 +756,11 @@ export function createCodePrefixPage(deps) {
     const meta = state.selectedCodePrefixMeta || {};
     const facets = state.codePrefixFacets || {};
     els.statsRow.innerHTML = "";
-    for (const [label, value] of [
-      ["本地作品", meta.localCount ?? facets.localOnly ?? 0],
-      ["未下载", meta.missingCount ?? facets.missingLocal ?? 0],
-      ["当前结果", state.codePrefixTotal || 0],
-      ["已加载", state.works.length]
-    ]) {
-      els.statsRow.append(createStat(label, value));
+    if (els.personProfile?.hidden !== false) {
+      els.statsRow.append(createStat("本地作品", meta.localCount ?? facets.localOnly ?? 0),
+        createStat("未下载", meta.missingCount ?? facets.missingLocal ?? 0));
     }
+    els.statsRow.append(createStat("当前结果", state.codePrefixTotal || 0), createStat("已加载", state.works.length));
     appendWorkControls(state.works);
   }
 

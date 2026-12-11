@@ -57,8 +57,12 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
     position.textContent = current.at === null ? "正在准备播放位置" : `取点 ${timeLabel(current.at)}`;
   }
 
-  function renderList(marks) {
+  function renderList(marks, preserveFocus = false) {
     const owner = current;
+    const active = preserveFocus && list.contains(document.activeElement) ? document.activeElement : null;
+    const activeRow = active?.closest("li");
+    const rowIndex = activeRow ? Array.from(list.children).indexOf(activeRow) : -1;
+    const scrollTop = dialog.scrollTop;
     const rows = marks.slice().sort((left, right) => left.at - right.at).map(mark => {
       const row = document.createElement("li");
       const jump = document.createElement("button");
@@ -74,6 +78,17 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
         if (owner !== current || !row.isConnected) return;
         const live = liveContext();
         if (!live) return;
+        try {
+          const fresh = readBookmarks(owner.key);
+          if (!fresh.some(item => sameBookmark(item, mark))) {
+            renderList(fresh, true);
+            status.textContent = "书签已移除";
+            return;
+          }
+        } catch {
+          status.textContent = "无法读取本机书签";
+          return;
+        }
         if (live.duration > 0 && mark.at > positionMillis(live.duration)) {
           status.textContent = "书签超出当前视频时长";
           return;
@@ -103,6 +118,14 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
     });
     list.replaceChildren(...rows);
     empty.hidden = Boolean(rows.length);
+    if (preserveFocus) dialog.scrollTop = scrollTop;
+    if (rowIndex >= 0) {
+      const label = active.getAttribute("aria-label");
+      const matching = Array.from(list.querySelectorAll("button")).find(button => button.getAttribute("aria-label") === label);
+      const neighbor = rows[Math.min(rowIndex, rows.length - 1)];
+      const action = activeRow.lastElementChild === active ? neighbor?.lastElementChild : neighbor?.firstElementChild;
+      (matching || action || input).focus({ preventScroll: true });
+    }
   }
 
   function open() {
@@ -137,10 +160,12 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
     try {
       const marks = readBookmarks(current.key);
       if (marks.some(item => sameBookmark(item, mark))) {
+        renderList(marks, true);
         status.textContent = "这个时间和备注已保存";
         return;
       }
       if (marks.length >= MAX_BOOKMARKS) {
+        renderList(marks, true);
         status.textContent = `每个视频最多保存 ${MAX_BOOKMARKS} 个书签`;
         return;
       }
@@ -162,6 +187,16 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
   dialog.querySelector("[data-bookmark-close]").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => { if (!dialog.open) current = null; });
   button.addEventListener("click", open);
+  window.addEventListener("storage", event => {
+    if (!current || (event.key !== null && event.key !== current.key) || !liveContext()) return;
+    try {
+      if (event.storageArea !== localStorage) return;
+      renderList(readBookmarks(current.key), true);
+      if (status.textContent === "无法读取本机书签") status.textContent = "";
+    } catch {
+      status.textContent = "无法读取本机书签";
+    }
+  });
 
   function setAvailable(available) {
     button.disabled = !available;

@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { Buffer } from "node:buffer";
 import { localImageDiskIdentity } from "../../../platform/server/local-image-read-queue.js";
@@ -100,10 +101,11 @@ export function scanMusicRoots(scanRoots, options = {}) {
   const readDirectory = requireCompleteRead ? readScanDirectory : safeReadDirEntries;
   const statFile = requireCompleteRead ? statScanSource : safeStat;
   const catalogMetadata = loadManagedMusicCatalogs(scanRoots);
+  const visitedDirectories = new Set();
   const files = [];
   for (const root of scanRoots) {
     if (!requireCompleteRead && !safeStat(root)?.isDirectory()) continue;
-    for (const filePath of walkFiles(root, readDirectory)) {
+    for (const filePath of walkFiles(root, readDirectory, visitedDirectories)) {
       if (!AUDIO_EXTS.has(path.extname(filePath).toLowerCase())) continue;
       // Only previews may stop at the cap. Publication must rule out omitted tracks.
       if (requireCompleteRead && limit > 0 && files.length >= limit) {
@@ -421,6 +423,7 @@ export function writeScanRecords(db, records, scanRoots, scannedAt, options = {}
     db.prepare("INSERT OR REPLACE INTO music_meta (key, value) VALUES ('schema_version', '1')").run();
     db.prepare("INSERT OR REPLACE INTO music_meta (key, value) VALUES ('music_phonetic_index_version', ?)").run(MUSIC_PHONETIC_INDEX_VERSION);
     db.prepare("INSERT OR REPLACE INTO music_meta (key, value) VALUES ('scanned_at', ?)").run(scannedAt);
+    db.prepare("INSERT OR REPLACE INTO music_meta (key, value) VALUES ('scan_publication', ?)").run(randomUUID());
     db.prepare("INSERT OR REPLACE INTO music_meta (key, value) VALUES ('roots_json', ?)").run(JSON.stringify(scanRoots));
     db.prepare("INSERT OR REPLACE INTO music_meta (key, value) VALUES ('smart_static_counts_json', ?)").run(JSON.stringify({
       newest: records.tracks.length,
@@ -770,10 +773,14 @@ export function cachedDirEntries(cache, dir) {
   return entries;
 }
 
-function* walkFiles(root, readDirectory) {
+function* walkFiles(root, readDirectory, visitedDirectories) {
   const stack = [root];
   while (stack.length) {
     const current = stack.pop();
+    const directory = path.resolve(current);
+    // Retain the first configured root as the source of tracks in an overlapping directory.
+    if (visitedDirectories.has(directory)) continue;
+    visitedDirectories.add(directory);
     for (const entry of readDirectory(current)) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {

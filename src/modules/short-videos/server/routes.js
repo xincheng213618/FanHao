@@ -184,11 +184,24 @@ export async function routeShortVideoApi(req, res, url, deps) {
     if (!requireLocalAdmin(req, res)) return true;
     try {
       const body = await readJsonBody(req);
-      const result = shortVideoStore.createCollection(body || {});
-      onMutation?.();
+      const { replayed, ...result } = shortVideoStore.createCollection(body || {}, { accountId: req.authenticatedUser?.id });
+      if (!replayed) onMutation?.();
       sendJson(res, 201, result);
     } catch (error) {
       sendShortVideoPublicError(res, sendJson, error, "短视频清单创建失败", { includeRetryable: true });
+    }
+    return true;
+  }
+
+  const collectionCreationReceipt = /^\/api\/short-videos\/collections\/creation-receipts\/([^/]+)$/.exec(url.pathname);
+  if (collectionCreationReceipt && req.method === "GET") {
+    if (!requireLocalAdmin(req, res)) return true;
+    try {
+      sendJson(res, 200, shortVideoStore.readCollectionCreationReceipt(collectionCreationReceipt[1], {
+        accountId: req.authenticatedUser?.id, videoId: url.searchParams.get("videoId")
+      }));
+    } catch (error) {
+      sendShortVideoPublicError(res, sendJson, error, "清单创建回执读取失败", { includeRetryable: true });
     }
     return true;
   }

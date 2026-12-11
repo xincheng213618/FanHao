@@ -34,8 +34,10 @@ try {
 
 async function verifyRescanWorker(baseDir) {
   const fixture = createMusicFixture(baseDir);
+  await verifyExternalScanInvalidatesReaders(fixture);
   verifyFlatDirectoryLyricLookup(fixture.baseDir);
   await verifyLegacyPersistenceEquivalence(fixture);
+  await verifyOverlappingRoots(fixture);
   await verifyUnavailableSourceKeepsSnapshot(fixture);
   await verifyAtomicFailures(fixture);
   await verifyCommittedCrashInvalidatesReaders(fixture);
@@ -51,6 +53,59 @@ async function verifyRescanWorker(baseDir) {
   metrics = { ...timing, ...responsiveness };
   verifySourceBoundary();
   console.log(JSON.stringify({ ok: true, ...metrics }, null, 2));
+}
+
+async function verifyExternalScanInvalidatesReaders(fixture) {
+  const dbPath = path.join(fixture.baseDir, "external-publication.sqlite");
+  const oldRecords = seedOldSnapshot(dbPath, "old-track");
+  const externalDatabase = new DatabaseSync(dbPath);
+  const reader = createMusicStore({ dbPath, roots: fixture.slowRoots });
+  const writer = createMusicStore({ dbPath, roots: fixture.slowRoots, ...fixture.probeOptions });
+  try {
+    // A library created before publication revisions only has scanned_at.
+    externalDatabase.exec("PRAGMA busy_timeout = 1000; DELETE FROM music_meta WHERE key = 'scan_publication'");
+    const oldFacets = reader.facets();
+    assert.equal(oldFacets.summary.totals.tracks, 1);
+    assert.deepEqual(oldFacets.artists.map(({ name }) => name), ["Old Artist"]);
+
+    const revision = externalDatabase.prepare("SELECT value FROM music_meta WHERE key = 'scan_publication'");
+    await writer.scan({ dry_run: true });
+    assert.equal(revision.get(), undefined, "a dry run does not create a publication revision");
+    externalDatabase.exec("UPDATE music_playlists SET description = 'Ordinary external edit'");
+    assert.strictEqual(reader.summary(), oldFacets.summary);
+    assert.strictEqual(reader.facets().artists, oldFacets.artists);
+
+    await writer.scan();
+    assert.equal(reader.summary().totals.tracks, fixture.slowTrackCount,
+      "an independent scanner must invalidate the warm summary on its next read");
+    const newFacets = reader.facets();
+    assert.deepEqual(newFacets, writer.facets(), "the long-lived reader must see the published facets");
+    assert.strictEqual(reader.facets().artists, newFacets.artists, "subsequent reads reuse the published cache");
+
+    const previousRevision = revision.get().value;
+    const sameTime = newFacets.summary.scannedAt;
+    externalDatabase.exec("BEGIN IMMEDIATE");
+    writeScanRecords(externalDatabase, oldRecords, fixture.slowRoots, sameTime, { manageTransaction: false });
+    assert.notEqual(revision.get().value, previousRevision);
+    assert.strictEqual(reader.facets().artists, newFacets.artists, "an uncommitted scan does not invalidate readers");
+    externalDatabase.exec("ROLLBACK");
+    assert.equal(revision.get().value, previousRevision);
+    assert.strictEqual(reader.facets().artists, newFacets.artists);
+
+    writeScanRecords(externalDatabase, oldRecords, fixture.slowRoots, sameTime);
+    assert.notEqual(revision.get().value, previousRevision);
+    const firstPage = reader.listTracks();
+    assert.deepEqual(firstPage.tracks.map(({ id }) => id), ["old-track"]);
+    assert.equal(firstPage.summary.totals.tracks, 1, "a list request also refreshes the warm summary after publication");
+    const sameTimeFacets = reader.facets();
+    assert.equal(sameTimeFacets.summary.scannedAt, sameTime);
+    assert.equal(sameTimeFacets.summary.totals.tracks, 1);
+    assert.deepEqual(sameTimeFacets.artists.map(({ name }) => name), ["Old Artist"],
+      "two publications with the same timestamp must still invalidate cached results");
+  } finally {
+    externalDatabase.close();
+    await Promise.all([reader.stop(), writer.stop()]);
+  }
 }
 
 async function verifyColdCatalogueReads(baseDir) {
@@ -361,6 +416,47 @@ async function verifyLegacyPersistenceEquivalence(fixture) {
     const exactLimit = await store.scan({ limit: trackIds.length });
     assert.deepEqual(normalizeSummary(exactLimit), normalizeSummary(workerSummary));
     assert.deepEqual(dumpCatalog(workerDbPath), beforeDryRun, "an exact cap may publish the same complete catalog and playlist entries");
+  } finally {
+    await store.stop();
+  }
+}
+
+async function verifyOverlappingRoots(fixture) {
+  const root = path.join(fixture.baseDir, "overlap-library");
+  const nestedRoot = path.join(root, "Nested");
+  const album = path.join(nestedRoot, "Album");
+  const trackPath = path.join(album, "Shared.mp3");
+  fs.mkdirSync(album, { recursive: true });
+  writeMedia(trackPath, 70);
+  fs.writeFileSync(path.join(album, "Shared.lrc"), "[00:01.000]shared lyric\n", "utf8");
+  const [baseline] = scanMusicRoots([root], fixture.probeOptions).tracks;
+  const dbPath = path.join(fixture.baseDir, "overlap.sqlite");
+  const store = createMusicStore({ dbPath, ...fixture.probeOptions });
+  try {
+    for (const roots of [[root, nestedRoot], [nestedRoot, root]]) {
+      const preview = await store.scan({ roots, dryRun: true });
+      assert.equal(preview.totals.tracks, 1, "overlapping roots must count their track once in previews");
+      assert.equal(preview.totals.lyrics, 1);
+      const published = await store.scan({ roots, limit: 1 });
+      assert.deepEqual(published.totals, preview.totals, "an exact cap must allow the unique tracks to publish");
+      assert.deepEqual(published.roots, roots.map(value => ({ path: value, exists: true })));
+      const persisted = dumpCatalog(dbPath).music_tracks;
+      assert.equal(persisted.length, 1);
+      const [track] = persisted;
+      assert.equal(track.id, baseline.id, "changing configured root order must retain existing track identity");
+      assert.equal(track.source_path, trackPath);
+      assert.equal(track.source_root, roots[0], "the first configured root supplies the relative path");
+      assert.equal(track.relative_path, path.relative(roots[0], trackPath));
+    }
+
+    const independentRoot = path.join(fixture.baseDir, "independent-library");
+    fs.mkdirSync(independentRoot);
+    writeMedia(path.join(independentRoot, "Shared.mp3"), 70);
+    const roots = [root, nestedRoot, independentRoot];
+    const before = dumpCatalog(dbPath);
+    assert.equal((await store.scan({ roots, dryRun: true, limit: 2 })).totals.tracks, 2);
+    await assert.rejects(store.scan({ roots, limit: 1 }), { code: "MUSIC_SCAN_LIMIT_EXCEEDED" });
+    assert.deepEqual(dumpCatalog(dbPath), before, "a distinct track above the cap must preserve the committed catalogue");
   } finally {
     await store.stop();
   }
@@ -1152,6 +1248,7 @@ function seedOldSnapshot(dbPath, retainedTrackId, catalogTrackId = "old-track", 
   } finally {
     database.close();
   }
+  return records;
 }
 
 function seedIncompleteSchema(dbPath) {
@@ -1221,6 +1318,7 @@ function normalizePersistedRow(table, row) {
   const result = { ...row };
   if (Object.hasOwn(result, "updated_at")) result.updated_at = "<scan-time>";
   if (table === "music_meta" && result.key === "scanned_at") result.value = "<scan-time>";
+  if (table === "music_meta" && result.key === "scan_publication") result.value = "<scan-publication>";
   return result;
 }
 

@@ -1,4 +1,4 @@
-import { createEpisodePicker } from "./player-episode-picker.js";
+import { createEpisodePicker } from "./player-episode-picker.js?v=20261202-episode-position-01";
 
 const EPISODE_PAGE_SIZE = 240;
 const EPISODE_TIMEOUT_MS = 12000;
@@ -85,10 +85,11 @@ export function createPlayerEpisodeNavigation({ api, container, dialog, navigate
   const next = container?.querySelector("[data-episode-step='next']");
   const status = container?.querySelector("[data-episode-status]");
   const retry = container?.querySelector("[data-episode-retry]");
+  const trigger = container?.querySelector("[data-episode-picker-trigger]");
   let scope = null, hint = 0, request = null, neighbors = null;
   const picker = createEpisodePicker({
     dialog,
-    trigger: container?.querySelector("[data-episode-picker-trigger]"),
+    trigger,
     current: () => scope && { id: scope.id, position: neighbors?.position },
     readPage: (offset, limit, signal, query) => readEpisodePage(api, scope, offset, limit, signal, query),
     select: followItem
@@ -100,59 +101,69 @@ export function createPlayerEpisodeNavigation({ api, container, dialog, navigate
       button.disabled = !item;
       button.title = item?.title ? `${label} · ${item.title}` : label;
     }
+    if (value) picker.syncCurrentPosition?.(value.position);
   }
 
-  async function refresh() {
+  async function loadNeighbors(selection = null) {
     if (!scope || request || !container?.isConnected) return;
     const active = { controller: new AbortController(), timeout: 0 };
     request = active;
-    const refocus = document.activeElement === retry;
+    const selectedButton = selection && (selection.key === "next" ? next : previous);
+    const focus = document.activeElement;
+    const shouldRefocus = () => (focus === retry || focus === selectedButton)
+      && (document.activeElement === document.body || document.activeElement === focus);
     retry.hidden = true;
     showNeighbors(null);
-    status.textContent = "正在读取集数…";
+    if (selection && trigger) trigger.disabled = true;
+    status.textContent = selection ? "正在核对相邻剧集…" : "正在读取集数…";
     container.setAttribute("aria-busy", "true");
     const showError = (message) => {
       status.textContent = message;
       retry.hidden = false;
-      if (refocus && document.activeElement === document.body) retry.focus({ preventScroll: true });
+      if (shouldRefocus()) retry.focus({ preventScroll: true });
     };
     active.timeout = window.setTimeout(() => {
-      if (request !== active) return;
-      request = null;
-      active.controller.abort();
-      container.removeAttribute("aria-busy");
+      if (!finishRead(active, true)) return;
       showError("剧集目录读取超时，请重试。");
     }, EPISODE_TIMEOUT_MS);
     try {
       const result = await findEpisodeNeighbors(api, scope, hint, active.controller.signal);
       if (request !== active) return;
       hint = result.position;
-      status.textContent = `第 ${result.position} / ${result.total} 集`;
+      const item = selection && result[selection.key];
+      if (item && item.id === selection.id) {
+        followItem(item, result.position + selection.offset);
+        return;
+      }
+      status.textContent = `第 ${result.position} / ${result.total} 集${selection ? " · 目录已更新" : ""}`;
       showNeighbors(result);
-      if (refocus && document.activeElement === document.body) {
-        (result.next ? next : result.previous ? previous : status).focus({ preventScroll: true });
+      if (shouldRefocus()) {
+        const target = selectedButton && !selectedButton.disabled ? selectedButton
+          : result.next ? next : result.previous ? previous : status;
+        target.focus({ preventScroll: true });
       }
     } catch (error) {
       if (request !== active || error?.code === "ACCOUNT_CHANGED") return;
       showError(error.message || "剧集目录读取失败，请重试。");
     } finally {
-      window.clearTimeout(active.timeout);
-      if (request === active) {
-        request = null;
-        container.removeAttribute("aria-busy");
-      }
+      finishRead(active);
     }
+  }
+
+  function refresh() {
+    return loadNeighbors();
   }
 
   function follow(key, offset) {
     const item = neighbors?.[key];
-    if (item) followItem(item, neighbors.position + offset);
+    if (item) void loadNeighbors({ key, id: item.id, offset });
   }
 
   function followItem(item, position) {
     if (!item || !scope || !container?.isConnected) return;
     const params = new URLSearchParams({ mediaId: String(item.id), returnTo: scope.back });
     if (position > 0) params.set("episodePosition", String(position));
+    finishRead(request, true);
     showNeighbors(null);
     navigate(`/player.html?${params}`);
   }
@@ -161,14 +172,19 @@ export function createPlayerEpisodeNavigation({ api, container, dialog, navigate
   next?.addEventListener("click", () => follow("next", 1));
   retry?.addEventListener("click", refresh);
 
+  function finishRead(active, abort = false) {
+    if (!active || request !== active) return false;
+    request = null;
+    window.clearTimeout(active.timeout);
+    container.removeAttribute("aria-busy");
+    if (trigger) trigger.disabled = false;
+    if (abort) active.controller.abort();
+    return true;
+  }
+
   function suspend() {
     picker.close();
-    const active = request;
-    request = null;
-    if (active) {
-      window.clearTimeout(active.timeout);
-      active.controller.abort();
-    }
+    finishRead(request, true);
     neighbors = null;
   }
 

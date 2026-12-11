@@ -37,6 +37,10 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
     const key = STORAGE_PREFIX + scope.owner, raw = JSON.stringify([...items.values()]);
     localStorage.setItem(key, raw);
     cache = { key, raw, items };
+    paintControls(items);
+  }
+
+  function paintControls(items) {
     for (const button of root.querySelectorAll("[data-media-watch-key]")) paint(button, items.has(button.dataset.mediaWatchKey));
   }
 
@@ -53,6 +57,17 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
     if (status) status.textContent = message;
   }
 
+  window.addEventListener("storage", event => {
+    if (event.key !== null && !event.key.startsWith(STORAGE_PREFIX)) return;
+    const scope = account();
+    if (!scope || !isBrowsing() || (event.key !== null && event.key !== STORAGE_PREFIX + scope.owner)) return;
+    try {
+      if (event.storageArea !== localStorage) return;
+      paintControls(read(scope));
+    } catch { report("待看清单无法读取，请检查浏览器存储。"); }
+    dialog?.refresh(true);
+  });
+
   function toggleFor(input) {
     const item = normalizeItem(input), scope = account();
     if (!item || !scope) return null;
@@ -64,13 +79,21 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
     button.addEventListener("click", () => {
       if (!button.isConnected || !owns(scope)) return;
       try {
-        const items = new Map(read(scope));
-        if (items.has(item.key)) items.delete(item.key);
+        const stored = read(scope);
+        const save = button.getAttribute("aria-pressed") !== "true";
+        // Another tab's storage event may still be queued when the user clicks.
+        if (save === stored.has(item.key)) paintControls(stored);
         else {
-          if (items.size >= LIMIT) { report(`待看清单最多保存 ${LIMIT} 部，请先移除已看作品。`); return; }
-          items.set(item.key, item);
+          if (save && stored.size >= LIMIT) {
+            paintControls(stored);
+            report(`待看清单最多保存 ${LIMIT} 部，请先移除已看作品。`);
+            return;
+          }
+          const items = new Map(stored);
+          if (save) items.set(item.key, item);
+          else items.delete(item.key);
+          write(scope, items);
         }
-        write(scope, items);
         report("");
       } catch { report("待看清单保存失败，请检查浏览器存储。"); }
     });
@@ -87,9 +110,10 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
   }
 
   function close({ restoreFocus = true } = {}) {
-    if (!dialog?.open) return;
-    if (!restoreFocus) dialog.dataset.retired = "true";
-    dialog.close();
+    const panel = dialog?.panel;
+    if (!panel?.open) return;
+    if (!restoreFocus) panel.dataset.retired = "true";
+    panel.close();
   }
 
   function trigger() {
@@ -104,7 +128,7 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
       if (!button.isConnected || !isBrowsing()) return;
       const scope = account();
       if (!scope) { report("正在确认当前账号，请稍后再试。"); return; }
-      if (!dialog?.open || !dialog.isConnected) open(button, scope);
+      if (!dialog?.panel.open || !dialog.panel.isConnected) open(button, scope);
     });
     return container;
   }
@@ -121,15 +145,25 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
     const pager = panel.querySelector("nav"), pageNumber = pager.querySelector("span");
     const previous = pager.querySelector("[data-previous]"), next = pager.querySelector("[data-next]");
     for (const [value, label] of [["all", "全部类型"], ...KIND_LABELS]) select.append(new Option(label, value));
-    let page = 0, composing = false;
-    const current = () => dialog === panel && panel.open && panel.isConnected && owns(scope);
+    let page = 0, composing = false, query = "";
+    const current = () => dialog?.panel === panel && panel.open && panel.isConnected && owns(scope);
 
-    function refresh() {
+    function refresh(preserveFocus = false) {
       if (!current()) return;
+      const active = preserveFocus ? document.activeElement : null;
+      const focusedRow = active?.closest("li");
+      const focusedIndex = focusedRow?.parentElement === list ? [...list.children].indexOf(focusedRow) : -1;
+      const scrollTop = preserveFocus ? list.scrollTop : 0;
       let items;
       try { items = [...read(scope).values()].reverse(); }
-      catch { list.replaceChildren(); pager.hidden = true; status.textContent = "待看清单无法读取，请检查浏览器存储。"; return; }
-      const query = normalize(input.value), kind = select.value;
+      catch {
+        list.replaceChildren();
+        pager.hidden = true;
+        status.textContent = "待看清单无法读取，请检查浏览器存储。";
+        if (focusedIndex >= 0 || pager.contains(active)) input.focus({ preventScroll: true });
+        return;
+      }
+      const kind = select.value;
       const matches = items.filter(item => (kind === "all" || item.kind === kind) && (!query || normalize(item.title).includes(query)));
       const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
       page = Math.max(0, Math.min(page, pages - 1));
@@ -139,10 +173,20 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
       pageNumber.textContent = `${page + 1} / ${pages}`;
       status.textContent = matches.length ? `${matches.length} 部待看` : items.length ? "没有匹配的作品" : "在影视卡片上选择「加入待看」。";
       list.replaceChildren(...matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(row));
+      if (!preserveFocus) return;
+      list.scrollTop = scrollTop;
+      if (focusedIndex >= 0) {
+        const replacement = [...list.children].find(entry => entry.dataset.watchlistItemKey === focusedRow.dataset.watchlistItemKey)
+          || list.children[Math.min(focusedIndex, list.children.length - 1)];
+        (replacement?.querySelector(active.matches("a") ? "a" : "button") || input).focus({ preventScroll: true });
+      } else if (pager.contains(active) && (pager.hidden || active.disabled)) {
+        (pager.hidden ? input : active === previous ? next : previous).focus({ preventScroll: true });
+      }
     }
 
     function row(item, index) {
       const entry = document.createElement("li"), link = document.createElement("a"), type = document.createElement("small");
+      entry.dataset.watchlistItemKey = item.key;
       link.href = destination(item);
       link.textContent = item.title;
       link.addEventListener("click", event => { if (!current() || !link.isConnected) event.preventDefault(); });
@@ -163,7 +207,12 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
       return entry;
     }
 
-    const filter = () => { if (!composing) { page = 0; refresh(); } };
+    const filter = () => {
+      if (composing) return;
+      query = normalize(input.value);
+      page = 0;
+      refresh();
+    };
     input.addEventListener("compositionstart", () => { composing = true; });
     input.addEventListener("compositionend", () => { composing = false; filter(); });
     input.addEventListener("input", filter);
@@ -178,11 +227,11 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
     panel.addEventListener("cancel", event => { if (composing) event.preventDefault(); });
     panel.addEventListener("close", () => {
       panel.remove();
-      if (dialog === panel) dialog = null;
+      if (dialog?.panel === panel) dialog = null;
       const fallback = root.querySelector(".gallery-watchlist-trigger");
       if (!panel.dataset.retired && owns(scope)) (trigger.isConnected ? trigger : fallback)?.focus({ preventScroll: true });
     });
-    dialog = panel;
+    dialog = { panel, refresh };
     root.append(panel);
     panel.showModal();
     refresh();

@@ -82,7 +82,7 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
   panel.append(label, actions, uploadLabel, form, status, results, note); root.append(summary, panel);
   const preferences = new Map();
   let selectionVersion = 0;
-  let host = null, video = null, context = null, contextVersion = 0, tracks = [], selected = "", active = null, retryAction = null, ownedTrack = null, overlay = null, destroyed = false, queryEdited = false;
+  let host = null, video = null, context = null, contextVersion = 0, tracks = [], selected = "", active = null, savePending = false, retryAction = null, ownedTrack = null, overlay = null, destroyed = false, queryEdited = false;
   const events = new AbortController();
   const options = { signal: events.signal };
 
@@ -94,21 +94,33 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
     host.append(root);
   }
   function message(text, error = false) { status.textContent = text; status.classList.toggle("error", error); }
-  function abort() { active?.abort(); active = null; cancel.hidden = true; }
+  function setSavePending(pending) {
+    if (savePending === pending) return;
+    savePending = pending;
+    for (const control of [reload, search, upload, ...results.querySelectorAll("button")]) control.disabled = pending;
+  }
+  function finishRequest() { active = null; cancel.hidden = true; setSavePending(false); }
+  function abort() { active?.abort(); finishRequest(); }
   function endpoint(suffix = "") { return `/api/works/${encodeURIComponent(context.workId)}/subtitles${suffix}`; }
   function parameters(extra = {}) { return new URLSearchParams({ videoId: context.videoId, ...extra }); }
-  async function run(task, retryTask) {
+  async function run(task, retryTask, { save = false } = {}) {
+    // Keep an in-flight save's receipt on this video. An ordinary read can still replace another read.
+    if (savePending) return;
     abort();
     const controller = new AbortController(); active = controller;
     const version = contextVersion;
-    cancel.hidden = false; retry.hidden = true; retryAction = null;
+    setSavePending(save);
+    cancel.hidden = save; retry.hidden = true; retryAction = null;
     try {
       await task(controller.signal, () => !destroyed && contextVersion === version && active === controller);
     } catch (error) {
       if (!controller.signal.aborted && contextVersion === version && !destroyed) {
-        message(error.message || "字幕请求失败", true); retryAction = retryTask; retry.hidden = !retryTask;
+        const unconfirmed = save && error instanceof TypeError;
+        message(unconfirmed ? "字幕保存结果尚未确认，请重新读取字幕轨道。" : error.message || "字幕请求失败", true);
+        retryAction = unconfirmed ? refresh : retryTask;
+        retry.hidden = !retryAction;
       }
-    } finally { if (active === controller) { active = null; cancel.hidden = true; } }
+    } finally { if (active === controller) finishRequest(); }
   }
   function selectedTrack() { return tracks.find((track) => String(track.id) === selected); }
   function renderSelect() {
@@ -187,15 +199,19 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
         || previous?.label !== next?.label || previous?.language !== next?.language) applyTrack();
   }
   function acceptSavedTrack(payload, selectionAtStart) {
+    const saved = payload?.track;
+    if (!saved?.id || typeof saved.url !== "string" || !saved.url || !sameOriginUrl(saved.url)) {
+      throw new TypeError("字幕保存回执缺少可用轨道");
+    }
     const keepApplied = selectionVersion !== selectionAtStart;
-    const savedId = String(payload.track?.id || "");
+    const savedId = String(saved.id);
     acceptTracks(payload, { prefer: keepApplied ? null : savedId, keepApplied });
     return Boolean(savedId && !keepApplied && selected === savedId);
   }
   function refresh() {
     if (!context) return;
-    message("正在读取字幕…");
     return run(async (signal, current) => {
+      message("正在读取字幕…");
       const data = await api(`${endpoint()}?${parameters()}`, { signal });
       if (!current()) return;
       if (!queryEdited && typeof data.query === "string") query.value = data.query.trim();
@@ -205,17 +221,17 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
   }
   function downloadFile(result, file) {
     const selectionAtStart = selectionVersion;
-    message("正在下载字幕…");
     return run(async (signal, current) => {
+      message("正在下载字幕…");
       const data = await api(endpoint("/download"), { method: "POST", signal, body: { videoId: context.videoId, resultId: result.id, fileId: file.id } });
       if (!current()) return;
       const applied = acceptSavedTrack(data, selectionAtStart);
       message(applied ? `字幕已保存并使用：${data.track?.label || file.name || file.language || "字幕"}` : "字幕已保存，可从轨道列表选择。");
-    }, () => downloadFile(result, file));
+    }, () => downloadFile(result, file), { save: true });
   }
   function loadFiles(result, target) {
-    message("正在读取字幕语言…");
     return run(async (signal, current) => {
+      message("正在读取字幕语言…");
       const data = await api(`${endpoint(`/search/${encodeURIComponent(result.id)}/files`)}?${parameters()}`, { signal });
       if (!current()) return;
       target.replaceChildren();
@@ -227,7 +243,7 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
     }, () => loadFiles(result, target));
   }
   function searchOnline() {
-    if (!context) return;
+    if (!context || savePending) return;
     const value = query.value.trim();
     if (!value) { message("请输入要搜索的番号。", true); query.focus(); return; }
     results.replaceChildren(); message("正在搜索 SubtitleCat…");
@@ -245,7 +261,7 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
     }, searchOnline);
   }
   async function uploadFile(file) {
-    if (!context || !file) return;
+    if (!context || savePending || !file) return;
     if (!/\.(?:srt|ass|ssa|vtt)$/i.test(file.name) || file.size > MAX_UPLOAD_BYTES || !file.size) { message("请选择不超过 2 MiB 的 SRT、ASS、SSA 或 VTT 字幕文件。", true); return; }
     const selectionAtStart = selectionVersion;
     message("正在加载本地字幕…");
@@ -258,7 +274,7 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
       if (!current()) return;
       const applied = acceptSavedTrack(data, selectionAtStart);
       message(applied ? "本地字幕已保存并使用。" : "本地字幕已保存，可从轨道列表选择。");
-    }, () => uploadFile(file));
+    }, () => uploadFile(file), { save: true });
   }
   function setMedia(nextVideo, offsetSeconds = 0) {
     detachMedia(); video = nextVideo;
@@ -295,7 +311,10 @@ export function createSubtitleControls({ api, container = null, autoLoadMatched 
   }, options);
   reload.addEventListener("click", refresh, options);
   retry.addEventListener("click", () => retryAction?.(), options);
-  cancel.addEventListener("click", () => { abort(); message("请求已取消。"); }, options);
+  cancel.addEventListener("click", () => {
+    if (savePending || !active) return;
+    abort(); message("请求已取消。");
+  }, options);
   form.addEventListener("submit", (event) => { event.preventDefault(); searchOnline(); }, options);
   query.addEventListener("input", () => { queryEdited = true; }, options);
   upload.addEventListener("change", () => { const file = upload.files?.[0]; upload.value = ""; uploadFile(file); }, options);

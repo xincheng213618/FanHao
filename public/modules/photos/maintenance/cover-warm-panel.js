@@ -1,4 +1,5 @@
 const endpoint = "/api/photo-cover-warm";
+const statusTimeoutMs = 15000;
 const states = {
   idle: ["未开始", "开始预热", "start"],
   running: ["正在预热", "暂停", "pause"],
@@ -28,8 +29,8 @@ export function createPhotoCoverWarmPanel({ api, formatNumber }) {
   error.setAttribute("role", "status");
   element.append(header, progress, summary, error);
 
-  let timer, snapshot, action, requestError = "", revision = 0;
-  let reading = false, changing = false, denied = false;
+  let timer, snapshot, action, statusRequest, requestError = "";
+  let changing = false, denied = false;
 
   function render() {
     const [label, buttonLabel, nextAction] = states[snapshot?.status] || ["进度暂不可用"];
@@ -63,30 +64,37 @@ export function createPhotoCoverWarmPanel({ api, formatNumber }) {
   }
 
   async function refresh() {
-    if (denied || reading || changing || element.isConnected !== true) return;
+    if (denied || statusRequest || changing || element.isConnected !== true) return;
     window.clearTimeout(timer);
-    reading = true;
-    const owner = revision;
+    const request = new AbortController();
+    statusRequest = request;
+    const timeout = window.setTimeout(() => request.abort(), statusTimeoutMs);
     try {
-      const current = await api(endpoint, { cache: "no-store" });
-      if (owner !== revision) return;
+      const current = await api(endpoint, { cache: "no-store", signal: request.signal });
+      if (statusRequest !== request) return;
+      request.signal.throwIfAborted();
       snapshot = current;
       requestError = "";
     } catch (failure) {
-      if (owner !== revision) return;
+      if (statusRequest !== request) return;
       denied = failure.status === 403 || failure.status === 404;
       requestError = denied ? failure.message : "读取预热进度失败，正在重试。";
     } finally {
-      reading = false;
-      if (owner === revision) render();
-      schedule();
+      window.clearTimeout(timeout);
+      if (statusRequest === request) {
+        statusRequest = null;
+        render();
+        schedule();
+      }
     }
   }
 
   button.addEventListener("click", async () => {
     if (!action || changing) return;
     changing = true;
-    revision++;
+    const obsolete = statusRequest;
+    statusRequest = null;
+    obsolete?.abort();
     window.clearTimeout(timer);
     render();
     try {

@@ -13,7 +13,7 @@ import { createShortVideoPublicVideoMapper } from "../src/modules/short-videos/s
 import { createShortVideoCollectionsRepository as currentFactory } from "../src/modules/short-videos/server/collections-repository.js";
 
 const args = process.argv.slice(2);
-assert(args.every(arg => arg === "--disable-projection"), "known arguments");
+assert(args.every(arg => ["--disable-projection", "--overview-benchmark", "--switch-benchmark"].includes(arg)), "known arguments");
 const root = new URL("../src/modules/short-videos/server/", import.meta.url);
 const repositoryPath = "src/modules/short-videos/server/collections-repository.js";
 // A complete, fixed repository owner is the oracle. It does not advance when
@@ -53,8 +53,12 @@ try {
   verifyFailures(before, actual);
   verifyWalSnapshot();
   verifyCollectionReadWork(before, actual);
+  verifyAlternatingCollectionReadWork(before, actual);
   verifyUnsupportedCountSources(before, actual);
   const scale = verifyScale(before, actual);
+  if (args.includes("--overview-benchmark")) measureCollectionOverview(before, actual);
+  if (args.includes("--switch-benchmark")) await measureCollectionSwitch(actual);
+  verifyCollectionOverview(before, actual);
   console.log(JSON.stringify({ fixture: "short-video-collection-projection", comparisons, errorComparisons, scale }, null, 2));
 } finally {
   db.close();
@@ -581,6 +585,188 @@ function verifyUnsupportedCountSources(before, actual) {
     db.exec(`DROP VIEW short_video_collection_items;
       ALTER TABLE fixture_memberships RENAME TO short_video_collection_items`);
   }
+}
+
+function verifyAlternatingCollectionReadWork(before, actual) {
+  resetRows();
+  db.exec(`WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<8)
+    INSERT INTO short_video_collections(id,local_user_id,name,normalized_name,created_at,updated_at)
+    SELECT printf('alternate-%d', n), 'local:self', printf('Alternate %d', n), printf('alternate %d', n),
+      '2026-01-01', '2026-01-02' FROM numbers`);
+  for (const [id, collection] of [["alternate-a1", "fixture"], ["alternate-a2", "fixture"],
+    ["alternate-b3", "alternate-1"], ["alternate-b4", "alternate-1"]]) {
+    insertVideo(id, { collection });
+  }
+
+  const ids = ["fixture", "alternate-1"];
+  const firstPage = (id) => compare(before, actual, "listCollectionVideos", [id, url("limit=1")], `${id}: first page`);
+  actual.reset();
+  const starts = ids.map(firstPage);
+  for (const [index, id] of ids.entries()) {
+    const page = compare(before, actual, "listCollectionVideos", [id, url(`limit=1&cursor=${starts[index].nextCursor}`)], `${id}: next page`);
+    assert.equal(page.total, 2);
+    compare(before, actual, "collectionVideoDetail", [id, page.videos[0].id], `${id}: alternating detail`);
+  }
+  assert.equal(actual.metrics().collectionCounts, 2, "two unchanged collections aggregate once each across interleaved pages and detail");
+
+  const writer = new DatabaseSync(dbPath);
+  try {
+    writer.exec("DELETE FROM short_video_collection_items WHERE video_id = 'alternate-b3'");
+    actual.reset();
+    assert.deepEqual(ids.map(id => firstPage(id).total), [2, 1]);
+    assert.equal(actual.metrics().collectionCounts, 2, "a committed revision clears counts for all retained collections");
+    firstPage("fixture");
+    for (let index = 2; index <= 8; index++) firstPage(`alternate-${index}`);
+    actual.reset();
+    firstPage("fixture");
+    assert.equal(actual.metrics().collectionCounts, 0, "recently used collection survives at capacity");
+    firstPage("alternate-1");
+    assert.equal(actual.metrics().collectionCounts, 1, "least recently read collection aggregates again after eviction");
+  } finally { writer.close(); }
+}
+
+function verifyCollectionOverview(before, actual) {
+  resetRows();
+  insertVideo("overview-a", { addedAt: "2026-04-01" });
+  insertVideo("overview-b", { member: false });
+  db.exec(`INSERT INTO short_video_collections(id,local_user_id,name,normalized_name,sort_order,created_at,updated_at)
+           VALUES ('second','local:self','Second','second',-1,'2026-01-05','2026-01-05'),
+                  ('hidden','another-account','Hidden','hidden',-2,'2026-01-01','2026-01-01')`);
+  actual.reset();
+  const first = compare(before, actual, "listCollections", [], "cold overview, empty collection and another owner");
+  assert.deepEqual(first.collections.map(row => [row.id, row.itemCount]), [["second", 0], ["fixture", 1]]);
+  first.collections[1].name = "mutated copy";
+  first.collections.pop();
+  const repeated = compare(before, actual, "listCollections", [], "unchanged overview has independent DTOs");
+  assert.equal(repeated.collections[1].name, "Fixture");
+  assert.equal(actual.metrics().collectionCounts, 1, "unchanged overview executes the real aggregate once");
+
+  const writer = new DatabaseSync(dbPath);
+  try {
+    writer.exec(`INSERT INTO short_video_collection_items VALUES ('fixture','overview-b','2026-04-20')`);
+    const changed = compare(before, actual, "listCollections", [], "external membership commit invalidates overview");
+    assert.deepEqual([changed.collections[1].itemCount, changed.collections[1].latestAddedAt], [2, "2026-04-20"]);
+  } finally { writer.close(); }
+
+  db.exec("BEGIN");
+  try {
+    db.exec("UPDATE short_video_collections SET name = 'uncommitted' WHERE id = 'fixture'");
+    assert.deepEqual(actual.owner.listCollections(), before.owner.listCollections());
+    assert.equal(actual.owner.listCollections().collections[1].name, "uncommitted");
+    assert.equal(db.isTransaction, true, "overview must preserve the caller's transaction");
+  } finally { db.exec("ROLLBACK"); }
+  assert.equal(compare(before, actual, "listCollections", [], "rolled-back name cannot leak").collections[1].name, "Fixture");
+  db.exec(`CREATE TEMP VIEW short_video_collection_items AS SELECT * FROM main.short_video_collection_items WHERE video_id = 'overview-a'`);
+  try {
+    actual.reset();
+    for (let i = 0; i < 2; i++) {
+      assert.equal(compare(before, actual, "listCollections", [], "TEMP source forces the live overview").collections[1].itemCount, 1);
+    }
+    assert.equal(actual.metrics().collectionCounts, 2);
+  } finally { db.exec("DROP VIEW temp.short_video_collection_items"); }
+  assert.equal(compare(before, actual, "listCollections", [], "normal source returns after removing TEMP view").collections[1].itemCount, 2);
+
+  const concurrentWriter = new DatabaseSync(dbPath);
+  try {
+    let armed = false;
+    const reader = repository(testedFactory, sql => {
+      if (!armed || sql !== "COMMIT") return;
+      armed = false;
+      concurrentWriter.exec("DELETE FROM short_video_collection_items WHERE video_id = 'overview-b'");
+    });
+    assert.equal(reader.owner.listCollections().collections[1].itemCount, 2);
+    armed = true;
+    assert.equal(reader.owner.listCollections().collections[1].itemCount, 2, "overview keeps its read snapshot through a concurrent commit");
+    assert.equal(armed, false);
+    assert.equal(compare(before, reader, "listCollections", [], "next overview sees the concurrent commit").collections[1].itemCount, 1);
+  } finally { concurrentWriter.close(); }
+
+  db.exec(`WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<257)
+    INSERT INTO short_video_collections(id,local_user_id,name,normalized_name,created_at,updated_at)
+    SELECT printf('extra-%03d', n), 'local:self', printf('Extra %03d', n), printf('extra %03d', n), '2026-01-01', '2026-01-01' FROM numbers`);
+  actual.reset();
+  for (let i = 0; i < 2; i++) {
+    assert.equal(compare(before, actual, "listCollections", [], "oversized overview stays complete").total, 259);
+  }
+  assert.equal(actual.metrics().collectionCounts, 2, "large directories are not retained across reads");
+}
+
+function measureCollectionOverview(before, actual) {
+  resetRows();
+  const size = 50000;
+  db.exec(`WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<${size})
+    INSERT INTO short_videos(id, aweme_id, source_path, file_name, title)
+    SELECT printf('overview-%05d', n), printf('aweme-%05d', n), printf('/fixtures/%05d', n), printf('%05d.mp4', n), 'Fixture' FROM numbers;
+    INSERT INTO short_video_collection_items SELECT 'fixture', id, '2026-04-03' FROM short_videos`);
+  const expected = JSON.stringify(before.owner.listCollections());
+  assert.equal(JSON.parse(expected).collections[0].itemCount, size);
+  const times = { before: [], after: [], beforeCold: [], afterCold: [] };
+  const sample = (name, repository) => {
+    const start = performance.now();
+    const wire = JSON.stringify(repository.owner.listCollections());
+    times[name].push(performance.now() - start);
+    assert.equal(wire, expected, `${name}: identical serialized overview`);
+  };
+  for (let i = 0; i < 11; i++) {
+    if (i % 2 === 0) {
+      sample("beforeCold", repository(beforeFactory));
+      sample("afterCold", repository(testedFactory));
+      sample("before", before);
+      sample("after", actual);
+    } else {
+      sample("afterCold", repository(testedFactory));
+      sample("beforeCold", repository(beforeFactory));
+      sample("after", actual);
+      sample("before", before);
+    }
+  }
+  const median = values => +values.slice().sort((a, b) => a - b)[Math.floor(values.length / 2)].toFixed(3);
+  console.log(JSON.stringify({ fixture: "short-video-collection-overview", size, samples: 11,
+    beforeMs: median(times.before), afterMs: median(times.after),
+    beforeColdMs: median(times.beforeCold), afterColdMs: median(times.afterCold) }));
+}
+
+async function measureCollectionSwitch(actual) {
+  resetRows();
+  const collectionSize = 30000;
+  db.exec(`INSERT INTO short_video_collections(id,local_user_id,name,normalized_name,created_at,updated_at)
+    VALUES ('alternate-1','local:self','Alternate','alternate','2026-01-01','2026-01-02');
+    WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<${2 * collectionSize})
+    INSERT INTO short_videos(id, aweme_id, source_path, file_name, title)
+    SELECT printf('switch-%05d', n), printf('aweme-%05d', n), printf('/fixtures/%05d', n), printf('%05d.mp4', n), 'Fixture' FROM numbers;
+    INSERT INTO short_video_collection_items
+    SELECT CASE WHEN id <= 'switch-${collectionSize}' THEN 'fixture' ELSE 'alternate-1' END, id, '2026-04-03' FROM short_videos`);
+  const source = absoluteImports(fs.readFileSync(new URL("collections-repository.js", root), "utf8"));
+  const limit = "const COLLECTION_READ_CACHE_MAX = 8;";
+  assert.equal(source.split(limit).length, 2, "control preserves the existing projection and uses a one-collection cache");
+  const control = await import(dataUrl(source.replace(limit, "const COLLECTION_READ_CACHE_MAX = 1;")));
+  const before = repository(control.createShortVideoCollectionsRepository);
+  const instances = [before, actual];
+  const ids = ["fixture", "alternate-1"];
+  const results = instances.map(instance => ids.map(id => instance.owner.listCollectionVideos(id, url("limit=48"))));
+  assert.deepEqual(results[1], results[0]);
+  assert.deepEqual(results[0].map(page => page.total), [collectionSize, collectionSize]);
+  const cursors = results[0].map(page => page.nextCursor);
+  const samples = 11;
+  const times = [[], []];
+  const sample = (instance, index) => {
+    const start = performance.now();
+    const wire = JSON.stringify(ids.map((id, i) => instance.owner.listCollectionVideos(id, url(`limit=48&cursor=${cursors[i]}`))));
+    times[index].push(performance.now() - start);
+    return wire;
+  };
+  for (const instance of instances) instance.reset();
+  for (let sampleIndex = 0; sampleIndex < samples; sampleIndex++) {
+    const order = sampleIndex % 2 ? [1, 0] : [0, 1];
+    const wire = [];
+    for (const index of order) wire[index] = sample(instances[index], index);
+    assert.equal(wire[1], wire[0], "both paired pages keep identical JSON");
+  }
+  const counts = instances.map(instance => instance.metrics().collectionCounts);
+  assert.deepEqual(counts, [samples * ids.length, 0], "warm union of the two collections needs no repeat aggregates");
+  const median = values => +values.sort((a, b) => a - b)[Math.floor(samples / 2)].toFixed(3);
+  console.log(JSON.stringify({ fixture: "short-video-collection-switch", collectionSize, samples,
+    aggregateReads: counts, medianPairedPageMs: times.map(median) }));
 }
 
 function verifyScale(before, actual) {

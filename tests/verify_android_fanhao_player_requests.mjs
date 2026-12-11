@@ -376,6 +376,71 @@ async function verify(code = source) {
     const before = f.snapshot(); old.emit("timeupdate"); old.emit("pause"); old.emit("error"); await flush();
     assert.deepEqual(f.snapshot(), before, "retired direct media cannot publish or retry after fallback");
   }, options({ native: false }));
+  for (const ready of [true, false]) {
+    await test(`compatibility fallback ${ready ? "honors a ready seek to zero" : "keeps the saved position before startup"}`, async f => {
+      f.buttons[0].click(); await f.reply(0);
+      const video = f.media();
+      if (ready) {
+        video.emit("loadedmetadata");
+        assert.equal(video.currentTime, 24);
+        video.currentTime = 0;
+        video.emit("timeupdate");
+      } else {
+        video.readyState = 1;
+      }
+      video.error = { code: 3 }; video.emit("error");
+      f.runTimers(250); await flush();
+      const fallbackUrl = new URL(f.media().src);
+      assert.equal(fallbackUrl.pathname, "/compat/A");
+      assert.equal(fallbackUrl.searchParams.get("t"), ready ? null : "24", "only a ready zero replaces saved progress");
+    }, options({ native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } }));
+  }
+  await test("segmented stream retry keeps the most recent position after a failed probe", async f => {
+    const playInfo = direct("A", { mode: "transcode", streamUrl: "/transcode/A" });
+    f.buttons[0].click(); await f.reply(0, playInfo);
+    const video = f.media();
+    assert.equal(new URL(video.src).searchParams.get("t"), "24");
+    video.currentTime = 15; video.emit("timeupdate");
+    video.currentTime = 23; video.emit("timeupdate");
+    video.currentTime = 0; video.error = { code: 2 }; video.emit("error");
+    const retry = () => f.mount.querySelectorAll("button").find(button => button.textContent === "重试");
+    retry().click(); await f.fail(1, "temporary probe failure");
+    retry().click(); await f.reply(2, playInfo);
+    assert.equal(new URL(f.media().src).searchParams.get("t"), "47", "recovery retains the latest ready absolute position");
+  }, options({ native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } }));
+  await test("forced transcode keeps the last ready position when remux fails", async f => {
+    const playInfo = direct("A", { mode: "remux", streamUrl: "/remux/A" });
+    f.buttons[0].click(); await f.reply(0, playInfo);
+    const video = f.media();
+    video.currentTime = 23; video.emit("timeupdate");
+    video.currentTime = 0; video.error = { code: 3 }; video.emit("error");
+    f.mount.querySelectorAll("button").find(button => button.textContent === "强制转码").click(); await flush();
+    const transcode = new URL(f.media().src);
+    assert.equal(transcode.searchParams.get("mode"), "transcode");
+    assert.equal(transcode.searchParams.get("t"), "47", "a reset remux element must not rewind forced transcode");
+  }, options({ native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } }));
+  for (const position of [3.25, 116.25, 121]) {
+    await test(`direct retry uses an in-range recovery position of ${position}`, async f => {
+      f.buttons[0].click(); await f.reply(0, direct("A", { mode: "transcode", streamUrl: "/transcode/A" }));
+      const old = f.media();
+      old.currentTime = position; old.emit("timeupdate");
+      old.error = { code: 2 }; old.emit("error");
+      f.mount.querySelectorAll("button").find(button => button.textContent === "重试").click();
+      await f.reply(1);
+      const video = f.media();
+      assert.notEqual(video, old);
+      assert.equal(video.src, `${f.base()}/stream/A.mp4`);
+      video.emit("loadedmetadata");
+      assert.equal(video.currentTime, position < video.duration ? position : 0, "direct retry uses decoded media bounds and no saved-progress margins");
+    }, options({ native: false }));
+  }
+  for (const position of [3.25, 116.25]) {
+    await test(`initial direct playback keeps the saved-progress margin at ${position}`, async f => {
+      f.buttons[0].click(); await f.reply(0);
+      const video = f.media(); video.emit("loadedmetadata");
+      assert.equal(video.currentTime, 0, "the original saved-progress margin still applies at launch");
+    }, options({ native: false, work: { id: "work", videos: [{ id: "A", progress: { position } }] } }));
+  }
   await test("released media events cannot publish progress or retry", async f => {
     f.buttons[0].click(); await f.reply(0); const old = f.media(); old.currentTime = 12;
     f.buttons[1].click(); await f.reply(1); const fresh = f.media(), before = f.snapshot();

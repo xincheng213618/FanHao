@@ -1,3 +1,5 @@
+import { LOCAL_WORK_PATH_IS_NOT_WEB_URL } from "../library/library-paths.js";
+
 const LOCAL_ACTOR_INFO_ROWS = `
   SELECT CAST(wp.person_id AS TEXT) AS person_id,
          w.code, w.code_search AS code_key, w.title, wref.url AS detail_url,
@@ -611,6 +613,7 @@ export function createActorMovieService({
                 SELECT 1
                 FROM local_works lw
                 WHERE lw.work_id = w.id
+                  AND ${LOCAL_WORK_PATH_IS_NOT_WEB_URL}
               )
           `)
           .all(...batch)) {

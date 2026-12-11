@@ -60,8 +60,16 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
         const id = decodeURIComponent(chapterMatch[1]), index = Number(chapterMatch[2]), test = owner(id);
         const gate = [...chapterGates].find(value => !value.used && value.bookId === id && value.index === index);
         if (gate?.beforeRead) { gate.used = true; await gate.promise; }
-        const detail = test.store.chapterDetail(id, index, { sourceRealm: url.searchParams.get("sourceRealm") || undefined,
-          catalogRevision: url.searchParams.get("catalogRevision") || undefined, chapterId: url.searchParams.get("chapterId") || undefined });
+        let detail;
+        try {
+          detail = test.store.chapterDetail(id, index, { sourceRealm: url.searchParams.get("sourceRealm") || undefined,
+            catalogRevision: url.searchParams.get("catalogRevision") || undefined, chapterId: url.searchParams.get("chapterId") || undefined });
+        } catch (error) {
+          if (error.statusCode !== 409) throw error;
+          if (gate) gate.conflict = error.message;
+          sendJson(res, { error: error.message }, 409);
+          return;
+        }
         if (test.recoveryBook === detail.book.id) { detail.book.progressRecovery = { status: "needs_review", reason: "synthetic_confirmation" }; detail.book.progress = null; }
         if (gate && !gate.beforeRead) { gate.used = true; gate.detail = detail; await gate.promise; }
         sendJson(res, detail);
@@ -165,6 +173,176 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
       } finally { older.release(); await page.close(); }
     });
 
+    for (const outcome of ["pending", "settled", "failed"]) {
+      await run(`quick return keeps the latest position after ${outcome} pagehide keepalive`, async test => {
+        const bookA = test.books.get("A"), bookB = test.books.get("B"), page = await newPage(test);
+        const older = hold(entry => entry.bookId === bookA && entry.body.scrollRatio > .2 && entry.body.scrollRatio < .4);
+        const kept = hold(entry => entry.bookId === bookA && entry.body.scrollRatio > .8, outcome === "failed" ? "Synthetic pagehide keepalive failure" : "");
+        const hideAndReturn = () => page.evaluate(() => {
+          dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+          dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        });
+        try {
+          await openChapter(page, bookA, 1);
+          await until(() => test.committed.length > 0, "initial progress must commit");
+          await stable(test);
+          await scrollRatio(page, .25); await requested(older);
+          const expected = await scrollRatio(page, .84);
+          await openChapter(page, bookB, 1);
+          await hideAndReturn();
+          await requested(kept);
+          assert.equal(await page.evaluate(sequence => __progressPackets.some(packet => packet.body.progressSequence === sequence && packet.keepalive),
+            kept.entry.body.progressSequence), true, "the hidden page must send A's newest position by keepalive");
+          if (outcome !== "pending") await settleProgress(page, kept);
+          if (outcome === "failed") {
+            assert.equal(kept.entry.error, "Synthetic pagehide keepalive failure");
+            const sentForA = () => page.evaluate(id => __progressPackets.filter(packet => packet.url.endsWith(`/api/novels/${encodeURIComponent(id)}/progress`)).length, bookA);
+            const sent = await sentForA();
+            await hideAndReturn();
+            assert.equal(await sentForA(), sent, "a later pagehide must not resend failed progress from another book");
+          }
+
+          await openChapter(page, bookA, 1);
+          const restored = await page.evaluate(() => {
+            const reader = document.querySelector(".novel-reader-page");
+            return Math.max(0, -reader.getBoundingClientRect().top / Math.max(1, reader.scrollHeight - innerHeight));
+          });
+          assert(Math.abs(restored - expected) < .02, `a quick return must restore the keepalive position, restored ${restored}, expected ${expected}`);
+          if (outcome === "pending") await settleProgress(page, kept);
+          await settleProgress(page, older);
+          if (outcome === "failed") await until(() => saved(test, "A")?.scrollRatio > .8, "the restored position must be committed by the normal reader save");
+          await stable(test);
+          assert(Math.abs(saved(test, "A").scrollRatio - expected) < .02, "restoring the book must not write an older position over the keepalive");
+        } finally { older.release(); kept.release(); await page.close(); }
+      });
+    }
+
+    await run("quick return recovers an ordinary progress write that failed after switching books", async test => {
+      const bookA = test.books.get("A"), bookB = test.books.get("B"), page = await newPage(test);
+      const earlier = hold(entry => entry.bookId === bookA && entry.body.scrollRatio > .2 && entry.body.scrollRatio < .4);
+      const failed = hold(entry => entry.bookId === bookA && entry.body.scrollRatio > .8, "Synthetic ordinary progress failure after switching books");
+      try {
+        await openChapter(page, bookA, 1);
+        await until(() => test.committed.length > 0, "initial progress must commit");
+        await stable(test);
+        await scrollRatio(page, .25); await requested(earlier);
+        const intended = await scrollRatio(page, .84);
+        await openChapter(page, bookB, 1);
+        await settleProgress(page, earlier); await requested(failed);
+        await settleProgress(page, failed);
+        await page.evaluate(() => dispatchEvent(new Event("online")));
+        await stable(test);
+        assert.equal(failed.entry.error, "Synthetic ordinary progress failure after switching books");
+        assert(Math.abs(saved(test, "A").scrollRatio - .25) < .02);
+        assert.equal(test.received.filter(entry => entry.bookId === bookA && entry.body.scrollRatio > .8).length, 1,
+          "reconnecting must not resend the failed position while the reader is in another book");
+
+        await openChapter(page, bookA, 1);
+        const restored = await page.evaluate(() => {
+          const reader = document.querySelector(".novel-reader-page");
+          return Math.max(0, -reader.getBoundingClientRect().top / Math.max(1, reader.scrollHeight - innerHeight));
+        });
+        assert(Math.abs(restored - intended) < .02, `quick return must restore the last measured position after a failed ordinary save, restored ${restored}`);
+        await until(() => saved(test, "A")?.scrollRatio > .8, "the reader must persist the restored position");
+        const recovered = test.committed.filter(entry => entry.bookId === bookA).at(-1);
+        assert(recovered.body.progressSequence > failed.entry.body.progressSequence);
+        assert(Math.abs(saved(test, "A").scrollRatio - intended) < .02);
+      } finally { earlier.release(); failed.release(); await page.close(); }
+    });
+
+    for (const timing of ["before", "after"]) {
+      await run(`online restores current progress when the failure arrives ${timing} reconnecting`, async test => {
+        const bookA = test.books.get("A"), page = await newPage(test);
+        const isCurrentPosition = entry => entry.bookId === bookA && entry.body.scrollRatio > .8;
+        const failed = hold(isCurrentPosition, "Synthetic progress connection failure");
+        const reconnect = () => page.evaluate(() => dispatchEvent(new Event("online")));
+        try {
+          await openChapter(page, bookA, 1);
+          await until(() => test.committed.length > 0, "initial progress must commit");
+          await stable(test);
+          const expected = await scrollRatio(page, .84);
+          await requested(failed);
+          if (timing === "after") await reconnect();
+          await settleProgress(page, failed);
+          if (timing === "before") {
+            await page.locator(".novel-progress-save-retry").waitFor({ state: "visible" });
+            assert.equal(test.received.filter(isCurrentPosition).length, 1);
+            await reconnect();
+          }
+
+          await until(() => saved(test, "A")?.scrollRatio > .8, "reconnecting must save the current position without user input");
+          await page.locator(".novel-reader-progress-status").waitFor({ state: "detached" });
+          assert(Math.abs(saved(test, "A").scrollRatio - expected) < .02);
+          const recovered = test.committed.find(isCurrentPosition);
+          assert.equal(recovered.body.progressSessionId, failed.entry.body.progressSessionId);
+          assert(recovered.body.progressSequence > failed.entry.body.progressSequence);
+          await reconnect();
+          await stable(test);
+          assert.equal(test.received.filter(isCurrentPosition).length, 2, "an acknowledged position must not be retried again");
+        } finally { failed.release(); await page.close(); }
+      });
+    }
+
+    await run("online restores current progress after Chromium loses its network connection", async test => {
+      const bookA = test.books.get("A"), page = await newPage(test);
+      try {
+        await openChapter(page, bookA, 1);
+        await until(() => test.committed.length > 0, "initial progress must commit");
+        await stable(test);
+        await page.context().setOffline(true);
+        await page.waitForFunction(() => !navigator.onLine);
+        const expected = await scrollRatio(page, .84);
+        await page.locator(".novel-progress-save-retry").waitFor({ state: "visible" });
+        assert(saved(test, "A").scrollRatio < .8, "the offline save must not reach SQLite");
+
+        await page.context().setOffline(false);
+        await until(() => saved(test, "A")?.scrollRatio > .8, "Chromium's online event must save the current position");
+        await page.locator(".novel-reader-progress-status").waitFor({ state: "detached" });
+        assert(Math.abs(saved(test, "A").scrollRatio - expected) < .02);
+      } finally { await page.close(); }
+    });
+
+    await run("a failed keepalive mirror cannot override newer saved progress after its normal acknowledgement", async test => {
+      const bookA = test.books.get("A"), bookB = test.books.get("B"), page = await newPage(test);
+      const first = hold(entry => entry.bookId === bookA && entry.body.scrollRatio > .8);
+      let normal, mirror;
+      try {
+        await openChapter(page, bookA, 1);
+        await until(() => test.committed.length > 0, "initial progress must commit");
+        await stable(test);
+        await scrollRatio(page, .84); await requested(first);
+        normal = hold(entry => entry.bookId === bookA && entry.body.progressSequence > first.entry.body.progressSequence);
+        await openChapter(page, bookB, 1);
+        await settleProgress(page, first); await requested(normal);
+        const sequence = normal.entry.body.progressSequence;
+        mirror = hold(entry => entry.bookId === bookA && entry.body.progressSequence === sequence, "Synthetic keepalive mirror failure");
+        await page.evaluate(() => {
+          dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+          dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        });
+        await requested(mirror);
+        assert.deepEqual(mirror.entry.body, normal.entry.body, "pagehide must mirror the exact normal packet");
+        await settleProgress(page, normal);
+        const { sourceRealm, catalogRevision, chapterId } = normal.entry.body;
+        const external = test.store.saveProgress(bookA, { sourceRealm, catalogRevision, chapterId, chapterIndex: 1, scrollRatio: .61 });
+        assert(Date.parse(external.updatedAt) > Date.parse(normal.entry.result.updatedAt));
+        mirror.release();
+        await page.waitForFunction(({ id, sequence }) => __progressReceipts.filter(receipt => receipt.bookId === id && receipt.sequence === sequence).length === 2,
+          { id: bookA, sequence });
+        await frames(page);
+        assert.equal(mirror.entry.error, "Synthetic keepalive mirror failure");
+
+        await openChapter(page, bookA, 1);
+        const restored = await page.evaluate(() => {
+          const reader = document.querySelector(".novel-reader-page");
+          return Math.max(0, -reader.getBoundingClientRect().top / Math.max(1, reader.scrollHeight - innerHeight));
+        });
+        assert(Math.abs(restored - .61) < .02, `a failed mirror of an acknowledged write must yield to newer stored progress, restored ${restored}`);
+        await until(() => test.committed.some(entry => entry.bookId === bookA && entry.body.progressSequence > sequence), "the reader must save its restored position");
+        assert(Math.abs(saved(test, "A").scrollRatio - .61) < .02);
+      } finally { first.release(); normal?.release(); mirror?.release(); await page.close(); }
+    });
+
     for (const mode of ["pending write", "settled write and stale read", "fresher server read", "explicit start", "account revision changed", "catalog revision changed"]) {
       await run(`quick return: ${mode} keeps the intended chapter position`, async test => {
         const bookA = test.books.get("A"), bookB = test.books.get("B"), page = await newPage(test);
@@ -251,6 +429,131 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
       });
     }
 
+    for (const outcome of ["restore", "leave", "keep changing"]) await run(`ordinary continue follows progress saved while the chapter read is pending: ${outcome}`, async test => {
+      const id = test.books.get("A");
+      const saveFromAnotherReader = (index, scrollRatio) => {
+        const { book, chapter } = test.store.chapterDetail(id, index);
+        return test.store.saveProgress(id, { sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision,
+          chapterId: chapter.id, chapterIndex: index, scrollRatio });
+      };
+      saveFromAnotherReader(1, .27);
+      const page = await newPage(test), first = holdChapter(id, 1, true);
+      let second, third;
+      try {
+        await page.evaluate(id => fixture.page.openBook(id, { skipRoute: true }), id);
+        const resume = page.getByRole("button", { name: "继续阅读", exact: true });
+        assert.equal(await page.evaluate(() => fixture.state.novel.book.progress.chapterIndex), 1);
+        await resume.click(); await requested(first);
+        const latest = saveFromAnotherReader(2, .64);
+        if (outcome !== "restore") second = holdChapter(id, 2, true);
+        first.release();
+        if (outcome === "leave") {
+          await requested(second);
+          await page.evaluate(id => fixture.page.openBook(id, { skipRoute: true }), test.books.get("B"));
+          second.release(); await stable(test);
+          assert.equal(await page.locator(".novel-detail-title").textContent(), "Book B");
+          assert.equal(await page.locator(".novel-reader-page").count(), 0);
+          assert.equal(test.received.length, 0, "a superseded Continue must never send progress");
+          assert.equal(saved(test, "A").chapterId, latest.chapterId);
+          return;
+        }
+        if (outcome === "keep changing") {
+          await requested(second);
+          saveFromAnotherReader(1, .51);
+          third = holdChapter(id, 1, true);
+          second.release(); await requested(third);
+          const final = saveFromAnotherReader(2, .44);
+          third.release();
+          const warning = page.locator(".novel-detail").getByRole("status")
+            .filter({ hasText: "阅读进度正在变化，请再次点击继续阅读" });
+          await warning.waitFor();
+          assert.equal(await warning.getByRole("button", { name: "重试章节", exact: true }).isEnabled(), true);
+          assert.equal(await resume.isVisible(), true);
+          assert.equal(await page.locator(".novel-reader-page").count(), 0);
+          assert.deepEqual(await page.evaluate(() => __chapterReads.map(read => read.index)), [1, 2, 1]);
+          assert.equal(test.received.length, 0, "unstable progress must remain untouched until the reader has opened");
+          assert.equal(saved(test, "A").chapterId, final.chapterId);
+          return;
+        }
+        await page.locator(".novel-reader-paper h1").waitFor(); await frames(page);
+        const restored = await page.evaluate(() => {
+          const reader = document.querySelector(".novel-reader-page");
+          return { id: fixture.state.novel.chapter.id, ratio: Math.max(0, -reader.getBoundingClientRect().top / Math.max(1, reader.scrollHeight - innerHeight)),
+            chaptersRead: __chapterReads.map(read => read.index) };
+        });
+        assert.equal(restored.id, latest.chapterId, "Continue must follow the latest acknowledged chapter from the reader response");
+        assert(Math.abs(restored.ratio - .64) < .02);
+        assert.deepEqual(restored.chaptersRead, [1, 2]);
+        await until(() => test.committed.length > 0, "the continued chapter must save its restored position");
+        assert(test.received.every(entry => entry.body.chapterId === latest.chapterId), "the obsolete chapter must never send a progress write");
+        assert.equal(saved(test, "A").chapterId, latest.chapterId);
+        assert(Math.abs(saved(test, "A").scrollRatio - .64) < .02);
+      } finally { first.release(); second?.release(); third?.release(); await page.close(); }
+    });
+
+    for (const outcome of ["verified", "unverified", "different source", "leave"]) await run(`ordinary continue after a catalog conflict: ${outcome}`, async test => {
+      const id = test.books.get("A");
+      const { book, chapter } = test.store.chapterDetail(id, 1);
+      test.store.saveProgress(id, { sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision,
+        chapterId: chapter.id, chapterIndex: 1, scrollRatio: .27 });
+      const page = await newPage(test), first = holdChapter(id, 1, true);
+      let replacementLookup;
+      try {
+        await page.evaluate(id => fixture.page.openBook(id, { skipRoute: true }), id);
+        await page.waitForFunction(() => !fixture.state.novel.catalogLoading && fixture.state.novel.chapters.length === 2);
+        const fresh = test.store.importCollectedBook({ title: "Book A", sourceUrl: test.sourceUrl("A"), chapters: [
+          { title: "A Chapter 1", content: syntheticText("A", 1) + "\n\nReplacement in the saved chapter." },
+          { title: "A Chapter 2", content: syntheticText("A", 2) }
+        ] });
+        assert.equal(fresh.book.id, id);
+        assert.notEqual(fresh.catalogRevision, book.catalogRevision);
+        assert.equal(fresh.book.progressRecovery?.status, "needs_review");
+        if (outcome !== "unverified") test.store.saveProgress(id, { sourceRealm: book.sourceRealm, catalogRevision: fresh.catalogRevision,
+          chapterId: fresh.chapters[1].id, chapterIndex: 2, scrollRatio: .68 });
+        const metadata = url => url.pathname === `/api/novels/${id}` && url.searchParams.get("catalog") === "0";
+        if (outcome === "different source") await page.route(metadata, route => {
+          const data = test.store.bookMeta(id);
+          return route.fulfill({ json: { ...data, book: { ...data.book, sourceRealm: "server:other-library" } } });
+        });
+        const reads = [];
+        page.on("request", request => { if (request.method() === "GET") reads.push(new URL(request.url())); });
+        if (outcome === "leave") replacementLookup = holdClock(id);
+        await page.locator(".novel-detail-actions .novel-primary-button").click();
+        await requested(first); first.release();
+        if (replacementLookup) {
+          await requested(replacementLookup);
+          await page.evaluate(id => fixture.page.openBook(id, { skipRoute: true }), test.books.get("B"));
+          await until(() => replacementLookup.closed, "leaving must cancel the pending catalog recheck");
+          replacementLookup.release(); await stable(test);
+          assert.equal(await page.locator(".novel-detail-title").textContent(), "Book B");
+          assert.equal(reads.filter(url => url.pathname === `/api/novels/${id}/chapters/2`).length, 0);
+          assert.equal(test.received.length, 0);
+          return;
+        }
+        await page.waitForFunction(() => !fixture.state.novel.loading);
+        assert.match(first.conflict || "", /目录版本已变化/);
+        if (outcome === "verified") {
+          assert.equal(await page.locator(".novel-reader-page").count(), 1, "Continue must recover a verified position in the replacement catalog");
+          await frames(page);
+          const reader = await page.evaluate(() => {
+            const page = document.querySelector(".novel-reader-page");
+            return { chapterId: fixture.state.novel.chapter.id, catalogRevision: fixture.state.novel.book.catalogRevision,
+              ratio: Math.max(0, -page.getBoundingClientRect().top / Math.max(1, page.scrollHeight - innerHeight)) };
+          });
+          assert.equal(reader.chapterId, fresh.chapters[1].id);
+          assert.equal(reader.catalogRevision, fresh.catalogRevision);
+          assert(Math.abs(reader.ratio - .68) < .02);
+          await until(() => test.committed.length > 0, "the verified replacement position must reach SQLite");
+          assert(test.received.every(entry => entry.body.chapterId === reader.chapterId && entry.body.catalogRevision === reader.catalogRevision));
+        } else {
+          assert.equal(await page.locator(".novel-reader-page").count(), 0);
+          assert.equal(await page.evaluate(() => fixture.state.novel.catalogNeedsReopen), true);
+          assert.equal(test.received.length, 0, "unverified metadata must not lead to a progress write");
+        }
+        assert.equal(reads.filter(metadata).length, 1, "Continue should check the current catalog once on conflict");
+      } finally { first.release(); replacementLookup?.release(); await page.close(); }
+    });
+
     for (const replaceCatalog of [false, true]) {
       await run(`ordinary continue: ${replaceCatalog ? "fresh catalogue chooses its authoritative chapter" : "uses the pending second chapter of a new book"}`, async test => {
         const bookId = test.books.get("A"), page = await newPage(test);
@@ -334,15 +637,43 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
       } finally { confirmation.release(); await page.close(); }
     });
 
+    await run("quick return keeps the latest reading position when the departed book's session expires", async test => {
+      assert(!memoryLedger, "session expiry acceptance requires the actual SQLite store");
+      const bookA = test.books.get("A"), bookB = test.books.get("B"), page = await newPage(test);
+      const delayed = hold(entry => entry.bookId === bookA && entry.body.scrollRatio > .8);
+      try {
+        await openChapter(page, bookA, 1);
+        await scrollRatio(page, .25);
+        await until(() => Math.abs((saved(test, "A")?.scrollRatio ?? -1) - .25) < .02, "the earlier position must commit");
+        await stable(test);
+        const intended = await scrollRatio(page, .84);
+        await openChapter(page, bookB, 1); await requested(delayed);
+        const expired = delayed.entry.body;
+        const floor = expireProgressSession(test, expired);
+        await settleProgress(page, delayed);
+        assert.equal(delayed.entry.code, "NOVEL_PROGRESS_SESSION_EXPIRED");
+        assert(Math.abs(saved(test, "A").scrollRatio - .25) < .02, "the expired save must leave the SQLite row intact");
+
+        await openChapter(page, bookA, 1);
+        const restored = await page.evaluate(() => {
+          const reader = document.querySelector(".novel-reader-page");
+          return Math.max(0, -reader.getBoundingClientRect().top / Math.max(1, reader.scrollHeight - innerHeight));
+        });
+        assert(Math.abs(restored - intended) < .02, `a new session must restore the departed reader's latest position, restored ${restored}`);
+        await until(() => test.committed.some(entry => entry.bookId === bookA && entry.body.scrollRatio > .8), "the restored position must commit under the renewed session");
+        const recovery = test.committed.filter(entry => entry.bookId === bookA).at(-1);
+        assert.notEqual(recovery.body.progressSessionId, expired.progressSessionId);
+        assert(recovery.body.progressSessionStartedAt >= floor);
+        assert(Math.abs(saved(test, "A").scrollRatio - intended) < .02);
+      } finally { delayed.release(); await page.close(); }
+    });
+
     await run("expired session renewal retains newest scroll while fresh clock GET waits", async test => {
       assert(!memoryLedger, "session expiry acceptance requires the actual SQLite store");
       const page = await newPage(test); let clock = null;
       try {
         await openChapter(page, test.books.get("A"), 1); await until(() => test.committed.length > 0, "initial fenced progress must commit");
-        const initial = test.committed[0].body, floor = initial.progressSessionStartedAt + 24 * 60 * 60 * 1000 + 1;
-        assert(Number.isSafeInteger(floor)); assert(test.dbPath.startsWith(temporary + path.sep));
-        const db = new DatabaseSync(test.dbPath);
-        try { db.prepare("INSERT INTO novel_meta(key,value) VALUES ('progress_clock_ms', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(floor)); } finally { db.close(); }
+        const initial = test.committed[0].body, floor = expireProgressSession(test, initial);
         clock = holdClock(test.books.get("A")); await scrollRatio(page, .35); await requested(clock);
         const latest = await scrollRatio(page, .83); await page.evaluate(() => { fixture.renewReader = document.querySelector(".novel-reader-page"); fixture.renewParagraph = document.querySelector(".novel-reader-content p"); });
         await until(() => test.received.filter(entry => entry.code === "NOVEL_PROGRESS_SESSION_EXPIRED").length >= 2, "a newer scroll save must advance the progress revision while clock renewal is pending");
@@ -364,10 +695,8 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
         await openChapter(page, test.books.get("A"), 1); await until(() => test.committed.length > 0, "initial chapter progress must commit");
         await page.waitForFunction(() => __chapterReads.some(value => value.index === 2)); await frames(page);
         const cachedClock = await page.evaluate(() => __chapterReads.find(value => value.index === 2).serverClockMs), initial = test.committed[0].body;
-        const floor = initial.progressSessionStartedAt + 24 * 60 * 60 * 1000 + 1;
+        const floor = expireProgressSession(test, initial);
         assert(cachedClock < floor, "next-chapter prefetch must hold a valid cache entry with the older clock");
-        assert(test.dbPath.startsWith(temporary + path.sep)); const db = new DatabaseSync(test.dbPath);
-        try { db.prepare("INSERT INTO novel_meta(key,value) VALUES ('progress_clock_ms', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(floor)); } finally { db.close(); }
         oldClock = holdClock(test.books.get("A")); await scrollRatio(page, .25); await requested(oldClock);
         newClock = holdClock(test.books.get("A")); const readsBefore = await page.evaluate(() => __chapterReads.filter(value => value.index === 2).length);
         await page.evaluate(() => fixture.page.openAdjacent(1)); await frames(page);
@@ -512,6 +841,14 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
     await frames(page);
   }
   function saved(test, id) { const bookId = test.books.get(id); return memoryLedger ? test.ledger.get(bookId) : test.store.bookDetail(bookId).book.progress; }
+  function expireProgressSession(test, record) {
+    const floor = record.progressSessionStartedAt + 24 * 60 * 60 * 1000 + 1;
+    assert(Number.isSafeInteger(floor)); assert(test.dbPath.startsWith(temporary + path.sep));
+    const database = new DatabaseSync(test.dbPath);
+    try { database.prepare("INSERT INTO novel_meta(key,value) VALUES ('progress_clock_ms', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(floor)); }
+    finally { database.close(); }
+    return floor;
+  }
   async function stable(test) { let count = test.received.length, last = Date.now(); const deadline = Date.now() + 7000; while (Date.now() - last < 400) { assert(Date.now() < deadline, "progress queue must drain in bounded time"); await new Promise(resolve => setTimeout(resolve, 20)); if (count !== test.received.length) { count = test.received.length; last = Date.now(); } } }
   async function newPage(test, real = false) {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }); page.on("pageerror", error => faults.push(error.message));
@@ -568,7 +905,7 @@ function syntheticText(id, index) { return Array.from({ length: 90 }, (_, paragr
 function harness(data) {
   return `<!doctype html><meta charset=utf-8><link rel=stylesheet href=/css/foundation.css><link rel=stylesheet href=/modules/novels/styles.css><link rel=stylesheet href=/modules/novels/library.css><link rel=stylesheet href=/modules/novels/detail.css><link rel=stylesheet href=/modules/novels/reader-refinements.css><main><div id=statsRow></div><div id=workGrid></div></main><script type=module>
 import {createNovelPage} from '/modules/novels/novel-page.js'; const state={activeView:'novels',novel:{data:${JSON.stringify(data)}}},noop=()=>{};
-const api=async(url,options={})=>{const init={...options};if(init.body&&typeof init.body!=='string'){init.body=JSON.stringify(init.body);init.headers={'Content-Type':'application/json'}}const res=await fetch(url,init),data=await res.json();if(!res.ok)throw Object.assign(new Error(data.error||'controlled error'),{code:data.code,statusCode:res.status});return data;};
+const api=async(url,options={})=>{const init={...options};if(init.body&&typeof init.body!=='string'){init.body=JSON.stringify(init.body);init.headers={'Content-Type':'application/json'}}const res=await fetch(url,init),data=await res.json();if(!res.ok)throw Object.assign(new Error(data.error||'controlled error'),{code:data.code,status:res.status,statusCode:res.status});return data;};
 const page=createNovelPage({api,state,els:{workGrid:document.querySelector('#workGrid'),statsRow:document.querySelector('#statsRow')},formatNumber:String,formatBytes:String,formatDateTime:String,cancelScheduledWorkRendering:noop,disconnectPeopleIndexAutoload:noop,resetProgressiveCoverLoading:noop,hidePersonProfile:noop,setMainHeader:noop,openAdminScript:noop,pushRoute:noop,replaceRoute:noop,syncRouteAfterNavigation:noop});window.fixture={state,page,ready:true};page.enter({skipRoute:true,deferInitialLoad:true});</script>`;
 }
 

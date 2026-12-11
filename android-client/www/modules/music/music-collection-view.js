@@ -1,3 +1,9 @@
+export function musicLoadMoreText(state, countLabel) {
+  if (state.loadingMore) return "正在加载…";
+  if (state.loadingMoreFailed) return "加载失败，点击重试";
+  return `加载更多（已显示 ${countLabel}）`;
+}
+
 export function createMusicCollectionView(deps) {
   const {
     formatNumber,
@@ -234,9 +240,7 @@ export function createMusicCollectionView(deps) {
     const more = document.createElement("button");
     more.type = "button";
     more.className = "music-mobile-load-more";
-    more.textContent = state.loadingMore
-      ? "正在加载…"
-      : `加载更多（已显示 ${formatNumber(count)} ${state.mode === "artists" ? "位" : "张"}）`;
+    more.textContent = musicLoadMoreText(state, `${formatNumber(count)} ${state.mode === "artists" ? "位" : "张"}`);
     more.disabled = state.loadingMore;
     more.addEventListener("click", () => loadMoreTracks().catch(() => {}));
     return more;

@@ -153,9 +153,11 @@ export function createWorkPageDataService({ fetchJson, readCachedJson = async ()
     return `${activeUrl} ${scope.owner} ${path}`;
   }
 
-  function invalidate(activeUrl, pathPrefix) {
+  function invalidate(activeUrl, pathPrefix, { exact = false } = {}) {
     for (const key of new Set([...inflight.keys(), ...warmed.keys(), ...warmedResults.keys(), ...generations.keys()])) {
-      if (!key.startsWith(`${activeUrl} `) || !key.slice(`${activeUrl} `.length).split(" ").slice(1).join(" ").startsWith(pathPrefix)) continue;
+      if (!key.startsWith(`${activeUrl} `)) continue;
+      const path = key.slice(`${activeUrl} `.length).split(" ").slice(1).join(" ");
+      if (exact ? path !== pathPrefix : !path.startsWith(pathPrefix)) continue;
       generations.set(key, (generations.get(key) || 0) + 1);
       inflight.delete(key);
       warmed.delete(key);

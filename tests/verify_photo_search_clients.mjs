@@ -190,6 +190,7 @@ function pagingHarness(source = androidViews) {
     normalizeChannelMode: value => value || "photo", channelConfig: () => ({ label: "相册" }),
     channelDataSignature: value => JSON.stringify(value), resetMangaReaderProgressTracker() {}, resetPreviewImageObserver() {},
     releaseMangaDetail() {}, adoptChannelMount() {}, retireChannelMount() {},
+    mediaContinueWatching: null,
     setActiveBottom() {}, updateModuleChrome() {}, setChannelMeta() {}, applyChannelHeader() {},
     renderCurrentViewPreservingScroll() {}, renderMessage: () => ({ dataset: {} }),
     els: { viewKicker: {}, viewTitle: {}, viewContent: { innerHTML: "" } },
@@ -202,8 +203,13 @@ function pagingHarness(source = androidViews) {
       calls.push(call); return await reply(call);
     }
   });
+  const functions = [
+    "renderChannel", "channelPageKey", "channelRevisionChanged", "loadConsistentChannelPage", "mergeChannelPageData",
+    "channelItemKey", "channelItemsPath", "normalizeChannelSort", "cancelChannelRequest", "cancelPhotoViewerRequest", "cancelPhotoAdjacentRead"
+  ];
   vm.runInContext(`let channelPageState=null, channelRequestGeneration=0, channelRequestController=null, channelRenderingKey="", mountedChannelList=null, channelRenderScope=null;
-    ${["renderChannel", "channelPageKey", "channelRevisionChanged", "loadConsistentChannelPage", "mergeChannelPageData", "channelItemKey", "channelItemsPath", "normalizeChannelSort", "cancelChannelRequest"].map(name => androidFunction(name, source)).join("\n")}
+    let nextMediaResume=null, photoResumeRequest=null, photoViewerRequestController=null, photoAdjacentController=null;
+    ${functions.map(name => androidFunction(name, source)).join("\n")}
     globalThis.snapshot=()=>channelPageState;`, context);
   return { calls, renders, writes, render: params => context.renderChannel({ mode: "photo", photoView: "albums", ...params }),
     merge: context.mergeChannelPageData, changed: context.channelRevisionChanged, snapshot: () => plain(context.snapshot()),

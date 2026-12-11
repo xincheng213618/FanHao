@@ -1,10 +1,10 @@
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-c4f42b9a8348";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-c54e60da5230";
 import { formatNumber } from "../../../../js/format.js";
-import { openMobileActionSheet } from "../../../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
-import { createWorkListState } from "../../../../js/work-filtering.js?v=assets-c4f42b9a8348";
-import { workCollectionPath } from "./collection-request.js?v=assets-c4f42b9a8348";
-import { createFavoriteFolderFeature } from "./favorite-folders.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "../../../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
+import { createWorkListState } from "../../../../js/work-filtering.js?v=assets-c54e60da5230";
+import { workCollectionPath } from "./collection-request.js?v=assets-c54e60da5230";
+import { createFavoriteFolderFeature } from "./favorite-folders.js?v=assets-c54e60da5230";
 
 const FAVORITE_BATCH_LIMIT = 500;
 const QUERY_LIMIT = 120;
@@ -141,36 +141,58 @@ export function createFavoriteWorkViews(context) {
       syncBatchPresentation(page);
     };
 
-    try {
-      const result = await context.pageDataService.load(activeUrl, path, {
-        signal: isActive.signal,
-        isActive: pageIsActive,
-        signature: context.workDataSignature,
-        canCache: acceptsQuery,
-        onCached(data, cacheEntry) {
-          if (!acceptsQuery(data)) return;
-          renderedCache = true;
-          renderData(data, cacheEntry);
-        }
-      });
-      if (!result || !pageIsActive()) return;
-      if (!acceptsQuery(result.data)) throw new Error("当前服务不支持收藏搜索。可清除搜索继续浏览。");
-      if (result.unchanged && renderedCache) applyHeader(result.data);
-      else renderData(result.data);
-    } catch (error) {
-      if (!pageIsActive()) return;
-      loading.remove();
-      if (renderedCache) context.renderMessage(query ? "无法更新搜索，当前显示的是本地缓存结果。"
-        : "电脑端暂时连不上，当前显示的是本地缓存收藏。", "quiet", false);
-      else {
-        context.renderMessage(error?.message || "收藏读取失败", "error", false);
-        if (query || batch?.key === page.key) {
-          const retry = createBatchButton("重试读取收藏", () => continueBatch(page, refreshPreservingScroll));
-          retry.className = "favorite-batch-retry";
-          context.els.viewContent.append(retry);
+    let reading = false;
+    const recovery = document.createElement("div");
+    const message = document.createElement("p");
+    const retry = createBatchButton("重试读取收藏", () => {
+      if (retry.isConnected) void load(true);
+    });
+    retry.className = "favorite-batch-retry";
+    recovery.append(message, retry);
+
+    async function load(retrying = false) {
+      if (reading || !ownsPage(page)) return;
+      reading = true;
+      const retryHadFocus = retrying && document.activeElement === retry;
+      if (retrying) {
+        retry.setAttribute("aria-disabled", "true");
+        retry.textContent = "正在重试读取收藏…";
+      }
+      try {
+        const result = await context.pageDataService.load(activeUrl, path, {
+          signal: isActive.signal,
+          isActive: pageIsActive,
+          signature: context.workDataSignature,
+          canCache: acceptsQuery,
+          onCached(data, cacheEntry) {
+            if (retrying || !acceptsQuery(data)) return;
+            renderedCache = true;
+            renderData(data, cacheEntry);
+          }
+        });
+        if (!pageIsActive()) return;
+        if (!result) throw new Error("收藏列表已更新，请重试读取。");
+        if (!acceptsQuery(result.data)) throw new Error("当前服务不支持收藏搜索。可清除搜索继续浏览。");
+        if (!retrying && result.unchanged && renderedCache) applyHeader(result.data);
+        else renderData(result.data);
+        if (retryHadFocus && document.activeElement === document.body) search.querySelector("input")?.focus({ preventScroll: true });
+      } catch (error) {
+        if (!pageIsActive()) return;
+        loading.remove();
+        recovery.className = `message-box ${renderedCache ? "quiet" : "error"}`;
+        message.setAttribute("role", renderedCache ? "status" : "alert");
+        message.textContent = renderedCache ? (query ? "无法更新搜索，当前显示的是本地缓存结果。"
+          : "电脑端暂时连不上，当前显示的是本地缓存收藏。") : (error?.message || "收藏读取失败");
+        if (!recovery.isConnected) context.els.viewContent.append(recovery);
+      } finally {
+        reading = false;
+        if (retrying && retry.isConnected) {
+          retry.removeAttribute("aria-disabled");
+          retry.textContent = "重试读取收藏";
         }
       }
     }
+    await load();
   }
 
   function destinations(folderId) {

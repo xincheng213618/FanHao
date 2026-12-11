@@ -413,6 +413,70 @@ async function seedCache(f, limit, books, total = f.books.length) {
       summary: { totals: { books: total } } });
   }, { limit, books, total, realm: f.realm });
 }
+async function freshBeforeCache(surface) {
+  for (const [limit, freshFails] of [[80, false], [160, false], [160, true]]) {
+    const f = await surface.open();
+    try {
+      const stale = structuredClone(f.books.slice(0, limit));
+      stale[0].title = "较慢的缓存标题";
+      await seedCache(f, limit, stale);
+      f.books[0].title = "先返回的电脑端标题";
+      const isPage = url => url.pathname === "/api/novels" && url.searchParams.get("limit") === String(limit);
+      const failure = freshFails ? hold(f, isPage, "合成刷新失败") : null;
+      await f.page.evaluate(limit => {
+        const get = IDBObjectStore.prototype.get;
+        const gate = new Promise(resolve => { __novelAudit.releaseCacheRead = resolve; });
+        IDBObjectStore.prototype.get = function (key) {
+          const request = get.call(this, key);
+          if (this.transaction.db.name !== "fanhao-android-cache" || !String(key).endsWith(` /api/novels?limit=${limit}`)) return request;
+          IDBObjectStore.prototype.get = get;
+          const held = {};
+          request.addEventListener("success", async () => {
+            held.result = request.result;
+            __novelAudit.cacheReadHeld = Boolean(held.result);
+            await gate;
+            held.onsuccess?.();
+          });
+          request.addEventListener("error", () => {
+            held.error = request.error;
+            held.onerror?.();
+          });
+          return held;
+        };
+      }, limit);
+      if (limit === 80) {
+        await navigate(f, "history");
+        await navigate(f, "novels");
+      } else {
+        await f.page.locator(".novel-mobile-load-more").click();
+      }
+      await f.page.waitForFunction(() => __novelAudit.cacheReadHeld, null, { timeout: 5000 });
+      const title = f.page.locator(".novel-mobile-card strong").first();
+      if (failure) {
+        const response = f.page.waitForResponse(response => response.status() === 503 && isPage(new URL(response.url())));
+        await failure.request;
+        failure.release();
+        await (await response).finished();
+        await f.page.evaluate(() => __novelAudit.releaseCacheRead());
+        await ready(f.page, limit);
+        assert.equal(await title.textContent(), stale[0].title, "a failed fresh read must still accept an available cached prefix");
+        assert.match(await f.page.locator("#viewContent").textContent(), /当前显示的是上次内容/);
+      } else {
+        await f.page.waitForFunction(() => document.querySelector(".novel-mobile-card strong")?.textContent === "先返回的电脑端标题",
+          null, { timeout: 5000 }).catch(error => { throw new Error(`Fresh novel prefix ${limit} must render before the held cached read`, { cause: error }); });
+        await ready(f.page, limit);
+        await f.page.evaluate(() => __novelAudit.releaseCacheRead());
+        await frames(f.page);
+        assert.equal(await title.textContent(), f.books[0].title, "late cache must not replace a fresh prefix");
+      }
+      assert.equal(listRequests(f).length, 2);
+    } finally {
+      for (const gate of f.holds) gate.release();
+      await f.page.evaluate(() => __novelAudit.releaseCacheRead?.());
+      await f.context.close();
+    }
+  }
+}
 async function cachedRefresh(surface) {
   const f = await surface.open();
   try {
@@ -573,7 +637,7 @@ try {
       ["scale", async () => { createdCards = await scale(oldSurface, nextSurface); }],
       ["fallbacks", () => fallbacks(oldSurface, nextSurface)], ["failure", () => failureRecovery(nextSurface)], ["local-read", () => localReadRecovery(nextSurface)],
       ["local-reading-state", () => localReadingState(nextSurface)],
-      ["native", () => nativeSurface(nextSurface)], ["cache", () => cachedRefresh(nextSurface)],
+      ["native", () => nativeSurface(nextSurface)], ["cache", () => cachedRefresh(nextSurface)], ["fresh-before-cache", () => freshBeforeCache(nextSurface)],
       ["intent", () => fallbackIntent(nextSurface)], ["retirement", () => retirement(nextSurface)], ["account", () => accountChange(nextSurface)]
     ]) if (!casePattern || name.includes(casePattern)) { await run(); groups++; console.log(`PASS ${name}`); }
     assert.ok(groups > 0, "case selector must execute an actual-entry group");

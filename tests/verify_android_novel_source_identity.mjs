@@ -194,6 +194,34 @@ test("a source-bound online detail renders a successfully validated catalog", as
   assert(!h.els.viewContent.textContent.includes("目录所属书库已变化"));
   assert.equal(h.fetches.filter((request) => request.path.includes("/catalog")).length, 1);
 });
+test("a cache removal whose metadata read outlives the detail does not ask for confirmation", async (h) => {
+  h.setActiveUrl(URL_A);
+  const cached = await seedBound(h);
+  await finish(h, h.api.renderNovelDetail(ID), (request) => request.path.includes("/catalog")
+    ? catalogData() : { sourceRealm: REALM_A, book: remoteBook() });
+  const remove = h.els.viewContent.querySelectorAll("button").find((button) => button.textContent === "移除缓存");
+  assert(remove, "the mounted online details must display the cache action");
+  // Force the already mounted marker to look up storage instead of the map.
+  h.api.__test.localBooks.delete(cached.book.id);
+  const lookup = h.queueRead(cached.book.id);
+  const readsBefore = h.reads.length;
+  let confirmations = 0;
+  h.window.confirm = () => { confirmations++; return true; };
+  remove.click();
+  await settle();
+  assert.deepEqual(h.reads.slice(readsBefore), [cached.book.id]);
+  await h.api.renderNovelReader("local:b", 1);
+  lookup.resolve(cached);
+  await settle();
+  assert.equal(confirmations, 0);
+  assert.equal(h.books.has(cached.book.id), true);
+  assert.equal(h.navigations.length, 0);
+}, replaceFunction("removeCachedRemoteBook", `  async function removeCachedRemoteBook(book = {}) {
+    const cachedId = book.cachedLocalId || remoteCacheIdFromSourceId(book.id, book.sourceRealm);
+    if (!cachedId) return;
+    const entry = await ensureLocalNovelEntry(cachedId).catch(() => null);
+    await removeLocalBook(entry?.book || { ...book, id: cachedId, local: true });
+  }`));
 test("a detail account change after metadata but before the local lookup cannot expose reading actions", async (h) => {
   h.setActiveUrl(URL_A); h.setAccount("account:a"); await confirmRealm(h, URL_A, REALM_A);
   const pending = h.api.renderNovelDetail(ID); await settle();

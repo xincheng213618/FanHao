@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { createShortVideoCollectionsController } from "../public/modules/short-videos/collections-controller.js";
+import { publishWebAccountChange } from "../public/platform/accounts/session-context.js";
 
 // Real controller and restoration helpers; independently settle its API
 // requests and native events without a service, database or actual media.
@@ -65,7 +66,7 @@ function playerPicker(f) {
   const browser = new Element("section"), reel = new Element("section"), trigger = new Element("button");
   browser.className = "short-video-browser";
   reel.className = "short-video-reel-panel is-current";
-  trigger.className = "short-video-rail-button is-collection";
+  trigger.className = "short-video-rail-button is-more";
   reel.append(trigger); browser.append(reel); f.body.append(browser);
   trigger.focus();
   const open = async () => {
@@ -185,6 +186,32 @@ try {
     assert.equal(f.renders.length, renders); assert.equal(f.toasts.length, 0); f.close();
   }
 
+  for (const reopenedReadSettlesFirst of [true, false]) {
+    const f = fixture(); f.mount();
+    f.body.querySelectorAll("button").find(button => button.textContent === "删除清单").click();
+    assert.equal(f.requests[0].options.method, "DELETE");
+    const other = f.controller.openCollection("B", { skipRoute: true });
+    f.requests[1].resolve(page("B", ["b"])); await other;
+    const reopened = f.controller.openCollection("A", { skipRoute: true });
+    if (reopenedReadSettlesFirst) {
+      f.requests[2].resolve(page("A", ["a"])); await reopened;
+      assert.equal(f.state.shortVideo.collectionData.collection.id, "A");
+    }
+    f.requests[0].resolve({ ok: true }); await settle();
+    assert.equal(f.state.shortVideo.mode, "feed", "deleting A exits A even if it was reopened while its deletion was in flight");
+    assert.equal(f.state.shortVideo.collectionId, "");
+    assert.equal(f.state.shortVideo.collectionData, null);
+    assert.equal(f.state.shortVideo.collections.some(item => item.id === "A"), false);
+    assert.equal(f.toasts.at(-1), "清单已删除");
+    if (!reopenedReadSettlesFirst) {
+      assert.equal(f.requests[2].options.signal.aborted, true);
+      f.requests[2].resolve(page("A", ["a"])); await reopened;
+      assert.equal(f.state.shortVideo.mode, "feed", "a read for deleted A cannot restore its route after the confirmed deletion");
+      assert.equal(f.state.shortVideo.collectionData, null);
+    }
+    f.close();
+  }
+
   {
     const f = fixture({ mode: "feed" });
     const first = f.controller.openCollection("A"); f.requests[0].resolve(page("A", ["a"])); await first; f.mount();
@@ -194,6 +221,36 @@ try {
     f.controller.returnToFeed();
     assert.equal(f.state.shortVideo.mode, "feed");
     assert.equal(f.state.shortVideo.collections.some(item => item.id === "A"), false, "a retained feed snapshot cannot resurrect an acknowledged deleted collection");
+    f.close();
+  }
+
+  {
+    const f = fixture({ ids: ["a"], hasMore: true }); f.mount();
+    f.body.querySelectorAll("button").find(button => button.textContent === "重命名").click();
+    assert.equal(f.requests[0].options.method, "PATCH");
+    f.body.querySelector(".short-video-collection-load-more").click();
+    assert.match(f.requests[1].path, /cursor=cursor-1/);
+    const updatedAt = "2026-01-03T00:00:00.000Z";
+    f.requests[1].resolve(page("A", ["b"], { collection: { id: "A", name: "A", itemCount: 2, updatedAt }, total: 2 }));
+    await settle();
+    f.requests[0].resolve({ collection: { id: "A", name: "Renamed", itemCount: 1, updatedAt: "2026-01-02T00:00:00.000Z" } });
+    await settle();
+    assert.equal(f.body.querySelector("h2").textContent, "Renamed", "an acknowledged rename updates the visible heading after paging replaced the collection data");
+    assert.deepEqual(f.state.shortVideo.collectionData.videos.map(item => item.id), ["a", "b"]);
+    assert.deepEqual(f.state.shortVideo.collections.find(item => item.id === "A"), { id: "A", name: "Renamed", itemCount: 2, updatedAt },
+      "a rename receipt keeps the membership count and timestamp from a newer page");
+    f.close();
+  }
+
+  {
+    const f = fixture(); f.mount();
+    f.body.querySelectorAll("button").find(button => button.textContent === "重命名").click();
+    f.body.querySelectorAll("button").find(button => button.textContent === "删除清单").click();
+    assert.deepEqual(f.requests.map(({ options }) => options.method), ["PATCH", "DELETE"]);
+    f.requests[1].resolve({ ok: true }); await settle();
+    assert.equal(f.state.shortVideo.collections.some(item => item.id === "A"), false);
+    f.requests[0].resolve({ collection: { id: "A", name: "Renamed", itemCount: 3 } }); await settle();
+    assert.equal(f.state.shortVideo.collections.some(item => item.id === "A"), false, "a late rename receipt cannot return a deleted collection to the sidebar");
     f.close();
   }
 
@@ -245,6 +302,51 @@ try {
     assert.equal(f.state.shortVideo.collections.some(item => item.id === "Created"), true, "an old index snapshot cannot erase a completed create");
     assert.equal(f.state.shortVideo.collections.some(item => item.id === "old"), false);
     assert.equal(f.renders.length, renders); assert.equal(f.opens.length, 0); assert.equal(f.toasts.length, 0); f.close();
+  }
+
+  {
+    const f = fixture({ mode: "feed" });
+    await f.controller.showPicker(null, { createOnly: true });
+    const overlay = f.body.querySelector(".short-video-collection-picker");
+    const input = overlay.querySelector("input"), form = overlay.querySelector("form");
+    const submit = name => { input.value = name; form.dispatchEvent(new Event("submit", { cancelable: true })); };
+    submit(" Ａ  名称 ");
+    f.requests[0].reject(new TypeError("回执丢失")); await settle();
+    assert.equal(f.requests[0].options.body.name, "A 名称");
+    assert.match(f.requests[0].options.body.idempotencyKey, /^[0-9a-f]{32}$/u);
+    submit("A 名称");
+    assert.deepEqual(f.requests[1].options.body, f.requests[0].options.body);
+    f.requests[1].resolve({}); await settle();
+    assert.equal(input.disabled, false, "a successful HTTP response without a receipt keeps the draft usable");
+    submit("另一个名称");
+    assert.equal(f.requests[2].options.body.name, "另一个名称");
+    assert.notEqual(f.requests[2].options.body.idempotencyKey, f.requests[0].options.body.idempotencyKey);
+    f.requests[2].reject(new TypeError("响应中断")); await settle();
+    f.close();
+  }
+
+  for (const busy of [true, false]) {
+    const f = fixture({ mode: "feed" });
+    publishWebAccountChange("account:first");
+    try {
+      await f.controller.showPicker(null, { createOnly: true });
+      const overlay = f.body.querySelector(".short-video-collection-picker");
+      overlay.querySelector("input").value = "其他账号的草稿";
+      overlay.querySelector("form").dispatchEvent(new Event("submit", { cancelable: true }));
+      publishWebAccountChange("account:second");
+      if (busy) {
+        f.requests[0].reject(Object.assign(new Error("busy"), { status: 503, retryable: true }));
+        await new Promise(resolve => setTimeout(resolve, 160));
+      } else {
+        f.requests[0].resolve({ collection: { id: "older-account", name: "旧账号" } }); await settle();
+      }
+      assert.equal(f.requests.length, 1, "retired account must not reissue the create across a busy retry");
+      assert.equal(f.state.shortVideo.collections.some(item => item.id === "older-account"), false);
+      assert.match(overlay.querySelector(".short-video-collection-picker-status").textContent, /账号已切换/u);
+    } finally {
+      publishWebAccountChange("");
+      f.close();
+    }
   }
 
   {

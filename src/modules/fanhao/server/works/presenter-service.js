@@ -56,14 +56,26 @@ export function createWorkPresenterService({
     for (let offset = 0; offset < works.length; offset += PERSON_FALLBACK_AVATAR_BATCH_SIZE) {
       const batch = works.slice(offset, offset + PERSON_FALLBACK_AVATAR_BATCH_SIZE);
       prewarmCoreWorkCovers(batch);
-      prewarmWorkInfoDetails(batch);
+      let cover = null;
+      let unresolvedCount = 0;
       for (const work of batch) {
-        const cover = publicWorkCoverAvatar(work, person.id);
-        if (!cover) continue;
-        const fallback = { ...cover, fallbackWorkId: String(work.id || "") };
-        if (cacheKey && workInfoReadCacheable()) personFallbackAvatarCache.set(cacheKey, fallback);
-        return fallback;
+        cover = knownWorkCoverAvatar(work, person.id);
+        if (cover) break;
+        unresolvedCount++;
       }
+      // Only earlier works can beat a known cover with their remote metadata.
+      const unresolved = batch.slice(0, unresolvedCount);
+      if (unresolved.length) prewarmWorkInfoDetails(unresolved);
+      for (const work of unresolved) {
+        const remote = remoteWorkCoverAvatar(work, person.id);
+        if (!remote) continue;
+        cover = remote;
+        break;
+      }
+      if (!cover) continue;
+      const fallback = { ...cover, fallbackWorkId: cover.coverWorkId };
+      if (cacheKey && workInfoReadCacheable()) personFallbackAvatarCache.set(cacheKey, fallback);
+      return fallback;
     }
     if (cacheKey && workInfoReadCacheable()) personFallbackAvatarCache.set(cacheKey, null);
     return null;
@@ -71,7 +83,10 @@ export function createWorkPresenterService({
 
   function publicWorkCoverAvatar(work, personId, source = "work_cover") {
     if (!work || work.missingLocal) return null;
+    return knownWorkCoverAvatar(work, personId, source) || remoteWorkCoverAvatar(work, personId, source);
+  }
 
+  function knownWorkCoverAvatar(work, personId, source = "work_cover") {
     const manualCover = manualCoverStateService.manualCoverForWork(work);
     if (manualCover?.image?.id) {
       return {
@@ -106,7 +121,10 @@ export function createWorkPresenterService({
         coverWorkId: String(work.id || "")
       };
     }
+    return null;
+  }
 
+  function remoteWorkCoverAvatar(work, personId, source = "work_cover") {
     const infoSummary = workCardInfoSummary(work);
     const remoteUrl = proxiedRemoteImageUrl(work.remoteCoverUrl) || work.remoteCoverUrl || infoSummary?.imageUrl || "";
     if (!remoteUrl) return null;
@@ -213,14 +231,21 @@ export function createWorkPresenterService({
     return publicWorkInfoSummary(infoRow, work.infoSummary);
   }
 
-  function publicWorkPeopleCountRecord(work, { lightweightInfo, includeMatchFields }) {
-    const person = workPerson(work, lightweightInfo);
-    const record = { personId: person?.id || work.personId, ...localWorkTitleFields(work) };
-    if (!includeMatchFields) return record;
-    return {
-      ...record,
-      ...localWorkPersonLabels(work, person, lightweightInfo),
-      infoSummary: workCardInfoSummary(work, lightweightInfo)
+  function createWorkPeopleCountPresenter({ lightweightInfo, includeMatchFields }) {
+    const people = new Map();
+    const labels = new Map();
+    return (work) => {
+      if (!people.has(work.personId)) people.set(work.personId, workPerson(work, lightweightInfo));
+      const person = people.get(work.personId);
+      const record = { personId: person?.id || work.personId, ...localWorkTitleFields(work) };
+      if (!includeMatchFields) return record;
+      // A missing catalogue name still falls back to this particular work's name.
+      if (person?.name && !labels.has(person)) labels.set(person, localWorkPersonLabels(work, person, lightweightInfo));
+      return {
+        ...record,
+        ...(labels.get(person) || localWorkPersonLabels(work, person, lightweightInfo)),
+        infoSummary: workCardInfoSummary(work, lightweightInfo)
+      };
     };
   }
 
@@ -231,7 +256,7 @@ export function createWorkPresenterService({
     if (work.missingLocal) {
       // Missing-local works have no filesystem fallback. Their cached SQL cover is
       // list-critical data, even when the rest of the person page stays lightweight.
-      const coreCover = work.cachedCover?.coverUrl ? work.cachedCover : publicCoreWorkCover(work.id);
+      const coreCover = work.remotePrefixOnly ? null : work.cachedCover?.coverUrl ? work.cachedCover : publicCoreWorkCover(work.id);
       const person = workPerson(work, options.lightweightInfo);
       const profileRow = person && !options.lightweightInfo ? actorProfileRow(person.id) : null;
       const infoSummary = work.infoSummary || null;
@@ -259,11 +284,12 @@ export function createWorkPresenterService({
         canGenerateCover: false,
         modifiedAt: work.modifiedAt || "",
         infoSummary,
-        traits: includeTraits ? deriveWorkTraits(work, { ...(infoSummary || {}), trait_tags: readFacetRow(work.id)?.trait_tags || [] }) : undefined,
+        traits: includeTraits ? deriveWorkTraits(work, { ...(infoSummary || {}), trait_tags: work.remotePrefixOnly ? [] : readFacetRow(work.id)?.trait_tags || [] }) : undefined,
         availability: publicWorkAvailability(work, infoSummary),
         favorite: false,
         progress: null,
         missingLocal: true,
+        ...(work.remotePrefixOnly ? { remotePrefixOnly: true } : {}),
         javdbUrl: work.javdbUrl || "",
         actorUrl: work.actorUrl || "",
         ranking: work.ranking || null
@@ -334,7 +360,7 @@ export function createWorkPresenterService({
     publicPerson,
     publicPersonFallbackAvatar,
     publicWork,
-    publicWorkPeopleCountRecord,
+    createWorkPeopleCountPresenter,
     publicWorkAvailability,
     publicWorkCoverAvatar
   };

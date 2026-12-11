@@ -1,10 +1,27 @@
-import { installFilterViews, writeFilterViewUrl } from "./filter-views.js?v=20261113-ltx-filter-views-01";
+import { filterViewKeys, installFilterViews, writeFilterViewUrl } from "./filter-views.js?v=20261210-local-status";
+import { fullLtxCatalogRejection } from "./catalog-validation.js";
+import { decodeLocalFilters, encodeLocalFilters, installLocalFilterControls } from "./local-status-filters.js";
+import { installSeriesCards } from "./series-cards.js?v=20261209-series-cards";
+import { baseWorkFilter } from "../work-filter-condition.js";
 
 const $ = (id) => document.getElementById(id);
+const sourceParams = new URLSearchParams(location.search);
+const clmSource = sourceParams.get("source") === "clm";
+const clm4kOnly = clmSource && sourceParams.get("quality") !== "all";
+const catalogEndpoint = clmSource ? "/api/fanhao/clm" : "/api/fanhao/ltx";
+const defaultLocalFilter = clm4kOnly ? "non4k" : "all";
+const localFilterKey = `fanhao.ltx.localFilters.${clmSource ? (clm4kOnly ? "clm-4k" : "clm-all") : "ltx"}`;
+let localFilters = [];
+const includesLocalFilter = (key) => localFilters.includes(key);
+const checksLocalCatalog = () => !clmSource &&
+  (includesLocalFilter("ltx-local") || includesLocalFilter("not:ltx-local"));
+const defaultSort = "score";
 const scope = { header: "db15c80d", sort: "276abc24", side: "e8550fad", avatar: "190f65b8", main: "ff5b15bf", card: "289703c3" };
 const BATCH_SIZE = 20;
 const ACTOR_BATCH_SIZE = 40;
 const RECENT_SYNC_OVERLAP_MS = 2 * 24 * 60 * 60 * 1000;
+const SYNC_LOCAL_READ_FAILED = "暂时无法重新读取本地目录，请点击「重读本地目录」重试。";
+const SYNC_BASE_UNAVAILABLE = "尚未确认本地快照版本，请先重读本地目录。";
 const collator = new Intl.Collator("zh-CN", { numeric: true });
 const dateFormatter = new Intl.DateTimeFormat("zh-CN", {
   dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Shanghai"
@@ -12,6 +29,7 @@ const dateFormatter = new Intl.DateTimeFormat("zh-CN", {
 const relativeFormatter = new Intl.RelativeTimeFormat("zh-CN", { numeric: "auto" });
 const displayKey = "fanhao.ltx.display";
 const positionKey = "fanhao.ltx.positions";
+const catalogSyncKey = "fanhao.ltx.sync-recovery.v1";
 const positions = new Map();
 try {
   for (const [key, position] of JSON.parse(sessionStorage.getItem(positionKey) || "[]")) {
@@ -28,19 +46,48 @@ try {
 } catch { /* Keep the display defaults. */ }
 const iconPaths = {
   people: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-4m-2-12a4 4 0 0 1 0 8M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
+  popularity: "M12 22c4.4 0 8-3.3 8-7.5 0-3.1-1.5-5.5-3.3-7-.2 2.1-1.3 3.2-2.2 3.8C14.4 7.4 12.4 4.3 10 2c.4 3.5-1.7 6.4-3.5 8.6C5.1 12.3 4 14 4 16c0 3.3 3.6 6 8 6Z",
   score: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9Z",
   date: "M8 2v4m8-4v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z",
   recent: "M12 8v4l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
   size: "M4 13h16l-2-7H6Zm0 0v5h16v-5m-3 2.5h1",
   layers: "m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5",
+  expand: "M9 4H4v5m11-5h5v5m0 6v5h-5M4 15v5h5",
+  grid: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+  drive: "M4 11l2-6h12l2 6M4 11h16v8H4zM16 15h.01",
+  localLtx: "M12 3v10m-4-4 4 4 4-4M5 15v5h14v-5",
+  remoteLarger: "M12 20V9m-3 3 3-3 3 3m-8 4H6a4 4 0 0 1-.5-8 6.5 6.5 0 0 1 12.2 1A3.5 3.5 0 0 1 18 16h-1",
   code: "M4 9h16M4 15h16M10 3 8 21M16 3l-2 18",
   up: "M12 18V6m-4 4 4-4 4 4",
   down: "M12 6v12m-4-4 4 4 4-4"
 };
+const hasScore = (item) => Number.isFinite(item.score) && item.score > 0;
+
+function workRating({ rawScore, score }) {
+  if (Number.isFinite(rawScore)) return rawScore;
+  return Number.isFinite(score) ? score : null;
+}
+
+function workVotes({ votes }) {
+  return Number.isFinite(votes) && votes > 0 ? votes : 0;
+}
+
+function comparePopularityTies(a, b) {
+  const votes = workVotes(b) - workVotes(a);
+  if (votes) return votes;
+  const left = workRating(a);
+  const right = workRating(b);
+  return left === right ? 0 : (right ?? -Infinity) - (left ?? -Infinity);
+}
+
 const sortOptions = [
-  { id: "score", label: "评分", value: (item) => item.score ?? 0, direction: -1 },
+  {
+    id: "popularity", label: "热度", value: (item) => (workRating(item) ?? 0) * workVotes(item),
+    direction: -1, compareTies: comparePopularityTies
+  },
+  { id: "score", label: "评分", value: (item) => hasScore(item) ? item.score : 0, direction: -1 },
   { id: "date", label: "发行日期", value: (item) => item.date || "", direction: 1 },
-  { id: "recent", label: "最近收录", value: (item) => item.addedAt, direction: -1 },
+  { id: "recent", label: clmSource ? "种子创建时间" : "最近收录", value: (item) => item.addedAt, direction: -1 },
   { id: "size", label: "文件大小", value: (item) => item.maxSize, direction: -1 },
   { id: "code", label: "番号", value: (item) => item.code, direction: 1 }
 ];
@@ -48,6 +95,7 @@ const BATCH_PREVIEW_LIMIT = 50;
 const CLIPBOARD_INTERVAL_MS = 2000;
 const BATCH_FOCUS_LOST = "页面失去焦点。回到本页可继续剩余链接。";
 const copiedBatchUrls = new Set();
+let batchModePreference = $("batchMode").value;
 let batchLoading = false;
 let batchReady = false;
 let batchReadingLocalCatalog = false;
@@ -55,19 +103,24 @@ let batchPendingResolutions = [];
 let batchFailedResolutions = [];
 let batchRun = null;
 const state = {
-  items: [], localItems: [], results: [], actors: [], actorItemCount: 0, avatars: {},
-  actor: "", status: "all", sort: "score", direction: -1, shown: 0,
-  libraryChecked: false, downloadsChecked: false, fetchedAt: "", latestAddedAt: 0
+  items: [], localItems: [], results: [], actors: [], actorItemCount: 0, avatars: {}, actorPersonIds: new Map(),
+  query: "", actor: "", status: "all", sort: defaultSort, direction: -1, shown: 0,
+  libraryChecked: false, downloadsChecked: false, fetchedAt: "", snapshotVersion: undefined,
+  fullSyncBaseVersion: undefined, latestAddedAt: 0
 };
 let localCatalogRequest;
 let localCatalogError = "";
 let localCatalogRevision = 0;
 const removedLocalIndexCodes = new Map();
 let catalogLoad;
+let catalogSyncStorage = true;
+let catalogSyncState = clmSource ? null : readCatalogSyncState();
 let localRevisionForCatalogCopies = null;
 let catalogReadFailed = false;
+let clmScoreUnavailable = false;
 let actorView;
 let recentPreview;
+let partialCatalogTotal = null;
 let catalogReady = false;
 let growthCatalog;
 let renderedLocalResults = false;
@@ -133,12 +186,13 @@ function selectText(node) {
   window.getSelection()?.selectAllChildren(node);
 }
 
-async function copyText(text, status, fallback = null) {
+async function copyText(text, status, fallback = null, isCurrent = () => true) {
   try {
     await navigator.clipboard.writeText(text);
-    status.textContent = "已复制";
+    if (isCurrent()) status.textContent = "已复制";
     return true;
   } catch {
+    if (!isCurrent()) return false;
     if (fallback) {
       selectText(fallback);
       status.textContent = "已选中文本，可以按 Ctrl+C 复制。";
@@ -147,6 +201,14 @@ async function copyText(text, status, fallback = null) {
     }
     return false;
   }
+}
+
+let codeCopyRevision = 0;
+function copyCardCode(text, button) {
+  const revision = ++codeCopyRevision;
+  const focused = document.activeElement;
+  return copyText(text, $("feedback"), button, () =>
+    revision === codeCopyRevision && button.isConnected && document.activeElement === focused);
 }
 
 function isResourceLink(link) {
@@ -160,13 +222,17 @@ const normalizeCode = (text) => normalize(text).replace(/[-_.\s]+/g, "");
 const searchIndex = new WeakMap();
 const mergedLocalCards = new WeakMap();
 const hasLocal = ({ local }) => Boolean(local.library || local.downloads);
+const hasDimensions = ({ width, height }) => Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
+const is4kCopy = (copy) => hasDimensions(copy)
+  && (Math.max(copy.width, copy.height) >= 3840 || Math.min(copy.width, copy.height) >= 2160);
 const usesIndexedMedia = (item) => item.libraryOnly || item.indexedLocalMedia;
 const isPending = (item) => !item.libraryOnly && Boolean(item.pending || item.waiting || item.missing || !item.links.length);
 const hasMediaUrl = (url) => typeof url === "string" && /^\/media\/(?:remote-image\?|image\/[^/?#]+$|core-image\/\d+\?)/.test(url);
 const coverSources = (item) => [item.coverUrl, ...(item.coverFallbacks || [])].filter(hasMediaUrl);
+const seriesCards = installSeriesCards({ getItems: () => state.items, getCover: (item) => coverSources(item)[0] });
 
 function prepareItem(item) {
-  item.links = item.links.filter(isResourceLink);
+  item.links = item.links.filter((link) => isResourceLink(link) && (!clm4kOnly || link.is4k === true));
   let maxSize = item.libraryOnly ? largestLocalSize(item) : 0;
   for (const { size } of item.links) maxSize = Math.max(maxSize, size || 0);
   item.maxSize = maxSize;
@@ -178,11 +244,14 @@ function matchesSearch(item, query, codeQuery) {
   if (!search) {
     search = {
       code: normalizeCode(item.code),
-      text: normalize([item.code, item.title, item.originalTitle, item.maker, ...item.actors, ...(item.genres || [])].join(" "))
+      aliases: clmSource ? [...new Set(item.links.map(({ originalCode }) => normalizeCode(originalCode)).filter(Boolean))] : [],
+      text: normalize([item.code, item.title, item.originalTitle, item.maker, ...item.actors, ...(item.genres || []),
+        ...(clmSource ? item.links.flatMap(({ title, releaseTag }) => [title, releaseTag]) : [])].join(" "))
     };
     searchIndex.set(item, search);
   }
-  return search.text.includes(query) || Boolean(codeQuery && search.code.includes(codeQuery));
+  return search.text.includes(query) || Boolean(codeQuery && (search.code.includes(codeQuery)
+    || search.aliases.some((alias) => alias.includes(codeQuery))));
 }
 
 async function readLibraryJson(url, { allowMissing = false, signal } = {}) {
@@ -193,13 +262,35 @@ async function readLibraryJson(url, { allowMissing = false, signal } = {}) {
 }
 
 async function readLocalCatalog(signal) {
-  const params = new URLSearchParams({ q: "class:ltx-local", filter: "localOnly", limit: "24", offset: "0" });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const items = await readLocalCatalogPages(signal);
+    if (items) return items;
+  }
+  throw new Error("本机 LTX 馆藏在读取期间发生变化，请重读本地状态。");
+}
+
+async function readLocalCatalogPages(signal) {
+  const params = new URLSearchParams({ q: "class:ltx-local", filter: "localOnly", limit: "24", offset: "0", indexRevision: "1" });
   const items = new Map();
+  const seenWorkIds = new Set();
   let offset = 0;
+  let expectedTotal;
+  let expectedRevision;
   for (;;) {
     params.set("offset", String(offset));
-    const { works, total } = await readLibraryJson(`/api/fanhao/search?${params}`, { signal });
+    const { works, total, indexRevision } = await readLibraryJson(`/api/fanhao/search?${params}`, { signal });
     signal.throwIfAborted();
+    if (!Array.isArray(works) || !Number.isSafeInteger(total) || total < 0
+        || offset + works.length > total || (!works.length && offset < total)) return null;
+    if (indexRevision === null || (offset > 0 && (total !== expectedTotal || indexRevision !== expectedRevision))) return null;
+    expectedTotal = total;
+    expectedRevision = indexRevision;
+    // An index reordering can overlap two pages without changing the total.
+    for (const { id } of works) {
+      const workId = String(id);
+      if (seenWorkIds.has(workId)) return null;
+      seenWorkIds.add(workId);
+    }
     const localWorks = await Promise.all(works.map(({ id }) =>
       readLibraryJson(`/api/works/${encodeURIComponent(id)}`, { allowMissing: true, signal })));
     signal.throwIfAborted();
@@ -211,29 +302,41 @@ async function readLocalCatalog(signal) {
       const key = normalizeCode(code);
       if (!key) continue;
       const flags = work.traits?.flags;
+      const markedA = work.localMarkers?.includes("A") === true;
       const copies = work.videos.filter(({ name, size }) => /\[LTX 本地\]\.[^.]+$/i.test(name) && size > 0)
-        .map(({ id, size }) => ({ videoId: id, source: "library", size, marked: true, ltxLocal: true,
+        .map(({ id, size }) => ({ videoId: id, source: "library", size, marked: true, ltxLocal: true, markedA,
           hasSidecar: work.videos.length === 1 && flags?.hasSidecar,
           hasChineseSidecar: work.videos.length === 1 && flags?.hasChineseSidecar }));
       if (!copies.length) continue;
       const actor = work.personDisplayName || work.personName;
+      const libraryWorkId = libraryRouteId(work.id);
       const existing = items.get(key);
       if (existing) {
         if (actor && !existing.actors.includes(actor)) existing.actors.push(actor);
+        if (existing.libraryWorkId !== libraryWorkId) existing.libraryWorkId = "";
         for (const copy of copies) if (!existing.local.copies.some(({ videoId }) => videoId === copy.videoId)) existing.local.copies.push(copy);
       } else {
-        items.set(key, { code, title: work.title, actors: actor ? [actor] : [], maker: info.maker,
+        items.set(key, { code, libraryWorkId, title: work.title, actors: actor ? [actor] : [], maker: info.maker,
           date: info.releaseDate, score: info.rating, votes: info.ratingCount, addedAt: 0,
           coverUrl: work.coverId ? `/media/image/${encodeURIComponent(work.coverId)}` : "",
           links: [], libraryOnly: true, local: { downloads: 0, copies } });
       }
     }
     offset += works.length;
-    if (!works.length || offset >= total) break;
+    if (offset === total) break;
+  }
+  // The final page's detail requests can outlive the index revision that supplied its IDs.
+  if (offset && expectedRevision !== undefined) {
+    params.set("offset", "0");
+    params.set("limit", "1");
+    const { total, indexRevision } = await readLibraryJson(`/api/fanhao/search?${params}`, { signal });
+    signal.throwIfAborted();
+    if (total !== expectedTotal || indexRevision !== expectedRevision) return null;
   }
   return [...items.values()].map((item) => {
     const count = item.local.copies.length;
-    Object.assign(item.local, { library: count, marked: count, ltxLocal: count });
+    const markedA = item.local.copies.filter((copy) => copy.markedA).length;
+    Object.assign(item.local, { library: count, marked: count, ltxLocal: count, markedA });
     return prepareItem(item);
   });
 }
@@ -243,9 +346,9 @@ function resetLocalCatalogRequest() {
   localCatalogRequest = null;
 }
 
-function loadLocalCatalog() {
-  if (localCatalogRequest) return;
-  const request = { pending: true, controller: new AbortController() };
+function loadLocalCatalog({ refresh = false } = {}) {
+  if (clmSource || localCatalogRequest) return;
+  const request = { pending: true, refresh, controller: new AbortController() };
   localCatalogRequest = request;
   localCatalogError = "";
   readLocalCatalog(request.controller.signal).then((items) => {
@@ -260,12 +363,12 @@ function loadLocalCatalog() {
     }
     for (const key of indexedCodes) removedLocalIndexCodes.delete(key);
     state.localItems = items;
-    if ($("filter").value === "ltx-local") renderResults(false, true);
+    if (checksLocalCatalog()) renderResults(false, true);
   }, (error) => {
     if (localCatalogRequest !== request) return;
     resetLocalCatalogRequest();
     localCatalogError = error.message;
-    if ($("filter").value === "ltx-local") renderResults(false, true);
+    if (checksLocalCatalog()) renderResults(false, true);
   });
 }
 
@@ -278,29 +381,35 @@ function localCardWithIndexedCopies(catalogItem, indexedItem, includeDownloads) 
   const local = { ...indexedLocal, library: indexedLocal?.library ?? 0, downloads: downloads.length,
     marked: (indexedLocal?.marked ?? 0) + downloads.filter(({ marked }) => marked).length,
     ltxLocal: (indexedLocal?.ltxLocal ?? 0) + downloads.filter(({ ltxLocal }) => ltxLocal).length,
+    markedA: (indexedLocal?.markedA ?? 0) + downloads.filter((copy) => copy.markedA).length,
     copies: [...(indexedLocal?.copies || []), ...downloads] };
   const sizes = new Set(local.copies.map(({ size }) => size));
   const card = { ...catalogItem, local, indexedLocalMedia: true,
     actors: indexedItem ? [...new Set([...catalogItem.actors, ...indexedItem.actors])] : catalogItem.actors,
     coverUrl: catalogItem.coverUrl || indexedItem?.coverUrl,
     links: catalogItem.links.map((link) => ({ ...link, sizeMatch: sizes.has(link.size) })) };
+  if (indexedItem && libraryRouteId(catalogItem.libraryWorkId) !== indexedItem.libraryWorkId) card.libraryWorkId = "";
   mergedLocalCards.set(cacheKey, { catalogItem, includeDownloads, card });
   return card;
 }
 
 function localFilterItems() {
+  if (clmSource) return state.items;
   const indexed = new Map(state.localItems.map((item) => [normalizeCode(item.code), item]));
   const revision = localRevisionForCatalogCopies ?? catalogLoad?.localRevisionBeforeReload ?? null;
   const useRefreshedCopies = revision !== null && localCatalogRevision > revision;
   const includeDownloads = !catalogReadFailed;
   const items = [];
   for (const catalogItem of state.items) {
-    const key = normalizeCode(catalogItem.code);
-    const indexedItem = indexed.get(key);
-    indexed.delete(key);
+    const displayKey = normalizeCode(catalogItem.code);
+    const catalogKey = typeof catalogItem.key === "string" && catalogItem.key ? catalogItem.key : displayKey;
+    const indexKey = indexed.has(catalogKey) ? catalogKey : displayKey;
+    const indexedItem = indexed.get(indexKey);
+    indexed.delete(indexKey);
     if (indexedItem && (useRefreshedCopies || !catalogItem.local.ltxLocal)) {
       items.push(localCardWithIndexedCopies(catalogItem, indexedItem, includeDownloads));
-    } else if (!indexedItem && useRefreshedCopies && removedLocalIndexCodes.get(key) > revision) {
+    } else if (!indexedItem && useRefreshedCopies &&
+      (removedLocalIndexCodes.get(catalogKey) > revision || removedLocalIndexCodes.get(displayKey) > revision)) {
       const remaining = localCardWithIndexedCopies(catalogItem, null, includeDownloads);
       if (remaining.local.ltxLocal) items.push(remaining);
     } else if (catalogItem.local.ltxLocal) items.push(catalogItem);
@@ -315,6 +424,7 @@ function formatSize(size) {
 }
 
 function linkLabel(link) {
+  if (clmSource && link.type === "magnet" && link.sizeLabel) return `磁力 · ${link.sizeLabel}`;
   return link.type === "magnet" ? "磁力" : `eD2k\u00a0· ${formatSize(link.size).replace(" ", "\u00a0")}`;
 }
 
@@ -335,6 +445,10 @@ function findBatchLink(item, mode, localSize, candidates) {
   const links = candidates.filter(({ size, sizeMatch }) => !sizeMatch &&
     (mode === "missing" || size > (mode === "larger" ? localSize : 0)));
   return links.reduce((best, next) => !best || (next.size || 0) > (best.size || 0) ? next : best, null);
+}
+
+function findLargerRemoteLink(item, subtitle) {
+  return findBatchLink(item, "larger", largestLocalSize(item), linksForSubtitleFilter(item, subtitle));
 }
 
 function batchCandidate(item, mode, subtitle) {
@@ -366,12 +480,14 @@ function renderBatch() {
   const subtitle = $("subtitleFilter").value;
   const canEnterBatch = (item) => Boolean(batchCandidate(item, mode, subtitle));
   const filterPending = batchReadingLocalCatalog || hasBatchResolutionPending(mode, subtitle);
-  const candidates = batchReady && !filterPending ? batchCandidates(mode, subtitle) : [];
+  const localIndexFailed = checksLocalCatalog() && Boolean(localCatalogError);
+  const candidates = batchReady && !filterPending && !localIndexFailed ? batchCandidates(mode, subtitle) : [];
   const preview = candidates.slice(0, BATCH_PREVIEW_LIMIT);
   const resolutionFailures = batchFailedResolutions.filter(canEnterBatch).length;
   const resolutionNote = resolutionFailures ? ` · ${resolutionFailures} 部作品的分辨率读取失败，未纳入本批` : "";
   $("batchSummary").textContent = batchLoading ? "正在重读本地状态…" :
     !batchReady ? "本地状态读取失败，请关闭后重试。" :
+    localIndexFailed ? "本机 LTX 馆藏读取失败，请关闭后重试。" :
     filterPending ? "正在读取当前筛选的本地状态…" :
     mode === "missing" && !(state.libraryChecked && state.downloadsChecked) ? "本地检查不完整，暂时无法确认哪些作品没有本地视频。" :
     `当前筛选 ${state.results.length} 部 · 可添加 ${candidates.length} 条${candidates.length > preview.length ? ` · 预览前 ${preview.length} 条` : ""}${state.libraryChecked && state.downloadsChecked ? "" : " · 部分本地目录不可读"}${resolutionNote}`;
@@ -392,9 +508,9 @@ function renderBatch() {
 
 async function openBatchLinks() {
   if (!batchRun) $("batchStatus").textContent = "";
+  $("batchMode").value = includesLocalFilter("remote-larger") ? "larger" : batchModePreference;
   $("batchDialog").showModal();
   if (batchLoading || batchRun) { renderBatch(); return; }
-  if ($("filter").value === "remote-larger") $("batchMode").value = "larger";
   batchReady = false;
   batchLoading = true;
   renderBatch();
@@ -432,7 +548,7 @@ async function submitBatch() {
     }
     status.textContent = `正在处理 ${code} · ${copied + 1}/${total}`;
     if (!await copyText(link.url, status)) {
-      run.reason = "浏览器未能写入剪贴板。可继续剩余链接。";
+      run.reason ||= "浏览器未能写入剪贴板。可继续剩余链接。";
       break;
     }
     copiedBatchUrls.add(link.url);
@@ -567,6 +683,12 @@ function resetMediaReads(previous) {
   return createMediaReads();
 }
 
+function seedCatalogMediaReads(items) {
+  for (const { code, local: { copies } } of items) {
+    if (copies?.length && copies.every(hasDimensions)) catalogMediaReads.cache.set(code, copies);
+  }
+}
+
 function mediaReadsFor(item) {
   return usesIndexedMedia(item) ? libraryMediaReads : catalogMediaReads;
 }
@@ -604,7 +726,7 @@ function localMediaView(item) {
 }
 
 function readCatalogMedia(code, signal) {
-  return readLibraryJson(`/api/fanhao/ltx/local-media?${new URLSearchParams({ code, partial: "1" })}`, { signal })
+  return readLibraryJson(`${catalogEndpoint}/local-media?${new URLSearchParams({ code, partial: "1" })}`, { signal })
     .then(({ copies }) => copies);
 }
 
@@ -632,12 +754,12 @@ function readItemMedia(item, { cache, active, controller }) {
   const key = itemMediaKey(item);
   const { preview, result } = indexed ? readIndexedMedia(item, signal) : { result: readCatalogMedia(code, signal) };
   const promise = result.catch(() => null).then((copies) => {
-    if (!signal.aborted && (copies != null || (!indexed && resolutionQueue.has(code)))) cache.set(key, copies);
+    if (!signal.aborted && (copies != null || resolutionQueue.has(key))) cache.set(key, copies);
     return copies;
   }).finally(() => {
     if (signal.aborted) return;
     active.delete(key);
-    if (!indexed && resolutionQueue.delete(code) && !resolutionRenderTimer) {
+    if (resolutionQueue.delete(key) && !resolutionRenderTimer) {
       resolutionRenderTimer = setTimeout(() => renderResults(false, true), 250);
     }
     loadVisibleMedia();
@@ -670,27 +792,87 @@ function loadVisibleMedia() {
       });
     }
   }
-  for (const [code, item] of resolutionQueue) {
+  for (const [key, item] of resolutionQueue) {
     if (activeMediaCount() >= 3) break;
-    if (!catalogMediaReads.active.has(code)) readItemMedia(item, catalogMediaReads);
+    const reads = mediaReadsFor(item);
+    if (!reads.active.has(key) && !reads.cache.has(key)) readItemMedia(item, reads);
   }
 }
 
-function createCover(item) {
+function libraryRouteId(value) {
+  if (typeof value === "string") return value.trim();
+  return Number.isSafeInteger(value) && value > 0 ? String(value) : "";
+}
+
+function bindLibraryWorkLink(link, workId) {
+  const updateHref = () => {
+    const params = new URLSearchParams({ workId, returnTo: location.pathname + location.search });
+    link.href = `/player.html?${params}`;
+  };
+  updateHref();
+  link.addEventListener("click", updateHref);
+  link.addEventListener("auxclick", updateHref);
+}
+
+function javdbSearchUrl(code) {
+  return `https://javdb.com/search?${new URLSearchParams({ q: code, f: "all" })}`;
+}
+
+function javdbWorkDestination(item) {
+  for (const value of [item.javdbDetailUrl, item.detailUrl]) {
+    if (typeof value !== "string" || !value) continue;
+    try {
+      const url = new URL(value);
+      if (url.protocol === "https:" && /^(?:www\.)?javdb(?:\d+)?\.com$/i.test(url.hostname)
+        && !url.port && !url.username && !url.password && /^\/v\/[a-z0-9]+\/?$/i.test(url.pathname)) {
+        return { href: url.href, label: "JavDB 详情 ↗", description: `在 JavDB 查看 ${item.code} 的作品详情` };
+      }
+    } catch { /* A malformed detail URL falls back to the search page. */ }
+  }
+  return { href: javdbSearchUrl(item.code), label: "JavDB 搜索 ↗", description: `在 JavDB 搜索 ${item.code}` };
+}
+
+function bindCardWorkLink(link, workId, javdb) {
+  if (workId) bindLibraryWorkLink(link, workId);
+  else {
+    link.href = javdb.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = javdb.description;
+  }
+}
+
+function createCover(item, workId, javdb) {
   const cover = element("div", "cover", "", "card");
   cover.append(element("span", "ph", "", "card"));
   const sources = coverSources(item);
-  if (sources.length) {
+  if (workId || javdb) {
+    const detail = element("a", "cover-btn fanhao-cover-detail", "", "card");
+    detail.setAttribute("aria-label", javdb?.description ?? `查看 ${item.code} 的馆藏影片`);
+    bindCardWorkLink(detail, workId, javdb);
+    appendImage(detail, sources, `${item.code} 封面`, true);
+    cover.append(detail);
+    if (sources.length) {
+      const tools = element("div", "tools", "", "card");
+      const preview = button("", () => showCover(item), "tool", "card");
+      preview.title = "预览封面";
+      preview.setAttribute("aria-label", `查看 ${item.code} 的完整封面`);
+      preview.append(icon("expand", 15));
+      tools.append(preview);
+      cover.append(tools);
+    }
+  } else if (sources.length) {
     const preview = button("", () => showCover(item), "cover-btn", "card");
     preview.setAttribute("aria-label", `查看 ${item.code} 的完整封面`);
     appendImage(preview, sources, `${item.code} 封面`, true);
     cover.append(preview);
   }
-  const code = button(item.code, () => copyText(item.code, $("feedback"), code), "code", "card");
-  code.title = `复制番号 ${item.code}`;
+  const code = item.unresolved ? element("span", "code", "番号待核对", "card")
+    : button(item.code, () => copyCardCode(item.code, code), "code", "card");
+  if (!item.unresolved) code.title = `复制番号 ${item.code}`;
   cover.append(code);
   if (isPending(item)) cover.append(element("span", "badge", "待确认", "card"));
-  if (Number.isFinite(item.score) && item.score > 0) {
+  if (hasScore(item)) {
     const score = element("span", "score", `★ ${item.score.toFixed(2)}`, "card");
     score.append(element("small", "", item.votes >= 1000 ? `${(item.votes / 1000).toFixed(1)}k` : String(item.votes || 0), "card"));
     if (item.rawScore) score.title = `原始评分 ${item.rawScore.toFixed(2)} · ${item.votes} 票`;
@@ -704,7 +886,9 @@ function createOpenLink(link) {
   action.href = link.url;
   action.target = "_blank";
   action.rel = "noopener noreferrer";
-  action.title = link.sizeMatch ? "在新标签页打开，本地已有同体积文件" : "在新标签页打开，由 115 浏览器接管";
+  const magnetName = link.type === "magnet" ? resourceFilename(link) : "";
+  action.title = magnetName || (link.sizeMatch ? "在新标签页打开，本地已有同体积文件" : "在新标签页打开，由 115 浏览器接管");
+  if (magnetName) action.setAttribute("aria-description", magnetName);
   action.addEventListener("dragstart", (event) => {
     if (!event.dataTransfer) return;
     event.dataTransfer.setData("text/uri-list", link.url);
@@ -721,27 +905,75 @@ function createOpenLink(link) {
 }
 
 function resourceFilename(link) {
-  if (link.type === "magnet") return new URLSearchParams(link.url.slice("magnet:".length)).get("dn");
+  if (link.type === "magnet") {
+    const title = typeof link.title === "string" ? link.title.trim() : "";
+    return title || new URLSearchParams(link.url.slice("magnet:".length)).get("dn")?.trim() || "";
+  }
+  if (clmSource && link.title) return link.title;
   const filename = link.url.split("|", 3)[2];
   if (!filename) return "";
   try { return decodeURIComponent(filename); }
   catch { return filename; }
 }
 
-function showResourceLinks(item) {
-  $("resourceLinksTitle").textContent = `${item.code} · 资源链接`;
+let resourceLinksButton;
+function showResourceLinks(item, primaryLink, launcher) {
+  const dialog = $("resourceLinksDialog");
+  resourceLinksButton = launcher;
+  dialog.dataset.code = item.code;
+  $("resourceLinksTitle").textContent = `${item.unresolved ? "番号待核对" : item.code} · 资源链接`;
   const rows = document.createDocumentFragment();
+  const selectMagnets = clmSource && item.links.filter(({ type }) => type === "magnet").length > 1;
   for (const [index, link] of item.links.entries()) {
     const row = element("li");
     const details = element("div", "fanhao-resource-details");
     details.append(element("div", "fanhao-resource-name", resourceFilename(link) || `第 ${index + 1} 条链接`));
-    if (index === 0) details.append(element("span", "fanhao-resource-note", "卡片默认"));
+    if (clmSource) {
+      const metadata = [link.releaseTag && `@${link.releaseTag}`, link.is4k && "4K", link.frameRate && `${link.frameRate} fps`, link.createdAt].filter(Boolean);
+      if (metadata.length) details.append(element("span", "fanhao-resource-note", metadata.join(" · ")));
+    }
+    if (link === primaryLink) details.append(element("span", "fanhao-resource-note", "卡片默认"));
     if (link.sizeMatch) details.append(element("span", "fanhao-resource-note", "本地已有同体积文件"));
+    if (selectMagnets && link.type === "magnet") {
+      const choice = element("input", "clm-link-picker");
+      choice.type = "checkbox";
+      choice.value = link.url;
+      choice.setAttribute("aria-label", `选择 ${resourceFilename(link) || `第 ${index + 1} 条磁力`}`);
+      row.append(choice);
+    }
     row.append(details, createOpenLink(link));
     rows.append(row);
   }
   $("resourceLinksList").replaceChildren(rows);
-  $("resourceLinksDialog").showModal();
+  if (clmSource) {
+    $("clm-resource-copy").hidden = !selectMagnets;
+    updateClmResourceCopy();
+  }
+  dialog.showModal();
+}
+
+function selectedClmLinks() {
+  return [...new Set(Array.from($("resourceLinksList").querySelectorAll(".clm-link-picker:checked"), (choice) => choice.value))];
+}
+
+function updateClmResourceCopy() {
+  const count = selectedClmLinks().length;
+  $("clm-resource-copy-selected").disabled = count === 0;
+  $("clm-resource-copy-status").textContent = count ? `已选 ${count} 条` : "";
+  $("clm-resource-copy-fallback").hidden = true;
+}
+
+function focusResourceLinksButton(code) {
+  const index = state.results.findIndex((item) => item.code === code);
+  const launcher = $("grid").children[index]?.querySelector(".fanhao-link-count");
+  (launcher || $("search")).focus({ preventScroll: true });
+}
+
+function closeDetachedResourceLinks() {
+  const dialog = $("resourceLinksDialog");
+  if (!dialog.open || !resourceLinksButton || resourceLinksButton.isConnected) return;
+  dialog.close();
+  focusResourceLinksButton(dialog.dataset.code);
 }
 
 function createActions(item) {
@@ -754,13 +986,16 @@ function createActions(item) {
     actions.append(pending);
     return actions;
   }
-  actions.append(createOpenLink(links[0]));
+  const subtitle = $("subtitleFilter").value;
+  const larger = includesLocalFilter("remote-larger") ? findLargerRemoteLink(item, subtitle) : null;
+  const primaryLink = larger ?? linksForSubtitleFilter(item, subtitle)[0] ?? links[0];
+  actions.append(createOpenLink(primaryLink));
   if (links.length > 1) {
     actions.classList.add("has-multiple-links");
-    const more = button(String(links.length), () => showResourceLinks(item), "btn fanhao-link-count", "card");
+    const more = button(String(links.length), (event) => showResourceLinks(item, primaryLink, event.currentTarget), "btn fanhao-link-count", "card");
     more.prepend(icon("layers", 14));
     more.title = `查看全部 ${links.length} 条资源链接`;
-    more.setAttribute("aria-label", `查看 ${item.code} 的 ${links.length} 条资源链接`);
+    more.setAttribute("aria-label", `查看${item.unresolved ? "" : ` ${item.code} 的`} ${links.length} 条资源链接`);
     more.setAttribute("aria-haspopup", "dialog");
     more.setAttribute("aria-controls", "resourceLinksDialog");
     actions.append(more);
@@ -778,25 +1013,41 @@ function cardLink(url, label, title, className = "fanhao-card-link") {
   return anchor;
 }
 
-function cardSources(item) {
+function clmSourceLink(value) {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const detail = new URL(value);
+    if (detail.protocol === "https:" && /^clm\d+\.top$/i.test(detail.hostname) && !detail.username && !detail.password) {
+      return cardLink(detail.href, "磁力来源 ↗", "查看磁力猫来源");
+    }
+  } catch { /* A missing or invalid source link does not hide the card. */ }
+  return null;
+}
+
+function cardSources(item, javdb) {
   const sources = element("div", "fanhao-card-sources");
   if (display.added && item.addedAt > 0 && Number.isFinite(new Date(item.addedAt).valueOf())) {
     const elapsed = Math.max(0, Date.now() - item.addedAt);
     const [unit, length] = elapsed >= 86_400_000 ? ["day", 86_400_000] : ["hour", 3_600_000];
-    const time = element("time", "fanhao-added", elapsed < 3_600_000 ? "刚入库" : relativeFormatter.format(-Math.floor(elapsed / length), unit));
+    const time = element("time", "fanhao-added", elapsed < 3_600_000 ? (clmSource ? "刚创建" : "刚入库") : relativeFormatter.format(-Math.floor(elapsed / length), unit));
     time.dateTime = new Date(item.addedAt).toISOString();
-    time.title = `LTX 入库时间 ${dateFormatter.format(item.addedAt)}`;
+    time.title = `${clmSource ? "种子创建时间" : "LTX 入库时间"} ${dateFormatter.format(item.addedAt)}`;
     sources.append(time);
   }
-  if (display.detail) {
-    const lookup = `https://javdb.com/search?${new URLSearchParams({ q: item.code, f: "all" })}`;
-    sources.append(cardLink(item.detailUrl || lookup, item.detailUrl ? "详情 ↗" : "查详情 ↗", `查看 ${item.code} 的作品资料`));
+  if (display.detail && !item.unresolved && !javdb) {
+    sources.append(cardLink(item.detailUrl || javdbSearchUrl(item.code), item.detailUrl ? "详情 ↗" : "查详情 ↗", `查看 ${item.code} 的作品资料`));
+  }
+  if (display.detail && clmSource) {
+    const release = item.links[0];
+    const source = clmSourceLink(release?.detailUrl);
+    if (source) sources.append(source);
+    if (release?.releaseTag) sources.append(element("span", "fanhao-resource-note", `@${release.releaseTag}`));
   }
   if (display.subtitle && item.subtitleUrl) {
     const subtitle = cardLink(item.subtitleUrl, "字", `下载 ${item.code} 的中文字幕（SubtitleCat）`, "fanhao-subtitle-badge");
     subtitle.download = `${item.code}.srt`;
     sources.append(subtitle);
-  } else if (display.subtitle) {
+  } else if (display.subtitle && !item.unresolved) {
     sources.append(cardLink(`https://www.subtitlecat.com/index.php?${new URLSearchParams({ search: item.code })}`,
       "找字幕 ↗", `在 SubtitleCat 查找 ${item.code} 的字幕`));
   }
@@ -807,20 +1058,35 @@ function cardView(item) {
   const card = element("article", "card", "", "card");
   card.setAttribute(`data-v-${scope.main}`, "");
   const body = element("div", "body", "", "card");
-  const title = element("h3", "title", (display.original && item.originalTitle) || item.title || item.code, "card");
-  title.title = title.textContent;
+  const hasLocalWork = hasLocal(item);
+  const confirmedMissing = !hasLocalWork && state.libraryChecked && state.downloadsChecked;
+  const workId = item.unresolved || confirmedMissing ? "" : libraryRouteId(item.libraryWorkId);
+  const javdb = !item.unresolved && !workId && !hasLocalWork ? javdbWorkDestination(item) : null;
+  const preferredTitle = clmSource ? item.title || item.originalTitle : (display.original && item.originalTitle) || item.title;
+  const titleText = preferredTitle || (item.unresolved ? "番号待核对" : item.code);
+  const title = element("h3", "title", workId || javdb ? "" : titleText, "card");
+  title.title = titleText;
+  if (workId || javdb) {
+    const link = element("a", "fanhao-work-detail", titleText, "card");
+    bindCardWorkLink(link, workId, javdb);
+    title.append(link);
+  }
   const tags = element("div", "tags", "", "card");
   for (const actor of item.actors) tags.append(button(actor, () => setActor(actor), "tag", "card"));
   const sub = element("div", "sub", "", "card");
   const meta = element("span", "meta", [item.date, item.maker].filter(Boolean).join(" · "), "card");
   meta.title = meta.textContent;
-  const library = element("a", "feedback", "查馆藏", "card");
-  library.href = `/fanhao?${new URLSearchParams({ q: item.code })}`;
-  sub.append(meta, library);
-  body.append(title, tags, sub, cardSources(item), localStateView(item));
+  sub.append(meta);
+  if (!item.unresolved) {
+    const details = element("a", "feedback", javdb?.label ?? (workId ? "馆藏详情" : "查馆藏"), "card");
+    if (workId || javdb) bindCardWorkLink(details, workId, javdb);
+    else details.href = `/fanhao?${new URLSearchParams({ q: item.code })}`;
+    sub.append(details);
+  }
+  body.append(title, tags, sub, cardSources(item, javdb), localStateView(item));
   if (item.local.copies?.length) body.append(localMediaView(item));
   body.append(createActions(item));
-  card.append(createCover(item), body);
+  card.append(createCover(item, workId, javdb), body);
   return card;
 }
 
@@ -835,7 +1101,7 @@ function actorRow(actor, label, count) {
   } else {
     marker.append(icon("people"));
   }
-  row.append(marker, element("span", "name", label, "side"), element("i", "", String(count), "side"));
+  row.append(marker, element("span", "name", label, "side"), element("i", "", count === null ? "—" : String(count), "side"));
   return row;
 }
 
@@ -874,7 +1140,7 @@ function renderActors() {
     const fragment = document.createDocumentFragment();
     fragment.append(all);
     if (extraActor) {
-      const row = actorRow(extraActor, extraActor, 0);
+      const row = actorRow(extraActor, extraActor, state.actorItemCount === null ? null : 0);
       rows.set(extraActor, row);
       fragment.append(row);
     }
@@ -894,14 +1160,24 @@ function renderActors() {
   }
   $("actorChip").hidden = !state.actor;
   $("actorChip").textContent = state.actor ? `${state.actor} ×` : "";
+  const libraryLink = $("actorLibraryLink");
+  const personId = state.actor && libraryRouteId(state.actorPersonIds.get(state.actor));
+  libraryLink.hidden = !personId;
+  if (personId) {
+    libraryLink.href = `/fanhao?${new URLSearchParams({ personId })}`;
+    libraryLink.setAttribute("aria-label", `查看馆藏人物 ${state.actor}`);
+  } else {
+    libraryLink.removeAttribute("href");
+    libraryLink.removeAttribute("aria-label");
+  }
 }
 
-function updateActorFacets(items) {
+function updateActorFacets(items, countPending = false) {
   const counts = new Map();
   for (const { actors } of items) {
     for (const actor of new Set(actors)) counts.set(actor, (counts.get(actor) || 0) + 1);
   }
-  state.actorItemCount = items.length;
+  state.actorItemCount = items.length || (countPending ? null : 0);
   if (counts.size !== state.actors.length || state.actors.some(([actor, count]) => counts.get(actor) !== count)) {
     state.actors = [...counts].sort(([left, leftCount], [right, rightCount]) =>
       rightCount - leftCount || collator.compare(left, right));
@@ -909,21 +1185,34 @@ function updateActorFacets(items) {
   renderActors();
 }
 
+function resultSort() {
+  const id = clmScoreUnavailable && state.sort === "score" ? "code" : state.sort;
+  const sort = sortOptions.find((option) => option.id === id);
+  return { ...sort, direction: id === state.sort ? state.direction : sort.direction };
+}
+
 function renderSort() {
+  const active = resultSort();
   $("sort").replaceChildren(...sortOptions.map((option) => {
-    const selectedSort = state.sort === option.id;
+    const selectedSort = active.id === option.id;
+    const unavailable = clmScoreUnavailable && option.id === "score";
     const node = button("", () => {
-      state.direction = selectedSort ? -state.direction : option.direction;
+      if (unavailable) return;
+      state.direction = selectedSort ? -active.direction : option.direction;
       state.sort = option.id;
       renderSort();
       updateFilters();
     }, selectedSort ? "opt on" : "opt", "sort");
-    node.dataset.tip = option.label;
+    node.dataset.tip = unavailable ? "当前结果暂无评分" : option.label;
     node.setAttribute("aria-label", option.label);
     node.setAttribute("aria-pressed", String(selectedSort));
+    if (unavailable) {
+      node.setAttribute("aria-disabled", "true");
+      node.setAttribute("aria-description", node.dataset.tip);
+    }
     node.append(icon(option.id));
     if (selectedSort) {
-      const direction = icon(state.direction > 0 ? "up" : "down", 12);
+      const direction = icon(active.direction > 0 ? "up" : "down", 12);
       direction.classList.add("dir");
       direction.setAttribute(`data-v-${scope.sort}`, "");
       node.append(direction);
@@ -932,15 +1221,22 @@ function renderSort() {
   }));
 }
 
-function renderStatus(total, pending) {
+function renderStatus(total, pending, countPending = false) {
+  const bar = $("status");
   const labels = [["all", "全部", total], ["confirmed", "已确认", total - pending], ["pending", "待确认", pending]];
-  $("status").replaceChildren(...labels.map(([status, label, count]) => {
-    const node = button(label, () => { state.status = status; updateFilters(); }, `seg ${status}`, "main");
+  if (!bar.childElementCount) {
+    bar.append(...labels.map(([status, label]) => {
+      const node = button(label, () => { state.status = status; updateFilters(); }, `seg ${status}`, "main");
+      node.append(element("i", "", "", "main"));
+      return node;
+    }));
+  }
+  labels.forEach(([status, , count], index) => {
+    const node = bar.children[index];
     node.classList.toggle("on", status === state.status);
     node.setAttribute("aria-pressed", String(status === state.status));
-    node.append(element("i", "", String(count), "main"));
-    return node;
-  }));
+    node.lastElementChild.textContent = countPending ? "—" : String(count);
+  });
 }
 
 function appendResults(count = BATCH_SIZE) {
@@ -999,14 +1295,16 @@ function reconcileResultCards(previousResults, count) {
   updateResultPagination();
 }
 
-function renderLocalVolume(results, filter, splitUnmarked) {
+function renderLocalVolume(results, filterByResolution) {
   const volume = $("localVolume");
-  volume.hidden = !splitUnmarked && !["marked", "ltx-local", "unmarked"].includes(filter);
+  const marked = includesLocalFilter("marked");
+  const ltxLocal = includesLocalFilter("ltx-local");
+  volume.hidden = !filterByResolution && !marked && !ltxLocal && !includesLocalFilter("not:marked");
   if (volume.hidden) return;
   let count = 0, size = 0;
   for (const { local } of results) {
     for (const copy of local.copies ?? []) {
-      if (filter === "marked" && !copy.marked || filter === "ltx-local" && !copy.ltxLocal) continue;
+      if (marked && !copy.marked || ltxLocal && !copy.ltxLocal) continue;
       count++;
       size += copy.size;
     }
@@ -1069,13 +1367,14 @@ function restoreCurrentPositionOnRender() {
 function renderResults(resetScroll = false, reuseCards = false, { prioritizeProbes = resetScroll } = {}) {
   cancelRestoreAfterScroll();
   updateCatalogControls();
+  if (clmSource && !catalogReady) return;
   const scrollToTop = resetScroll && window.scrollY > 0;
-  const filter = $("filter").value;
-  const isLocalFilter = filter === "ltx-local";
-  if (recentPreview && !isLocalFilter) {
+  const isLocalFilter = includesLocalFilter("ltx-local");
+  const awaitingFullCatalog = Boolean(recentPreview && !isLocalFilter);
+  if (awaitingFullCatalog && catalogLoad) $("feedback").textContent = "正在读取完整目录…";
+  if (awaitingFullCatalog && canShowRecentPreview()) {
     if (!recentPreview.visible) renderRecentPreview();
     if (resetScroll) cancelMediaOutsideSelection(new Set());
-    if (catalogLoad) $("feedback").textContent = "正在读取完整目录…";
     if (scrollToTop) window.scrollTo({ top: 0 });
     if (pendingPosition) pendingScrollTop = window.scrollY;
     return;
@@ -1085,85 +1384,103 @@ function renderResults(resetScroll = false, reuseCards = false, { prioritizeProb
   clearTimeout(resolutionRenderTimer);
   resolutionRenderTimer = undefined;
   resolutionQueue.clear();
-  const query = normalize($("search").value);
+  const query = normalize(state.query);
   const codeQuery = normalizeCode(query);
-  const splitUnmarked = filter === "unmarked-4k" || filter === "unmarked-non4k";
+  const filterByResolution = includesLocalFilter("uhd") || includesLocalFilter("not:uhd");
+  const excludeLtxLocal = includesLocalFilter("not:ltx-local");
   const subtitle = $("subtitleFilter").value;
   const matchesActor = ({ actors }) => !state.actor || actors.includes(state.actor);
   const matchesStatus = (item) => state.status === "all" || (state.status === "pending") === isPending(item);
   const matchesSelection = (item) => matchesActor(item) && matchesStatus(item);
   const batchMode = $("batchDialog").open ? $("batchMode").value : "";
   const deferredResolutions = [];
-  const selectedProbeCodes = new Set();
+  const selectedProbeKeys = new Set();
   const selectedResolutionPending = [];
   const selectedResolutionFailures = [];
   let pendingResultProbes = 0;
   let failedResultProbes = 0;
-  const items = isLocalFilter ? localFilterItems() : state.items;
+  const localItems = isLocalFilter || (excludeLtxLocal && !clmSource) ? localFilterItems() : null;
+  const items = isLocalFilter ? localItems : state.items;
+  const indexedLocalCodes = excludeLtxLocal && localItems ? new Set(localItems.map(({ code }) => code)) : null;
+  const localPredicates = {
+    video: hasLocal,
+    marked: (item) => item.local.marked > 0,
+    a: (item) => item.local.markedA > 0,
+    "ltx-local": (item) => indexedLocalCodes?.has(item.code) ?? item.local.ltxLocal > 0,
+    "remote-larger": (item) => Boolean(findLargerRemoteLink(item, subtitle))
+  };
+  const localConditions = localFilters.filter((filter) => baseWorkFilter(filter) !== "uhd").map((filter) => {
+    const key = baseWorkFilter(filter);
+    return { matches: localPredicates[key], include: key === filter };
+  });
   const matching = items.filter((item) => {
     if (query && !matchesSearch(item, query, codeQuery)) return false;
     if (subtitle === "available" && !item.subtitleUrl && !hasSubtitledLtx(item)
       && !item.local.copies?.some(({ hasChineseSidecar }) => hasChineseSidecar)) return false;
     if (subtitle === "ltx-c" && !hasSubtitledLtx(item)) return false;
-    if (filter === "present") return hasLocal(item);
-    if (filter === "marked") return item.local.marked > 0;
-    if (filter === "ltx-local") return item.local.ltxLocal > 0;
-    if (filter === "unmarked" || splitUnmarked) {
-      if (!hasLocal(item) || item.local.marked) return false;
-      if (!splitUnmarked) return true;
-      if (!catalogMediaReads.cache.has(item.code)) {
-        const selected = matchesSelection(item);
-        if (selected && (!batchMode || batchCandidate(item, batchMode, subtitle))) {
-          resolutionQueue.set(item.code, item);
-          selectedProbeCodes.add(item.code);
-        } else deferredResolutions.push(item);
-        if (selected) {
-          pendingResultProbes++;
-          if (item.links.length) selectedResolutionPending.push(item);
-        }
-        return false;
-      }
-      const copies = catalogMediaReads.cache.get(item.code);
-      const has4k = copies?.some(({ width, height }) =>
-        width > 0 && height > 0 && (Math.max(width, height) >= 3840 || Math.min(width, height) >= 2160)) ?? false;
-      if (!copies?.length || (!has4k && copies.some(({ probeBusy }) => probeBusy))) {
-        if (matchesSelection(item)) {
-          failedResultProbes++;
-          if (item.links.length) selectedResolutionFailures.push(item);
-        }
-        return false;
-      }
-      return has4k === (filter === "unmarked-4k");
+    if (!localConditions.every(({ matches, include }) => matches(item) === include)) return false;
+    if (!filterByResolution) return true;
+    if (!hasLocal(item)) return includesLocalFilter("not:uhd");
+    const key = itemMediaKey(item);
+    const { cache } = mediaReadsFor(item);
+    const measured = cache.has(key);
+    const copies = measured ? cache.get(key) : clmSource ? item.local.copies : null;
+    if (copies?.some(is4kCopy)) return includesLocalFilter("uhd");
+    if (measured && copies?.length && copies.every((copy) => !copy.probeBusy && hasDimensions(copy))) {
+      return includesLocalFilter("not:uhd");
     }
-    if (filter === "remote-larger") return Boolean(findBatchLink(item, "larger", largestLocalSize(item), linksForSubtitleFilter(item, subtitle)));
-    if (filter === "missing") return !hasLocal(item);
-    return true;
+    const selected = matchesSelection(item);
+    if (!measured) {
+      if (selected && (!batchMode || batchCandidate(item, batchMode, subtitle))) {
+        resolutionQueue.set(key, item);
+        selectedProbeKeys.add(key);
+      } else deferredResolutions.push(item);
+      if (selected) {
+        pendingResultProbes++;
+        if (item.links.length) selectedResolutionPending.push(item);
+      }
+    } else if (selected) {
+      failedResultProbes++;
+      if (item.links.length) selectedResolutionFailures.push(item);
+    }
+    return false;
   });
-  for (const item of deferredResolutions) resolutionQueue.set(item.code, item);
+  for (const item of deferredResolutions) resolutionQueue.set(itemMediaKey(item), item);
   const eligible = state.actor ? matching.filter(matchesActor) : matching;
-  renderStatus(eligible.length, eligible.filter(isPending).length);
-  updateActorFacets(matching.filter(matchesStatus));
+  const countPending = clmSource && pendingResultProbes > 0;
+  renderStatus(eligible.length, eligible.filter(isPending).length, countPending && !eligible.length);
+  updateActorFacets(matching.filter(matchesStatus), countPending);
   const results = eligible.filter(matchesStatus);
-  const sort = sortOptions.find(({ id }) => id === state.sort);
+  const resultsPending = countPending && !results.length;
+  const scoreUnavailable = clmSource && !results.some(hasScore);
+  if (scoreUnavailable !== clmScoreUnavailable) {
+    clmScoreUnavailable = scoreUnavailable;
+    renderSort();
+  }
+  const sort = resultSort();
+  const sortByClmScore = clmSource && sort.id === "score";
   results.sort((a, b) => {
     const left = sort.value(a), right = sort.value(b);
+    if (sortByClmScore && Boolean(left) !== Boolean(right)) return left ? -1 : 1;
     const primary = typeof left === "number" ? left - right : collator.compare(left, right);
-    return state.direction * primary || collator.compare(a.code, b.code);
+    const votes = sortByClmScore && left && left === right ? (b.votes || 0) - (a.votes || 0) : 0;
+    return sort.direction * primary || sort.compareTies?.(a, b) || votes || collator.compare(a.code, b.code);
   });
   const previousResults = state.results;
   state.results = results;
   if (prioritizeProbes) {
     const needed = new Set(results.map(itemMediaKey));
-    for (const code of selectedProbeCodes.size ? selectedProbeCodes : resolutionQueue.keys()) needed.add(code);
+    for (const key of selectedProbeKeys.size ? selectedProbeKeys : resolutionQueue.keys()) needed.add(key);
     cancelMediaOutsideSelection(needed);
   }
-  renderLocalVolume(results, filter, splitUnmarked);
-  const readingLocalCatalog = isLocalFilter && localCatalogRequest?.pending;
+  if (resultsPending) $("localVolume").hidden = true;
+  else renderLocalVolume(results, filterByResolution);
+  const readingLocalCatalog = checksLocalCatalog() && localCatalogRequest?.pending;
   renderedLocalResults = isLocalFilter && localCatalogRequest?.pending === false;
   batchReadingLocalCatalog = Boolean(readingLocalCatalog);
   batchPendingResolutions = selectedResolutionPending;
   batchFailedResolutions = selectedResolutionFailures;
-  const localError = isLocalFilter ? localCatalogError : "";
+  const localError = checksLocalCatalog() ? localCatalogError : "";
   const waitingForFilterData = (!isLocalFilter && !catalogReady) || readingLocalCatalog || pendingResultProbes > 0;
   const savedPosition = catalogReady || renderedLocalResults ? pendingPosition : null;
   const savedAnchorIndex = savedPosition?.code ? results.findIndex(({ code }) => code === savedPosition.code) : -1;
@@ -1177,16 +1494,19 @@ function renderResults(resetScroll = false, reuseCards = false, { prioritizeProb
   if (pendingResultProbes) notes.push(`正在读取 ${pendingResultProbes} 部的分辨率…`);
   if (failedResultProbes) notes.push(`${failedResultProbes} 部分辨率读取失败，可重读本地状态`);
   if (localError) notes.push(localError);
-  const summary = `${results.length} 部 · 本地 ${results.filter(hasLocal).length} · LTX ${results.filter(({ local }) => local.marked).length}`;
-  $("results").textContent = [summary, ...notes].join(" · ");
-  $("batchLinks").disabled = !results.some(({ links }) => links.length);
-  $("batchCount").textContent = String(results.length);
-  $("empty").hidden = results.length !== 0 || waitingForFilterData || Boolean(localError || failedResultProbes);
+  const partialCatalog = partialCatalogTotal !== null;
+  if (partialCatalog) notes.push(`目录只载入 ${state.items.length} / ${partialCatalogTotal} 部，请重读本地状态`);
+  if (!resultsPending) notes.unshift(`${results.length} 部 · 本地 ${results.filter(hasLocal).length} · LTX ${results.filter(({ local }) => local.marked).length}`);
+  $("results").textContent = awaitingFullCatalog ? "" : notes.join(" · ");
+  $("batchLinks").disabled = partialCatalog || !results.some(({ links }) => links.length);
+  $("batchCount").textContent = resultsPending ? "—" : String(results.length);
+  $("empty").hidden = results.length !== 0 || partialCatalog || waitingForFilterData || Boolean(localError || failedResultProbes);
   if (reuseCards) {
     reconcileResultCards(previousResults, count);
   } else {
     replaceResultCards(count);
   }
+  closeDetachedResourceLinks();
   loadVisibleMedia();
   if ($("batchDialog").open && batchReady) renderBatch();
   if (position) {
@@ -1211,22 +1531,38 @@ function toggleActors(open) {
 function applyCatalogMetadata(payload) {
   state.libraryChecked = payload.libraryChecked;
   state.downloadsChecked = payload.downloadsChecked;
+  state.snapshotVersion = isCatalogSnapshotVersion(payload.snapshotVersion) ? payload.snapshotVersion : undefined;
+  state.fullSyncBaseVersion = state.snapshotVersion;
   const avatars = payload.avatars || {};
   const sameAvatars = recentPreview && Object.keys(avatars).length === Object.keys(state.avatars).length
     && Object.entries(avatars).every(([actor, url]) => state.avatars[actor] === url);
   if (!sameAvatars) state.avatars = avatars;
+  state.actorPersonIds = new Map(isCatalogRecord(payload.actorPersonIds) ? Object.entries(payload.actorPersonIds) : []);
   const date = new Date(payload.fetchedAt);
   const snapshot = $("snapshot");
   snapshot.textContent = Number.isFinite(date.valueOf()) ? `本地快照 · ${dateFormatter.format(date)}` : "本地快照";
+  if (clmSource) {
+    const info = payload.clm ?? {};
+    const counts = [isCatalogCount(info.totalStored) && `种子库 ${info.totalStored} 条`,
+      isCatalogCount(info.pagesFetched) && info.pagesFetched > 0 && `上次读取 ${info.pagesFetched} 页`,
+      info.complete === false && info.pagesFetched > 0 && "抓取未覆盖全部结果"].filter(Boolean);
+    if (counts.length) snapshot.textContent = counts.join(" · ");
+    $("empty").firstElementChild.textContent = info.totalStored === 0
+      ? "种子库暂无记录。输入关键词或搜索链接即可抓取。" : "没有符合条件的作品。";
+  }
   $("reload").title = snapshot.textContent;
 }
 
 function showRecentPreview(payload) {
-  applyCatalogMetadata(payload);
   const items = payload.items.map(prepareItem);
+  applyCatalogMetadata(payload);
   recentPreview = { items: new Map(items.map((item) => [item.code, item])), actors: payload.actors,
     counts: payload.counts, display: JSON.stringify(display), visible: false };
   renderRecentPreview();
+}
+
+function canShowRecentPreview() {
+  return getFilterParams().toString() === "sort=recent";
 }
 
 function renderRecentPreview() {
@@ -1251,17 +1587,140 @@ async function readCatalogResponse(url) {
   return { ok: response.ok, payload: await response.json() };
 }
 
+const isCatalogRecord = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value));
+const isCatalogCount = (value) => Number.isSafeInteger(value) && value >= 0;
+const isCatalogSnapshotVersion = (value) => typeof value === "string" && /^(?:[a-f0-9]{64}|missing)$/.test(value);
+
+function hasCatalogItems(payload) {
+  return Array.isArray(payload?.items) && payload.items.every((item) => {
+    const local = item?.local;
+    return typeof item?.code === "string" && Boolean(item.code.trim()) && Array.isArray(item.links)
+      && Array.isArray(item.actors) && item.actors.every((actor) => typeof actor === "string")
+      && isCatalogRecord(local) && [local.library, local.downloads, local.marked].every(isCatalogCount)
+      && (local.copies == null || Array.isArray(local.copies) && local.copies.every(isCatalogRecord))
+      && (item.genres == null || Array.isArray(item.genres)) && (item.coverFallbacks == null || Array.isArray(item.coverFallbacks))
+      && (!item.rawScore || typeof item.rawScore === "number");
+  });
+}
+
+function hasRecentPreview(payload) {
+  const { total, local, marked, pending } = payload.counts ?? {};
+  return hasCatalogItems(payload) && [total, local, marked, pending].every(isCatalogCount) && total >= payload.items.length
+    && Array.isArray(payload.actors) && payload.actors.every((entry) => Array.isArray(entry)
+      && typeof entry[0] === "string" && isCatalogCount(entry[1]));
+}
+
+function syncRecoveryHint(recovery) {
+  if (recovery?.confirmed) return `目录已同步。${SYNC_LOCAL_READ_FAILED}`;
+  if (recovery?.pending) return "尚未收到本次同步回执，可重读本地目录或结束核对。";
+  return recovery ? SYNC_LOCAL_READ_FAILED : "";
+}
+
+function recentSyncReadHint() {
+  if (!state.fullSyncBaseVersion) return SYNC_BASE_UNAVAILABLE;
+  return state.snapshotVersion !== state.fullSyncBaseVersion
+    ? "当前本地目录暂不可读，请重读本地目录，或使用完整同步。" : "";
+}
+
+function currentCatalogSyncHint() {
+  return syncRecoveryHint(catalogSyncState?.recovery) || recentSyncReadHint();
+}
+
+function syncAddedCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function readCatalogSyncState() {
+  if (!catalogSyncStorage) return null;
+  try {
+    const entry = JSON.parse(sessionStorage.getItem(catalogSyncKey) || "null");
+    if (typeof entry?.id !== "string" || !entry.id) return null;
+    const saved = entry.recovery;
+    const recovery = saved?.confirmed === true ? { confirmed: true, added: syncAddedCount(saved.added) }
+      : typeof saved?.base === "string" ? { base: saved.base, pending: saved.pending === true,
+        operationId: typeof saved.operationId === "string" ? saved.operationId : undefined,
+        baseVersion: typeof saved.baseVersion === "string" ? saved.baseVersion
+          : typeof saved.fullBase === "string" ? saved.fullBase : undefined,
+        full: saved.full === true || typeof saved.fullBase === "string",
+        manual: saved.manual === true,
+        conflict: typeof saved.conflict === "string" ? saved.conflict : "" } : null;
+    return { id: entry.id, recovery };
+  } catch { return null; }
+}
+
+function newCatalogSyncId() {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4)), (part) => part.toString(16).padStart(8, "0")).join("");
+}
+
+async function readCatalogSyncReceipt(operationId) {
+  if (!operationId) return null;
+  try {
+    const response = await fetch(`/api/fanhao/ltx/sync-status?id=${encodeURIComponent(operationId)}`, {
+      cache: "no-store", signal: AbortSignal.timeout(3000)
+    });
+    if (!response.ok) return null;
+    const receipt = await response.json();
+    if (receipt?.state === "succeeded") return { confirmed: true, added: syncAddedCount(receipt.added) };
+    if (receipt?.state === "failed" && typeof receipt.error === "string" && receipt.error) {
+      return { error: receipt.error, code: receipt.code };
+    }
+  } catch { /* Keep the pending check available if the local receipt is unavailable. */ }
+  return null;
+}
+
+function updateCatalogSyncState(recovery, expectedId) {
+  const current = readCatalogSyncState() ?? catalogSyncState;
+  if (expectedId !== undefined && current?.id !== expectedId) {
+    catalogSyncState = current;
+    return null;
+  }
+  // Keep the settled revision so an older document cannot restore or clear a newer receipt.
+  const id = newCatalogSyncId();
+  catalogSyncState = { id, recovery };
+  if (catalogSyncStorage) {
+    try { sessionStorage.setItem(catalogSyncKey, JSON.stringify(catalogSyncState)); }
+    catch { catalogSyncStorage = false; }
+  }
+  return id;
+}
+
+function showNewerCatalogSyncHint(expectedId) {
+  if (clmSource) return false;
+  const current = readCatalogSyncState() ?? catalogSyncState;
+  if (current?.id === expectedId) return false;
+  catalogSyncState = current;
+  $("catalogImportStatus").textContent = $("feedback").textContent = currentCatalogSyncHint();
+  return true;
+}
+
 function updateCatalogControls() {
   const busy = Boolean(catalogLoad);
-  $("reload").disabled = busy && (catalogLoad.sync || $("filter").value !== "ltx-local");
+  const recovery = catalogSyncState?.recovery;
+  const pending = recovery?.pending === true;
+  const needsBase = !state.fullSyncBaseVersion;
+  $("reload").disabled = busy && (clmSource || catalogLoad.sync || !includesLocalFilter("ltx-local"));
+  if (clmSource) return;
   const sync = $("syncCatalog");
   const caption = catalogLoad?.sync ? "导入中…" : "更新目录";
   sync.disabled = busy;
   if (sync.textContent !== caption) sync.textContent = caption;
+  const recentSync = $("openRecentSync");
+  const recentCaption = recovery || recentSyncReadHint() ? "重读本地目录" : "只拉新增";
+  if (recentSync.textContent !== recentCaption) recentSync.textContent = recentCaption;
+  recentSync.disabled = busy || Boolean(catalogPopup);
+  $("openCatalogSync").disabled = pending || needsBase || recentSync.disabled;
+  $("catalogImportChoose").disabled = pending || needsBase;
+  $("catalogImportClipboard").disabled = pending || needsBase || Boolean(catalogInputRead && !catalogInputRead.file);
+  $("catalogImportSubmit").disabled = pending || needsBase || Boolean(catalogLoad?.sync || catalogInputRead?.file || catalogDraft?.needsRecheck);
+  const finishCheck = $("finishCatalogSyncCheck");
+  finishCheck.hidden = !pending;
+  finishCheck.disabled = recentSync.disabled;
 }
 
 function reloadLocalState() {
-  if (!catalogLoad || $("filter").value !== "ltx-local") {
+  const localFilter = !clmSource && includesLocalFilter("ltx-local");
+  if (localFilter && localCatalogRequest?.refresh && localCatalogRequest.pending) return;
+  if (!catalogLoad || !localFilter) {
     void load({ refresh: true });
     return;
   }
@@ -1269,7 +1728,7 @@ function reloadLocalState() {
   catalogLoad.localRevisionBeforeReload ??= localCatalogRevision;
   restoreCurrentPositionOnRender();
   resetLocalCatalogRequest();
-  loadLocalCatalog();
+  loadLocalCatalog({ refresh: true });
   renderResults(false, true);
 }
 
@@ -1280,6 +1739,19 @@ function load(options = {}) {
     return catalogLoad.promise.then(() => load(options));
   }
   const reading = { refresh: options.refresh, sync: options.catalogJson !== undefined, localRevisionBeforeReload: null, promise: null };
+  if (reading.sync) {
+    catalogSyncState = readCatalogSyncState() ?? catalogSyncState;
+    if (catalogSyncState?.recovery?.pending) {
+      $("catalogImportStatus").textContent = syncRecoveryHint(catalogSyncState.recovery);
+      updateCatalogControls();
+      return Promise.resolve(false);
+    }
+    if (!isCatalogSnapshotVersion(options.baseVersion)) {
+      $("catalogImportStatus").textContent = SYNC_BASE_UNAVAILABLE;
+      updateCatalogControls();
+      return Promise.resolve(false);
+    }
+  }
   catalogLoad = reading;
   updateCatalogControls();
   reading.promise = readAndApplyCatalog(options, reading).finally(() => {
@@ -1297,125 +1769,253 @@ async function loadGrowthCatalog(signal) {
   return growthCatalog;
 }
 
-async function readAndApplyCatalog({ refresh = false, catalogJson, recentBase, initialUrl = "/api/fanhao/ltx" }, reading) {
+async function readAndApplyCatalog({ refresh = false, catalogJson, recentBase, baseVersion, manualDraft,
+  initialUrl = catalogEndpoint }, reading) {
   const feedback = $("feedback");
   const { sync } = reading;
   feedback.textContent = sync ? "正在校验并导入目录…" : "";
+  if (!clmSource) catalogSyncState = readCatalogSyncState() ?? catalogSyncState;
+  const previousRecovery = catalogSyncState?.recovery;
+  let receiptId = catalogSyncState?.id;
   let synced = false;
   let added;
-  let recentConflict = "";
+  let recovery = sync ? null : previousRecovery;
+  let receiptError = "";
+  let unreadableSnapshotVersion;
   try {
     if (sync) {
-      const result = await fetch(recentBase ? "/api/fanhao/ltx/sync/recent" : "/api/fanhao/ltx/sync", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: recentBase ? JSON.stringify({ baseFetchedAt: recentBase, catalog: JSON.parse(catalogJson) }) : catalogJson
-      });
-      if (!result.ok) {
-        const payload = await result.json().catch(() => ({}));
-        const error = payload.error || "同步请求失败，请重试。";
-        if (!recentBase || result.status !== 409) throw new Error(error);
-        recentConflict = error;
-        $("catalogImportStatus").textContent = "正在重新读取本地目录…";
-        feedback.textContent = "正在重新读取本地目录…";
-      } else {
-        synced = true;
-        if (recentBase) {
-          const receipt = await result.json().catch(() => null);
-          if (receipt?.ok === true && Number.isSafeInteger(receipt.added) && receipt.added >= 0) added = receipt.added;
+      const body = recentBase ? JSON.stringify({ baseFetchedAt: recentBase, catalog: JSON.parse(catalogJson) }) : catalogJson;
+      const operationId = newCatalogSyncId();
+      const pending = { base: recentBase ?? state.fetchedAt ?? "", baseVersion, full: !recentBase,
+        manual: Boolean(manualDraft), pending: true, operationId };
+      if (manualDraft) submittedCatalogDraft = { operationId, draft: manualDraft };
+      receiptId = updateCatalogSyncState(pending);
+      const headers = {
+        "Content-Type": "application/json", "X-FanHao-Ltx-Sync-Id": operationId, "X-FanHao-Ltx-Base-Version": baseVersion
+      };
+      let result;
+      try {
+        result = await fetch(recentBase ? "/api/fanhao/ltx/sync/recent" : "/api/fanhao/ltx/sync", {
+          method: "POST", headers, body
+        });
+      } catch {
+        // A dropped connection can hide the response after the server saves the snapshot.
+        recovery = pending;
+      }
+      // A server error can replace the response after the import has committed.
+      const serverError = result?.status >= 500;
+      const failure = result && !result.ok && !serverError ? await result.json().catch(() => null) : null;
+      const message = typeof failure?.error === "string" ? failure.error.trim() : "";
+      const reply = result?.ok ? await result.json().catch(() => null) : null;
+      const needsReceiptCheck = serverError || (result?.status === 409 && !message)
+        || (result?.ok && !recentBase && reply?.ok !== true);
+      if (result && !needsReceiptCheck && submittedCatalogDraft?.operationId === operationId) submittedCatalogDraft = null;
+      if (needsReceiptCheck) {
+        recovery = pending;
+      } else if (result && !result.ok) {
+        const error = message || "同步请求失败，请重试。";
+        if (result.status !== 409 || (!recentBase && failure?.code !== "ltx-snapshot-changed")) {
+          receiptId = updateCatalogSyncState(previousRecovery ?? null, receiptId);
+          throw new Error(error);
         }
-        feedback.textContent = "目录已同步，正在读取本地状态…";
-        $("catalogImportJson").value = "";
-        $("catalogImport").close();
-        if (added === 0) {
-          feedback.textContent = "没有新收录作品。";
+        recovery = { base: pending.base, baseVersion, full: pending.full, manual: pending.manual, conflict: error };
+      } else if (result) {
+        if (recentBase) {
+          if (reply?.ok === true) added = syncAddedCount(reply.added);
+          if (added === undefined) {
+            if (showNewerCatalogSyncHint(receiptId)) return false;
+            const savedReceipt = await readCatalogSyncReceipt(operationId);
+            if (savedReceipt?.confirmed) added = savedReceipt.added;
+          }
+        }
+        const noNewItems = added === 0;
+        receiptId = updateCatalogSyncState(noNewItems ? null : { confirmed: true, added }, receiptId);
+        if (!receiptId) {
+          $("catalogImportStatus").textContent = feedback.textContent = currentCatalogSyncHint();
+          return false;
+        }
+        if (noNewItems) {
+          showCatalogSyncResult("没有新收录作品。");
           return true;
         }
+        synced = true;
+        $("catalogImportStatus").textContent = feedback.textContent = "目录已同步，正在读取本地状态…";
+        clearSubmittedCatalogDraft(manualDraft);
+      }
+      if (recovery) {
+        receiptId = updateCatalogSyncState(recovery, receiptId);
+        if (!receiptId) {
+          $("catalogImportStatus").textContent = feedback.textContent = currentCatalogSyncHint();
+          return false;
+        }
+        $("catalogImportStatus").textContent = "正在重新读取本地目录…";
+        feedback.textContent = "正在重新读取本地目录…";
       }
     }
-    let { ok, payload } = await readCatalogResponse(refresh ? "/api/fanhao/ltx?refresh=1" : initialUrl);
-    if (ok && payload.preview === "recent") {
-      if (getFilterParams().toString() === "sort=recent") showRecentPreview(payload);
-      ({ ok, payload } = await readCatalogResponse("/api/fanhao/ltx"));
+    if (recovery?.pending) {
+      const operationId = recovery.operationId;
+      const receipt = await readCatalogSyncReceipt(operationId);
+      if (receipt) {
+        if (receipt.code === "ltx-snapshot-changed") {
+          recovery = { base: recovery.base, baseVersion: recovery.baseVersion, full: recovery.full,
+            manual: recovery.manual, conflict: receipt.error };
+        } else {
+          receiptError = receipt.error || "";
+          recovery = receipt.confirmed ? receipt : null;
+        }
+        receiptId = updateCatalogSyncState(recovery, receiptId);
+      }
+      if (showNewerCatalogSyncHint(receiptId)) return false;
+      if (receipt && submittedCatalogDraft?.operationId === operationId) {
+        manualDraft ??= submittedCatalogDraft.draft;
+        submittedCatalogDraft = null;
+      }
+      if (receipt?.confirmed) clearSubmittedCatalogDraft(manualDraft);
     }
-    if (!ok) throw new Error(payload.error || "读取本地 LTX 目录失败。");
-    const reuseCards = Boolean(recentPreview && recentPreview.display === JSON.stringify(display)
+    if (matchesCatalogConflictBase(recovery, catalogDraft?.baseVersion)) {
+      catalogDraft.needsRecheck = true;
+      $("catalogImportManual").open = true;
+    }
+    growthCatalog = undefined;
+    const url = refresh ? `${catalogEndpoint}?refresh=1` : initialUrl;
+    let { ok, payload } = await readCatalogResponse(url);
+    if (showNewerCatalogSyncHint(receiptId)) return false;
+    if (url === "/api/fanhao/ltx?preview=recent" && ok && payload?.preview === "recent") {
+      if (canShowRecentPreview() && hasRecentPreview(payload)) showRecentPreview(payload);
+      ({ ok, payload } = await readCatalogResponse("/api/fanhao/ltx"));
+      if (showNewerCatalogSyncHint(receiptId)) return false;
+    }
+    if (!ok) {
+      if (isCatalogSnapshotVersion(payload?.snapshotVersion)) {
+        unreadableSnapshotVersion = payload.snapshotVersion;
+        state.fullSyncBaseVersion = unreadableSnapshotVersion;
+        if (unreadableSnapshotVersion === "missing") state.snapshotVersion = "missing";
+      }
+      throw new Error(payload?.error || (clmSource ? "读取种子库失败。" : "读取本地 LTX 目录失败。"));
+    }
+    if (payload?.preview != null || !hasCatalogItems(payload)) {
+      throw new Error(`${clmSource ? "种子库" : "LTX 完整目录"}响应异常，请重读本地状态。`);
+    }
+    const reuseCards = Boolean(recentPreview && !includesLocalFilter("remote-larger") && recentPreview.display === JSON.stringify(display)
       && state.libraryChecked === payload.libraryChecked && state.downloadsChecked === payload.downloadsChecked);
-    restoreCurrentPositionOnRender();
     const previewItems = reuseCards ? recentPreview.items : null;
-    applyCatalogMetadata(payload);
-    state.items = payload.items.map((item) => {
+    const records = clm4kOnly ? payload.items.filter((item) => item.links.some((link) => link?.is4k && isResourceLink(link))) : payload.items;
+    const items = records.map((item) => {
       const prepared = prepareItem(item);
       const previous = previewItems?.get(item.code);
       return previous && JSON.stringify(previous) === JSON.stringify(prepared) ? previous : prepared;
     });
+    restoreCurrentPositionOnRender();
+    applyCatalogMetadata(payload);
+    state.items = items;
+    seriesCards.update();
     state.fetchedAt = payload.fetchedAt;
     growthCatalog = { items: state.items, fetchedAt: state.fetchedAt };
     state.latestAddedAt = state.items.reduce((latest, { addedAt }) =>
       Number.isSafeInteger(addedAt) ? Math.max(latest, addedAt) : latest, 0);
     recentPreview = null;
+    partialCatalogTotal = null;
     if ((refresh || sync) && reading.localRevisionBeforeReload === null) {
       resetLocalCatalogRequest();
       libraryMediaReads = resetMediaReads(libraryMediaReads);
     }
-    if ($("filter").value === "ltx-local") loadLocalCatalog();
+    if (checksLocalCatalog()) loadLocalCatalog({ refresh: refresh || sync });
     catalogMediaReads = resetMediaReads(catalogMediaReads);
+    if (clmSource) seedCatalogMediaReads(items);
     localRevisionForCatalogCopies = reading.localRevisionBeforeReload;
     catalogReadFailed = false;
     catalogReady = true;
     renderResults(false, reuseCards && !refresh && !sync);
-    const note = !state.libraryChecked || !state.downloadsChecked ? "部分本地目录或索引暂不可读，结果可能不完整。" : "";
-    if (recentConflict) {
-      const status = state.fetchedAt && state.fetchedAt !== recentBase ? "已读取最新本地目录，可以再次拉取新增。" : recentConflict;
+    const note = [!state.libraryChecked || !state.downloadsChecked ? "部分本地目录或索引暂不可读，结果可能不完整。" : "",
+      ...(clmSource && Array.isArray(payload.clm?.warnings) ? payload.clm.warnings.filter((warning) => typeof warning === "string") : [])].filter(Boolean).join(" ");
+    const snapshotChanged = recovery?.baseVersion ? Boolean(state.snapshotVersion && state.snapshotVersion !== recovery.baseVersion)
+      : Boolean(state.fetchedAt && state.fetchedAt !== recovery?.base);
+    const stillPending = recovery?.pending === true;
+    const manualConflict = recovery?.manual && recovery.conflict;
+    const manualBaseReady = manualConflict && state.snapshotVersion;
+    if ((manualConflict || catalogDraft?.needsRecheck) && state.snapshotVersion) rebaseCatalogDraft(recovery);
+    if (receiptId && (recovery || synced) && !stillPending && (!manualConflict || manualBaseReady)) {
+      updateCatalogSyncState(null, receiptId);
+    }
+    if (receiptError) {
+      $("catalogImportStatus").textContent = feedback.textContent = `更新失败：${receiptError}`;
+      return false;
+    }
+    if (recovery) {
+      const updated = recovery.conflict
+        ? recovery.full ? "已读取最新本地目录，请重新进行完整同步。" : "已读取最新本地目录，可以再次拉取新增。"
+        : "已读取最新本地目录，同步回执未收到。";
+      let status = recovery.conflict || "已重读本地目录，尚未确认本次同步。";
+      if (recovery.confirmed) {
+        status = recovery.added === 0 ? "没有新收录作品。" : "目录已同步，已重读本地目录。";
+        if (recovery.added > 0) status += `本次新增 ${recovery.added} 部。`;
+      } else if (manualBaseReady) status = "已读取最新本地目录，可核对 JSON 后重新导入。";
+      else if (snapshotChanged) status = stillPending ? "已读取最新本地目录，尚未确认本次同步。" : updated;
       $("catalogImportStatus").textContent = status;
       feedback.textContent = `${status}${note}`;
-      return false;
+      return !sync;
     }
     if (synced) {
       let caption = "目录已更新";
       if (recentBase) caption = added === undefined ? "已重新读取本地目录" : `已新增 ${added} 部`;
-      feedback.textContent = `${caption}，共 ${state.items.length} 部。${note}`;
+      showCatalogSyncResult(`${caption}，共 ${state.items.length} 部。${note}`);
     } else feedback.textContent = note;
     return true;
   } catch (error) {
-    if (recentConflict) {
-      const status = `暂时无法重新读取本地目录。${recentConflict}`;
-      $("catalogImportStatus").textContent = status;
-      feedback.textContent = status;
-      return false;
+    if (showNewerCatalogSyncHint(receiptId)) return false;
+    if (unreadableSnapshotVersion && recovery?.manual && recovery.conflict) {
+      rebaseCatalogDraft(recovery);
+      if (receiptId) updateCatalogSyncState(null, receiptId);
+      $("catalogImportStatus").textContent = feedback.textContent = unreadableSnapshotVersion === "missing"
+        ? "本地快照已不存在，可核对 JSON 后重新导入。"
+        : "本地快照仍无法读取，可核对 JSON 后重新导入。";
+    } else if (receiptError) {
+      $("catalogImportStatus").textContent = feedback.textContent = `更新失败：${receiptError} 本地目录也暂时无法读取。`;
+    } else if (recovery || synced) {
+      const hint = recovery?.pending ? `本次同步尚未确认。${SYNC_LOCAL_READ_FAILED}` : syncRecoveryHint(recovery ?? { confirmed: true });
+      $("catalogImportStatus").textContent = feedback.textContent = hint;
+    } else {
+      if (sync) $("catalogImportStatus").textContent = error.message;
+      feedback.textContent = sync ? `更新失败：${error.message}` : error.message;
     }
-    if (sync && !synced) $("catalogImportStatus").textContent = error.message;
-    feedback.textContent = synced ? "目录已同步，页面读取失败，请重读本地状态。"
-      : sync ? `更新失败：${error.message}` : error.message;
     if (!sync || synced) {
       localRevisionForCatalogCopies ??= reading.localRevisionBeforeReload ?? localCatalogRevision;
       catalogReadFailed = true;
       const hadPreview = Boolean(recentPreview);
-      const localFilter = $("filter").value === "ltx-local";
+      const localFilter = includesLocalFilter("ltx-local");
       if (localFilter) restoreCurrentPositionOnRender();
       if (hadPreview) {
         state.items = [...recentPreview.items.values()];
+        seriesCards.update();
+        const { total } = recentPreview.counts;
+        partialCatalogTotal = total > state.items.length ? total : null;
         recentPreview = null;
       } else if (!state.items.length && !catalogReady) {
         $("snapshot").textContent = "本地快照暂不可用";
       }
       catalogReady = true;
       if ((refresh || synced) && reading.localRevisionBeforeReload === null) resetLocalCatalogRequest();
-      if (localFilter) loadLocalCatalog();
-      if (hadPreview || localFilter) renderResults(false, true);
+      if (checksLocalCatalog()) loadLocalCatalog({ refresh: refresh || synced });
+      if (hadPreview || checksLocalCatalog()) renderResults(false, true);
     }
     return false;
   }
 }
 
-function getFilterParams() {
+function getFilterParams({ explicitLocal = false } = {}) {
   const params = new URLSearchParams();
+  if (clmSource) {
+    params.set("source", "clm");
+    if (!clm4kOnly) params.set("quality", "all");
+  }
+  const local = encodeLocalFilters(localFilters);
   const values = {
-    q: $("search").value.trim(),
+    q: state.query.trim(),
     actor: state.actor,
     status: state.status === "all" ? "" : state.status,
-    local: $("filter").value === "all" ? "" : $("filter").value,
+    local: !explicitLocal && local === defaultLocalFilter ? "" : local,
     subtitle: $("subtitleFilter").value === "all" ? "" : $("subtitleFilter").value,
-    sort: state.sort === "score" ? "" : state.sort
+    sort: state.sort === defaultSort ? "" : state.sort
   };
   for (const [key, value] of Object.entries(values)) if (value) params.set(key, value);
   const defaultDirection = sortOptions.find(({ id }) => id === state.sort).direction;
@@ -1430,27 +2030,65 @@ function setSelectValue(id, value) {
 }
 
 let filterLocationSearch = location.search;
+const hasViewParams = (params) => filterViewKeys.some((key) => params.has(key));
+
+function saveLocalFilters() {
+  try { localStorage.setItem(localFilterKey, encodeLocalFilters(localFilters)); }
+  catch { /* The URL still retains this selection. */ }
+}
+
+function restoreLocalFilters(params) {
+  const initial = new URLSearchParams(params);
+  if (hasViewParams(initial)) return initial;
+  let saved = history.state?.ltxLocalFilters;
+  if (typeof saved !== "string") {
+    try { saved = localStorage.getItem(localFilterKey); }
+    catch { /* Use the catalog default. */ }
+  }
+  if (saved) initial.set("local", saved);
+  return initial;
+}
+
 function navigateFilters(mode) {
   selectPosition();
-  writeFilterViewUrl(getFilterParams(), mode);
+  const params = getFilterParams();
+  writeFilterViewUrl(params, mode);
+  if (!hasViewParams(params) && history.state?.ltxLocalFilters !== defaultLocalFilter) {
+    history.replaceState({ ...history.state, ltxLocalFilters: defaultLocalFilter }, "");
+  }
   filterLocationSearch = location.search;
+  updateClmQualitySwitch();
+}
+
+function updateClmQualitySwitch() {
+  if (!clmSource) return;
+  const url = new URL(location.href);
+  if (clm4kOnly) url.searchParams.set("quality", "all");
+  else url.searchParams.delete("quality");
+  $("clmQualitySwitch").href = `${url.pathname}${url.search}`;
 }
 
 function applyFilterParams(params, { render = true, navigate = false } = {}) {
-  const sort = sortOptions.find(({ id }) => id === params.get("sort")) || sortOptions[0];
+  const sort =
+    sortOptions.find(({ id }) => id === params.get("sort")) ?? sortOptions.find(({ id }) => id === defaultSort);
   const order = params.get("order");
   const status = params.get("status");
   $("search").value = params.get("q") || "";
+  state.query = $("search").value;
   state.actor = params.get("actor") || "";
   state.status = ["confirmed", "pending"].includes(status) ? status : "all";
   state.sort = sort.id;
   state.direction = order === "asc" ? 1 : order === "desc" ? -1 : sort.direction;
-  setSelectValue("filter", params.get("local"));
+  localFilters = decodeLocalFilters(params.get("local") || defaultLocalFilter);
+  renderLocalFilterControls(localFilters);
   setSelectValue("subtitleFilter", params.get("subtitle"));
-  if (navigate) navigateFilters();
+  if (navigate) {
+    saveLocalFilters();
+    navigateFilters();
+  }
   else selectPosition();
   if (!render) return;
-  if ($("filter").value === "ltx-local") loadLocalCatalog();
+  if (checksLocalCatalog()) loadLocalCatalog();
   renderSort();
   renderResults(true);
 }
@@ -1460,13 +2098,93 @@ function updateFilters(mode = "push") {
   renderResults(true);
 }
 
-applyFilterParams(new URLSearchParams(location.search), { render: false });
-installFilterViews({ getParams: getFilterParams, applyParams: (params) => applyFilterParams(params, { navigate: true }) });
+function applySearchInput() {
+  state.query = $("search").value;
+  updateFilters("replace");
+}
+
+if (clmSource) {
+  document.title = "种子库 · FanHao";
+  const home = document.querySelector(".brand .home");
+  home.href = "/fanhao/ltx?source=clm";
+  home.setAttribute("aria-label", "种子库首页");
+  home.querySelector(".mark").textContent = "CLM";
+  $("catalog").querySelector("h2").textContent = "种子目录";
+  $("grid").setAttribute("aria-label", "种子库作品");
+  $("catalogSourceSwitch").href = "/fanhao/ltx";
+  $("catalogSourceSwitch").textContent = "LTX 资源库";
+  $("batchCount").textContent = "—";
+  $("clmQualitySwitch").hidden = false;
+  $("clmQualitySwitch").textContent = clm4kOnly ? "查看全部种子" : "查看 4K 候选";
+  updateClmQualitySwitch();
+  $("syncCatalog").hidden = true;
+  $("openGrowth").hidden = true;
+  const displayOptions = $("displayDialog");
+  displayOptions.querySelector('[data-display="original"]').parentElement.hidden = true;
+  displayOptions.querySelector('[data-display="added"]').parentElement.lastChild.textContent = " 显示种子创建时间";
+  $("resourceLinksList").addEventListener("change", updateClmResourceCopy);
+  $("clm-resource-copy-selected").addEventListener("click", async () => {
+    const magnets = selectedClmLinks();
+    if (!magnets.length) return;
+    const text = magnets.join("\n");
+    const dialog = $("resourceLinksDialog");
+    const launcher = resourceLinksButton;
+    const isCurrent = () => dialog.open && resourceLinksButton === launcher && selectedClmLinks().join("\n") === text;
+    const fallback = $("clm-resource-copy-fallback");
+    const status = $("clm-resource-copy-status");
+    try {
+      await navigator.clipboard.writeText(text);
+      if (isCurrent()) status.textContent = `已复制 ${magnets.length} 条磁力`;
+    } catch {
+      if (!isCurrent()) return;
+      fallback.value = text;
+      fallback.hidden = false;
+      fallback.focus();
+      fallback.select();
+      status.textContent = "已选中链接，可按 Ctrl+C 复制。";
+    }
+  });
+  void import("./clm-source.js?v=20261209-clm-history").then(({ installClmCapture }) => {
+    installClmCapture({ onStored: () => load({ refresh: true }) });
+  }).catch(() => { $("feedback").textContent = "抓取控件加载失败，请刷新页面。"; });
+}
+const renderLocalFilterControls = installLocalFilterControls($("localFilters"), {
+  clmSource, createIcon: icon,
+  onChange(next) {
+    localFilters = next;
+    renderLocalFilterControls(localFilters);
+    saveLocalFilters();
+    if (checksLocalCatalog()) loadLocalCatalog();
+    updateFilters();
+  }
+});
+applyFilterParams(restoreLocalFilters(sourceParams), { render: false });
+if (!hasViewParams(sourceParams)) navigateFilters("replace");
+installFilterViews({
+  getParams: getFilterParams,
+  applyParams: (params) => applyFilterParams(params, { navigate: true }),
+  getLinkParams: () => {
+    const params = getFilterParams();
+    return hasViewParams(params) ? params : getFilterParams({ explicitLocal: true });
+  }
+});
+$("resourceLinksDialog").addEventListener("close", (event) => {
+  if (!event.currentTarget.open) resourceLinksButton = null;
+});
 window.addEventListener("popstate", () => {
   if (filterLocationSearch === location.search) return;
   filterLocationSearch = location.search;
+  const resourceDialog = $("resourceLinksDialog");
+  const resourceCode = resourceDialog.open ? resourceDialog.dataset.code : "";
   if ($("filterViews").open) $("filterViews").close();
+  if ($("batchDialog").open) {
+    stopBatch("筛选条件已变更，已停止剩余链接。");
+    $("batchDialog").close();
+  }
+  if (resourceDialog.open) resourceDialog.close();
   applyFilterParams(new URLSearchParams(location.search));
+  updateClmQualitySwitch();
+  if (resourceCode) focusResourceLinksButton(resourceCode);
 });
 window.addEventListener("pagehide", rememberPosition);
 window.addEventListener("scroll", cancelRestoreAfterScroll, { passive: true });
@@ -1480,13 +2198,9 @@ $("actors").addEventListener("focusin", (event) => {
   if (event.target === actorSentinel.previousElementSibling && actorView.shown < actorView.matching.length) appendActors();
 });
 $("search").addEventListener("input", (event) => {
-  if (!event.isComposing) updateFilters("replace");
+  if (!event.isComposing) applySearchInput();
 });
-$("search").addEventListener("compositionend", () => updateFilters("replace"));
-$("filter").addEventListener("change", () => {
-  if ($("filter").value === "ltx-local") loadLocalCatalog();
-  updateFilters();
-});
+$("search").addEventListener("compositionend", applySearchInput);
 $("subtitleFilter").addEventListener("change", () => updateFilters());
 const growthDialog = $("growthDialog");
 let growthChart;
@@ -1529,42 +2243,115 @@ $("reload").addEventListener("click", reloadLocalState);
 $("syncCatalog").addEventListener("click", () => {
   resetCatalogInputRead();
   closeCatalogPopup();
-  $("catalogImportStatus").textContent = "";
+  catalogSyncState = readCatalogSyncState() ?? catalogSyncState;
+  setCatalogDialogBase();
+  updateCatalogControls();
+  $("catalogImportStatus").textContent = currentCatalogSyncHint();
   $("catalogImport").showModal();
 });
 const LTX_CATALOG_ORIGIN = "https://ltxlib.dpdns.org";
+const CATALOG_POPUP_PROTOCOL = 2;
+const CATALOG_POPUP_UPGRADE_HINT = "同步脚本版本过旧。请通过「安装或更新同步脚本」更新后重试。已保留本地快照。";
+const CATALOG_POPUP_INCOMPLETE_HINT = "官网回传的目录分页尚未完整，已保留本地快照。请使用新版同步脚本拉取完整目录。";
+const CATALOG_POPUP_INVALID_HINT = "官网回传的目录格式无法导入，已保留本地快照。";
 const MAX_CATALOG_IMPORT_BYTES = 32 * 1024 * 1024;
 const CATALOG_POPUP_IDLE_MS = 5 * 60_000;
 let catalogPopup;
 let catalogInputRead;
+let catalogDialogBase;
+let catalogDraft;
+let submittedCatalogDraft;
+
+function setCatalogDraft(text, baseVersion) {
+  $("catalogImportJson").value = text;
+  catalogDraft = text.trim() ? { baseVersion } : null;
+}
+
+function clearSubmittedCatalogDraft(draft) {
+  if (draft && catalogDraft === draft) setCatalogDraft("");
+}
+
+function showCatalogSyncResult(summary) {
+  if (catalogDraft) $("catalogImportStatus").textContent = `${summary}当前 JSON 尚未导入。`;
+  else $("catalogImport").close();
+  $("feedback").textContent = summary;
+}
+
+function setCatalogDialogBase() {
+  catalogDialogBase = state.fullSyncBaseVersion;
+  if (catalogDialogBase && catalogDraft && !catalogDraft.baseVersion) catalogDraft.baseVersion = catalogDialogBase;
+}
+
+function matchesCatalogConflictBase(recovery, baseVersion) {
+  return recovery?.manual && recovery.conflict && isCatalogSnapshotVersion(recovery.baseVersion)
+    && baseVersion === recovery.baseVersion;
+}
+
+function rebaseCatalogDraft(recovery) {
+  setCatalogDialogBase();
+  if (catalogDraft?.needsRecheck || matchesCatalogConflictBase(recovery, catalogDraft?.baseVersion)) {
+    catalogDraft.baseVersion = catalogDialogBase;
+    catalogDraft.needsRecheck = false;
+  }
+  const read = catalogInputRead;
+  if (read && matchesCatalogConflictBase(recovery, read.baseVersion)) {
+    read.baseVersion = catalogDialogBase;
+    if (!read.file) read.requiresConfirmation = true;
+  }
+}
 
 function resetCatalogInputRead() {
   catalogInputRead = null;
   $("catalogImportClipboard").disabled = false;
+  updateCatalogControls();
 }
 
 function isCurrentCatalogInputRead(read) {
   return catalogInputRead === read && $("catalogImport").open && !catalogLoad;
 }
 
-function closeCatalogPopup() {
-  if (!catalogPopup) return;
-  clearInterval(catalogPopup.timer);
-  catalogPopup.window.close();
+function closeCatalogPopup({ restoreFocus = false } = {}) {
+  const attempt = catalogPopup;
+  if (!attempt) return;
+  clearInterval(attempt.timer);
+  attempt.window.close();
   catalogPopup = null;
-  $("openCatalogSync").disabled = $("openRecentSync").disabled = false;
+  updateCatalogControls();
+  if (!restoreFocus || !attempt.focusedLauncher) return;
+  const dialog = $("catalogImport");
+  const focused = document.activeElement;
+  if (!dialog.open || (focused !== document.body && focused !== dialog)) return;
+  const target = attempt.importing && catalogSyncState?.recovery ? $("openRecentSync") : attempt.focusedLauncher;
+  if (!target.disabled) target.focus();
+}
+
+function popupCatalogRejection(json) {
+  if (json.length > MAX_CATALOG_IMPORT_BYTES) return "format";
+  try { return fullLtxCatalogRejection(JSON.parse(json)); }
+  catch { return "format"; }
 }
 
 function openCatalogSync(recent) {
+  if (catalogLoad || catalogPopup) return;
   const status = $("catalogImportStatus");
+  catalogSyncState = readCatalogSyncState() ?? catalogSyncState;
+  if (catalogSyncState?.recovery?.pending) {
+    status.textContent = syncRecoveryHint(catalogSyncState.recovery);
+    updateCatalogControls();
+    return;
+  }
   if (!["http://127.0.0.1:29998", "http://localhost:29998"].includes(location.origin)) {
     status.textContent = "请在服务电脑的 29998 端口打开 FanHao 再同步。";
     return;
   }
-  if (catalogPopup) return;
-  const recentBase = recent ? state.fetchedAt : undefined;
+  const recentBase = recent && state.snapshotVersion !== "missing" ? state.fetchedAt : undefined;
+  const baseVersion = recent ? state.snapshotVersion : state.fullSyncBaseVersion;
   if (recent && (!recentBase || state.latestAddedAt <= 0)) {
-    status.textContent = "请先完成一次完整同步，再拉取新增。";
+    status.textContent = recentBase ? "本地目录没有有效的收录时间，请使用完整同步。" : "请先完成一次完整同步，再拉取新增。";
+    return;
+  }
+  if (!baseVersion) {
+    status.textContent = SYNC_BASE_UNAVAILABLE;
     return;
   }
   const id = crypto.randomUUID();
@@ -1575,31 +2362,61 @@ function openCatalogSync(recent) {
     params.set("fanhaoSince", String(Math.max(0, state.latestAddedAt - RECENT_SYNC_OVERLAP_MS)));
   } else params.set("fanhaoCatalog", id);
   url.hash = params;
+  const launcher = $(recent ? "openRecentSync" : "openCatalogSync");
+  const focusedLauncher = document.activeElement === launcher ? launcher : null;
   const popup = window.open(url, "_blank", "popup,width=980,height=720");
   if (!popup) {
     status.textContent = "浏览器拦截了小窗，请允许弹出窗口后重试。";
     return;
   }
   resetCatalogInputRead();
-  $("openCatalogSync").disabled = $("openRecentSync").disabled = true;
   status.textContent = "已打开官网小窗。若官网要求验证，请在小窗完成。";
-  const attempt = { id, window: popup, recentBase, loaded: -1, lastActivityAt: Date.now() };
+  const attempt = { id, window: popup, recentBase, baseVersion, focusedLauncher, loaded: -1, lastActivityAt: Date.now() };
   catalogPopup = attempt;
+  updateCatalogControls();
   attempt.timer = setInterval(() => {
     if (catalogPopup !== attempt) return;
     const idle = Date.now() - attempt.lastActivityAt;
     if (!popup.closed && idle < CATALOG_POPUP_IDLE_MS) {
-      if (!attempt.connected && idle > 10_000) {
+      if (!attempt.connected && !attempt.outdatedReply && idle > 10_000) {
         status.textContent = "尚未收到同步脚本响应。若官网已显示作品，请检查同步脚本是否已安装并启用。";
       }
       return;
     }
-    status.textContent = popup.closed ? "官网小窗已关闭，可以重新打开。" : "5 分钟未收到官网新进度，已保留本地快照。";
-    closeCatalogPopup();
+    if (attempt.outdatedReply && !attempt.protocolReady) status.textContent = CATALOG_POPUP_UPGRADE_HINT;
+    else if (attempt.rejectionHint && attempt.loaded < 0) status.textContent = attempt.rejectionHint;
+    else status.textContent = popup.closed ? "官网小窗已关闭，可以重新打开。" : "5 分钟未收到官网新进度，已保留本地快照。";
+    closeCatalogPopup({ restoreFocus: true });
   }, 500);
 }
 $("openCatalogSync").addEventListener("click", () => openCatalogSync(false));
-$("openRecentSync").addEventListener("click", () => openCatalogSync(true));
+$("openRecentSync").addEventListener("click", async () => {
+  catalogSyncState = readCatalogSyncState() ?? catalogSyncState;
+  const recovery = catalogSyncState?.recovery;
+  const hadBase = Boolean(state.fullSyncBaseVersion);
+  const requiredRead = Boolean(recentSyncReadHint());
+  if (!recovery && !requiredRead) return openCatalogSync(true);
+  const status = $("catalogImportStatus");
+  status.textContent = "正在重新读取本地目录…";
+  await load();
+  if (!requiredRead || !$("catalogImport").open) return;
+  setCatalogDialogBase();
+  if (recovery) return;
+  const unresolved = recentSyncReadHint();
+  if (unresolved) status.textContent = unresolved;
+  else if (catalogDialogBase === "missing") status.textContent = "本地还没有快照，可以导入目录。";
+  else status.textContent = hadBase ? "已读取最新本地目录。" : "已确认本地快照版本，可继续导入。";
+});
+$("finishCatalogSyncCheck").addEventListener("click", () => {
+  catalogSyncState = readCatalogSyncState() ?? catalogSyncState;
+  if (catalogLoad || catalogPopup || !catalogSyncState?.recovery?.pending) return;
+  if (submittedCatalogDraft?.operationId === catalogSyncState.recovery.operationId) submittedCatalogDraft = null;
+  updateCatalogSyncState(null, catalogSyncState.id);
+  updateCatalogControls();
+  const hint = syncRecoveryHint(catalogSyncState?.recovery) || "已结束本次核对。";
+  $("catalogImportStatus").textContent = $("feedback").textContent = hint;
+  $("openRecentSync").focus();
+});
 $("catalogImport").addEventListener("close", (event) => {
   if (event.currentTarget.open) return;
   resetCatalogInputRead();
@@ -1615,13 +2432,16 @@ window.addEventListener("message", async (event) => {
     || event.data?.id !== attempt.id || attempt.importing) return;
   const status = $("catalogImportStatus");
   if (event.data.type === "fanhao:ltx:ready") {
-    if (attempt.connected) return;
+    const protocolReady = event.data.catalogProtocol === CATALOG_POPUP_PROTOCOL;
+    if (protocolReady ? attempt.protocolReady : attempt.connected || attempt.outdatedReply) return;
+    attempt.protocolReady = protocolReady;
     attempt.connected = true;
     attempt.lastActivityAt = Date.now();
     status.textContent = "已连接官网小窗，正在等待官网验证或返回目录。请保持小窗打开。";
     return;
   }
   if (event.data.type === "fanhao:ltx:progress") {
+    if (attempt.outdatedReply && !attempt.protocolReady) return;
     const { loaded, total } = event.data;
     if (!Number.isSafeInteger(loaded) || loaded <= attempt.loaded || (total !== null
       && (!Number.isSafeInteger(total) || total < loaded))) return;
@@ -1639,35 +2459,56 @@ window.addEventListener("message", async (event) => {
   if (event.data.type === "fanhao:ltx:error") {
     status.textContent = event.data.reading === true ? "读取官网目录时中断，已保留本地快照。可以重新同步。"
       : "未能建立官网会话。请重新打开小窗并按官网提示完成验证。";
-    closeCatalogPopup();
+    closeCatalogPopup({ restoreFocus: true });
     return;
   }
   const expectedType = attempt.recentBase ? "fanhao:ltx:recent" : "fanhao:ltx:catalog";
   if (event.data.type !== expectedType || typeof event.data.json !== "string") return;
+  if (!attempt.recentBase) {
+    if (event.data.catalogProtocol !== CATALOG_POPUP_PROTOCOL) {
+      attempt.outdatedReply = true;
+      if (!attempt.protocolReady) status.textContent = CATALOG_POPUP_UPGRADE_HINT;
+      return;
+    }
+    const rejection = popupCatalogRejection(event.data.json);
+    if (rejection) {
+      // A rejected capture cannot take over from the collector in the same popup.
+      const hint = rejection === "pagination" ? CATALOG_POPUP_INCOMPLETE_HINT : CATALOG_POPUP_INVALID_HINT;
+      attempt.connected = true;
+      attempt.protocolReady = true;
+      if (!attempt.rejectionHint) attempt.lastActivityAt = Date.now();
+      attempt.rejectionHint = hint;
+      if (attempt.loaded < 0) status.textContent = hint;
+      else if (rejection !== "pagination" && !status.textContent.includes(hint)) status.textContent += ` ${hint}`;
+      return;
+    }
+  }
   resetCatalogInputRead();
   attempt.importing = true;
   clearInterval(attempt.timer);
   status.textContent = "已收到目录，正在校验并导入…";
-  await load({ catalogJson: event.data.json, recentBase: attempt.recentBase });
-  if (catalogPopup === attempt) closeCatalogPopup();
+  await load({ catalogJson: event.data.json, recentBase: attempt.recentBase, baseVersion: attempt.baseVersion });
+  if (catalogPopup === attempt) closeCatalogPopup({ restoreFocus: true });
 });
 async function importManualCatalog(text) {
-  if (!text || catalogLoad) return;
+  if (!text || catalogLoad || catalogInputRead?.file || catalogDraft?.needsRecheck) return false;
+  catalogDraft ??= { baseVersion: catalogDialogBase };
+  const draft = catalogDraft;
   resetCatalogInputRead();
   closeCatalogPopup();
-  $("catalogImportSubmit").disabled = true;
   $("catalogImportStatus").textContent = "正在导入…";
-  try { await load({ catalogJson: text }); }
-  finally { $("catalogImportSubmit").disabled = false; }
+  return load({ catalogJson: text, baseVersion: draft.baseVersion, manualDraft: draft });
 }
 
 $("catalogImportClipboard").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const status = $("catalogImportStatus");
-  if (!$("catalogImport").open || catalogLoad) return;
-  const read = {};
+  if (!$("catalogImport").open || catalogLoad || !catalogDialogBase) return;
+  const read = { baseVersion: catalogDialogBase };
   catalogInputRead = read;
+  updateCatalogControls();
   button.disabled = true;
+  status.textContent = "正在读取剪贴板…";
   try {
     let text;
     try { text = (await navigator.clipboard.readText()).trim(); }
@@ -1690,7 +2531,15 @@ $("catalogImportClipboard").addEventListener("click", async (event) => {
       status.textContent = "剪贴板里没有可导入的目录 JSON。请复制完整目录后重试。";
       return;
     }
-    await importManualCatalog(text);
+    setCatalogDraft(text, read.baseVersion);
+    if (read.requiresConfirmation) {
+      $("catalogImportManual").open = true;
+      status.textContent = "已读取剪贴板，核对 JSON 后再点「导入目录」。";
+      return;
+    }
+    const draft = catalogDraft;
+    const imported = await importManualCatalog(text);
+    if (!imported && catalogDraft === draft && $("catalogImport").open) $("catalogImportManual").open = true;
   } finally {
     if (catalogInputRead === read) resetCatalogInputRead();
   }
@@ -1700,18 +2549,20 @@ $("catalogImportFile").addEventListener("change", async (event) => {
   const input = event.target;
   const [file] = input.files;
   input.value = "";
-  if (!file || !$("catalogImport").open || catalogLoad) return;
+  if (!file || !$("catalogImport").open || catalogLoad || !catalogDialogBase) return;
   resetCatalogInputRead();
   if (file.size > MAX_CATALOG_IMPORT_BYTES) {
     $("catalogImportStatus").textContent = "目录文件超过 32 MiB。";
     return;
   }
-  const read = {};
+  const read = { file, baseVersion: catalogDialogBase };
   catalogInputRead = read;
+  updateCatalogControls();
+  $("catalogImportStatus").textContent = `正在读取 ${file.name}…`;
   try {
     const text = await file.text();
     if (!isCurrentCatalogInputRead(read)) return;
-    $("catalogImportJson").value = text;
+    setCatalogDraft(text, read.baseVersion);
     $("catalogImportStatus").textContent = `已选 ${file.name}，点「导入目录」继续。`;
   } catch {
     if (isCurrentCatalogInputRead(read)) $("catalogImportStatus").textContent = "读取 JSON 文件失败。";
@@ -1719,15 +2570,21 @@ $("catalogImportFile").addEventListener("change", async (event) => {
     if (catalogInputRead === read) resetCatalogInputRead();
   }
 });
-$("catalogImportJson").addEventListener("input", resetCatalogInputRead);
+$("catalogImportJson").addEventListener("input", () => {
+  if (catalogInputRead) $("catalogImportStatus").textContent = "";
+  if ($("catalogImportJson").value.trim()) catalogDraft = catalogDraft ? { ...catalogDraft } : { baseVersion: catalogDialogBase };
+  else catalogDraft = null;
+  resetCatalogInputRead();
+});
 $("catalogImportForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   await importManualCatalog($("catalogImportJson").value.trim());
 });
 $("batchLinks").addEventListener("click", openBatchLinks);
 $("batchMode").addEventListener("change", (event) => {
+  batchModePreference = event.currentTarget.value;
   $("batchStatus").textContent = "";
-  if (batchReady && hasBatchResolutionPending(event.currentTarget.value, $("subtitleFilter").value)) {
+  if (batchReady && hasBatchResolutionPending(batchModePreference, $("subtitleFilter").value)) {
     renderResults(false, true, { prioritizeProbes: true });
   } else renderBatch();
 });
@@ -1761,8 +2618,6 @@ const pagination = new IntersectionObserver((entries) => {
   if (entries.some(({ isIntersecting }) => isIntersecting) && state.shown < state.results.length) appendResults();
 }, { rootMargin: "500px" });
 renderSort();
-if ($("filter").value === "ltx-local") {
-  loadLocalCatalog();
-  renderResults();
-}
+if (checksLocalCatalog()) loadLocalCatalog();
+if (includesLocalFilter("ltx-local")) renderResults();
 void load({ initialUrl: $("catalogPreload")?.getAttribute("href") });

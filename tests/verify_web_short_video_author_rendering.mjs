@@ -119,6 +119,7 @@ try {
   // This recovery intentionally improves the fixed old scope-mixing behavior;
   // assert the request and exact replacement independently of that old oracle.
   await recovery();
+  await returnHome();
   const scale = await measureScale();
   const retained = negative ? null : await retention();
   const entry = await diskSmoke();
@@ -284,10 +285,39 @@ async function ownership({ page, session }) {
   await page.locator(".short-video-author-index-card-main").first().press("Enter"); await idle(page);
   results.push(await snapshot(page));
   assert.match(results.at(-1).route, /\/short-videos\/authors\/author-/);
-  await page.locator(".short-video-author-page-back").click(); await idle(page);
+  await page.goBack(); await idle(page);
   results.push(await snapshot(page));
   assert.equal(results.at(-1).cards.length, 192, "Back restores the loaded author window");
   return results;
+}
+async function returnHome() {
+  const { page, context, session } = await open("current", "authors");
+  try {
+    await page.locator(".short-video-author-index-card-main").first().press("Enter");
+    await idle(page);
+    for (const fromDirectLink of [false, true]) {
+      if (fromDirectLink) {
+        await page.goto(`${base}/short-videos/authors/author-0?source=posts&deleted=1&q=test&sort=likes`);
+        await page.waitForFunction(() => window.__authorFixture?.state.routeReady);
+      }
+      const button = page.getByRole("button", { name: "返回主页", exact: true });
+      const requestStart = session.requests.length;
+      const timeOrigin = await page.evaluate(() => performance.timeOrigin);
+      await button.press("Enter");
+      await page.waitForURL(`${base}/short-videos`);
+      await idle(page);
+      assert.equal(await page.evaluate(() => performance.timeOrigin), timeOrigin, "Home reuses the current document");
+      const liked = page.locator('.short-video-source-tab[data-source="liked"]');
+      assert.equal(await liked.getAttribute("aria-pressed"), "true");
+      assert(await liked.evaluate(button => document.activeElement === button), "keyboard return focuses the default source tab");
+      assert.equal(await page.locator(".short-video-author-page-head").count(), 0);
+      const requests = session.requests.slice(requestStart).map(value => new URL(value, base));
+      assert(!requests.some(url => url.pathname === "/api/short-videos/authors"), "Home does not reload the author index");
+      const feed = requests.find(url => url.pathname === "/api/short-videos");
+      assert.equal(feed?.searchParams.get("source"), "liked");
+      assert(!["author", "q", "deleted"].some(key => feed.searchParams.has(key)), "author filters do not follow the user to Home");
+    }
+  } finally { await context.close(); }
 }
 async function recovery() {
   for (const oldCount of [96, 0]) {

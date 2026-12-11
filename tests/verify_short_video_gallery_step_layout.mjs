@@ -113,10 +113,9 @@ try {
   const reelRail = `<aside class="short-video-rail">
     <div class="short-video-author-rail">
       <button aria-label="作者" class="short-video-rail-button is-author is-icon-only"><strong><span class="short-video-author-avatar"></span></strong></button>
-      <button aria-label="关注" class="short-video-follow-button is-rail">+</button>
     </div>
-    ${[["点赞", "like", "2.2万"], ["评论", "comment", "64"], ["收藏", "collect", "4030"], ["清单", "collection", "清单"],
-      ["分享", "share", "3052"], ["原声", "listen", "原声"], ["识别", "ai", "识别"], ["更多", "more", ""]]
+    ${[["点赞", "like", "2.2万"], ["评论", "comment", "64"], ["收藏", "collect", "4030"],
+      ["分享", "share", "3052"], ["原声", "listen", "原声"], ["更多", "more", ""]]
       .map(([label, kind, copy]) => `<button aria-label="${label}" class="short-video-rail-button is-${kind}${copy ? "" : " is-icon-only"}"><strong><span class="short-video-icon"></span></strong>${copy ? `<span>${copy}</span>` : ""}</button>`).join("")}
   </aside>`;
   const workNav = `<div class="short-video-nav-pair">
@@ -1137,7 +1136,6 @@ try {
 
   const seek = videoBar.getByRole("slider", { name: "播放进度" });
   const videoNavigation = page.locator(".short-video-nav-pair button");
-  assert.equal(await page.locator(".short-video-rail button").count(), 10);
   for (const [width, height] of [[1440, 900], [1280, 821], [1280, 820], [1280, 710], [1280, 709], [1280, 620]]) {
     await page.setViewportSize({ width, height });
     assert.deepEqual(await blockedControls(), [], `ordinary video controls must remain reachable at ${width}×${height}`);
@@ -1277,7 +1275,7 @@ try {
   await touchPage.route("**/*", serveFixture);
   try {
     await touchPage.goto("http://127.0.0.1/video-fixture");
-    await installControlVisibility(touchPage, { touchCanvas: true });
+    await installControlVisibility(touchPage, { canvasMode: "video" });
     assert.equal(await touchPage.evaluate(() => matchMedia("(pointer: coarse)").matches && innerWidth === 390), true);
     const touchViewer = touchPage.locator(".short-video-browser");
     const touchIdle = () => touchViewer.evaluate(viewer => viewer.classList.contains("is-controls-idle"));

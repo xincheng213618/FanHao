@@ -1,19 +1,9 @@
 import { captureCachedJsonFence, isCachedJsonFenceCurrent } from "../android-client/www/js/cache.js";
 import assert from "node:assert/strict";
-import { assertAndroidCacheVersion } from "../android-client/scripts/android-cache-version.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createVerificationAdvisories } from "./verification_advisories.mjs";
-import { createShortVideoViews } from "../android-client/www/modules/short-videos/index.js";
-import { createShortVideoListController } from "../android-client/www/modules/short-videos/list/controller.js";
-import {
-  NATIVE_SHORT_VIDEO_FEED_SCHEMA_VERSION,
-  createNativeShortVideoFeedPayload,
-  stringifyNativeShortVideoFeed
-} from "../android-client/www/modules/short-videos/player/native-feed-contract.js";
-import { createShortVideoNativeFeed } from "../android-client/www/modules/short-videos/player/native-feed.js";
-import { canonicalShortVideoViewParams, normalizeAuthorAccountStatus } from "../android-client/www/modules/short-videos/shared.js";
 import { normalizeRoute as normalizeWebShortVideoRoute, routeFromUrl as webShortVideoRouteFromUrl, routeUrl as webShortVideoRouteUrl, shortVideoDeleteApiPath, shortVideoDetailApiPath } from "../public/modules/short-videos/router.js";
 import {
   AUTHOR_INDEX_WINDOW_MAX_AUTHORS,
@@ -35,6 +25,7 @@ import { shortVideoAuthorCardAccessibility } from "../public/modules/short-video
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const advisories = createVerificationAdvisories("short-video-client-structure");
 const readNormalized = (filePath) => fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+const webOnly = process.argv.includes("--web-only");
 const moduleDir = path.join(root, "android-client", "www", "modules", "short-videos");
 const requiredParts = [
   "api.js",
@@ -52,33 +43,26 @@ const requiredParts = [
   "styles/list.css"
 ];
 
-for (const relativePath of requiredParts) {
-  assert(fs.statSync(path.join(moduleDir, relativePath), { throwIfNoEntry: false })?.isFile(), `missing short-video part: ${relativePath}`);
-}
-verifyAndroidShortVideoCacheIdentity();
-const obsoletePlayerParts = ["short-video-views.js", "collections/controller.js", "collections/card-action.js", "collections/request.js", "collections/cursor-boundaries.js", "panels/author-panel.js", "panels/playback-panels.js", "platform/native-player.js", "player/interactions.js", "player/media-cache.js", "player/reel-controller.js", "styles/author-panel.css", "styles/reel.css", "styles/playback-panels.css"];
-for (const relativePath of obsoletePlayerParts) {
-  assert(!fs.statSync(path.join(moduleDir, relativePath), { throwIfNoEntry: false }), `retired Android short-video part must stay removed: ${relativePath}`);
+async function verifyAndroidParts() {
+  for (const relativePath of requiredParts) {
+    assert(fs.statSync(path.join(moduleDir, relativePath), { throwIfNoEntry: false })?.isFile(), `missing short-video part: ${relativePath}`);
+  }
+  await verifyAndroidShortVideoCacheIdentity();
+  const obsoletePlayerParts = ["short-video-views.js", "collections/controller.js", "collections/card-action.js", "collections/request.js", "collections/cursor-boundaries.js", "panels/author-panel.js", "panels/playback-panels.js", "platform/native-player.js", "player/interactions.js", "player/media-cache.js", "player/reel-controller.js", "styles/author-panel.css", "styles/reel.css", "styles/playback-panels.css"];
+  for (const relativePath of obsoletePlayerParts) {
+    assert(!fs.statSync(path.join(moduleDir, relativePath), { throwIfNoEntry: false }), `retired Android short-video part must stay removed: ${relativePath}`);
+  }
+
+  for (const filePath of sourceFiles(moduleDir)) {
+    const lines = readNormalized(filePath).split("\n").length;
+    advisories.check(lines <= 600, `short-video JS file is over 600 lines; review its responsibilities: ${relative(filePath)} (${lines})`);
+  }
+  verifyFeatureReferences();
+  verifySharedImports();
 }
 
-for (const filePath of sourceFiles(moduleDir)) {
-  const lines = readNormalized(filePath).split("\n").length;
-  advisories.check(lines <= 600, `short-video JS file is over 600 lines; review its responsibilities: ${relative(filePath)} (${lines})`);
-}
-verifyFeatureReferences();
-verifySharedImports();
-verifyWebDedicatedEntry();
-verifyWebShortVideoRouter();
-verifyWebAuthorRouteLifecycle();
-await verifyWebShortVideoLoadContract();
-await verifyWebAuthorCollectorPollLifecycle();
-verifyNativeFeedContract();
-await verifyNativeFeedActionResults();
-verifyAndroidAuthorAccountRoutes();
-await verifyAndroidAuthorAccountRequests();
-await verifyAndroidSearchHintRequests();
-
-function verifyAndroidShortVideoCacheIdentity() {
+async function verifyAndroidShortVideoCacheIdentity() {
+  const { assertAndroidCacheVersion } = await import("../android-client/scripts/android-cache-version.mjs");
   const wwwDir = path.join(root, "android-client", "www");
   const { version: clientVersion } = assertAndroidCacheVersion(wwwDir);
 
@@ -115,7 +99,8 @@ function verifyAndroidShortVideoCacheIdentity() {
   assert(nativeFeedSource.includes(`./native-feed-contract.js?v=${clientVersion}`), "Android Native return path must cache-bust its payload contract with CLIENT_VERSION");
 }
 
-function verifyAndroidAuthorAccountRoutes() {
+async function verifyAndroidAuthorAccountRoutes() {
+  const { canonicalShortVideoViewParams, normalizeAuthorAccountStatus } = await import("../android-client/www/modules/short-videos/shared.js");
   assert.equal(normalizeAuthorAccountStatus("BANNED"), "banned", "Android must accept the canonical banned account state case-insensitively");
   assert.equal(normalizeAuthorAccountStatus("unknown"), "all", "Android must collapse unknown account states to all");
   const canonical = canonicalShortVideoViewParams("shortVideos", {
@@ -139,7 +124,7 @@ function verifyAndroidAuthorAccountRoutes() {
   );
 }
 
-async function verifyAndroidSearchHintRequests() {
+async function verifyAndroidSearchHintRequests(createShortVideoListController) {
   const requests = [];
   const waiting = [];
   const state = { data: null, query: "", author: "all", source: "all", sort: "published", searchPage: true, searchTab: "all", searchAuthors: [], authorSort: "followed", authorFilter: "all", authorAccountStatus: "all" };
@@ -169,7 +154,7 @@ async function verifyAndroidSearchHintRequests() {
   assert.equal(state.data.videos[0].id, "second", "applying hints must preserve the current video results");
 }
 
-async function verifyAndroidAuthorAccountRequests() {
+async function verifyAndroidAuthorAccountRequests(createShortVideoListController) {
   const requests = [];
   const listState = {
     data: null,
@@ -384,7 +369,9 @@ async function verifyWebAuthorCollectorPollLifecycle() {
   assert(!completedPolling.isCurrent("author-c"), "the completion guard must reject refresh after leaving the author page");
 }
 
-function verifyNativeFeedContract() {
+async function verifyNativeFeedContract() {
+  const { NATIVE_SHORT_VIDEO_FEED_SCHEMA_VERSION, createNativeShortVideoFeedPayload, stringifyNativeShortVideoFeed } =
+    await import("../android-client/www/modules/short-videos/player/native-feed-contract.js");
   const source = {
     id: "video-1",
     mobileStreamUrl: "/media/mobile.mp4",
@@ -623,278 +610,279 @@ function verifyWebShortVideoRouter() {
   assert.equal(shortVideoDeleteApiPath("collections"), "/api/short-videos/videos/collections", "reserved deletion IDs must remain unambiguous");
 }
 
-const styles = readNormalized(path.join(moduleDir, "styles.css"));
-for (const style of ["list"]) {
-  assert(styles.includes(`./styles/${style}.css`), `missing short-video CSS import: ${style}`);
-}
+async function verifyAndroidStructure() {
+  const styles = readNormalized(path.join(moduleDir, "styles.css"));
+  for (const style of ["list"]) {
+    assert(styles.includes(`./styles/${style}.css`), `missing short-video CSS import: ${style}`);
+  }
 
-const androidEntrySource = readNormalized(path.join(moduleDir, "android-module.js"));
-const androidIndexSource = readNormalized(path.join(moduleDir, "index.js"));
-const androidAppSource = readNormalized(path.join(root, "android-client", "www", "app.js"));
-const androidRouteContractSource = readNormalized(path.join(root, "android-client", "www", "js", "short-video-route-contract.js"));
-const androidApiSource = readNormalized(path.join(moduleDir, "api.js"));
-const androidTransportSource = readNormalized(path.join(root, "android-client", "www", "js", "api.js"));
-const androidCacheSource = readNormalized(path.join(root, "android-client", "www", "js", "cache.js"));
-const androidListSource = readNormalized(path.join(moduleDir, "list", "view.js"));
-const androidCardActionMetricSource = readNormalized(path.join(moduleDir, "list", "card-action-metric.js"));
-const androidListControllerSource = readNormalized(path.join(moduleDir, "list", "controller.js"));
-const androidAccountStatusViewSource = readNormalized(path.join(moduleDir, "list", "account-status-view.js"));
-const androidListStylesSource = readNormalized(path.join(moduleDir, "styles", "list.css"));
-const androidShortVideoStylesSource = readNormalized(path.join(moduleDir, "styles.css"));
-const androidRootStylesSource = readNormalized(path.join(root, "android-client", "www", "styles.css"));
-const androidSettingsNavStylesSource = readNormalized(path.join(root, "android-client", "www", "css", "settings-nav.css"));
-const androidModuleNavigationSource = readNormalized(path.join(root, "android-client", "www", "js", "module-navigation.js"));
-const androidIndexHtmlSource = readNormalized(path.join(root, "android-client", "www", "index.html"));
-const androidConfigSource = readNormalized(path.join(root, "android-client", "www", "js", "config.js"));
-const androidClientVersion = /export const CLIENT_VERSION = "([^"]+)";/u.exec(androidConfigSource)?.[1] || "";
-const androidNativeFeedSource = readNormalized(path.join(moduleDir, "player", "native-feed.js"));
-const androidNativeFeedContractSource = readNormalized(path.join(moduleDir, "player", "native-feed-contract.js"));
-const androidPlayerPluginSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "FanHaoPlayerPlugin.java"));
-const androidNativePlayerSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActivity.java"));
-const androidNativePlaybackFallbackSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoPlaybackFallback.java"));
-const androidNativeFeedPlaybackSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedPlayback.java"));
-const webPlaybackRenditionPolicySource = readNormalized(path.join(root, "public", "modules", "short-videos", "playback-rendition-policy.js"));
-const androidNativePageViewSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoPageView.java"));
-const androidNativeCommentsSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoCommentsController.java"));
-const androidNativeDeleteControllerSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteController.java"));
-const androidNativeDeleteTransportSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteTransport.java"));
-const androidNativeDeleteJobStateSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteJobState.java"));
-const androidNativeDeleteStatusViewSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteStatusView.java"));
-const androidNativeFeedSearchSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedSearchController.java"));
-const androidNativeFeedContractJavaSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "ShortVideoFeedContract.java"));
-const androidNativeFeedModelsSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "ShortVideoFeedModels.java"));
-const androidNativeFeedPagingSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedPaging.java"));
-const androidNativeFeedAutoAdvanceSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedAutoAdvance.java"));
-const androidNativeFeedReaderSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedReader.java"));
-const androidNativeFeedTransportSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedTransport.java"));
-const androidNativeHttpResponseSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoHttpResponse.java"));
-const androidNativeActionStateSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionState.java"));
-const androidNativeActionPreferencesSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionPreferences.java"));
-const androidNativeActionSnapshotsSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionSnapshots.java"));
-const androidNativeActionResultSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionResult.java"));
-const androidNativeActionResultDecoderSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionResultDecoder.java"));
-const androidNativeImageLoaderSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoImageLoader.java"));
-const androidNativePlayerLayoutSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "res", "layout", "native_short_player_view.xml"));
-assert(androidEntrySource.includes('view: "shortVideoSearch"'), "Android short-video search must use a dedicated route");
-assert(!androidEntrySource.includes('view: "shortVideoCollections"') && !androidEntrySource.includes('view: "shortVideoCollection"'), "Android short videos must not register collection index or detail routes");
-assert(!androidIndexSource.includes("collections/controller.js") && !androidIndexSource.includes("createShortVideoCollections") && !androidIndexSource.includes("renderCollections") && !androidIndexSource.includes("renderCollection"), "Android short-video composition must not load or expose collection management");
-assert(!androidListSource.includes("appendCollectionCardAction") && !androidListSource.includes("showCollectionPicker") && !androidListSource.includes("allowCollections") && !androidListSource.includes("加入清单"), "Android short-video cards must not expose an add-to-collection action");
-assert(!androidAppSource.includes('"shortVideoCollections"') && !androidAppSource.includes('"shortVideoCollection"') && !androidRouteContractSource.includes('view === "shortVideoCollections"') && !androidRouteContractSource.includes('view === "shortVideoCollection"'), "Android history and canonical route handling must reject retired collection views");
-assert(!androidEntrySource.includes('textContent = "清单"') && !androidEntrySource.includes("short-video-chrome-collections"), "Android short-video chrome must stay free of collection shortcuts");
-assert(androidClientVersion && androidIndexHtmlSource.includes(`./styles.css?v=${androidClientVersion}`) && androidRootStylesSource.includes(`./modules/short-videos/styles.css?v=${androidClientVersion}`) && androidShortVideoStylesSource.includes(`./styles/list.css?v=${androidClientVersion}`), "Android short-video styles must propagate through the current integrated stylesheet cache-version chain");
-assert(androidAppSource.includes('button.classList.contains("active") && isRootNavigationView()') && ['Gallery', 'Home', 'Reading'].every(group => androidAppSource.includes(`navigateTo${group}Mode(currentMode);`)), "active root tabs must retain their category; the gallery behavior suite verifies filter preservation and scroll-to-top");
-assert(androidAppSource.includes("openHomeModePicker()") && androidAppSource.includes("openGalleryModePicker()") && androidAppSource.includes("openReadingModePicker()") && androidAppSource.includes("bottomNavLongPressTimer"), "bottom navigation must retain the long-press mode pickers");
-assert(androidAppSource.includes('label.textContent = mode === "western" ? "欧美" : "番号"') && androidAppSource.includes("galleryModeLabel(mode)") && androidAppSource.includes("label.textContent = modeLabel") && androidAppSource.includes('label.textContent = mode === "music" ? "音乐" : "小说"') && !androidRootStylesSource.includes('button[data-gallery-switcher] .bottom-nav-icon::after'), "switchable bottom tabs must show their current mode as the label without floating badge markers");
-for (const [mode, label] of [["photo", "套图"], ["manga", "韩漫"], ["movie", "电影"], ["tv", "电视剧"]]) {
-  assert(androidAppSource.includes(`mode: "${mode}", label: "${label}"`), `Android gallery options must retain ${mode}/${label}`);
-}
-assert(androidAppSource.includes('button.setAttribute("aria-current", "page")') && androidAppSource.includes('button.removeAttribute("aria-current")') && androidAppSource.includes(`./js/module-navigation.js?v=${androidClientVersion}`), "bottom navigation must expose exactly the active destination with standard current-page semantics and load the refreshed icon contract");
-assert(androidModuleNavigationSource.includes('<svg class="bottom-nav-icon-outline" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="4"/>') && androidSettingsNavStylesSource.includes('.bottom-nav .bottom-nav-primary.active .bottom-nav-icon'), "the short-video destination must be a neutral outline while inactive and reserve its branded capsule for the selected state");
-assert(androidRootStylesSource.includes(`./css/settings-nav.css?v=${androidClientVersion}`) && androidSettingsNavStylesSource.includes("-webkit-user-select: none") && androidSettingsNavStylesSource.includes("user-select: none") && androidAppSource.includes('addEventListener("selectstart", (event) => event.preventDefault())'), "bottom navigation labels must behave like non-selectable TextBlock content");
-assert(androidTransportSource.includes("error.status = response.status") && androidTransportSource.includes("payload.retryable === true"), "Android transport errors must retain sanitized collection retry metadata");
-assert(androidApiSource.includes("fetchJson") && androidTransportSource.includes('"X-FanHao-Client": "android"') && androidTransportSource.includes("JSON.stringify(requestOptions.body)"), "Android short-video requests must keep the authenticated WebView transport");
-assert(androidEntrySource.includes("short-video-chrome-row"), "Android short-video chrome must keep search and groups in one compact row");
-assert(!androidEntrySource.includes("short-video-chrome-sort"), "Android short-video chrome must not reserve a separate sorting tag");
-assert(androidEntrySource.includes("if (value === activeGroup)") && androidEntrySource.includes("openSortDialog(host, params, button)"), "tapping the active Android short-video group must open sorting with its focus return target");
-advisories.check(androidEntrySource.includes("row.append(tabs, search)"), "Android short-video chrome no longer uses the former tabs-then-search row order; review the new layout");
-assert(androidEntrySource.includes("short-video-sort-overlay"), "Android short-video sorting must open a compact dialog");
-assert(androidEntrySource.includes('["recommended", "推荐"]') && androidEntrySource.includes('["history", "历史"]') && androidEntrySource.includes('["following", "关注"]') && androidEntrySource.includes("FOLLOWING_AUTHOR_SORT_OPTIONS"), "Android short-video chrome must expose recommended, history, following, and author choices");
-assert(androidListSource.includes("short-video-search-page-form"), "Android short-video search route must render its own search form");
-assert(!androidListSource.includes("renderSearchFilters"), "Android short-video search must not retain the shared shell filter renderer");
-assert(androidListSource.includes("short-video-search-result-meta") && androidListSource.includes("条相关内容"), "Android Douyin-style search must expose result context without adding counts to the normal feed chrome");
-assert(androidListSource.includes('`${formatCompact(author.count || 0)} 条作品`'), "Android search-related users must expose their local work counts");
-assert(!androidListSource.includes("shell.append(renderLibraryTabs()"), "Android short-video group tabs must live in module chrome, not a second row");
-assert(!androidEntrySource.includes('view: "shortVideoBrowser"'), "Android short videos must not expose the legacy WebView playback route");
-const androidListNativeOpen = /await openNativeShortVideoFeed\(video,\s*\{([^}]+)\}\)/.exec(androidListControllerSource)?.[1] || "";
-assert(androidListNativeOpen.includes("owner,") && androidListNativeOpen.includes("baseUrl: owner.baseUrl")
-  && androidListNativeOpen.includes("isCurrent: owner.isCurrent") && androidListNativeOpen.includes("allowContinuation:")
-  && androidListControllerSource.includes("const owner = beginNativeOpen()"), "Android short-video cards must open the native feed with their captured server and current opening owner and explicitly control continuation");
-assert(!androidListControllerSource.includes('showView("shortVideoBrowser"'), "Android list playback must not fall back to the legacy WebView player");
-assert(androidListSource.includes("openShortVideoAuthor(author)"), "Android author cards must delegate to the native author entry");
-assert(androidListControllerSource.includes("openAuthorPanel: true"), "Android author index must request the native author homepage");
-assert(androidListControllerSource.includes('params.set("scope", "following")') && androidListControllerSource.includes('params.set("sort", listState.authorSort)') && androidListControllerSource.includes('params.set("filter", listState.authorFilter)'), "Android My Following must use server-backed author sorting and filtering before pagination");
-assert(androidListSource.includes("renderFollowingAuthorTools") && androidListSource.includes("short-video-mobile-author-card-meta"), "Android My Following must show its totals, controls, and per-author liked counts");
-assert(androidListControllerSource.includes('params.set("filter", listState.authorAccountStatus)') && androidListControllerSource.includes("authorAccountStatus: listState.authorAccountStatus"), "Android author pagination, search, and refresh must preserve the independent server-backed account filter");
-assert(androidEntrySource.includes('source === "authors" ? { account: state.authorAccountStatus || "all" }') && androidEntrySource.includes('value === "authors" ? { account: shortVideoViews.getSearchState?.().authorAccountStatus || "all" }'), "Android author navigation and dedicated search must carry the account state into canonical history");
-assert(androidListSource.includes("renderAuthorAccountStatusTools") && androidAccountStatusViewSource.includes('aria-label", "作者账号状态筛选"') && androidAccountStatusViewSource.includes("data.bannedTotal"), "Android author indexes must expose filtered and total account counts with a dedicated banned-only control");
-assert(androidAccountStatusViewSource.includes("short-video-mobile-author-banned") && androidAccountStatusViewSource.includes("封禁原因：") && androidAccountStatusViewSource.includes('button.setAttribute("aria-describedby"') && androidListStylesSource.includes(".short-video-mobile-author-banned-reason"), "Android banned author cards must show an accessible status badge and reason");
-assert(androidListSource.includes("没有已封禁的作者") && androidListSource.includes("的已封禁作者"), "Android banned-author filters must keep distinct empty states for browsing and search");
-assert(!androidListSource.includes("short-video-mobile-author-cleanup") && !androidListSource.includes("抖音清理"), "Android My Following cards must leave unfollowing to the author detail action");
-assert(androidListControllerSource.includes("该作者还没有本地作品，正在打开抖音主页") && androidListControllerSource.includes("authorOriginalUrl(author)"), "Android followed authors without local works must still open their Douyin profile");
-assert(androidNativeFeedSource.includes("openAuthorPanel: Boolean(options.openAuthorPanel)"), "Android native feed bridge must forward the author homepage request");
-assert(androidNativeFeedSource.includes("nextOffset: canContinue ? listOffset ?? (lastEntry ? lastEntry.apiIndex + 1 : videos.length) : 0")
+  const androidEntrySource = readNormalized(path.join(moduleDir, "android-module.js"));
+  const androidIndexSource = readNormalized(path.join(moduleDir, "index.js"));
+  const androidAppSource = readNormalized(path.join(root, "android-client", "www", "app.js"));
+  const androidRouteContractSource = readNormalized(path.join(root, "android-client", "www", "js", "short-video-route-contract.js"));
+  const androidApiSource = readNormalized(path.join(moduleDir, "api.js"));
+  const androidTransportSource = readNormalized(path.join(root, "android-client", "www", "js", "api.js"));
+  const androidCacheSource = readNormalized(path.join(root, "android-client", "www", "js", "cache.js"));
+  const androidListSource = readNormalized(path.join(moduleDir, "list", "view.js"));
+  const androidCardActionMetricSource = readNormalized(path.join(moduleDir, "list", "card-action-metric.js"));
+  const androidListControllerSource = readNormalized(path.join(moduleDir, "list", "controller.js"));
+  const androidAccountStatusViewSource = readNormalized(path.join(moduleDir, "list", "account-status-view.js"));
+  const androidListStylesSource = readNormalized(path.join(moduleDir, "styles", "list.css"));
+  const androidShortVideoStylesSource = readNormalized(path.join(moduleDir, "styles.css"));
+  const androidRootStylesSource = readNormalized(path.join(root, "android-client", "www", "styles.css"));
+  const androidSettingsNavStylesSource = readNormalized(path.join(root, "android-client", "www", "css", "settings-nav.css"));
+  const androidModuleNavigationSource = readNormalized(path.join(root, "android-client", "www", "js", "module-navigation.js"));
+  const androidIndexHtmlSource = readNormalized(path.join(root, "android-client", "www", "index.html"));
+  const androidConfigSource = readNormalized(path.join(root, "android-client", "www", "js", "config.js"));
+  const androidClientVersion = /export const CLIENT_VERSION = "([^"]+)";/u.exec(androidConfigSource)?.[1] || "";
+  const androidNativeFeedSource = readNormalized(path.join(moduleDir, "player", "native-feed.js"));
+  const androidNativeFeedContractSource = readNormalized(path.join(moduleDir, "player", "native-feed-contract.js"));
+  const androidPlayerPluginSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "FanHaoPlayerPlugin.java"));
+  const androidNativePlayerSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActivity.java"));
+  const androidNativePlaybackFallbackSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoPlaybackFallback.java"));
+  const androidNativeFeedPlaybackSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedPlayback.java"));
+  const androidNativePageViewSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoPageView.java"));
+  const androidNativeCommentsSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoCommentsController.java"));
+  const androidNativeDeleteControllerSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteController.java"));
+  const androidNativeDeleteTransportSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteTransport.java"));
+  const androidNativeDeleteJobStateSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteJobState.java"));
+  const androidNativeDeleteStatusViewSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteStatusView.java"));
+  const androidNativeFeedSearchSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedSearchController.java"));
+  const androidNativeFeedContractJavaSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "ShortVideoFeedContract.java"));
+  const androidNativeFeedModelsSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "ShortVideoFeedModels.java"));
+  const androidNativeFeedPagingSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedPaging.java"));
+  const androidNativeFeedAutoAdvanceSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedAutoAdvance.java"));
+  const androidNativeFeedReaderSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedReader.java"));
+  const androidNativeFeedTransportSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoFeedTransport.java"));
+  const androidNativeHttpResponseSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoHttpResponse.java"));
+  const androidNativeActionStateSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionState.java"));
+  const androidNativeActionPreferencesSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionPreferences.java"));
+  const androidNativeActionSnapshotsSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionSnapshots.java"));
+  const androidNativeActionResultSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionResult.java"));
+  const androidNativeActionResultDecoderSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActionResultDecoder.java"));
+  const androidNativeImageLoaderSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoImageLoader.java"));
+  const androidNativePlayerLayoutSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "res", "layout", "native_short_player_view.xml"));
+  assert(androidEntrySource.includes('view: "shortVideoSearch"'), "Android short-video search must use a dedicated route");
+  assert(!androidEntrySource.includes('view: "shortVideoCollections"') && !androidEntrySource.includes('view: "shortVideoCollection"'), "Android short videos must not register collection index or detail routes");
+  assert(!androidIndexSource.includes("collections/controller.js") && !androidIndexSource.includes("createShortVideoCollections") && !androidIndexSource.includes("renderCollections") && !androidIndexSource.includes("renderCollection"), "Android short-video composition must not load or expose collection management");
+  assert(!androidListSource.includes("appendCollectionCardAction") && !androidListSource.includes("showCollectionPicker") && !androidListSource.includes("allowCollections") && !androidListSource.includes("加入清单"), "Android short-video cards must not expose an add-to-collection action");
+  assert(!androidAppSource.includes('"shortVideoCollections"') && !androidAppSource.includes('"shortVideoCollection"') && !androidRouteContractSource.includes('view === "shortVideoCollections"') && !androidRouteContractSource.includes('view === "shortVideoCollection"'), "Android history and canonical route handling must reject retired collection views");
+  assert(!androidEntrySource.includes('textContent = "清单"') && !androidEntrySource.includes("short-video-chrome-collections"), "Android short-video chrome must stay free of collection shortcuts");
+  assert(androidClientVersion && androidIndexHtmlSource.includes(`./styles.css?v=${androidClientVersion}`) && androidRootStylesSource.includes(`./modules/short-videos/styles.css?v=${androidClientVersion}`) && androidShortVideoStylesSource.includes(`./styles/list.css?v=${androidClientVersion}`), "Android short-video styles must propagate through the current integrated stylesheet cache-version chain");
+  assert(androidAppSource.includes('button.classList.contains("active") && isRootNavigationView()') && ['Gallery', 'Home', 'Reading'].every(group => androidAppSource.includes(`navigateTo${group}Mode(currentMode);`)), "active root tabs must retain their category; the gallery behavior suite verifies filter preservation and scroll-to-top");
+  assert(androidAppSource.includes("openHomeModePicker()") && androidAppSource.includes("openGalleryModePicker()") && androidAppSource.includes("openReadingModePicker()") && androidAppSource.includes("bottomNavLongPressTimer"), "bottom navigation must retain the long-press mode pickers");
+  assert(androidAppSource.includes('label.textContent = mode === "western" ? "欧美" : "番号"') && androidAppSource.includes("galleryModeLabel(mode)") && androidAppSource.includes("label.textContent = modeLabel") && androidAppSource.includes('label.textContent = mode === "music" ? "音乐" : "小说"') && !androidRootStylesSource.includes('button[data-gallery-switcher] .bottom-nav-icon::after'), "switchable bottom tabs must show their current mode as the label without floating badge markers");
+  for (const [mode, label] of [["photo", "套图"], ["manga", "韩漫"], ["movie", "电影"], ["tv", "电视剧"]]) {
+    assert(androidAppSource.includes(`mode: "${mode}", label: "${label}"`), `Android gallery options must retain ${mode}/${label}`);
+  }
+  assert(androidAppSource.includes('button.setAttribute("aria-current", "page")') && androidAppSource.includes('button.removeAttribute("aria-current")') && androidAppSource.includes(`./js/module-navigation.js?v=${androidClientVersion}`), "bottom navigation must expose exactly the active destination with standard current-page semantics and load the refreshed icon contract");
+  assert(androidModuleNavigationSource.includes('<svg class="bottom-nav-icon-outline" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="4"/>') && androidSettingsNavStylesSource.includes('.bottom-nav .bottom-nav-primary.active .bottom-nav-icon'), "the short-video destination must be a neutral outline while inactive and reserve its branded capsule for the selected state");
+  assert(androidRootStylesSource.includes(`./css/settings-nav.css?v=${androidClientVersion}`) && androidSettingsNavStylesSource.includes("-webkit-user-select: none") && androidSettingsNavStylesSource.includes("user-select: none") && androidAppSource.includes('addEventListener("selectstart", (event) => event.preventDefault())'), "bottom navigation labels must behave like non-selectable TextBlock content");
+  assert(androidTransportSource.includes("error.status = response.status") && androidTransportSource.includes("payload.retryable === true"), "Android transport errors must retain sanitized collection retry metadata");
+  assert(androidApiSource.includes("fetchJson") && androidTransportSource.includes('"X-FanHao-Client": "android"') && androidTransportSource.includes("JSON.stringify(requestOptions.body)"), "Android short-video requests must keep the authenticated WebView transport");
+  assert(androidEntrySource.includes("short-video-chrome-row"), "Android short-video chrome must keep search and groups in one compact row");
+  assert(!androidEntrySource.includes("short-video-chrome-sort"), "Android short-video chrome must not reserve a separate sorting tag");
+  assert(androidEntrySource.includes("if (value === activeGroup)") && androidEntrySource.includes("openSortDialog(host, params, button)"), "tapping the active Android short-video group must open sorting with its focus return target");
+  advisories.check(androidEntrySource.includes("row.append(tabs, search)"), "Android short-video chrome no longer uses the former tabs-then-search row order; review the new layout");
+  assert(androidEntrySource.includes("short-video-sort-overlay"), "Android short-video sorting must open a compact dialog");
+  assert(androidEntrySource.includes('["recommended", "推荐"]') && androidEntrySource.includes('["history", "历史"]') && androidEntrySource.includes('["following", "关注"]') && androidEntrySource.includes("FOLLOWING_AUTHOR_SORT_OPTIONS"), "Android short-video chrome must expose recommended, history, following, and author choices");
+  assert(androidListSource.includes("short-video-search-page-form"), "Android short-video search route must render its own search form");
+  assert(!androidListSource.includes("renderSearchFilters"), "Android short-video search must not retain the shared shell filter renderer");
+  assert(androidListSource.includes("short-video-search-result-meta") && androidListSource.includes("条相关内容"), "Android Douyin-style search must expose result context without adding counts to the normal feed chrome");
+  assert(androidListSource.includes('`${formatCompact(author.count || 0)} 条作品`'), "Android search-related users must expose their local work counts");
+  assert(!androidListSource.includes("shell.append(renderLibraryTabs()"), "Android short-video group tabs must live in module chrome, not a second row");
+  assert(!androidEntrySource.includes('view: "shortVideoBrowser"'), "Android short videos must not expose the legacy WebView playback route");
+  const androidListNativeOpen = /await openNativeShortVideoFeed\(video,\s*\{([^}]+)\}\)/.exec(androidListControllerSource)?.[1] || "";
+  assert(androidListNativeOpen.includes("owner,") && androidListNativeOpen.includes("baseUrl: owner.baseUrl")
+    && androidListNativeOpen.includes("isCurrent: owner.isCurrent") && androidListNativeOpen.includes("allowContinuation:")
+    && androidListControllerSource.includes("const owner = beginNativeOpen()"), "Android short-video cards must open the native feed with their captured server and current opening owner and explicitly control continuation");
+  assert(!androidListControllerSource.includes('showView("shortVideoBrowser"'), "Android list playback must not fall back to the legacy WebView player");
+  assert(androidListSource.includes("openShortVideoAuthor(author)"), "Android author cards must delegate to the native author entry");
+  assert(androidListControllerSource.includes("openAuthorPanel: true"), "Android author index must request the native author homepage");
+  assert(androidListControllerSource.includes('params.set("scope", "following")') && androidListControllerSource.includes('params.set("sort", listState.authorSort)') && androidListControllerSource.includes('params.set("filter", listState.authorFilter)'), "Android My Following must use server-backed author sorting and filtering before pagination");
+  assert(androidListSource.includes("renderFollowingAuthorTools") && androidListSource.includes("short-video-mobile-author-card-meta"), "Android My Following must show its totals, controls, and per-author liked counts");
+  assert(androidListControllerSource.includes('params.set("filter", listState.authorAccountStatus)') && androidListControllerSource.includes("authorAccountStatus: listState.authorAccountStatus"), "Android author pagination, search, and refresh must preserve the independent server-backed account filter");
+  assert(androidEntrySource.includes('source === "authors" ? { account: state.authorAccountStatus || "all" }') && androidEntrySource.includes('value === "authors" ? { account: shortVideoViews.getSearchState?.().authorAccountStatus || "all" }'), "Android author navigation and dedicated search must carry the account state into canonical history");
+  assert(androidListSource.includes("renderAuthorAccountStatusTools") && androidAccountStatusViewSource.includes('aria-label", "作者账号状态筛选"') && androidAccountStatusViewSource.includes("data.bannedTotal"), "Android author indexes must expose filtered and total account counts with a dedicated banned-only control");
+  assert(androidAccountStatusViewSource.includes("short-video-mobile-author-banned") && androidAccountStatusViewSource.includes("封禁原因：") && androidAccountStatusViewSource.includes('button.setAttribute("aria-describedby"') && androidListStylesSource.includes(".short-video-mobile-author-banned-reason"), "Android banned author cards must show an accessible status badge and reason");
+  assert(androidListSource.includes("没有已封禁的作者") && androidListSource.includes("的已封禁作者"), "Android banned-author filters must keep distinct empty states for browsing and search");
+  assert(!androidListSource.includes("short-video-mobile-author-cleanup") && !androidListSource.includes("抖音清理"), "Android My Following cards must leave unfollowing to the author detail action");
+  assert(androidListControllerSource.includes("该作者还没有本地作品，正在打开抖音主页") && androidListControllerSource.includes("authorOriginalUrl(author)"), "Android followed authors without local works must still open their Douyin profile");
+  assert(androidNativeFeedSource.includes("openAuthorPanel: Boolean(options.openAuthorPanel)"), "Android native feed bridge must forward the author homepage request");
+  assert(androidNativeFeedSource.includes("nextOffset: canContinue ? listOffset ?? (lastEntry ? lastEntry.apiIndex + 1 : videos.length) : 0")
     && androidNativeFeedSource.includes("const FEED_ITEMS_FROM_SELECTION = 31"), "Android native list playback must bound its initial window, support an offset, and disable continuation when unavailable");
-assert(androidNativePlayerSource.includes('appendQueryParameter("cursor", normalizedCursor)') && androidNativeFeedReaderSource.includes('data.optString("nextCursor", "")') && androidNativePlayerSource.includes("nextFeedCursor = page.nextCursor"), "Android native playback must keep the cursor from its own page response for subsequent requests");
-assert(androidNativePlayerSource.includes("feedPaging.complete(request, result)") && androidNativePlayerSource.includes("Completion.STALE") && androidNativeFeedPagingSource.includes("request.generation == generation") && androidNativeFeedPagingSource.includes("request.feedUrl.equals(feedUrl)") && androidNativeFeedPagingSource.includes("request.cursor.equals(cursor)"), "Android native continuation callbacks must be bound to feed generation, URL, cursor, and request identity");
-assert(androidNativeFeedTransportSource.includes("responseCode < 200 || responseCode >= 300") && androidNativeFeedTransportSource.includes("Failure.TIMEOUT") && androidNativeFeedTransportSource.includes("Failure.OFFLINE") && androidNativeFeedTransportSource.includes("Failure.PARSE") && androidNativeFeedReaderSource.includes("transport.read(feedUrl") && androidNativePlayerSource.includes("result.publicMessage()"), "Android native feed reads must distinguish retryable HTTP, timeout, offline, and parse failures with sanitized visible errors");
-assert(androidNativeHttpResponseSource.includes("return new String(readBytes(input, maxBytes), StandardCharsets.UTF_8)") && !androidNativePlayerSource.includes("new String(buffer") && !androidNativeCommentsSource.includes("new String(buffer") && androidNativeFeedTransportSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, true)"), "Android native JSON responses must decode UTF-8 only after bounded byte collection");
-assert(androidNativePlayerSource.match(/NativeShortVideoHttpResponse\.readUtf8\(connection, status >= 200 && status < 300\)/g)?.length === 1 && androidNativeDeleteTransportSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, status >= 200 && status < 300)") && !androidNativePlayerSource.includes("readConnectionBody") && !androidNativeDeleteTransportSource.includes("readConnectionBody") && androidNativeCommentsSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, status >= 200 && status < 300)") && !androidNativeCommentsSource.includes("readConnectionBody"), "Android native mutation and comment JSON must share bounded success and error response decoding across their controller transports");
-assert(androidNativeHttpResponseSource.includes("int declaredLength = readDeclaredLength(connection, maxBytes)")
-  && androidNativeHttpResponseSource.includes("if (length > maxBytes) throw new BodyTooLargeException(maxBytes)")
-  && androidNativeHttpResponseSource.includes("if (total == maxBytes) throw new BodyTooLargeException(maxBytes)")
-  && androidNativeHttpResponseSource.includes("Math.min(maxBytes - total, Math.max(total, INITIAL_BODY_CAPACITY))")
-  && androidNativeImageLoaderSource.includes("status < 200 || status >= 300")
-  && androidNativeImageLoaderSource.includes('startsWith("image/")')
-  && androidNativeImageLoaderSource.includes("MAX_IMAGE_BYTES = 8 * 1024 * 1024")
-  && androidNativeImageLoaderSource.includes("NativeShortVideoHttpResponse.readBytes(connection, true, MAX_IMAGE_BYTES)")
-  && androidNativePlayerSource.includes("NativeShortVideoImageLoader.read(connection)"), "Android native image loads must enforce HTTP, media type, declared-length, and streaming size limits");
-assert(androidNativePlayerSource.includes("NativeShortVideoFeedAutoAdvance.resolve(") && androidNativePlayerSource.includes("Action.LOAD_MORE") && androidNativePlayerSource.includes("Action.END") && androidNativePlayerSource.includes('showStatus("暂无短视频")') && !androidNativePlayerSource.includes('showStatus("短视频读取失败")'), "Android native paging must retry duplicate pages, finish duplicate final pages, and keep a successful empty feed distinct from failure");
-assert(androidNativeFeedAutoAdvanceSource.includes("paging.clearPendingAutoAdvance()") && androidNativeFeedAutoAdvanceSource.includes("return Action.LOAD_MORE") && androidNativeFeedAutoAdvanceSource.includes("return Action.END"), "Android duplicate-page auto-advance state must have one testable owner");
-assert(androidNativeFeedContractSource.includes("NATIVE_SHORT_VIDEO_FEED_SCHEMA_VERSION = 1") && androidNativeFeedContractSource.includes("schemaVersion: NATIVE_SHORT_VIDEO_FEED_SCHEMA_VERSION"), "Android WebView bridge must emit a versioned native feed envelope");
-assert(androidNativeFeedContractJavaSource.includes("static final int SCHEMA_VERSION = 1") && androidNativeFeedContractJavaSource.includes("unsupported short-video feed schema") && androidNativeFeedContractJavaSource.includes("normalized.charAt(0) == '['"), "Android native decoder must validate the current schema while preserving legacy array compatibility");
-assert(androidNativeFeedContractSource.includes("galleryPresentation: cleanString(item.galleryPresentation)") && androidNativeFeedContractSource.includes("posterUrl: cleanString(entry?.posterUrl)") && androidNativeFeedContractJavaSource.includes('row.optString("galleryPresentation", "")') && androidNativeFeedContractJavaSource.includes('entry.optString("posterUrl", "")'), "Android native feed must preserve the live-photo presentation and JPG poster");
-assert(androidNativeFeedModelsSource.includes("boolean isSingleLivePhoto()") && androidNativePlayerSource.includes("!item.isSingleLivePhoto() ? View.VISIBLE : View.GONE") && androidNativePlayerSource.includes("gallery && !singleLivePhoto && !controlsHidden"), "Android single live photos must hide the redundant 1/1 counter and gallery progress controls");
-assert(androidNativePlayerSource.includes("player.setRepeatMode(item.isSingleLivePhoto() && !autoNext ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);") && androidNativePlayerSource.includes("galleryItem != null && galleryItem.isSingleLivePhoto() && !autoNext ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF"), "Android single live-photo clips must loop in single-item mode and reach ENDED for next-item playback");
-assert(androidNativePlayerSource.includes("autoNext && mediaIndex == item.galleryItems.size() - 1")
-  && androidNativePlayerSource.includes("beginGalleryContinuation(holder, item, mediaIndex)")
-  && androidNativePlayerSource.includes("(item.galleryItems.size() <= 1 && !autoNext)")
-  && androidNativePlayerSource.includes("int nextIndex = (mediaIndex + 1) % item.galleryItems.size();")
-  && androidNativePlayerSource.includes("if (!flushGalleryContinuation()) {"), "Android galleries must continue across works from their final media, including single items and pending pages, while single-item mode retains gallery looping");
-assert(androidPlayerPluginSource.includes("ShortVideoFeedContract.decode") && androidPlayerPluginSource.includes("短视频列表格式不受支持"), "Android player plugin must reject malformed native feeds before opening an Activity");
-assert(androidPlayerPluginSource.includes('startActivityForResult(call, intent, "playShortFeedResult")') && androidPlayerPluginSource.includes("@ActivityCallback") && androidPlayerPluginSource.includes("resultCode == Activity.RESULT_OK && data != null") && androidPlayerPluginSource.includes('shortFeedResult(expectedBase, activityResult == null ? Activity.RESULT_CANCELED : activityResult.getResultCode(), data)'), "Android short-video bridge must keep its Plugin Promise pending until the native Activity returns through its guarded result helper");
-assert(androidPlayerPluginSource.includes("expectedBase.length() > 0 && expectedBase.equals(returnedBase)") && androidPlayerPluginSource.includes('result.put("snapshots", snapshots)') && androidPlayerPluginSource.includes('result.put("canceled", !completed)'), "Android short-video results must fail closed to an empty snapshot array for canceled, missing, malformed, invalid-base, or cross-server Activity results");
-assert(androidPlayerPluginSource.includes("NativeShortVideoActionResultDecoder.decode(") && androidNativeActionResultDecoderSource.includes("MAX_SNAPSHOTS = 512") && androidNativeActionResultDecoderSource.includes("MAX_VIDEO_ID_CHARS = 512") && androidNativeActionResultDecoderSource.includes("rawJson.length() > MAX_JSON_CHARS") && androidNativeActionResultDecoderSource.includes("source.length() > MAX_SNAPSHOTS"), "the Java Activity-result bridge must reject oversized payloads, oversized snapshot arrays, and oversized video IDs before crossing into JavaScript");
-assert(androidNativePlayerSource.match(/acknowledgedActionResult\.accept\(/g)?.length === 1 && androidNativePlayerSource.includes("if (!completion.accepted) return;\n    applyServerActionSnapshot") && !androidNativePlayerSource.includes("acknowledgedActionResult.accept(videoId, item.currentActionSnapshot"), "only a completion accepted by the server action state machine may enter the Activity result");
-assert(androidNativePlayerSource.includes("finishWithActionResult()") && androidNativePlayerSource.includes("Intent result = acknowledgedActionResult.intent(") && androidNativePlayerSource.includes("setResult(RESULT_OK, result);"), "normal native-feed exits must return an empty or acknowledged action result without reloading the WebView");
-assert(androidNativeActionResultSource.includes('put("videoId", entry.getKey())') && androidNativeActionResultSource.includes("if (snapshot.hasLiked)") && androidNativeActionResultSource.includes("if (snapshot.hasCollected)") && androidNativeActionResultSource.includes("if (snapshot.hasLikes)") && androidNativeActionResultSource.includes("if (snapshot.hasCollects)"), "native action results must preserve false values while omitting server fields that were not acknowledged");
-assert(androidNativeFeedSource.includes("mergeActionSnapshots(listState.data?.videos, snapshots, changedVideos)") && androidNativeFeedSource.includes("mergeActionSnapshots(options.videos, snapshots, changedVideos)") && androidNativeFeedSource.includes("refreshVideoCards(changedVideos)") && androidNativeFeedSource.includes('clearCachedJsonByPrefix(launchServerBase, "/api/short-videos")'), "the WebView must merge acknowledged actions into both canonical model arrays, refresh their mounted cards, and invalidate the matching persisted feed cache");
-assert(androidListSource.includes("wrap.dataset.videoId") && androidListSource.includes("refreshVideoCards") && androidCardActionMetricSource.includes("querySelectorAll(\".short-video-mobile-card-wrap[data-video-id]\")") && androidCardActionMetricSource.includes('metric.classList.toggle("is-liked", liked)') && androidCardActionMetricSource.includes("metric.replaceChildren") && androidCardActionMetricSource.includes('metric.setAttribute("aria-label", stateLabel)'), "mounted list and collection cards must expose a video-keyed targeted action metric refresh for both liked states, icon, count, and accessibility text");
-assert(androidNativeFeedSource.includes("MAX_ACTION_RESULT_SNAPSHOTS = 512") && androidNativeFeedSource.includes("MAX_ACTION_RESULT_VIDEO_ID_CHARS = 512") && androidNativeFeedSource.includes("value.length > MAX_ACTION_RESULT_SNAPSHOTS") && androidNativeFeedSource.includes("videoId.length > MAX_ACTION_RESULT_VIDEO_ID_CHARS") && androidNativeFeedSource.includes('typeof entry.liked !== "boolean"') && androidNativeFeedSource.includes("!Number.isSafeInteger(entry[key])"), "the JavaScript bridge must fail the whole native action result closed before patching on oversized or malformed snapshots");
-assert(androidNativeFeedSource.includes("launchServerBase && resultServerBase === launchServerBase") && androidNativeFeedSource.includes("normalizeServerBase(getActiveUrl()) === launchServerBase"), "native action return merges must stay on a valid server scope");
-assert(androidApiSource.includes("fetchCachedRevalidated") && androidApiSource.includes("const refreshes = new Map()") && androidApiSource.includes("await writeCachedJson") && androidApiSource.includes("} catch {}"), "Android short-video reads must deduplicate live revalidation and keep successful server data when best-effort response caching fails");
-assert(androidCacheSource.includes("export function transactionToPromise(transaction)") && androidCacheSource.includes('transaction.addEventListener("complete"') && androidCacheSource.includes('transaction.addEventListener("abort"') && androidCacheSource.includes('transaction.addEventListener("error"') && androidCacheSource.includes("const completion = transactionToPromise(transaction)"), "Android response cache operations must settle on IndexedDB transaction completion and reject abort/error events");
-assert(androidListControllerSource.includes("const requestGeneration = append ? listRequestGeneration : ++listRequestGeneration")
-  && androidListControllerSource.includes("check.continuation ??= check.done.then")
-  && androidListControllerSource.includes("confirmed && check.isCurrent() && listState.data?.hasMore")
-  && androidListControllerSource.includes("listNextOffset = offset + rows.length")
-  && androidListControllerSource.includes('if (authorIndex) {\n      if (listState.searchPage && listAppendRequestId !== snapshot.appendRequestId) return "retained";')
-  && androidListControllerSource.includes("if (append && authorIndex) listAppendRevision += 1")
-  && androidListControllerSource.includes("const appendAdvanced = listAppendRevision !== context.appendRevision")
-  && androidListControllerSource.includes("if (appendAdvanced)")
-  && androidListControllerSource.includes("mergeUniqueEntries(data?.authors, tail, shortVideoAuthorFilterValue)"), "Android video continuation waits for its current confirmed prefix and advances by raw rows, while author revalidation preserves its independently paged tail");
-assert(androidListControllerSource.includes("revalidation?.catch(() => {});\n      if (!isCurrentRequest()) return;")
-  && androidListControllerSource.includes("revalidation.then((freshData) => {\n      if (!isCurrentRequest()) return false;")
-  && androidListControllerSource.includes("listEnvelopeSignature")
-  && androidListControllerSource.includes("nextVideos.map(revalidationVideoId)"), "Android cached-list revalidation observes rejections before stale guards and renders a fresh order or envelope only for the current owner");
-assert(androidNativePlayerSource.includes("videos.addAll(ShortVideoFeedContract.decode") && androidNativePlayerSource.includes("Unable to decode initial short-video feed") && !androidNativePlayerSource.includes("catch (Exception ignored) {}\n  }\n\n  private ShortVideoItem itemFromJson"), "Android Activity must delegate initial feed decoding and report failures instead of swallowing them");
-assert(androidNativeFeedModelsSource.includes("final class ShortVideoItem") && androidNativeFeedModelsSource.includes("final class FeedPage") && !androidNativePlayerSource.includes("private static final class ShortVideoItem"), "Android feed data models must stay outside the oversized Activity");
-assert(androidNativePlayerSource.includes("NativeShortVideoPageView.create(") && !androidNativePlayerSource.includes("class ShortVideoHolder"), "Android Activity must delegate page construction and holder state to the dedicated page-view module");
-assert(androidNativePageViewSource.includes("final class NativeShortVideoPageView") && androidNativePageViewSource.includes("final class ShortVideoHolder extends RecyclerView.ViewHolder") && androidNativePageViewSource.includes("RenderEffect.createBlurEffect"), "Android native page view must own page construction, holder state, and presentation effects");
-assert(androidNativePlayerSource.includes("createCommentsController()") && androidNativePlayerSource.includes("commentsController.show(item)") && !androidNativePlayerSource.includes("void showCommentsOverlay("), "Android Activity must delegate comments UI and local-comment CRUD to the comments controller");
-assert(androidNativeCommentsSource.includes("final class NativeShortVideoCommentsController") && androidNativeCommentsSource.includes("installDismissGesture") && androidNativeCommentsSource.includes("requestComments") && androidNativeCommentsSource.includes("我的本地评论"), "Android comments controller must own comments presentation, gestures, and API calls");
-assert(androidNativePlayerSource.includes("createFeedSearchController()") && androidNativePlayerSource.includes("feedSearchController.show()") && !androidNativePlayerSource.includes("void showFeedSearchDialog("), "Android Activity must delegate feed-search presentation and keyboard lifecycle");
-assert(androidNativeFeedSearchSource.includes("final class NativeShortVideoFeedSearchController") && androidNativeFeedSearchSource.includes("EditorInfo.IME_ACTION_SEARCH") && androidNativeFeedSearchSource.includes("host.pausePlayback()") && androidNativeFeedSearchSource.includes("host.applySearch(query)"), "Android feed-search controller must own the search overlay while coordinating playback and query submission through its host");
-assert(androidNativePlaybackFallbackSource.includes("NativeShortVideoHttpResponse.readUtf8"), "Android short-video compatibility playback must use shared safe HTTP response handling");
-assert(androidNativeFeedPlaybackSource.includes("final class NativeShortVideoFeedPlayback"), "Android author-return playback snapshots must retain their independently tested state owner");
-assert(androidNativeActionStateSource.includes("final class NativeShortVideoActionState"), "Android action race handling must retain its independently tested state owner");
-assert(androidNativeActionPreferencesSource.includes("final class NativeShortVideoActionPreferences"), "Android server-scoped action persistence and legacy migration must retain their dedicated state owner");
-assert(androidNativeActionSnapshotsSource.includes("final class NativeShortVideoActionSnapshots"), "Android canonical action snapshots must retain their dedicated consistency model");
-for (const [source, limit, label] of [
-  [androidNativePlayerSource, 5600, "native short-video Activity"],
-  [androidNativePlaybackFallbackSource, 220, "compatibility playback controller"],
-  [androidNativeFeedPlaybackSource, 180, "author-return playback state"],
-  [androidNativeActionStateSource, 300, "action race state"],
-  [androidNativeActionPreferencesSource, 196, "server-scoped action preferences"],
-  [androidNativeActionSnapshotsSource, 103, "canonical action snapshots"],
-  [androidNativeActionResultSource, 60, "acknowledged action result transport"],
-  [androidNativeActionResultDecoderSource, 80, "acknowledged action result decoder"],
-  [androidNativeFeedPagingSource, 180, "native feed paging state"],
-  [androidNativeFeedAutoAdvanceSource, 80, "duplicate-page auto-advance helper"],
-  [androidNativeFeedReaderSource, 140, "native feed reader"],
-  [androidNativeFeedTransportSource, 100, "native feed transport"],
-  [androidNativeHttpResponseSource, 90, "bounded HTTP response helper"],
-  [androidNativeImageLoaderSource, 40, "native image loader"],
-  [androidNativePageViewSource, 450, "native page-view module"],
-  [androidNativeCommentsSource, 650, "native comments controller"],
-  [androidNativeFeedSearchSource, 240, "native feed-search controller"]
-]) {
-  const lineCount = source.split(/\r?\n/).length;
-  advisories.check(lineCount <= limit, `Android ${label} is over ${limit} lines (${lineCount}); review its responsibilities`);
+  assert(androidNativePlayerSource.includes('appendQueryParameter("cursor", normalizedCursor)') && androidNativeFeedReaderSource.includes('data.optString("nextCursor", "")') && androidNativePlayerSource.includes("nextFeedCursor = page.nextCursor"), "Android native playback must keep the cursor from its own page response for subsequent requests");
+  assert(androidNativePlayerSource.includes("feedPaging.complete(request, result)") && androidNativePlayerSource.includes("Completion.STALE") && androidNativeFeedPagingSource.includes("request.generation == generation") && androidNativeFeedPagingSource.includes("request.feedUrl.equals(feedUrl)") && androidNativeFeedPagingSource.includes("request.cursor.equals(cursor)"), "Android native continuation callbacks must be bound to feed generation, URL, cursor, and request identity");
+  assert(androidNativeFeedTransportSource.includes("responseCode < 200 || responseCode >= 300") && androidNativeFeedTransportSource.includes("Failure.TIMEOUT") && androidNativeFeedTransportSource.includes("Failure.OFFLINE") && androidNativeFeedTransportSource.includes("Failure.PARSE") && androidNativeFeedReaderSource.includes("transport.read(feedUrl") && androidNativePlayerSource.includes("result.publicMessage()"), "Android native feed reads must distinguish retryable HTTP, timeout, offline, and parse failures with sanitized visible errors");
+  assert(androidNativeHttpResponseSource.includes("return new String(readBytes(input, maxBytes), StandardCharsets.UTF_8)") && !androidNativePlayerSource.includes("new String(buffer") && !androidNativeCommentsSource.includes("new String(buffer") && androidNativeFeedTransportSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, true)"), "Android native JSON responses must decode UTF-8 only after bounded byte collection");
+  assert(androidNativePlayerSource.match(/NativeShortVideoHttpResponse\.readUtf8\(connection, status >= 200 && status < 300\)/g)?.length === 1 && androidNativeDeleteTransportSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, status >= 200 && status < 300)") && !androidNativePlayerSource.includes("readConnectionBody") && !androidNativeDeleteTransportSource.includes("readConnectionBody") && androidNativeCommentsSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, status >= 200 && status < 300)") && !androidNativeCommentsSource.includes("readConnectionBody"), "Android native mutation and comment JSON must share bounded success and error response decoding across their controller transports");
+  assert(androidNativeHttpResponseSource.includes("int declaredLength = readDeclaredLength(connection, maxBytes)")
+    && androidNativeHttpResponseSource.includes("if (length > maxBytes) throw new BodyTooLargeException(maxBytes)")
+    && androidNativeHttpResponseSource.includes("if (total == maxBytes) throw new BodyTooLargeException(maxBytes)")
+    && androidNativeHttpResponseSource.includes("Math.min(maxBytes - total, Math.max(total, INITIAL_BODY_CAPACITY))")
+    && androidNativeImageLoaderSource.includes("status < 200 || status >= 300")
+    && androidNativeImageLoaderSource.includes('startsWith("image/")')
+    && androidNativeImageLoaderSource.includes("MAX_IMAGE_BYTES = 8 * 1024 * 1024")
+    && androidNativeImageLoaderSource.includes("NativeShortVideoHttpResponse.readBytes(connection, true, MAX_IMAGE_BYTES)")
+    && androidNativePlayerSource.includes("NativeShortVideoImageLoader.read(connection)"), "Android native image loads must enforce HTTP, media type, declared-length, and streaming size limits");
+  assert(androidNativePlayerSource.includes("NativeShortVideoFeedAutoAdvance.resolve(") && androidNativePlayerSource.includes("Action.LOAD_MORE") && androidNativePlayerSource.includes("Action.END") && androidNativePlayerSource.includes('showStatus("暂无短视频")') && !androidNativePlayerSource.includes('showStatus("短视频读取失败")'), "Android native paging must retry duplicate pages, finish duplicate final pages, and keep a successful empty feed distinct from failure");
+  assert(androidNativeFeedAutoAdvanceSource.includes("paging.clearPendingAutoAdvance()") && androidNativeFeedAutoAdvanceSource.includes("return Action.LOAD_MORE") && androidNativeFeedAutoAdvanceSource.includes("return Action.END"), "Android duplicate-page auto-advance state must have one testable owner");
+  assert(androidNativeFeedContractSource.includes("NATIVE_SHORT_VIDEO_FEED_SCHEMA_VERSION = 1") && androidNativeFeedContractSource.includes("schemaVersion: NATIVE_SHORT_VIDEO_FEED_SCHEMA_VERSION"), "Android WebView bridge must emit a versioned native feed envelope");
+  assert(androidNativeFeedContractJavaSource.includes("static final int SCHEMA_VERSION = 1") && androidNativeFeedContractJavaSource.includes("unsupported short-video feed schema") && androidNativeFeedContractJavaSource.includes("normalized.charAt(0) == '['"), "Android native decoder must validate the current schema while preserving legacy array compatibility");
+  assert(androidNativeFeedContractSource.includes("galleryPresentation: cleanString(item.galleryPresentation)") && androidNativeFeedContractSource.includes("posterUrl: cleanString(entry?.posterUrl)") && androidNativeFeedContractJavaSource.includes('row.optString("galleryPresentation", "")') && androidNativeFeedContractJavaSource.includes('entry.optString("posterUrl", "")'), "Android native feed must preserve the live-photo presentation and JPG poster");
+  assert(androidNativeFeedModelsSource.includes("boolean isSingleLivePhoto()") && androidNativePlayerSource.includes("!item.isSingleLivePhoto() ? View.VISIBLE : View.GONE") && androidNativePlayerSource.includes("gallery && !singleLivePhoto && !controlsHidden"), "Android single live photos must hide the redundant 1/1 counter and gallery progress controls");
+  assert(androidNativePlayerSource.includes("player.setRepeatMode(item.isSingleLivePhoto() && !autoNext ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);") && androidNativePlayerSource.includes("galleryItem != null && galleryItem.isSingleLivePhoto() && !autoNext ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF"), "Android single live-photo clips must loop in single-item mode and reach ENDED for next-item playback");
+  assert(androidNativePlayerSource.includes("autoNext && mediaIndex == item.galleryItems.size() - 1")
+    && androidNativePlayerSource.includes("beginGalleryContinuation(holder, item, mediaIndex)")
+    && androidNativePlayerSource.includes("(item.galleryItems.size() <= 1 && !autoNext)")
+    && androidNativePlayerSource.includes("int nextIndex = (mediaIndex + 1) % item.galleryItems.size();")
+    && androidNativePlayerSource.includes("if (!flushGalleryContinuation()) {"), "Android galleries must continue across works from their final media, including single items and pending pages, while single-item mode retains gallery looping");
+  assert(androidPlayerPluginSource.includes("ShortVideoFeedContract.decode") && androidPlayerPluginSource.includes("短视频列表格式不受支持"), "Android player plugin must reject malformed native feeds before opening an Activity");
+  assert(androidPlayerPluginSource.includes('startActivityForResult(call, intent, "playShortFeedResult")') && androidPlayerPluginSource.includes("@ActivityCallback") && androidPlayerPluginSource.includes("resultCode == Activity.RESULT_OK && data != null") && androidPlayerPluginSource.includes('shortFeedResult(expectedBase, activityResult == null ? Activity.RESULT_CANCELED : activityResult.getResultCode(), data)'), "Android short-video bridge must keep its Plugin Promise pending until the native Activity returns through its guarded result helper");
+  assert(androidPlayerPluginSource.includes("expectedBase.length() > 0 && expectedBase.equals(returnedBase)") && androidPlayerPluginSource.includes('result.put("snapshots", snapshots)') && androidPlayerPluginSource.includes('result.put("canceled", !completed)'), "Android short-video results must fail closed to an empty snapshot array for canceled, missing, malformed, invalid-base, or cross-server Activity results");
+  assert(androidPlayerPluginSource.includes("NativeShortVideoActionResultDecoder.decode(") && androidNativeActionResultDecoderSource.includes("MAX_SNAPSHOTS = 512") && androidNativeActionResultDecoderSource.includes("MAX_VIDEO_ID_CHARS = 512") && androidNativeActionResultDecoderSource.includes("rawJson.length() > MAX_JSON_CHARS") && androidNativeActionResultDecoderSource.includes("source.length() > MAX_SNAPSHOTS"), "the Java Activity-result bridge must reject oversized payloads, oversized snapshot arrays, and oversized video IDs before crossing into JavaScript");
+  assert(androidNativePlayerSource.match(/acknowledgedActionResult\.accept\(/g)?.length === 1 && androidNativePlayerSource.includes("if (!completion.accepted) return;\n    applyServerActionSnapshot") && !androidNativePlayerSource.includes("acknowledgedActionResult.accept(videoId, item.currentActionSnapshot"), "only a completion accepted by the server action state machine may enter the Activity result");
+  assert(androidNativePlayerSource.includes("finishWithActionResult()") && androidNativePlayerSource.includes("Intent result = acknowledgedActionResult.intent(") && androidNativePlayerSource.includes("setResult(RESULT_OK, result);"), "normal native-feed exits must return an empty or acknowledged action result without reloading the WebView");
+  assert(androidNativeActionResultSource.includes('put("videoId", entry.getKey())') && androidNativeActionResultSource.includes("if (snapshot.hasLiked)") && androidNativeActionResultSource.includes("if (snapshot.hasCollected)") && androidNativeActionResultSource.includes("if (snapshot.hasLikes)") && androidNativeActionResultSource.includes("if (snapshot.hasCollects)"), "native action results must preserve false values while omitting server fields that were not acknowledged");
+  assert(androidNativeFeedSource.includes("mergeActionSnapshots(listState.data?.videos, snapshots, changedVideos)") && androidNativeFeedSource.includes("mergeActionSnapshots(options.videos, snapshots, changedVideos)") && androidNativeFeedSource.includes("refreshVideoCards(changedVideos)") && androidNativeFeedSource.includes('clearCachedJsonByPrefix(launchServerBase, "/api/short-videos")'), "the WebView must merge acknowledged actions into both canonical model arrays, refresh their mounted cards, and invalidate the matching persisted feed cache");
+  assert(androidListSource.includes("wrap.dataset.videoId") && androidListSource.includes("refreshVideoCards") && androidCardActionMetricSource.includes("querySelectorAll(\".short-video-mobile-card-wrap[data-video-id]\")") && androidCardActionMetricSource.includes('metric.classList.toggle("is-liked", liked)') && androidCardActionMetricSource.includes("metric.replaceChildren") && androidCardActionMetricSource.includes('metric.setAttribute("aria-label", stateLabel)'), "mounted list and collection cards must expose a video-keyed targeted action metric refresh for both liked states, icon, count, and accessibility text");
+  assert(androidNativeFeedSource.includes("MAX_ACTION_RESULT_SNAPSHOTS = 512") && androidNativeFeedSource.includes("MAX_ACTION_RESULT_VIDEO_ID_CHARS = 512") && androidNativeFeedSource.includes("value.length > MAX_ACTION_RESULT_SNAPSHOTS") && androidNativeFeedSource.includes("videoId.length > MAX_ACTION_RESULT_VIDEO_ID_CHARS") && androidNativeFeedSource.includes('typeof entry.liked !== "boolean"') && androidNativeFeedSource.includes("!Number.isSafeInteger(entry[key])"), "the JavaScript bridge must fail the whole native action result closed before patching on oversized or malformed snapshots");
+  assert(androidNativeFeedSource.includes("launchServerBase && resultServerBase === launchServerBase") && androidNativeFeedSource.includes("normalizeServerBase(getActiveUrl()) === launchServerBase"), "native action return merges must stay on a valid server scope");
+  assert(androidApiSource.includes("fetchCachedRevalidated") && androidApiSource.includes("const refreshes = new Map()") && androidApiSource.includes("await writeCachedJson") && androidApiSource.includes("} catch {}"), "Android short-video reads must deduplicate live revalidation and keep successful server data when best-effort response caching fails");
+  assert(androidCacheSource.includes("export function transactionToPromise(transaction)") && androidCacheSource.includes('transaction.addEventListener("complete"') && androidCacheSource.includes('transaction.addEventListener("abort"') && androidCacheSource.includes('transaction.addEventListener("error"') && androidCacheSource.includes("const completion = transactionToPromise(transaction)"), "Android response cache operations must settle on IndexedDB transaction completion and reject abort/error events");
+  assert(androidListControllerSource.includes("const requestGeneration = append ? listRequestGeneration : ++listRequestGeneration")
+    && androidListControllerSource.includes("check.continuation ??= check.done.then")
+    && androidListControllerSource.includes("confirmed && check.isCurrent() && listState.data?.hasMore")
+    && androidListControllerSource.includes("listNextOffset = offset + rows.length")
+    && androidListControllerSource.includes('if (authorIndex) {\n      if (listState.searchPage && listAppendRequestId !== snapshot.appendRequestId) return "retained";')
+    && androidListControllerSource.includes("if (append && authorIndex) listAppendRevision += 1")
+    && androidListControllerSource.includes("const appendAdvanced = listAppendRevision !== context.appendRevision")
+    && androidListControllerSource.includes("if (appendAdvanced)")
+    && androidListControllerSource.includes("mergeUniqueEntries(data?.authors, tail, shortVideoAuthorFilterValue)"), "Android video continuation waits for its current confirmed prefix and advances by raw rows, while author revalidation preserves its independently paged tail");
+  assert(androidListControllerSource.includes("revalidation?.catch(() => {});\n      if (!isCurrentRequest()) return;")
+    && androidListControllerSource.includes("revalidation.then((freshData) => {\n      if (!isCurrentRequest()) return false;")
+    && androidListControllerSource.includes("listEnvelopeSignature")
+    && androidListControllerSource.includes("nextVideos.map(revalidationVideoId)"), "Android cached-list revalidation observes rejections before stale guards and renders a fresh order or envelope only for the current owner");
+  assert(androidNativePlayerSource.includes("videos.addAll(ShortVideoFeedContract.decode") && androidNativePlayerSource.includes("Unable to decode initial short-video feed") && !androidNativePlayerSource.includes("catch (Exception ignored) {}\n  }\n\n  private ShortVideoItem itemFromJson"), "Android Activity must delegate initial feed decoding and report failures instead of swallowing them");
+  assert(androidNativeFeedModelsSource.includes("final class ShortVideoItem") && androidNativeFeedModelsSource.includes("final class FeedPage") && !androidNativePlayerSource.includes("private static final class ShortVideoItem"), "Android feed data models must stay outside the oversized Activity");
+  assert(androidNativePlayerSource.includes("NativeShortVideoPageView.create(") && !androidNativePlayerSource.includes("class ShortVideoHolder"), "Android Activity must delegate page construction and holder state to the dedicated page-view module");
+  assert(androidNativePageViewSource.includes("final class NativeShortVideoPageView") && androidNativePageViewSource.includes("final class ShortVideoHolder extends RecyclerView.ViewHolder") && androidNativePageViewSource.includes("RenderEffect.createBlurEffect"), "Android native page view must own page construction, holder state, and presentation effects");
+  assert(androidNativePlayerSource.includes("createCommentsController()") && androidNativePlayerSource.includes("commentsController.show(item)") && !androidNativePlayerSource.includes("void showCommentsOverlay("), "Android Activity must delegate comments UI and local-comment CRUD to the comments controller");
+  assert(androidNativeCommentsSource.includes("final class NativeShortVideoCommentsController") && androidNativeCommentsSource.includes("installDismissGesture") && androidNativeCommentsSource.includes("requestComments") && androidNativeCommentsSource.includes("我的本地评论"), "Android comments controller must own comments presentation, gestures, and API calls");
+  assert(androidNativePlayerSource.includes("createFeedSearchController()") && androidNativePlayerSource.includes("feedSearchController.show()") && !androidNativePlayerSource.includes("void showFeedSearchDialog("), "Android Activity must delegate feed-search presentation and keyboard lifecycle");
+  assert(androidNativeFeedSearchSource.includes("final class NativeShortVideoFeedSearchController") && androidNativeFeedSearchSource.includes("EditorInfo.IME_ACTION_SEARCH") && androidNativeFeedSearchSource.includes("host.pausePlayback()") && androidNativeFeedSearchSource.includes("host.applySearch(query)"), "Android feed-search controller must own the search overlay while coordinating playback and query submission through its host");
+  assert(androidNativePlaybackFallbackSource.includes("NativeShortVideoHttpResponse.readUtf8"), "Android short-video compatibility playback must use shared safe HTTP response handling");
+  assert(androidNativeFeedPlaybackSource.includes("final class NativeShortVideoFeedPlayback"), "Android author-return playback snapshots must retain their independently tested state owner");
+  assert(androidNativeActionStateSource.includes("final class NativeShortVideoActionState"), "Android action race handling must retain its independently tested state owner");
+  assert(androidNativeActionPreferencesSource.includes("final class NativeShortVideoActionPreferences"), "Android server-scoped action persistence and legacy migration must retain their dedicated state owner");
+  assert(androidNativeActionSnapshotsSource.includes("final class NativeShortVideoActionSnapshots"), "Android canonical action snapshots must retain their dedicated consistency model");
+  for (const [source, limit, label] of [
+    [androidNativePlayerSource, 5600, "native short-video Activity"],
+    [androidNativePlaybackFallbackSource, 220, "compatibility playback controller"],
+    [androidNativeFeedPlaybackSource, 180, "author-return playback state"],
+    [androidNativeActionStateSource, 300, "action race state"],
+    [androidNativeActionPreferencesSource, 196, "server-scoped action preferences"],
+    [androidNativeActionSnapshotsSource, 103, "canonical action snapshots"],
+    [androidNativeActionResultSource, 60, "acknowledged action result transport"],
+    [androidNativeActionResultDecoderSource, 80, "acknowledged action result decoder"],
+    [androidNativeFeedPagingSource, 180, "native feed paging state"],
+    [androidNativeFeedAutoAdvanceSource, 80, "duplicate-page auto-advance helper"],
+    [androidNativeFeedReaderSource, 140, "native feed reader"],
+    [androidNativeFeedTransportSource, 100, "native feed transport"],
+    [androidNativeHttpResponseSource, 90, "bounded HTTP response helper"],
+    [androidNativeImageLoaderSource, 40, "native image loader"],
+    [androidNativePageViewSource, 450, "native page-view module"],
+    [androidNativeCommentsSource, 650, "native comments controller"],
+    [androidNativeFeedSearchSource, 240, "native feed-search controller"]
+  ]) {
+    const lineCount = source.split(/\r?\n/).length;
+    advisories.check(lineCount <= limit, `Android ${label} is over ${limit} lines (${lineCount}); review its responsibilities`);
+  }
+  for (const [source, limit, label] of [
+    [androidNativeDeleteControllerSource, 340, "delete controller"],
+    [androidNativeDeleteTransportSource, 130, "delete transport"],
+    [androidNativeDeleteJobStateSource, 110, "delete job state"],
+    [androidNativeDeleteStatusViewSource, 100, "delete status view"]
+  ]) {
+    const lineCount = source.split(/\r?\n/).length;
+    advisories.check(lineCount <= limit, `Android ${label} is over ${limit} lines (${lineCount}); review its responsibilities without weakening delete recovery behavior`);
+  }
+  assert(androidPlayerPluginSource.includes("EXTRA_OPEN_AUTHOR_PANEL") && androidPlayerPluginSource.includes('call.getBoolean("openAuthorPanel", false)'), "Android player plugin must pass the native author homepage flag");
+  assert(androidNativePlayerSource.includes("if (openAuthorPanelOnStart) openInitialAuthorScreen(initialIndex)"), "Android native author entry must render the author screen before starting playback");
+  assert(androidNativeFeedContractSource.includes("following: Boolean(item.author?.following)") && androidNativePlayerSource.includes("authorFollowEndpoint(item)") && androidNativePlayerSource.includes('button.setText(following ? "已关注" : "已取关")'), "Android author detail must use the synchronized one-tap follow state action");
+  assert(androidNativePlayerSource.includes('Log.i(TAG, "author direct "') && !androidNativePlayerSource.includes("openAuthorPanelIfRequested()"), "Android native author entry must not expose a delayed first-video transition");
+  assert(androidNativePlayerSource.includes("screen.hasPlaybackContext && isSameVideo(item, currentAuthorItem(screen))"), "Direct author entry must not label the seed video as currently playing");
+  assert(androidNativePlayerSource.includes("LinearLayout profileSection = new LinearLayout(this)") && androidNativePlayerSource.includes("animateAuthorProfileSection(profileSection"), "Android native author profile details must collapse as one stable surface");
+  assert(androidNativePlayerSource.includes("profileTransitionGestureId") && androidNativePlayerSource.includes("screen.worksGestureId != profileTransitionGestureId[0]") && androidNativePlayerSource.includes("public boolean dispatchTouchEvent(MotionEvent event)") && androidNativePlayerSource.includes("screen.worksGestureDirection") && androidNativePlayerSource.includes("screen.worksScrollY >= dp(160)") && androidNativePlayerSource.includes("screen.worksScrollY <= dp(8)"), "Android native author profile collapse must consume one dispatched touch gesture per transition and use wide hysteresis");
+  assert(androidNativePlayerSource.includes("profileTransitionBlockedUntil") && androidNativePlayerSource.includes("now + 520L") && androidNativePlayerSource.includes("profileTransitionGestureId[0] = screen.worksGestureId"), "Android native author profile transition must be non-reentrant while animation and layout settle");
+  assert(androidNativePlayerSource.includes("resetAuthorWorksScrollToTop(screen)") && androidNativePlayerSource.includes("ViewGroup.FOCUS_BLOCK_DESCENDANTS") && androidNativePlayerSource.includes("scroll.fling(0)") && androidNativePlayerSource.includes("scroll.fullScroll(View.FOCUS_UP)") && androidNativePlayerSource.includes("scroll.postOnAnimation") && androidNativePlayerSource.includes("profileSection.postDelayed"), "Android native author profile expansion must stop inertial and focus compensation scrolling and restore the works grid to its true top after layout settles");
+  assert(!androidNativePlayerSource.includes("hero.setVisibility(collapsed ? View.GONE : View.VISIBLE)"), "Android native author scrolling must not restore multi-view visibility flicker");
+  assert(androidNativePlayerSource.includes("grid.setPadding(gridHorizontalPadding, dp(6), gridHorizontalPadding, dp(8))"), "Android native author works grid must keep equal horizontal padding");
+  assert(androidNativePlayerSource.includes("(screenWidth - gridHorizontalPadding * 2) / 3"), "Android native author works tiles must share the centered grid width");
+  assert(androidNativePlayerSource.includes("topSearchButton = new ImageView(this)"), "Android native player search should stay a compact icon instead of a wide web-style pill");
+  assert(!androidNativePlayerSource.includes('holder.rail.addView(railAction(android.R.drawable.ic_lock_silent_mode_off, "原声"'), "Android native player rail must not expose an external original-video link");
+  assert(!androidNativePlayerSource.includes('holder.rail.addView(railAction(android.R.drawable.ic_menu_manage, "更多"'), "Android native player rail must rely on stage long-press for playback tools");
+  advisories.check(androidNativePlayerSource.includes("icon.setBackgroundColor(Color.TRANSPARENT)"), "Android native player rail icons no longer use the former transparent background; review the visual treatment");
+  const galleryImagePaintSource = androidNativePlayerSource.slice(androidNativePlayerSource.indexOf("private void showGalleryBitmap("), androidNativePlayerSource.indexOf("private boolean isGalleryImageReady("));
+  assert(androidNativePlayerSource.includes("GALLERY_IMAGE_AUTO_ADVANCE_MS = 4000")
+    && galleryImagePaintSource.includes("holder.cover.setImageBitmap(bitmap)")
+    && galleryImagePaintSource.includes("holder.galleryImageReadiness.ready = true")
+    && galleryImagePaintSource.indexOf("holder.cover.setImageBitmap(bitmap)") < galleryImagePaintSource.indexOf("holder.galleryImageReadiness.ready = true")
+    && galleryImagePaintSource.includes("if (holder.index == currentIndex) scheduleGalleryAutoAdvance(holder, item, galleryIndex)")
+    && androidNativePlayerSource.includes("if (!isGalleryImageReady(holder, item, mediaIndex)) return;")
+    && androidNativePlayerSource.includes("holder.galleryImageReadiness.key.equals(galleryCacheKey(item, mediaIndex))")
+    && androidNativePlayerSource.includes("pager.getCurrentItem() != holder.index")
+    && !androidNativePlayerSource.includes("loadGalleryImage(holder, item, galleryIndex, direction);\n      if (currentGallery) scheduleGalleryAutoAdvance(holder, item, galleryIndex);"), "Android gallery images must start their four-second visible budget after the current keyed image is painted on the selected bound page");
+  assert(androidNativePlayerSource.includes("liked ? R.drawable.ic_short_heart : R.drawable.ic_short_heart_outline"), "Android native author tiles must distinguish liked and unliked works with solid and outline hearts");
+  assert(!androidNativePlayerSource.includes('badge.setBackground(roundedDrawable(0x99000000'), "Android native author tile hearts must not restore a dark pill background");
+  assert(androidCardActionMetricSource.includes("Boolean(video.actions?.liked)") && androidCardActionMetricSource.includes('liked ? "heart" : "heartOutline"'), "Android work grids must render each video's real liked state instead of guessing from the active page");
+  assert(androidNativeFeedContractSource.includes("liked: Boolean(item.actions?.liked)") && androidNativeFeedContractSource.includes("collected: Boolean(item.actions?.collected)"), "Android native feed bridge must preserve both server-backed action states");
+  assert(androidNativeFeedContractJavaSource.includes('actions.optBoolean("liked", false)') && androidNativeFeedContractJavaSource.includes('actions.optBoolean("collected", false)') && androidNativeFeedModelsSource.includes("boolean libraryLiked;") && androidNativeFeedModelsSource.includes("boolean userCollected;"), "Android native models must keep downloaded-library likes distinct from the two server-backed user actions");
+  assert(androidNativePlayerSource.includes("NativeShortVideoActionState") && androidNativePlayerSource.includes('payload.put("active", mutation.active)') && androidNativePlayerSource.includes("completeFailure(mutation)") && !androidNativePlayerSource.includes("item.likes + (!item.libraryLiked"), "Android action mutations must send explicit active values and roll back through the generation state machine without double-counting metrics");
+  assert(androidNativeFeedSource.includes("stringifyNativeShortVideoFeed") && androidNativeFeedContractSource.includes("item.mobileStreamUrl || item.streamUrl"), "Android feeds must use the server-resolved stable mobile rendition without changing identity during playback");
+  assert(androidNativeFeedContractJavaSource.includes('row.optString("mobileStreamUrl", "")') && androidNativeFeedContractJavaSource.includes("mobilePlaybackUrl(row, baseUrl)"), "native pagination must preserve the server-resolved mobile rendition beyond the initial WebView payload");
+  assert(androidNativePlayerSource.includes('Log.i(TAG, "reuse " + oldIndex + " -> " + index') && androidNativePlayerSource.includes("if (key == centerIndex) continue") && !androidNativePlayerSource.includes("primeNeighborPlayer") && !androidNativePlayerSource.includes("primeRequestedIndexes"), "Android short-video playback must reuse one decoder and prefetch bytes without secretly playing adjacent videos");
+  assert(androidNativePlayerSource.includes("scheduleVideoPrefetch(index + 1)") && androidNativePlayerSource.includes("NEXT_VIDEO_PREFETCH_BYTES = 4L * 1024L * 1024L"), "Android short-video playback must retain bounded next-item data prefetch");
+  assert(androidNativePlayerSource.includes("playbackFallback.handle(player, videos.get(index), error") && androidNativePlaybackFallbackSource.includes('SMOOTH_RENDITION = "mobile-2560-h264-v4-pinned"') && androidNativePlaybackFallbackSource.includes("/media/short-video-smooth/") && androidNativePlaybackFallbackSource.includes("reportIssue(item, error)"), "Android short-video HEVC decode failures must switch once to the bounded H.264 smooth rendition and report the observed issue for caching");
+  assert(androidNativePlayerSource.includes("cachedMediaUri(playbackFallback.playbackUrl(item))") && androidNativePlayerSource.includes("playbackFallback.mediaUri(player, item)") && androidNativePlaybackFallbackSource.includes("fallbackIds.contains(item.id)"), "Android short-video retries must keep using the compatibility rendition instead of looping on the unsupported source URL");
+  assert(androidNativePlaybackFallbackSource.includes("scheduleRetry(player, item, shouldPlay, binding)")
+    && androidNativePlaybackFallbackSource.includes("isTemporaryNetworkError(error)")
+    && androidNativePlaybackFallbackSource.includes("isDecodeCapabilityError(error)")
+    && androidNativePlaybackFallbackSource.includes("retryUrl(failedUrl, attempt)")
+    && androidNativePlaybackFallbackSource.includes("!isBound(player, binding) || !failedUrl.equals(binding.url)")
+    && androidNativePlaybackFallbackSource.includes("AUTO_RETRIES = 4"), "native transient retries must retain the current URL and logical source binding separately from decoder fallback");
+  assert(androidNativePlayerLayoutSource.includes('app:surface_type="surface_view"') && !androidNativePlayerLayoutSource.includes('app:surface_type="texture_view"'), "Android short-video playback must use the lower-power SurfaceView path");
+  assert(androidListControllerSource.includes("appendListVideos(appendedVideos)") && androidListSource.includes("function appendListVideos(videos = [])") && androidListSource.includes("grid.append(renderCard(video))"), "Android list pagination must append only new cards instead of rebuilding every cover");
+  assert(/if \(preserveShell\)\s*\{\s*setListRefreshing\(true\);/.test(androidListControllerSource) && androidListControllerSource.includes("已保留当前内容") && androidListSource.includes('shell.setAttribute("aria-busy", "true")'), "Android feed switches must retain the mounted list and mark it busy until replacement data arrives");
+  assert(androidListControllerSource.includes("const { api, getActiveUrl, listState, showView } = context"), "Android short-video search submit must receive the showView navigation dependency");
+  assert(androidListSource.includes("搜索历史") && androidListSource.includes("short-video-search-suggestions"), "Android short-video search must expose history and live suggestions");
+
+  const { createShortVideoViews } = await import("../android-client/www/modules/short-videos/index.js");
+  const views = createShortVideoViews({
+    els: {},
+    getActiveUrl: () => "http://127.0.0.1:29998",
+    goBack() {},
+    setActiveBottom() {},
+    showView() {}
+  });
+  assert.deepEqual(
+    Object.keys(views).sort(),
+    ["deactivate", "getSearchState", "renderList", "renderSearch", "submitSearch"],
+    "short-video public contract changed"
+  );
+  assert.equal(views.getSearchState().authorAccountStatus, "all", "Android short-video state must initialize account status independently from following filters");
+
+  const appSource = readNormalized(path.join(root, "android-client", "www", "app.js"));
+  assert(!appSource.includes("shortVideoBrowser"), "Android shell must not retain the legacy WebView playback route");
+  assert(appSource.includes("canonicalShortVideoViewParams(view, params)") && appSource.includes('account: query.get("account") || "all"'), "Android shell routes must parse and canonicalize account=banned links");
+  assert(
+    appSource.includes("shortVideoViews?.deactivate?.()")
+      || appSource.includes("androidModuleRegistry?.deactivateExcept(currentView, currentViewParams)"),
+    "Android shell must deactivate short-video transient state when leaving the module"
+  );
+
+  console.log(`short-video-client: ok (${requiredParts.length} parts, ${sourceFiles(moduleDir).length} JS files)`);
 }
-for (const [source, limit, label] of [
-  [androidNativeDeleteControllerSource, 340, "delete controller"],
-  [androidNativeDeleteTransportSource, 130, "delete transport"],
-  [androidNativeDeleteJobStateSource, 110, "delete job state"],
-  [androidNativeDeleteStatusViewSource, 100, "delete status view"]
-]) {
-  const lineCount = source.split(/\r?\n/).length;
-  advisories.check(lineCount <= limit, `Android ${label} is over ${limit} lines (${lineCount}); review its responsibilities without weakening delete recovery behavior`);
-}
-assert(androidPlayerPluginSource.includes("EXTRA_OPEN_AUTHOR_PANEL") && androidPlayerPluginSource.includes('call.getBoolean("openAuthorPanel", false)'), "Android player plugin must pass the native author homepage flag");
-assert(androidNativePlayerSource.includes("if (openAuthorPanelOnStart) openInitialAuthorScreen(initialIndex)"), "Android native author entry must render the author screen before starting playback");
-assert(androidNativeFeedContractSource.includes("following: Boolean(item.author?.following)") && androidNativePlayerSource.includes("authorFollowEndpoint(item)") && androidNativePlayerSource.includes('button.setText(following ? "已关注" : "已取关")'), "Android author detail must use the synchronized one-tap follow state action");
-assert(androidNativePlayerSource.includes('Log.i(TAG, "author direct "') && !androidNativePlayerSource.includes("openAuthorPanelIfRequested()"), "Android native author entry must not expose a delayed first-video transition");
-assert(androidNativePlayerSource.includes("screen.hasPlaybackContext && isSameVideo(item, currentAuthorItem(screen))"), "Direct author entry must not label the seed video as currently playing");
-assert(androidNativePlayerSource.includes("LinearLayout profileSection = new LinearLayout(this)") && androidNativePlayerSource.includes("animateAuthorProfileSection(profileSection"), "Android native author profile details must collapse as one stable surface");
-assert(androidNativePlayerSource.includes("profileTransitionGestureId") && androidNativePlayerSource.includes("screen.worksGestureId != profileTransitionGestureId[0]") && androidNativePlayerSource.includes("public boolean dispatchTouchEvent(MotionEvent event)") && androidNativePlayerSource.includes("screen.worksGestureDirection") && androidNativePlayerSource.includes("screen.worksScrollY >= dp(160)") && androidNativePlayerSource.includes("screen.worksScrollY <= dp(8)"), "Android native author profile collapse must consume one dispatched touch gesture per transition and use wide hysteresis");
-assert(androidNativePlayerSource.includes("profileTransitionBlockedUntil") && androidNativePlayerSource.includes("now + 520L") && androidNativePlayerSource.includes("profileTransitionGestureId[0] = screen.worksGestureId"), "Android native author profile transition must be non-reentrant while animation and layout settle");
-assert(androidNativePlayerSource.includes("resetAuthorWorksScrollToTop(screen)") && androidNativePlayerSource.includes("ViewGroup.FOCUS_BLOCK_DESCENDANTS") && androidNativePlayerSource.includes("scroll.fling(0)") && androidNativePlayerSource.includes("scroll.fullScroll(View.FOCUS_UP)") && androidNativePlayerSource.includes("scroll.postOnAnimation") && androidNativePlayerSource.includes("profileSection.postDelayed"), "Android native author profile expansion must stop inertial and focus compensation scrolling and restore the works grid to its true top after layout settles");
-assert(!androidNativePlayerSource.includes("hero.setVisibility(collapsed ? View.GONE : View.VISIBLE)"), "Android native author scrolling must not restore multi-view visibility flicker");
-assert(androidNativePlayerSource.includes("grid.setPadding(gridHorizontalPadding, dp(6), gridHorizontalPadding, dp(8))"), "Android native author works grid must keep equal horizontal padding");
-assert(androidNativePlayerSource.includes("(screenWidth - gridHorizontalPadding * 2) / 3"), "Android native author works tiles must share the centered grid width");
-assert(androidNativePlayerSource.includes("topSearchButton = new ImageView(this)"), "Android native player search should stay a compact icon instead of a wide web-style pill");
-assert(!androidNativePlayerSource.includes('holder.rail.addView(railAction(android.R.drawable.ic_lock_silent_mode_off, "原声"'), "Android native player rail must not expose an external original-video link");
-assert(!androidNativePlayerSource.includes('holder.rail.addView(railAction(android.R.drawable.ic_menu_manage, "更多"'), "Android native player rail must rely on stage long-press for playback tools");
-advisories.check(androidNativePlayerSource.includes("icon.setBackgroundColor(Color.TRANSPARENT)"), "Android native player rail icons no longer use the former transparent background; review the visual treatment");
-const galleryImagePaintSource = androidNativePlayerSource.slice(androidNativePlayerSource.indexOf("private void showGalleryBitmap("), androidNativePlayerSource.indexOf("private boolean isGalleryImageReady("));
-assert(androidNativePlayerSource.includes("GALLERY_IMAGE_AUTO_ADVANCE_MS = 4000")
-  && galleryImagePaintSource.includes("holder.cover.setImageBitmap(bitmap)")
-  && galleryImagePaintSource.includes("holder.galleryImageReadiness.ready = true")
-  && galleryImagePaintSource.indexOf("holder.cover.setImageBitmap(bitmap)") < galleryImagePaintSource.indexOf("holder.galleryImageReadiness.ready = true")
-  && galleryImagePaintSource.includes("if (holder.index == currentIndex) scheduleGalleryAutoAdvance(holder, item, galleryIndex)")
-  && androidNativePlayerSource.includes("if (!isGalleryImageReady(holder, item, mediaIndex)) return;")
-  && androidNativePlayerSource.includes("holder.galleryImageReadiness.key.equals(galleryCacheKey(item, mediaIndex))")
-  && androidNativePlayerSource.includes("pager.getCurrentItem() != holder.index")
-  && !androidNativePlayerSource.includes("loadGalleryImage(holder, item, galleryIndex, direction);\n      if (currentGallery) scheduleGalleryAutoAdvance(holder, item, galleryIndex);"), "Android gallery images must start their four-second visible budget after the current keyed image is painted on the selected bound page");
-assert(androidNativePlayerSource.includes("liked ? R.drawable.ic_short_heart : R.drawable.ic_short_heart_outline"), "Android native author tiles must distinguish liked and unliked works with solid and outline hearts");
-assert(!androidNativePlayerSource.includes('badge.setBackground(roundedDrawable(0x99000000'), "Android native author tile hearts must not restore a dark pill background");
-assert(androidCardActionMetricSource.includes("Boolean(video.actions?.liked)") && androidCardActionMetricSource.includes('liked ? "heart" : "heartOutline"'), "Android work grids must render each video's real liked state instead of guessing from the active page");
-assert(androidNativeFeedContractSource.includes("liked: Boolean(item.actions?.liked)") && androidNativeFeedContractSource.includes("collected: Boolean(item.actions?.collected)"), "Android native feed bridge must preserve both server-backed action states");
-assert(androidNativeFeedContractJavaSource.includes('actions.optBoolean("liked", false)') && androidNativeFeedContractJavaSource.includes('actions.optBoolean("collected", false)') && androidNativeFeedModelsSource.includes("boolean libraryLiked;") && androidNativeFeedModelsSource.includes("boolean userCollected;"), "Android native models must keep downloaded-library likes distinct from the two server-backed user actions");
-assert(androidNativePlayerSource.includes("NativeShortVideoActionState") && androidNativePlayerSource.includes('payload.put("active", mutation.active)') && androidNativePlayerSource.includes("completeFailure(mutation)") && !androidNativePlayerSource.includes("item.likes + (!item.libraryLiked"), "Android action mutations must send explicit active values and roll back through the generation state machine without double-counting metrics");
-assert(androidNativeFeedSource.includes("stringifyNativeShortVideoFeed") && androidNativeFeedContractSource.includes("item.mobileStreamUrl || item.streamUrl"), "Android feeds must use the server-resolved stable mobile rendition without changing identity during playback");
-assert(androidNativeFeedContractJavaSource.includes('row.optString("mobileStreamUrl", "")') && androidNativeFeedContractJavaSource.includes("mobilePlaybackUrl(row, baseUrl)"), "native pagination must preserve the server-resolved mobile rendition beyond the initial WebView payload");
-assert(androidNativePlayerSource.includes('Log.i(TAG, "reuse " + oldIndex + " -> " + index') && androidNativePlayerSource.includes("if (key == centerIndex) continue") && !androidNativePlayerSource.includes("primeNeighborPlayer") && !androidNativePlayerSource.includes("primeRequestedIndexes"), "Android short-video playback must reuse one decoder and prefetch bytes without secretly playing adjacent videos");
-assert(androidNativePlayerSource.includes("scheduleVideoPrefetch(index + 1)") && androidNativePlayerSource.includes("NEXT_VIDEO_PREFETCH_BYTES = 4L * 1024L * 1024L"), "Android short-video playback must retain bounded next-item data prefetch");
-assert(androidNativePlayerSource.includes("playbackFallback.handle(player, videos.get(index), error") && androidNativePlaybackFallbackSource.includes('SMOOTH_RENDITION = "mobile-2560-h264-v4-pinned"') && androidNativePlaybackFallbackSource.includes("/media/short-video-smooth/") && androidNativePlaybackFallbackSource.includes("reportIssue(item, error)"), "Android short-video HEVC decode failures must switch once to the bounded H.264 smooth rendition and report the observed issue for caching");
-assert(androidNativePlayerSource.includes("cachedMediaUri(playbackFallback.playbackUrl(item))") && androidNativePlayerSource.includes("playbackFallback.mediaUri(player, item)") && androidNativePlaybackFallbackSource.includes("fallbackIds.contains(item.id)"), "Android short-video retries must keep using the compatibility rendition instead of looping on the unsupported source URL");
-assert(androidNativePlaybackFallbackSource.includes("scheduleRetry(player, item, shouldPlay, binding)")
-  && androidNativePlaybackFallbackSource.includes("isTemporaryNetworkError(error)")
-  && androidNativePlaybackFallbackSource.includes("isDecodeCapabilityError(error)")
-  && androidNativePlaybackFallbackSource.includes("retryUrl(failedUrl, attempt)")
-  && androidNativePlaybackFallbackSource.includes("!isBound(player, binding) || !failedUrl.equals(binding.url)")
-  && androidNativePlaybackFallbackSource.includes("AUTO_RETRIES = 4")
-  && webPlaybackRenditionPolicySource.includes("function retrySmoothFallback") && webPlaybackRenditionPolicySource.includes("shortVideoSmoothRetryCount") && webPlaybackRenditionPolicySource.includes("smooth-rendition-retry-${attempt}"), "web smooth retries must remain bounded, and native transient retries must retain the current URL and logical source binding separately from decoder fallback");
-assert(androidNativePlayerLayoutSource.includes('app:surface_type="surface_view"') && !androidNativePlayerLayoutSource.includes('app:surface_type="texture_view"'), "Android short-video playback must use the lower-power SurfaceView path");
-assert(androidListControllerSource.includes("appendListVideos(appendedVideos)") && androidListSource.includes("function appendListVideos(videos = [])") && androidListSource.includes("grid.append(renderCard(video))"), "Android list pagination must append only new cards instead of rebuilding every cover");
-assert(/if \(preserveShell\)\s*\{\s*setListRefreshing\(true\);/.test(androidListControllerSource) && androidListControllerSource.includes("已保留当前内容") && androidListSource.includes('shell.setAttribute("aria-busy", "true")'), "Android feed switches must retain the mounted list and mark it busy until replacement data arrives");
-assert(androidListControllerSource.includes("const { api, getActiveUrl, listState, showView } = context"), "Android short-video search submit must receive the showView navigation dependency");
-assert(androidListSource.includes("搜索历史") && androidListSource.includes("short-video-search-suggestions"), "Android short-video search must expose history and live suggestions");
-
-const views = createShortVideoViews({
-  els: {},
-  getActiveUrl: () => "http://127.0.0.1:29998",
-  goBack() {},
-  setActiveBottom() {},
-  showView() {}
-});
-assert.deepEqual(
-  Object.keys(views).sort(),
-  ["deactivate", "getSearchState", "renderList", "renderSearch", "submitSearch"],
-  "short-video public contract changed"
-);
-assert.equal(views.getSearchState().authorAccountStatus, "all", "Android short-video state must initialize account status independently from following filters");
-
-const appSource = readNormalized(path.join(root, "android-client", "www", "app.js"));
-assert(!appSource.includes("shortVideoBrowser"), "Android shell must not retain the legacy WebView playback route");
-assert(appSource.includes("canonicalShortVideoViewParams(view, params)") && appSource.includes('account: query.get("account") || "all"'), "Android shell routes must parse and canonicalize account=banned links");
-assert(
-  appSource.includes("shortVideoViews?.deactivate?.()")
-    || appSource.includes("androidModuleRegistry?.deactivateExcept(currentView, currentViewParams)"),
-  "Android shell must deactivate short-video transient state when leaving the module"
-);
-
-console.log(`short-video-client: ok (${requiredParts.length} parts, ${sourceFiles(moduleDir).length} JS files)`);
 
 function sourceFiles(dir) {
   return fs.readdirSync(dir, { recursive: true, withFileTypes: true })
@@ -1013,7 +1001,7 @@ function verifyWebDedicatedEntry() {
   assert(indexSource.includes('document.documentElement.classList.add("app-module-loading")') && !indexSource.includes('if (!shortVideoEntry) document.documentElement.classList.add("app-module-loading")'), "short-video routes must share the initial visibility guard");
   assert(entrySource.includes("await bootShortVideoApp().catch"), "short-video startup must keep its initial route hidden until the route is ready");
   assert(playerSource.includes('from "./state.js?v=') && playerSource.includes("ensureShortVideoState(state"), "the Web short-video composition root must delegate state normalization and persistence helpers");
-  assert(playerSource.includes("createShortVideoCollectionsController") && playerSource.includes('railButton("清单"') && collectionsControllerSource.includes('className = "short-video-collection-sidebar"') && collectionsControllerSource.includes('method: "PATCH"') && collectionsControllerSource.includes('method: "DELETE"'), "Web collections must stay in a dedicated controller while exposing sidebar, picker, rename, and removal behavior");
+  assert(playerSource.includes("createShortVideoCollectionsController") && playbackSettingsSource.includes('playbackSettingsAction("加入清单"') && collectionsControllerSource.includes('className = "short-video-collection-sidebar"') && collectionsControllerSource.includes('method: "PATCH"') && collectionsControllerSource.includes('method: "DELETE"'), "Web collections must stay in a dedicated controller while exposing sidebar, picker, rename, and removal behavior");
   assert(collectionsControllerSource.includes("retryShortVideoCollectionRequest") && collectionsControllerSource.includes("const collectionApi ="), "Web collection requests must use the bounded BUSY retry helper");
   assert(collectionRequestSource.includes("Number(error?.status) === 503") && collectionRequestSource.includes("error?.retryable === true") && collectionRequestSource.includes("3100"), "Web collection retries must be finite and limited to explicitly retryable 503 responses");
   assert(webApiSource.includes("error.status = response.status") && webApiSource.includes("payload.retryable === true"), "Web API errors must retain sanitized collection retry metadata");
@@ -1115,6 +1103,7 @@ function verifyWebDedicatedEntry() {
   assert(shortVideoRuntimeSource.includes("SHORT_VIDEO_STREAM_CHUNK_BYTES = 1 * 1024 * 1024") && shortVideoRuntimeSource.includes("SHORT_VIDEO_INITIAL_STREAM_CHUNK_BYTES = 2 * 1024 * 1024") && shortVideoRuntimeSource.includes("SHORT_VIDEO_STARTUP_CACHE_BYTES = 2 * 1024 * 1024") && shortVideoRuntimeSource.includes("queueStartupVideoCandidates") && shortVideoRuntimeSource.includes("cachedStartupVideoFile") && shortVideoRuntimeSource.includes("totalSize: descriptor.expectedSize"), "short-video playback must give the initial first-GOP request two megabytes, then return to one-megabyte response ranges while retaining the SSD startup prefix");
   assert(shortVideoRuntimeSource.includes('"X-FanHao-Media-Cache": file.cachedStartup ? "startup" : "source"'), "short-video ranges must identify only startup-prefix and source paths for live verification");
   assert(playerSource.includes("function shortVideoPlaybackUrl") && playerSource.includes("createShortVideoPlaybackRenditionPolicy") && playbackRenditionPolicySource.includes("smoothFallbackIds.has") && playbackRenditionPolicySource.includes('source.replace("/media/short-video/", "/media/short-video-smooth/")') && playbackRenditionPolicySource.includes('rendition=2k30-v3-pinned'), "web playback must use the source first and switch only observed failures to the cache-versioned smooth rendition");
+  assert(playbackRenditionPolicySource.includes("function retrySmoothFallback") && playbackRenditionPolicySource.includes("shortVideoSmoothRetryCount") && playbackRenditionPolicySource.includes("smooth-rendition-retry-${attempt}"), "web smooth retries must remain bounded");
   assert(shortVideoRuntimeSource.includes("queueSmoothVideoCandidates") && shortVideoRuntimeSource.includes("buildSmoothVideoCache") && shortVideoRuntimeSource.includes('"X-FanHao-Playback-Rendition"') && shortVideoRuntimeSource.includes('"smooth-2k30"'), "observed playback failures must be able to build and expose a diagnostic H.264 30fps rendition");
   assert(shortVideoRuntimeSource.includes("SHORT_VIDEO_SMOOTH_CACHE_BACKLOG_LIMIT = 512") && shortVideoRuntimeSource.includes("SHORT_VIDEO_SMOOTH_CACHE_PAGE_SIZE = 256") && shortVideoRuntimeSource.includes("SHORT_VIDEO_SMOOTH_CACHE_REFILL_LOW_WATERMARK = 256") && shortVideoRuntimeSource.includes("smoothWarmupWorker.queryCount()") && shortVideoRuntimeSource.includes("smoothWarmupWorker.queryCandidates(pageLimit, smoothVideoCandidateScanOffset)") && shortVideoSmoothWarmupWorkerSource.includes("catalogStore.smoothPlaybackCandidateCount()") && shortVideoSmoothWarmupWorkerSource.includes("catalogStore.smoothPlaybackCandidates(message.limit, message.offset)") && shortVideoSmoothWarmupWorkerClientSource.includes('return request("candidates", { limit, offset })') && shortVideoStoreSource.includes("function reportSmoothPlaybackIssue") && shortVideoStoreSource.includes("CROSS JOIN short_videos video ON video.id = issue.video_id") && shortVideoStoreSource.includes("issue.active = 1") && shortVideoRuntimeSource.includes("smoothVideoCandidateBacklog") && shortVideoRuntimeSource.includes("refillSmoothVideoCandidateBacklog()"), "only videos with an observed playback issue must page through the bounded worker-backed background backlog");
   assert(shortVideoRuntimeSource.includes("smoothVideoResolvedVersions") && shortVideoRuntimeSource.includes("smoothVideoCandidateVersion(video)") && shortVideoRuntimeSource.includes("rememberSmoothVideoResolved(id, descriptor)") && shortVideoRuntimeSource.includes("smoothVideoResolvedVersions.get(id) === version"), "smooth rendition candidates must remember the resolved source version and avoid requeueing already generated files");
@@ -1139,7 +1128,7 @@ function verifyWebDedicatedEntry() {
   assert(shortVideoStateSource.includes('["collection", "likes", "transcoding"].includes(state.shortVideo.mode)'), "short-video state normalization must preserve collection and transcode management modes during app startup");
   assert(playerSource.includes("createShortVideoTranscodeManagementPage") && playerSource.includes('route.shortVideoMode === "transcoding"') && transcodeManagementPageSource.includes("view.mount(page)") && transcodeStatusViewSource.includes("/api/short-videos/playback-cache-status") && transcodeStatusViewSource.includes("FFmpeg 转码管理") && transcodeStatusViewSource.includes("renderCurrentJobs") && transcodeStatusViewSource.includes("renderPipeline") && transcodeStatusViewSource.includes("renderRecent"), "the dedicated transcode page must show live work, explain the pipeline, and retain recent in-memory outcomes");
   assert(transcodeStatusViewSource.includes("autoRefreshEnabled") && transcodeStatusViewSource.includes('content?.querySelector("details[open]")') && transcodeStatusViewSource.includes("hasDialogSelection") && transcodeStatusViewSource.includes("copyText(valueText)"), "the transcode status window must pause DOM replacement during selection or expanded paths and provide one-click path copying");
-  assert(transcodeStatusViewSource.includes("hasMountedStatusRegions") && transcodeStatusViewSource.includes("replaceStatusRegion") && transcodeStatusViewSource.includes("regionSignatures[name] === signature") && transcodeStatusViewSource.includes("renderError(error, !latestData)") && transcodeStatusViewSource.includes("const showBusy = Boolean(options.force)"), "one-second transcode polling must preserve unchanged page regions and the manual refresh label instead of flashing the entire management page");
+  assert(transcodeStatusViewSource.includes("hasMountedStatusRegions") && transcodeStatusViewSource.includes("replaceStatusRegion") && transcodeStatusViewSource.includes("regionSignatures[name] === signature") && /renderError\(error(?:\?\.message)?, !latestData\)/.test(transcodeStatusViewSource) && transcodeStatusViewSource.includes("const showBusy = Boolean(options.force)"), "one-second transcode polling must preserve unchanged page regions and the manual refresh label instead of flashing the entire management page");
   assert(transcodeStatusViewSource.includes("sourceQualityDescription") && transcodeStatusViewSource.includes("targetQualityDescription") && transcodeStatusViewSource.includes("scaledDimensions") && transcodeStatusViewSource.includes('return "4K / 2160p"') && transcodeStatusViewSource.includes('return "2K / 1440p"'), "transcode diagnostics must distinguish source resolution from the actual scaled playback rendition");
   assert(shortVideoRuntimeSource.includes('url.pathname === "/api/short-videos/playback-cache-control"') && shortVideoRuntimeSource.includes("setSmoothVideoPausedByUser") && shortVideoRuntimeSource.includes("pausedByUser: smoothVideoPausedByUser") && transcodeStatusViewSource.includes("停止转码") && transcodeStatusViewSource.includes("恢复转码") && transcodeStatusViewSource.includes("/api/short-videos/playback-cache-control"), "the status window must explicitly pause and resume the background transcode scheduler");
   assert(shortVideoRuntimeSource.includes('"-progress", "pipe:2"') && shortVideoRuntimeSource.includes("updateSmoothVideoProgress(job, key, value)") && shortVideoRuntimeSource.includes("activeJobs,") && shortVideoRuntimeSource.includes("smoothVideoRecentJobs"), "concurrent FFmpeg smooth-cache jobs must expose parsed progress, rich active-job metadata, and recent outcomes");
@@ -1273,14 +1262,13 @@ function verifyWebDedicatedEntry() {
   }
   assert(playerSource.includes("function ensureShortVideoPlaybackSettings") && playerSource.includes("playback-settings.js?v=") && playerSource.includes("ensureShortVideoPlaybackSettings()") && playbackSettingsSource.includes("function showPlaybackSettings") && playbackSettingsSource.includes("播放速度") && playbackSettingsSource.includes("删除同组"), "the full playback settings sheet must stay outside the startup bundle");
   assert(playerSource.includes("function scheduleShortVideoPlaybackSettingsWarmup") && playerSource.includes('markShortVideoPerformance("playback-settings-warm-ready")') && playerSource.includes('window.requestIdleCallback(warm, { timeout: 700 })') && playerSource.includes('if (!player.classList.contains("is-ghost") && isCurrentShortVideo(video))'), "playback settings must warm only after the visible video has revealed its first frame");
-  assert(playerSource.includes("function ensureShortVideoAuthorPanel") && playerSource.includes("author-panel.js?v=") && playerSource.includes('markShortVideoPerformance("author-panel-module-ready")') && authorPanelSource.includes("function showAuthorPanel") && authorPanelSource.includes("function shortVideoRelatedView") && authorPanelSource.includes("function shortVideoInsightView"), "author, related, recognition, topic, and sound panels must stay outside the direct-video startup bundle");
+  assert(playerSource.includes("function ensureShortVideoAuthorPanel") && playerSource.includes("author-panel.js?v=") && playerSource.includes('markShortVideoPerformance("author-panel-module-ready")') && authorPanelSource.includes("function showAuthorPanel") && authorPanelSource.includes("function shortVideoRelatedView") && authorPanelSource.includes("function shortVideoInsightView"), "author, related, content insight, topic, and sound panels must stay outside the direct-video startup bundle");
   assert(playerSource.includes("function ensureShortVideoGalleryPlayer") && playerSource.includes("gallery-player.js?v=") && playerSource.includes('markShortVideoPerformance("gallery-player-module-ready")') && playerSource.indexOf("if (ghost) return placeholder;") < playerSource.indexOf("ensureShortVideoGalleryPlayer().then") && galleryPlayerSource.includes("function renderGalleryPlayer"), "the gallery player must stay outside direct-video startup and adjacent ghost galleries must not load it early");
   assert(playerSource.includes("function ensureShortVideoListCards") && playerSource.includes("list-cards.js?v=") && playerSource.includes('markShortVideoPerformance("list-cards-module-ready")') && playerSource.includes("if (!append && !shortVideoListCards)") && listCardsSource.includes("function renderVideoCard") && listCardsSource.includes("function renderAuthorIndexCard"), "feed and author cards must load with list data instead of inflating direct-video startup");
   assert(viewerSource.includes(".short-video-browser.is-smart-fill .short-video-reel-panel:not(.is-gallery-post)") && viewerSource.includes(".short-video-browser.is-smart-fill .short-video-stage:not(.is-gallery-stage)") && viewerSource.includes("height: 100%"), "smart fill must expand the video stage into the current screen canvas without changing gallery layout");
   assert(viewerSource.includes(".short-video-player {") && viewerSource.includes("position: absolute") && viewerSource.includes("max-height: 100%") && viewerSource.includes("object-fit: contain"), "every video display mode must preserve the complete foreground frame without cropping");
   assert(viewerSource.includes(".short-video-stage:not(.is-gallery-stage)::before") && viewerSource.includes("filter: blur(30px) saturate(.9) brightness(.56)") && viewerSource.includes("transform: scale(1.08)"), "every contained short-video stage must fill empty space with an edge-safe Gaussian-blurred background");
   assert(playerSource.includes("当前浏览器不支持网页全屏"), "short-video fullscreen must explain unsupported browser environments instead of failing silently");
-  advisories.check(playerSource.indexOf("rail.append(authorRailButton(video))") < playerSource.indexOf("rail.append(aiButton)"), "short-video rail action order changed from author-before-AI; review priority and reachability");
   assert(actionsControllerSource.includes("animateRailActionButton(button, nextActive)") && viewerSource.includes("shortVideoRailActionPulse"), "short-video like and collect actions must provide optimistic Douyin-style motion feedback");
   assert(playerSource.includes("short-video-sound-rail-cover") && viewerSource.includes("shortVideoSoundRailSpin"), "short-video sound actions should use the real sound cover and playback motion");
   advisories.check(responsiveSource.includes(".short-video-sound-rail-cover") && responsiveSource.includes("border-width: 2px;"), "mobile sound-cover border treatment changed from the compact rail baseline; review fit");
@@ -1311,7 +1299,7 @@ function verifyWebDedicatedEntry() {
   assert(authorPagesSource.includes("short-video-author-page-back") && authorPagesSource.includes("returnToShortVideoAuthorIndex") && listSource.includes(".short-video-author-page-back") && responsiveSource.includes(".short-video-author-page-back"), "web author detail pages must expose a responsive in-app return path");
   assert(authorPagesSource.includes("createAuthorCollectorPoll") && authorPagesSource.includes('window.addEventListener("pagehide"') && playerSource.includes("syncAuthorCollectorRouteLifecycle") && playerSource.includes("cancelAuthorCollectorPolling();"), "author pages must delegate collector polling while binding it to route, video, and page lifecycle events");
   assert(listCardsSource.includes('button.setAttribute("aria-describedby"') && listCardsSource.includes("short-video-visually-hidden") && listSource.includes(".short-video-visually-hidden"), "banned author-card reasons must be programmatically associated with their card buttons");
-  assert(playerSource.includes("resolveShortVideoAuthor(requestedAuthorPage)") && playerSource.includes("state.shortVideo.authorDetail = { ...(state.shortVideo.authorDetail || {}), ...author }"), "direct author routes must resolve profile metadata even when the author has no local videos");
+  assert(playerSource.includes("if (!append && !options.authorStatusFilter && requestedAuthorPage) loadAuthorProfile(requestedAuthorPage)") && playerSource.includes("await resolveShortVideoAuthor(authorId)") && playerSource.includes("state.shortVideo.authorDetail = { ...previous, ...author, count: author.count ?? previous?.count }"), "direct author routes must resolve profile metadata even when the author has no local videos");
   assert(playerSource.includes("syncRelatedPanelCurrentItem") && authorPanelSource.includes("replaceVideoFromAuthorPanel(resolved?.video || video, panel, neighbors)"), "related short-video cards must switch the active work without closing the side panel");
   assert(authorPanelSource.includes("short-video-related-current"), "related short-video cards must expose the current item");
   advisories.check(viewerSource.includes("aspect-ratio: 4 / 3"), "related short-video thumbnails changed from the former 4:3 presentation; review the new crop");
@@ -1347,7 +1335,7 @@ function verifyWebDedicatedEntry() {
   assert(likeDistributionSource.includes("function renderDataHealth") && likeDistributionSource.includes("数据健康与高清审计") && likeDistributionSource.includes("当前库较审计多") && listSource.includes(".short-video-quality-audit-health"), "data health must expose live coverage and quality-audit drift instead of a fixed likes range");
   assert(likeDistributionSource.includes("short-video-distribution-legacy") && likeDistributionSource.includes("查看样本结构与点赞分布（研究用）"), "the descriptive long-tail chart must remain available without dominating the action dashboard");
   assert(likeDistributionSource.includes("function renderLikeDistributionDetailTable") && likeDistributionSource.includes('pending.textContent = "展开后生成研究图表…"') && likeDistributionSource.includes('legacy.addEventListener("toggle", scheduleLegacyBuild)') && likeDistributionSource.includes("legacyBody.replaceChildren(renderLikeDistributionLogChart(bins))") && likeDistributionSource.includes("window.requestAnimationFrame"), "the collapsed research-only distribution chart and table must be built lazily across animation frames instead of inflating the initial statistics DOM");
-  assert(playerSource.includes('railButton("识别"') && playerSource.includes('railButton(video.sound ? "原声" : "听抖音"'), "AI and sound actions must remain available from the side rail after caption cleanup");
+  assert(!playerSource.includes('railButton("识别"') && playerSource.includes('railButton(video.sound ? "原声" : "听抖音"'), "the side rail must keep its sound action and omit AI recognition");
   assert(authorPanelSource.includes('sort.className = "short-video-author-sort-select"') && authorPanelSource.includes('sort.setAttribute("aria-label", "作者作品排序")') && authorPanelSource.includes('params.set("sort", nextSort)') && authorPanelSource.includes("switchToAuthorWorksFeed(video, author, panel, authorWorksSort)") && viewerSource.includes(".short-video-author-sort-select"), "author side-panel works must expose server-backed sorting and preserve that order when entering the author feed");
   assert(playerSource.includes("disposeShortVideoMedia") && playerSourceLifecycleSource.includes('querySelectorAll?.("video, audio")'), "short-video work switches must explicitly stop both video and gallery background audio");
   const activePlayerSource = playerSource.slice(playerSource.indexOf("function activePlayer()"), playerSource.indexOf("function closeTransientPlayerControls()"));
@@ -1468,5 +1456,22 @@ function relative(filePath) {
   return path.relative(root, filePath).replaceAll(path.sep, "/");
 }
 
+if (!webOnly) await verifyAndroidParts();
+verifyWebDedicatedEntry();
+verifyWebShortVideoRouter();
+verifyWebAuthorRouteLifecycle();
+await verifyWebShortVideoLoadContract();
+await verifyWebAuthorCollectorPollLifecycle();
+if (webOnly) {
+  console.log("short-video-web-structure: dedicated entry, routing, author lifecycle, loading, and playback verified");
+} else {
+  await verifyNativeFeedContract();
+  await verifyNativeFeedActionResults();
+  await verifyAndroidAuthorAccountRoutes();
+  const { createShortVideoListController } = await import("../android-client/www/modules/short-videos/list/controller.js");
+  await verifyAndroidAuthorAccountRequests(createShortVideoListController);
+  await verifyAndroidSearchHintRequests(createShortVideoListController);
+  await verifyAndroidStructure();
+}
 advisories.flush();
 await import("./verify_short_video_delete_clients.mjs");

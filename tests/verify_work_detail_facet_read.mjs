@@ -22,6 +22,7 @@ const serverHelpers = new Function(`${helperSource}\nreturn {parseJsonArray,uniq
 assert.ok(process.argv.slice(2).every(value => value === "--legacy-detail-facets"));
 const negative = process.argv.includes("--legacy-detail-facets");
 const previous = {}, current = {}, production = {};
+let presenterBeforeAvatarRead;
 async function load(source, url, exported, label) {
   source = source.replace(/from (["'])(\.[^"']+)\1/g, (_all, quote, relative) => `from ${quote}${new URL(relative, url).href}${quote}`);
   source += `\n//# sourceURL=work-detail-facet-${label}.js\n`;
@@ -37,6 +38,12 @@ for (const [key, [file, exported, hash]] of Object.entries(owners)) {
     assert.equal(source.split("    detailFacetRow,").length, 2);
     source = source.replace("    detailFacetRow,", `    fixturePointCache: () => workInfoDetailFacetCache && ({ entries: workInfoDetailFacetCache.rows.size,
       bytes: workInfoDetailFacetCache.bytes, rows: [...workInfoDetailFacetCache.rows.values()].map(value => value.row) }),\n    detailFacetRow,`);
+  }
+  if (key === "presenter") {
+    const avatarReader = /  function loadPersonFallbackAvatar\(person\) \{[\s\S]+?\n  \}\n(?=\n  function publicWorkCoverAvatar\()/u;
+    const oldReader = old.match(avatarReader)?.[0];
+    assert.ok(oldReader && avatarReader.test(source));
+    presenterBeforeAvatarRead = await load(source.replace(avatarReader, () => oldReader), url, exported, "before-avatar-read");
   }
   production[key] = await load(source, url, exported, `current-${key}`);
   if (key === "detail") {
@@ -55,7 +62,7 @@ scratch.close();
 const statements = new WeakMap();
 const warn = console.warn;
 console.warn = (...args) => { assert.match(String(args[0]), /^\[core-work-info-(?:facets|detail)\]$/); warnings++; };
-const stats = () => ({ facetReads: 0, pointReads: 0, facetRows: 0, facetBytes: 0, metadataReads: 0, detailReads: 0, fieldsInputBytes: 0 });
+const stats = () => ({ facetReads: 0, pointReads: 0, facetRows: 0, facetBytes: 0, metadataReads: 0, detailReads: 0, detailRows: 0, fieldsInputBytes: 0 });
 DatabaseSync.prototype.prepare = function (sql, ...args) {
   if (active) active.fault?.("prepare", sql);
   const statement = nativePrepare.call(this, sql, ...args);
@@ -72,7 +79,10 @@ statementPrototype.all = function (...args) {
       f.stats.facetReads++; f.stats.pointReads += Number(sql.includes("AND w.id = ?")); f.stats.facetRows += rows.length;
       for (const row of rows) for (const value of Object.values(row)) if (typeof value === "string") f.stats.facetBytes += Buffer.byteLength(value);
     } else if (/^PRAGMA /i.test(sql)) f.stats.metadataReads++;
-    else if (sql.includes("source_info_id")) f.stats.detailReads++;
+    else if (sql.includes("source_info_id")) {
+      f.stats.detailReads++;
+      f.stats.detailRows += rows.length;
+    }
     f.afterRead?.(metadata, rows);
   }
   return rows;
@@ -83,7 +93,7 @@ DatabaseSync.prototype.exec = function (sql, ...args) {
 };
 const parse = serverHelpers.parseJsonArray, unique = serverHelpers.uniqueTextArray;
 function database(count = 2) { const db = createWorkInfoDatabase({ count }); db.exec("CREATE INDEX fixture_local_work_id ON local_works(work_id)"); databases.push(db); return db; }
-function fixture(factories = current, { db = database(), person = false, provider = null } = {}) {
+function fixture(factories = current, { db = database(), person = false, provider = null, fallbackWorkCount = 0 } = {}) {
   const f = { db, stamp: "initial", stats: stats(), fault: null, afterRead: null, parseFault: null };
   f.run = callback => { const prior = active; active = f; try { return callback(); } finally { active = prior; } };
   f.reset = () => { f.stats = stats(); };
@@ -91,14 +101,20 @@ function fixture(factories = current, { db = database(), person = false, provide
     displayWorkTitle: value => value || "", parseJsonArray: value => { f.parseFault?.(value); if (typeof value === "string") f.stats.fieldsInputBytes += Buffer.byteLength(value); return parse(value); },
     parseJsonTextArray: serverHelpers.parseJsonTextArray, uniqueTextArray: unique, publicRemoteUrl: value => value || "",
     proxiedRemoteImageUrl: value => value || "", proxiedRemoteImageUrlArray: value => value || [], renderInfoMetadataText });
-  f.works = new Map(["1", "2", "3"].map(id => [id, { id, personId: person ? "1" : "", title: `Local ${id}`, directoryName: `AA-${id}`,
+  const workIds = Array.from({ length: fallbackWorkCount || 3 }, (_, index) => String(index + 1));
+  f.works = new Map(workIds.map(id => [id, { id, personId: person ? "1" : "", title: `Local ${id}`, directoryName: `AA-${id}`,
     relativePath: `Synthetic/AA-${id}`, videos: [], images: [], infos: [], videoCount: 0, playableCount: 0, imageCount: 0, infoCount: 0, modifiedAt: "2026" }]));
-  const actor = { id: "1", name: "Synthetic", works: ["1", "2"], sourcePaths: ["Synthetic"], workCount: 2 };
+  const actor = { id: "1", name: "Synthetic", works: fallbackWorkCount ? workIds : ["1", "2"], sourcePaths: ["Synthetic"], workCount: fallbackWorkCount || 2 };
   f.library = { scannedAt: "scan", peopleById: new Map(person ? [["1", actor]] : []), worksById: f.works, filesById: new Map() };
   const progress = { getWorkProgress: () => null, getVideoProgress: () => null };
   f.presenter = factories.presenter({ getLibrary: () => f.library, displayPersonForWork: () => person ? actor : null,
-    actorProfileRow: () => null, publicActorProfile: () => null, publicActorProfileSnapshot: () => ({ profile: null, avatar: { avatarUrl: "/synthetic/avatar.svg" } }),
-    publicCoreWorkCover: () => null, manualCoverStateService: { manualCoverForWork: () => null }, favoriteStateService: { publicFavoriteForWork: () => null },
+    actorProfileRow: () => null, publicActorProfile: () => null,
+    publicActorProfileSnapshot: () => ({ profile: null, avatar: fallbackWorkCount ? null : { avatarUrl: "/synthetic/avatar.svg" } }),
+    publicCoreWorkCover: id => f.coreCovers?.get(id) || null,
+    manualCoverStateService: { manualCoverForWork: work => f.manualCovers?.get(work.id) || null }, favoriteStateService: { publicFavoriteForWork: () => null },
+    prewarmWorkInfoDetails: works => f.info.prewarmDetailRows(works.map(work => work.id), { includeMetadata: false }),
+    withWorkInfoReadStatus: f.info.withReadStatus, workInfoReadCacheable: f.info.readCacheable,
+    getPersonFallbackAvatarStamp: () => f.stamp,
     playbackProgressService: progress, localWorkMarkers: () => [], isGPerson: () => false, displayWorkTitle: value => value || "",
     publicWorkInfoSummary: f.info.publicSummary, publicWorkInfoMetadata: f.info.publicMetadata,
     workInfoDetailRow: f.info.detailRow, workInfoFacetRow: f.info.facetRow, workInfoDetailFacetRow: f.info.detailFacetRow || f.info.facetRow,
@@ -124,6 +140,63 @@ function compareFacet(db, id, label, options = {}) {
   equal(old.run(() => old.info.facetRow(id)), next.point(id).value, label);
   assert.equal(db.isTransaction, false);
   return next;
+}
+
+function verifyDetailFallbackAvatar() {
+  const count = 48;
+  const db = database(count);
+  db.exec(`CREATE INDEX fixture_detail_people ON work_people(work_id,role);
+    CREATE INDEX fixture_detail_makers ON work_makers(work_id,role);
+    CREATE INDEX fixture_detail_series ON work_series(work_id);
+    CREATE INDEX fanhao_images.fixture_detail_images ON images(owner_type,owner_id,kind);`);
+  const fixtureFor = (factories, { local, indexed, manual }) => {
+    const f = fixture(factories, { db, person: true, fallbackWorkCount: count });
+    if (local) f.works.get(local).coverId = `local-${local}`;
+    if (indexed) f.coreCovers = new Map([["1", { coverUrl: "/synthetic/indexed.svg", source: "fixture_index" }]]);
+    if (manual) f.manualCovers = new Map([["1", { image: { id: "manual-1", relativePath: "fixture/manual.svg" }, record: { updatedAt: "2026" } }]]);
+    return f;
+  };
+  const baseline = { ...production, presenter: presenterBeforeAvatarRead };
+  const outcomes = [];
+  for (const [covers, expectedAvatar, expectedRows] of [
+    [{ local: "1" }, "/media/image/local-1", 1],
+    [{ local: "1", indexed: true }, "/synthetic/indexed.svg", 1],
+    [{ local: "1", indexed: true, manual: true }, "/media/image/manual-1", 1],
+    [{ local: "4" }, "https://fixture.test/1", 4],
+    [{}, "https://fixture.test/1", count]
+  ]) {
+    const old = fixtureFor(baseline, covers), next = fixtureFor(production, covers);
+    const actual = next.read("48");
+    equal(old.read("48"), actual, "complete detail response for person cover fallback");
+    assert.equal(actual.person.avatarUrl, expectedAvatar, "work order and cover source precedence are unchanged");
+    outcomes.push({ covers, avatar: expectedAvatar, before: old.stats.detailRows, after: next.stats.detailRows, expectedRows });
+  }
+  const beforeMs = [], afterMs = [];
+  for (let round = 0; round < 11; round++) {
+    const order = round % 2 ? [[production, afterMs], [baseline, beforeMs]] : [[baseline, beforeMs], [production, afterMs]];
+    for (const [factories, samples] of order) {
+      const f = fixtureFor(factories, { local: "1" });
+      const started = performance.now();
+      assert.equal(JSON.parse(JSON.stringify(f.read("48"))).person.avatarUrl, "/media/image/local-1");
+      samples.push(performance.now() - started);
+    }
+  }
+  const median = samples => +samples.sort((left, right) => left - right)[Math.floor(samples.length / 2)].toFixed(3);
+  console.log(JSON.stringify({ fixture: "work-detail-person-avatar", works: count, beforeMs: median(beforeMs), afterMs: median(afterMs), outcomes }));
+  for (const outcome of outcomes) {
+    assert.equal(outcome.before, count);
+    assert.equal(outcome.after, outcome.expectedRows, "only works before the first known cover need metadata for the avatar");
+  }
+
+  const retry = fixtureFor(production, { local: "4" });
+  retry.fault = (phase, sql) => {
+    if (phase === "all" && sql.includes("source_info_id") && sql.includes("NULL AS fields_json")) {
+      throw new Error("controlled temporary avatar metadata failure");
+    }
+  };
+  assert.equal(retry.read("48").person.avatarUrl, "/media/image/local-4");
+  retry.fault = null;
+  assert.equal(retry.read("48").person.avatarUrl, "https://fixture.test/1", "a temporary metadata failure cannot cache a later fallback over an earlier cover");
 }
 function replaceWorks(db, idDefinition, tail = "") {
   const columns = db.prepare("PRAGMA main.table_info(works)").all();
@@ -187,6 +260,7 @@ async function detachedTagHeap() {
 }
 
 try {
+  verifyDetailFallbackAvatar();
   const presenterWiring = /const workPresenterService = createWorkPresenterService\(\{([\s\S]*?)\n\}\);/.exec(serverSource);
   assert.ok(presenterWiring && /\bworkInfoDetailFacetRow\s*[,}]/.test(presenterWiring[1]), "the actual server composition injects the point reader");
   const wrapper = /function workInfoDetailFacetRow\(workId\) \{[\s\S]*?\n\}/.exec(serverSource)?.[0];

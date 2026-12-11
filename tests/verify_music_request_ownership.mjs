@@ -24,7 +24,7 @@ function fixture(t, { mode = "library", saved = null } = {}) {
   globalThis.document = { querySelector() { return null; }, activeElement: null };
   const requests = [];
   const api = {};
-  for (const method of ["getTracks", "getHome", "getArtists", "getAlbums", "getHistory", "getPlaylist", "getSmartPlaylist", "getReport", "getTrack", "getPlaylists", "getSmartPlaylists", "createPlaylist", "importM3u", "deletePlaylist", "updatePlaylist", "addTrackToPlaylist", "removeTrackFromPlaylist", "reorderPlaylist", "runScript", "clearHistory", "setFavorite", "setRating"]) {
+  for (const method of ["getTracks", "getHome", "getArtists", "getAlbums", "getHistory", "getPlaylist", "getSmartPlaylist", "getReport", "getTrack", "getPlaylists", "getSmartPlaylists", "createPlaylist", "importM3u", "deletePlaylist", "updatePlaylist", "addTrackToPlaylist", "addTracksToPlaylist", "removeTrackFromPlaylist", "removeTracksFromPlaylist", "reorderPlaylist", "runScript", "clearHistory", "setFavorite", "setRating"]) {
     api[method] = (...args) => new Promise((resolve, reject) => {
       const signal = args.find(arg => arg instanceof AbortSignal);
       requests.push({ method, args, signal, resolve, reject });
@@ -748,7 +748,7 @@ for (const outcome of ["success", "failure"]) {
     assert.equal(f.state.music.mode, "artists");
     assert.equal(f.state.music.loading, true);
     assert.equal(f.state.music.status, status);
-    assert.equal(f.events.length, events);
+    assert.deepEqual(f.events.slice(events), [{ name: "syncMusicRescanControls", args: [] }]);
     assert.equal(f.requests.length, reads, "a settled write must not retry or trigger reads");
     assert.deepEqual(f.adminRoutes, []);
     assert.deepEqual(f.routes, []);
@@ -773,7 +773,7 @@ for (const outcome of ["success", "failure"]) {
     assert.equal(f.state.music.current.id, "chosen");
     assert.equal(f.state.music.trackPageOpen, true);
     assert.equal(f.state.music.status, status);
-    assert.equal(f.events.length, events);
+    assert.deepEqual(f.events.slice(events), [{ name: "syncMusicRescanControls", args: [] }]);
     assert.equal(f.routes.length, routes);
     assert.deepEqual(f.adminRoutes, [], "an obsolete rescan must not redirect the chosen track to administration");
     assert.equal(f.requests.filter(request => request.method === "runScript").length, 1);
@@ -790,6 +790,8 @@ test("startMusicRescan current success opens administration and clears its busy 
     scriptId: "music-library-rescan",
     options: { roots: "C:\\fixture\\music\nC:\\fixture\\second", limit: 0, dryRun: false }
   }]);
+  await f.actions.startMusicRescan();
+  assert.equal(f.requests.length, 1, "a busy launch does not dispatch another script write");
   f.requests[0].resolve({ job: { id: "synthetic-rescan" } });
   await pending;
   assert.equal(f.state.music.rescanning, false);
@@ -1253,6 +1255,63 @@ test("direct side list loads have latest request ownership", async t => {
   assert.equal(await old, false);
   assert.deepEqual(f.state.music.playlists.map(item => item.id), ["fresh"]);
   assert.equal(f.state.music.playlistsLoadedAt, loadedAt);
+});
+
+test("a late batch playlist receipt retires a pre-write sidebar snapshot", async t => {
+  const cases = [
+    { action: "create", method: "createPlaylist", receipt: { playlist: { id: "created", name: "Created" } } },
+    { action: "add", method: "addTracksToPlaylist", receipt: { ok: true, addedCount: 1, alreadyPresentCount: 0, unavailableCount: 0 } },
+    { action: "remove", method: "removeTracksFromPlaylist", receipt: { ok: true, removedCount: 1, alreadyAbsentCount: 0 } },
+  ];
+  for (const { action, method, receipt } of cases) await t.test(action, async sub => {
+    const removing = action === "remove";
+    const f = fixture(sub, { mode: removing ? "playlist" : "library" });
+    const playlist = { id: "target", name: "Target" };
+    f.state.music.playlists = [playlist];
+    if (removing) f.state.music.activePlaylistId = playlist.id;
+    const initial = f.actions.loadMusic({ keepCurrent: true });
+    f.requests[0].resolve({ ...listData("A"), ...(removing ? { playlist } : {}) });
+    await initial;
+
+    let pending;
+    if (removing) {
+      pending = f.actions.removeSelectedTracksFromPlaylist(playlist.id, ["A"], () => assert.fail("a retired page must not display a save receipt"));
+    } else {
+      await f.actions.openSelectedTracksPlaylistDialog(["A"], { existing: action === "add" });
+      f.state.music.playlistDialogName = "Created";
+      pending = action === "create" ? f.actions.createPlaylistFromDialog() : f.actions.addTrackToPlaylistTarget(playlist.id);
+    }
+    const write = f.requests.at(-1);
+    assert.equal(write.method, method);
+
+    f.state.music.playlistsLoadedAt = 0;
+    f.actions.selectMusicMode("artists");
+    const stale = f.requests.findLast(request => request.method === "getPlaylists");
+    f.requests.findLast(request => request.method === "getArtists").resolve({ artists: [], total: 0 });
+    await tick();
+    assert.equal(stale.signal.aborted, false);
+    const requestsBeforeReceipt = f.requests.length;
+    const eventsBeforeReceipt = f.events.length;
+
+    write.resolve(receipt);
+    await pending;
+    stale.resolve({ playlists: [{ id: "pre-write", name: "Pre-write snapshot" }] });
+    await tick();
+    assert.deepEqual(f.state.music.playlists, [playlist]);
+    assert.equal(f.state.music.playlistsLoadedAt, 0, "the pre-write sidebar read cannot regain freshness");
+    assert.equal(stale.signal.aborted, true);
+    assert.equal(f.requests.length, requestsBeforeReceipt);
+    assert.equal(f.events.length, eventsBeforeReceipt);
+
+    const reload = f.actions.loadMusic({ keepCurrent: true });
+    const current = f.requests.findLast(request => request.method === "getPlaylists");
+    assert.notEqual(current, stale);
+    const fresh = { id: "post-write", name: "Fresh snapshot" };
+    current.resolve({ playlists: [fresh] });
+    f.requests.findLast(request => request.method === "getArtists").resolve({ artists: [], total: 0 });
+    await reload;
+    assert.deepEqual(f.state.music.playlists, [fresh]);
+  });
 });
 
 test("a late catalog sidebar response cannot cross account ownership", async t => {

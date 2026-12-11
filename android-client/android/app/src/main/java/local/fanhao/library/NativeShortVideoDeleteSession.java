@@ -7,6 +7,7 @@ final class NativeShortVideoDeleteSession {
   boolean recovering;
   boolean manualIntervention;
   boolean processRestartRequired;
+  private boolean waitingForOwner;
   boolean statusLoaded;
   String error = "";
 
@@ -18,8 +19,9 @@ final class NativeShortVideoDeleteSession {
     recoverable = state.recoverable;
     recovering = false;
     statusLoaded = true;
-    manualIntervention = state.manualInterventionRequired || (state.stalled && !state.recoverable);
+    manualIntervention = state.manualInterventionRequired || state.processRestartRequired;
     processRestartRequired = state.processRestartRequired;
+    waitingForOwner = state.stalled && !state.recoverable && !manualIntervention;
     error = state.error;
     return this;
   }
@@ -33,6 +35,7 @@ final class NativeShortVideoDeleteSession {
     replacement.recovering = recovering;
     replacement.manualIntervention = manualIntervention;
     replacement.processRestartRequired = processRestartRequired;
+    replacement.waitingForOwner = waitingForOwner;
     replacement.statusLoaded = statusLoaded;
     replacement.error = error;
     return replacement;
@@ -46,6 +49,7 @@ final class NativeShortVideoDeleteSession {
     if (manualIntervention) message += processRestartRequired
       ? "\n需要人工处理，请重启服务后再恢复。"
       : "\n需要人工处理，请人工检查后再恢复。";
+    else if (waitingForOwner) message += "\n任务仍由原进程持有，正在等待状态更新。";
     if (!error.isEmpty()) message += "\n" + error;
     return message;
   }

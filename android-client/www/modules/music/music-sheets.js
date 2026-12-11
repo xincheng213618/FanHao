@@ -18,7 +18,7 @@ import {
   writeShufflePreference,
   writeVersionPreferencesPreference,
   writeVersionStrategyPreference
-} from "./music-state.js?v=assets-c4f42b9a8348";
+} from "./music-state.js?v=assets-c54e60da5230";
 
 export function createMusicSheets(deps) {
   const {
@@ -37,6 +37,7 @@ export function createMusicSheets(deps) {
     rememberPlaybackQueue,
     removeTrackFromCurrentPlaylist,
     renderCover,
+    renderPlaylistReceiptPanel,
     renderSheetHandle,
     renderShell,
     scheduleGaplessPreload,
@@ -321,7 +322,7 @@ export function createMusicSheets(deps) {
       choice.addEventListener("click", () => addTrackToPlaylist(playlist.id, track?.id).catch(() => {}));
       list.append(choice);
     }
-    sheet.append(renderSheetHandle(), head, list);
+    sheet.append(renderSheetHandle(), head, renderPlaylistReceiptPanel(), list);
     return sheet;
   }
 

@@ -1,5 +1,5 @@
-import { fetchJson } from "../../js/api.js?v=assets-c4f42b9a8348";
-import { createToolViews } from "./tool-views.js?v=assets-c4f42b9a8348";
+import { fetchJson } from "../../js/api.js?v=assets-c54e60da5230";
+import { createToolViews } from "./tool-views.js?v=assets-c54e60da5230";
 
 export function createAndroidModule({ host }) {
   const toolViews = createToolViews({

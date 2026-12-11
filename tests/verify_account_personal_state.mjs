@@ -7,6 +7,7 @@ import { createUserStateService } from "../src/modules/fanhao/server/collections
 import { createAccountUserStateService } from "../src/modules/fanhao/server/collections/account-user-state-service.js";
 import { createFavoriteStateService } from "../src/modules/fanhao/server/collections/favorite-state-service.js";
 import { createPlaybackProgressService } from "../src/modules/fanhao/server/playback/playback-progress-service.js";
+import { routeUserStateApi } from "../src/modules/fanhao/server/user-state/routes.js";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-account-personal-state-"));
 const dbPath = path.join(root, "account-user-state.sqlite");
@@ -41,7 +42,81 @@ function createServices(stateService) {
   return { favorites, playback };
 }
 
+async function verifyGuestProgressPersistence() {
+  const progressPath = path.join(root, "guest-playback.json");
+  let failWrite = false, writeAttempts = 0;
+  const guest = createUserStateService({ statePath: progressPath, warn() {}, ensureDataDir() {
+    writeAttempts++;
+    if (failWrite) throw Object.assign(new Error("fixture unavailable"), { code: "ENOSPC" });
+  } });
+  const scope = createAccountUserStateService({ dbPath, legacyStateService: guest });
+  const { playback } = createServices(scope);
+  const videoId = work1.videos[0].id;
+  const sessionId = "8".repeat(32);
+  const checkpoint = (position, sequence, intent = {}) => ({ workId: work1.id, position, duration: 120,
+    ...(sequence ? { progressOrder: { sessionId, sequence } } : {}), ...intent });
+  const post = (body, progressService = playback) => scope.runAsGuest(async () => {
+    let reply;
+    assert(await routeUserStateApi({ method: "POST" }, {}, new URL(`http://fixture/api/progress/${videoId}`), {
+      library, playbackProgressService: progressService, readJsonBody: async () => body,
+      resolvePlayableVideoFile: id => library.filesById.get(id),
+      sendJson(_res, status, response) { reply = { status, response }; }
+    }));
+    return reply;
+  });
+  const reload = () => {
+    const restored = createUserStateService({ statePath: progressPath, ensureDataDir() {} });
+    restored.load();
+    return restored;
+  };
+  try {
+    guest.state.progress[videoId] = { workId: work1.id, position: 0, duration: 120, updatedAt: "2026-01-01" };
+    guest.save({ strict: true });
+    const writes = [[checkpoint(0), null], [checkpoint(35, 1), 35], [checkpoint(75, 2), 75],
+      [checkpoint(67), 67], [checkpoint(0, 3, { resetAtStart: true }), 0]];
+    for (const [body, position] of writes) {
+      const prior = playback.getWorkProgress(work1);
+      const revision = guest.revision();
+      const disk = fs.readFileSync(progressPath, "utf8");
+      failWrite = true;
+      assert.deepEqual(await post(body), { status: 503, response: { error: "播放进度保存失败，请重试" } },
+        "the progress API must not acknowledge a failed persist");
+      assert.equal(guest.revision(), revision);
+      assert.deepEqual(playback.getWorkProgress(work1), prior);
+      assert.deepEqual(guest.state.progress, reload().state.progress, "the failed write must not change progress or its receipt in memory");
+      assert.equal(fs.readFileSync(progressPath, "utf8"), disk);
+      failWrite = false;
+      const attempts = writeAttempts;
+      const recovered = await post(body);
+      assert.equal(recovered.status, 200);
+      assert.equal(recovered.response.progress?.position ?? null, position);
+      const saved = reload().state.progress;
+      if (position === null) assert.equal(Object.hasOwn(saved, videoId), false, "legacy zero must delete the old unmarked row");
+      else assert.equal(saved[videoId].position, position);
+      assert.equal(writeAttempts, attempts + 1, "the exact failed checkpoint must reach storage on retry");
+    }
+
+    // Model an acknowledged-to-storage reset whose HTTP response was lost.
+    const restored = reload();
+    const restarted = createPlaybackProgressService({ getLibrary: () => library,
+      publicFavoriteFolders: () => [], userState: restored.state, userStateService: restored });
+    const committed = fs.readFileSync(progressPath, "utf8");
+    const revision = restored.revision();
+    for (const request of [checkpoint(0, 3, { resetAtStart: true }), checkpoint(75, 2), checkpoint(0)]) {
+      const reply = await post(request, restarted);
+      assert.equal(reply.status, 200);
+      assert.equal(reply.response.progress.position, 0);
+      assert.equal(restored.revision(), revision, "committed duplicates, stale reports and legacy startup zero must remain read-only");
+    }
+    assert.equal(fs.readFileSync(progressPath, "utf8"), committed);
+  } finally {
+    scope.close();
+    if (fs.existsSync(progressPath)) fs.unlinkSync(progressPath);
+  }
+}
+
 try {
+  await verifyGuestProgressPersistence();
   const legacyPlayback = createPlaybackProgressService({ getLibrary: () => library, publicFavoriteFolders: () => [],
     recentWatchedDays: 7, userState: legacy.state, userStateService: legacy });
   assert.equal(legacyPlayback.getWorkProgress(work2).position, 8, "Legacy fixed userState injection stopped working");
@@ -157,6 +232,7 @@ try {
     const committed = JSON.stringify(service.state());
     const stateReference = service.state();
     assert.throws(() => favorites.toggleFavorite(work1.id), /fixture persistence failure/);
+    assert.throws(() => favorites.toggleFavorite(work1.id, { operationId: "a".repeat(32) }), /fixture persistence failure/);
     assert.equal(JSON.stringify(stateReference), committed, "Failed favorite write remained visible in memory");
     assert.equal(favorites.isFavoriteWork(work1.id), true);
     assert.throws(() => playback.saveVideoProgress("video-1", { workId: work1.id, position: 99, duration: 100 }), /fixture persistence failure/);
@@ -225,6 +301,10 @@ try {
   const guestFolder = restarted.favorites.createFavoriteFolder("Guest strict folder");
   restarted.favorites.moveFavoriteToFolder(work2.id, guestFolder.id);
   restarted.favorites.renameFavoriteFolder(guestFolder.id, "Guest renamed");
+  legacy.state.favorites[work1.id] = { ...legacy.state.favorites[work2.id], folderId: "default" };
+  legacy.save({ strict: true });
+  const equalTimestampOrder = restarted.favorites.favoriteWorks().map(work => work.id);
+  assert.deepEqual(equalTimestampOrder, [work2.id, work1.id]);
   assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).favoriteFolders[guestFolder.id].name, "Guest renamed");
   const guestCommitted = fs.readFileSync(statePath, "utf8");
   const guestFolderSnapshot = JSON.stringify(legacy.state.favoriteFolders);
@@ -232,6 +312,7 @@ try {
   const guestProgressSnapshot = JSON.stringify(legacy.state.progress);
   const guestRevision = legacy.revision();
   const originalRename = fs.renameSync;
+  const replayedToggle = { operationId: "a".repeat(32) };
   try {
     fs.renameSync = (source, target) => {
       if (path.resolve(target) !== statePath) return originalRename(source, target);
@@ -239,12 +320,17 @@ try {
       legacy.state.manualCovers[work1.id].imageId = "parallel-cover-change";
       throw Object.assign(new Error("fixture guest replacement failure"), { code: "EACCES" });
     };
-    for (const operation of [() => restarted.favorites.renameFavoriteFolder(guestFolder.id, "Must roll back"), () => restarted.favorites.deleteFavoriteFolder(guestFolder.id)]) {
+    for (const operation of [() => restarted.favorites.renameFavoriteFolder(guestFolder.id, "Must roll back"),
+      () => restarted.favorites.deleteFavoriteFolder(guestFolder.id),
+      () => restarted.favorites.toggleFavorite(work2.id),
+      () => restarted.favorites.toggleFavorite(work2.id, replayedToggle)]) {
       assert.throws(operation, /fixture guest replacement failure/);
       assert.equal(fs.readFileSync(statePath, "utf8"), guestCommitted, "Failed atomic replacement damaged the legacy file");
       assert.equal(JSON.stringify(legacy.state.favoriteFolders), guestFolderSnapshot);
       assert.equal(JSON.stringify(legacy.state.favorites), guestFavoritesSnapshot);
+      assert.deepEqual(restarted.favorites.favoriteWorks().map(work => work.id), equalTimestampOrder);
       assert.equal(JSON.stringify(legacy.state.progress), guestProgressSnapshot);
+      assert.equal(Object.hasOwn(legacy.state, "favoriteToggleReceipts"), false, "a failed guest mutation must not mark the request committed");
       assert.equal(legacy.state.manualCovers[work1.id].imageId, "parallel-cover-change", "Folder rollback overwrote unrelated media state");
       assert.equal(legacy.revision(), guestRevision, "Failed strict save published a new revision");
       assert.equal(fs.readdirSync(root).filter((name) => name.endsWith(".tmp")).length, 0, "Failed save left temporary files");
@@ -286,11 +372,35 @@ try {
   checkOrderedProgress();
   service.runForUser(orderedOwner, checkOrderedProgress);
 
+  const replayOwner = { id: "favorite-replay" };
+  const racingOwner = { id: "favorite-replay-other-connection" };
+  const toggle = restarted.favorites.toggleFavorite;
+  assert.equal(toggle(work2.id, replayedToggle).favorite, false, "the guest retry can commit after a failed save");
+  service.runForUser(replayOwner, () => {
+    const initialToggle = toggle(work2.id, replayedToggle);
+    assert.equal(initialToggle.favorite, true, "the same operation ID is independent in another account");
+    const stamp = service.revision();
+    assert.deepEqual(toggle(work2.id, replayedToggle), initialToggle);
+    assert.equal(service.revision(), stamp, "replayed toggles do not write a new revision");
+    assert.throws(() => toggle(work1.id, replayedToggle), { statusCode: 409 });
+    assert.throws(() => toggle(work2.id, { ...replayedToggle, folderId: "default" }), { statusCode: 409 });
+    assert.throws(() => toggle(work2.id, { operationId: "invalid" }), { statusCode: 400 });
+    assert.equal(service.revision(), stamp);
+    assert.equal(toggle(work2.id, { operationId: "b".repeat(32) }).favorite, false);
+    assert.equal(toggle(work2.id, replayedToggle).favorite, false, "the old replay returns the newer authoritative state");
+  });
+  service.runForUser(racingOwner, () => {
+    assert.equal(restarted.favorites.isFavoriteWork(work2.id), false);
+    const fromOtherConnection = second.runForUser(racingOwner, () => other.favorites.toggleFavorite(work2.id, replayedToggle));
+    assert.deepEqual(toggle(work2.id, replayedToggle), fromOtherConnection,
+      "a revision conflict caused by another connection committing this operation returns its resulting state");
+  });
+
   const reloadedGuest = createUserStateService({ statePath, ensureDataDir() {} });
   reloadedGuest.load();
   const reloadedScope = createAccountUserStateService({ dbPath, legacyStateService: reloadedGuest });
   otherServices.push(reloadedScope);
-  const reloadedPlayback = createServices(reloadedScope).playback;
+  const { playback: reloadedPlayback, favorites: reloadedFavorites } = createServices(reloadedScope);
   const checkReloaded = () => {
     const persisted = reloadedPlayback.getVideoProgress("video-1");
     assert.equal(persisted.position, 0);
@@ -299,6 +409,11 @@ try {
   };
   checkReloaded();
   reloadedScope.runForUser(orderedOwner, checkReloaded);
+  assert.equal(reloadedFavorites.toggleFavorite(work2.id, replayedToggle).favorite, false, "guest favorite replay survives reload");
+  reloadedScope.runForUser(replayOwner, () => {
+    assert.equal(reloadedFavorites.toggleFavorite(work2.id, replayedToggle).favorite, false, "account favorite replay survives reload");
+    assert.equal(reloadedFavorites.toggleFavorite(work2.id).favorite, true, "legacy unkeyed requests continue to toggle");
+  });
 
   const future = new DatabaseSync(futurePath);
   future.exec("PRAGMA user_version=99;");

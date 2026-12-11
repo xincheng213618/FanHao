@@ -24,7 +24,8 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
       if (url.pathname === "/api/library") { json(res, { people: [person], works: [], totals: {}, user: {}, access: { mode: "local" } }); return; }
       if (views.some(view => view[2] === url.pathname)) {
         const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 48);
-        current.reads.push({ path: url.pathname, offset, sort: url.searchParams.get("sort") });
+        current.reads.push({ path: url.pathname, offset, sort: url.searchParams.get("sort"),
+          query: url.searchParams.get("q"), filter: url.searchParams.get("filter") });
         const pending = current.pending;
         if (pending && !pending.used && pending.offset === offset) { pending.used = true; pending.arrived(); await pending.wait; }
         json(res, { person, works: Array.from({ length: Math.min(limit, 96 - offset) }, (_, index) => ({ id: `work-${offset + index}`, title: `Synthetic work ${offset + index}`, favorite: true, videoCount: 1, playableCount: 1 })), people: [], total: 96, offset, limit, folders: [] }); return;
@@ -46,16 +47,23 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
       await run(`${name} sort control stays native and connected through keyboard reload`, async () => {
         const page = await open(route);
         try {
+          const sort = page.locator("#sortSelect");
+          const choices = await sort.locator("option").evaluateAll(options => options.map(option => option.value));
+          const selected = choices.indexOf(await sort.inputValue());
+          const step = selected + 2 < choices.length ? 1 : -1;
+          const arrow = step === 1 ? "ArrowDown" : "ArrowUp";
+          const nextChoice = choices[selected + step * 2];
+          assert(nextChoice, "the native sort selector needs two available choices");
           const pending = gate(0); runtime.pending = pending;
-          await probe(page); await page.locator("#sortSelect").focus(); await page.keyboard.press("ArrowDown"); await pending.requested;
+          await probe(page); await sort.focus(); await page.keyboard.press(arrow); await pending.requested;
           assert.equal(await page.evaluate(() => __sort.isConnected), true, "a pending same-list read must keep the native sort control connected");
           pending.release(); await page.waitForLoadState("networkidle"); await frames(page);
           await assertRetained(page);
           const reads = runtime.reads.length;
-          const nextResponse = page.waitForResponse(response => { const url = new URL(response.url()); return url.pathname === apiPath && url.searchParams.get("sort") === "title"; });
-          await page.keyboard.press("ArrowDown"); await (await nextResponse).finished(); await frames(page);
+          const nextResponse = page.waitForResponse(response => { const url = new URL(response.url()); return url.pathname === apiPath && url.searchParams.get("sort") === nextChoice; });
+          await page.keyboard.press(arrow); await (await nextResponse).finished(); await frames(page);
           assert.equal(runtime.reads.length, reads + 1, "the next native arrow must change sorting without requiring a second focus");
-          assert.equal(runtime.reads.at(-1).path, apiPath); assert.equal(runtime.reads.at(-1).sort, "title");
+          assert.equal(runtime.reads.at(-1).path, apiPath); assert.equal(runtime.reads.at(-1).sort, nextChoice);
         } finally { runtime.pending?.release(); await page.close(); }
       });
       await run(`${name} sort control survives a background append`, async () => {
@@ -82,9 +90,13 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
       const page = await open("/fanhao?personId=sort-person");
       try {
         const options = page.locator(".person-sort-option");
-        const rating = options.first();
-        assert.equal(await options.count(), 5);
-        assert.equal(await options.nth(1).getAttribute("aria-label"), "发行日期，降序");
+        const heat = options.first();
+        const rating = options.nth(1);
+        assert.equal(await options.count(), 6);
+        assert.equal(await heat.getAttribute("aria-label"), "热度");
+        assert.equal(await heat.getAttribute("aria-pressed"), "true", "heat is the first shortcut and the default sort");
+        assert.equal(runtime.reads.at(-1).sort, "popularityDesc");
+        assert.equal(await options.nth(2).getAttribute("aria-label"), "发行日期");
         await rating.focus();
         for (const [mode, direction] of [["ratingDesc", "降序"], ["ratingAsc", "升序"]]) {
           const response = page.waitForResponse(value => {
@@ -98,6 +110,63 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
           assert.equal(await rating.getAttribute("aria-pressed"), "true");
           assert.equal(await rating.evaluate(button => button === document.activeElement), true);
         }
+        const switchedToHeat = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname === "/api/people/sort-person" && url.searchParams.get("sort") === "popularityDesc";
+        });
+        await heat.click();
+        await (await switchedToHeat).finished();
+        assert.equal(await heat.getAttribute("aria-pressed"), "true");
+      } finally { await page.close(); }
+    });
+    await run("main FanHao remembers the last search and sort while honoring an explicit view", async () => {
+      const page = await open("/fanhao?q=needle&filter=playable");
+      const sort = page.locator("#sortSelect");
+      const search = page.locator("#workSearch");
+      const bySearch = query => runtime.reads.findLast(read => read.path === "/api/search" && read.query === query && read.offset === 0);
+      const responseFor = (query, requestedSort) => page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/search" && url.searchParams.get("q") === query
+          && url.searchParams.get("sort") === requestedSort;
+      });
+      try {
+        assert.equal(await sort.inputValue(), "popularityDesc", "a new main catalog defaults to heat");
+        assert.equal(bySearch("needle")?.sort, "popularityDesc");
+        const updated = responseFor("needle", "updated");
+        await sort.selectOption("updated");
+        await (await updated).finished();
+        await page.waitForURL(url => url.searchParams.get("sort") === "updated");
+
+        const restored = responseFor("needle", "updated");
+        await page.goto(`${base}/fanhao`);
+        await (await restored).finished();
+        await page.locator(".work-card").first().waitFor();
+        assert.equal(await search.inputValue(), "needle");
+        assert.equal(await sort.inputValue(), "updated");
+        assert.equal(bySearch("needle")?.filter, "playable", "a bare catalog entry reuses the previous filter");
+
+        const personSort = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname === "/api/people/sort-person" && url.searchParams.get("sort") === "updated";
+        });
+        await page.goto(`${base}/fanhao?personId=sort-person`);
+        await (await personSort).finished();
+        await page.locator(".work-card").first().waitFor();
+        assert.equal(await sort.inputValue(), "updated", "a direct person link keeps the remembered sort");
+
+        const explicit = responseFor("direct", "title");
+        await page.goto(`${base}/fanhao?q=direct&sort=title&filter=favorite`);
+        await (await explicit).finished();
+        await page.locator(".work-card").first().waitFor();
+        assert.equal(await search.inputValue(), "direct");
+        assert.equal(await sort.inputValue(), "title");
+        assert.equal(bySearch("direct")?.filter, "favorite", "an explicit search URL wins over remembered filters");
+
+        const cleanSearch = responseFor("fresh", "popularityDesc");
+        await page.goto(`${base}/fanhao?q=fresh`);
+        await (await cleanSearch).finished();
+        await page.locator(".work-card").first().waitFor();
+        assert.equal(bySearch("fresh")?.filter, "all", "an explicit search with only a query starts with the default filters and sort");
       } finally { await page.close(); }
     });
     await run("detached sort control cannot overwrite a new people index", async () => {

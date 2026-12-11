@@ -1,6 +1,17 @@
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 
+export const FAVORITE_TOGGLE_RECEIPT_LIMIT = 256;
+export const FAVORITE_TOGGLE_OPERATION_ID = /^[0-9a-f]{32}$/u;
+
+export function normalizeFavoriteToggleReceipts(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(-FAVORITE_TOGGLE_RECEIPT_LIMIT).filter(entry => Array.isArray(entry) && entry.length === 3
+    && typeof entry[0] === "string" && FAVORITE_TOGGLE_OPERATION_ID.test(entry[0])
+    && typeof entry[1] === "string" && entry[1] !== ""
+    && typeof entry[2] === "string" && entry[2].length <= 96);
+}
+
 export function createUserStateService({
   defaultFavoriteFolderId = "default",
   defaultFavoriteFolderName = "默认收藏",
@@ -126,10 +137,12 @@ export function createUserStateService({
 
       const data = JSON.parse(fs.readFileSync(statePath, "utf8"));
       const favoriteFolders = normalizeFavoriteFolders(data.favoriteFolders);
+      const favoriteToggleReceipts = normalizeFavoriteToggleReceipts(data.favoriteToggleReceipts);
       replaceState({
         version: 2,
         favoriteFolders,
         favorites: normalizeFavorites(data.favorites, favoriteFolders),
+        ...(favoriteToggleReceipts.length ? { favoriteToggleReceipts } : {}),
         manualCovers: normalizeManualCovers(data.manualCovers),
         progress: data.progress && typeof data.progress === "object" ? data.progress : {}
       });

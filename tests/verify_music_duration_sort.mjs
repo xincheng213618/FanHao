@@ -142,7 +142,16 @@ function seed(owner, rows, searchable = false) {
 function refresh(list) { clock += 6000; for (const owner of list) { MUSIC_FACET_CACHE.delete(owner.db); owner.store.summary(); owner.store.facets(); } }
 const request = text => new URL("http://fixture.invalid/music?" + text);
 const read = (owner, text = "sort=duration&limit=7") => owner.store.listTracks(request(text));
-function same(left, right, text, label) { const a = read(left, text), b = read(right, text); assert.deepEqual(a, b, label); assert.equal(JSON.stringify(a), JSON.stringify(b), label + " wire"); comparisons++; return a; }
+function same(left, right, text, label) {
+  const actual = read(left, text), expected = read(right, text);
+  const { catalogueRevision, ...historicalFields } = actual;
+  assert.equal(typeof catalogueRevision, "string");
+  const result = Object.hasOwn(expected, "catalogueRevision") ? actual : historicalFields;
+  assert.deepEqual(result, expected, label);
+  assert.equal(JSON.stringify(result), JSON.stringify(expected), label + " wire");
+  comparisons++;
+  return actual;
+}
 function dataRows(count = 24) { return Array.from({ length: count }, (_, i) => ({ id: "t" + String(i).padStart(3, "0"), duration: 300001 + i * 1000, title: i < 3 ? "Needle " + i : "Track " + i })); }
 function measure(owner, query, instrument = true) {
   work = { db: owner.db, instrument, visit: 0, artist: 0, album: 0, state: 0, pages: 0, pageMs: 0 };

@@ -1,5 +1,5 @@
 import { formatNumber } from "../../js/format.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
 
 const PAGE_SIZE = 30;
 
@@ -22,6 +22,7 @@ export function openMusicQueueSearch({ trigger, isCurrent, readQueue, readCurren
 
   const current = () => sheet.overlay.isConnected && isCurrent();
   const normalize = text => String(text || "").normalize("NFKC").toLocaleLowerCase();
+  const normalizedTracks = new WeakMap();
   let composing = false;
   let limit = PAGE_SIZE;
   let snapshot;
@@ -47,8 +48,13 @@ export function openMusicQueueSearch({ trigger, isCurrent, readQueue, readCurren
       const terms = normalize(query).trim().split(/\s+/u).filter(Boolean);
       const matches = [];
       if (terms.length) tracks.forEach((track, index) => {
-        const text = normalize([track.title, track.fileName, track.artist, track.album].filter(Boolean).join(" "));
-        if (terms.every(term => text.includes(term))) matches.push({ track, index });
+        const { title, fileName, artist, album } = track;
+        let cached = normalizedTracks.get(track);
+        if (!cached || cached.title !== title || cached.fileName !== fileName || cached.artist !== artist || cached.album !== album) {
+          cached = { title, fileName, artist, album, text: normalize([title, fileName, artist, album].filter(Boolean).join(" ")) };
+          normalizedTracks.set(track, cached);
+        }
+        if (terms.every(term => cached.text.includes(term))) matches.push({ track, index });
       });
       const summary = !terms.length ? `可搜索队列中的 ${formatNumber(tracks.length)} 首歌曲`
         : matches.length ? `匹配 ${formatNumber(matches.length)} 首` : "没有匹配的歌曲";

@@ -1241,10 +1241,6 @@
     height: 42px;
   }
 
-  .short-video-reel-panel.is-gallery-post .short-video-follow-button.is-rail {
-    top: 32px;
-  }
-
   .short-video-browser:where(:has(.short-video-reel-panel.is-current.is-gallery-post)) > .short-video-nav-pair {
     top: max(18px, env(safe-area-inset-top));
     right: max(20px, env(safe-area-inset-right));
@@ -1270,10 +1266,12 @@
 
 }
 
-@media (min-width: 681px) and (height > 820px) {
+@media (min-width: 681px) and (min-height: 710px) {
   .short-video-reel-panel:not(.is-gallery-post) > .short-video-rail {
-    /* Keep the last action clear of the desktop scrub area. */
-    transform: translateY(min(-38%, calc(50vh - 100% - var(--short-video-toolbar-height) - 14px)));
+    top: auto;
+    bottom: calc(var(--short-video-toolbar-height) + 14px);
+    gap: clamp(8px, 1.4vh, 14px);
+    transform: none;
   }
 }
 
@@ -1300,10 +1298,6 @@
   .short-video-browser.is-author-panel-open .short-video-reel-panel.is-gallery-post .short-video-rail-button strong {
     width: 30px;
     height: 30px;
-  }
-
-  .short-video-browser.is-author-panel-open .short-video-reel-panel.is-gallery-post .short-video-follow-button.is-rail {
-    top: 23px;
   }
 
   .short-video-browser.is-author-panel-open:where(:has(.short-video-reel-panel.is-current.is-gallery-post)) .short-video-browser-search {
@@ -3719,28 +3713,9 @@
 }
 
 .short-video-insight-eyebrow {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
   color: #ff5b78;
   font-size: 11px;
   font-weight: 900;
-}
-
-.short-video-insight-eyebrow .short-video-icon {
-  width: 16px;
-  height: 16px;
-}
-
-.short-video-insight-eyebrow em {
-  border-radius: 999px;
-  background: rgba(78, 220, 158, .12);
-  color: #77e0ad;
-  padding: 4px 7px;
-  font-size: 9px;
-  font-style: normal;
-  line-height: 1;
 }
 
 .short-video-insight-hero-copy > strong {
@@ -4568,40 +4543,6 @@
   min-height: 58px;
 }
 
-.short-video-follow-button.is-rail {
-  position: absolute;
-  left: 50%;
-  top: 38px;
-  z-index: 2;
-  display: grid;
-  width: 24px;
-  height: 24px;
-  place-items: center;
-  overflow: hidden;
-  border: 2px solid #161823;
-  border-radius: 50%;
-  background: transparent;
-  color: #fe2c55;
-  cursor: pointer;
-  padding: 0;
-  transform: translateX(-50%);
-  transition: opacity .18s ease, background-color .18s ease, color .18s ease;
-}
-
-.short-video-follow-button.is-rail .short-video-icon {
-  width: 22px;
-  height: 22px;
-}
-
-.short-video-follow-button.is-rail.is-following {
-  background: #fff;
-}
-
-.short-video-follow-button.is-rail.is-following .short-video-icon {
-  width: 14px;
-  height: 14px;
-}
-
 .short-video-auto-next-status {
   position: absolute;
   top: calc(50% + 64px);
@@ -4619,17 +4560,6 @@
   text-align: center;
   transform: translateX(-50%);
   pointer-events: none;
-}
-
-.short-video-follow-button.is-rail:hover,
-.short-video-follow-button.is-rail:focus-visible {
-  outline: 2px solid rgba(255, 255, 255, .94);
-  outline-offset: 2px;
-}
-
-.short-video-follow-button.is-rail[aria-busy="true"] {
-  cursor: wait;
-  opacity: .6;
 }
 
 .short-video-rail-button.is-like strong {
@@ -4673,22 +4603,8 @@
   100% { transform: scale(1); }
 }
 
-.short-video-rail-button.is-ai strong,
 .short-video-rail-button.is-nav strong {
   background: rgba(255, 255, 255, .16);
-}
-
-.short-video-rail-button.is-ai strong {
-  border: 1px solid rgba(255, 255, 255, .08);
-  border-radius: 14px;
-  background:
-    radial-gradient(circle at 28% 20%, rgba(255, 255, 255, .2), transparent 30%),
-    rgba(32, 35, 44, .72);
-  box-shadow: 0 8px 22px rgba(0, 0, 0, .22);
-}
-
-.short-video-rail-button.is-ai {
-  margin-top: 5px;
 }
 
 .short-video-rail-button.is-listen > span {

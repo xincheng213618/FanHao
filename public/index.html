@@ -97,7 +97,7 @@
         };
         document.addEventListener("DOMContentLoaded", renderStartupNotice, { once: true });
         const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(window.location.pathname);
-        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-eafa72167543";
+        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-fef1693991e0";
         const preloadEntryModule = (href) => {
           const modulePreload = document.createElement("link");
           modulePreload.rel = "modulepreload";
@@ -112,25 +112,25 @@
         const shortVideoStyleUrls = [
           "/css/foundation.css?v=20260710-web-css-modules-01",
           "/css/shell.css?v=20260713-search-index-02",
-          "/modules/short-videos/styles/list.css?v=20261116-author-collector-status-01",
-          "/modules/short-videos/styles/viewer.css?v=20261119-gallery-swipe-timeline-01",
+          "/modules/short-videos/styles/list.css?v=20261202-author-toolbar-01",
+          "/modules/short-videos/styles/viewer.css?v=20261202-player-rail-01",
           "/modules/short-videos/styles/gallery-navigation.css?v=20261118-gallery-idle-controls-02",
-          "/modules/short-videos/styles/panels.css?v=20261119-gallery-seek-preview-01",
-          "/modules/short-videos/styles/responsive.css?v=20261119-player-timeline-01"
+          "/modules/short-videos/styles/panels.css?v=20261202-player-rail-01",
+          "/modules/short-videos/styles/responsive.css?v=20261202-author-layout-01"
         ];
         const shortVideoViewerStyleUrls = [
-          "/modules/short-videos/styles/viewer.css?v=20261119-gallery-swipe-timeline-01",
+          "/modules/short-videos/styles/viewer.css?v=20261202-player-rail-01",
           "/modules/short-videos/styles/gallery-navigation.css?v=20261118-gallery-idle-controls-02"
         ];
         const fanhaoStyleUrls = [
           "/css/foundation.css?v=20260710-web-css-modules-01",
-          "/css/shell.css?v=20260713-search-index-02",
-          "/modules/fanhao/styles.css?v=20261114-person-search-01",
+          "/css/shell.css?v=20261209-prefix-remote",
+          "/modules/fanhao/styles.css?v=20261209-prefix-remote",
           "/modules/fanhao/work-cards.css?v=20261113-direct-favorite-folder-01",
           "/modules/system/admin.css?v=20260727-hidden-overlays-01",
           "/css/player.css?v=20260710-web-css-modules-01",
-          "/css/responsive.css?v=20260712-module-settings-02",
-          "/modules/fanhao/browse-refinements.css?v=20261114-person-search-01",
+          "/css/responsive.css?v=20261209-prefix-remote",
+          "/modules/fanhao/browse-refinements.css?v=20261210-quick-filters",
           "/modules/fanhao/code-batch-lookup.css?v=20261113-code-batch-lookup-01",
           "/modules/fanhao/features/studios/series-picker.css?v=20261113-studio-series-picker-01",
           "/modules/fanhao/person-shortcuts.css?v=20261113-people-shortcuts-01"
@@ -207,8 +207,8 @@
           preloadEntryModule("/standalone-app.js?v=20261120-photo-resume-01");
         } else if (!shortVideoEntry) {
           // The shell imports the core dynamically, so preload both module URLs.
-          preloadEntryModule("/fanhao-app.js?v=20261120-favorite-search-01");
-          preloadEntryModule("/app.js?v=20261120-favorite-search-01");
+          preloadEntryModule("/fanhao-app.js?v=20261210-quick-filters");
+          preloadEntryModule("/app.js?v=20261210-quick-filters");
         }
       })();
     </script>
@@ -259,6 +259,7 @@
           <div class="fanhao-nav-group" role="group" aria-labelledby="fanhaoDiscoverLabel">
             <h3 id="fanhaoDiscoverLabel">专题与发现</h3>
             <a class="view-tab fanhao-side-link" href="/fanhao/ltx">LTX 资源库</a>
+            <a class="view-tab fanhao-side-link" href="/fanhao/ltx?source=clm">磁力种子库</a>
             <a class="view-tab" href="/fanhao/codes?prefix=FC2&amp;family=1" data-view="codes" data-code-prefix="FC2" data-code-family="true">FC2</a>
             <a class="view-tab" href="/fanhao/vr" data-view="vr">VR</a>
             <a class="view-tab" href="/western" data-view="people" data-people-scope="western">欧美</a>
@@ -337,7 +338,7 @@
       const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(pathname);
       const standaloneEntry = /^\/(?:gallery|photo|photos|photo-sets|manga|media|video|videos|movie|movies|tv|novel|novels|music|musics|songs)(?:\/|$)/.test(pathname) || /^\/western\/.+/.test(pathname);
       if (shortVideoEntry) {
-        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-eafa72167543");
+        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-fef1693991e0");
         shortVideoModulePromise.catch(() => window.__fanhaoReportStartupFailure?.());
         await window.__fanhaoStylesReady;
         try {
@@ -359,7 +360,7 @@
       } else {
         await window.__fanhaoStylesReady;
         try {
-          await import("/fanhao-app.js?v=20261120-favorite-search-01");
+          await import("/fanhao-app.js?v=20261210-quick-filters");
         } catch {
           window.__fanhaoReportStartupFailure?.();
         } finally {

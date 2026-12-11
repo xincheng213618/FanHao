@@ -312,6 +312,27 @@ export function createPlaybackProgressService({
     return historyEntries(options).map((item) => item.work);
   }
 
+  function persistVideoProgress(userState, videoId, next) {
+    const progress = userState.progress;
+    const hadPrevious = Object.hasOwn(progress, videoId);
+    const previous = progress[videoId];
+    if (next) progress[videoId] = next;
+    else delete progress[videoId];
+    try {
+      userStateService.save({ strict: true });
+    } catch (error) {
+      // SQLite restores its state on failure. Undo only an attempted row
+      // change still present in the guest's progress map.
+      if (userState.progress === progress && (next ? progress[videoId] === next : !Object.hasOwn(progress, videoId))) {
+        if (hadPrevious) progress[videoId] = previous;
+        else delete progress[videoId];
+      }
+      if (error.statusCode) throw error;
+      throw Object.assign(new Error(error.message, { cause: error }), { statusCode: 503 });
+    }
+    progressRevision += 1;
+  }
+
   function saveVideoProgress(videoId, body = {}) {
     const userState = getUserState();
     const library = getLibrary();
@@ -344,24 +365,18 @@ export function createPlaybackProgressService({
       if (Number(existing?.position || 0) > 0 || previousOrder) {
         return getVideoProgress(videoId, library.worksById.get(existing.workId || workId));
       }
-      if (existing) {
-        delete userState.progress[videoId];
-        progressRevision += 1;
-        userStateService.save();
-      }
+      if (existing) persistVideoProgress(userState, videoId, null);
       return null;
     }
 
     const progressOrder = order || previousOrder;
-    userState.progress[videoId] = {
+    persistVideoProgress(userState, videoId, {
       workId,
       position: normalizedPosition,
       duration,
       updatedAt: new Date().toISOString(),
       ...(progressOrder ? { progressOrder } : {})
-    };
-    progressRevision += 1;
-    userStateService.save();
+    });
     return getVideoProgress(videoId, library.worksById.get(workId));
   }
 

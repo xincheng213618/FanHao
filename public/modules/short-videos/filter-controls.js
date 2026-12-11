@@ -65,10 +65,11 @@ export function createShortVideoFilterControls(deps) {
       if (!isCurrentControl(select, context)) return;
       const nextDeleted = normalizeDeleted(select.value);
       if (normalizeDeleted(state.shortVideo.deleted) === nextDeleted) return;
+      controls.get(select).value = nextDeleted;
       state.shortVideo.deleted = nextDeleted;
       state.shortVideo.current = null;
       clearSelection();
-      loadVideos({ replaceRoute: true }).catch(showError);
+      loadVideos({ replaceRoute: true, authorStatusFilter: true }).catch(showError);
     });
     label.append(text, select);
     return label;

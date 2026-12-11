@@ -20,7 +20,7 @@ const take = name => {
   assert(start != null, name);
   return page.slice(start, page.indexOf("\n  }", start) + 4);
 };
-const names = ["disposeAuthorPanelResources", "closeAuthorPanel", "bindAuthorPanelDragToClose", "clearAuthorPanelCaches", "refreshShortVideoHome", "renderView",
+const names = ["disposeAuthorPanelResources", "closeAuthorPanel", "bindAuthorPanelDragToClose", "clearAuthorPanelCaches", "hasCurrentShortVideoHome", "refreshShortVideoHome", "renderView",
   "resolveAuthorPanelReturnFocus", "isolateAuthorPanelAsMobileModal", "restoreAuthorPanelModalIsolation", "isolateShortVideoTransientModal",
   "restoreShortVideoTransientModalIsolation", "acquireShortVideoModalInert", "releaseShortVideoModalInert"];
 Element.prototype.getClientRects = function () { return this.isConnected ? [{}] : []; };

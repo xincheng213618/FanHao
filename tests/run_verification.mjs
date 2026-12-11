@@ -77,7 +77,7 @@ export const FULL_SCRIPTS = [
   'verify:short-video-collection-rendering', 'verify:short-video-author-rendering',
   'verify:settings', 'verify:web-settings-browser', 'verify:system-control',
   'verify:modules', 'verify:disk-usage', 'verify:disk-usage-search-browser',
-  'verify:code-prefixes', 'verify:startup', 'verify:fanhao', 'verify:ltx-filter-views-browser', 'verify:studio-series-picker-browser', 'verify:ranking-coverage-browser',
+  'verify:code-prefixes', 'verify:startup', 'verify:fanhao', 'verify:ltx-catalog-sync', 'verify:clm-catalog', 'verify:ltx-filter-views-browser', 'verify:studio-series-picker-browser', 'verify:ranking-coverage-browser',
   'verify:works-performance', 'verify:cover-cache-status', 'verify:imports',
   'verify:android-novel-ui', 'verify:verification-runner',
   'verify:music-cover-async', 'verify:work-cover-async', 'verify:novel-summary-cache', 'verify:file-streams',
@@ -92,7 +92,7 @@ export const FULL_SCRIPTS = [
   'verify:novel-search-input', 'verify:gallery-image-retry', 'verify:manga-library-cards-browser', 'verify:manga-library-covers-browser', 'verify:manga-fit-position-browser',
   'verify:gallery-image-pan', 'verify:gallery-list-return', 'verify:novel-reader-keyboard', 'verify:novel-list-return-browser', 'verify:novel-reader-fullscreen', 'verify:fanhao-favorite-browser', 'verify:fanhao-collection-recovery-browser',
   'verify:gallery-search-input', 'verify:music-playback-recovery-browser',
-  'verify:gallery-control-construction', 'verify:music-queue-move-browser', 'verify:music-rating-browser', 'verify:music-search-suggestions-browser', 'verify:music-playlist-dialog-browser',
+  'verify:gallery-control-construction', 'verify:music-queue-move-browser', 'verify:music-rating-browser', 'verify:music-search-suggestions-browser', 'verify:music-playlist-dialog-browser', 'verify:music-playlist-create-browser',
   'verify:gallery-page-jump', 'verify:gallery-reader-width', 'verify:gallery-visible-loading', 'verify:music-lyric-find-browser', 'verify:web-player-time-links', 'verify:novel-reader-position', 'verify:novel-ranking-recovery', 'verify:novel-book-mutation',
   'verify:music-requests', 'verify:music-reader-browser', 'verify:music-search-dedup-browser', 'verify:music-queue-context-browser', 'verify:music-queue-search-browser',
   'verify:novel-reader', 'verify:novel-reader-browser', 'verify:novel-collection-refresh',
@@ -111,6 +111,7 @@ export const FULL_SCRIPTS = [
 
 export const ANDROID_SCRIPTS = [
   'verify:android-security', 'verify:android-gradle-config', 'verify:android-client',
+  'verify:android-startup-browser',
   'verify:android-system-control', 'verify:android-work-move', 'verify:android-novel-ui',
   'verify:short-video-client', 'verify:auth', 'verify:mutation-auth', 'verify:imports',
   'verify:android-music-rendering',
@@ -127,6 +128,14 @@ const SHORT_VIDEO_SCRIPTS = [
   'verify:short-video-build', 'verify:short-video-client', 'verify:short-video-playback',
   'verify:douyin-manager', 'verify:imports',
 ];
+const WEB_SHORT_VIDEO_CHECKS = ['verify:short-video-web-structure', 'verify:short-video-web-controls'];
+const WEB_SHORT_VIDEO_SCRIPTS = SHORT_VIDEO_SCRIPTS.flatMap((script) =>
+  script === 'verify:short-video-client' ? WEB_SHORT_VIDEO_CHECKS : [script]);
+
+const FANHAO_SCRIPTS = [
+  'verify:fanhao', 'verify:person-work-associations', 'verify:person-identity', 'verify:work-move-jobs',
+  'verify:fanhao-requests-browser', 'verify:works-performance', 'verify:imports',
+];
 
 const RULES = [
   [/^(?:public\/modules\/fanhao\/features\/collections\/favorite-folder-merge\.js|src\/modules\/fanhao\/server\/(?:collections\/favorite-state-service|user-state\/routes)\.js|tests\/verify_(?:account_personal_library|web_account_folders)\.mjs)$/, ['verify:account-folders', 'verify:mutation-auth', 'verify:imports']],
@@ -135,15 +144,23 @@ const RULES = [
   [/^(?:public\/modules\/fanhao\/ranking-page\.js|src\/modules\/fanhao\/server\/catalog\/ranking-service\.js|tests\/verify_ranking_coverage_browser\.mjs)$/, ['verify:ranking-cache', 'verify:ranking-coverage-browser', 'verify:fanhao-requests', 'verify:imports']],
   [/^(?:public\/modules\/fanhao\/features\/studios\/|tests\/verify_studio_series_picker_browser\.mjs$)/, ['verify:studio-series-picker-browser', 'verify:fanhao-requests', 'verify:imports']],
   [/^(?:public\/modules\/fanhao\/code-batch-lookup\.(?:js|css)|src\/modules\/fanhao\/server\/catalog\/code-batch-lookup\.js)$/, ['verify:code-prefixes', 'verify:fanhao-prefix-search-browser', 'verify:imports']],
+  [/^(?:src\/modules\/fanhao\/server\/catalog\/(?:javdb-prefix-(?:metadata|source)|prefix-refresh)\.js|tests\/verify_(?:code_prefix_refresh|javdb_prefix_source)\.mjs)$/, ['verify:code-prefixes', 'verify:imports']],
+  [/^(?:src\/modules\/fanhao\/server\/catalog\/clm-[^/]+\.js|tools\/clm-[^/]+\.mjs|tests\/verify_(?:clm_[^/]+|ltx_series_cards_browser)\.mjs)$/, ['verify:clm-catalog', 'verify:imports']],
+  [/^(?:public\/modules\/fanhao\/ltx\/(?:clm-source|series-cards)\.js|src\/modules\/fanhao\/server\/catalog\/ltx-library-links\.js)$/, ['verify:clm-catalog', 'verify:ltx-filter-views-browser', 'verify:imports']],
   [/^(?:public\/modules\/fanhao\/ltx\/|tests\/verify_ltx_filter_views_browser\.mjs$)/, ['verify:ltx-filter-views-browser', 'verify:imports']],
+  [/^(?:tools\/sync_ltx_catalog\.ps1|tests\/verify_ltx_catalog_sync\.(?:ps1|mjs))$/, ['verify:ltx-catalog-sync', 'verify:imports']],
+  [/^src\/modules\/fanhao\/server\/catalog\/(?:ltx-catalog-service|ltx-snapshot-import|runtime)\.js$/, [...FANHAO_SCRIPTS, 'verify:ltx-filter-views-browser']],
   [/^tests\/verify_web_settings_drafts\.mjs$/, ['verify:web-settings-browser', 'verify:imports']],
+  [/^tests\/verify_system_control\.mjs$/, ['verify:system-control', 'verify:imports']],
   [/^public\/modules\/system\/(?:settings-controller\.js|admin\.css)$/, ['verify:system-control', 'verify:settings', 'verify:web-settings-browser', 'verify:imports']],
   [/^(?:src\/modules\/fanhao\/server\/duplicates\/|public\/modules\/fanhao\/duplicates\/|tests\/verify_duplicate(?:_model|_identity|s|s_browser)\.mjs$)/, ['verify:duplicates', 'verify:imports']],
   [/^(?:src\/modules\/fanhao\/server\/disk-usage\/|public\/modules\/fanhao\/disk-usage\/|tests\/verify_disk_usage(?:_(?:search_)?browser)?\.mjs$)/, ['verify:disk-usage', 'verify:disk-usage-search-browser', 'verify:imports']],
   [/^(?:tools\/clean\.py|tests\/verify_subtitle_cleanup\.py)$/, ['verify:subtitle-cleanup', 'verify:imports']],
   [/^(?:lib\/subtitle-batch-policy\.js|tools\/(?:subtitles_batch|check_subtitle_batch)\.mjs|tests\/verify_subtitle_(?:sidecars|batch|batch_policy)\.mjs)$/, ['verify:subtitles', 'verify:imports']],
   [/^(?:tools\/(?:movefile\.py|movefile_plan\.py|import_movefile_plan\.py|execute_movefile_plan\.ps1|relink_movefile_plan\.mjs)|tests\/verify_movefile_(?:identity|plan|import)\.py)$/, ['verify:movefile', 'verify:imports']],
-  [/^src\/modules\/fanhao\/server\/playback\/playback-progress-service\.js$/, ['verify:collection-history-window', 'verify:fanhao', 'verify:works-performance', 'verify:mutation-auth', 'verify:imports']],
+  [/^src\/modules\/fanhao\/server\/playback\/playback-progress-service\.js$/, ['command:node tests/verify_account_personal_state.mjs', 'verify:collection-history-window', 'verify:fanhao', 'verify:works-performance', 'verify:mutation-auth', 'verify:imports']],
+  [/^tests\/verify_account_personal_state\.mjs$/, ['command:node tests/verify_account_personal_state.mjs', 'verify:imports']],
+  [/^public\/modules\/fanhao\/work-move-completion\.js$/, ['verify:work-move-jobs', 'verify:web-player-browser', 'verify:imports']],
   [/^(?:lib\/subtitles\.js|src\/modules\/fanhao\/server\/playback\/|public\/modules\/fanhao\/subtitle-controls\.js|tests\/verify_subtitle(?:s|cat_provider|_service|s_browser)\.mjs$)/, ['verify:subtitles', 'verify:mutation-auth', 'verify:imports']],
   [/^(?:public\/js\/(?:player-page|player-time-link|player-time-jump|player-bookmarks|player-episode-(?:navigation|picker))\.js|public\/player\.html)$/, ['verify:subtitles', 'verify:video-playback', 'verify:web-player-browser', 'verify:web-player-plyr', 'verify:web-player-time-links', 'verify:web-player-file-list', 'verify:fanhao-requests', 'verify:web-player-adjacent-files', 'verify:imports']],
   [/^android-client\/scripts\/verify-android-security\.mjs$/, ['verify:android-security', 'verify:android-update-streams', 'verify:imports']],
@@ -177,6 +194,8 @@ const RULES = [
   [/^tests\/verify_music_facet_cache\.mjs$/, ['verify:music-facet-cache', 'verify:music-scale', 'verify:imports']],
   [/^tests\/verify_music_state_filter\.mjs$/, ['verify:music-state-filter', 'verify:imports']],
   [/^tests\/verify_music_empty_pages\.mjs$/, ['verify:music-empty-pages', 'verify:imports']],
+  [/^tests\/verify_music_rescan_worker\.mjs$/, ['verify:music-rescan-worker', 'verify:imports']],
+  [/^tests\/verify_music_scale\.mjs$/, ['verify:music-scale', 'verify:imports']],
   [/^tests\/verify_collection_query_reuse\.mjs$/, ['verify:collection-query-cache', 'verify:work-cache-budget', 'verify:imports']],
   [/^tests\/verify_collection_history_window\.mjs$/, ['verify:collection-history-window', 'verify:collection-query-cache', 'verify:imports']],
   [/^tests\/verify_account_recovery\.mjs$/, ['verify:accounts', 'verify:imports']],
@@ -217,6 +236,7 @@ const RULES = [
   [/^tests\/verify_music_duration_sort\.mjs$/, ['verify:music-duration-sort', 'verify:music-scale', 'verify:imports']],
   [/^(?:src\/modules\/music\/server\/m3u\.js|tests\/verify_music_m3u\.mjs)$/, ['verify:music-m3u', 'verify:imports']],
   [/^tests\/verify_music_playlist_order\.mjs$/, ['verify:music-playlist-order', 'verify:imports']],
+  [/^tests\/verify_music_playlist_create_replay\.mjs$/, ['verify:music-playlist-create-browser', 'verify:imports']],
   [/^tests\/verify_music_metadata_smart_counts\.mjs$/, ['verify:music-smart-counts', 'verify:imports']],
   [/^tests\/verify_person_identity_statement_reuse\.mjs$/, ['verify:person-identity-statements', 'verify:imports']],
   [/^tests\/verify_music_(?:summary_reuse|active_catalogue)\.mjs$/, ['verify:music-summary-cache', 'verify:music-scale', 'verify:imports']],
@@ -281,6 +301,7 @@ const RULES = [
   [/^tests\/verify_web_player_time_links\.mjs$/, ['verify:web-player-time-links', 'verify:imports']],
   [/^tests\/verify_web_player_file_list\.mjs$/, ['verify:web-player-file-list', 'verify:imports']],
   [/^tests\/verify_photo_pager_keyboard\.mjs$/, ['verify:photo-pager-keyboard', 'verify:imports']],
+  [/^tests\/verify_photo_catalog_(?:source|matching|store|intake|seed|browser)\.mjs$/, ['verify:photo-catalog', 'verify:imports']],
   [/^(?:tests\/verify_photo_analysis_browser\.mjs|public\/modules\/photos\/analysis\/)/, ['verify:photo-analysis-browser', 'verify:imports']],
   [/^tests\/verify_manga_image_layout\.mjs$/, ['verify:manga-image-layout', 'verify:imports']],
   [/^tests\/verify_manga_image_retry\.mjs$/, ['verify:manga-image-retry', 'verify:imports']],
@@ -293,6 +314,11 @@ const RULES = [
   [/^tests\/verify_manga_page_navigation\.mjs$/, ['verify:manga-page-navigation-browser', 'verify:imports']],
   [/^tests\/verify_manga_directory_return\.mjs$/, ['verify:manga-directory-return-browser', 'verify:imports']],
   [/^tests\/verify_manga_directory_search\.mjs$/, ['verify:manga-directory-search-browser', 'verify:imports']],
+  // The reader picker and the detail directory share chapter query normalization.
+  [/^public\/modules\/photos\/manga-chapter-picker\.js$/, [
+    'command:node tests/verify_manga_reader_requests.mjs "--case=reader chapter picker:"',
+    'verify:manga-directory-search-browser', 'verify:imports',
+  ]],
   [/^public\/modules\/photos\/manga\.css$/, ['verify:image-library', 'verify:gallery-db', 'verify:archive-images', 'verify:photo-reader', 'verify:photo-search', 'verify:manga-reader-browser', 'verify:manga-image-layout', 'verify:manga-image-retry', 'verify:manga-reader-position', 'verify:manga-page-navigation-browser', 'verify:manga-directory-return-browser', 'verify:manga-directory-search-browser', 'verify:manga-library-cards-browser', 'verify:manga-library-covers-browser', 'verify:manga-fit-position-browser', 'verify:imports']],
   [/^tests\/verify_novel_navigation_recovery\.mjs$/, ['verify:novel-navigation-recovery', 'verify:imports']],
   [/^tests\/verify_novel_reader_panels\.mjs$/, ['verify:novel-reader-panels', 'verify:imports']],
@@ -308,7 +334,7 @@ const RULES = [
   [/^tests\/verify_novel_author_browser\.mjs$/, ['verify:novel-author-browser', 'verify:imports']],
   [/^public\/modules\/novels\/author-browser\.js$/, ['verify:novels', 'verify:novel-summary-cache', 'verify:novel-author-browser', 'verify:novel-reader', 'verify:imports']],
   [/^public\/modules\/novels\/(?:bookmarks|bookmark-shelf)\.js$/, ['verify:novels', 'verify:novel-summary-cache', 'verify:novel-bookmarks-browser', 'verify:novel-reader-browser', 'verify:novel-reader', 'verify:imports']],
-  [/^public\/modules\/novels\/chapter-search\.js$/, ['verify:novel-reader-browser', 'verify:novel-reader', 'verify:imports']],
+  [/^public\/modules\/novels\/(?:chapter-search|book-text-search|read-later)\.js$/, ['verify:novel-reader-browser', 'verify:novel-reader', 'verify:imports']],
   [/^public\/modules\/novels\/reader-fullscreen\.js$/, ['verify:novels', 'verify:novel-summary-cache', 'verify:novel-reader-fullscreen', 'verify:novel-reader', 'verify:imports']],
   [/^public\/modules\/novels\/list-return\.js$/, ['verify:novels', 'verify:novel-summary-cache', 'verify:novel-list-return-browser', 'verify:novel-reader-browser', 'verify:imports']],
   [/^tests\/verify_fanhao_favorite_updates\.mjs$/, ['verify:fanhao-favorite-browser', 'verify:imports']],
@@ -351,7 +377,7 @@ const RULES = [
   [/^public\/modules\/novels\/(?:novel-page|collection-admin)\.js$/, ['verify:novel-collection-refresh', 'verify:novel-catalog', 'verify:novel-navigation-recovery', 'verify:novel-reader-panels', 'verify:novel-reader-position', 'verify:novel-ranking-recovery', 'verify:novel-book-mutation', 'verify:novel-reader-keyboard', 'verify:novel-list-return-browser', 'verify:novel-reader-fullscreen', 'verify:novel-upload-encoding', 'verify:novel-book-recovery-browser', 'verify:novel-bookmarks-browser', 'verify:novel-author-browser', 'verify:novel-search-input', 'verify:novel-reader-browser', 'verify:novel-reader', 'verify:novel-progress', 'verify:novel-progress-browser', 'verify:browser-behavior', 'verify:novel-lan-http-browser', 'verify:novel-adjacent-navigation-browser', 'verify:novel-import-navigation-browser', 'verify:imports']],
   [/^tests\/verify_manga_reader_requests\.mjs$/, ['verify:manga-reader-browser', 'verify:manga-chapter-navigation', 'verify:manga-library-input-browser', 'verify:manga-reader-position', 'verify:manga-page-navigation-browser', 'verify:manga', 'verify:manga-add-draft-browser', 'verify:manga-directory-return-browser', 'verify:manga-directory-search-browser', 'verify:manga-library-cards-browser', 'verify:manga-library-covers-browser', 'verify:manga-fit-position-browser', 'verify:imports']],
   [/^public\/modules\/photos\/manga-page\.js$/, ['verify:manga-reader-browser', 'verify:manga-image-layout', 'verify:manga-image-retry', 'verify:manga-chapter-navigation', 'verify:manga-library-input-browser', 'verify:manga-reader-position', 'verify:manga-page-navigation-browser', 'verify:manga', 'verify:manga-add-draft-browser', 'verify:manga-directory-return-browser', 'verify:manga-directory-search-browser', 'verify:manga-library-cards-browser', 'verify:manga-library-covers-browser', 'verify:manga-fit-position-browser', 'verify:imports']],
-  [/^public\/modules\/music\/api\.js$/, ['verify:music-progress', 'verify:music-progress-browser', 'verify:music-rescan-worker', 'verify:music-scale', 'verify:music-reader-browser', 'verify:imports']],
+  [/^public\/modules\/music\/api\.js$/, ['verify:music-progress', 'verify:music-progress-browser', 'verify:music-rescan-worker', 'verify:music-scale', 'verify:music-reader-browser', 'verify:music-playlist-create-browser', 'verify:imports']],
   [/^public\/modules\/music\/(?:music-progress-writer|progress-session)\.js$/, ['verify:music-progress', 'verify:music-progress-browser', 'verify:music-rescan-worker', 'verify:music-scale', 'verify:imports']],
   [/^public\/modules\/music\/views\/lyric-finder\.js$/, ['verify:music-lyric-find-browser', 'verify:music-reader-browser', 'verify:music-progress-browser', 'verify:imports']],
   [/^public\/modules\/music\/(?:music-page|views\/components)\.js$/, ['verify:music-reader-browser', 'verify:music-lyric-find-browser', 'verify:music-queue-context-browser', 'verify:music-queue-move-browser', 'verify:music-queue-search-browser', 'verify:music-rating-browser', 'verify:music-search-suggestions-browser', 'verify:music-playlist-dialog-browser', 'verify:music-volume-browser', 'verify:music-browse-navigation-browser', 'verify:music-library-recovery-browser', 'verify:music-track-context-browser', 'verify:music-requests', 'verify:music-playback', 'verify:music-playback-recovery-browser', 'verify:music-progress', 'verify:music-progress-browser', 'verify:browser-behavior', 'verify:music-sort-keyboard-browser', 'verify:music-drawer-navigation-browser', 'verify:music-alphabet-browser', 'verify:music-load-more-keyboard-browser', 'verify:imports']],
@@ -362,6 +388,7 @@ const RULES = [
   [/^public\/modules\/music\/format\.js$/, ['verify:music-rescan-worker', 'verify:music-scale', 'verify:music-facet-cache', 'verify:music-summary-cache', 'verify:music-progress', 'verify:music-cover-async', 'verify:music-reader-browser', 'verify:music-search-dedup-browser', 'verify:imports']],
   [/^public\/modules\/music\/player\/engine\.js$/, ['verify:music-playback', 'verify:music-playback-recovery-browser', 'verify:music-reader-browser', 'verify:music-progress', 'verify:music-progress-browser', 'verify:browser-behavior', 'verify:imports']],
   [/^tests\/verify_work_cover_async\.mjs$/, ['verify:work-cover-async', 'verify:imports']],
+  [/^src\/modules\/fanhao\/server\/works\/manual-cover-state-service\.js$/, ['verify:work-cover-async', 'verify:core-images', 'verify:mutation-auth', 'verify:imports']],
   [/^tests\/verify_gallery_cover_async\.mjs$/, ['verify:gallery-cover-async', 'verify:imports']],
   [/^tests\/(?:verify_image_query_correctness|diagnose_image_query_cpu)\.mjs$/, ['verify:image-query', 'verify:imports']],
   [/^tests\/verify_movie_cold_projection\.mjs$/, ['verify:movie-cold-projection', 'verify:image-query', 'verify:imports']],
@@ -383,8 +410,13 @@ const RULES = [
   [/^tests\/verify_android_(?:image_cache|cache_stats)\.mjs$/, ['verify:android-cache', 'verify:imports']],
   [/^tests\/fixtures\/image-library-channel-server\.mjs$/, ['verify:image-query', 'verify:image-query-cache', 'verify:gallery-rendering', 'verify:android-channel-rendering', 'verify:imports']],
   [/^tests\/fixtures\/android-gallery-navigation-harness\.mjs$/, ['verify:android-media', 'verify:photo-search', 'verify:imports']],
-  [/^public\/modules\/content-index\/(?:catalog|styles)\.css$/, ['verify:gallery-rendering', 'verify:gallery-control-construction', 'verify:gallery-search-input', 'verify:photo-reader', 'verify:photo-reader-browser', 'verify:gallery-image-retry', 'verify:gallery-page-jump', 'verify:gallery-reader-width', 'verify:gallery-visible-loading', 'verify:gallery-image-pan', 'verify:gallery-fullscreen-browser', 'verify:gallery-catalog-recovery-browser', 'verify:gallery-summary-recovery-browser', 'verify:gallery-list-return', 'verify:photo-search', 'verify:browser-behavior', 'verify:imports']],
-  [/^public\/modules\/content-index\/gallery-(?:page|renderer)\.js$/, ['verify:gallery-rendering', 'verify:gallery-control-construction', 'verify:gallery-search-focus', 'verify:gallery-search-input', 'verify:photo-reader', 'verify:photo-reader-browser', 'verify:photo-pager-keyboard', 'verify:gallery-image-retry', 'verify:gallery-page-jump', 'verify:gallery-reader-width', 'verify:gallery-visible-loading', 'verify:gallery-image-pan', 'verify:gallery-fullscreen-browser', 'verify:gallery-catalog-recovery-browser', 'verify:gallery-summary-recovery-browser', 'verify:gallery-list-return', 'verify:photo-search', 'verify:browser-behavior', 'verify:gallery-keyboard-pan-browser', 'verify:gallery-zoom-anchor-browser', 'verify:gallery-range-metadata-browser', 'verify:imports']],
+  [/^public\/modules\/content-index\/(?:catalog|styles)\.css$/, ['verify:gallery-rendering', 'verify:gallery-control-construction', 'verify:gallery-search-input', 'verify:photo-reader', 'verify:photo-reader-browser', 'verify:gallery-image-retry', 'verify:gallery-page-jump', 'verify:gallery-reader-width', 'verify:gallery-visible-loading', 'verify:gallery-image-pan', 'verify:gallery-fullscreen-browser', 'verify:gallery-catalog-recovery-browser', 'verify:gallery-summary-recovery-browser', 'verify:gallery-list-return', 'verify:photo-search', 'verify:web-browser-behavior', 'verify:imports']],
+  [/^public\/modules\/content-index\/gallery-(?:page|renderer)\.js$/, ['verify:gallery-rendering', 'verify:gallery-control-construction', 'verify:gallery-search-focus', 'verify:gallery-search-input', 'verify:photo-reader', 'verify:photo-reader-browser', 'verify:photo-pager-keyboard', 'verify:gallery-image-retry', 'verify:gallery-page-jump', 'verify:gallery-reader-width', 'verify:gallery-visible-loading', 'verify:gallery-image-pan', 'verify:gallery-fullscreen-browser', 'verify:gallery-catalog-recovery-browser', 'verify:gallery-summary-recovery-browser', 'verify:gallery-list-return', 'verify:photo-search', 'verify:web-browser-behavior', 'verify:gallery-keyboard-pan-browser', 'verify:gallery-zoom-anchor-browser', 'verify:gallery-range-metadata-browser', 'verify:imports']],
+  [/^public\/modules\/content-index\/gallery-image-overview\.js$/, [
+    'command:node tests/verify_web_gallery_requests.mjs "--case=photo overview"',
+    'command:node tests/verify_web_gallery_requests.mjs "--case=pager slideshow pauses on image"',
+    'verify:imports',
+  ]],
   [/^public\/(?:js\/standalone-host|standalone-app)\.js$/, ['verify:photo-reader-browser', 'verify:manga-reader-browser', 'verify:music-reader-browser', 'verify:novel-reader-browser', 'verify:photo-reader', 'verify:browser-behavior', 'verify:imports']],
   [/^lib\/cover-frame\.js$/, ['verify:work-cover-async', 'verify:gallery-cover-async', 'verify:image-library', 'verify:short-video-store', 'verify:short-video-runtime', 'verify:imports']],
   [/^tests\/verify_novel_summary_cache\.mjs$/, ['verify:novel-summary-cache', 'verify:imports']],
@@ -409,6 +441,7 @@ const RULES = [
   [/^src\/modules\/fanhao\/server\/works\/(?:work-info-service|presenter-service|work-detail-service)\.js$/, ['verify:work-info-cache', 'verify:work-detail-cache', 'verify:fanhao', 'verify:works-performance', 'verify:imports']],
   [/^tests\/(verify_novel_write_worker\.mjs|fixtures\/novel-write-worker-fault\.mjs)$/, ['verify:novel-write-worker', 'verify:imports']],
   [/^tests\/verify_novel_credentials_async\.mjs$/, ['verify:novel-credentials-async', 'verify:imports']],
+  [/^tests\/verify_novel_(?:collection|library_identity)\.mjs$/, ['verify:novels', 'verify:imports']],
   [/^tests\/(verify_novel_collection_worker\.mjs|fixtures\/novel-collection-worker-fault\.mjs)$/, ['verify:novel-collection-worker', 'verify:imports']],
   [/^(?:tests\/verify_novel_reimport_async\.mjs|tests\/verify_novel_text_formatter\.py|tools\/novel_text_formatter\.py)$/, ['verify:novel-reimport-async', 'verify:imports']],
   [/^tools\/rescan_novel_library\.py$/, ['verify:novels', 'verify:novel-summary-cache', 'verify:imports']],
@@ -425,10 +458,13 @@ const RULES = [
   [/^tests\/verify_short_video_restored_actions\.mjs$/, ['verify:short-video-client', 'verify:imports']],
   [/^tests\/verify_short_video_quality_queries\.mjs$/, ['verify:short-video-quality', 'verify:short-video-store', 'verify:imports']],
   [/^tests\/verify_short_video_store\.mjs$/, ['verify:short-video-store', 'verify:imports']],
+  [/^tests\/verify_short_video_collection(?:s|_busy)\.mjs$/, ['verify:short-video-collections', 'verify:imports']],
+  [/^tests\/verify_short_video_delete_(?:jobs|idempotency)\.mjs$/, ['verify:short-video-delete-jobs', 'verify:imports']],
+  [/^tests\/verify_short_video_(?:client_structure|delete_clients)\.mjs$/, ['verify:short-video-client', 'verify:imports']],
   [/^tests\/verify_short_video_collection_projection\.mjs$/, ['verify:short-video-collection-projection', 'verify:short-video-collections', 'verify:imports']],
   [/^tests\/verify_short_video_collection_rendering\.mjs$/, ['verify:short-video-collection-rendering', 'verify:short-video-playback', 'verify:imports']],
   [/^tests\/verify_web_short_video_author_rendering\.mjs$/, ['verify:short-video-author-rendering', 'verify:short-video-playback', 'verify:imports']],
-  [/^tests\/verify_short_video_(?:keyboard|playback_settings|playback_recovery|first_frame|switch|navigation|media_cache|seek|buffered_progress|hold_speed|gestures|wheel|auto_next|watch_resume|watch_queue|gallery_handoff|gallery_metadata|gallery_loading|author_handoff|playback_attempts|sound_preview|sound_focus|modal_playback|panel_loading|share_lifecycle|author_opening|fullscreen|picture_in_picture|picture_controls|seek_rendering|gallery_frames|progress_loop|caption|reel_metadata|interaction_state|tap_intent|page_lifecycle|adjacent_visibility|gallery_sound|author_disposal|author_lifecycle_async|comments_lifecycle|comments_loading|prewarm_budget|startup_preload|collection_restore|collection_lifecycle|list_lifecycle|delete_playback|transcode_page|transcode_lifecycle|read_request|detail_requests|detail_loading|retry_intent)\.mjs$/, ['verify:short-video-playback', 'verify:imports']],
+  [/^tests\/verify_short_video_(?:keyboard|playback_settings|playback_recovery|first_frame|switch|navigation|media_cache|seek|buffered_progress|hold_speed|gestures|wheel|auto_next|watch_resume|watch_queue|gallery_handoff|gallery_metadata|gallery_checkpoint|gallery_loading|author_handoff|playback_attempts|sound_preview|sound_focus|modal_playback|panel_loading|share_lifecycle|author_opening|fullscreen|picture_in_picture|picture_controls|seek_rendering|gallery_frames|progress_loop|caption|reel_metadata|interaction_state|tap_intent|page_lifecycle|adjacent_visibility|gallery_sound|author_disposal|author_lifecycle_async|comments_lifecycle|comments_loading|prewarm_budget|startup_preload|collection_restore|collection_lifecycle|list_lifecycle|delete_playback|transcode_page|transcode_lifecycle|read_request|detail_requests|detail_loading|retry_intent)\.mjs$/, ['verify:short-video-playback', 'verify:imports']],
   [/^tests\/(?:verify_short_video_incremental_sync|fixtures\/short-video-sync-journal)\.mjs$/, ['verify:short-video-sync', 'verify:imports']],
   [/^tests\/verify_short_video_(?:image_sources|image_lifecycle|product_lifecycle)\.mjs$/, ['verify:short-video-images', 'verify:short-video-store', 'verify:short-video-runtime', 'verify:imports']],
   [/^tests\/verify_(?:actor_avatar_import|actor_profile_atomicity|actor_profile_reservation_guards|core_image_store)\.mjs$/, ['verify:actor-avatar-import', 'verify:core-images', 'verify:imports']],
@@ -436,16 +472,21 @@ const RULES = [
   [/^tests\/verify_static_file_lifecycle\.mjs$/, ['verify:static-files', 'verify:auth', 'verify:mutation-auth', 'verify:imports']],
   [/^tests\/verify_(?:module_lifecycle|server_shutdown_lifecycle)\.mjs$/, ['verify:shutdown', 'verify:imports']],
   [/^(?:src\/modules\/fanhao\/server\/workflows\/file-workflow-service\.js|tools\/fanhao_file_workflows\.mjs|tests\/verify_file_workflows\.mjs)$/, ['verify:file-workflows', 'verify:imports']],
+  [/^tests\/verify_(?:work_move_jobs|work_move_ops_ui|person_folder_mutations)\.mjs$/, ['verify:work-move-jobs', 'verify:imports']],
+  [/^src\/modules\/fanhao\/server\/workflows\/media-intake-service\.js$/, [...FANHAO_SCRIPTS, 'verify:file-workflows-ui']],
   [/^(?:src\/modules\/fanhao\/server\/workflows\/routes\.js|tests\/verify_media_intake\.mjs)$/, ['verify:file-workflows-ui', 'verify:imports']],
   [/^public\/modules\/fanhao\/file-workflows\/intake\.(?:js|html|css)$/, ['verify:intake-queue-draft-browser', 'verify:file-workflows-ui', 'verify:imports']],
   [/^public\/modules\/fanhao\/file-workflows\//, ['verify:file-workflows-ui', 'verify:imports']],
   [/^(?:src\/fanhao\/module-registry|src\/platform\/server\/server-host)\.js$/, ['verify:modules', 'verify:shutdown', 'verify:products', 'verify:startup', 'verify:imports']],
   [/^(?:src\/platform\/server\/(?:static-files|http-app)\.js|src\/apps\/short-video-server\.js)$/, ['verify:static-files', 'verify:shutdown', 'verify:products', 'verify:auth', 'verify:accounts', 'verify:mutation-auth', 'verify:startup', 'verify:file-workflows-ui', 'verify:imports']],
-  [/^public\/modules\/short-videos\/(?:list-cards|short-video-page)\.js$/, [...SHORT_VIDEO_SCRIPTS, 'verify:short-video-collection-rendering', 'verify:short-video-author-rendering']],
-  [/^public\/modules\/short-videos\/author-pages\.js$/, [...SHORT_VIDEO_SCRIPTS, 'verify:short-video-author-rendering']],
-  [/^public\/modules\/short-videos\/(?:(?:collections-controller|list-window)\.js|styles\/list\.css)$/, [...SHORT_VIDEO_SCRIPTS, 'verify:short-video-collection-rendering']],
-  [/^(src\/modules\/short-videos\/|public\/modules\/short-videos\/)/, SHORT_VIDEO_SCRIPTS],
+  [/^(?:public\/short-video-app(?:\.min)?\.js|tools\/build_short_video_web\.mjs)$/, ['verify:short-video-build', ...WEB_SHORT_VIDEO_CHECKS, 'verify:web-bootstrap-browser', 'verify:short-video-collection-rendering', 'verify:short-video-author-rendering', 'verify:short-video-playback', 'verify:imports']],
+  [/^public\/modules\/short-videos\/(?:list-cards|short-video-page)\.js$/, [...WEB_SHORT_VIDEO_SCRIPTS, 'verify:short-video-collection-rendering', 'verify:short-video-author-rendering']],
+  [/^public\/modules\/short-videos\/author-pages\.js$/, [...WEB_SHORT_VIDEO_SCRIPTS, 'verify:short-video-author-rendering']],
+  [/^public\/modules\/short-videos\/(?:(?:collections-controller|list-window)\.js|styles\/list\.css)$/, [...WEB_SHORT_VIDEO_SCRIPTS, 'verify:short-video-collection-rendering']],
+  [/^public\/modules\/short-videos\//, WEB_SHORT_VIDEO_SCRIPTS],
+  [/^src\/modules\/short-videos\//, SHORT_VIDEO_SCRIPTS],
   [/^(src\/modules\/novels\/|public\/modules\/novels\/)/, ['verify:novels', 'verify:novel-summary-cache', 'verify:imports']],
+  [/^src\/modules\/music\/server\/(?:routes|schema|store)\.js$/, ['verify:music-rescan-worker', 'verify:music-scale', 'verify:music-facet-cache', 'verify:music-summary-cache', 'verify:music-progress', 'verify:music-cover-async', 'verify:music-playlist-create-browser', 'verify:imports']],
   [/^(src\/modules\/music\/|public\/modules\/music\/)/, ['verify:music-rescan-worker', 'verify:music-scale', 'verify:music-facet-cache', 'verify:music-summary-cache', 'verify:music-progress', 'verify:music-cover-async', 'verify:imports']],
   [/^src\/modules\/photos\/server\/manga-(?:service|database)\.js$/, ['verify:manga', 'verify:manga-lookup', 'verify:image-library', 'verify:gallery-rendering', 'verify:android-channel-rendering', 'verify:imports']],
   [/^src\/modules\/photos\/server\/stored-zip-stream\.js$/, ['verify:manga-streams', 'verify:manga-download', 'verify:imports']],
@@ -460,10 +501,7 @@ const RULES = [
   [/^src\/modules\/fanhao\/server\/library\/(?:cache-contracts|table-stamp-query)\.js$/, ['verify:studio-cache', 'verify:fanhao', 'verify:imports']],
   [/^src\/modules\/fanhao\/server\/catalog\/(?:studio|code-prefix)-service\.js$/, ['verify:studio-cache', 'verify:fanhao', 'verify:imports']],
   [/^(?:src\/modules\/fanhao\/server\/people\/person-organization-service\.js|public\/modules\/fanhao\/person-(?:profile|organization)\.js|tools\/(?:organize_person_library\.mjs|fetch_person_organization_metadata\.py)|tests\/verify_person_organization.*)$/, ['verify:person-organization', 'verify:imports']],
-  [/^(src\/modules\/fanhao\/|public\/modules\/fanhao\/)/, [
-    'verify:fanhao', 'verify:person-work-associations', 'verify:person-identity', 'verify:work-move-jobs',
-    'verify:fanhao-requests-browser', 'verify:works-performance', 'verify:imports',
-  ]],
+  [/^(src\/modules\/fanhao\/|public\/modules\/fanhao\/)/, FANHAO_SCRIPTS],
   [/^src\/modules\/system\/server\/android-update\//, [
     'verify:android-release-workflow', 'verify:android-update-streams', 'verify:android-security', 'verify:auth',
     'verify:mutation-auth', 'verify:system-control', 'verify:imports',
@@ -508,6 +546,8 @@ export function selectScripts(files) {
     matching[1].forEach((script) => selected.add(script));
   }
   if (files.length === 0) DAILY_SCRIPTS.forEach((script) => selected.add(script));
+  // The combined client entry already checks Web structure and controls.
+  if (selected.has('verify:short-video-client')) WEB_SHORT_VIDEO_CHECKS.forEach((script) => selected.delete(script));
   return { scripts: [...selected], unknownSourceFiles };
 }
 
@@ -608,6 +648,15 @@ function gitChangedFiles() {
   return { files: [...files], filteredCacheFiles };
 }
 
+function explicitRepositoryFile(input) {
+  const resolved = path.resolve(REPO_ROOT, normalizePath(input));
+  const relative = path.relative(REPO_ROOT, resolved);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error(`--files expects a path inside the repository: ${input}`);
+  }
+  return normalizePath(relative);
+}
+
 function parseArgs(argv) {
   const mode = argv[0] || 'daily';
   let plan = false;
@@ -616,13 +665,13 @@ function parseArgs(argv) {
     const argument = argv[index];
     if (argument === '--plan') plan = true;
     else if (argument === '--files') {
-      explicitFiles = [];
+      explicitFiles ??= [];
+      if (!argv[index + 1] || argv[index + 1].startsWith('--')) throw new Error('--files requires at least one path');
       while (argv[index + 1] && !argv[index + 1].startsWith('--')) explicitFiles.push(argv[++index]);
-      if (explicitFiles.length === 0) throw new Error('--files requires at least one path');
     } else throw new Error(`Unknown argument: ${argument}`);
   }
   if (explicitFiles && mode !== 'changed') throw new Error('--files is only valid in changed mode');
-  return { mode, plan, explicitFiles };
+  return { mode, plan, explicitFiles: explicitFiles === null ? null : [...new Set(explicitFiles.map(explicitRepositoryFile))] };
 }
 
 function printPlan(mode, files, entries, commands, unknownSourceFiles, filteredCacheFiles = []) {

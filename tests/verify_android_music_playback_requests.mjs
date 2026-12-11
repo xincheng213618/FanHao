@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { createMusicAudioSourceStore } from "../android-client/www/modules/music/music-audio-source.js";
 import { createMusicProgressSession, createMusicPlayedReport } from "../android-client/www/modules/music/progress-session.js";
-import { captureMusicProgressOwner } from "../android-client/www/modules/music/progress-transport.js";
+import { captureMusicProgressOwner, createMusicResumePositions } from "../android-client/www/modules/music/progress-transport.js";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner, registerAccountSessionResolver,
   rememberAccountPayload, setAccountOwner } from "../android-client/www/js/account-owner.js";
 import { createMusicTrackPreferences } from "../android-client/www/modules/music/music-track-preferences.js";
@@ -47,6 +47,7 @@ function fixture() {
   setAccountOwner(OTHER_BASE, "account:playback_fixture_b");
   const deps = { reads, blobs, plays, renders, remembered, preloads, fades, sourceLoads, audioObjects, frames, saved, exits, reports, claims,
     createMusicProgressSession, createMusicPlayedReport, captureMusicProgressOwner, createMusicTrackPreferences,
+    resumePositions: createMusicResumePositions(),
     accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner, rememberAccountPayload, setAccountOwner, BASE, CLOCK };
   const audioSourceStore = createMusicAudioSourceStore({
     fetchImpl(url, options) {
@@ -63,7 +64,7 @@ function fixture() {
   const setup = `
     const {reads,blobs,plays,renders,remembered,preloads,fades,sourceLoads,audioObjects,frames,saved,exits,reports,claims,
       createMusicProgressSession,createMusicPlayedReport,captureMusicProgressOwner,createMusicTrackPreferences,audioSourceStore,
-      accountPayloadOwner,captureAccountOwner,isAccountOwnerCurrent,prepareAccountOwner,rememberAccountPayload,setAccountOwner,BASE,CLOCK}=deps;
+      accountPayloadOwner,captureAccountOwner,isAccountOwnerCurrent,prepareAccountOwner,rememberAccountPayload,setAccountOwner,BASE,CLOCK,resumePositions}=deps;
     const old={id:"P",title:"prior",streamUrl:"/media/P",durationMs:200000};
     const neighbour={id:"Q",title:"neighbour",streamUrl:"/media/Q"};
     const primaryData={tracks:[old,neighbour],total:2};
@@ -72,11 +73,13 @@ function fixture() {
       fullscreen:false,fullPanel:"cover",playing:false,playReportedTrackId:"P",lyricFollowPaused:true};
     let selectedUrl=BASE,moduleActive=true,audio=null,audioPlayback=null,openTrackGeneration=0,pendingTrackSelection=0;
     let trackAudioPreparation=null,gaplessPreloadTrackId="",mountedSearchController=null;
-    // The list lifecycle is covered through the full factory in the browser fixture.
+    // The list and receipt lifecycles are covered through the full factory in the browser fixture.
     const retireBatchList=()=>{},ownsBatchPlaybackQueue=()=>false,cancelCollectionSearch=()=>{},closeQueuePosition=()=>{},closeQueueSearch=()=>{};
+    const playlistReceipts={cancel(){},confirmAccount(){}},refreshPlaylistReceiptUi=()=>{};
     let playReportSession=7,currentPlaybackUrl=BASE,progressSession=createMusicProgressSession("P",BASE,CLOCK),
       progressClaimRequired=false,playedReport={prior:true},currentLyricIndex=3,gaplessHandoffPending=false;
     let progressHidden=false,miniFullscreenSession=null,pendingSearchFocus=null;
+    const mountedFullPlayer=null;
     const audioEventTargets=new WeakSet();
     const progressWriter={save(record){if(record)saved.push(record);},flushKeepalive(record){if(record)exits.push(record);},reportPlayed(record){reports.push(record);},resume(){}};
     const els={viewContent:{querySelector(){return null;}}};
@@ -127,7 +130,7 @@ function fixture() {
   deps.deferred = deferred;
   let bodies = ["openTrack", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "loadAudioTrack", "installAudioEvents", "playAudio",
     "createAudioPlayback", "currentAudioPlayback", "attachedAudioPlayback", "seekCurrentAudio",
-    "reportPlayedOnce", "saveProgressSoon", "saveProgress", "currentProgressRecord", "seekToLyric", "installLifecycle"]
+    "reportPlayedOnce", "saveProgressSoon", "saveProgress", "currentProgressRecord", "seekToLyric", "setLyricFollowPaused", "installLifecycle"]
     .map(name => sourceFunction(currentSource, name)).join("\n");
   if (withoutSelectionGuards) {
     // A deliberate in-memory negative control. It preserves source-store slot
@@ -155,7 +158,7 @@ function fixture() {
       audioLoadHook=null;audioSourceStore.release(audio);}
   }`;
   const actual = new Function("deps", '"use strict";\n' + setup + "\n" + bodies + "\ninstallLifecycle(); return " + expose + ";")(deps);
-  return { ...actual, reads, blobs, plays, renders, remembered, preloads, fades, revoked, sourceLoads, audioObjects, frames, saved, exits, reports, claims,
+  return { ...actual, reads, blobs, plays, renders, remembered, preloads, fades, revoked, sourceLoads, audioObjects, frames, saved, exits, reports, claims, resumePositions: deps.resumePositions,
     close() {
       actual.dispose();
       for (const item of reads) if (!item.settled) item.reject(new Error("fixture disposed"));
@@ -284,6 +287,49 @@ scenario("progress: outgoing audio and unloaded zero cannot become the incoming 
   f.hide();
   assert.deepEqual(f.exits.map(record => [record.trackId, record.positionMs]), [["B", 42000]]);
 }));
+
+scenario("progress: a quick return retains the latest outgoing cursor while its save is unconfirmed", () => withFixture(async f => {
+  await complete(f, f.open("A", { autoplay: false }), 0, "A");
+  const audio = f.inspect().audio;
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  audio.currentTime = 64;
+  await complete(f, f.open("B", { autoplay: false }), 1, "B");
+  assert.deepEqual(f.saved.map(record => [record.trackId, record.positionMs]), [["A", 64000]]);
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  await complete(f, f.open("A", { autoplay: false }), 2, "A");
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(audio.currentTime, 64, "the older track detail must not rewind an unconfirmed local cursor");
+}));
+
+for (const [condition, position] of [["ack-before-GET", 42], ["ack-during-GET", 64], ["rejected-before-GET", 42],
+  ["rejected-during-GET", 42], ["older-rejected-during-GET", 70], ["unchanged-during-GET", 64],
+  ["new-account", 42], ["explicit-seek", 0], ["ended", 0]]) {
+  scenario(`progress: quick return cursor ownership with ${condition}`, () => withFixture(async f => {
+    await complete(f, f.open("A", { autoplay: false }), 0, "A");
+    const audio = f.inspect().audio;
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    audio.currentTime = condition === "ended" ? audio.duration : 64;
+    audio.ended = condition === "ended";
+    await complete(f, f.open("B", { autoplay: false }), 1, "B");
+    const outgoing = f.saved[0];
+    assert.equal(outgoing.positionMs, condition === "ended" ? 0 : 64000);
+    audio.ended = false;
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    const rejected = condition.includes("rejected-");
+    const confirm = () => f.resumePositions.confirm(outgoing, {
+      ok: true, track: { id: "A", positionMs: rejected ? 42000 : outgoing.positionMs },
+      progressApplied: !rejected && condition !== "unchanged-during-GET"
+    });
+    if (condition.endsWith("before-GET")) confirm();
+    if (condition === "new-account") f.account("account:playback_fixture_other");
+    const pending = f.open("A", { autoplay: false, ...(condition === "explicit-seek" ? { seekMs: 0 } : {}) });
+    if (condition === "older-rejected-during-GET") f.resumePositions.remember({ ...outgoing, positionMs: 70000, progressSequence: outgoing.progressSequence + 1 });
+    if (condition.endsWith("during-GET")) confirm();
+    await complete(f, pending, 2, "A");
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(audio.currentTime, position, "restore only the scoped pending cursor or the explicit user seek");
+  }));
+}
 
 for (const target of [0, 7.25]) scenario(`progress: explicit seek to ${target} survives delayed audio metadata`, () => withFixture(async f => {
   const selected = f.open("A", { autoplay: false });

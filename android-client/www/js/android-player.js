@@ -1,9 +1,9 @@
-import { fetchJson } from "./api.js?v=assets-c4f42b9a8348";
+import { fetchJson } from "./api.js?v=assets-c54e60da5230";
 import { formatBytes, formatNumber, formatTime } from "./format.js";
 import { absoluteUrl } from "./image.js";
 import { createDetailSectionTitle, revealDetailBlock } from "./detail-ui.js";
 import { captureAccountOwner, isAccountOwnerCurrent } from "./account-owner.js";
-import { openMobileActionSheet } from "./mobile-action-sheet.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "./mobile-action-sheet.js?v=assets-c54e60da5230";
 
 const VIDEO_PICKER_PAGE_SIZE = 40;
 
@@ -266,7 +266,7 @@ export function createAndroidVideoSection(context) {
       return true;
     }
 
-    return renderAndroidPlayer(owner, work, videoFile, { ...options, playInfo, startAt: resume });
+    return renderAndroidPlayer(owner, work, videoFile, { ...options, playInfo });
   }
 
   function readSubtitleTracks(owner) {
@@ -372,6 +372,7 @@ export function createAndroidVideoSection(context) {
       let playInfo = options.playInfo || await fetchJson(activeUrl, `/api/playinfo/${encodeURIComponent(videoFile.id)}`, {
         accountScope, signal: rendering.controller.signal
       });
+      const useSavedPosition = options.startAt == null;
       const resume = Number(options.startAt ?? videoFile.progress?.position ?? 0);
       if (playInfo.mode === "remux" && resume >= 1 && (await owner.subtitleTracks).length) {
         // Copy mode can begin at an earlier keyframe. Re-encode resumed segments
@@ -391,10 +392,10 @@ export function createAndroidVideoSection(context) {
       video.preload = "metadata";
       video.playsInline = true;
       video.src = streamUrlFor(activeUrl, playInfo, streamOffset);
-      if (playInfo.mode === "direct" && resume > 5) {
+      if (!isSegmentedStream && resume > (useSavedPosition ? 5 : 0)) {
         video.addEventListener("loadedmetadata", () => {
           if (!ownsRender()) return;
-          if (resume < video.duration - 8) video.currentTime = resume;
+          if (resume < video.duration - (useSavedPosition ? 8 : 0)) video.currentTime = resume;
         }, { once: true });
       }
 
@@ -414,6 +415,7 @@ export function createAndroidVideoSection(context) {
 
       let lastReportedAt = 0;
       let lastReadyProgress = null;
+      const recoveryPosition = () => lastReadyProgress?.position ?? (currentPlaybackPosition(video, streamOffset) || resume);
       const report = (force = false, leaving = false) => {
         if (!ownsRender() && !(leaving && owner.rendering === rendering && ownsPlayback(owner, true))) return;
         const duration = timelineDuration(video, playInfo, streamOffset);
@@ -464,7 +466,7 @@ export function createAndroidVideoSection(context) {
               autoplay: true,
               fallbackTried: true,
               playInfo: fallbackInfo,
-              startAt: currentPlaybackPosition(video, 0) || resume
+              startAt: recoveryPosition()
             });
           }, 250);
           return;
@@ -472,14 +474,14 @@ export function createAndroidVideoSection(context) {
         status.textContent = message;
         actions.replaceChildren(
           createPlayerButton("重试", () => {
-            if (ownsRender()) return renderAndroidPlayer(owner, work, videoFile, { autoplay: true, startAt: resume });
+            if (ownsRender()) return renderAndroidPlayer(owner, work, videoFile, { autoplay: true, startAt: recoveryPosition() });
           }),
           ...(playInfo.mode === "remux"
             ? [createPlayerButton("强制转码", () => {
               if (ownsRender()) return renderAndroidPlayer(owner, work, videoFile, {
                 autoplay: true,
                 playInfo: transcodePlayInfo(playInfo, videoFile),
-                startAt: currentPlaybackPosition(video, streamOffset) || resume
+                startAt: recoveryPosition()
               });
             })]
             : [])
@@ -542,7 +544,7 @@ export function createAndroidVideoSection(context) {
       const ownsError = () => ownsPlayback(owner) && owner.rendering === errorRendering;
       mount.innerHTML = "";
       mount.append(createPlayerErrorBox(error.message, {
-        retry: () => { if (ownsError()) return renderAndroidPlayer(owner, work, videoFile, { autoplay: true }); }
+        retry: () => { if (ownsError()) return renderAndroidPlayer(owner, work, videoFile, { autoplay: true, startAt: options.startAt }); }
       }));
       revealDetailBlock(mount);
       return false;

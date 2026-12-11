@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 function normalizeStatus(status) {
   return ["running", "stopping", "stopped", "done", "error"].includes(status) ? status : "error";
@@ -67,7 +68,6 @@ export function createAdminTaskService({
   onTaskDone,
   tasksPath
 }) {
-  let seq = 0;
   let persistTimer = null;
   let accepting = true;
   const childCloses = new Map();
@@ -82,13 +82,10 @@ export function createAdminTaskService({
       const rawTasks = Array.isArray(parsed?.tasks) ? parsed.tasks : Array.isArray(parsed) ? parsed : [];
       const now = new Date().toISOString();
       const loaded = [];
-      let maxSeq = 0;
       for (const rawTask of rawTasks) {
         if (!rawTask || typeof rawTask !== "object") continue;
         const task = persistedTask(rawTask);
         if (!task.id) continue;
-        const taskSeq = Number(String(task.id).replace(/^task_/, ""));
-        if (Number.isFinite(taskSeq)) maxSeq = Math.max(maxSeq, taskSeq);
         if (isActiveTask(task)) {
           task.status = "stopped";
           task.finishedAt = task.finishedAt || now;
@@ -96,7 +93,6 @@ export function createAdminTaskService({
         }
         loaded.push(task);
       }
-      seq = maxSeq;
       trimFinishedTasks(loaded, historyLimit);
       return loaded;
     } catch (error) {
@@ -193,7 +189,7 @@ export function createAdminTaskService({
     command = preparedProcess.command;
     args = preparedProcess.args;
     const task = {
-      id: `task_${++seq}`,
+      id: `task_${randomUUID()}`,
       type,
       scriptId,
       label,

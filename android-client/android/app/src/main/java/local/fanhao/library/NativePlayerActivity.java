@@ -175,6 +175,9 @@ public class NativePlayerActivity extends Activity {
       }
     });
 
+    // Only the initial launch requests autoplay. Replacing a failed source
+    // preserves any pause made by the user or the Activity lifecycle.
+    player.setPlayWhenReady(true);
     playUrl(url, secondsToMs(positionSeconds));
   }
 
@@ -416,7 +419,6 @@ public class NativePlayerActivity extends Activity {
       .build());
     player.prepare();
     if (positionMs > 5000) player.seekTo(positionMs);
-    player.setPlayWhenReady(true);
   }
 
   private void showStatus(String message, boolean persistent) {

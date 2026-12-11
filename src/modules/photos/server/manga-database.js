@@ -38,8 +38,10 @@ const MANGA_IMAGES_TABLE_SQL = `CREATE TABLE manga_images (
     )`;
 const MAX_DOWNLOAD_PAGE_ROWS = 20_000;
 const navigationOmittedColumns = ["cache_key", "slug", "url", "html_path", "skipped_count", "failed_count", "error"];
-const unsafeNavigationInteger = navigationOmittedColumns.map(column => `(typeof(${column}) = 'integer'
+const unsafeNativeIntegers = columns => columns.map(column => `(typeof(${column}) = 'integer'
   AND (${column} < -${Number.MAX_SAFE_INTEGER} OR ${column} > ${Number.MAX_SAFE_INTEGER}))`).join(" OR ");
+const unsafeNavigationInteger = unsafeNativeIntegers(navigationOmittedColumns);
+const unsafeCoverInteger = unsafeNativeIntegers(["image.chapter_index", "image.bytes"]);
 
 function closeDatabase(state) {
   if (!state.db) return;
@@ -332,10 +334,10 @@ export function createMangaDatabaseReader({ dbPath } = {}) {
     }
   }
 
-  function detailFirstImages(cacheKey, chapterIndexes) {
+  function detailFirstImages(cacheKey, chapterIndexes, { indexOnly = false } = {}) {
     if (typeof cacheKey !== "string" || !Array.isArray(chapterIndexes) || !chapterIndexes.length
       || chapterIndexes.length > 10000 || !chapterIndexes.every(index => typeof index === "number" && Number.isFinite(index))) return null;
-    return batchFirstImages(chapterIndexes, cacheKey);
+    return batchFirstImages(chapterIndexes, cacheKey, indexOnly);
   }
 
   function summaryFirstImages(cacheKeys) {
@@ -344,13 +346,16 @@ export function createMangaDatabaseReader({ dbPath } = {}) {
     return batchFirstImages(cacheKeys);
   }
 
-  function batchFirstImages(values, cacheKey) {
+  function batchFirstImages(values, cacheKey, indexOnly = false) {
     const database = open();
     if (!database) return null;
     const byChapter = cacheKey !== undefined;
     const match = byChapter
       ? "picked.cache_key = ? AND picked.chapter_index = requested.value"
       : "picked.cache_key = requested.value";
+    // Only INTEGER-affinity fields in the exact producer schema can retain a
+    // native INTEGER. Check omitted values that would reject a full row read.
+    const projection = indexOnly ? `image.image_index, (${unsafeCoverInteger}) AS __first_image_unsafe` : "image.*";
     try {
       // Eligibility and rows share this statement's read snapshot. The exact
       // producer DDL proves a real, unshadowed rowid and unique BINARY keys.
@@ -363,7 +368,7 @@ export function createMangaDatabaseReader({ dbPath } = {}) {
             SELECT 1 FROM temp.sqlite_schema WHERE name = 'manga_images' COLLATE NOCASE
           ) AS eligible
         ), requested(ordinal, value) AS (VALUES ${values.map((_value, ordinal) => `(${ordinal}, ?)`).join(",")})
-        SELECT body_policy.eligible AS __first_image_eligible, requested.ordinal AS __first_image_ordinal, image.*
+        SELECT body_policy.eligible AS __first_image_eligible, requested.ordinal AS __first_image_ordinal, ${projection}
         FROM requested CROSS JOIN body_policy
         LEFT JOIN manga_images AS image ON body_policy.eligible AND image.rowid = (
           SELECT picked.rowid FROM manga_images AS picked
@@ -373,7 +378,9 @@ export function createMangaDatabaseReader({ dbPath } = {}) {
         ORDER BY requested.ordinal
       `).all(MANGA_IMAGES_TABLE_SQL, ...values, ...(byChapter ? [cacheKey] : []));
       if (rows.length !== values.length
-        || rows.some((row, ordinal) => row.__first_image_eligible !== 1 || row.__first_image_ordinal !== ordinal)) return null;
+        || rows.some((row, ordinal) => row.__first_image_eligible !== 1 || row.__first_image_ordinal !== ordinal
+          || row.__first_image_unsafe)) return null;
+      if (indexOnly) return rows.map(row => row.image_index === null ? null : { image_index: row.image_index });
       return rows.map(row => {
         delete row.__first_image_eligible;
         delete row.__first_image_ordinal;

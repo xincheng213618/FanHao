@@ -53,6 +53,10 @@ function harness(input = source) {
   const document = createNavigationFixtureDocument(), proto = Object.getPrototypeOf(document.body);
   if (!Object.getOwnPropertyDescriptor(proto, "isConnected")) Object.defineProperty(proto, "isConnected", { get() { return this.ownerDocument.body.contains(this); } });
   if (!Object.getOwnPropertyDescriptor(proto, "childElementCount")) Object.defineProperty(proto, "childElementCount", { get() { return this.children.length; } });
+  if (!proto.prepend) proto.prepend = function(...nodes) {
+    const first = this.children[0];
+    if (first) first.before(...nodes); else this.append(...nodes);
+  };
   if (!proto.__mangaPanelDom) {
     const queryAll = proto.querySelectorAll, attribute = proto.getAttribute;
     proto.querySelectorAll = function(selector) {
@@ -218,12 +222,113 @@ test("current update continues after ordinary module deactivation and refreshes 
   assert.equal(h.calls.writes[0][3].fence.account.origin, h.A);
   assert.equal(h.calls.fetch.length, 3);
 });
-test("a partial update publishes saved chapters and keeps its failure state", async input => {
+test("accepted collection keeps its progress and submit lock through a temporary status failure", async input => {
+  const h = harness(input); h.library(); addToggle(h).click(); const controls = addControls(h);
+  editAdd(controls.field, "https://synthetic.invalid/status-recovery");
+  h.network.push({ job: { ...running("accepted collection", "add"), comicAvailable: false } });
+  submitAdd(h); await flush();
+  const poll = h.tasks.watchMangaAdd("same-job");
+  h.network.push(Object.assign(new Error("Synthetic status unavailable"), { status: 503 }));
+  await h.tick();
+  assert.equal(h.state().add.status, "running", "Temporary status error must preserve the accepted collection");
+  assert.equal(h.state().add.progressPercent, 12);
+  assertSameAddControls(h, controls, "Temporary status read");
+  assert(controls.submit.disabled && controls.field.readOnly);
+  assert(h.els.viewContent.textContent.includes("状态暂时无法读取，正在重试。"));
+  await h.tick();
+  assert.equal(h.calls.fetch.length, 2, "A temporary failure backs off before reading again");
+  h.network.push({ job: { ...complete("recovered collection"), kind: "add" } });
+  await h.tick(4000); await poll;
+  assert.equal(h.state().add.status, "complete"); assert.equal(h.calls.renders, 1);
+  assert.equal(h.calls.fetch.filter(call => call.options.method === "POST").length, 1);
+  assert(!h.els.viewContent.textContent.includes("状态暂时无法读取，正在重试。"));
+});
+test("accepted update preserves the last progress through a rate-limited status read", async input => {
+  const h = harness(input); h.render(); h.network.push({ job: running("accepted update") });
+  await h.tasks.startMangaUpdate(comic("current"));
+  const poll = h.tasks.watchMangaUpdate("same-comic");
+  h.network.push(Object.assign(new Error("Synthetic rate limit"), { statusCode: 429 }));
+  await h.tick();
+  assert.equal(h.state().updates[0][1].status, "running", "Rate-limited read must preserve the accepted update");
+  assert.equal(h.state().updates[0][1].progressPercent, 12);
+  assert.equal(h.els.viewContent.querySelector("[data-manga-update]").disabled, true);
+  assert.equal(h.els.viewContent.querySelector("[data-manga-delete]").disabled, true);
+  assert(h.els.viewContent.textContent.includes("状态暂时无法读取，正在重试。"));
+  h.network.push({ job: complete("recovered update") }, { comic: comic("updated after reconnect"), update: complete() });
+  await h.tick(4000); await poll;
+  assert.equal(h.state().updates[0][1].status, "complete");
+  assert(h.els.viewContent.textContent.includes("updated after reconnect"));
+  assert.equal(h.calls.fetch.filter(call => call.options.method === "POST").length, 1);
+});
+test("status read retry does not cross a server or account switch", async input => {
+  for (const change of ["source", "account"]) for (const kind of ["add", "update"]) {
+    const h = harness(input);
+    h.render("old"); h.tasks.seed(running("old", kind));
+    const poll = kind === "add" ? h.tasks.watchMangaAdd("same-job") : h.tasks.watchMangaUpdate("same-comic");
+    h.network.push(new Error("Synthetic connection loss"));
+    await h.tick();
+    assert([...h.timers.values()].some(timer => timer.delay === 4000));
+    if (change === "source") h.switchSource(); else h.switchAccount();
+    h.render("fresh"); h.tasks.seed(running("fresh", kind));
+    await h.tick(4000); await poll;
+    assert.equal(h.calls.fetch.length, 1, `${kind} delayed retry must stay with its original ${change}`);
+    assert.equal(h.state().updates[0][1].title, "fresh");
+    assert(!h.els.viewContent.textContent.includes("状态暂时无法读取，正在重试。"));
+  }
+});
+test("completed updates survive a failed catalog GET and expose a read-only retry", async input => {
+  for (const receipt of ["immediate", "polled"]) {
+    const h = harness(input); h.render("previous catalog");
+    const failure = Object.assign(new Error("Synthetic catalog unavailable"), { status: 503 });
+    if (receipt === "immediate") {
+      h.network.push({ job: complete("finished update") }, failure);
+      await h.tasks.startMangaUpdate(comic("current"));
+    } else {
+      h.network.push({ job: running("current") });
+      await h.tasks.startMangaUpdate(comic("current"));
+      const poll = h.tasks.watchMangaUpdate("same-comic");
+      h.network.push({ job: complete("finished update") }, failure);
+      await h.tick(); await poll;
+    }
+    assert.equal(h.state().updates[0][1].status, "complete", "Catalog GET failure must not overwrite a completed update receipt");
+    assert(h.els.viewContent.textContent.includes("previous catalog"));
+    const notice = h.els.viewContent.querySelector(".manga-cache-notice"), retry = notice?.querySelector("button");
+    assert.equal(retry?.textContent, "重新读取目录");
+    retry.click(); await flush();
+    assert.equal(h.calls.renders, 1);
+    assert.equal(h.calls.fetch.filter(call => call.options.method === "POST").length, 1);
+  }
+});
+test("a late catalog error cannot overwrite a newer accepted update", async input => {
+  const h = harness(input), previousCatalog = deferred(); h.render();
+  h.network.push({ job: { ...running("old update"), startedAt: "2026-08-30T12:00:00Z" } });
+  await h.tasks.startMangaUpdate(comic("current"));
+  const old = h.tasks.watchMangaUpdate("same-comic");
+  h.network.push({ job: complete("old update") }, previousCatalog);
+  await h.tick();
+  const newer = { ...running("newer update"), id: "new-job", startedAt: "2026-09-01T12:00:00Z" };
+  h.network.push({ job: newer });
+  await h.tasks.startMangaUpdate(comic("current"));
+  const newPoll = h.tasks.watchMangaUpdate("same-comic");
+  assert.notEqual(newPoll, old, "A pending catalog GET must not occupy the next update's status poll");
+  previousCatalog.reject(Object.assign(new Error("Synthetic older catalog unavailable"), { status: 503 }));
+  await old;
+  assert.equal(h.state().updates[0][1].id, newer.id);
+  assert.equal(h.state().updates[0][1].status, "running");
+  assert.equal(h.els.viewContent.querySelector(".manga-cache-notice"), null);
+  h.network.push({ job: { ...newer, status: "complete" } }, { comic: comic("newer catalog") });
+  await h.tick(); await newPoll;
+  assert(h.els.viewContent.textContent.includes("newer catalog"));
+});
+for (const result of [
+  { name: "incomplete chapter", failedChapters: 1, completedChapters: 0, message: "采集未完成，1 章未完整保存" },
+  { name: "collector exit", failedChapters: 0, completedChapters: 2, message: "采集器退出代码 1" }
+]) test(`a partial update publishes saved chapters and keeps its failure state after ${result.name}`, async input => {
   const h = harness(input); h.render(); h.network.push({ job: running("current") });
   await h.tasks.startMangaUpdate(comic("current"));
   const poll = h.tasks.watchMangaUpdate("same-comic");
-  const partial = { ...running("current"), status: "failed", comicAvailable: true, failedChapters: 1,
-    message: "采集未完成，1 章未完整保存" };
+  const partial = { ...running("current"), status: "failed", comicAvailable: true, failedChapters: result.failedChapters,
+    completedChapters: result.completedChapters, message: result.message };
   h.network.push({ job: partial }, { comic: comic("saved before failure"), update: partial });
   await h.tick(); await poll;
   assert(h.els.viewContent.textContent.includes("saved before failure"));
@@ -303,6 +408,18 @@ test("current history cleanup and retry retain their normal results", async inpu
   await h.tasks.retryMangaTask({ ...running("retry"), status: "failed" }); await flush();
   assert.equal(h.state().jobs[0].status, "running"); assert.equal(h.state().retrying.length, 0);
   h.els.viewContent.replaceChildren();
+});
+test("a successful history cleanup immediately publishes the fresh task list", async input => {
+  const h = harness(input);
+  h.library(); h.tasks.seed(complete("finished history"));
+  const fresh = { ...running("another client started a task"), id: "external-job", comicAvailable: false };
+  h.network.push({ ok: true }, { jobs: [fresh] });
+  await h.tasks.clearFinishedMangaTaskHistory();
+  assert.deepEqual(h.state().jobs.map(job => job.id), [fresh.id], "The post-cleanup list may contain a newly started task");
+  assert.equal(h.state().clearing, false);
+  assert.deepEqual(h.calls.fetch.map(({ path, options }) => [options.method || "GET", path]), [
+    ["DELETE", "/api/manga/jobs/history"], ["GET", "/api/manga/jobs?limit=12"]
+  ]);
 });
 test("task monitor drops a late old-source failure and its finalizer preserves the new monitor", async input => {
   const h = harness(input), old = deferred(), fresh = deferred(); h.library(); h.network.push(old);
@@ -404,6 +521,56 @@ async function openHistory(h) {
   await flush();
   assert(managerAction(h, "clear"), "Real history toggle exposes finished-record actions");
 }
+
+for (const olderRead of ["monitor", "history", "reconnect"]) test(`a late ${olderRead} failure cannot replace a newer manga task list`, async input => {
+  const h = await setupManager(input), older = deferred();
+  const toggle = () => h.els.viewContent.querySelector(".manga-task-history-toggle").click();
+  let monitor;
+  if (olderRead === "monitor") {
+    h.network.push(older);
+    monitor = h.tasks.ensureMangaTaskMonitor();
+    await openHistory(h);
+  } else {
+    if (olderRead === "reconnect") {
+      h.network.push(new Error("Initial synthetic connection failure"));
+      toggle(); await flush();
+    }
+    h.network.push(older);
+    if (olderRead === "history") toggle();
+    else managerAction(h, "connect").click();
+    await flush();
+    h.network.push({ jobs: panelJobs() });
+    monitor = h.tasks.ensureMangaTaskMonitor();
+    await flush();
+  }
+  const connectedPanel = manager(h);
+  assert.equal(h.state().error, "", "The newer request must leave the current task list connected");
+  older.reject(new Error("Obsolete synthetic status read failure"));
+  await flush();
+  assert.equal(h.state().error, "", "An older status failure must not mark a recently updated list disconnected");
+  assert.equal(manager(h), connectedPanel, "An ignored failure must not replace the current task panel");
+  assert(!managerAction(h, "connect"));
+  h.els.viewContent.replaceChildren();
+  await h.tick(1400); await monitor;
+});
+
+test("unconfirmed retry remains available until a successor is known", async input => {
+  const h = harness(input); h.library();
+  const failed = { ...panelJobs()[1], id: "manga-update-1767312000000-9", startedAt: "2026-01-02T00:00:00Z" };
+  const next = { ...failed, id: "manga-update-1767312000000-10", title: "替换任务失败" };
+  h.network.push({ jobs: [failed] });
+  await h.tasks.refreshMangaTaskJobs();
+  assert(managerAction(h, "retry", failed.id), "a failed job without a receipt can still recover");
+  h.network.push({ started: false, job: next }, { jobs: [next, { ...failed, retryJobId: next.id }] });
+  await h.tasks.retryMangaTask(failed); await flush();
+  assert(!managerAction(h, "retry", failed.id));
+  assert(managerAction(h, "retry", next.id), "the replacement failure remains independently retryable");
+  await h.tasks.retryMangaTask(failed);
+  assert.equal(h.calls.fetch.filter(call => call.options.method === "POST").length, 1, "an old control cannot resend confirmed retries");
+  h.tasks.seed({ ...failed, retryJobId: next.id });
+  assert.equal(h.state().updates.find(([id]) => id === failed.comicId)[1].id, next.id, "the newer sequence wins even if both timestamps match");
+  h.els.viewContent.replaceChildren();
+});
 
 focusTest("user add toggle names and focuses its new input, then its new trigger", async input => {
   const h = harness(input); h.library();
@@ -657,8 +824,8 @@ recoveryTest("background add poll failure patches the retained form without auto
   h.network.push({ job: { ...running("polling", "add"), comicAvailable: false } }); submitAdd(h); await flush();
   const poll = h.tasks.watchMangaAdd("same-job"), outside = h.document.createElement("input");
   h.document.body.append(outside); outside.focus(); const count = h.focusEvents.length;
-  h.network.push(new Error("Synthetic poll 503")); await h.tick(); await poll;
-  assertSameAddControls(h, before, "Background poll failure"); assertLinkedAddError(h, before, "Synthetic poll 503");
+  h.network.push(Object.assign(new Error("Synthetic poll permission denied"), { status: 403 })); await h.tick(); await poll;
+  assertSameAddControls(h, before, "Background poll failure"); assertLinkedAddError(h, before, "Synthetic poll permission denied");
   assert(h.document.activeElement === outside); assert.equal(h.focusEvents.length, count);
   assert.equal(before.field.readOnly, false); assert.equal(before.submit.disabled, false);
   assert.equal(h.calls.fetch.length, 2);

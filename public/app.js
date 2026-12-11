@@ -16,23 +16,24 @@ import {
   resolveWorkPage,
   selectVisibleWorks,
   workServerMoreState
-} from "./modules/fanhao/index.js?v=20261120-favorite-search-01";
+} from "./modules/fanhao/index.js?v=20261209-prefix-actors";
 import { createBrowseNavigation } from "./modules/fanhao/browse-navigation.js?v=20260919-browse-01";
 import { installWorkSearchShortcut } from "./modules/fanhao/search-shortcut.js?v=20261028-search-shortcut-01";
 import { createWorkSearchSuggestions } from "./modules/fanhao/search-suggestions.js";
 import { createReadRecoveryPanel, createSearchRecoveryPanel } from "./modules/fanhao/search-recovery.js";
-import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261105-media-classification-01";
+import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261210-quick-filters";
 import { baseWorkFilter, excludedWorkFilter } from "./modules/fanhao/work-filter-condition.js";
-import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261112-classification-01";
-import { createPersonWorkSort, syncPersonWorkSort } from "./modules/fanhao/person-work-sort.js?v=20261111-person-controls-01";
+import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, QUICK_EDITION_FILTERS, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261210-quick-filters";
+import { createPersonWorkSort, syncPersonWorkSort } from "./modules/fanhao/person-work-sort.js?v=20261209-popularity-sort";
 import { createLatestRequestGate } from "./modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
 import { adminUrl } from "./js/admin-navigation.js?v=20260727-admin-merge-01";
 import { createLazyPersonProfile } from "./modules/fanhao/lazy-person-profile.js?v=20260717-fanhao-lazy-person-01";
-import { PEOPLE_SCOPE_NAMES, URL_VIEW_NAMES, normalizeFanhaoSearchSort, normalizeRoute, routeFromUrl, routeUrl } from "./js/router.js?v=20261113-search-route-01";
+import { DEFAULT_FANHAO_WORK_SORT, PEOPLE_SCOPE_NAMES, URL_VIEW_NAMES, normalizeFanhaoSearchSort, normalizeRoute, routeFromUrl, routeUrl } from "./js/router.js?v=20261209-work-browse";
 import { canManageWebLibrary, captureWebAccount } from "./platform/accounts/session-context.js";
 import { isWatchHistoryChange } from "./js/watch-history-change.js";
 
 const browseTextCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const workBrowsePreferenceKey = "fanhao.lastWorkBrowse";
 
 prepareAppShell();
 prepareClientShell();
@@ -68,6 +69,8 @@ const els = {
   missingLocalToggle: document.querySelector("#missingLocalToggle"),
   collectionToggle: document.querySelector("#collectionToggle"),
   compilationConfigButton: document.querySelector("#compilationConfigButton"),
+  workToolbar: document.querySelector(".main > .toolbar"),
+  workToolbarControls: document.querySelector(".toolbar-controls"),
   workCardSize: document.querySelector("#workCardSize"),
   personProfile: document.querySelector("#personProfile"),
   currentPath: document.querySelector("#currentPath"),
@@ -83,6 +86,8 @@ const compactRatingCount = new Intl.NumberFormat("en", { notation: "compact", ma
 const libraryRequests = createLatestRequestGate();
 let navigationSequence = 0;
 let workListRestore = null;
+let codePrefixAdvancedContext = "";
+let codePrefixAdvancedOpen = false;
 let searchLoadMoreOwner = null;
 const workLocalMarkerWrites = new Map();
 const workLocalMarkerReads = new Set();
@@ -190,6 +195,8 @@ const peoplePage = createPeoplePage({
 });
 const codePrefixPage = createCodePrefixPage({
   api,
+  canManageWebLibrary,
+  getNavigationIntent: () => navigationSequence,
   onWorkRead: beginWorkLocalMarkerForegroundRead,
   appendEmpty,
   appendLoadedWorkPage,
@@ -206,7 +213,8 @@ const codePrefixPage = createCodePrefixPage({
   setMainHeader,
   state,
   syncNavigationState,
-  syncRouteAfterNavigation
+  syncRouteAfterNavigation,
+  workCoverUrl
 });
 const personProfilePage = createLazyPersonProfile({
   els,
@@ -567,6 +575,7 @@ function renderCollectionReadError({ view, message, isCurrent, retry }) {
 
 function renderLibraryReadError(route, error, navigationIntent) {
   const owner = { navigationIntent };
+  const restore = workListRestore?.navigationIntent === navigationIntent ? workListRestore : null;
   const isCurrent = () => owner.navigationIntent === navigationSequence;
   cancelScheduledWorkRendering();
   hidePersonProfile();
@@ -578,7 +587,8 @@ function renderLibraryReadError(route, error, navigationIntent) {
     retryLabel: "重新载入", className: "library-error-state", retryClass: "library-retry-button",
     retry() {
       collectionPage.invalidatePrefetches();
-      const pending = applyRoute(route, { preserveSearchDraft: true });
+      const workListPosition = restore === workListRestore && restore?.url === window.location.href ? restore.position : undefined;
+      const pending = applyRoute(route, { preserveSearchDraft: true, workListPosition });
       owner.navigationIntent = navigationSequence;
       return pending;
     },
@@ -594,6 +604,7 @@ const studioPage = createStudioPage({
   formatNumber,
   getWorkFilterMode: serializedWorkFilterMode,
   hidePersonProfile,
+  isNavigationCurrent: (intent) => intent === navigationSequence,
   onNavigationStarted: beginNavigation,
   renderStatsForWorks,
   renderWorks,
@@ -761,12 +772,12 @@ function restorePageScrollTop(top) {
   });
 }
 
-function rememberWorkListPosition(source) {
-  if (!state.routeReady) return false;
+function captureWorkListPosition(source) {
+  if (!state.routeReady) return null;
   const cards = [...els.workGrid.querySelectorAll(":scope > .work-card")];
-  if (!cards.length && state.activeView !== "search") return false;
+  if (!cards.length && state.activeView !== "search") return null;
   const anchor = source?.closest(".work-card") || cards.find(card => card.getBoundingClientRect().bottom > 0);
-  const workListPosition = {
+  return {
     view: state.activeView,
     filterMode: state.filterMode,
     sortMode: state.sortMode,
@@ -781,6 +792,11 @@ function rememberWorkListPosition(source) {
     anchorId: anchor?.dataset.workId,
     anchorTop: anchor?.getBoundingClientRect().top
   };
+}
+
+function rememberWorkListPosition(source) {
+  const workListPosition = captureWorkListPosition(source);
+  if (!workListPosition) return false;
   window.history.replaceState({ ...window.history.state, workListPosition }, "");
   return true;
 }
@@ -801,14 +817,40 @@ function cancelWorkListRestore(resumeAutoload = false) {
   if (resumeAutoload) continuation?.observe();
 }
 
+function beginWorkListRestore(position, navigationIntent) {
+  const events = new AbortController();
+  const restore = { position, navigationIntent, url: window.location.href, events };
+  workListRestore = restore;
+  const cancelForInteraction = (event) => {
+    if (event.type === "pointerdown" || event.type === "keydown") {
+      const retry = restore.retryButton?.isConnected ? restore.retryButton
+        : els.workGrid.querySelector("[data-read-recovery-retry]");
+      const activating = event.type === "pointerdown" || event.key === "Enter" || event.key === " ";
+      // Tabbing to or activating the retry continues the interrupted return.
+      const tabbing = event.key === "Tab" || event.key === "Shift";
+      if (retry && (tabbing || (activating && event.target === retry))) return;
+    }
+    cancelWorkListRestore(true);
+  };
+  for (const type of ["pointerdown", "keydown", "wheel", "touchmove"]) {
+    window.addEventListener(type, cancelForInteraction, { capture: true, passive: true, signal: events.signal });
+  }
+  return restore;
+}
+
 async function restoreWorkListPosition(restore) {
   const { position } = restore;
   const isCurrent = () => currentWorkListRestore() === restore;
   const findAnchor = () => position.anchorId
     ? els.workGrid.querySelector('.work-card[data-work-id="' + CSS.escape(position.anchorId) + '"]') : null;
+  let lookedPastPrefix = false;
   try {
-    while (isCurrent() && restore.continuation
-      && els.workGrid.querySelectorAll(":scope > .work-card").length < position.cardCount) {
+    while (isCurrent() && restore.continuation) {
+      if (els.workGrid.querySelectorAll(":scope > .work-card").length >= position.cardCount) {
+        // A refreshed list can move the clicked work just past the saved prefix.
+        if (!position.anchorId || lookedPastPrefix || findAnchor()) break;
+        lookedPastPrefix = true;
+      }
       const continuation = restore.continuation;
       restore.continuation = null;
       await continuation.loadNext();
@@ -874,6 +916,42 @@ function currentRouteSnapshot(overrides = {}) {
   return normalizeRoute({ ...route, ...overrides });
 }
 
+function isWorkBrowseRoute(route) {
+  return !route.workId && !route.videoId && (route.view === "search" || route.view === "codes"
+    || (route.view === "people" && (route.peopleScope || "main") === "main"));
+}
+
+function readWorkBrowsePreference() {
+  if (isAndroidClient) return null;
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(workBrowsePreferenceKey) || "null");
+    if (typeof saved?.url !== "string") return null;
+    const url = new URL(saved.url, window.location.origin);
+    if (url.origin !== window.location.origin || !["/fanhao", "/fanhao/codes"].includes(url.pathname)) return null;
+    const route = normalizeRoute(routeFromUrl(url));
+    if (!isWorkBrowseRoute(route)) return null;
+    const position = saved.position;
+    const workListPosition = position?.view === route.view && Number.isSafeInteger(position.cardCount) && position.cardCount >= 0
+      && Number.isFinite(position.scrollTop) && position.scrollTop >= 0 && typeof position.filterMode === "string"
+      ? { ...position, sortMode: normalizeFanhaoSearchSort(position.sortMode, true) } : undefined;
+    return { url: `${url.pathname}${url.search}`, route, sort: normalizeFanhaoSearchSort(saved.sort, true),
+      filterMode: typeof saved.filterMode === "string" ? saved.filterMode : "all", workListPosition };
+  } catch { return null; }
+}
+
+function rememberWorkBrowse(route, position) {
+  if (isAndroidClient || !isWorkBrowseRoute(route)) return;
+  const url = routeUrl(route, { initialParams: new URLSearchParams(), hash: "" });
+  try {
+    const previous = readWorkBrowsePreference();
+    const sameList = previous?.url === url && previous.sort === state.sortMode && previous.filterMode === state.filterMode;
+    const savedPosition = position ?? (sameList ? previous.workListPosition : undefined);
+    window.localStorage.setItem(workBrowsePreferenceKey, JSON.stringify({
+      url, sort: state.sortMode, filterMode: state.filterMode, position: savedPosition
+    }));
+  } catch { /* Browsing works when browser storage is unavailable. */ }
+}
+
 function writeRoute(route, mode = "push", options = {}) {
   if (!state.routeReady || !window.history?.pushState) return;
   if (state.restoringRoute && mode !== "replace") return;
@@ -896,11 +974,9 @@ function writeRoute(route, mode = "push", options = {}) {
       historyState.workListBackSteps = previous.workListBackSteps + (replacing ? 0 : 1);
     }
   }
-  if (replacing) {
-    window.history.replaceState(historyState, "", url);
-    return;
-  }
-  window.history.pushState(historyState, "", url);
+  if (replacing) window.history.replaceState(historyState, "", url);
+  else window.history.pushState(historyState, "", url);
+  rememberWorkBrowse(next);
 }
 
 function pushRoute(overrides = {}) {
@@ -940,6 +1016,8 @@ async function applyRoute(route, options = {}) {
     window.location.replace(routeUrl(next, { initialParams }));
     return;
   }
+  const restore = options.workListPosition?.view === next.view
+    ? beginWorkListRestore(options.workListPosition, navigationIntent) : null;
   try {
     // The people branch loads the scope specified by the route.
     if (next.view !== "people" && next.view !== "search") {
@@ -947,25 +1025,8 @@ async function applyRoute(route, options = {}) {
     }
     if (!isCurrent()) return false;
     state.restoringRoute = true;
-    const position = options.workListPosition;
-    if (position?.view === next.view) {
-      const events = new AbortController();
-      const restore = { position, navigationIntent, url: window.location.href, events };
-      workListRestore = restore;
-      const cancelForInteraction = (event) => {
-        if (event.type === "pointerdown" || event.type === "keydown") {
-          const retry = restore.retryButton?.isConnected ? restore.retryButton
-            : next.view === "search" ? els.workGrid.querySelector(".search-retry-button") : null;
-          const activating = event.type === "pointerdown" || event.key === "Enter" || event.key === " ";
-          // Tabbing to or activating the retry continues the interrupted return.
-          const tabbing = event.key === "Tab" || event.key === "Shift";
-          if (retry && (tabbing || (activating && event.target === retry))) return;
-        }
-        cancelWorkListRestore(true);
-      };
-      for (const type of ["pointerdown", "keydown", "wheel", "touchmove"]) {
-        window.addEventListener(type, cancelForInteraction, { capture: true, passive: true, signal: events.signal });
-      }
+    const position = restore === workListRestore ? restore?.position : null;
+    if (position) {
       state.filterMode = position.filterMode;
       state.sortMode = position.sortMode;
       if (next.view !== "search") {
@@ -1363,8 +1424,9 @@ function setActiveView(view, options = {}) {
   const previousView = state.activeView;
   state.activeView = view;
   if (view !== "rankings" && state.sortMode === "ranking") {
-    state.sortMode = "releaseDesc";
-    if (els.sortSelect) els.sortSelect.value = "releaseDesc";
+    state.sortMode = isWorkBrowseRoute({ view, peopleScope: state.peopleScope })
+      ? readWorkBrowsePreference()?.sort || DEFAULT_FANHAO_WORK_SORT : "releaseDesc";
+    if (els.sortSelect) els.sortSelect.value = state.sortMode;
   }
   if (view !== "search") {
     state.searchPeople = [];
@@ -1458,6 +1520,7 @@ async function openSearchPerson(person, source) {
   const navigationIntent = beginNavigation();
   try {
     if (scope !== activeScope && (!await setPeopleScope(scope) || navigationIntent !== navigationSequence)) return;
+    if (["favorites", "history", "vr"].includes(state.activeView)) collectionPage.cancelPendingRequests();
     clearWorkSearch();
     await selectPerson(person.id, { navigationIntent, fromWorkList });
   } catch (error) {
@@ -1491,25 +1554,36 @@ function setMainHeader(title, pathText) {
   updateBackToPeopleIndexButton();
 }
 
+function isCodePrefixDetailView() {
+  return state.activeView === "codes" && Boolean(state.selectedCodePrefix);
+}
+
 function updateBackToPeopleIndexButton() {
   syncProductShell();
+  const codePrefixDetail = isCodePrefixDetailView();
   document.body.classList.toggle("search-view", state.activeView === "search");
   document.body.classList.toggle("people-index-view", state.activeView === "people" && !state.selectedPersonId);
   document.body.classList.toggle("person-detail-view", state.activeView === "people" && Boolean(state.selectedPersonId));
   document.body.classList.toggle("code-prefix-index-view", state.activeView === "codes" && !state.selectedCodePrefix);
-  document.body.classList.toggle("code-prefix-detail-view", state.activeView === "codes" && Boolean(state.selectedCodePrefix));
+  document.body.classList.toggle("code-prefix-detail-view", codePrefixDetail);
   document.body.classList.toggle("ranking-view", state.activeView === "rankings");
   document.body.classList.toggle("studio-index-view", state.activeView === "studios" && !state.selectedStudio);
   const indexOnly = (state.activeView === "people" && !state.selectedPersonId)
     || (state.activeView === "codes" && !state.selectedCodePrefix)
     || (state.activeView === "studios" && !state.selectedStudio);
-  els.missingLocalToggle.closest(".toolbar-controls").hidden = indexOnly;
+  const advancedContext = codePrefixDetail ? JSON.stringify([state.selectedCodePrefix, state.selectedCodePrefixFamily]) : "";
+  if (advancedContext !== codePrefixAdvancedContext) {
+    codePrefixAdvancedContext = advancedContext;
+    codePrefixAdvancedOpen = false;
+  }
+  const toolbarControls = els.workToolbarControls;
+  if (!codePrefixDetail && toolbarControls.parentElement !== els.workToolbar) els.workToolbar.append(toolbarControls);
+  toolbarControls.hidden = indexOnly || (codePrefixDetail && toolbarControls.parentElement === els.workToolbar);
   els.missingLocalToggle.closest(".toolbar-work-filters").hidden = Boolean(activeWorkClassification());
   syncNavigationState();
   if (!els.backToPeopleIndex) return;
   const showPersonBack = state.activeView === "people" && Boolean(state.selectedPersonId);
-  const showCodePrefixBack = state.activeView === "codes" && Boolean(state.selectedCodePrefix);
-  els.backToPeopleIndex.hidden = !(showPersonBack || showCodePrefixBack);
+  els.backToPeopleIndex.hidden = !(showPersonBack || codePrefixDetail);
   updatePersonBackLabel();
 }
 
@@ -1574,17 +1648,18 @@ const WORK_SORT_OPTIONS = [
 
 const WORK_FILTER_OPTIONS = [
   ["all", "全部"],
-  ["localMarkedA", "A 标记"],
+  ["localOnly", "本地记录"],
   ["playable", "可播放"],
+  ["missingLocal", "未下载"],
+  ...QUICK_EDITION_FILTERS.map((key) => [key, traitFilterLabel(key)]),
   ["favorite", "已收藏"],
   ["progress", "有进度"],
+  ["vr", "VR"],
+  ["localMarkedA", "A 标记"],
+  ["hasMagnet", "有磁链"],
   ["info", "有资料"],
-  ["localOnly", "本地记录"],
   ["rated", "有评分"],
   ["highRating", "高分"],
-  ["vr", "VR"],
-  ["hasMagnet", "有磁链"],
-  ["missingLocal", "未下载"],
   ["missingCover", "无封面"]
 ];
 
@@ -1605,8 +1680,11 @@ function createWorkSortControls() {
   for (const [value, text] of WORK_SORT_OPTIONS) {
     select.append(new Option(text, value));
   }
-  if ((state.activeView === "people" && state.selectedPersonId) || activeWorkClassification()) group.append(createPersonWorkSort(select));
-  else group.append(label, select);
+  if ((state.activeView === "people" && state.selectedPersonId) || isCodePrefixDetailView() || activeWorkClassification()) {
+    group.append(createPersonWorkSort(select));
+  } else {
+    group.append(label, select);
+  }
   select.value = state.sortMode || "releaseDesc";
   select.addEventListener("change", handleSortModeChange);
   els.sortSelect = select;
@@ -1628,6 +1706,7 @@ function handleSortModeChange(event) {
   cancelWorkListRestore();
   syncPersonWorkSort(event.target);
   state.sortMode = event.target.value;
+  if (state.routeReady) rememberWorkBrowse(currentRouteSnapshot());
   resetWorkPaging();
   if (state.activeView === "search" && state.searchQuery) {
     loadSearchResults(state.searchQuery);
@@ -1662,6 +1741,7 @@ function handleSortModeChange(event) {
 
 function handleFilterModeChange() {
   cancelWorkListRestore();
+  if (state.routeReady) rememberWorkBrowse(currentRouteSnapshot());
   resetWorkPaging();
   if (state.activeView === "search" && state.searchQuery) {
     loadSearchResults(state.searchQuery);
@@ -1790,10 +1870,9 @@ function renderPersonWorkStats() {
   }
 
   const focused = document.activeElement;
-  const focusedFilter = focused?.dataset.workFilter;
   renderPersonWorkSearch();
   renderWorkStatsContent([], state.works);
-  if (focusedFilter && document.activeElement !== focused) focusWorkFilter(focusedFilter);
+  if (focused?.dataset.workFilter && document.activeElement !== focused) focusWorkFilter(focused);
 }
 
 let personWorkSearchControls = null;
@@ -1906,15 +1985,16 @@ async function readPersonWorksForSearch(personId, options) {
   }
 }
 
-function focusWorkFilter(value) {
-  [...els.statsRow.querySelectorAll("[data-work-filter]")]
-    .find((button) => button.dataset.workFilter === value)?.focus({ preventScroll: true });
+function focusWorkFilter(control) {
+  const surface = control.classList.contains("browse-trait-chip") ? ".browse-traits" : ".browse-filter-controls";
+  const key = CSS.escape(control.dataset.workFilter);
+  els.statsRow.querySelector(`${surface} [data-work-filter="${key}"]`)?.focus({ preventScroll: true });
 }
 
 function restorePendingWorkFilterFocus() {
   const pending = pendingWorkFilterFocus;
   pendingWorkFilterFocus = null;
-  if (pending && pending.context === workStatsContext()) focusWorkFilter(pending.control.dataset.workFilter);
+  if (pending && pending.context === workStatsContext()) focusWorkFilter(pending.control);
 }
 
 function currentTraitFacets(works) {
@@ -1929,7 +2009,7 @@ function currentTraitFacets(works) {
 }
 
 function refreshLoadedWorkControls() {
-  if (activeWorkClassification()) {
+  if (activeWorkClassification() || isCodePrefixDetailView()) {
     appendWorkControls(state.works);
     return;
   }
@@ -1973,7 +2053,8 @@ function appendWorkControls(works) {
   const personView = state.activeView === "people" && Boolean(state.selectedPersonId);
   const classification = activeWorkClassification();
   wrap.classList.toggle("classification-browse-controls", Boolean(classification));
-  const advancedPaneId = personView ? "personAdvancedFilters" : classification ? "classificationAdvancedFilters" : "";
+  const advancedPaneId = personView ? "personAdvancedFilters" : isCodePrefixDetailView() ? "codePrefixAdvancedFilters"
+    : classification ? "classificationAdvancedFilters" : "";
   const sort = wrap.querySelector(":scope > .stat-sort-group") || createWorkSortControls();
   const advancedToggle = advancedPaneId ? wrap.querySelector(":scope > .browse-advanced-toggle") : null;
   const searchLink = state.activeView === "search"
@@ -2031,24 +2112,31 @@ function appendAdvancedWorkFilters(wrap, sort, existing, traits, paneId) {
   const pane = document.createElement("div");
   pane.className = "browse-advanced-filters";
   pane.id = paneId;
+  const codePrefixPane = paneId === "codePrefixAdvancedFilters";
+  if (codePrefixPane) {
+    els.workToolbarControls.hidden = false;
+    pane.append(els.workToolbarControls);
+  }
   if (traits) pane.append(traits);
   if (!pane.childElementCount) {
     existing?.remove();
     return;
   }
-  const hasAdvancedFilters = Boolean(traits.querySelector('[aria-pressed="true"]'));
+  const hasAdvancedFilters = Boolean(traits?.querySelector('[aria-pressed="true"]'));
   const control = existing || document.createElement("button");
   if (!existing) {
     control.type = "button";
     control.className = "folder-button browse-advanced-toggle";
     control.textContent = "高级搜索";
     control.setAttribute("aria-controls", pane.id);
-    control.setAttribute("aria-expanded", String(paneId === "classificationAdvancedFilters" && hasAdvancedFilters));
+    const opensByDefault = codePrefixPane ? codePrefixAdvancedOpen : paneId === "classificationAdvancedFilters" && hasAdvancedFilters;
+    control.setAttribute("aria-expanded", String(opensByDefault));
     control.addEventListener("click", () => {
       const current = wrap.querySelector(":scope > .browse-advanced-filters");
       if (!current) return;
       current.hidden = !current.hidden;
       control.setAttribute("aria-expanded", String(!current.hidden));
+      if (codePrefixPane) codePrefixAdvancedOpen = !current.hidden;
     });
     wrap.insertBefore(control, sort);
   }
@@ -2056,6 +2144,7 @@ function appendAdvancedWorkFilters(wrap, sort, existing, traits, paneId) {
   if (position) control.setAttribute("aria-expanded", String(position.advancedFiltersOpen));
   control.classList.toggle("active", hasAdvancedFilters);
   pane.hidden = control.getAttribute("aria-expanded") !== "true";
+  if (codePrefixPane) codePrefixAdvancedOpen = !pane.hidden;
   wrap.append(pane);
 }
 
@@ -2552,7 +2641,8 @@ async function loadSearchResults(query, options = {}) {
       showCompilations: searchRoute?.searchShowCompilations ?? state.showCompilationWorks
     };
   }
-  const searchSort = searchRoute?.searchSort ?? (enteringSearch && state.sortMode === "ranking" ? "releaseDesc" : state.sortMode);
+  const searchSort = searchRoute?.searchSort ?? (enteringSearch && state.sortMode === "ranking"
+    ? readWorkBrowsePreference()?.sort || DEFAULT_FANHAO_WORK_SORT : state.sortMode);
   state.sortMode = normalizeFanhaoSearchSort(searchSort, Boolean(classification));
   state.activeView = "search";
   if (enteringSearch || state.searchQuery !== normalizedQuery) els.statsRow.innerHTML = "";
@@ -3281,7 +3371,7 @@ function createWorkCard(work, index = 0) {
       [flags.ltxLocal, "本机LTX", "本机 LTX 处理完成"],
       [flags.ltx && !flags.ltxLocal, "LTX", "LTX 版本标记"],
       [flags.embeddedChinese, "C", "视频文件名或目录名标记为内嵌中字"],
-      [flags.uncensored, "U", "无码版本标记"],
+      [flags.localUncensoredMarker, "U", "本地视频文件名含 U 标记"],
       [flags.hasChineseSidecar, "中字", "有外挂中文字幕文件"],
       [flags.hasSidecar && !flags.hasChineseSidecar, "外挂字幕", "有独立字幕文件"]
     ];
@@ -3328,7 +3418,7 @@ function createWorkCard(work, index = 0) {
     magnet.title = "资料来源标记有磁链，未验证当前下载可用性。中字磁链仅表示资源资料线索，不代表本地文件有字幕。";
     coverBottom.append(magnet);
   }
-  if (work.missingLocal && canManageWebLibrary()) {
+  if (work.missingLocal && !work.remotePrefixOnly && canManageWebLibrary()) {
     const compilationButton = document.createElement("button");
     compilationButton.type = "button";
     compilationButton.className = "cover-badge inline-rule-button";
@@ -4205,6 +4295,12 @@ window.addEventListener("popstate", event => {
   });
 });
 
+window.addEventListener("pagehide", () => {
+  if (!state.routeReady || state.restoringRoute || isAndroidClient) return;
+  const route = currentRouteSnapshot();
+  if (isWorkBrowseRoute(route)) rememberWorkBrowse(route, captureWorkListPosition());
+});
+
 window.addEventListener("storage", event => {
   try {
     if (isWatchHistoryChange(event, captureWebAccount())) collectionPage.invalidateHistoryProgress();
@@ -4216,11 +4312,18 @@ document.addEventListener("visibilitychange", collectionPage.refreshChangedHisto
 installAndroidClientReturn({ isAndroidClient, initialParams });
 
 async function bootApp() {
-  const initialRoute = normalizeRoute(routeFromUrl());
+  const saved = readWorkBrowsePreference();
+  const restoreBrowse = saved && /^\/fanhao\/?$/.test(window.location.pathname) && !window.location.search && !window.location.hash;
+  if (restoreBrowse && saved.url !== window.location.pathname) window.history.replaceState(window.history.state, "", saved.url);
+  const initialRoute = restoreBrowse ? saved.route : normalizeRoute(routeFromUrl());
+  if (!isAndroidClient && isWorkBrowseRoute(initialRoute)) state.sortMode = saved?.sort || DEFAULT_FANHAO_WORK_SORT;
+  if (restoreBrowse) state.filterMode = saved.filterMode;
   applyCollectionRoute(initialRoute);
   collectionPage.prefetch(initialRoute.view, { retainFailureForActivation: true });
   const moduleNavigationPromise = initializeModuleNavigation();
-  const routePromise = applyRoute(initialRoute, { workListPosition: window.history.state?.workListPosition });
+  const routePromise = applyRoute(initialRoute, {
+    workListPosition: restoreBrowse ? saved.workListPosition : window.history.state?.workListPosition
+  });
   const cancelRankingEntry = initialRoute.view === "rankings" ? rankingPage.prefetchEntry() : null;
   const applied = await routePromise.finally(() => cancelRankingEntry?.());
   document.documentElement.classList.remove("app-module-loading");

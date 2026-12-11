@@ -37,7 +37,7 @@ export function createGalleryMediaService({
 }) {
   const tasks = new Map();
   const queue = [];
-  const running = new Set();
+  const running = new Map();
   const requests = new Set();
   const detailStats = createArchiveTaskPool({ concurrency: 4, capacity: 64 });
   const databases = new WeakMap();
@@ -325,8 +325,9 @@ export function createGalleryMediaService({
     const key = JSON.stringify([item.id, mediaSignature.sourcePath, mediaSignature.diskStamp, source,
       databases.get(database), coverGeneratorVersion, coverBoxSize]);
     let task = tasks.get(key);
-    if (!task) {
-      if (tasks.size >= capacity) throw Object.assign(new Error("影视封面生成队列已满"), { statusCode: 503 });
+    if (!task || task.controller.signal.aborted) {
+      // A retry may use the cancelled task's reservation while its child closes.
+      if (!task && tasks.size >= capacity) throw Object.assign(new Error("影视封面生成队列已满"), { statusCode: 503 });
       let resolve, reject;
       task = { key, mediaId: item.id, item: { id: item.id }, source, database, mediaSignature,
         cached: cacheStamp(cached), controller: new AbortController(), consumers: 0,
@@ -334,7 +335,6 @@ export function createGalleryMediaService({
       task.resolve = resolve; task.reject = reject;
       tasks.set(key, task); queue.push(task);
     }
-    if (task.controller.signal.aborted) throw abortedError();
     const result = consume(task, options.signal);
     drain();
     return result;
@@ -360,15 +360,22 @@ export function createGalleryMediaService({
     task.controller.abort();
     const position = queue.indexOf(task);
     if (position >= 0) {
-      queue.splice(position, 1); tasks.delete(task.key); task.reject(abortedError());
+      queue.splice(position, 1);
+      const predecessor = running.get(task.key);
+      if (predecessor) tasks.set(task.key, predecessor);
+      else tasks.delete(task.key);
+      task.reject(abortedError());
     }
   }
 
   function drain() {
     while (!stopping && running.size < concurrency && queue.length) {
-      const task = queue.shift(); running.add(task);
+      const position = queue.findIndex(task => !running.has(task.key));
+      if (position < 0) return;
+      const [task] = queue.splice(position, 1);
+      running.set(task.key, task);
       task.settled = performGeneration(task).then(task.resolve, task.reject).finally(() => {
-        running.delete(task);
+        running.delete(task.key);
         if (tasks.get(task.key) === task) tasks.delete(task.key);
         drain();
       });
@@ -425,7 +432,7 @@ export function createGalleryMediaService({
   function stop() {
     beginStop();
     if (!stopTask) stopTask = (async () => {
-      await Promise.allSettled([...running].map((task) => task.settled));
+      await Promise.allSettled([...running.values()].map((task) => task.settled));
       await Promise.allSettled([...requests]);
     })();
     return stopTask;

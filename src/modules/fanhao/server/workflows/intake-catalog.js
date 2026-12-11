@@ -3,6 +3,7 @@ import path from "node:path";
 import { extractWorkCodes, normalizeWorkCode, workCodeKey } from "../../../../../lib/code-parser.js";
 import { applyParsedInfoToCoreWork } from "../../../../../lib/core-info-metadata.js";
 import { parseInfoMetadata } from "../../../../../lib/info-metadata.js";
+import { isVrMediaWork } from "../../../../../lib/work-traits.js";
 import { bindPersonLocation, canonicalPersonId, findPersonByIdentity, hasIdentityTable, personLocations } from "../people/person-identity.js";
 import { VIDEO, checkedPath, inside, intakeError, lstat, pathKey, regular, safeName, signature } from "./intake-files.js";
 
@@ -32,7 +33,20 @@ export function intakeNameCode(name) {
   return codes.length === 1 ? codes[0] : "";
 }
 
+export function bareIntakeVideoPart(stem) {
+  const match = /^((?:[a-z0-9.-]+\.[a-z]{2,}@)?[a-z]{2,12}[-_. ]?\d{2,8})([-_. ])(\d{1,2}|[a-z])((?:[-_. ]+(?:decensored|restored(?:[-_. ]+wm)?|[4-9]k(?:[-_. ]+sbs)?|ltxc?))*)$/i.exec(stem);
+  if (!match) return null;
+  const [, base, separator, marker, suffix] = match;
+  const code = intakeNameCode(base);
+  if (!code || !isVrMediaWork({ code }, [])) return null;
+  const letter = /^[a-z]$/i.test(marker);
+  const part = letter ? marker.toUpperCase().charCodeAt(0) - 64 : Number(marker);
+  return { code, part, key: `${base}${separator}${letter ? "letter" : "number"}${suffix}`.toLowerCase() };
+}
+
 export function intakeVideoPart(stem, code) {
+  const bare = bareIntakeVideoPart(stem);
+  if (bare && workCodeKey(bare.code) === workCodeKey(code)) return bare.part;
   const suffix = /[-_.\s](?:cd|part|disc)?[-_.\s]*(\d{1,2})(?:[-_.\s]+(?:restored(?:[-_.\s]+wm)?|[4-9]k(?:[-_.\s]+sbs)?|ltxc?))*$/i.exec(stem);
   if (!suffix || !code || workCodeKey(intakeNameCode(stem.slice(0, suffix.index))) !== workCodeKey(code)) return 0;
   return Number(suffix[1]);
@@ -61,7 +75,8 @@ export function intakeLibraryPartGroups(videos) {
     const flat = pathKey(video.file_path) === pathKey(video.folder);
     const { name, ext } = path.parse(video.file_path.toLowerCase());
     const tagged = /^(.*[-_. ](?:cd|disc|part)[-_. ]*)(\d{1,2})([-_. ].*)?$/.exec(name);
-    const bare = /^([a-z]{2,12}[-_. ]?\d{2,8})[-_. ](\d{1,2})$/.exec(name);
+    const bare = bareIntakeVideoPart(name);
+    const legacyBare = /^([a-z]{2,12}[-_. ]?\d{2,8})[-_. ](\d{1,2})$/.exec(name);
     // Legacy NoDRM WMVs append hhb1, hhb2, ... to the padded work code.
     const legacy = ext === ".wmv" && /^(?:\[nodrm\][-_ ]*)?([a-z]+)0*(\d+)hhb(\d{1,2})$/.exec(name);
     const lettered = ext === ".wmv" && /^(.+?)[ ._-]*([a-z])$/.exec(name);
@@ -69,9 +84,12 @@ export function intakeLibraryPartGroups(videos) {
     if (tagged) {
       key = ["numbered", tagged[1], tagged[3] || "", ext];
       part = Number(tagged[2]);
-    } else if (bare && workCodeKey(bare[1]) === workCodeKey(video.work.code)) {
-      key = ["bare", bare[1], ext];
-      part = Number(bare[2]);
+    } else if (legacyBare && workCodeKey(legacyBare[1]) === workCodeKey(video.work.code)) {
+      key = ["bare", legacyBare[1], ext];
+      part = Number(legacyBare[2]);
+    } else if (bare && workCodeKey(bare.code) === workCodeKey(video.work.code)) {
+      key = ["bare", bare.key, ext];
+      part = bare.part;
     } else if (legacy && workCodeKey(`${legacy[1]}-${legacy[2]}`) === workCodeKey(video.work.code)) {
       key = [legacy[1], legacy[2], "hhb", ext];
       part = Number(legacy[3]);
@@ -274,7 +292,7 @@ function updateIndexedFileName(db, item, localId, relativeFromRoot, timestamp) {
   return true;
 }
 
-export function commitIntakeCatalog(db, plan, relativeFromRoot) {
+export function commitIntakeCatalog(db, plan, relativeFromRoot, retainedFiles = []) {
   const timestamp = now();
   let workId = plan.workId;
   let localId = plan.localId;
@@ -298,11 +316,13 @@ export function commitIntakeCatalog(db, plan, relativeFromRoot) {
     db.prepare(`INSERT OR IGNORE INTO work_people (work_id,person_id,role,sort_order,source,created_at,updated_at)
       VALUES (?,?,'actor',0,'local_scan',?,?)`).run(workId, personId, timestamp, timestamp);
     const info = plan.files.find((item) => item.type === "info" && !item.source);
+    const infoPath = plan.retainedInfo || info.target;
     localId = Number(db.prepare(`INSERT INTO local_works (work_id,local_path,source_info_path,source_info_id,source_name,source_size,
       source_mtime,detected_code,detected_code_search,matched_by,confidence,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'intake',1,?,?)`)
-      .run(workId, plan.folder, info.target, makeFileId("info", info.target), "local_scan", plan.files[0].staged[2],
+      .run(workId, plan.folder, infoPath, makeFileId("info", infoPath), "local_scan", plan.files[0].staged[2],
         new Date(plan.files[0].staged[3]).toISOString(), plan.code, workCodeKey(plan.code), timestamp, timestamp).lastInsertRowid);
-    applyParsedInfoToCoreWork(db, workId, parseInfoMetadata(info.content, { code: plan.code, title: plan.meta.title }), { now: timestamp });
+    applyParsedInfoToCoreWork(db, workId, parseInfoMetadata(info?.content ?? metadataInfo(plan.meta, plan.code),
+      { code: plan.code, title: plan.meta.title }), { now: timestamp });
   }
   const additionalOld = plan.additionalOld || [];
   if (additionalOld.length) {
@@ -323,7 +343,7 @@ export function commitIntakeCatalog(db, plan, relativeFromRoot) {
   let order = orderIntakeVideos(db, localId, plan, timestamp);
   const subtitleReplacements = new Map((plan.subtitleConflicts || []).filter(({ backup }) => backup)
     .map((item) => [pathKey(item.target), item]));
-  for (const [index, item] of plan.files.entries()) {
+  for (const [index, item] of [...plan.files, ...retainedFiles].entries()) {
     if (item.retainedSubtitle && updateIndexedFileName(db, item, localId, relativeFromRoot, timestamp)) continue;
     const stat = regular(item.target);
     const name = path.basename(item.target), ext = path.extname(name).toLowerCase(), title = path.parse(name).name;

@@ -105,6 +105,7 @@ function fixture({ watch = { progressMs: 12000 }, resume = true, queue = null, p
   const restore = async () => { metadata(); await paint(); await raf(); player.emit("seeked"); };
   return { player, stage, state, env, handlers, lifecycle, writes, toasts, soundResumes, playbackStarts, frames, cancelledFrames, timers,
     raf, paint, tick, metadata, restore, setActive: value => { active = value; }, setScope: value => { scope = value; },
+    setPendingSeek: value => { pendingSeek = value; },
     loadMetadata() { player.readyState = 1; player.emit("loadedmetadata"); },
     targetReady() { player.readyState = 2; player.emit("seeked"); player.emit("canplay"); },
     hydrate(next) { state.shortVideo.current = next; handlers.bind(stage, player, next, { resume }); },
@@ -225,6 +226,67 @@ for (const action of ["pause", "seek", "source replacement", "dispose"]) {
   const f = fixture({ watch: { progressMs: 200 }, pendingSeek: 32000 });
   await f.restore();
   assert.equal(f.player.currentTime, 32, "opening another document can restore the pending seek ahead of older server progress");
+  f.dispose();
+}
+
+for (const progressMs of [0, 850]) {
+  const f = fixture({ watch: { progressMs: 4000 }, pendingSeek: progressMs });
+  f.player.time = .2;
+  await f.restore();
+  assert.equal(f.player.currentTime, progressMs / 1000, "reopening must restore an explicit unsaved seek inside the ordinary start threshold");
+  assert.equal(f.writes.at(-1)?.options.recoveredSeekTarget, progressMs / 1000, "the resumed write confirms the exact stored seek");
+  f.dispose();
+}
+
+for (const target of [.85, 59.3]) {
+  const f = fixture({ watch: { progressMs: 4000 }, pendingSeek: Math.round(target * 1000), gated: true });
+  f.loadMetadata();
+  assert.equal(f.player.currentTime, target, "an explicit unsaved seek near either edge must survive reopening");
+  f.player.time = target + .017;
+  f.targetReady(); await f.paint(target + .02);
+  assert.equal(f.writes.at(-1)?.time, target + .017);
+  assert.equal(f.writes.at(-1)?.options.recoveredSeekTarget, target, "frame timing must not replace the seek position awaiting confirmation");
+  f.dispose();
+}
+
+for (const next of [0, .85]) {
+  const f = fixture({ gated: true, pendingSeek: 12000 });
+  f.loadMetadata();
+  assert.equal(f.player.currentTime, 12);
+  f.setPendingSeek(Math.round(next * 1000));
+  f.targetReady(); await f.paint(12);
+  assert.equal(f.player.currentTime, next, "a gated restore must reread a newer pending seek before publishing its first frame");
+  assert.deepEqual(f.writes, [], "the earlier session position must not be written or confirmed");
+  assert.deepEqual(f.toasts, []);
+  assert.equal(f.player.paused, true);
+  f.targetReady(); await f.paint(next);
+  assert.deepEqual(f.writes.map(write => [write.time, write.options.recoveredSeekTarget]), [[next, next]]);
+  f.dispose();
+}
+
+for (const gated of [false, true]) {
+  const f = fixture({ gated, watch: { progressMs: 850 }, pendingSeek: 850 });
+  if (gated) f.loadMetadata(); else f.metadata();
+  f.setPendingSeek(null);
+  if (gated) { f.targetReady(); await f.paint(.85); }
+  else { await f.paint(); await f.raf(); }
+  assert.equal(f.player.currentTime, .85, "acknowledgement of the same explicit seek must not reset the pending presentation");
+  assert.deepEqual(f.writes.map(write => write.time), [.85]);
+  f.dispose();
+}
+
+for (const [progressMs, target] of [[24000, 24], [59000, 0]]) {
+  const f = fixture({ gated: true });
+  f.loadMetadata();
+  const retired = [...f.player.frames.values()];
+  f.hydrate({ id: "A", watch: { progressMs } });
+  assert.equal(f.player.currentTime, target, "fresh details can retarget a gated resume without waiting for the old frame");
+  retired.forEach(callback => callback(0, { mediaTime: 12 }));
+  await settle();
+  assert.deepEqual(f.writes, []);
+  f.targetReady(); await f.paint(target);
+  assert.deepEqual(f.writes.map(write => write.time), [target]);
+  assert.deepEqual(f.toasts, target ? [`已续播至 ${target}`] : []);
   f.dispose();
 }
 {

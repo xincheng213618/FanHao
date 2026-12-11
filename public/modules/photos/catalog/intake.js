@@ -51,7 +51,7 @@ export function createIntake({ api, endpoint, node, setStatus, sourceUrl, append
     previewFields.archiveQuery.disabled = busy || !intakeAllowed || !showArchiveQuery;
     previewFields.manifestFile.disabled = busy || !intakeAllowed || mode !== "manifest";
     sampleButton.hidden = mode !== "source" || !sampleSourceUrl || !intakeAllowed;
-    sampleButton.disabled = busy || Boolean(manifestFile);
+    sampleButton.disabled = busy;
     example.textContent = mode === "manifest"
       ? "粘贴微密圈归档导入工具生成的原始 JSON 清单。预览仅匹配图库已经扫描到的归档。"
       : sampleSourceUrl && mode === "source"
@@ -345,7 +345,7 @@ export function createIntake({ api, endpoint, node, setStatus, sourceUrl, append
 
   function updateControls() {
     updateMode();
-    previewButton.disabled = busy || !intakeAllowed || Boolean(manifestFile);
+    previewButton.disabled = busy || !intakeAllowed || (previewFields.mode.value === "manifest" && Boolean(manifestFile));
     nextButton.disabled = busy || Boolean(pendingCommit);
     for (const button of sourceCollections.querySelectorAll("button")) button.disabled = busy || Boolean(pendingCommit);
     for (const { included, editControls, updateMerge } of rows) {
@@ -396,7 +396,7 @@ export function createIntake({ api, endpoint, node, setStatus, sourceUrl, append
   }
 
   async function preview(request, fresh = false) {
-    if (busy || !intakeAllowed || manifestFile) return;
+    if (busy || !intakeAllowed || (request.mode === "manifest" && manifestFile)) return;
     busy = true;
     updateControls();
     setStatus(status, "正在生成预览…");
@@ -473,8 +473,14 @@ export function createIntake({ api, endpoint, node, setStatus, sourceUrl, append
     }
   }
 
-  previewFields.mode.addEventListener("change", updateMode);
+  previewFields.mode.addEventListener("change", updateControls);
   previewFields.sourceLocalCollectionId.addEventListener("change", updateMode);
+  previewFields.manifest.addEventListener("input", () => {
+    if (!manifestFile) return;
+    manifestFile = null;
+    previewFields.manifestFile.value = "";
+    updateControls();
+  });
   previewFields.manifestFile.addEventListener("change", async () => {
     const file = previewFields.manifestFile.files[0];
     manifestFile = file;
@@ -484,7 +490,11 @@ export function createIntake({ api, endpoint, node, setStatus, sourceUrl, append
       const content = await file.text();
       if (manifestFile === file) previewFields.manifest.value = content;
     } catch {
-      if (manifestFile === file) setStatus(status, "读取清单文件失败。可以改为粘贴 JSON。", true);
+      if (manifestFile !== file) return;
+      previewFields.manifestFile.value = "";
+      if (previewFields.mode.value === "manifest") {
+        setStatus(status, "读取清单文件失败。可以改为粘贴 JSON。", true);
+      }
     } finally {
       if (manifestFile === file) {
         manifestFile = null;
@@ -494,6 +504,7 @@ export function createIntake({ api, endpoint, node, setStatus, sourceUrl, append
   });
   previewForm.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (previewButton.disabled) return;
     try {
       void preview(requestFromForm(), true);
     } catch (error) {

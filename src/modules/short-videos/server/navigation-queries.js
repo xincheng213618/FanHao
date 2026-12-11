@@ -6,6 +6,13 @@ import {
   videoFilter
 } from "./query-contract.js";
 
+// The current video supplies ordering keys. Only the returned neighbor needs
+// presentation fields such as imported metadata, tags and cover information.
+export const SHORT_VIDEO_NAVIGATION_CURSOR_COLUMNS = [
+  "id", "published_at", "liked_at", "liked_sort_at", "liked_sort_time", "last_watched_at",
+  "digg_count", "comment_count", "collect_count", "share_count", "duration_ms", "size_bytes", "recommendation_order_score"
+].join(", ");
+
 export function createShortVideoNavigationQueries({
   listVideoColumns,
   normalizeSort,

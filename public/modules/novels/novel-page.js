@@ -1,4 +1,4 @@
-import { createNovelCollectionAdmin } from "./collection-admin.js?v=20261004-novel-reader-owner-01";
+import { createNovelCollectionAdmin } from "./collection-admin.js?v=20261202-collection-receipt-01";
 import { createNovelProgressWriter } from "./progress-writer.js?v=20261120-novel-resume-01";
 import { createNovelListReturnRestore } from "./list-return.js";
 import { createNovelReaderFullscreen } from "./reader-fullscreen.js";
@@ -16,6 +16,7 @@ const NOVEL_RANKING_PAGE_SIZE = 48;
 const NOVEL_PREFIX_PAGE_SIZE = 5000;
 const NOVEL_CHAPTER_CACHE_LIMIT = 8;
 const NOVEL_CATALOG_PAGE_SIZE = 120;
+const NOVEL_RESUME_CHAPTER_READ_LIMIT = 3;
 const READING_STATUS_OPTIONS = [
   ["", "全部阅读状态"], ["unread", "未开始"], ["reading", "在读"], ["finished", "已读完"], ["review", "进度待确认"]
 ];
@@ -48,6 +49,7 @@ export function createNovelPage(deps) {
   let catalogController = null;
   let progressTimer = null;
   let progressRevision = 0;
+  let progressNetworkRevision = 0;
   // Revisions increase for this page lifetime; only an applied receipt confirms one.
   let confirmedProgressRevision = 0;
   const recoveryWrites = new Map();
@@ -56,6 +58,7 @@ export function createNovelPage(deps) {
   let progressClockRefresh = null;
   let navigationId = 0;
   let navigationController = null;
+  const readLaterOpenings = new WeakMap();
   let navigationProgressRead = null;
   let libraryRequestId = 0;
   let libraryRequestController = null;
@@ -92,12 +95,15 @@ export function createNovelPage(deps) {
   const chapterCache = new Map();
   const chapterRequests = new Map();
   const catalogSearchIndexes = new WeakMap();
-  const readLater = createNovelReadLater({ formatNumber, openBook: (book) => openBook(book.id, { readingLaterBook: book }) });
+  const readLater = createNovelReadLater({ formatNumber, isOpening: isReadLaterOpening,
+    openBook: (book, membership) => openBook(book.id, { readingLaterBook: book, readingLaterMembership: membership }) });
   const bookmarkShelf = createNovelBookmarkShelf({ api, formatNumber,
     isReadingHome: () => state.activeView === "novels" && state.novel?.mode === "mine" && !state.novel.book && !state.novel.chapter,
-    async openBookmark(bookId, sourceRealm, mark, bookmarkShelfKey) {
+    reopenBook: (book, bookmarkShelfKey, control) => reopenChangedBook(book.id, control,
+      { bookmarkShelfBook: book, bookmarkShelfKey, skipListCapture: false }),
+    async openBookmark(bookId, sourceRealm, mark, bookmarkShelfKey, bookmarkSignal, bookmarkStorage) {
       const opened = await openChapter(bookId, mark.chapterIndex, { restoreProgress: false,
-        bookmark: { ...mark, id: bookId, sourceRealm }, bookmarkShelfKey,
+        bookmark: { ...mark, id: bookId, sourceRealm }, bookmarkShelfKey, bookmarkSignal, bookmarkStorage,
         retryFocus: true, retryFocusRevision: readerFocusRevision });
       return opened ? "" : state.novel.status || "书签打开失败，请重试。";
     }
@@ -122,7 +128,7 @@ export function createNovelPage(deps) {
     }).then(async response => {
       if (typeof response?.json !== "function") return response;
       const data = await response.json();
-      if (!response.ok) throw Object.assign(new Error(data.error || "阅读进度保存失败"), { code: data.code });
+      if (!response.ok) throw Object.assign(new Error(data.error || "阅读进度保存失败"), { code: data.code, status: response.status });
       return data;
     }),
     onResult: applyProgressReceipt,
@@ -130,7 +136,12 @@ export function createNovelPage(deps) {
       if (!isCurrentProgress(record)) return;
       if (record.revision <= confirmedProgressRevision) return;
       if (record.explicit) setReaderNavigationStatus(error.message || "进度保存失败，旧位置仍保留", "error");
-      else showProgressSaveFailure(record, error);
+      else {
+        const status = error.status ?? error.statusCode;
+        const retryOnReconnect = error.code !== "NOVEL_PROGRESS_SESSION_EXPIRED" && error.code !== "NOVEL_PROGRESS_QUEUE_FULL"
+          && (status === undefined || status === 408 || status === 429 || status >= 500);
+        showProgressSaveFailure(record, error, retryOnReconnect);
+      }
       if (error.code === "NOVEL_PROGRESS_SESSION_EXPIRED") refreshProgressSession(record);
     },
     onSettled: finishProgressWrite
@@ -152,8 +163,8 @@ export function createNovelPage(deps) {
       try {
         const summary = await api("/api/novels/summary");
         if (!canRenderManagement() || requestId !== libraryRequestId) return;
-        state.novel.summary = summary;
-        state.novel.data = { summary, books: [], total: 0, limit: NOVEL_BOOK_PAGE_SIZE, offset: 0 };
+        state.novel.data = { books: [], total: 0, limit: NOVEL_BOOK_PAGE_SIZE, offset: 0 };
+        updateManagementSummary(summary);
       } catch {
         if (!canRenderManagement() || requestId !== libraryRequestId) return;
         state.novel.data = null;
@@ -190,6 +201,7 @@ export function createNovelPage(deps) {
     state.novel.catalogOpen = Boolean(state.novel.catalogOpen);
     state.novel.catalogLoading = Boolean(state.novel.catalogLoading);
     state.novel.catalogError = state.novel.catalogError || "";
+    state.novel.catalogNeedsReopen = Boolean(state.novel.catalogNeedsReopen);
     state.novel.catalogRemotePaged = Boolean(state.novel.catalogRemotePaged);
     state.novel.catalogTotal = Math.max(0, Number(state.novel.catalogTotal || 0));
     state.novel.catalogFilteredTotal = Math.max(0, Number(state.novel.catalogFilteredTotal || 0));
@@ -240,7 +252,7 @@ export function createNovelPage(deps) {
   function applyRouteState(route = {}) {
     ensureState();
     if (route.novelBookId) captureLibraryReturn(route.novelBookId);
-    else clearLibraryReturn();
+    else if (!libraryReturnContext?.historyKey || libraryReturnContext.historyKey !== readLibraryHistory(route)?.key) clearLibraryReturn();
     novelMenuRevision += 1;
     appliedRouteNavigation = resetReader({ keepFullscreen: Boolean(route.novelBookId && route.novelChapterIndex) });
     state.novel.query = route.novelQuery || "";
@@ -257,11 +269,23 @@ export function createNovelPage(deps) {
     if (appliedRouteNavigation !== navigationId) resetReader({ keepFullscreen: Boolean(route.novelBookId && route.novelChapterIndex) });
     appliedRouteNavigation = null;
     if (route.novelBookId && route.novelChapterIndex) {
-      await openChapter(route.novelBookId, route.novelChapterIndex, { skipRoute: true, restoreProgress: true, skipProgressFlush: true, skipListCapture: true });
+      await openChapter(route.novelBookId, route.novelChapterIndex, {
+        chapterRoute: true, skipRoute: true, restoreProgress: true, skipProgressFlush: true, skipListCapture: true
+      });
       return;
     }
     if (route.novelBookId) {
       await openBook(route.novelBookId, { skipRoute: true, skipProgressFlush: true, skipListCapture: true });
+      return;
+    }
+    const history = readLibraryHistory(route);
+    if (history) {
+      if (libraryReturnContext?.historyKey !== history.key) {
+        const { mode, query, category, readingStatus, sort, author, page, summary } = state.novel;
+        libraryReturnContext = { mode, query, category, readingStatus, sort, author, page, summary,
+          historyKey: history.key, anchor: history.anchor, restoreCount: history.restoreCount, invalid: true };
+      }
+      await returnToLibrary(libraryReturnContext, { skipRoute: true });
       return;
     }
     invalidateNavigation();
@@ -397,7 +421,8 @@ export function createNovelPage(deps) {
     }
     if (!isCurrentLibraryRequest(request)) return false;
     finishLibraryRequest(request);
-    state.novel.summary = data.summary || state.novel.summary;
+    // A completed collection task can update the management snapshot while its list loads.
+    state.novel.summary = state.novel.data?.summary || data.summary || state.novel.summary;
     state.novel.loading = false;
     state.novel.loadingMore = false;
     state.novel.hasMore = !paged && query.mode !== "manage" && state.novel.data.nextOffset < Number(data.total || 0) && (data.hasMore ?? Boolean(data.books?.length));
@@ -418,6 +443,10 @@ export function createNovelPage(deps) {
     renderStats();
     if (append && !rebased && libraryList) updateLibraryTail(merged.added, merged.updated);
     else renderView();
+    if (query.mode === "manage" && request.mutationRevision !== libraryMutationRevision) {
+      const job = currentUploadJob();
+      if (!job?.running) void refreshVisibleUploadSummary(job);
+    }
     if (query.readingStatus) {
       filteredReadRevision = progressAtRead;
       refreshFilteredReading();
@@ -501,13 +530,49 @@ export function createNovelPage(deps) {
     throw new Error("书库持续变化，请重试加载。");
   }
 
+  function isReadLaterOpening(book, account) {
+    const opening = readLaterOpenings.get(navigationController);
+    return opening?.book.id === book.id && opening.book.sourceRealm === book.sourceRealm
+      && opening.account.owner === account.owner && opening.account.revision === account.revision;
+  }
+
+  function discardReadLaterDetail(sourceStatus) {
+    const searchSelector = ".novel-read-later input[type=search]";
+    const active = document.activeElement;
+    const selection = active?.matches(searchSelector) ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+    bookRecovery = null;
+    clearLibraryReturn();
+    state.novel.loading = false;
+    state.novel.status = sourceStatus;
+    renderView();
+    if (selection && !active.isConnected && document.activeElement === document.body) {
+      const search = els.workGrid.querySelector(searchSelector);
+      if (!search || search.hidden) return;
+      search.focus({ preventScroll: true });
+      if (selection[0] !== null) search.setSelectionRange(...selection);
+    }
+  }
+
   async function openBook(bookId, options = {}) {
     ensureState();
     if (!bookId) return;
+    const { readingLaterMembership } = options;
+    const sourceStatus = options.bookRecovery?.sourceStatus ?? readLaterOpenings.get(navigationController)?.sourceStatus ?? state.novel.status;
+    if (readingLaterMembership && !readingLaterMembership.contains()) {
+      if (options.bookRecovery && options.bookRecovery === currentBookRecovery()) discardReadLaterDetail(sourceStatus);
+      return false;
+    }
+    const saved = options.bookmarkShelfBook || options.readingLaterBook;
+    let readingLaterAccount;
+    if (options.readingLaterBook) {
+      try { readingLaterAccount = captureWebAccount(); } catch { return false; }
+      if (isReadLaterOpening(options.readingLaterBook, readingLaterAccount)) return false;
+    }
     const sourceList = capturePendingBookList(bookId);
-    if (!options.skipListCapture) captureLibraryReturn(bookId, options.readingLaterBook);
+    if (!options.skipListCapture) captureLibraryReturn(bookId, options.readingLaterBook, options.bookmarkShelfKey);
     if (!options.skipProgressFlush) flushProgress();
     const navigation = beginNavigation();
+    if (readingLaterAccount) readLaterOpenings.set(navigation.controller, { book: options.readingLaterBook, account: readingLaterAccount, sourceStatus });
     if (sourceList) pendingBookList = { ...sourceList, owner: navigation.id, controller: navigation.controller };
     if (options.bookRecovery) bookRecovery = { ...options.bookRecovery, owner: navigation.id };
     state.novel.loading = true;
@@ -518,28 +583,42 @@ export function createNovelPage(deps) {
     state.novel.settingsOpen = false;
     setReaderBodyClass();
     renderView();
+    const retireRemovedEntry = () => {
+      if (!readingLaterMembership || readingLaterMembership.contains()) return false;
+      navigation.controller.abort();
+      finishNavigation(navigation);
+      discardReadLaterDetail(sourceStatus);
+      return true;
+    };
+    const onReadLaterStorage = event => {
+      if (isCurrentNavigation(navigation) && event.storageArea === localStorage
+          && (event.key === null || event.key === readingLaterMembership.key)) retireRemovedEntry();
+    };
+    if (readingLaterMembership) globalThis.addEventListener?.("storage", onReadLaterStorage, { signal: navigation.controller.signal });
     let data;
     try {
       data = await api(`/api/novels/${encodeURIComponent(bookId)}?catalog=0`, {
         signal: navigation.controller.signal
       });
-      const saved = options.readingLaterBook;
       if (saved && (String(data.book?.id || "") !== saved.id || data.book?.sourceRealm !== saved.sourceRealm)) {
-        throw new Error("待读记录与当前书库中的书籍不一致。");
+        throw new Error(options.bookmarkShelfBook ? "书签与当前书库中的书籍不一致。" : "待读记录与当前书库中的书籍不一致。");
       }
     } catch (error) {
-      if (!isCurrentNavigation(navigation)) return false;
+      if (!isCurrentNavigation(navigation) || retireRemovedEntry()) return false;
       finishNavigation(navigation);
       state.novel.loading = false;
       state.novel.status = error.message || "书籍详情读取失败";
       bookRecovery = { owner: navigation.id, bookId: String(bookId), message: state.novel.status,
-        readingLaterBook: options.readingLaterBook, skipRoute: options.skipRoute,
-        title: options.readingLaterBook?.title || state.novel.book?.title || state.novel.data?.books?.find(book => String(book.id) === String(bookId))?.title || "" };
+        readingLaterBook: options.readingLaterBook, readingLaterMembership, sourceStatus,
+        bookmarkShelfBook: options.bookmarkShelfBook, skipRoute: options.skipRoute,
+        title: saved?.title || state.novel.book?.title || state.novel.data?.books?.find(book => String(book.id) === String(bookId))?.title || "" };
       renderView();
       restoreBookRetryFocus(options);
       return false;
+    } finally {
+      if (readingLaterMembership) globalThis.removeEventListener?.("storage", onReadLaterStorage);
     }
-    if (!isCurrentNavigation(navigation)) return false;
+    if (!isCurrentNavigation(navigation) || retireRemovedEntry()) return false;
     noteProgressClock(data);
     noteLibraryReturnBook(data.book);
     state.novel.book = data.book;
@@ -548,6 +627,7 @@ export function createNovelPage(deps) {
     state.novel.progressChapterTitle = "";
     state.novel.catalogLoading = false;
     state.novel.catalogError = "";
+    state.novel.catalogNeedsReopen = false;
     state.novel.catalogRemotePaged = false;
     state.novel.catalogTotal = Number(data.chapterTotal || data.book?.chapterCount || 0);
     state.novel.catalogFilteredTotal = state.novel.catalogTotal;
@@ -571,6 +651,8 @@ export function createNovelPage(deps) {
   async function openChapter(bookId, chapterIndex, options = {}) {
     ensureState();
     if (!bookId || !chapterIndex) return;
+    const { bookmarkStorage } = options;
+    if (bookmarkStorage && !bookmarkStorage.contains()) return false;
     const sourceList = capturePendingBookList(bookId, { kind: "chapter", chapterIndex, restoreProgress: options.restoreProgress });
     if (!options.skipListCapture) captureLibraryReturn(bookId, undefined, options.bookmarkShelfKey);
     const previousBookId = String(state.novel.book?.id || "");
@@ -585,53 +667,132 @@ export function createNovelPage(deps) {
     }
     if (sourceList) pendingBookList = { ...sourceList, owner: navigation.id, controller: navigation.controller };
     const readerVisible = Boolean(state.novel.chapter && document.querySelector(".novel-reader-page"));
+    const previousStatus = state.novel.status;
+    const bookmarkDetails = bookmarkStorage && document.querySelector(".novel-bookmarks details");
+    const cancelBookmarkNavigation = () => {
+      if (!isCurrentNavigation(navigation)) return;
+      navigation.controller.abort();
+      finishNavigation(navigation);
+      if (options.bookmarkShelfKey) clearLibraryReturn();
+      state.novel.loading = false;
+      state.novel.status = previousStatus;
+      // The shelf refreshes its own rows and focus when the bookmark disappears.
+      if (bookmarkStorage && !options.bookmarkShelfKey) {
+        const focused = document.activeElement;
+        const restoreFocus = bookmarkDetails?.contains(focused) || (focused === document.body && options.retryFocus
+          && options.retryFocusRevision === readerFocusRevision);
+        clearReaderNavigationStatus();
+        if (!readerVisible || !updateReaderPanels()) renderView();
+        const details = document.querySelector(".novel-bookmarks details");
+        if (details && bookmarkDetails?.open) details.open = true;
+        if (restoreFocus && document.activeElement === document.body) details?.querySelector("summary")?.focus({ preventScroll: true });
+      }
+      resumePendingReaderScroll();
+    };
+    const cancelIfBookmarkRemoved = () => {
+      if (!bookmarkStorage || bookmarkStorage.contains()) return false;
+      cancelBookmarkNavigation();
+      return true;
+    };
+    const onBookmarkStorageChange = event => {
+      if (event.storageArea === localStorage && (event.key === null || event.key === bookmarkStorage.key)) cancelIfBookmarkRemoved();
+    };
+    options.bookmarkSignal?.addEventListener("abort", cancelBookmarkNavigation, { once: true });
+    if (bookmarkStorage) globalThis.addEventListener?.("storage", onBookmarkStorageChange);
     state.novel.loading = true;
     state.novel.status = "正在翻开章节";
     if (!options.bookmarkShelfKey && !setReaderNavigationStatus("正在翻开章节…")) renderView();
-    let data;
+    let data, progress;
     try {
       let expectedBook = options.bookmark;
       let expectedChapterId = options.bookmark?.chapterId || options.textMatch?.chapterId;
       if (options.confirmResumeTarget) {
         // A stale list may suggest a chapter from a catalogue that has since changed.
-        const { book } = await api(`/api/novels/${encodeURIComponent(bookId)}?catalog=0`, { signal: navigation.controller.signal });
-        if (!isCurrentNavigation(navigation)) return false;
-        if (String(book?.id || "") !== String(bookId)) throw new Error("书籍已变化，请重新打开书籍");
+        const book = await readResumeBook(bookId, navigation);
+        if (!book) return false;
         const progress = resumableBookProgress(book, navigationProgressRead?.receipt);
         chapterIndex = progress?.chapterIndex || 1;
         options = { ...options, restoreProgress: Boolean(progress) };
         expectedBook = book;
         expectedChapterId = progress?.catalogRevision === book.catalogRevision ? progress?.chapterId : undefined;
       }
-      data = await fetchChapterData(bookId, chapterIndex, {
-        allowCache, expectedBook, expectedChapterId,
-        signal: navigation.controller.signal
-      });
+      let checkedReplacement = false;
+      for (let reads = 1; ; reads += 1) {
+        try {
+          data = await fetchChapterData(bookId, chapterIndex, {
+            allowCache, expectedBook, expectedChapterId, signal: navigation.controller.signal
+          });
+        } catch (error) {
+          if (!isCurrentNavigation(navigation)) return false;
+          const oldBook = expectedBook || (previousBookId === String(bookId) ? previousBook : null);
+          if (!options.followSavedProgress || checkedReplacement || reads >= NOVEL_RESUME_CHAPTER_READ_LIMIT
+              || error?.status !== 409 || error.code === "ACCOUNT_CHANGED" || !oldBook?.catalogRevision || !oldBook.sourceRealm) throw error;
+          checkedReplacement = true;
+          const book = await readResumeBook(bookId, navigation);
+          if (!book) return false;
+          const saved = resumableBookProgress(book, navigationProgressRead?.receipt);
+          const savedIndex = verifiedSavedChapterIndex(book, saved);
+          if (book.sourceRealm !== oldBook.sourceRealm || !book.catalogRevision || book.catalogRevision === oldBook.catalogRevision || !savedIndex) throw error;
+          chapterIndex = savedIndex;
+          expectedBook = book;
+          expectedChapterId = saved.chapterId;
+          options = { ...options, restoreProgress: true };
+          continue;
+        }
+        if (!isCurrentNavigation(navigation) || cancelIfBookmarkRemoved()) return false;
+        progress = navigationProgressRead ? resumableBookProgress(data.book, navigationProgressRead.receipt) : data.book?.progress || null;
+        if (!options.followSavedProgress) break;
+        const savedIndex = verifiedSavedChapterIndex(data.book, progress);
+        if (!savedIndex || savedIndex === Number(chapterIndex)) break;
+        // Follow the saved chapter before mounting a reader or writing progress.
+        if (reads >= NOVEL_RESUME_CHAPTER_READ_LIMIT) throw new Error("阅读进度正在变化，请再次点击继续阅读");
+        chapterIndex = savedIndex;
+        expectedBook = data.book;
+        expectedChapterId = progress.chapterId;
+        options = { ...options, restoreProgress: true };
+      }
       if (options.bookmark && (!sameBookSnapshot(options.bookmark, data.book) || options.bookmark.chapterId !== data.chapter?.id)) {
-        throw new Error("书签对应的目录或章节已变化，请重新打开书籍后核对。");
+        throw chapterVersionConflict("书签对应的目录或章节已变化，请重新打开书籍后核对。");
       }
     } catch (error) {
-      if (!isCurrentNavigation(navigation)) return false;
+      if (!isCurrentNavigation(navigation) || cancelIfBookmarkRemoved()) return false;
       finishNavigation(navigation);
       state.novel.loading = false;
       state.novel.status = readerNavigationErrorMessage(error);
-      failedChapterNavigation = readerVisible ? {
+      const needsReopen = error?.status === 409;
+      const detailChapter = !state.novel.chapter && previousBookId === String(bookId);
+      const retryInDetail = detailChapter && (!needsReopen || options.textMatch);
+      const unopenedChapterRoute = options.chapterRoute && !previousBook && !previousChapterIndex;
+      failedChapterNavigation = readerVisible || retryInDetail || unopenedChapterRoute ? {
         owner: navigationId, book: state.novel.book, chapterId: state.novel.chapter?.id,
-        bookId, chapterIndex, message: state.novel.status,
+        bookId, chapterIndex, message: state.novel.status, needsReopen,
         options: { restoreProgress: options.restoreProgress, skipRoute: options.skipRoute, skipProgressFlush: options.skipProgressFlush,
-          bookmark: options.bookmark, textMatch: options.textMatch, confirmResumeTarget: options.confirmResumeTarget }
+          chapterRoute: options.chapterRoute, skipListCapture: options.skipListCapture,
+          bookmark: options.bookmark, bookmarkStorage, textMatch: options.textMatch, confirmResumeTarget: options.confirmResumeTarget,
+          followSavedProgress: options.followSavedProgress }
       } : null;
+      if (!state.novel.chapter && needsReopen && String(state.novel.book?.id || "") === String(bookId)) {
+        state.novel.catalogNeedsReopen = true;
+        state.novel.catalogError = state.novel.status;
+      }
       if (!options.bookmarkShelfKey && (!readerVisible || !setReaderNavigationStatus(state.novel.status, "error", failedChapterNavigation))) renderView();
-      if (options.retryFocus && options.retryFocusRevision === readerFocusRevision) focusReaderControl("chapter-retry");
+      resumePendingReaderScroll();
+      if (options.retryFocus && options.retryFocusRevision === readerFocusRevision) {
+        const recoveryControl = detailChapter && !failedChapterNavigation ? "detail-catalog-retry" : "chapter-retry";
+        focusReaderControl(recoveryControl, { preventScroll: !detailChapter });
+      }
+      if (options.bookmarkShelfKey && needsReopen) throw error;
       return false;
+    } finally {
+      options.bookmarkSignal?.removeEventListener("abort", cancelBookmarkNavigation);
+      if (bookmarkStorage) globalThis.removeEventListener?.("storage", onBookmarkStorageChange);
     }
     if (!isCurrentNavigation(navigation)) return false;
     const restoreRetryFocus = options.retryFocus && options.retryFocusRevision === readerFocusRevision;
     noteProgressClock(data);
     noteLibraryReturnBook(data.book);
-    const progress = navigationProgressRead
-      ? resumableBookProgress(data.book, navigationProgressRead.receipt) : data.book?.progress || null;
     finishNavigation(navigation);
+    cancelReaderScroll();
     const sameSnapshot = sameBookSnapshot(previousBook, data.book);
     const currentProgress = sameSnapshot ? state.novel.book?.progress : null;
     state.novel.book = {
@@ -653,6 +814,7 @@ export function createNovelPage(deps) {
     }
     state.novel.catalogLoading = false;
     state.novel.catalogError = "";
+    state.novel.catalogNeedsReopen = false;
     state.novel.prev = data.prev || null;
     state.novel.next = data.next || null;
     state.novel.loading = false;
@@ -675,7 +837,22 @@ export function createNovelPage(deps) {
     return true;
   }
 
+  async function readResumeBook(bookId, navigation) {
+    const { book } = await api(`/api/novels/${encodeURIComponent(bookId)}?catalog=0`, { signal: navigation.controller.signal });
+    if (!isCurrentNavigation(navigation)) return null;
+    if (String(book?.id || "") !== String(bookId)) throw chapterVersionConflict("书籍已变化，请重新打开书籍");
+    return book;
+  }
+
+  function verifiedSavedChapterIndex(book, progress) {
+    const index = Number(progress?.chapterIndex);
+    if (!Number.isSafeInteger(index) || index < 1 || book?.progressRecovery) return 0;
+    if (book?.catalogRevision && (progress.catalogRevision !== book.catalogRevision || !progress.chapterId)) return 0;
+    return index;
+  }
+
   function beginNavigation(chapterTarget) {
+    const readerRestore = chapterTarget && state.novel.chapter && pendingScrollRestore;
     readerAutoScroll.stop();
     clearProgressSaveFailure();
     clearPendingBookList();
@@ -694,6 +871,8 @@ export function createNovelPage(deps) {
     invalidateCatalogRequest();
     cancelChapterRequests(chapterTarget);
     cancelReaderScroll();
+    // The existing reader stays mounted until the new chapter opens successfully.
+    if (readerRestore) pendingScrollRestore = { ...readerRestore, navigation: navigationId, revision: readerScrollRevision };
     window.clearTimeout(progressTimer);
     progressTimer = null;
     collectionAdmin.stopPolling();
@@ -800,7 +979,24 @@ export function createNovelPage(deps) {
   function isCurrentChapterFailure(failure) {
     return Boolean(failure && failure === failedChapterNavigation && failure.owner === navigationId
       && state.activeView === "novels" && !state.novel.loading
-      && sameBookSnapshot(failure.book, state.novel.book) && failure.chapterId === state.novel.chapter?.id);
+      && (failure.book ? sameBookSnapshot(failure.book, state.novel.book) : !state.novel.book)
+      && failure.chapterId === state.novel.chapter?.id);
+  }
+
+  function chapterNavigationRetryButton(failure, className) {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = className;
+    retry.dataset.readerFocus = "chapter-retry";
+    retry.textContent = failure.needsReopen ? "重新打开书籍" : "重试章节";
+    retry.addEventListener("click", () => {
+      if (!retry.isConnected || !isCurrentChapterFailure(failure)) return;
+      if (failure.needsReopen) reopenChangedBook(failure.bookId, retry);
+      else void openChapter(failure.bookId, failure.chapterIndex, {
+        ...failure.options, retryFocus: document.activeElement === retry, retryFocusRevision: readerFocusRevision
+      });
+    });
+    return retry;
   }
 
   function setReaderNavigationStatus(message, tone = "loading", retryFailure = null) {
@@ -821,24 +1017,12 @@ export function createNovelPage(deps) {
     status.textContent = message;
     status.inert = Boolean(state.novel.catalogOpen);
     if (isCurrentChapterFailure(retryFailure)) {
-      const failure = retryFailure;
       const detail = document.createElement("span");
       detail.className = "novel-reader-error-message";
       detail.textContent = message;
       detail.tabIndex = 0;
-      const retry = document.createElement("button");
-      retry.type = "button";
-      retry.className = "novel-reader-retry";
-      retry.dataset.readerFocus = "chapter-retry";
-      retry.textContent = "重试章节";
-      retry.addEventListener("click", () => {
-        if (!isCurrentChapterFailure(failure)) return;
-        void openChapter(failure.bookId, failure.chapterIndex, {
-          ...failure.options, retryFocus: document.activeElement === retry, retryFocusRevision: readerFocusRevision
-        });
-      });
       status.textContent = "";
-      status.append(detail, retry);
+      status.append(detail, chapterNavigationRetryButton(retryFailure, "novel-reader-retry"));
     }
     page.setAttribute("aria-busy", tone === "loading" ? "true" : "false");
     if (tone === "error" && !retryFailure) {
@@ -865,8 +1049,8 @@ export function createNovelPage(deps) {
       && progressAccountCurrent(failure.record) && !state.novel.book?.progressRecovery ? failure : null;
   }
 
-  function showProgressSaveFailure(record, error) {
-    progressSaveFailure = { record, message: error?.message || "进度保存失败，旧位置仍保留", pendingRevision: 0 };
+  function showProgressSaveFailure(record, error, retryOnReconnect = false) {
+    progressSaveFailure = { record, message: error?.message || "进度保存失败，旧位置仍保留", pendingRevision: 0, retryOnReconnect };
     syncProgressSaveFeedback();
   }
 
@@ -927,6 +1111,10 @@ export function createNovelPage(deps) {
     return message;
   }
 
+  function chapterVersionConflict(message = "书籍或章节版本已变化，请重新打开书籍") {
+    return Object.assign(new Error(message), { status: 409 });
+  }
+
   function sameBookSnapshot(left, right) {
     return Boolean(left && right && left.id === right.id && left.sourceRealm === right.sourceRealm && left.catalogRevision === right.catalogRevision);
   }
@@ -969,7 +1157,7 @@ export function createNovelPage(deps) {
     if (options.allowCache) {
       const cached = cachedChapter(bookId, chapterIndex, book);
       if (cached) return options.expectedChapterId && cached.chapter?.id !== options.expectedChapterId
-        ? Promise.reject(new Error("书签对应的章节已变化，请重新打开书籍后核对。")) : Promise.resolve(cached);
+        ? Promise.reject(chapterVersionConflict("书签对应的章节已变化，请重新打开书籍后核对。")) : Promise.resolve(cached);
     }
     const key = chapterCacheKey(bookId, chapterIndex, book);
     const pending = chapterRequests.get(key);
@@ -1001,7 +1189,7 @@ export function createNovelPage(deps) {
             || (book?.sourceRealm && data.book?.sourceRealm !== book.sourceRealm)
             || (book?.catalogRevision && (data.book?.catalogRevision !== book.catalogRevision || data.catalogRevision !== book.catalogRevision))
             || (book?.catalogRevision && target?.id && data.chapter?.id !== target.id)
-            || (options.expectedChapterId && data.chapter?.id !== options.expectedChapterId)) throw new Error("书籍或章节版本已变化，请重新打开书籍");
+            || (options.expectedChapterId && data.chapter?.id !== options.expectedChapterId)) throw chapterVersionConflict();
         storeChapterCache(bookId, chapterIndex, data);
         return data;
       })
@@ -1110,10 +1298,14 @@ export function createNovelPage(deps) {
       renderBookFailure();
       return;
     }
+    if (!state.novel.book && isCurrentChapterFailure(failedChapterNavigation)) {
+      els.workGrid.replaceChildren(renderChapterRouteFailure(failedChapterNavigation));
+      return;
+    }
     if (reuseNovelLibraryMenu(previousLibraryPresentation)) return;
     els.workGrid.innerHTML = "";
     if (state.novel.loading && !state.novel.data && !state.novel.book && !state.novel.chapter) {
-      renderHomeLoading("正在读取小说书库");
+      renderHomeLoading(state.novel.status || "正在读取小说书库");
       return;
     }
     if (state.novel.chapter) {
@@ -1134,6 +1326,22 @@ export function createNovelPage(deps) {
 
   function currentBookRecovery() {
     return state.activeView === "novels" && bookRecovery?.owner === navigationId && !state.novel.chapter ? bookRecovery : null;
+  }
+
+  function renderChapterRouteFailure(failure) {
+    const shell = document.createElement("section");
+    shell.className = "novel-detail";
+    const title = `第 ${formatNumber(Number(failure.chapterIndex))} 章`;
+    shell.append(renderNovelMenu(), renderBreadcrumbs([{ label: "小说书库", action: showHome }, { label: title }], failure.bookId));
+    const error = document.createElement("div");
+    error.className = "novel-empty-card";
+    error.setAttribute("role", "alert");
+    const heading = document.createElement("h1"), message = document.createElement("p");
+    heading.textContent = `${title}暂时无法读取`;
+    message.textContent = failure.message;
+    error.append(heading, message, chapterNavigationRetryButton(failure, "novel-secondary-button"));
+    shell.append(error);
+    return shell;
   }
 
   function renderBookFailure(target = els.workGrid) {
@@ -1158,6 +1366,7 @@ export function createNovelPage(deps) {
     retry.addEventListener("click", () => {
       if (!retry.isConnected || currentBookRecovery() !== failure || !failure.message || state.novel.loading || navigationController) return;
       void openBook(failure.bookId, { skipRoute: failure.skipRoute, skipListCapture: true, bookRecovery: failure, readingLaterBook: failure.readingLaterBook,
+        bookmarkShelfBook: failure.bookmarkShelfBook, readingLaterMembership: failure.readingLaterMembership,
         retryFocus: document.activeElement === retry, retryFocusRevision: readerFocusRevision, retryScrollRevision: scrollInputRevision });
     });
     error.append(heading, message, retry);
@@ -1821,10 +2030,7 @@ export function createNovelPage(deps) {
         uploadJob?.summaryController?.abort();
         state.novel.manageSection = value;
         renderView();
-        if (value === "upload" && currentUploadJob()?.summaryDirty) {
-          const job = currentUploadJob();
-          refreshUploadSummary(job).then(() => { if (currentUploadJob() === job) updateUploadView(); });
-        }
+        if (value === "upload") void refreshVisibleUploadSummary(currentUploadJob());
       });
       nav.append(button);
     }
@@ -2398,10 +2604,11 @@ export function createNovelPage(deps) {
   function renderBookDetail(target = els.workGrid) {
     const book = state.novel.book;
     const chapters = state.novel.chapters || [];
+    const chapterFailure = isCurrentChapterFailure(failedChapterNavigation) ? failedChapterNavigation : null;
     const shell = document.createElement("section");
     shell.className = "novel-detail";
     shell.append(renderNovelMenu(), renderBreadcrumbs([{ label: "小说书库", action: showHome }, { label: book.title }]));
-    if (state.novel.status) {
+    if (state.novel.status && !chapterFailure) {
       const status = document.createElement("div");
       status.className = "novel-status-line";
       status.setAttribute("role", "status");
@@ -2462,7 +2669,7 @@ export function createNovelPage(deps) {
     start.type = "button";
     start.className = "novel-primary-button";
     start.textContent = resumableBookProgress(book) ? "继续阅读" : "开始阅读";
-    start.addEventListener("click", () => openReading(book));
+    start.addEventListener("click", () => openReading(book, start));
     const catalogButton = document.createElement("button");
     catalogButton.type = "button";
     catalogButton.className = "novel-secondary-button";
@@ -2514,6 +2721,7 @@ export function createNovelPage(deps) {
       status.className = "novel-detail-search-status";
       status.setAttribute("role", "status");
       status.textContent = state.novel.status;
+      if (chapterFailure) status.append(" ", chapterNavigationRetryButton(chapterFailure, "novel-secondary-button"));
       info.append(status);
     }
     info.append(tools);
@@ -2596,6 +2804,9 @@ export function createNovelPage(deps) {
       const loading = document.createElement("div");
       loading.className = "novel-catalog-loading";
       loading.textContent = "正在读取章节目录…";
+      loading.setAttribute("role", "status");
+      loading.dataset.readerFocus = "detail-catalog-loading";
+      loading.tabIndex = -1;
       grid.append(loading);
     } else if (state.novel.catalogError || !hasCatalogForCurrentChapter()) {
       const error = document.createElement("div");
@@ -2604,11 +2815,15 @@ export function createNovelPage(deps) {
       const retry = document.createElement("button");
       retry.type = "button";
       retry.className = "novel-secondary-button";
-      retry.textContent = "重试目录";
+      retry.dataset.readerFocus = "detail-catalog-retry";
+      const needsReopen = state.novel.catalogNeedsReopen;
+      retry.textContent = needsReopen ? "重新打开书籍" : "重试目录";
+      retry.disabled = needsReopen && state.novel.loading;
       retry.addEventListener("click", () => {
         if (!catalog.isConnected || state.activeView !== "novels" || owner !== navigationId || state.novel.chapter
-            || !sameBookSnapshot(book, state.novel.book)) return;
-        loadRemoteCatalogPage().catch(() => {});
+            || !sameBookSnapshot(book, state.novel.book) || state.novel.loading) return;
+        if (needsReopen) reopenChangedBook(book.id, retry);
+        else loadRemoteCatalogPage({ retryFocus: document.activeElement === retry }).catch(() => {});
       });
       grid.append(error, retry);
     } else {
@@ -2718,9 +2933,14 @@ export function createNovelPage(deps) {
     primary.className = "novel-primary-button";
     primary.textContent = "选择 TXT 重新导入";
     let completedKind = "";
+    let needsReopen = false;
+    const params = new URLSearchParams();
+    if (book.sourceRealm) params.set("sourceRealm", book.sourceRealm);
+    if (book.catalogRevision) params.set("catalogRevision", book.catalogRevision);
+    const reimportUrl = `/api/novels/${encodeURIComponent(book.id)}/reimport` + (params.size ? `?${params}` : "");
 
     async function execute(body = {}, operation = "source") {
-      if (!isCurrentReimport()) return;
+      if (!isCurrentReimport() || needsReopen) return;
       close.disabled = true;
       cancel.disabled = true;
       primary.disabled = true;
@@ -2731,11 +2951,11 @@ export function createNovelPage(deps) {
         ? "正在匹配采集器…"
         : "正在读取并重新拆分章节…";
       try {
-        const result = await api(`/api/novels/${encodeURIComponent(book.id)}/reimport`, {
+        const result = await api(reimportUrl, {
           method: "POST",
           body
         });
-        if (result.kind !== "collection") invalidateLibraryReturnData();
+        if (result.kind !== "collection") invalidateLibraryReturnData(book);
         if (!isCurrentReimport()) return;
         completedKind = result.kind || "book";
         if (completedKind === "collection") {
@@ -2757,12 +2977,17 @@ export function createNovelPage(deps) {
         primary.disabled = false;
         if (sourceAction) sourceAction.disabled = true;
       } catch (error) {
+        const outcomeUnknown = error.payload?.outcome === "unknown";
+        if (outcomeUnknown) invalidateLibraryReturnData(book);
+        if (!isCurrentReimport()) return;
+        needsReopen = outcomeUnknown || error.code === "NOVEL_REIMPORT_BOOK_CHANGED";
         message.textContent = error.message || "重新导入失败";
         close.disabled = false;
         cancel.disabled = false;
         primary.disabled = false;
-        primary.textContent = "重新选择 TXT";
-        if (sourceAction) sourceAction.disabled = false;
+        primary.textContent = needsReopen ? "重新打开书籍" : "重新选择 TXT";
+        if (sourceAction) sourceAction.disabled = needsReopen;
+        if (needsReopen && [document.body, dialog].includes(document.activeElement)) primary.focus({ preventScroll: true });
       }
     }
 
@@ -2795,6 +3020,12 @@ export function createNovelPage(deps) {
     });
     sourceAction?.addEventListener("click", () => execute({}, "source"));
     primary.addEventListener("click", () => {
+      if (needsReopen) {
+        if (!isCurrentReimport()) return;
+        dialog.close();
+        void reopenChangedBook(book.id, primary);
+        return;
+      }
       if (completedKind === "collection") {
         dialog.close();
         openNovelSection("manage");
@@ -2825,8 +3056,12 @@ export function createNovelPage(deps) {
     dialog.className = "novel-correction-dialog";
     const owner = navigationId;
     let mutationPending = false;
+    let needsReopen = false;
+    let bookSnapshot = book;
+    const bookPath = `/api/novels/${encodeURIComponent(book.id)}`;
+    const mutationUrl = book.sourceRealm ? `${bookPath}?${new URLSearchParams({ sourceRealm: book.sourceRealm })}` : bookPath;
     const isCurrentCorrection = () => dialog.isConnected && dialog.open && state.activeView === "novels"
-      && owner === navigationId && sameBookSnapshot(book, state.novel.book);
+      && owner === navigationId && sameBookSnapshot(bookSnapshot, state.novel.book);
     const form = document.createElement("form");
     form.method = "dialog";
     const header = document.createElement("div");
@@ -2851,17 +3086,14 @@ export function createNovelPage(deps) {
     categoryInput.maxLength = 80;
     const summaryInput = correctionField(fields, "作品简介", "textarea", book.summary || "");
     summaryInput.maxLength = 2000;
+    const correctionFields = Object.entries({ title: titleInput, author: authorInput, category: categoryInput, summary: summaryInput });
     const composingFields = new Set();
-    for (const input of [titleInput, authorInput, categoryInput, summaryInput]) {
+    for (const [, input] of correctionFields) {
       input.addEventListener("compositionstart", () => composingFields.add(input));
       input.addEventListener("compositionend", () => composingFields.delete(input));
     }
-    const readCorrectionDraft = () => ({
-      title: titleInput.value,
-      author: authorInput.value,
-      category: categoryInput.value,
-      summary: summaryInput.value
-    });
+    const readCorrectionDraft = () => Object.fromEntries(correctionFields.map(([key, input]) => [key, input.value]));
+    const acceptedDraft = readCorrectionDraft();
 
     const message = document.createElement("div");
     message.className = "novel-correction-message";
@@ -2874,7 +3106,7 @@ export function createNovelPage(deps) {
     deleteButton.textContent = "删除小说";
     let deleteArmed = false;
     deleteButton.addEventListener("click", async () => {
-      if (mutationPending || !isCurrentCorrection()) return;
+      if (mutationPending || needsReopen || !isCurrentCorrection()) return;
       const deletionTitle = state.novel.book.title;
       if (!deleteArmed) {
         deleteArmed = true;
@@ -2888,8 +3120,8 @@ export function createNovelPage(deps) {
       save.disabled = true;
       deleteButton.textContent = "正在删除";
       try {
-        await api(`/api/novels/${encodeURIComponent(book.id)}`, { method: "DELETE" });
-        invalidateLibraryReturnData();
+        await api(mutationUrl, { method: "DELETE" });
+        invalidateLibraryReturnData(book);
         if (!isCurrentCorrection()) return;
         dialog.close();
         if (libraryReturnContext?.bookId === String(book.id)) {
@@ -2915,11 +3147,7 @@ export function createNovelPage(deps) {
         state.novel.status = `已删除《${deletionTitle}》`;
         renderView();
       } catch (error) {
-        if (!isCurrentCorrection()) return;
-        message.textContent = error.message || "删除失败";
-        deleteButton.disabled = false;
-        save.disabled = false;
-        deleteButton.textContent = "确认删除";
+        reportCorrectionError(error, "删除失败");
       } finally {
         mutationPending = false;
       }
@@ -2935,13 +3163,37 @@ export function createNovelPage(deps) {
     save.type = "submit";
     save.className = "novel-primary-button";
     save.textContent = "保存校正";
+    function reportCorrectionError(error, fallback) {
+      if (!isCurrentCorrection()) return;
+      message.textContent = error.message || fallback;
+      needsReopen = error.code === "NOVEL_BOOK_REALM_CHANGED";
+      save.disabled = false;
+      save.textContent = needsReopen ? "重新打开书籍" : "保存校正";
+      deleteButton.disabled = needsReopen;
+      deleteButton.textContent = deleteArmed && !needsReopen ? "确认删除" : "删除小说";
+      if (needsReopen) {
+        deleteButton.classList.remove("confirm");
+        for (const [, input] of correctionFields) input.readOnly = true;
+        if ([document.body, dialog].includes(document.activeElement)) save.focus({ preventScroll: true });
+      }
+    }
     primaryActions.append(cancel, save);
     footer.append(deleteButton, primaryActions);
     form.append(header, fields, message, footer);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (mutationPending || !isCurrentCorrection()) return;
+      if (needsReopen) {
+        dialog.close();
+        void reopenChangedBook(book.id, save);
+        return;
+      }
       const submitted = readCorrectionDraft();
+      const changes = Object.fromEntries(Object.entries(submitted).filter(([key, value]) => value !== acceptedDraft[key]));
+      if (!Object.keys(changes).length) {
+        if (!composingFields.size) dialog.close();
+        return;
+      }
       deleteArmed = false;
       deleteButton.classList.remove("confirm");
       deleteButton.textContent = "删除小说";
@@ -2951,17 +3203,25 @@ export function createNovelPage(deps) {
       save.textContent = "正在保存";
       message.textContent = "";
       try {
-        const result = await api(`/api/novels/${encodeURIComponent(book.id)}`, {
+        const result = await api(mutationUrl, {
           method: "PATCH",
-          body: submitted
+          body: changes
         });
-        invalidateLibraryReturnData();
+        invalidateLibraryReturnData(book);
         if (!isCurrentCorrection()) return;
         state.novel.book = { ...state.novel.book, ...result.book };
+        bookSnapshot = state.novel.book;
         state.novel.data = null;
         const currentDraft = readCorrectionDraft();
         const hasNewDraft = composingFields.size > 0 || Object.keys(submitted).some(key => currentDraft[key] !== submitted[key]);
         if (hasNewDraft) {
+          for (const [key, input] of correctionFields) {
+            const value = String(bookSnapshot[key] ?? "");
+            if (currentDraft[key] === submitted[key] && !composingFields.has(input)) {
+              if (input.value !== value) input.value = value;
+              acceptedDraft[key] = input.value;
+            } else acceptedDraft[key] = value;
+          }
           message.textContent = "提交内容已保存，当前修改尚未保存";
           save.disabled = false;
           deleteButton.disabled = false;
@@ -2970,11 +3230,7 @@ export function createNovelPage(deps) {
         renderStats();
         renderView();
       } catch (error) {
-        if (!isCurrentCorrection()) return;
-        message.textContent = error.message || "保存失败";
-        save.disabled = false;
-        deleteButton.disabled = false;
-        save.textContent = "保存校正";
+        reportCorrectionError(error, "保存失败");
       } finally {
         mutationPending = false;
       }
@@ -3007,7 +3263,7 @@ export function createNovelPage(deps) {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = `${formatNumber(chapter.index)} · ${chapter.title}`;
-    button.addEventListener("click", () => openChapter(book.id, chapter.index, { restoreProgress }));
+    button.addEventListener("click", () => openChapter(book.id, chapter.index, { restoreProgress, ...chapterControlFocus(button) }));
     item.append(caption, button);
     return item;
   }
@@ -3137,15 +3393,19 @@ export function createNovelPage(deps) {
     const isCurrent = () => state.activeView === "novels" && owner === navigationId && trigger.isConnected
       && !navigationController && !state.novel.loading && sameBookSnapshot(book, state.novel.book)
       && chapterId === state.novel.chapter?.id;
-    bookTextSearch.open({ book, trigger, initialQuery, isCurrent, openMatch: (match, query, focused) => {
-      if (!isCurrent()) return;
-      if (match.id === chapterId) {
-        if (chapterSearch?.jumpTo(query)) scheduleProgressSave(120);
-        return;
+    bookTextSearch.open({ book, trigger, initialQuery, isCurrent,
+      catalogError: state.novel.catalogNeedsReopen ? state.novel.catalogError : "",
+      reopenBook: (control) => reopenChangedBook(book.id, control),
+      openMatch: (match, query, focused) => {
+        if (!isCurrent()) return;
+        if (match.id === chapterId) {
+          if (chapterSearch?.jumpTo(query)) scheduleProgressSave(120);
+          return;
+        }
+        void openChapter(book.id, match.index, { restoreProgress: false, textMatch: { chapterId: match.id, query },
+          retryFocus: focused, retryFocusRevision: readerFocusRevision });
       }
-      void openChapter(book.id, match.index, { restoreProgress: false, textMatch: { chapterId: match.id, query },
-        retryFocus: focused, retryFocusRevision: readerFocusRevision });
-    } });
+    });
   }
 
   function renderReaderToolbar(page, content) {
@@ -3250,7 +3510,21 @@ export function createNovelPage(deps) {
       const error = document.createElement("div");
       error.className = "novel-catalog-loading error";
       error.textContent = state.novel.catalogError;
-      panel.append(error);
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "novel-secondary-button";
+      retry.dataset.readerFocus = "catalog-retry";
+      const needsReopen = state.novel.catalogNeedsReopen;
+      retry.textContent = needsReopen ? "重新打开书籍" : "重试目录";
+      const owner = navigationId;
+      const book = state.novel.book;
+      retry.addEventListener("click", () => {
+        if (!retry.isConnected || state.activeView !== "novels" || owner !== navigationId
+            || !state.novel.catalogOpen || state.novel.catalogLoading || !sameBookSnapshot(book, state.novel.book)) return;
+        if (needsReopen) reopenChangedBook(book.id, retry);
+        else loadRemoteCatalogPage({ retryFocus: document.activeElement === retry }).catch(() => {});
+      });
+      panel.append(error, retry);
     } else {
       panel.append(createCatalogBrowser(state.novel.chapters || [], {
         compact: true
@@ -3296,7 +3570,7 @@ export function createNovelPage(deps) {
     search.type = "search";
     search.placeholder = "搜索章节名或章数";
     search.setAttribute("aria-label", "搜索章节");
-    if (options.compact) search.dataset.readerFocus = "catalog-search";
+    search.dataset.readerFocus = options.compact ? "catalog-search" : "detail-catalog-search";
     search.value = state.novel.catalogQuery || "";
     const order = document.createElement("button");
     order.type = "button";
@@ -3538,7 +3812,7 @@ export function createNovelPage(deps) {
     const isCurrent = () => state.activeView === "novels" && owner === navigationId && !state.novel.loading && !navigationController
       && sameBookSnapshot(book, state.novel.book) && (chapter ? chapter.id === state.novel.chapter?.id : !state.novel.chapter);
     return createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio: currentReaderRatio,
-      openBookmark: (mark, focused) => {
+      openBookmark: (mark, focused, bookmarkStorage) => {
         if (!isCurrent() || mark.catalogRevision !== book.catalogRevision) return false;
         if (mark.chapterId === state.novel.chapter?.id) {
           state.novel.pendingScrollRatio = mark.ratio;
@@ -3546,7 +3820,7 @@ export function createNovelPage(deps) {
           return true;
         }
         return openChapter(book.id, mark.chapterIndex, { restoreProgress: false,
-          bookmark: { ...mark, id: book.id, sourceRealm: book.sourceRealm },
+          bookmark: { ...mark, id: book.id, sourceRealm: book.sourceRealm }, bookmarkStorage,
           retryFocus: focused, retryFocusRevision: readerFocusRevision });
       }
     });
@@ -3703,8 +3977,8 @@ export function createNovelPage(deps) {
     if (state.novel.chapter?.index === chapter.index) button.setAttribute("aria-current", "page");
     button.textContent = `${formatNumber(chapter.index)} · ${chapter.title}`;
     button.addEventListener("click", () => {
-      toggleCatalog(false);
-      openChapter(state.novel.book.id, chapter.index, { restoreProgress: false });
+      if (compact) toggleCatalog(false);
+      openChapter(state.novel.book.id, chapter.index, { restoreProgress: false, ...chapterControlFocus(compact ? null : button) });
     });
     return button;
   }
@@ -3743,11 +4017,21 @@ export function createNovelPage(deps) {
     libraryReturnContext = null;
   }
 
-  function invalidateLibraryReturnData() {
+  function invalidateLibraryReturnData(book) {
     libraryMutationRevision += 1;
     for (const data of [state.novel.data, libraryReturnContext?.data]) {
       if (data && typeof data === "object") invalidLibraryReturnData.add(data);
     }
+    if (book) bookmarkShelf.invalidateBook(book);
+  }
+
+  function readLibraryHistory(route) {
+    const entry = window.history?.state;
+    const saved = entry?.novelListReturn;
+    if (route.novelBookId || !entry?.standaloneRoute || entry.view !== "novels" || entry.novelBookId
+        || !saved || saved.url !== window.location.href) return null;
+    const account = captureWebAccount();
+    return saved.owner === account.owner && saved.revision === account.revision ? saved : null;
   }
 
   function captureLibraryReturn(bookId, readingLaterBook, bookmarkShelfKey) {
@@ -3774,12 +4058,24 @@ export function createNovelPage(deps) {
       mode: state.novel.mode, author: state.novel.author, page: state.novel.page,
       status: opening?.sourceStatus ?? state.novel.status, libraryError: state.novel.libraryError, libraryErrorAppend: state.novel.libraryErrorAppend,
       invalid: Boolean(state.novel.loading && !opening) || invalidLibraryReturnData.has(data),
+      restoreCount: Math.max(data.books?.length || 0, novelNextOffset(data, 0)),
       bookSnapshot: book?.catalogRevision ? { id: book.id, sourceRealm: book.sourceRealm || data.sourceRealm, catalogRevision: book.catalogRevision } : null,
       anchor: {
         key, index: Math.max(0, index), resume, top: anchor?.getBoundingClientRect().top || 0,
         focus: Boolean(anchor?.contains(active)), focusClass: active !== anchor ? active?.classList?.[0] || "" : ""
       }
     };
+    const historyEntry = window.history?.state;
+    if (anchor && historyEntry?.standaloneRoute && historyEntry.view === "novels" && !historyEntry.novelBookId) {
+      const { owner, revision } = captureWebAccount();
+      const historyKey = crypto.getRandomValues(new Uint32Array(2)).join(":");
+      libraryReturnContext.historyKey = historyKey;
+      // Browser history needs the position and range, not the loaded book objects.
+      window.history.replaceState({ ...historyEntry, novelListReturn: {
+        key: historyKey, url: window.location.href, owner, revision,
+        anchor: libraryReturnContext.anchor, restoreCount: libraryReturnContext.restoreCount
+      } }, "");
+    }
   }
 
   function noteLibraryReturnBook(book) {
@@ -3826,13 +4122,13 @@ export function createNovelPage(deps) {
       onFinish: () => { if (libraryReturnRestore === restore) libraryReturnRestore = null; }
     });
     libraryReturnRestore = restore;
-    if (!retry) pushRoute({ view: "novels", novelBookId: "", novelChapterIndex: "", novelMode: context.mode,
+    if (!retry && !options.skipRoute) pushRoute({ view: "novels", novelBookId: "", novelChapterIndex: "", novelMode: context.mode,
       novelQuery: context.query, novelCategory: context.category, novelSort: context.sort,
       novelReadingStatus: context.readingStatus, novelAuthor: context.author, novelPage: context.page });
     try {
       if (cached) { renderStats(); renderView(); }
       else {
-        const result = await loadNovels({ skipRoute: true, restoreCount: Math.max(context.data.books.length, novelNextOffset(context.data, 0)) });
+        const result = await loadNovels({ skipRoute: true, restoreCount: context.restoreCount });
         if (result === false || !matchesConditions()) { restore.abort(); return false; }
         expectedPage = state.novel.page;
       }
@@ -3888,7 +4184,11 @@ export function createNovelPage(deps) {
     return button;
   }
 
-  function openReading(book) {
+  function chapterControlFocus(button) {
+    return { retryFocus: Boolean(button && document.activeElement === button), retryFocusRevision: readerFocusRevision };
+  }
+
+  function openReading(book, button) {
     if (!book?.id) return;
     const progress = resumableBookProgress(book);
     const chapterIndex = Number(progress?.chapterIndex || 1);
@@ -3896,7 +4196,8 @@ export function createNovelPage(deps) {
     const pending = currentPendingBookList();
     if (pending?.kind === "chapter" && pending.bookId === String(book.id)
         && pending.chapterIndex === chapterIndex && pending.restoreProgress === restoreProgress) return;
-    openChapter(book.id, chapterIndex, { restoreProgress, confirmResumeTarget: chapterIndex !== Number(book.progress?.chapterIndex || 1) }).catch((error) => {
+    openChapter(book.id, chapterIndex, { restoreProgress, followSavedProgress: restoreProgress, ...chapterControlFocus(button),
+      confirmResumeTarget: chapterIndex !== Number(book.progress?.chapterIndex || 1) }).catch((error) => {
       state.novel.status = error.message || "章节打开失败";
       renderView();
     });
@@ -3916,8 +4217,13 @@ export function createNovelPage(deps) {
     } catch { return null; }
   }
 
+  function isUploadOverviewVisible() {
+    return state.activeView === "novels" && state.novel.mode === "manage" && state.novel.manageSection === "upload"
+      && !state.novel.book && !state.novel.chapter;
+  }
+
   function updateUploadView() {
-    if (state.activeView !== "novels" || state.novel.mode !== "manage" || state.novel.manageSection !== "upload" || state.novel.book || state.novel.chapter) return;
+    if (!isUploadOverviewVisible()) return;
     const job = currentUploadJob(), status = els.workGrid.querySelector(".novel-upload-status");
     if (status) { status.textContent = uploadStatus(); status.hidden = !status.textContent; }
     for (const button of els.workGrid.querySelectorAll("[data-novel-upload]")) {
@@ -3931,7 +4237,7 @@ export function createNovelPage(deps) {
     return job ? job.status + (job.summaryError || "") : state.novel.status;
   }
 
-  function updateUploadSummary(summary) {
+  function updateManagementSummary(summary) {
     state.novel.summary = summary;
     if (state.novel.data) state.novel.data.summary = summary;
     const totals = summary.totals || {};
@@ -3949,18 +4255,24 @@ export function createNovelPage(deps) {
     const controller = new AbortController();
     job.summaryController = controller;
     const isCurrentSummary = () => currentUploadJob() === job && job.summaryController === controller && !controller.signal.aborted
-      && navigation === navigationId && menu === novelMenuRevision && state.activeView === "novels"
-      && state.novel.mode === "manage" && state.novel.manageSection === "upload" && !state.novel.book && !state.novel.chapter;
+      && navigation === navigationId && menu === novelMenuRevision && isUploadOverviewVisible();
     try {
       const summary = await api("/api/novels/summary", { signal: controller.signal });
       if (!isCurrentSummary()) return;
       if (confirmed !== job.confirmed) return refreshUploadSummary(job);
-      updateUploadSummary(summary);
+      updateManagementSummary(summary);
       if (confirmed === job.confirmed) job.summaryDirty = false;
       job.summaryError = "";
     } catch (error) {
       if (isCurrentSummary()) job.summaryError = `；书库统计暂未更新：${error.message || error}`;
     } finally { if (job.summaryController === controller) job.summaryController = null; }
+  }
+
+  async function refreshVisibleUploadSummary(job, allowUnconfirmed = false) {
+    if (!job || (!job.summaryDirty && !allowUnconfirmed) || state.novel.loading || !isUploadOverviewVisible()
+      || (job.summaryController && !job.summaryController.signal.aborted)) return;
+    await refreshUploadSummary(job);
+    if (currentUploadJob() === job) updateUploadView();
   }
 
   async function uploadNovelFiles(files) {
@@ -3970,12 +4282,11 @@ export function createNovelPage(deps) {
     if (!txtFiles.length) return;
     let account;
     try { account = captureWebAccount(); } catch { return; }
-    const job = { account, navigation: navigationId, menu: novelMenuRevision, running: true, confirmed: 0, summaryDirty: false,
+    const navigation = navigationId, menu = novelMenuRevision;
+    const job = { account, running: true, confirmed: 0, summaryDirty: false,
       status: `正在上传 ${formatNumber(txtFiles.length)} 本小说` };
     uploadJob = job;
     const isCurrentUpload = () => currentUploadJob() === job;
-    const ownsSummary = () => isCurrentUpload() && job.navigation === navigationId && job.menu === novelMenuRevision
-      && state.activeView === "novels" && state.novel.mode === "manage" && state.novel.manageSection === "upload" && !state.novel.book && !state.novel.chapter;
     state.novel.uploading = true;
     updateUploadView();
     let uploaded = 0;
@@ -3997,7 +4308,7 @@ export function createNovelPage(deps) {
             }
           });
           if (!isCurrentUpload()) return;
-          invalidateLibraryReturnData();
+          invalidateLibraryReturnData(result.book);
           job.confirmed += 1;
           job.summaryDirty = true;
           uploaded += 1;
@@ -4011,9 +4322,7 @@ export function createNovelPage(deps) {
         }
         updateUploadView();
       }
-      if (ownsSummary()) {
-        await refreshUploadSummary(job);
-      }
+      if (isCurrentUpload()) await refreshVisibleUploadSummary(job, navigation === navigationId && menu === novelMenuRevision);
       if (!isCurrentUpload()) return;
       job.status = failed
         ? `已上传 ${formatNumber(uploaded)} 本，失败 ${formatNumber(failed)} 本：${failures.join("；")}${failed > failures.length ? `（另 ${formatNumber(failed - failures.length)} 本失败）` : ""}`
@@ -4056,16 +4365,12 @@ export function createNovelPage(deps) {
     const ratio = state.novel.chapter ? currentReaderRatio() : 0;
     const opening = force === undefined ? !state.novel.catalogOpen : Boolean(force);
     state.novel.catalogOpen = opening;
-    const needsCatalog = opening && !hasCatalogForCurrentChapter();
-    if (needsCatalog) {
-      state.novel.catalogLoading = true;
-      state.novel.catalogError = "";
-    }
+    const shouldReadCatalog = opening && !hasCatalogForCurrentChapter() && !catalogController && !state.novel.catalogNeedsReopen;
     if (state.novel.catalogOpen) {
       chapterSearch?.close();
       state.novel.settingsOpen = false;
     }
-    if (needsCatalog) {
+    if (shouldReadCatalog) {
       // The catalog loader renders its loading state before the first await.
       loadReaderCatalog().catch(() => {});
     } else {
@@ -4073,7 +4378,13 @@ export function createNovelPage(deps) {
       if (!updateReaderPanels()) renderView();
       restoreReaderScroll();
     }
-    focusReaderControl(opening ? state.novel.catalogLoading ? "catalog-close" : "catalog-search" : "toolbar-目录");
+    const catalogFocus = state.novel.catalogLoading ? "catalog-close" : state.novel.catalogNeedsReopen ? "catalog-retry" : "catalog-search";
+    focusReaderControl(opening ? catalogFocus : "toolbar-目录");
+  }
+
+  function reopenChangedBook(bookId, control, options) {
+    return openBook(bookId, { skipListCapture: true, ...options, retryFocus: document.activeElement === control,
+      retryFocusRevision: readerFocusRevision, retryScrollRevision: scrollInputRevision });
   }
 
   function hasCatalogForCurrentChapter() {
@@ -4109,6 +4420,7 @@ export function createNovelPage(deps) {
     const renderDetail = options.render !== false && Boolean(state.novel.book) && !state.novel.chapter;
     state.novel.catalogLoading = true;
     state.novel.catalogError = "";
+    state.novel.catalogNeedsReopen = false;
     if (state.novel.catalogOpen) {
       state.novel.pendingScrollRatio = ratio;
       if (!updateReaderPanels()) renderView();
@@ -4117,10 +4429,15 @@ export function createNovelPage(deps) {
       if (!updateCurrentBookDetailCatalog(owner, book)) renderView();
       restoreDetailScroll(detailScrollY, owner, book);
     }
+    if (options.retryFocus) focusReaderControl(renderDetail ? "detail-catalog-loading" : "catalog-close");
+    const loadingFocus = readerFocusRevision;
     try {
       const data = await api(`/api/novels/${encodeURIComponent(bookId)}/catalog?${params}`, { signal: controller.signal });
       if (!isCurrent()) return;
-      if ((book.catalogRevision && data.catalogRevision !== book.catalogRevision) || (book.sourceRealm && data.sourceRealm !== book.sourceRealm)) throw new Error("目录版本已变化，请重新打开书籍");
+      if ((book.catalogRevision && data.catalogRevision !== book.catalogRevision) || (book.sourceRealm && data.sourceRealm !== book.sourceRealm)) {
+        state.novel.catalogNeedsReopen = true;
+        throw new Error("目录版本或书库来源已变化，请重新打开书籍");
+      }
       state.novel.chapters = Array.isArray(data.chapters) ? data.chapters : [];
       const progressIndex = Number(state.novel.book?.progress?.chapterIndex || 0);
       const progressChapter = progressIndex
@@ -4136,20 +4453,32 @@ export function createNovelPage(deps) {
       state.novel.catalogError = "";
     } catch (error) {
       if (!isCurrent()) return;
-      state.novel.catalogError = error.message || "章节目录读取失败";
+      if (error.status === 409) state.novel.catalogNeedsReopen = true;
+      state.novel.catalogError = state.novel.catalogNeedsReopen ? "目录版本或书库来源已变化，请重新打开书籍"
+        : error.message || "章节目录读取失败";
+      if (state.novel.catalogNeedsReopen) bookTextSearch.catalogChanged(book, state.novel.catalogError);
     } finally {
       if (!isCurrent()) return;
       catalogController = null;
       state.novel.catalogLoading = false;
       if (state.novel.catalogOpen) {
         const ratio = currentReaderRatio();
+        const restoreRetryFocus = options.retryFocus && loadingFocus === readerFocusRevision
+          && document.activeElement?.dataset?.readerFocus === "catalog-close";
         state.novel.pendingScrollRatio = ratio;
         if (!updateReaderPanels()) renderView();
         restoreReaderScroll();
+        if (restoreRetryFocus) focusReaderControl(state.novel.catalogError ? "catalog-retry" : "catalog-search");
       } else if (renderDetail) {
+        const restoreRetryFocus = options.retryFocus && loadingFocus === readerFocusRevision
+          && document.activeElement?.dataset?.readerFocus === "detail-catalog-loading";
         const currentDetailScrollY = window.scrollY;
         if (!updateCurrentBookDetailCatalog(owner, book)) renderView();
         restoreDetailScroll(currentDetailScrollY, owner, book);
+        if (restoreRetryFocus) {
+          const canSearch = !state.novel.catalogError && hasCatalogForCurrentChapter();
+          focusReaderControl(canSearch ? "detail-catalog-search" : "detail-catalog-retry");
+        }
       }
     }
   }
@@ -4168,10 +4497,10 @@ export function createNovelPage(deps) {
     focusReaderControl(state.novel.settingsOpen ? `theme-${state.novel.settings.theme}` : "toolbar-设置");
   }
 
-  function focusReaderControl(key) {
+  function focusReaderControl(key, options = { preventScroll: true }) {
     const control = Array.from(document.querySelectorAll("[data-reader-focus]")).find((item) => item.dataset.readerFocus === key);
-    if (control?.disabled) control.parentElement?.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
-    else control?.focus({ preventScroll: true });
+    if (control?.disabled) control.parentElement?.querySelector("button:not(:disabled)")?.focus(options);
+    else control?.focus(options);
   }
 
   function updateSettings(patch) {
@@ -4215,6 +4544,12 @@ export function createNovelPage(deps) {
     });
   }
 
+  function resumePendingReaderScroll() {
+    if (pendingScrollRestore?.navigation !== navigationId) return;
+    state.novel.pendingScrollRatio = pendingScrollRestore.ratio;
+    restoreReaderScroll();
+  }
+
   function restoreReaderScroll(options = {}) {
     const ratio = Math.max(0, Math.min(1, Number(state.novel.pendingScrollRatio || 0)));
     const saveAfterRestore = Boolean(options.saveProgress || pendingScrollRestore?.saveProgress);
@@ -4227,8 +4562,12 @@ export function createNovelPage(deps) {
       if (pendingScrollRestore !== owner) return;
       readerScrollFrame = null;
       if (owner.navigation !== navigationId || owner.revision !== readerScrollRevision
-          || state.activeView !== "novels" || state.novel.loading || !sameBookSnapshot(owner.book, state.novel.book)
+          || state.activeView !== "novels" || !sameBookSnapshot(owner.book, state.novel.book)
           || owner.chapterId !== state.novel.chapter?.id) { pendingScrollRestore = null; return; }
+      if (state.novel.loading) {
+        if (!navigationController) pendingScrollRestore = null;
+        return;
+      }
       const page = document.querySelector(".novel-reader-page");
       if (!page) { pendingScrollRestore = null; return; }
       if (page !== owner.page) {
@@ -4283,6 +4622,8 @@ export function createNovelPage(deps) {
       if (document.hidden) {
         readerAutoScroll.stop();
         flushProgress();
+      } else {
+        retryProgressAfterReconnect();
       }
     });
     window.addEventListener("pagehide", () => {
@@ -4292,7 +4633,22 @@ export function createNovelPage(deps) {
       // Also flush books left earlier, even when the current view has no reader.
       if (saveProgress({ keepalive: true }) !== true) progressWriter.flushKeepalive();
     });
-    window.addEventListener("pageshow", () => progressWriter.resume());
+    window.addEventListener("pageshow", () => {
+      progressWriter.resume();
+      retryProgressAfterReconnect();
+    });
+    window.addEventListener("online", () => {
+      progressNetworkRevision += 1;
+      retryProgressAfterReconnect();
+    });
+  }
+
+  function retryProgressAfterReconnect() {
+    if (document.hidden || navigator.onLine === false) return;
+    const failure = currentProgressSaveFailure();
+    if (!failure?.retryOnReconnect || failure.pendingRevision
+        || failure.record.networkRevision >= progressNetworkRevision || failure.record.revision !== progressRevision) return;
+    saveProgress();
   }
 
   function scheduleProgressSave(delay = 500) {
@@ -4343,7 +4699,7 @@ export function createNovelPage(deps) {
       ...(book.catalogRevision ? { catalogRevision: book.catalogRevision, chapterId: chapter.id } : {}) };
     const record = { bookId: book.id, sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision,
       chapterId: chapter.id, updatedAt: progress.updatedAt, owner: navigationId, revision, recoveryKey, body,
-      accountOwner: account.owner, accountRevision: account.revision };
+      accountOwner: account.owner, accountRevision: account.revision, networkRevision: progressNetworkRevision };
     const session = progressSessions.get(book.sourceRealm);
     if (session && book.catalogRevision) {
       body.progressSessionId = session.id;
@@ -4456,6 +4812,8 @@ export function createNovelPage(deps) {
       progressSaveFailure.pendingRevision = 0;
       syncProgressSaveFeedback();
     }
+    // The connection may have returned while this request was still in flight.
+    if (progressSaveFailure?.record.revision === record.revision) retryProgressAfterReconnect();
     if (!record.explicit || recoveryWrites.get(record.recoveryKey) !== record.revision) return;
     recoveryWrites.delete(record.recoveryKey);
     if (matchesProgressReader(record)) {

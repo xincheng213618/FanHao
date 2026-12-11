@@ -138,6 +138,19 @@ check("metadata edition labels are evidence, not genre chips or visual verificat
   }
 });
 
+check("the U cover marker follows the same filename markers as correction", () => {
+  const metadata = { trait_tags: ["无码破解"] };
+  const work = { directoryName: "ABC-123-U", videos: [{ name: "ABC-123-4K.mp4" }] };
+  const traits = deriveWorkTraits(work, metadata);
+  assert.equal(matchesWorkTraitFilter(traits, "uncensored"), true);
+  assert.equal(traits.flags.localUncensoredMarker, false);
+  for (const name of ["ABC-123-U-4K.mp4", "ABC-123-UC.mkv", "ABC-123UC.mp4", "ABC-123-LTX-U-4K [LTX 本地].mp4"]) {
+    const videos = [...work.videos, { name }];
+    assert.equal(deriveWorkTraits({ ...work, videos }, metadata).flags.localUncensoredMarker, true);
+    assert.equal(deriveWorkTraits({ ...work, videos, missingLocal: true }, metadata).flags.localUncensoredMarker, false);
+  }
+});
+
 check("cover markers distinguish filename C, matched Chinese sidecars and generic source metadata", () => {
   const videos = [{ name: "ABC-123-LTXC-CD1.mp4" }, { name: "ABC-123-CD2.mp4" }];
   const project = (infos) => deriveWorkTraits({ videos, infos: infos.map((name) => ({ name })) }).flags;

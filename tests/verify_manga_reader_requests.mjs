@@ -178,6 +178,138 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         assert.equal(countRequests(retryPath), before + 2);
       } finally { taskJobs = []; await page.close(); }
     });
+    await run("manga task panel resumes polling after a temporary read failure", async () => {
+      const page = await newPage({ real: true });
+      const read = url => url.pathname === "/api/manga/jobs";
+      const dialog = page.getByRole("dialog", { name: "漫画任务" });
+      const trigger = page.locator(".manga-task-trigger");
+      const running = { id: "fixture-polling", comicId: "C", comicAvailable: true, title: "Comic C", kind: "update",
+        status: "running", startedAt: "2026-01-02T00:00:00Z", progressPercent: 25 };
+      taskJobs = [running];
+      try {
+        await page.clock.install();
+        await trigger.click();
+        await dialog.getByText("运行中 25%", { exact: true }).waitFor();
+        const open = dialog.getByRole("button", { name: "查看作品" });
+        await open.focus();
+        const error = hold(read, "Synthetic task poll unavailable");
+        await page.clock.fastForward(2100);
+        await requested(error);
+        await settle(page, error);
+        await dialog.getByText("Synthetic task poll unavailable", { exact: true }).waitFor();
+        assert.equal(await dialog.getByText("运行中 25%", { exact: true }).count(), 1);
+        assert.equal(await open.evaluate(node => node === document.activeElement), true);
+
+        const libraryReads = countRequests(url => url.pathname === "/api/manga");
+        taskJobs = [{ ...running, status: "complete", progressPercent: 100 }];
+        const completed = hold(read);
+        await page.clock.fastForward(4100);
+        await until(() => completed.used, "a running manga job must be polled again after a temporary read failure");
+        await settle(page, completed);
+        await dialog.getByText("已完成", { exact: true }).waitFor();
+        assert.equal(await dialog.getByText("Synthetic task poll unavailable").count(), 0);
+        await until(() => countRequests(url => url.pathname === "/api/manga") > libraryReads, "automatic recovery refreshes the completed comic in the library");
+        const stopped = countRequests(read);
+        await page.clock.fastForward(12000);
+        await tick(page);
+        assert.equal(countRequests(read), stopped, "known completed jobs do not keep polling");
+
+        await page.keyboard.press("Escape");
+        taskJobs = [running];
+        await trigger.click();
+        await dialog.getByText("运行中 25%", { exact: true }).waitFor();
+        const forbidden = hold(read, "Synthetic library access denied", null, 403);
+        await page.clock.fastForward(2100);
+        await requested(forbidden);
+        await settle(page, forbidden);
+        await dialog.getByText("Synthetic library access denied", { exact: true }).waitFor();
+        const denied = countRequests(read);
+        await page.clock.fastForward(12000);
+        await tick(page);
+        assert.equal(countRequests(read), denied, "denied requests require a manual refresh");
+      } finally { taskJobs = []; await page.close(); }
+    });
+    await run("manga task panel refreshes the library after a completion while closed", async () => {
+      const page = await newPage({ real: true });
+      const trigger = page.locator(".manga-task-trigger");
+      const dialog = page.getByRole("dialog", { name: "漫画任务" });
+      const library = url => url.pathname === "/api/manga";
+      const running = { id: "fixture-closed-running", comicId: "C", comicAvailable: true, title: "Comic C", kind: "update",
+        status: "running", startedAt: "2026-01-02T00:00:00Z", progressPercent: 25 };
+      const historical = { ...running, id: "fixture-historical", comicId: "D", title: "Comic D", status: "complete" };
+      taskJobs = [running, historical];
+      try {
+        const before = countRequests(library);
+        await trigger.click();
+        await dialog.getByText("运行中 25%", { exact: true }).waitFor();
+        await page.keyboard.press("Escape");
+        assert.equal(countRequests(library), before, "old history must not refresh the library on first open");
+
+        libraryComics = [{ ...currentComic("C"), title: "Comic C refreshed" }, currentComic("D")];
+        taskJobs = [{ ...running, status: "complete", progressPercent: 100 }, historical];
+        await trigger.click();
+        await dialog.getByRole("button", { name: "已完成 2", exact: true }).waitFor();
+        await until(() => countRequests(library) > before, "a task observed running must refresh the library on reopening after it finishes");
+        await page.keyboard.press("Escape");
+        await page.locator("#workGrid").getByText("Comic C refreshed", { exact: true }).waitFor();
+        await trigger.click();
+        await dialog.getByRole("button", { name: "已完成 2", exact: true }).waitFor();
+        await tick(page);
+        assert.equal(countRequests(library), before + 1, "a seen completion refreshes the library only once");
+      } finally { taskJobs = []; libraryComics = null; await page.close(); }
+    });
+    await run("manga task panel remembers a retry accepted after closing", async () => {
+      const page = await newPage({ real: true });
+      const trigger = page.locator(".manga-task-trigger");
+      const dialog = page.getByRole("dialog", { name: "漫画任务" });
+      const library = url => url.pathname === "/api/manga";
+      const failed = { id: "fixture-closed-retry", comicId: "C", comicAvailable: true, title: "Comic C", kind: "update", status: "failed",
+        startedAt: "2026-01-02T00:00:00Z" };
+      const running = { ...failed, id: "fixture-retry-accepted-closed", status: "running", startedAt: "2026-01-03T00:00:00Z" };
+      const receipt = hold((url, req) => url.pathname === `/api/manga/jobs/${failed.id}/retry` && req.method === "POST", "", { job: running });
+      taskJobs = [failed];
+      try {
+        await trigger.click();
+        await dialog.getByRole("button", { name: "重试", exact: true }).click();
+        await requested(receipt);
+        await page.keyboard.press("Escape");
+        assert.equal(await dialog.count(), 0);
+        await settle(page, receipt);
+
+        const before = countRequests(library);
+        taskJobs = [{ ...running, status: "failed", failedChapters: 0, completedChapters: 1 }, failed];
+        await trigger.click();
+        await dialog.getByRole("button", { name: "失败 2", exact: true }).waitFor();
+        await until(() => countRequests(library) > before, "indexed chapters refresh the library even if the retry receipt arrived after close");
+      } finally { receipt.release(); taskJobs = []; await page.close(); }
+    });
+    await run("manga task panel keeps a newer detail task when an old retry receipt arrives", async () => {
+      const page = await newPage({ real: true });
+      const failed = { id: "fixture-original-retry", comicId: "C", comicAvailable: true, title: "Comic C", kind: "update",
+        status: "failed", startedAt: "2026-01-01T00:00:00Z" };
+      const older = { ...failed, id: "manga-update-1767312000000-10", status: "complete", startedAt: "2026-01-02T00:00:00Z",
+        message: "旧任务已完成" };
+      const latest = { ...older, id: "manga-update-1767312000000-11", message: "新任务已完成" };
+      const retry = (url, req) => url.pathname === `/api/manga/jobs/${failed.id}/retry` && req.method === "POST";
+      const detail = url => url.pathname === "/api/manga/C";
+      const receipt = hold(retry, "", { started: false, job: older });
+      const updated = hold(detail, "", { comic: currentComic("C"), update: latest });
+      taskJobs = [failed];
+      try {
+        const dialog = page.getByRole("dialog", { name: "漫画任务" });
+        await page.locator(".manga-task-trigger").click();
+        await dialog.getByRole("button", { name: "重试", exact: true }).click();
+        await requested(receipt);
+        await page.keyboard.press("Escape");
+        await page.locator(".manga-card").filter({ hasText: "Comic C" }).locator(".manga-card-open").click();
+        await requested(updated); await settle(page, updated);
+        await page.getByText(latest.message, { exact: true }).waitFor();
+        const before = countRequests(detail);
+        await settle(page, receipt);
+        assert.equal(await page.getByText(latest.message, { exact: true }).count(), 1);
+        assert.equal(countRequests(detail), before, "an old completion receipt must not replace or reload a newer detail task");
+      } finally { receipt.release(); updated.release(); taskJobs = []; await page.close(); }
+    });
     await run("manga task panel releases old reads and opens a confirmed comic", async () => {
       const page = await newPage({ real: true });
       const match = url => url.pathname === "/api/manga/jobs";
@@ -448,6 +580,63 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
           'shelf cover hints must not change the reader image loading policy');
       } finally { await page.close(); }
     });
+    await run('library read recovery: retry restores the shelf without discarding its draft or filters', async () => {
+      const list = url => url.pathname === '/api/manga';
+      const initial = hold(list, 'Synthetic initial library failure');
+      const failedRetry = hold(list, 'Synthetic second library failure');
+      const recovered = hold(list);
+      const page = await newPage({ real: true, route: '/manga?q=Comic&sort=title&reading=unread', waitReady: false });
+      try {
+        await requested(initial);
+        await settle(page, initial);
+        await ready(page);
+        const input = page.locator('.manga-library-controls input');
+        await input.fill('unsubmitted manga draft');
+        await input.evaluate(node => { window.__libraryDraftInput = node; node.setSelectionRange(2, 10); });
+        const retry = page.getByRole('button', { name: '重读书库', exact: true });
+        assert.equal(await retry.count(), 1, 'a failed first shelf read must offer a retry in place');
+        assert.match(await page.locator('.manga-status[role="alert"]').textContent(), /Synthetic initial library failure/);
+        assert.equal(await page.locator('.manga-empty').count(), 0, 'a failed shelf read must not claim the shelf is empty');
+
+        const start = countRequests(list);
+        await retry.evaluate(button => { button.focus(); button.click(); button.click(); });
+        await requested(failedRetry);
+        assert.equal(countRequests(list), start + 1, 'repeated activation of a retired retry button must not start a second request');
+        assert.match(await page.locator('.manga-status[role="status"]').textContent(), /正在读取漫画书库/);
+        assert.deepEqual(await input.evaluate(node => [node === document.activeElement, node.selectionStart, node.selectionEnd]), [true, 2, 10]);
+        await settle(page, failedRetry);
+        assert.match(await page.locator('.manga-status[role="alert"]').textContent(), /Synthetic second library failure/);
+        await retry.click();
+        await requested(recovered);
+        await settle(page, recovered);
+        await page.locator('.manga-card').filter({ hasText: 'Comic C' }).waitFor();
+        assert.equal(await input.evaluate(node => node === window.__libraryDraftInput && node.value === 'unsubmitted manga draft'), true);
+        assert.equal(await page.locator('.manga-library-controls select').inputValue(), 'title');
+        assert.equal(await page.locator('[data-reading-filter="unread"]').getAttribute('aria-pressed'), 'true');
+        assert.equal(new URL(page.url()).searchParams.get('q'), 'Comic');
+        assert.equal(await retry.count(), 0);
+        assert.equal(countRequests(list), start + 2);
+      } finally { initial.release(); failedRetry.release(); recovered.release(); await page.close(); }
+    });
+    await run('library read recovery: a late retry cannot replace a newer comic route', async () => {
+      const list = url => url.pathname === '/api/manga';
+      const failed = hold(list, 'Synthetic unavailable library');
+      const delayed = hold(list, 'Synthetic late shelf failure');
+      const page = await newPage({ real: true, waitReady: false });
+      try {
+        await requested(failed);
+        await settle(page, failed);
+        await ready(page);
+        await page.getByRole('button', { name: '重读书库', exact: true }).click();
+        await requested(delayed);
+        await navigateRoute(page, '/manga/D');
+        await detailTitle(page, 'Comic D');
+        await settle(page, delayed);
+        assert.equal(new URL(page.url()).pathname, '/manga/D');
+        assert.equal(await page.locator('.manga-detail h1').textContent(), 'Comic D');
+        assert.equal(await page.getByText('Synthetic late shelf failure').count(), 0);
+      } finally { failed.release(); delayed.release(); await page.close(); }
+    });
     await run('library cards: unchanged running add polling preserves the focused thousand-card shelf', async () => {
       libraryComics = Array.from({ length: 1000 }, (_, index) => ({ ...comic(`Shelf${String(index + 1).padStart(4, '0')}`), title: `Synthetic shelf ${String(index + 1).padStart(4, '0')}` }));
       addJobResponse = { id: 'synthetic-library-card-poll', status: 'running', message: 'Synthetic add polling started', progressPercent: 10 };
@@ -469,7 +658,8 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
           const coverFrames = new Set(cards.map(card => card.querySelector('.manga-card-cover')));
           const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
           const select = Element.prototype.querySelector;
-          __shelfPoll.fieldReads = __shelfPoll.coverLookups = 0;
+          const compare = String.prototype.localeCompare;
+          __shelfPoll.fieldReads = __shelfPoll.coverLookups = __shelfPoll.sortComparisons = 0;
           Object.defineProperty(Node.prototype, 'textContent', { ...text, get() {
             if (fields.has(this)) __shelfPoll.fieldReads++;
             return text.get.call(this);
@@ -478,7 +668,15 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
             if (coverFrames.has(this)) __shelfPoll.coverLookups++;
             return select.call(this, selector);
           };
-          __shelfPoll.restore = () => { Object.defineProperty(Node.prototype, 'textContent', text); Element.prototype.querySelector = select; };
+          String.prototype.localeCompare = function (...args) {
+            if (args[0] === '2026-01-01T00:00:00Z') __shelfPoll.sortComparisons++;
+            return compare.apply(this, args);
+          };
+          __shelfPoll.restore = () => {
+            Object.defineProperty(Node.prototype, 'textContent', text);
+            Element.prototype.querySelector = select;
+            String.prototype.localeCompare = compare;
+          };
           for (let node = focused; node; node = node.parentElement) __shelfPoll.ancestors.push(node);
           focused.addEventListener('blur', () => __shelfPoll.blur++);
           window.__shelfObserver = new MutationObserver(records => { for (const record of records) for (const [nodes, set] of [[record.addedNodes, __shelfPoll.addedCards], [record.removedNodes, __shelfPoll.removedCards]]) {
@@ -498,7 +696,8 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
             retainedCovers: __shelfPoll.covers.filter(image => image?.isConnected).length, ancestorsConnected: __shelfPoll.ancestors.every(node => node.isConnected),
             focused: document.activeElement === __shelfPoll.focused, active: document.activeElement?.tagName, blur: __shelfPoll.blur,
             createdElements: __fitCreated.total, addedCards: __shelfPoll.addedCards.size, removedCards: __shelfPoll.removedCards.size,
-            scrollBefore: __shelfPoll.scroll, scrollAfter: scrollY, fieldReads: __shelfPoll.fieldReads, coverLookups: __shelfPoll.coverLookups };
+            scrollBefore: __shelfPoll.scroll, scrollAfter: scrollY, fieldReads: __shelfPoll.fieldReads, coverLookups: __shelfPoll.coverLookups,
+            sortComparisons: __shelfPoll.sortComparisons };
         });
         console.log('MANGA_LIBRARY_CARD_POLL', JSON.stringify({ elapsedToPoll, additionalLibraryReads: countRequests(url => url.pathname === '/api/manga') - libraryReads, ...actual }));
         assert.equal(actual.retained, 1000, 'an unchanged library poll must retain every existing comic card');
@@ -507,7 +706,65 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         assert.equal(actual.retainedCovers, 1000); assert.equal(actual.scrollAfter, actual.scrollBefore);
         assert(actual.createdElements < 60, 'an unchanged thousand-card poll must do bounded construction outside the retained cards');
         assert.deepEqual([actual.fieldReads, actual.coverLookups], [0, 0], 'an unchanged shelf snapshot must not rescan mounted comic metadata or covers');
+        assert.equal(actual.sortComparisons, 0, 'an unchanged shelf snapshot must not rerun the source sort');
       } finally { poll.release(); await page.close(); libraryComics = null; addJobResponse = null; }
+    });
+    await run('library cards: sorting a thousand-card shelf reuses displayed metadata', async () => {
+      const ids = Array.from({ length: 1000 }, (_, index) => `Shelf${String(index + 1).padStart(4, '0')}`);
+      libraryComics = ids.map((id, index) => ({ ...comic(id), title: `Synthetic shelf ${id}`, chapterCount: ids.length - index })).reverse();
+      const page = await newPage({ real: true, route: '/manga' });
+      try {
+        await page.waitForFunction(() => document.querySelectorAll('.manga-card').length === 1000);
+        const sort = page.locator('.manga-library-controls select');
+        await sort.focus();
+        const actual = await sort.evaluate(select => {
+          const cards = [...document.querySelectorAll('.manga-card')];
+          const byId = new Map(cards.map(card => [card.dataset.comicId, card]));
+          const covers = new Set(cards.map(card => card.querySelector('.manga-card-cover')));
+          const fields = new Set(cards.flatMap(card => [...card.querySelectorAll('.manga-card-body > *, .manga-card-site, .manga-card-chapters')]));
+          const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+          const query = Element.prototype.querySelector;
+          let fieldReads = 0, coverLookups = 0;
+          const changeSort = (sort) => {
+            select.value = sort;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          const samples = [];
+          try {
+            Object.defineProperty(Node.prototype, 'textContent', { ...text, get() {
+              if (fields.has(this)) fieldReads++;
+              return text.get.call(this);
+            } });
+            Element.prototype.querySelector = function (selector) {
+              if (covers.has(this)) coverLookups++;
+              return query.call(this, selector);
+            };
+            changeSort('title');
+            for (let index = 0; index < 9; index++) {
+              const started = performance.now();
+              changeSort(index % 2 === 0 ? 'chapters' : 'title');
+              samples.push(performance.now() - started);
+            }
+          } finally {
+            Object.defineProperty(Node.prototype, 'textContent', text);
+            Element.prototype.querySelector = query;
+          }
+          const result = [...document.querySelectorAll('.manga-card')];
+          return { initialFirstId: cards[0].dataset.comicId, fieldReads, coverLookups,
+            medianMs: samples.sort((a, b) => a - b)[4], focused: document.activeElement === select,
+            retained: result.every(card => byId.get(card.dataset.comicId) === card), ids: result.map(card => card.dataset.comicId),
+            titles: result.map(card => card.querySelector('.manga-card-body strong').textContent),
+            labels: result.map(card => card.querySelector('button').getAttribute('aria-label')) };
+        });
+        const { ids: ordered, titles, labels, ...metrics } = actual;
+        console.log('MANGA_LIBRARY_REORDER', JSON.stringify(metrics));
+        assert.equal(actual.initialFirstId, ids.at(-1), 'the original shelf must start in a different order');
+        assert.deepEqual(ordered, ids, 'title and chapter count must produce the expected order');
+        assert.deepEqual(titles, ids.map(id => `Synthetic shelf ${id}`));
+        assert.deepEqual(labels, titles.map(title => `查看《${title}》详情`));
+        assert(actual.focused && actual.retained, 'sorting retains the focused control and every existing card');
+        assert.deepEqual([actual.fieldReads, actual.coverLookups], [0, 0], 'sorting the same catalog snapshot must not reread existing card fields or cover slots');
+      } finally { await page.close(); libraryComics = null; }
     });
     await run('library cards: fresh metadata patches visible fields and preserves same-url cover fallbacks', async () => {
       libraryComics = ['C', 'D', 'E'].map(comic);
@@ -1008,13 +1265,16 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         } finally { update.release(); detail?.release(); library?.release(); comicSnapshots.delete('C'); await page.close(); }
       }
     });
-    await run('partial manga update refreshes newly saved chapters and retains the failure message', async () => {
+    for (const partial of [
+      { name: 'incomplete chapter', failedChapters: 1, completedChapters: 0, message: '采集未完成，1 章未完整保存' },
+      { name: 'collector exit', failedChapters: 0, completedChapters: 2, message: '采集器退出代码 1' }
+    ]) await run(`partial manga update refreshes newly saved chapters and retains the failure message after ${partial.name}`, async () => {
       const page = await newPage({ real: true, route: '/manga/C' });
       const matchUpdate = (url, method) => (requestUrl, req) => requestUrl.pathname === url && req.method === method;
       const post = hold(matchUpdate('/api/manga/C/update', 'POST'), '', { job: { status: 'running', progressPercent: 5 } });
       const terminal = hold(matchUpdate('/api/manga/C/update', 'GET'), '', { job: {
-        id: 'fixture-partial', comicId: 'C', comicAvailable: true, status: 'failed', failedChapters: 1,
-        progressPercent: 66, message: '采集未完成，1 章未完整保存'
+        id: 'fixture-partial', comicId: 'C', comicAvailable: true, status: 'failed', failedChapters: partial.failedChapters,
+        completedChapters: partial.completedChapters, progressPercent: 66, message: partial.message
       } });
       try {
         await detailTitle(page, 'Comic C');
@@ -1023,11 +1283,60 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         const original = currentComic('C');
         comicSnapshots.set('C', { ...original, chapters: original.chapters.map(chapter => chapter.index === 2
           ? { ...chapter, title: 'Chapter saved before failure' } : chapter) });
+        const beforeDetail = countRequests(url => url.pathname === '/api/manga/C');
         await settle(page, terminal);
+        await page.getByText(partial.message, { exact: true }).waitFor();
+        await until(() => countRequests(url => url.pathname === '/api/manga/C') > beforeDetail, 'a failed task with indexed chapters refreshes the open directory');
         await page.getByText('Chapter saved before failure', { exact: true }).waitFor();
-        await page.getByText('采集未完成，1 章未完整保存', { exact: true }).waitFor();
+        await page.getByText(partial.message, { exact: true }).waitFor();
         assert(await page.locator('[data-action="update"]').isEnabled());
       } finally { post.release(); terminal.release(); comicSnapshots.delete('C'); await page.close(); }
+    });
+    for (const source of ['receipt', 'poll']) await run(`completed manga update retries only its failed refresh from ${source}`, async () => {
+      const page = await newPage({ real: true, route: '/manga/C' });
+      await detailTitle(page, 'Comic C');
+      const isUpdate = url => url.pathname === '/api/manga/C/update';
+      const finished = { id: 'fixture-update-saved', comicId: 'C', status: 'complete', message: '章节已存入本地' };
+      const post = hold((url, req) => isUpdate(url) && req.method === 'POST', '', {
+        job: source === 'poll' ? { ...finished, status: 'running' } : finished
+      });
+      const terminal = source === 'poll' ? hold((url, req) => isUpdate(url) && req.method === 'GET', '', { job: finished }) : null;
+      const failedRead = hold(url => url.pathname === (source === 'poll' ? '/api/manga' : '/api/manga/C'), 'Synthetic catalog unavailable');
+      const detail = url => url.pathname === '/api/manga/C';
+      const library = url => url.pathname === '/api/manga';
+      const otherRead = hold(source === 'poll' ? detail : library);
+      try {
+        const update = page.locator('[data-action="update"]');
+        const input = page.getByRole('searchbox', { name: '查找漫画章节' });
+        await input.fill('Chapter');
+        await update.click(); await requested(post); await settle(page, post);
+        if (terminal) { await requested(terminal); await settle(page, terminal); }
+        await requested(otherRead); await requested(failedRead);
+        const whilePending = countRequests(isUpdate);
+        assert.equal(await update.getAttribute('aria-busy'), 'true');
+        await update.evaluate(button => button.click());
+        assert.equal(countRequests(isUpdate), whilePending, 'an in-flight refresh must not allow a second update submission');
+        await settle(page, otherRead); await settle(page, failedRead);
+        assert.equal(await page.locator('.manga-job-progress.is-complete').count(), 1,
+          'a read failure must not reclassify a confirmed update as failed');
+        assert.equal(await page.getByText('章节已存入本地', { exact: true }).isVisible(), true);
+        assert.equal(await page.getByText('任务结果已确认，目录暂时无法刷新。', { exact: true }).isVisible(), true);
+        assert.equal(await update.textContent(), '重试刷新目录');
+
+        const before = [countRequests(isUpdate), countRequests(detail), countRequests(library)];
+        const comic = currentComic('C');
+        comicSnapshots.set('C', { ...comic, chapters: comic.chapters.map(item => item.index === 2 ? { ...item, title: 'Chapter 2 refreshed' } : item) });
+        await update.click();
+        await page.getByText('Chapter 2 refreshed', { exact: true }).waitFor();
+        assert.equal(await update.textContent(), '再次更新');
+        assert.equal(await input.inputValue(), 'Chapter');
+        assert.equal(await update.evaluate(button => button === document.activeElement), true);
+        assert.deepEqual([countRequests(isUpdate), countRequests(detail), countRequests(library)], [before[0], before[1] + 1, before[2] + 1],
+          'refresh recovery reads the local state again without another update submission');
+      } finally {
+        for (const gate of [post, terminal, failedRead, otherRead]) gate?.release();
+        comicSnapshots.delete('C'); await page.close();
+      }
     });
     await run('directory search: update progress leaves the mounted directory untouched', async () => {
       const original = catalogComic('C', Array.from({ length: 2000 }, (_, index) => index + 1));
@@ -1171,6 +1480,34 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         await readerTitle(page, 'Comic C', 'Chapter 778'); assert.equal(await progress(page, 'C'), 778);
       } finally { comicSnapshots.delete('C'); await page.close(); }
     });
+    for (const method of ['browser Back', 'in-page return']) await run(`directory return: ${method} restores the active chapter search`, async () => {
+      comicSnapshots.set('C', catalogComic('C'));
+      const page = await newPage({ real: true, route: '/manga/C' });
+      try {
+        await detailTitle(page, 'Comic C');
+        await page.setViewportSize({ width: 320, height: 740 });
+        const input = page.locator('.manga-directory-search-input');
+        await input.fill(' 777 ');
+        await input.press('Enter');
+        const row = page.locator('.manga-chapter-row[data-chapter-index="777"] button');
+        assert.equal(await row.evaluate(node => document.activeElement === node), true);
+        await row.press('Enter');
+        await readerTitle(page, 'Comic C', 'Chapter 777');
+        await page.waitForURL(url => url.pathname === '/manga/C/read/777');
+        if (method === 'browser Back') await page.goBack();
+        else {
+          await page.reload(); await readerTitle(page, 'Comic C', 'Chapter 777');
+          await page.locator('.manga-reader-bar [data-action="detail"]').press('Enter');
+        }
+        await detailTitle(page, 'Comic C'); await tick(page);
+        assert.equal(await input.inputValue(), ' 777 ');
+        assert.deepEqual(await visibleDirectoryIndices(page), [777]);
+        const restored = await catalogReturnSnapshot(page, 777);
+        assert.equal(restored.currentIndex, '777');
+        assert(restored.visible && restored.hit && restored.focused, `${method} restores the keyboard target and reveals its match`);
+        assert.equal(new URL(page.url()).pathname, '/manga/C');
+      } finally { comicSnapshots.delete('C'); await page.close(); }
+    });
     await run('directory return: pointer footer return and a later refresh yield to user scrolling', async () => {
       comicSnapshots.set('C', catalogComic('C'));
       const page = await newPage({ real: true, route: '/manga/C' });
@@ -1217,6 +1554,163 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         assert.deepEqual(await page.evaluate(() => ({ html: document.querySelector('#workGrid').innerHTML, route: location.href, scroll: scrollY, progress: localStorage.getItem('fanhao.manga.progress:guest') })), before,
           'retired directory controls must not replace a newer comic or chapter reading surface');
       } finally { comicSnapshots.delete('C'); await page.close(); }
+    });
+    await run('manga job status recovery keeps an accepted collection running during a temporary status error', async () => {
+      const page = await newPage({ real: true });
+      const jobId = 'fixture-add-status-error';
+      const poll = url => url.pathname === `/api/manga/jobs/${jobId}`;
+      const post = hold((url, req) => req.method === 'POST' && url.pathname === '/api/manga/add', '', { job: {
+        id: jobId, status: 'running', progressPercent: 20, message: 'Collection accepted'
+      } });
+      const outage = hold(poll, 'Temporary collection status error');
+      const completed = hold(poll, '', { job: { id: jobId, status: 'complete', comicId: 'D', message: 'Collection recovered' } });
+      const beforeAdds = addBodies.length;
+      try {
+        await page.clock.install();
+        await page.locator('.manga-add-toggle').click();
+        const form = page.locator('.manga-add-panel');
+        const input = form.locator('input');
+        await input.fill('https://example.invalid/comic/status-outage');
+        await input.press('Enter');
+        await requested(post); await settle(page, post);
+        await page.clock.fastForward(1300);
+        await requested(outage); await settle(page, outage);
+        assert.equal(await input.isDisabled(), true, 'a temporary status error must not re-enable submitting an already accepted collection');
+        assert.equal(await form.getByRole('progressbar').getAttribute('aria-valuenow'), '20');
+        await form.getByText('状态暂时无法读取，正在重试。', { exact: true }).waitFor();
+        await page.clock.fastForward(4100);
+        await requested(completed); await settle(page, completed);
+        await form.getByText('Collection recovered', { exact: true }).waitFor();
+        assert.equal(await form.getByText('状态暂时无法读取，正在重试。', { exact: true }).count(), 0);
+        assert.equal(addBodies.length, beforeAdds + 1);
+      } finally { for (const gate of [post, outage, completed]) gate.release(); await page.close(); }
+    });
+    await run('manga job status recovery keeps an incremental update running during rate limiting', async () => {
+      const page = await newPage({ real: true, route: '/manga/C' });
+      const url = '/api/manga/C/update';
+      const poll = (requestUrl, req) => req.method === 'GET' && requestUrl.pathname === url;
+      const post = hold((requestUrl, req) => req.method === 'POST' && requestUrl.pathname === url, '', { job: {
+        id: 'fixture-update-status-error', status: 'running', progressPercent: 35
+      } });
+      const outage = hold(poll, 'Temporary update rate limiting', null, 429);
+      const completed = hold(poll, '', { job: { id: 'fixture-update-status-error', status: 'complete', comicId: 'C' } });
+      let updates = 0;
+      page.on('request', request => { if (request.method() === 'POST' && new URL(request.url()).pathname === url) updates++; });
+      try {
+        await page.clock.install();
+        await detailTitle(page, 'Comic C');
+        const button = page.locator('[data-action="update"]');
+        await button.click();
+        await requested(post); await settle(page, post);
+        await page.clock.fastForward(1300);
+        await requested(outage); await settle(page, outage);
+        assert.equal(await button.isDisabled(), true, 'rate limiting a status read must not re-enable starting an accepted update');
+        assert.equal(await page.getByRole('progressbar').getAttribute('aria-valuenow'), '35');
+        await page.getByText('状态暂时无法读取，正在重试。', { exact: true }).waitFor();
+        comicSnapshots.set('C', { ...currentComic('C'), title: 'Comic C after status recovery' });
+        await page.clock.fastForward(4100);
+        await requested(completed); await settle(page, completed);
+        await detailTitle(page, 'Comic C after status recovery');
+        assert.equal(updates, 1);
+      } finally { for (const gate of [post, outage, completed]) gate.release(); comicSnapshots.delete('C'); await page.close(); }
+    });
+    await run('manga add catalog recovery keeps polling an accepted collection after a shelf read fails', async () => {
+      const page = await newPage({ real: true });
+      const jobId = 'fixture-active-add';
+      const shelf = url => url.pathname === '/api/manga';
+      const poll = url => url.pathname === `/api/manga/jobs/${jobId}`;
+      const post = hold((url, req) => req.method === 'POST' && url.pathname === '/api/manga/add', '', { job: { id: jobId, status: 'running' } });
+      const running = hold(poll, '', { job: { id: jobId, status: 'running', comicId: 'D', totalChapters: 3 } });
+      const failure = hold(shelf, 'Temporary shelf read failure');
+      const completed = hold(poll, '', { job: { id: jobId, status: 'complete', comicId: 'D', totalChapters: 3, message: 'Collection finished' } });
+      const beforeAdds = addBodies.length;
+      try {
+        await page.locator('.manga-add-toggle').click();
+        const form = page.locator('.manga-add-panel');
+        const input = form.locator('input');
+        await input.fill('https://example.invalid/comic/active-add');
+        await input.press('Enter');
+        await requested(post); await settle(page, post);
+        await requested(running); await settle(page, running);
+        await requested(failure); await settle(page, failure);
+        assert.equal(await input.isDisabled(), true, 'a temporary shelf read failure must not turn an accepted running collection into a failed add');
+        await requested(completed); await settle(page, completed);
+        await form.getByText('Collection finished', { exact: true }).waitFor();
+        assert.equal(await form.locator('[role="alert"]').count(), 0);
+        assert.equal(addBodies.length, beforeAdds + 1);
+      } finally { for (const gate of [post, running, failure, completed]) gate.release(); await page.close(); }
+    });
+    await run('manga add catalog recovery lets a completion pass a held shelf preview', async () => {
+      libraryComics = [currentComic('C')];
+      const page = await newPage({ real: true });
+      const jobId = 'fixture-held-add-preview';
+      const shelf = url => url.pathname === '/api/manga';
+      const poll = url => url.pathname === `/api/manga/jobs/${jobId}`;
+      const post = hold((url, req) => req.method === 'POST' && url.pathname === '/api/manga/add', '', { job: { id: jobId, status: 'running' } });
+      const running = hold(poll, '', { job: { id: jobId, status: 'running', comicId: 'D', totalChapters: 3 } });
+      const preview = hold(shelf, '', { comics: [currentComic('C')] });
+      const completed = hold(poll, '', { job: { id: jobId, status: 'complete', comicId: 'D', totalChapters: 3, message: 'Collection finished' } });
+      const finalShelf = hold(shelf, '', { comics: [currentComic('C'), currentComic('D')] });
+      try {
+        await page.locator('.manga-add-toggle').click();
+        const input = page.locator('.manga-add-panel input');
+        await input.fill('https://example.invalid/comic/held-preview');
+        await input.press('Enter');
+        await requested(post); await settle(page, post);
+        await requested(running); await settle(page, running);
+        await requested(preview);
+        await until(() => completed.used, 'a held shelf preview must not block the next collection status poll');
+        await settle(page, completed);
+        await requested(finalShelf); await settle(page, finalShelf);
+        const added = page.locator('.manga-card-grid').getByText('Comic D', { exact: true });
+        await added.waitFor();
+        await settle(page, preview);
+        assert.equal(await added.count(), 1, 'the late preview must not replace the completed collection shelf');
+      } finally {
+        for (const gate of [post, running, preview, completed, finalShelf]) gate.release();
+        libraryComics = null;
+        await page.close();
+      }
+    });
+    await run('manga add catalog recovery preserves a completed receipt and retries the shelf only', async () => {
+      libraryComics = [currentComic('C')];
+      const page = await newPage({ real: true });
+      const shelf = url => url.pathname === '/api/manga';
+      const post = hold((url, req) => req.method === 'POST' && url.pathname === '/api/manga/add', '', { job: {
+        id: 'fixture-finished-add', status: 'complete', comicId: 'D', message: 'Collection finished'
+      } });
+      const failure = hold(shelf, 'Temporary shelf read failure');
+      const oldRecovery = hold(shelf, '', { comics: [currentComic('C'), currentComic('D')] });
+      const rereadFailure = hold(shelf, 'Temporary route shelf read failure');
+      const recovery = hold(shelf, '', { comics: [currentComic('C'), currentComic('D')] });
+      const beforeAdds = addBodies.length;
+      try {
+        await page.locator('.manga-add-toggle').click();
+        const form = page.locator('.manga-add-panel');
+        const input = form.locator('input');
+        await input.fill('https://example.invalid/comic/finished-add');
+        await input.press('Enter');
+        await requested(post); await settle(page, post);
+        await requested(failure); await settle(page, failure);
+        assert.equal(await form.getByText('Collection finished', { exact: true }).count(), 1,
+          'a failure to refresh the shelf must not replace the completed collection receipt');
+        assert.equal(await form.getByRole('alert').textContent(), '书库暂时无法刷新。');
+        await form.getByRole('button', { name: '重读书库' }).click();
+        await requested(oldRecovery);
+        await navigateRoute(page, '/manga?sort=title');
+        await requested(rereadFailure); await settle(page, rereadFailure);
+        await settle(page, oldRecovery);
+        assert.equal(await form.getByRole('button', { name: '重读书库' }).count(), 1,
+          'a superseded successful response must not clear recovery if the newer route read failed');
+        assert.equal(await form.getByRole('button', { name: '查看目录' }).count(), 0);
+        await input.fill('https://example.invalid/comic/next-draft');
+        await form.getByRole('button', { name: '重读书库' }).click();
+        await requested(recovery); await settle(page, recovery);
+        await form.getByRole('button', { name: '查看目录' }).waitFor();
+        assert.equal(await input.inputValue(), 'https://example.invalid/comic/next-draft');
+        assert.equal(await form.locator('[role="alert"]').count(), 0);
+        assert.equal(addBodies.length, beforeAdds + 1, 'recovering the shelf must not submit a second collection');
+      } finally { for (const gate of [post, failure, oldRecovery, rereadFailure, recovery]) gate.release(); libraryComics = null; await page.close(); }
     });
     await run('library add draft: a background comic update preserves the unsubmitted source link', async () => {
       const page = await newPage({ real: true });
@@ -1527,6 +2021,109 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         console.log(JSON.stringify({ mode: 'manga-chapter-position', before, after }));
         assert(Math.abs(after.top - before.top) < 3, 'continue reading must restore the saved page position inside a long chapter instead of restarting at page one');
       } finally { readerImageCount = 3; readerImageDimensions = null; await page.close(); }
+    });
+    await run('reader position: long chapter scrolling bounds live figure measurements', async () => {
+      readerImageCount = 1000;
+      readerImageDimensions = readerImageIntrinsic = Array.from({ length: readerImageCount }, (_, index) => ({
+        width: 800, height: [400, 600, 1000][index % 3]
+      }));
+      const page = await newPage({ real: true, route: '/manga/C/read/1' });
+      try {
+        await readerTitle(page, 'Comic C', 'Chapter 1'); await fitImagesReady(page);
+        await page.waitForLoadState('networkidle'); await tick(page);
+        const observations = await page.evaluate(() => {
+          const reader = document.querySelector('.manga-reader');
+          const bar = reader.querySelector('.manga-reader-bar');
+          const indicator = reader.querySelector('.manga-page-indicator');
+          const figures = [...reader.querySelectorAll('.manga-reader-image')];
+          const figureSet = new Set(figures);
+          const nativeRect = Element.prototype.getBoundingClientRect;
+          const nativeRaf = window.requestAnimationFrame;
+          const rect = element => nativeRect.call(element);
+          const indicatorEdge = () => getComputedStyle(bar).position === 'sticky' ? Math.max(0, rect(bar).bottom) + 1 : 1;
+          const expectedPage = edge => {
+            const index = figures.findIndex(figure => rect(figure).bottom > edge);
+            return index < 0 ? figures.length - 1 : index;
+          };
+          const inside = (index, ratio) => {
+            const box = rect(figures[index]);
+            window.scrollTo(0, scrollY + box.top + box.height * ratio);
+          };
+          const boundary = (edge, delta) => window.scrollTo(0, scrollY + rect(figures[499]).bottom - edge + delta);
+          const spacer = document.createElement('div');
+          spacer.style.height = '1200px';
+          reader.append(spacer); // Allow document scroll past the final figure, as with a tall footer.
+
+          let reads = 0;
+          const frames = [], results = [];
+          Element.prototype.getBoundingClientRect = function () {
+            if (figureSet.has(this)) reads++;
+            return nativeRect.call(this);
+          };
+          window.requestAnimationFrame = callback => frames.push(callback);
+          function measure(name, move, local = false) {
+            move();
+            reads = 0;
+            // Drain one real indicator callback without counting unrelated native load/scroll frames.
+            window.dispatchEvent(new Event('scroll'));
+            for (const callback of frames.splice(0)) callback(performance.now());
+            const indicatorReads = reads;
+            const indicatorPage = Number(indicator.dataset.page) - 1;
+            const expectedIndicator = expectedPage(indicatorEdge());
+            reads = 0;
+            window.dispatchEvent(new Event('pagehide'));
+            const saveReads = reads;
+            const saved = JSON.parse(localStorage.getItem('fanhao.manga.positions:guest')).C;
+            const page = expectedPage(0), { top, height } = rect(figures[page]);
+            const expectedSaved = { chapter: 1, page, ratio: Math.round(Math.min(1, Math.max(0, -top / height)) * 1e6) / 1e6,
+              atStart: scrollY < 1 || page === 0 && top > 0 };
+            results.push({ name, local, indicatorReads, saveReads, indicatorPage, expectedIndicator, saved, expectedSaved,
+              stickyDelta: rect(figures[499]).bottom - indicatorEdge(), documentDelta: rect(figures[499]).bottom,
+              afterLast: rect(figures.at(-1)).bottom <= 0 });
+          }
+          try {
+            measure('start', () => window.scrollTo(0, 0));
+            measure('middle jump', () => inside(499, .25));
+            for (const ratio of [.27, .33, .39, .36, .32, .28, .31, .26]) {
+              measure(`middle ${ratio}`, () => inside(499, ratio), true);
+            }
+            measure('before sticky bottom', () => boundary(indicatorEdge(), -2));
+            measure('at sticky bottom', () => boundary(indicatorEdge(), 0));
+            measure('after sticky bottom', () => boundary(indicatorEdge(), 2));
+            measure('before document bottom', () => boundary(0, -2));
+            measure('at document bottom', () => boundary(0, 0));
+            measure('back across both bottoms', () => boundary(indicatorEdge(), -4));
+            measure('distant jump', () => inside(979, .3));
+            measure('distant local forward', () => inside(979, .35), true);
+            measure('distant local backward', () => inside(979, .27), true);
+            measure('back to start', () => window.scrollTo(0, 0));
+            measure('past last page', () => window.scrollTo(0, document.documentElement.scrollHeight));
+          } finally {
+            Element.prototype.getBoundingClientRect = nativeRect;
+            window.requestAnimationFrame = nativeRaf;
+            spacer.remove();
+          }
+          return results;
+        });
+        for (const sample of observations) {
+          assert.equal(sample.indicatorPage, sample.expectedIndicator, `live page indicator must match native geometry at ${sample.name}`);
+          assert.deepEqual(sample.saved, sample.expectedSaved, `saved page and ratio must match document geometry at ${sample.name}`);
+          assert(sample.indicatorReads > 0 && sample.saveReads > 0, `must measure both real tracking paths at ${sample.name}`);
+        }
+        const byName = new Map(observations.map(sample => [sample.name, sample]));
+        assert.equal(byName.get('at sticky bottom').stickyDelta, 0, 'fixture must cross the sticky equality boundary');
+        assert.equal(byName.get('at document bottom').documentDelta, 0, 'fixture must cross the document equality boundary');
+        assert.equal(byName.get('at sticky bottom').indicatorPage, byName.get('at sticky bottom').saved.page + 1);
+        assert(byName.get('past last page').afterLast, 'fixture must reach scroll after the final figure');
+        const local = observations.filter(sample => sample.local);
+        const maxima = samples => ({ indicator: Math.max(...samples.map(sample => sample.indicatorReads)),
+          save: Math.max(...samples.map(sample => sample.saveReads)) });
+        const work = { pages: readerImageCount, checks: observations.length, localSamples: local.length,
+          local: maxima(local), all: maxima(observations) };
+        console.log(`MANGA_POSITION_RECT_READS ${JSON.stringify(work)}`);
+        assert(work.local.indicator <= 2 && work.local.save <= 2, 'same-page scrolling must reuse the current figure for live measurement');
+        assert(work.all.indicator <= 13 && work.all.save <= 13, 'distant jumps must retain bounded figure measurement');
+      } finally { readerImageCount = 3; readerImageDimensions = null; readerImageIntrinsic = { width: 800, height: 1400 }; await page.close(); }
     });
     await run('reader position: document reload and narrow viewport retain the page-relative position', async () => {
       readerImageCount = 40; readerImageDimensions = { width: 800, height: 1400 };
@@ -1899,6 +2496,8 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         const start = await page.evaluate(() => [scrollY, location.pathname]);
         assert(start[0] > 0);
         await trigger.press('Enter');
+        assert.equal(await input.evaluate(node => node === document.activeElement), true,
+          'opening the chapter picker with the keyboard must focus search immediately');
         assert.equal(await rows.count(), 32);
         assert.equal(await picker.locator('[aria-current=true]').getAttribute('data-chapter-index'), '490');
         await picker.getByRole('button', { name: '下一页' }).click();
@@ -1909,10 +2508,13 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         }), true, 'mobile picker stays within the viewport');
         await input.press('Escape');
         await picker.waitFor({ state: 'hidden' });
-        assert.equal(await trigger.evaluate(button => button === document.activeElement), true);
+        assert.equal(await trigger.evaluate(button => button === document.activeElement), true,
+          'Escape must restore focus to the chapter picker trigger');
         assert.deepEqual(await page.evaluate(() => [scrollY, location.pathname]), start);
         assert.equal(await page.evaluate(() => __pickerReader === document.querySelector('.manga-reader') && __pickerImage === __pickerReader.querySelector('img')), true);
         await trigger.click();
+        assert.equal(await input.evaluate(node => node === document.activeElement), false,
+          'opening the chapter picker with a pointer must leave search unfocused');
         await input.fill('ALPHA');
         assert.deepEqual(await rows.evaluateAll(buttons => buttons.map(button => [button.dataset.chapterIndex, button.disabled])), [['127', false], ['128', true]]);
         await input.evaluate(node => {
@@ -1988,6 +2590,187 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         assert.equal(await input.evaluate(node => document.activeElement === node), true);
         await target.click();
         await readerTitle(page, 'Comic C', 'Chapter 2');
+      } finally { update.release(); held.delete(update); comicSnapshots.clear(); await page.close(); }
+    });
+    await run('reader chapter picker: text search normalizes catalog labels once per metadata snapshot', async () => {
+      const catalog = searchableCatalogComic('C');
+      const updated = searchableCatalogComic('C');
+      updated.chapters[126].title = 'Ｂｅｔａ Finale';
+      const labels = [catalog, updated].flatMap(({ chapters }) => chapters.map(({ index, title }) => `${index} ${title}`));
+      comicSnapshots.set('C', catalog);
+      const update = hold((url, req) => req.method === 'POST' && url.pathname === '/api/manga/C/update');
+      const page = await newPage({ real: true, route: '/manga/C' });
+      try {
+        await detailTitle(page, 'Comic C');
+        await page.locator('[data-action="update"]').click();
+        await requested(update);
+        await clickChapter(page, 490);
+        await readerTitle(page, 'Comic C', 'Chapter 490');
+        await page.evaluate(values => {
+          const catalogLabels = new Set(values);
+          const normalize = String.prototype.normalize;
+          window.__pickerLabelNormalizations = 0;
+          String.prototype.normalize = function (form) {
+            if (catalogLabels.has(String(this))) window.__pickerLabelNormalizations++;
+            return normalize.call(this, form);
+          };
+        }, labels);
+        const work = () => page.evaluate(() => window.__pickerLabelNormalizations);
+        await page.getByRole('button', { name: '选章节', exact: true }).click();
+        const picker = page.getByRole('dialog', { name: '选择章节' });
+        const input = picker.getByRole('searchbox', { name: '查找章节' });
+        const indices = () => picker.locator('[data-chapter-index]').evaluateAll(rows => rows.map(row => row.dataset.chapterIndex));
+        assert.equal(await work(), 0, 'opening the unfiltered picker must not normalize any catalog label');
+        await input.fill('第 ５００５ 話');
+        assert.deepEqual(await indices(), ['5005']);
+        assert.equal(await work(), 0, 'an exact chapter index must not normalize any catalog label');
+        await input.fill('ALPHA');
+        assert.deepEqual(await indices(), ['127', '128']);
+        assert.equal(await work(), catalog.chapters.length, 'the first text search normalizes each chapter label once');
+        for (const [query, matches] of [['ALPHA FINAL', ['127']], ['ALPHA', ['127', '128']], ['5005', ['5005']], ['ALPHA', ['127', '128']]]) {
+          await input.fill(query);
+          assert.deepEqual(await indices(), matches);
+          assert.equal(await work(), catalog.chapters.length, 'text query changes must reuse normalized catalog labels');
+        }
+        comicSnapshots.set('C', updated);
+        await settle(page, update);
+        await page.waitForFunction(() => {
+          const rows = [...document.querySelectorAll('.manga-reader-chapters [data-chapter-index]')];
+          return rows.length === 1 && rows[0].dataset.chapterIndex === '128';
+        });
+        const afterRefresh = catalog.chapters.length + updated.chapters.length;
+        assert.equal(await work(), afterRefresh, 'replacing chapter metadata must rebuild the normalized labels once');
+        await input.fill('BETA');
+        assert.deepEqual(await indices(), ['127']);
+        assert.equal(await work(), afterRefresh, 'search must reuse the refreshed labels');
+      } finally { update.release(); held.delete(update); comicSnapshots.clear(); await page.close(); }
+    });
+    for (const focusChange of ['retains', 'reorders around', 'disables', 'removes']) await run(`reader chapter picker: a background refresh ${focusChange} the focused chapter`, async () => {
+      const catalog = catalogComic('C');
+      Object.assign(catalog.chapters[45], { status: 'pending', downloadedCount: 0 });
+      catalog.doneChapterCount--;
+      comicSnapshots.set('C', catalog);
+      const updated = catalogComic('C');
+      updated.chapters[45].title = 'Chapter 46 revised';
+      if (focusChange === 'reorders around') {
+        const [chapter] = updated.chapters.splice(47, 1);
+        updated.chapters.splice(42, 0, chapter);
+      } else if (focusChange === 'disables') {
+        Object.assign(updated.chapters[44], { status: 'failed', downloadedCount: 0 });
+        updated.doneChapterCount--;
+      } else if (focusChange === 'removes') {
+        updated.chapters.splice(44, 1);
+        updated.chapterCount--;
+        updated.doneChapterCount--;
+      }
+      const update = hold((url, req) => req.method === 'POST' && url.pathname === '/api/manga/C/update');
+      const page = await newPage({ real: true, route: '/manga/C' });
+      try {
+        await page.setViewportSize({ width: 390, height: 730 });
+        await detailTitle(page, 'Comic C');
+        await page.locator('[data-action="update"]').click();
+        await requested(update);
+        await clickChapter(page, 490);
+        await readerTitle(page, 'Comic C', 'Chapter 490');
+        await page.getByRole('button', { name: '选章节', exact: true }).click();
+        const picker = page.getByRole('dialog', { name: '选择章节' });
+        const input = picker.getByRole('searchbox');
+        const list = picker.locator('.manga-reader-chapter-list');
+        await input.fill('Chapter');
+        await picker.getByRole('button', { name: '下一页' }).click();
+        const focused = list.locator('[data-chapter-index="45"]');
+        await focused.evaluate(button => button.scrollIntoView({ block: 'center' }));
+        await focused.focus();
+        const before = await list.evaluate(list => {
+          const focused = document.activeElement;
+          const unchanged = [...list.children].filter(button => !['45', '46'].includes(button.dataset.chapterIndex));
+          const status = list.nextElementSibling.querySelector('[role="status"]');
+          const reader = document.querySelector('.manga-reader');
+          const tracker = { focused, statusText: status.firstChild, blur: 0, reader, image: reader.querySelector('img'),
+            revised: list.querySelector('[data-chapter-index="46"]'),
+            rows: unchanged.map(button => ({ button, text: [...button.children].map(part => part.firstChild) })) };
+          focused.addEventListener('blur', () => tracker.blur++);
+          window.__chapterPickerRefresh = tracker;
+          return { scroll: list.scrollTop, status: status.textContent, readerScroll: scrollY, route: location.pathname };
+        });
+        assert(before.scroll > 0, 'the focused chapter must start inside a scrolled results page');
+        assert.equal(await list.locator('button').first().getAttribute('data-chapter-index'), '33');
+        const revised = list.locator('[data-chapter-index="46"]');
+        assert.equal(await revised.isDisabled(), true);
+        comicSnapshots.set('C', updated);
+        await settle(page, update);
+        await page.waitForFunction(() => {
+          const row = document.querySelector('.manga-reader-chapters[open] [data-chapter-index="46"]');
+          return row && !row.disabled && row.querySelector('strong').textContent === 'Chapter 46 revised';
+        });
+        const after = await list.evaluate(list => {
+          const { rows, focused, statusText, blur, reader, image, revised } = window.__chapterPickerRefresh;
+          const status = list.nextElementSibling.querySelector('[role="status"]');
+          return { scroll: list.scrollTop, status: status.textContent, sameStatusText: status.firstChild === statusText,
+            retainedRows: rows.filter(({ button }) => list.contains(button)).length,
+            unchangedRows: rows.filter(({ button, text }) => list.contains(button)
+              && text.every((node, index) => node === button.children[index].firstChild)).length,
+            focused: focused === document.activeElement, blur, readerScroll: scrollY, route: location.pathname,
+            sameReader: reader === document.querySelector('.manga-reader') && image === reader.querySelector('img'),
+            sameRevised: list.contains(revised) };
+        });
+        assert.equal(after.retainedRows, 30, 'background refresh must retain the actual unchanged chapter buttons');
+        assert.equal(after.unchangedRows, 30, 'background refresh must retain text nodes in unchanged chapter buttons');
+        assert(after.sameRevised, 'updating title and availability must patch the existing chapter button');
+        assert.equal(await input.inputValue(), 'Chapter');
+        assert.equal(await list.locator('button').first().getAttribute('data-chapter-index'), '33', 'background refresh must preserve the current result page');
+        assert(after.sameReader, 'picker updates must preserve the mounted reader and first image');
+        assert.deepEqual([after.readerScroll, after.route], [before.readerScroll, before.route]);
+        if (focusChange === 'retains') {
+          assert.deepEqual(after, { ...before, sameStatusText: true, retainedRows: 30, unchangedRows: 30, focused: true, blur: 0,
+            sameReader: true, sameRevised: true },
+            'an unchanged focused chapter must keep its button, focus, status text and scroll');
+        } else if (focusChange === 'reorders around') {
+          assert(after.focused && after.blur === 0 && after.sameStatusText, 'reordering siblings must keep actual focus on the same chapter button');
+          assert.deepEqual(await list.locator('button').evaluateAll(buttons => buttons.map(button => Number(button.dataset.chapterIndex))),
+            updated.chapters.slice(32, 64).map(chapter => chapter.index), 'live visible buttons must follow the new chapter order');
+          assert(await focused.evaluate(button => {
+            const row = button.getBoundingClientRect(), viewport = button.parentElement.getBoundingClientRect();
+            return row.top >= viewport.top && row.bottom <= viewport.bottom;
+          }), 'the focused chapter must stay visible after reordering nearby chapters');
+        } else {
+          assert.equal(await input.evaluate(input => input === document.activeElement), true,
+            'a focus target removed or disabled by refresh must return focus to search');
+          if (focusChange === 'disables') assert.equal(await focused.isDisabled(), true);
+          else assert.equal(await focused.count(), 0);
+          const obsoleteReads = countRequests(url => url.pathname === '/api/manga/C/chapters/45');
+          await page.evaluate(() => window.__chapterPickerRefresh.focused.click());
+          await tick(page);
+          assert.equal(countRequests(url => url.pathname === '/api/manga/C/chapters/45'), obsoleteReads);
+        }
+        await revised.click();
+        await readerTitle(page, 'Comic C', 'Chapter 46');
+      } finally { update.release(); held.delete(update); comicSnapshots.clear(); await page.close(); }
+    });
+    await run('reader chapter picker: background refresh clamps paging and returns focus from a disabled footer', async () => {
+      comicSnapshots.set('C', catalogComic('C', Array.from({ length: 33 }, (_, index) => index + 1)));
+      const update = hold((url, req) => req.method === 'POST' && url.pathname === '/api/manga/C/update');
+      const page = await newPage({ real: true, route: '/manga/C' });
+      try {
+        await detailTitle(page, 'Comic C');
+        await page.locator('[data-action="update"]').click();
+        await requested(update);
+        await clickChapter(page, 1);
+        await readerTitle(page, 'Comic C', 'Chapter 1');
+        await page.getByRole('button', { name: '选章节', exact: true }).click();
+        const picker = page.getByRole('dialog', { name: '选择章节' });
+        const previous = picker.getByRole('button', { name: '上一页' });
+        const next = picker.getByRole('button', { name: '下一页' });
+        await next.click();
+        assert.equal(await picker.getByRole('status').textContent(), '33 话 · 2 / 2 页');
+        assert(await previous.evaluate(button => button === document.activeElement && !button.disabled));
+        comicSnapshots.set('C', comic('C'));
+        await settle(page, update);
+        await page.waitForFunction(() => document.querySelector('.manga-reader-chapters [role="status"]')?.textContent === '2 话 · 1 / 1 页');
+        assert(await previous.isDisabled() && await next.isDisabled());
+        assert.equal(await picker.locator('[data-chapter-index]').count(), 2);
+        assert(await picker.getByRole('searchbox').evaluate(input => input === document.activeElement),
+          'clamping to the only page must return focus from a disabled paging button to search');
       } finally { update.release(); held.delete(update); comicSnapshots.clear(); await page.close(); }
     });
     await run('reader chapter navigation: completed update unlocks a newly downloaded next chapter', async () => {

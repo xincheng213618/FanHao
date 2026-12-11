@@ -1,5 +1,5 @@
 import { formatNumber } from "../../js/format.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
 
 export function openPhotoResumeHistory({ trigger, isCurrent, read, discard, open, onChange }) {
   const sheet = openMobileActionSheet({ title: "套图浏览记录", trigger });
@@ -15,7 +15,14 @@ export function openPhotoResumeHistory({ trigger, isCurrent, read, discard, open
 
   const current = () => sheet.overlay.isConnected && isCurrent();
   const normalize = value => value.normalize("NFKC").toLocaleLowerCase();
+  const hasRecord = record => read().some(item => item.id === record.id && item.page === record.page && item.revision === record.revision);
   let composing = false;
+
+  function refreshStaleRecord() {
+    onChange();
+    render("浏览位置已更新，请重新选择");
+    search.focus({ preventScroll: true });
+  }
 
   function render(message = "") {
     const all = read();
@@ -36,9 +43,8 @@ export function openPhotoResumeHistory({ trigger, isCurrent, read, discard, open
       resume.append(title, position);
       resume.addEventListener("click", () => {
         if (!current() || !resume.isConnected) return;
-        if (!read().some(item => item.id === record.id && item.page === record.page && item.revision === record.revision)) {
-          render("浏览位置已更新，请重新选择");
-          search.focus({ preventScroll: true });
+        if (!hasRecord(record)) {
+          refreshStaleRecord();
           return;
         }
         sheet.close(false);
@@ -52,7 +58,8 @@ export function openPhotoResumeHistory({ trigger, isCurrent, read, discard, open
       remove.addEventListener("click", () => {
         if (!current() || !remove.isConnected) return;
         if (!discard(record)) {
-          status.textContent = "无法移除这条浏览记录，请重新打开后重试";
+          if (!hasRecord(record)) refreshStaleRecord();
+          else status.textContent = "无法移除这条浏览记录，请重新打开后重试";
           return;
         }
         const focused = document.activeElement === remove;

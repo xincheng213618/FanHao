@@ -16,6 +16,7 @@ import {
   parseShortVideoDeleteJob
 } from "../public/modules/short-videos/delete-recovery.js";
 import { createShortVideoDeleteActions } from "../public/modules/short-videos/delete-actions.js";
+import { createShortVideoAuthorCleanup } from "../public/modules/short-videos/author-cleanup.js";
 import { shortVideoDeleteApiPath, shortVideoDetailApiPath } from "../public/modules/short-videos/router.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -25,12 +26,18 @@ await verifyWebApiStatusRetention();
 await verifyWebDeleteContract();
 await verifyWebDeleteActions();
 await verifyWebDeleteInFlightGate();
+await verifyWebDeleteGateAcrossEntryPoints();
 await verifyWebDeleteRecoveryController();
+await verifyWebDeleteRecoveryPollOwnership();
 await verifyWebDeleteRecoveryRebuild();
 verifyWebMutationBoundary();
-verifyNativeSourceBoundary();
-verifyNativeContract();
-console.log("short-video-delete-clients: strict contracts, persistent rebuild, manual recovery, and lifecycle cancellation verified");
+if (process.argv.includes("--web-only")) {
+  console.log("short-video-web-delete: strict contracts, persistent rebuild, manual recovery, and lifecycle cancellation verified");
+} else {
+  verifyNativeSourceBoundary();
+  verifyNativeContract();
+  console.log("short-video-delete-clients: strict contracts, persistent rebuild, manual recovery, and lifecycle cancellation verified");
+}
 
 function completed(overrides = {}) {
   return {
@@ -189,7 +196,7 @@ function verifyWebMutationBoundary() {
   assert(applyStart > batchStart && source.slice(applyStart, applyEnd).includes("loadedCoverIds.delete"), "committed deletion must share the cache/model cleanup boundary");
   assert(actions.includes("shortVideoDeleteApiPath(video.id)"), "single/group delete must use the explicit video endpoint");
   assert(actions.includes('requestShortVideoDelete(api, "/api/short-videos"'), "batch delete must share the same response validator");
-  assert(actions.includes("showShortVideoDeleteConfirm") && actions.includes("confirmed = Boolean(await confirmDelete(prompt))") && actions.includes("confirmationInFlight"), "Web deletes must use a visible in-page asynchronous confirmation with a single-flight gate");
+  assert(actions.includes("showShortVideoDeleteConfirm") && actions.includes("await confirmDelete(prompt)"), "Web deletes must await a visible in-page confirmation");
   assert(batch.indexOf("if (!data?.committed)") < batch.indexOf("clearShortVideoDeleteSelection()"), "rollback must preserve Web selection");
 }
 
@@ -281,6 +288,56 @@ async function verifyWebDeleteInFlightGate() {
   assert.equal(failureCalls, 2, "request gate must release in finally after a failed fetch");
 }
 
+async function verifyWebDeleteGateAcrossEntryPoints() {
+  for (const [firstEntry, nextEntry] of [["video", "cleanup"], ["author", "video"], ["cleanup", "author"]]) {
+    const timers = createManualTimers();
+    const admitted = createDeferred(), firstReply = createDeferred(), nextReply = createDeferred();
+    const writes = [], toasts = [];
+    const api = async (path, options = {}) => {
+      if (!options.method) {
+        return path.startsWith("/api/short-videos/delete-jobs?")
+          ? jobPayload("job-cleanup", "completed", "cleanup", false, false)
+          : { preview: { deleteCount: 1, totalCount: 1 }, manager: { available: true } };
+      }
+      writes.push(options.method);
+      if (writes.length === 1) {
+        admitted.resolve();
+        return firstReply.promise;
+      }
+      return nextReply.promise;
+    };
+    const recovery = createShortVideoDeleteRecoveryController({
+      api, storage: null, setTimer: timers.set, clearTimer: timers.clear, renderState: () => {}
+    });
+    const showToast = (message) => toasts.push(message);
+    const deletion = createShortVideoDeleteActions({ api, recovery, showToast, confirmDelete: () => true });
+    const authorCleanup = createShortVideoAuthorCleanup({ api, recovery, showToast, confirmCleanup: () => true });
+    const authorDeletion = createShortVideoAuthorCleanup({ api, recovery, showToast, confirmCleanup: () => true });
+    const entries = {
+      video: () => deletion.deleteVideo({ id: "video-1" }),
+      cleanup: () => authorCleanup.run({ secUid: "fixture-cleanup-author" }),
+      author: () => authorDeletion.runDeleteAll({ secUid: "fixture-deleted-author" })
+    };
+
+    const first = entries[firstEntry]();
+    await admitted.promise;
+    const next = entries[nextEntry]();
+    await new Promise(resolve => setImmediate(resolve));
+    firstReply.resolve({ status: 202, payload: cleanupPending() });
+    await first;
+    nextReply.resolve({ status: 200, payload: completed() });
+    assert.equal(await next, null, `${nextEntry} must wait for the first ${firstEntry} receipt across delete entry points`);
+    assert.equal(writes.length, 1);
+    assert.equal(recovery.snapshot().jobId, "job-cleanup", "a second finished receipt must not erase the first pending recovery");
+    assert.match(toasts.join("\n"), /等待上一项删除恢复完成/);
+    assert.equal(await entries[nextEntry](), null, "a known pending recovery must keep blocking a later delete");
+    await timers.runNext();
+    assert.equal((await entries[nextEntry]()).committed, true, "another entry can delete after recovery is confirmed complete");
+    assert.equal(writes.length, 2);
+    recovery.dispose();
+  }
+}
+
 async function verifyWebDeleteRecoveryController() {
   const timers = createManualTimers();
   const rendered = [];
@@ -304,13 +361,19 @@ async function verifyWebDeleteRecoveryController() {
   controller.track(parseShortVideoDeleteResponse(202, cleanupPending(), { expectedIds: ["video-1"] }));
   assert.equal(controller.hasPending(), true);
   assert.match(rendered.at(-1).message, /资料库记录已移除，正在安全清理2 个文件/);
-  responses.push(jobPayload("job-cleanup", "cleanup_pending", "cleanup", true, false));
+  responses.push(jobPayload("job-cleanup", "cleanup_pending", "cleanup", true, false, {
+    stalled: true, blockedByActiveOwner: true, manualInterventionRequired: false, processRestartRequired: false, retryable: false
+  }));
   await timers.runNext();
-  assert.equal(rendered.at(-1).actionLabel, "", "non-recoverable cleanup must not expose recovery");
+  assert.equal(rendered.at(-1).manualIntervention, false, "a current owner fence is not a server instruction to intervene");
+  assert.match(rendered.at(-1).message, /正在等待状态更新/);
+  assert.equal(rendered.at(-1).action, null, "the owner fence must not expose POST recovery");
+  assert.equal(timers.pending(), 1, "keep polling until the original owner settles the job");
   responses.push(jobPayload("job-cleanup", "completed", "cleanup", false, false));
   await timers.runNext();
   assert.match(rendered.at(-1).message, /已安全清理完成/);
   assert.equal(rendered.at(-1).actionLabel, "知道了");
+  assert.equal(controller.hasPending(), false, "the terminal receipt must release the delete gate");
 
   controller.track(await rollbackResult());
   responses.push(jobPayload("job-rollback", "rollback_pending", "rollback", true, true));
@@ -386,6 +449,60 @@ async function verifyWebDeleteRecoveryController() {
   assert.equal(initialManualRenders.at(-1).actionLabel, "", "initial manual rollback must not expose POST recovery");
   await initialManual.recover();
   initialManual.dispose();
+}
+
+async function verifyWebDeleteRecoveryPollOwnership() {
+  for (const readBeforeRecoverySettles of [true, false]) {
+    const timers = createManualTimers();
+    const previousRead = createDeferred(), recoveryReply = createDeferred();
+    const pending = jobPayload("job-rollback", "rollback_pending", "rollback", true, true);
+    let reads = 0, posts = 0, rendered;
+    const controller = createShortVideoDeleteRecoveryController({
+      api: async (path, options = {}) => {
+        if (options.method === "POST") {
+          assert.equal(path, "/api/short-videos/delete-jobs");
+          assert.deepEqual(options.body, { jobId: "job-rollback" });
+          posts += 1;
+          return recoveryReply.promise;
+        }
+        assert.equal(path, "/api/short-videos/delete-jobs?jobId=job-rollback");
+        return ++reads === 1 ? pending : previousRead.promise;
+      },
+      setTimer: timers.set,
+      clearTimer: timers.clear,
+      renderState: (state) => { rendered = state; }
+    });
+
+    controller.track(await rollbackResult());
+    await timers.runNext();
+    const retry = rendered.action;
+    const oldPoll = timers.runNext();
+    const recovery = retry();
+    assert.equal(rendered.actionLabel, "恢复中");
+    assert.equal(rendered.action, null);
+    if (readBeforeRecoverySettles) {
+      previousRead.resolve(pending);
+      await oldPoll;
+      assert.equal(rendered.actionLabel, "恢复中", "a pre-recovery poll must not unlock a newer submitted recovery");
+      assert.equal(rendered.action, null);
+      assert.equal(timers.pending(), 0, "a retired poll must not start another polling loop during recovery");
+      await retry();
+      assert.equal(posts, 1, "the previous retry control must not submit a second recovery");
+      recoveryReply.resolve(jobPayload("job-rollback", "rolled_back", "rollback", false, false));
+      await recovery;
+      assert.match(rendered.message, /文件已安全恢复/);
+      assert.equal(timers.pending(), 0);
+    } else {
+      recoveryReply.reject(new Error("fixture new recovery failure"));
+      await recovery;
+      previousRead.resolve(pending);
+      await oldPoll;
+      assert.match(rendered.message, /恢复失败：fixture new recovery failure/, "an older status read cannot erase the newer recovery result");
+      assert.equal(rendered.actionLabel, "重试恢复");
+      assert.equal(timers.pending(), 1);
+    }
+    controller.dispose();
+  }
 }
 
 async function verifyWebDeleteRecoveryRebuild() {

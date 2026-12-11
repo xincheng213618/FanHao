@@ -1,10 +1,11 @@
 import { formatNumber } from "../../js/format.js";
-import { createFallbackCover, portraitUrlForPerson } from "../../js/image.js?v=assets-c4f42b9a8348";
-import { createViewportImageLoader } from "./features/shared/viewport-image-loader.js?v=assets-c4f42b9a8348";
+import { createFallbackCover, portraitUrlForPerson } from "../../js/image.js?v=assets-c54e60da5230";
+import { createViewportImageLoader } from "./features/shared/viewport-image-loader.js?v=assets-c54e60da5230";
 
 const PEOPLE_SORT_STORAGE_KEY = "fanhao.android.peopleSort";
 const PEOPLE_FILTER_STORAGE_KEY = "fanhao.android.peopleFilter";
 const PEOPLE_PAGE_SIZE = 64;
+const PEOPLE_RANK_CACHE_LIMIT = 2;
 const PERSON_AVATAR_ROOT_MARGIN = "560px 320px";
 const PEOPLE_SORTS = [
   { value: "smart", label: "推荐排序", description: "推荐排序" },
@@ -189,11 +190,11 @@ export function createPeopleViews(context) {
     const filterMode = scope === "western" ? "western" : getPeopleFilterMode();
     if (restorePeopleIndex(sourcePeople, scope, sortMode, filterMode)) return;
 
-    const { groups, sortFields, westernPortraits } = sourcePeopleIndex(sourcePeople);
-    const people = groups[filterMode].slice();
+    const index = sourcePeopleIndex(sourcePeople);
+    const { groups, westernPortraits } = index;
+    const people = groups[filterMode];
     const limit = getPeopleLimit();
-    const { compare, validCounts } = peopleIndexComparator(people, sortMode, sortFields);
-    const rankUntil = createPeopleRanker(people, compare, validCounts ? limit + PEOPLE_PAGE_SIZE : people.length);
+    const rankUntil = peopleRanking(index, filterMode, sortMode, limit);
     const visible = rankUntil(limit + PEOPLE_PAGE_SIZE).slice(0, limit);
     indexAvatarLoader.reset();
 
@@ -208,6 +209,22 @@ export function createPeopleViews(context) {
     peopleIndexCache = { filterMode, filterStrip, grid, loadMore: null, peopleCount: people.length, rankUntil, scope, sortMode, sourcePeople };
     els.viewContent.replaceChildren(...[filterStrip, grid].filter(Boolean));
     appendPeopleIndexLoadMore(peopleIndexCache);
+  }
+
+  function peopleRanking({ groups, sortFields, rankings }, filterMode, sortMode, limit) {
+    const key = `${filterMode}:${sortMode}`;
+    const cached = rankings.get(key);
+    if (cached) {
+      rankings.delete(key);
+      rankings.set(key, cached);
+      return cached;
+    }
+    const people = groups[filterMode].slice();
+    const { compare, validCounts } = peopleIndexComparator(people, sortMode, sortFields);
+    const rankUntil = createPeopleRanker(people, compare, validCounts ? limit + PEOPLE_PAGE_SIZE : people.length);
+    if (rankings.size >= PEOPLE_RANK_CACHE_LIMIT) rankings.delete(rankings.keys().next().value);
+    rankings.set(key, rankUntil);
+    return rankUntil;
   }
 
   function sourcePeopleIndex(sourcePeople) {
@@ -232,7 +249,7 @@ export function createPeopleViews(context) {
       }
       if (isRecommendedActor(gender, western) && visual) groups.recommended.push(person);
     }
-    const index = { groups, sortFields, westernPortraits };
+    const index = { groups, sortFields, westernPortraits, rankings: new Map() };
     indexesBySource.set(sourcePeople, index);
     return index;
   }

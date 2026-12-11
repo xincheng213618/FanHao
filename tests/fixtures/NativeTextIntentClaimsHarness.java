@@ -142,6 +142,27 @@ public final class NativeTextIntentClaimsHarness {
       require(released.result == null && plugin.reads == 0, "released call consumed data");
       require(available(consume(plugin), "A"), "live caller lost released caller's delivery");
     });
+    for (boolean destroyActivity : new boolean[] { false, true }) {
+      check((destroyActivity ? "destroying Activity" : "releasing bridge call") + " during a read keeps the decoded head", () -> {
+        Activity activity = new Activity();
+        FanHaoNovelPlugin old = new FanHaoNovelPlugin(activity);
+        deliver(activity, "A"); block(old);
+        PluginCall abandoned = new PluginCall();
+        Thread worker = readInBackground(old, abandoned);
+        Activity replacement = new Activity();
+        FanHaoNovelPlugin next = new FanHaoNovelPlugin(replacement);
+        deliver(replacement, "B");
+        if (destroyActivity) activity.destroyed = true;
+        else abandoned.released = true;
+        finish(old, worker);
+        require(abandoned.result == null, "retired caller received the result");
+        PluginCall resumed = consume(next);
+        require(available(resumed, "A") && hasPending(resumed), "replacement lost the prior share or changed FIFO order");
+        require(old.reads == 1 && next.reads == 0, "retained text must not reopen the provider stream");
+        require(available(consume(next), "B"), "later delivery was lost");
+        require(!consume(next).result.available && next.reads == 1, "a handed-off result replayed");
+      });
+    }
 
     boolean legacy = Arrays.asList(args).contains("--legacy");
     System.out.println((legacy ? "Legacy controls: " : "Native text intent claims: ") + passed + " passed; " + failures.size() + " failed.");

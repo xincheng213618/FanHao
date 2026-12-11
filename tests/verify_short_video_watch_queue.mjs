@@ -67,6 +67,103 @@ assert.deepEqual(mergeShortVideoWatchPayload({ completed: true }, { progressMs: 
 }
 
 {
+  const legacyKey = JSON.stringify(["shared-session", "1", "legacy"]);
+  let raw = JSON.stringify([[legacyKey, { progressMs: 900, savedAt: 1900 }]]);
+  const storage = { getItem: () => raw, setItem: (_, value) => { raw = value; } };
+  const options = { getAccount: () => ({ owner: "shared-session", revision: "1" }), getStorage: () => storage, now: () => 2000 };
+  const restoredDocument = createShortVideoWatchSeekCheckpoint(options);
+  const legacy = restoredDocument.read("legacy");
+  assert.equal(legacy.checkpoint.progressMs, 900, "pending positions saved by older versions continue to load");
+  const old = fixture({ seekCheckpoints: restoredDocument });
+  old.submit(1000, { force: true, exact: true });
+  old.submit(2000, { force: true, exact: true }, "B");
+  old.submit(3000, { force: true, exact: true }, "C");
+
+  const newerDocument = createShortVideoWatchSeekCheckpoint(options);
+  const latest = fixture({ seekCheckpoints: newerDocument });
+  latest.submit(1500, { force: true, exact: true });
+  latest.submit(2000, { force: true, exact: true }, "B");
+  latest.submit(4000, { force: true, exact: true }, "D");
+  restoredDocument.save("E", 5000);
+  for (const request of old.requests) request.resolve(receipt(request.id, request.payload.progressMs));
+  await settle();
+  restoredDocument.acknowledge(legacy);
+
+  const reload = createShortVideoWatchSeekCheckpoint(options);
+  assert.equal(reload.read("A")?.checkpoint.progressMs, 1500, "a restored document's receipt cannot remove a newer seek from the same tab");
+  assert.equal(reload.read("B")?.checkpoint.progressMs, 2000, "a separate seek at the same time and position has its own receipt");
+  assert.equal(reload.read("C"), null, "an exact acknowledgement still clears its own seek after another document writes");
+  assert.equal(reload.read("D")?.checkpoint.progressMs, 4000, "acknowledgement must retain unrelated seeks from the newer document");
+  assert.equal(reload.read("E")?.checkpoint.progressMs, 5000, "saving another video from a restored document must merge the shared checkpoints");
+  assert.equal(reload.read("legacy"), null, "older checkpoint formats can still be acknowledged");
+  assert.equal(restoredDocument.read("A")?.checkpoint.progressMs, 1500, "a restored document reads the latest shared checkpoint");
+
+  for (const request of latest.requests) request.resolve(receipt(request.id, request.payload.progressMs));
+  await settle();
+  assert.equal(reload.read("A"), null);
+  assert.equal(reload.read("B"), null);
+  assert.equal(reload.read("D"), null);
+  assert.equal(reload.read("E")?.checkpoint.progressMs, 5000);
+}
+
+{
+  let raw = null;
+  const storage = { getItem: () => raw, setItem: (_, value) => { raw = value; } };
+  const options = { getAccount: () => ({ owner: "shared-watch-queue", revision: "1" }), getStorage: () => storage };
+  const old = fixture({ seekCheckpoints: createShortVideoWatchSeekCheckpoint(options), maxInFlight: 1 });
+  old.submit(1000, { force: true }, "blocker");
+  old.submit(2000, { force: true });
+
+  const currentSeeks = createShortVideoWatchSeekCheckpoint(options);
+  const current = fixture({ seekCheckpoints: currentSeeks });
+  current.submit(9000, { force: true, exact: true });
+  assert.equal(old.requests.length, 1);
+  old.requests[0].resolve(receipt("blocker", 1000));
+  await settle();
+  assert.equal(old.requests[1].payload.progressMs, 2000);
+  old.requests[1].resolve(receipt("A", 2000));
+  await settle();
+  assert.equal(currentSeeks.read("A")?.checkpoint.progressMs, 9000,
+    "an older queued write dispatched after a newer seek cannot clear a checkpoint it did not save");
+
+  const recovered = fixture({ seekCheckpoints: createShortVideoWatchSeekCheckpoint(options) });
+  recovered.submit(9000, { force: true });
+  recovered.requests[0].resolve(receipt("A", 9000));
+  await settle();
+  assert.equal(currentSeeks.read("A"), null, "a fresh player that reached the saved position can settle a recovered checkpoint");
+
+  recovered.submit(12000, { force: true });
+  recovered.submit(17000, { force: true, exact: true });
+  recovered.submit(18000, { force: true });
+  recovered.requests[1].resolve(receipt("A", 12000));
+  await settle();
+  assert.equal(recovered.requests[2].payload.progressMs, 18000);
+  assert.equal(currentSeeks.read("A")?.checkpoint.progressMs, 17000);
+  recovered.requests[2].resolve(receipt("A", 18000));
+  await settle();
+  assert.equal(currentSeeks.read("A"), null, "a newer playback sample in the seeking document settles its own checkpoint");
+
+  recovered.submit(24000, { force: true, exact: true });
+  recovered.submit(24000, { force: true, exact: true });
+  recovered.requests[3].resolve(receipt("A", 24000));
+  await settle();
+  assert.equal(recovered.requests[4]?.payload.progressMs, 24000, "a repeated explicit seek still gets its own acknowledgement");
+  recovered.requests[4].resolve(receipt("A", 24000));
+  await settle();
+  assert.equal(currentSeeks.read("A"), null);
+}
+
+{
+  const checkpoint = createShortVideoWatchSeekCheckpoint({ getAccount: () => ({ owner: "memory-only", revision: "1" }),
+    getStorage: () => ({ getItem: () => null, setItem: () => { throw new Error("storage unavailable"); } }) });
+  checkpoint.save("A", 7000);
+  const pending = checkpoint.read("A");
+  assert.equal(pending?.checkpoint.progressMs, 7000, "an unavailable storage write keeps the seek in memory");
+  checkpoint.acknowledge(pending);
+  assert.equal(checkpoint.read("A"), null);
+}
+
+{
   const f = fixture();
   f.submit(12000, { force: true });
   assert.equal(f.entries.get("A").lastSavedAt, null, "an attempt is not a successful save");
@@ -253,18 +350,19 @@ function pageFunction(name) {
   const end = source.indexOf("\n  }", match.index);
   return source.slice(match.index, end + 4);
 }
-function pageFixture() {
+function pageFixture({ seekCheckpoints } = {}) {
   let time = 1000;
   const video = { id: "A", watch: { progressMs: 5000, completed: false } };
   const copies = Array.from({ length: 4 }, () => ({ id: "A", watch: { ...video.watch } }));
-  const requests = [], notices = [], warnings = [];
+  const requests = [], notices = [], warnings = [], windowEvents = new Map();
   const context = vm.createContext({
     Date: { now: () => time }, createShortVideoWatchWriteController,
     shortVideoWatchWrites: new Map(), shortVideoWatchWriteController: null, shortVideoWatchWriteNoticeAt: null,
-    shortVideoSeekCheckpoints: undefined,
+    shortVideoSeekCheckpoints: seekCheckpoints,
     SHORT_VIDEO_WATCH_WRITE_CACHE_LIMIT: 128, SHORT_VIDEO_WATCH_SAVE_INTERVAL: 4000,
     state: { activeView: "shortVideos", shortVideo: { current: video, prevVideo: copies[0], data: { videos: [copies[1]] } } },
     document: { hidden: false }, console: { warn: (...args) => warnings.push(args) },
+    window: { addEventListener(type, listener) { windowEvents.set(type, listener); } },
     isCurrentShortVideo: (a, b) => a.id === b.id,
     isDeletedShortVideo: () => false,
     cachedShortVideo: () => copies[2], resolvedShortVideoDetail: () => ({ video: copies[3] }),
@@ -272,8 +370,9 @@ function pageFixture() {
     api: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject }))
   });
   vm.runInContext(["persistShortVideoWatch", "ensureShortVideoWatchWriteController", "dispatchShortVideoWatchWrite", "syncShortVideoWatchVideo"]
-    .map(pageFunction).join("\n"), context);
-  return { context, video, copies, requests, notices, warnings, advance: ms => { time += ms; } };
+    .map(pageFunction).concat(source.split("\n").filter(line => /^\s+window\.addEventListener\("online",/.test(line))).join("\n"), context);
+  return { context, video, copies, requests, notices, warnings, advance: ms => { time += ms; },
+    online: () => windowEvents.get("online")?.() };
 }
 
 {
@@ -304,6 +403,69 @@ function pageFixture() {
   await settle();
   assert.equal(f.notices.length, 1, "inactive keepalive failures do not show playback UI");
   assert.equal(f.warnings.length, 3, "every failure remains observable in diagnostics");
+}
+
+{
+  const f = pageFixture();
+  f.context.persistShortVideoWatch(f.video, { currentTime: 32 }, { force: true });
+  f.context.persistShortVideoWatch(f.video, { currentTime: 0 });
+  f.online();
+  assert.equal(f.requests.length, 1, "reconnection must wait for the previous write for that video");
+  f.requests[0].reject(new TypeError("connection lost before the response"));
+  await settle();
+  assert.equal(f.requests.length, 2, "reconnection must remember a write that fails after the online event");
+  assert.equal(f.requests[1].options.body.progressMs, 0, "retry must use the latest position, even after a backward seek");
+  assert([f.video, ...f.copies].every(video => video.watch.progressMs === 0));
+  f.requests[1].reject(new TypeError("server still unreachable"));
+  await settle();
+  assert.equal(f.requests.length, 2, "one reconnect signal must not loop on another failure");
+  f.online();
+  assert.equal(f.requests.length, 3, "a later reconnect retries an idle unsaved write without a new media event");
+  f.requests[2].resolve(receipt("A", 0));
+  await settle();
+  f.online();
+  assert.equal(f.requests.length, 3, "reconnection must not send acknowledged positions again");
+}
+
+for (const accepted of [true, false]) {
+  const f = pageFixture();
+  f.context.persistShortVideoWatch(f.video, { currentTime: 12 }, { force: true });
+  f.online();
+  if (accepted) f.requests[0].resolve(receipt("A", 12000));
+  else f.requests[0].reject(Object.assign(new Error("access denied"), { status: 403 }));
+  await settle();
+  f.online();
+  assert.equal(f.requests.length, 1, "reconnection must not repeat a saved write or override a definite permission failure");
+}
+
+{
+  const f = pageFixture();
+  f.context.persistShortVideoWatch(f.video, { currentTime: 18 }, { force: true });
+  f.context.persistShortVideoWatch(f.video, { currentTime: 5 });
+  f.online();
+  f.requests[0].resolve(receipt("A", 18000));
+  await settle();
+  assert.equal(f.requests.length, 2, "a reconnect flushes a newer sample when the prior request is acknowledged");
+  assert.equal(f.requests[1].options.body.progressMs, 5000);
+  assert([f.video, ...f.copies].every(video => video.watch.progressMs === 5000), "a late acknowledgement cannot change the newer cached position");
+  f.requests[1].resolve(receipt("A", 5000));
+  await settle();
+}
+
+{
+  let stored = null;
+  const seekCheckpoints = createShortVideoWatchSeekCheckpoint({
+    getAccount: () => ({ owner: "reopened-view", revision: "1" }),
+    getStorage: () => ({ getItem: () => stored, setItem: (_, value) => { stored = value; } })
+  });
+  const original = seekCheckpoints.save("A", 850);
+  const f = pageFixture({ seekCheckpoints });
+  assert.equal(f.context.persistShortVideoWatch(f.video, { currentTime: .877 }, { force: true, recoveredSeekTarget: .85 }), true);
+  assert.equal(f.requests[0].options.body.progressMs, 850);
+  assert.equal(seekCheckpoints.read("A").checkpoint.id, original.checkpoint.id, "recovery must preserve the original receipt identity until acknowledgement");
+  f.requests[0].resolve(receipt("A", 850));
+  await settle();
+  assert.equal(seekCheckpoints.read("A"), null);
 }
 
 console.log("short-video-watch-queue: ok (acknowledgement throttle, latest-position/completion merge, bounded queue, keepalive and actual page/cache adapters)");

@@ -3,8 +3,6 @@ const SEARCH_HISTORY_LIMIT = 6;
 const SEARCH_SUGGESTION_LIMIT = 8;
 
 export function createShortVideoSearchModule({ api, createIcon, getState, onSearch }) {
-  let suggestionTimer = 0;
-  let suggestionRequestId = 0;
   let formSequence = 0;
 
   function renderForm(options = {}) {
@@ -40,6 +38,8 @@ export function createShortVideoSearchModule({ api, createIcon, getState, onSear
 
     const suggestionsEnabled = options.suggestions !== false;
     const panel = suggestionsEnabled ? createSuggestionPanel(++formSequence) : null;
+    let suggestionTimer = 0;
+    let suggestionRequestId = 0;
     let suggestionItems = [];
     let activeIndex = -1;
 
@@ -55,6 +55,9 @@ export function createShortVideoSearchModule({ api, createIcon, getState, onSear
     };
     const closePanel = () => {
       if (!panel) return;
+      window.clearTimeout(suggestionTimer);
+      suggestionTimer = 0;
+      suggestionRequestId++;
       panel.hidden = true;
       input.setAttribute("aria-expanded", "false");
       input.removeAttribute("aria-activedescendant");
@@ -91,14 +94,15 @@ export function createShortVideoSearchModule({ api, createIcon, getState, onSear
     };
     const requestSuggestions = (value) => {
       if (!panel) return;
-      window.clearTimeout(suggestionTimer);
+      closePanel();
       const query = normalizeQuery(value);
       if (!query) {
         showRecent();
         return;
       }
+      const requestId = suggestionRequestId;
       suggestionTimer = window.setTimeout(async () => {
-        const requestId = ++suggestionRequestId;
+        suggestionTimer = 0;
         try {
           const params = new URLSearchParams({ q: query, limit: String(SEARCH_SUGGESTION_LIMIT) });
           const media = getState()?.media;
@@ -161,6 +165,7 @@ export function createShortVideoSearchModule({ api, createIcon, getState, onSear
     clear.addEventListener("click", () => {
       input.value = "";
       clear.hidden = true;
+      closePanel();
       if (getState()?.query) submitSearch("");
       else {
         input.focus();

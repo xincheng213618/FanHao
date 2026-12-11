@@ -48,20 +48,36 @@ export function createGalleryImageOverview({ signal, images, currentIndex, catal
   let composing = false;
   let previousImages = null;
   let previousQuery = "";
+  let searchLabels = null;
   let matches = null;
   let displayed = new Map();
   const events = { signal };
   const isOpen = () => !panel.hidden;
 
   function refresh() {
-    if (!isOpen() || signal.aborted) return;
+    if (signal.aborted) return;
     const list = images();
-    if (list !== previousImages || query !== previousQuery) {
-      matches = query ? [] : null;
-      if (matches) for (const [index, image] of list.entries()) {
-        if (normalized(`${image.name || ""}\n${image.archivePath || ""}`).includes(query)) matches.push({ index, image });
-      }
+    if (list !== previousImages) {
       previousImages = list;
+      previousQuery = "";
+      searchLabels = null;
+      matches = null;
+    }
+    if (!isOpen()) return;
+    if (query !== previousQuery) {
+      if (!query) matches = null;
+      else {
+        const labels = searchLabels ??= list.map(image => normalized(`${image.name || ""}\n${image.archivePath || ""}`));
+        // A longer substring that contains the previous query can only narrow its results.
+        if (matches && query.includes(previousQuery)) {
+          matches = matches.filter(index => labels[index].includes(query));
+        } else {
+          matches = [];
+          for (let index = 0; index < labels.length; index++) {
+            if (labels[index].includes(query)) matches.push(index);
+          }
+        }
+      }
       previousQuery = query;
     }
     const catalog = catalogState();
@@ -79,7 +95,7 @@ export function createGalleryImageOverview({ signal, images, currentIndex, catal
     const pageCount = Math.max(1, Math.ceil(totalMatches / PAGE_SIZE));
     page = Math.min(page, pageCount - 1);
     const offset = page * PAGE_SIZE;
-    const entries = matches ? matches.slice(offset, offset + PAGE_SIZE)
+    const entries = matches ? matches.slice(offset, offset + PAGE_SIZE).map(index => ({ index, image: list[index] }))
       : list.slice(offset, offset + PAGE_SIZE).map((image, index) => ({ index: offset + index, image }));
     updateTiles(entries);
     if ((document.activeElement === previous && page === 0) || (document.activeElement === next && page === pageCount - 1)) {

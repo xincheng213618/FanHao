@@ -9,7 +9,7 @@ const negativeOnly = process.argv.includes("--negative-only");
 assert(!(caseOption && negativeOnly), "--case and --negative-only cannot be combined");
 if (!negativeOnly) {
   const current = await runMangaReaderFixture({ casePattern: caseOption?.slice(7) || "library cards:" });
-  if (!caseOption) assert.equal(current.checks, 8);
+  if (!caseOption) assert.equal(current.checks, 9);
 }
 if (!caseOption) {
   const source = fs.readFileSync(new URL("../public/modules/photos/manga-page.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
@@ -29,15 +29,22 @@ if (!caseOption) {
       failure: /an unchanged thousand-card poll must do bounded construction outside the retained cards/
     },
     {
-      name: "unchanged shelf metadata work",
+      name: "unchanged shelf sort reuse",
       marker: "const shelf = libraryShelf(view.shelf);",
       replacement: "const shelf = libraryShelf();",
       casePattern: "library cards: unchanged running",
-      failure: /an unchanged shelf snapshot must not rescan mounted comic metadata or covers/
+      failure: /an unchanged shelf snapshot must not rerun the source sort/
+    },
+    {
+      name: "same comic snapshot reuse during sorting",
+      marker: "} else if (record.comic !== comic) updateComicCard(record, comic);",
+      replacement: "} else updateComicCard(record, comic);",
+      casePattern: "library cards: sorting a thousand-card shelf",
+      failure: /sorting the same catalog snapshot must not reread existing card fields or cover slots/
     },
     {
       name: "accepted card metadata updates",
-      marker: "} else updateComicCard(record, comic);",
+      marker: "} else if (record.comic !== comic) updateComicCard(record, comic);",
       replacement: "} // Negative control: keep stale fields on an existing card.",
       casePattern: "library cards: fresh metadata",
       failure: /accepted library metadata must update every visible comic-card field and its accessible name/
@@ -63,5 +70,5 @@ if (!caseOption) {
     }), { name: "AssertionError", message: negative.failure });
     console.log(`PASS negative control detects missing ${negative.name}`);
   }
-  console.log(`Manga library cards passed (${negativeOnly ? 0 : 8} private Chromium families + 6 independent behavior negative controls; synthetic library/add polling and metadata reads)`);
+  console.log(`Manga library cards passed (${negativeOnly ? 0 : 9} private Chromium families + 7 independent behavior negative controls; synthetic library/add polling and metadata reads)`);
 }

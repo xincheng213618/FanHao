@@ -15,9 +15,9 @@ export function listLyricMatches(db, urlOrOptions = {}) {
   if (!query) return emptyLyricSearch(query, limit, offset);
 
   const indexed = Array.from(query.replace(/\s+/gu, "")).length >= 3;
-  const { rows, total } = indexed || db.isTransaction !== false
+  const { rows, total } = db.isTransaction !== false
     ? readLyricPage(db, query, limit, offset, indexed)
-    : readShortLyricSnapshot(db, query, limit, offset);
+    : readLyricSnapshot(db, query, limit, offset, indexed);
   const context = lyricQueryContext(query);
   return {
     query,
@@ -30,10 +30,10 @@ export function listLyricMatches(db, urlOrOptions = {}) {
   };
 }
 
-function readShortLyricSnapshot(db, query, limit, offset) {
+function readLyricSnapshot(db, query, limit, offset, indexed) {
   db.exec("BEGIN");
   try {
-    const page = readLyricPage(db, query, limit, offset, false, true);
+    const page = readLyricPage(db, query, limit, offset, indexed, true);
     db.exec("COMMIT");
     return page;
   } catch (error) {

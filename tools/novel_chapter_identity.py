@@ -110,6 +110,7 @@ def migrate_chapter_schema(conn):
 
 def prepare_chapter_replacement(conn, book_id, incoming):
     book = conn.execute("SELECT catalog_revision FROM novel_books WHERE id = ?", (book_id,)).fetchone()
+    existed = bool(book or conn.execute("SELECT 1 FROM novel_book_deletions WHERE book_id = ?", (book_id,)).fetchone())
     old_chapters = [dict(id=row[0], index=row[1], title=row[2], content=row[3]) for row in conn.execute(
         "SELECT id, chapter_index, title, content FROM novel_chapters WHERE book_id = ? ORDER BY chapter_index", (book_id,))]
     row = conn.execute("SELECT status, reason, chapter_id, chapter_index, scroll_ratio, catalog_revision, anchor_json FROM novel_reading_state WHERE book_id = ?", (book_id,)).fetchone()
@@ -123,7 +124,7 @@ def prepare_chapter_replacement(conn, book_id, incoming):
             progress["title"] = old["title"]
     revision = str(uuid.uuid4())
     result = reconcile_chapters(old_chapters, incoming, book[0] if book else None, revision, progress)
-    return dict(**result, revision=revision, existed=bool(book))
+    return dict(**result, revision=revision, existed=existed)
 
 
 def finish_chapter_replacement(conn, book_id, replacement):

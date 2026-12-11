@@ -22,7 +22,8 @@ import {
 } from "../src/modules/music/server/identity.js";
 import { musicSearchValueMatch, phoneticSearchDocument, phoneticSearchFtsTerm } from "../src/modules/music/server/search.js";
 import { createFileServer } from "../src/platform/server/file-server.js";
-import { buildTrackVersionGroups, getTrackVersionInfo } from "../android-client/www/modules/music/track-versions.js";
+import { audioQualityRank, bestAudioQualityTrack } from "../android-client/www/modules/music/music-state.js";
+import { buildTrackVersionGroups, createTrackVersionGrouping, getTrackVersionInfo } from "../android-client/www/modules/music/track-versions.js";
 import { selectTrackByVersionStrategy, shuffleTrackQueue } from "../android-client/www/modules/music/music-views.js";
 
 globalThis.window = { location: { href: "http://localhost/", search: "", hash: "" } };
@@ -31,9 +32,103 @@ const { routeFromUrl, routeUrl } = await import("../public/js/router.js");
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 const advisories = createVerificationAdvisories("music-scale");
+verifyAudioQualitySelection();
+verifyIncrementalTrackVersionGrouping();
 verifyMusicScaleFixtureCleanupSafety();
 let fixture = null;
 let store = null;
+
+function verifyAudioQualitySelection() {
+  const fallback = { id: "fallback" };
+  const missing = { id: "missing" };
+  const zero = { id: "zero", bitDepth: 0, sampleRate: -1, sizeBytes: NaN };
+  const lossless = { id: "lossless", fileName: "a.WAV", bitDepth: "24", sampleRate: 48_000, sizeBytes: 100 };
+  const tied = { ...lossless, id: "tied", fileName: "b.wav" };
+  const unlimited = { ...lossless, id: "unlimited", sizeBytes: Infinity };
+  const unrankable = { ...lossless, id: "unrankable", bitDepth: "unknown", sizeBytes: Infinity };
+  const sparse = Array(5);
+  sparse[1] = null;
+  sparse[2] = lossless;
+  sparse[4] = unlimited;
+  const legacyWinner = tracks => (Array.isArray(tracks) ? tracks : []).reduce((best, track) => {
+    if (!best) return track;
+    const left = audioQualityRank(track);
+    const right = audioQualityRank(best);
+    const firstDifference = left.findIndex((value, index) => value !== right[index]);
+    return firstDifference >= 0 && left[firstDifference] - right[firstDifference] > 0 ? track : best;
+  }, null) || fallback;
+  for (const tracks of [null, [], Array(3), [null], [missing], [missing, zero], [lossless, tied],
+    [tied, lossless], sparse, [unrankable, unlimited], [lossless, unrankable, unlimited], [lossless, undefined, zero]]) {
+    assert.equal(bestAudioQualityTrack(tracks, fallback), legacyWinner(tracks), "quality selection should return the same object as the legacy reduction");
+  }
+
+  const reads = Array(64).fill(0);
+  const candidates = reads.map((_, index) => ({
+    id: String(index),
+    title: "Track",
+    bitDepth: 64 - index,
+    get codec() {
+      reads[index] += 1;
+      return "FLAC";
+    }
+  }));
+  assert.equal(bestAudioQualityTrack(candidates.slice(0, 1)), candidates[0]);
+  assert.equal(reads[0], 0, "a single candidate needs no quality score");
+  assert.equal(selectTrackByVersionStrategy(candidates, "quality", fallback), candidates[0]);
+  assert.equal(reads.reduce((total, count) => total + count, 0), candidates.length, "quality strategy should rank each candidate once");
+  assert.ok(reads.every(count => count === 1), "no candidate should be repeatedly ranked while it leads");
+  reads.fill(0);
+  candidates.at(-1).bitDepth = 96;
+  const live = { id: "live", title: "Track (Live)", codec: "FLAC", bitDepth: 128 };
+  assert.equal(selectTrackByVersionStrategy([...candidates, live], "original", fallback), candidates.at(-1), "a later selection should read the current original's quality metadata");
+  assert.ok(reads.every(count => count === 1), "original strategy should rank each original once");
+  const remix = { id: "remix", title: "Track (Remix)" };
+  assert.equal(selectTrackByVersionStrategy([live, remix], "original", remix), remix, "original strategy should retain its fallback when no original is available");
+}
+
+function verifyIncrementalTrackVersionGrouping() {
+  const groupTracks = createTrackVersionGrouping();
+  const track = (id, title, artist = "Fixture Artist") => Object.freeze({ id, title, artist });
+  const live = track("live", "Echo (Live)");
+  const other = track("other", "Another Song");
+  const secondLive = track("live", "Echo (Concert)");
+  const original = track("original", "Echo");
+  const acoustic = track("acoustic", "Echo (Acoustic)");
+  const remix = track("remix", "Echo (Remix)");
+  const first = Object.freeze([live, , other, secondLive, null, track("unknown", "Echo", "待识别")]);
+  const appended = Object.freeze(first.concat(original, acoustic, remix, track("live", "Unrelated")));
+  const sameKey = Object.freeze(appended.with(0, track("live", "ＥＣＨＯ (Live)", " FIXTURE ARTIST ")));
+  const changedKey = Object.freeze(sameKey.with(0, track("live", "Echo (Li·ve)")));
+  const shifted = Object.freeze(changedKey.toSpliced(2, 1));
+  const rebased = Object.freeze([track("live", "Echo (Demo)"), track("other", "Another Song (Live)")]);
+  const snapshots = [];
+  const verify = (tracks, previousTracks) => {
+    const expected = buildTrackVersionGroups(tracks);
+    const actual = groupTracks(tracks, previousTracks);
+    assert.deepEqual(actual, expected, "incremental grouping preserves complete canonical group output");
+    for (const group of actual) {
+      for (const { track, index } of group.versions) assert.equal(track, tracks[index], "grouping preserves the source track object and position");
+    }
+    snapshots.push({ actual, expected });
+    return actual;
+  };
+
+  verify(first);
+  const appendedGroups = verify(appended, first);
+  assert.deepEqual(appendedGroups[0].tracks, [original, acoustic, live, secondLive, remix], "version kind and original position both determine order");
+  assert.deepEqual(groupTracks(appended), appendedGroups, "a repeated snapshot returns identical grouping content");
+  assert.equal(verify(sameKey, appended)[0].artist, " FIXTURE ARTIST ", "group display metadata comes from the earliest member");
+  assert.deepEqual(verify(changedKey, sameKey).slice(0, 3).map(group => group.key), ["echo(live)|fixtureartist", "anothersong|fixtureartist", "echo|fixtureartist"]);
+  verify(shifted, changedKey);
+  verify(rebased);
+  verify(Object.freeze([]), rebased);
+  verify(appended, first); // This continuation's supplied prefix is no longer the current snapshot.
+  for (const { actual, expected } of snapshots) assert.deepEqual(actual, expected, "a later grouping must not mutate an earlier snapshot");
+
+  const fresh = buildTrackVersionGroups(appended);
+  assert.notEqual(fresh[0], appendedGroups[0], "the public builder returns fresh group records");
+  assert.notEqual(fresh[0].versions[0].info, appendedGroups[0].versions[0].info, "the public builder returns fresh version info");
+}
 
 try {
   fixture = createMusicScaleFixture();
@@ -92,6 +187,40 @@ try {
     { id: "unknown-a", title: "同名歌曲", artist: "未知歌手" },
     { id: "unknown-b", title: "同名歌曲", artist: "未知歌手" }
   ]).length, 2, "unknown artists should not be merged into a speculative version group");
+
+  const editedVersionTrack = { id: "shared-id", title: "", fileName: "Ｂｅｌｉｅｆ（现场版）", artist: " Ｓ．Ｈ．Ｅ " };
+  const expectedLiveVersion = {
+    baseTitle: "Belief", descriptor: "现场版", kind: "live", label: "现场版", key: "belief|s.h.e"
+  };
+  const liveVersion = getTrackVersionInfo(editedVersionTrack);
+  assert.deepEqual(liveVersion, expectedLiveVersion, "file name fallback should normalize full-width metadata");
+  liveVersion.label = "changed by caller";
+  assert.deepEqual(getTrackVersionInfo(editedVersionTrack), expectedLiveVersion, "version info should be fresh on each call");
+  const liveGroup = buildTrackVersionGroups([editedVersionTrack])[0];
+  liveGroup.versions[0].info.kind = "original";
+  const nextLiveGroup = buildTrackVersionGroups([editedVersionTrack])[0];
+  assert.deepEqual(nextLiveGroup.versions[0].info, expectedLiveVersion, "group info should be fresh on each call");
+  assert.equal(nextLiveGroup.primary, editedVersionTrack, "grouping should preserve the track object");
+
+  editedVersionTrack.title = "Belief - Remix";
+  assert.deepEqual(getTrackVersionInfo(editedVersionTrack), {
+    baseTitle: "Belief", descriptor: "Remix", kind: "remix", label: "Remix", key: "belief|s.h.e"
+  }, "the same track object should reflect edited title metadata");
+  const sameIdTrack = { id: editedVersionTrack.id, title: "Other (Acoustic)", artist: "S.H.E" };
+  assert.deepEqual(getTrackVersionInfo(sameIdTrack), {
+    baseTitle: "Other", descriptor: "Acoustic", kind: "acoustic", label: "不插电", key: "other|s.h.e"
+  }, "a track ID can occur on different track objects with different metadata");
+  assert.deepEqual(buildTrackVersionGroups([editedVersionTrack, sameIdTrack]).map((group) => group.key), ["belief|s.h.e", "other|s.h.e"]);
+
+  const editedArtist = ["Artist One"];
+  editedVersionTrack.artist = editedArtist;
+  assert.equal(getTrackVersionInfo(editedVersionTrack).key, "belief|artistone");
+  editedArtist[0] = " 待识别 ";
+  assert.equal(getTrackVersionInfo(editedVersionTrack).key, "id:shared-id", "in-place edits to non-string artist metadata should update the fallback key");
+  editedVersionTrack.id = 47;
+  assert.equal(getTrackVersionInfo(editedVersionTrack).key, "id:47", "fallback keys should use the current track ID");
+  editedVersionTrack.id = "";
+  assert.equal(getTrackVersionInfo(editedVersionTrack).key, "id:Belief - Remix", "an empty track ID should fall back to the full title");
 
   assert.equal(explicitMusicLanguageForArtist("S.H.E"), "中文");
   assert.equal(explicitMusicLanguageForArtist("坂本龍一"), "日文");
@@ -430,9 +559,9 @@ try {
   assert.match(webActionsSource, /const progressWriter = createMusicProgressWriter\(\{[\s\S]*?api\.setProgress\(record\.trackId[\s\S]*?progressWriter\.reportPlayed\([\s\S]*?progressWriter\.save\(record/, "Web progress and played writes must use the shared per-track writer");
   assert.match(webProgressWriterSource, /playedQueue\.push\([\s\S]*?pendingProgressVersion[\s\S]*?function nextAction\([\s\S]*?isRetryableWriteBusy\(error\)/, "Web progress writer must serialize ordered played tokens with coalesced progress");
   assert.match(webActionsSource, /view\.appendArtistPage\([\s\S]*?view\.appendAlbumPage\([\s\S]*?view\.appendLibraryTrackPage\(/, "pagination must delegate bounded DOM appends to the view");
-  assert.match(webActionsSource, /!appendedInPlace && !view\.refreshMusicLibraryContent\(\)/, "completed searches must prefer a local library refresh");
+  assert.match(webActionsSource, /!appendedInPlace && !view\.refreshMusicLibraryContent\([^)]*\)\) view\.refresh\(\)/, "completed catalogue reads must prefer a local library refresh");
   assert.match(webPageSource, /function refreshMusicLibraryContent\([\s\S]*?currentPanel\.replaceWith\(nextPanel\);\s*refreshLibrarySidebars\(\)/, "search results should replace only the central panel and sidebar facets");
-  assert.match(webPageSource, /function refreshMusicLibraryContent\([\s\S]*?captureMusicInputFocus\(\)[\s\S]*?restoreMusicInputFocus\(retained \? currentPanel : nextPanel, inputFocus\)/, "local refresh must preserve search focus and selection in the retained or replaced panel");
+  assert.match(webPageSource, /function refreshMusicLibraryContent\([\s\S]*?captureMusicInputFocus\(\)[\s\S]*?restoreMusicInputFocus\(retained \? currentPanel : nextPanel, inputFocus(?:, appendStart)?\)/, "local refresh must preserve search focus and selection in the retained or replaced panel");
   assert.match(webPageSource, /function appendLibraryTrackPage\([\s\S]*?document\.createDocumentFragment\(\)[\s\S]*?table\.append\(fragment\)/, "track pagination must append one fragment");
   assert.match(webPageSource, /function appendArtistPage\([\s\S]*?document\.createDocumentFragment\(\)[\s\S]*?grid\.append\(fragment\)/, "artist pagination must append one fragment");
   assert.match(webPageSource, /function appendAlbumPage\([\s\S]*?document\.createDocumentFragment\(\)[\s\S]*?grid\.append\(fragment\)/, "album pagination must append one fragment");
@@ -490,7 +619,7 @@ try {
   assert.match(androidMusicCollectionViewSource, /music-mobile-collection-album-list/);
   assert.match(androidClient, /匹配度/);
   assert.match(androidClient, /collapseDuplicateTracks\(rawTracks\)/);
-  assert.match(androidClient, /duplicateCount: group\.tracks\.length/);
+  assert.match(androidMusicStateSource, /duplicateCount: group\.ids\.length/);
   assert.match(androidClient, /rawLoaded: rawTracks\.length/);
   assert.match(androidClient, /const searchFocused = Boolean\(state\.searchOpen \|\| state\.query\)/);
   assert.match(androidMusicViewSource, /if \(searchFocused\) \{\s*shell\.append\(renderSearchSurface\(\), renderSearchContentRegion\(\)\);\s*\} else \{/, "Android music search should keep dedicated mounted search and content regions");
@@ -498,14 +627,8 @@ try {
   assert.match(androidMusicHomeViewSource, /function isHomeView\(\)[\s\S]*?state\.dashboard[\s\S]*?label: "歌曲"[\s\S]*?dashboard: false/, "Android music quick access should leave the dashboard for the contextual song library");
   assert.match(androidApp, /const dashboard = !\["0", "false", "no"\][\s\S]*?\.\.\.\(!dashboard \? \{ dashboard: "0" \} : \{\}\)[\s\S]*?dashboard: query\.get\("dashboard"\)/, "Android navigation must preserve the music dashboard flag through sanitized and restored routes");
   assert.match(androidMusicViewSource, /if \(home\) \{[\s\S]*?renderQuickAccess\(\)[\s\S]*?renderSmartPlaylists\(\)[\s\S]*?\} else \{[\s\S]*?renderTabs\(\), renderControls\(\)[\s\S]*?renderTrackList\(\)/, "Android music should keep dashboard sections separate from the contextual track browser");
-  const collectionSurface = androidMusicViewSource.match(/else if \(playlistDetail \|\| autoCollectionDetail\) \{([\s\S]*?)\} else if \(focusedLibrary\)/)?.[1];
-  assert.ok(collectionSurface, "playlist and auto-collection details must have a dedicated view branch");
-  assert.match(collectionSurface, /renderPlaylistHero\(\), renderPlaylistListHeader\(\)/);
-  assert.match(collectionSurface, /renderAutoCollectionHero\(\), renderAutoCollectionListHeader\(\)/);
-  assert.match(collectionSurface, /renderCollectionSearch\(search\), renderCollectionSearchResults\(search\)/);
-  assert.doesNotMatch(collectionSurface, /renderTabs\(|renderControls\(/, "collection pages must not render generic library controls");
-  assert.match(androidMusicViewSource, /function renderCollectionSearchResults\([\s\S]*?playlist \? renderPlaylistEmpty\(\) : renderAutoCollectionEmpty\(\)/,
-    "collection search must preserve the corresponding empty state");
+  assert.match(androidMusicViewSource, /const playlistDetail = isPlaylistDetailView\(\);\s*const autoCollectionDetail = isAutoCollectionView\(\);[\s\S]*?else if \(playlistDetail \|\| autoCollectionDetail\) \{\s*if \(playlistDetail\) shell\.append\(renderPlaylistHero\(\), renderPlaylistListHeader\(\)\);\s*else shell\.append\(renderAutoCollectionHero\(\), renderAutoCollectionListHeader\(\)\);\s*const search = collectionSearchSnapshot\(\);\s*shell\.append\(renderCollectionSearch\(search\), renderCollectionSearchResults\(search\)\);/, "Android playlist and auto-collection details should use specific heroes and shared collection search instead of global library tabs");
+  assert.match(androidMusicViewSource, /function renderCollectionSearchResults\([\s\S]*?else content = playlist \? renderPlaylistEmpty\(\) : renderAutoCollectionEmpty\(\);/, "Android collection search should retain each collection type's dedicated empty state");
   assert.match(androidMusicViewSource, /const focusedLibrary = focusedLibraryView\.isFocusedLibraryView\(\)[\s\S]*?else if \(focusedLibrary\) \{[\s\S]*?renderHeader\(openMusicSearch\), focusedLibraryView\.renderToolbar\(\)[\s\S]*?renderTrackList\(\)/, "Android favorites and all-songs pages should bypass the generic search, library hero, tabs, and duplicate list heading");
   assert.match(androidMusicViewSource, /const collectionBrowser = collectionView\.isCollectionBrowserView\(\)[\s\S]*?else if \(collectionBrowser\) \{[\s\S]*?renderBrowserHeader\(openMusicSearch\)[\s\S]*?renderBrowserToolbar\(\)[\s\S]*?renderBrowserContent\(\)/, "Android artist and album browsers should bypass the generic search launcher, library hero, and five-mode tab row");
   assert.match(androidMusicViewSource, /const detail = collectionView\.isCollectionDetailView\(\)[\s\S]*?if \(detail\) \{[\s\S]*?collectionView\.renderDetailHero\(\), collectionView\.renderDetailListHeader\(\), renderTrackList\(\)/, "Android artist and album details should compose one identity hero and one song-list header");
@@ -613,11 +736,10 @@ try {
   assert.match(androidClient, /\{ scope: "all", label: "综合" \}[\s\S]*?\{ scope: "songs", label: "歌曲" \}[\s\S]*?\{ scope: "lyrics", label: "歌词" \}[\s\S]*?function renderSearchOverview\(\)/, "Android music search should expose unified, song, and lyric result scopes");
   assert.match(androidClient, /Promise\.allSettled\(\[[\s\S]*?\/api\/music\/artists[\s\S]*?\/api\/music\/albums/, "Android unified search should fetch filtered artist and album matches together");
   assert.match(androidClient, /function renderSearchOverview\(\)[\s\S]*?bestSearchMatch\(data\)[\s\S]*?renderBestSearchMatch\(best\)[\s\S]*?music-mobile-search-album-rail/, "Android unified search should select the strongest typed entity before related results");
-  assert.match(androidClient, /function renderBestSearchMatch\(best\)[\s\S]*?searchVersionGroupForTrack\(item\)[\s\S]*?选择版本[\s\S]*?renderSearchVersionRail\(versionGroup\)/, "Android best matches should expose same-song versions without leaving the unified result page");
-  assert.match(androidClient, /function renderSearchVersionChoice\(track, group, options = \{\}\)[\s\S]*?getTrackVersionInfo\(track\)[\s\S]*?playSearchTrackVersion\(track, group\.tracks\)/, "Android version choices should label and play the selected concrete track");
+  assert.match(androidClient, /function renderBestSearchMatch\(best\)[\s\S]*?searchVersionGroupForTrack\(item\)[\s\S]*?选择版本[\s\S]*?renderSearchVersionChoices\(versionGroup, true\)/, "Android best matches should expose same-song versions without leaving the unified result page");
+  assert.match(androidClient, /function renderSearchVersionChoice\(track, group, options\)[\s\S]*?getTrackVersionInfo\(track\)[\s\S]*?playSearchTrackVersion\(track, group\.tracks\)/, "Android version choices should label and play the selected concrete track");
   assert.match(androidClient, /function renderSearchSongResults\(options = \{\}\)[\s\S]*?currentSearchVersionGroups\(tracks\)[\s\S]*?versionGroups: visibleGroups/, "Android song search should group recognized versions before rendering bounded previews");
-  assert.match(androidClient, /function renderSearchTrackVersionGroup\(group, index\)[\s\S]*?searchExpandedVersionGroups[\s\S]*?renderSearchVersionChoice\(track, group\)/, "Android song results should expand a version group into directly playable choices");
-  assert.match(androidClient, /function toggleSearchTrackVersionGroup\(key\)[\s\S]*?searchExpandedVersionGroups\.delete[\s\S]*?searchExpandedVersionGroups\.add[\s\S]*?refreshMountedSearchUi\(\)/, "Android version expansion should preserve the mounted search and player surfaces");
+  assert.match(androidClient, /function renderSearchTrackVersionGroup\(group, index\)[\s\S]*?searchExpandedVersionGroups[\s\S]*?renderSearchVersionChoices\(group\)/, "Android song results should expand a version group into directly playable choices");
   assert.match(androidClient, /MUSIC_REMEMBER_VERSION_KEY = "fanhao\.android\.music\.rememberVersionChoices"[\s\S]*?MUSIC_VERSION_PREFERENCES_KEY = "fanhao\.android\.music\.versionPreferences"[\s\S]*?MUSIC_VERSION_STRATEGY_KEY = "fanhao\.android\.music\.versionStrategy"[\s\S]*?rememberVersionChoices: readRememberVersionChoicesPreference\(\)[\s\S]*?versionStrategy: readVersionStrategyPreference\(\)/, "Android music should persist per-song version memory and the global version strategy independently from the playback queue");
   assert.match(androidClient, /function preferredTrackForVersionGroup\(group, fallback = null\)[\s\S]*?rememberedTrackForVersionGroup\(group\)[\s\S]*?selectTrackByVersionStrategy\(tracks, state\.versionStrategy, defaultTrack\)/, "Android search should let a remembered concrete version override the global strategy and safe fallback");
   assert.match(androidClient, /function rememberedTrackForVersionGroup\(group\)[\s\S]*?state\.rememberVersionChoices[\s\S]*?versionPreferenceKey\(group\.key\)[\s\S]*?tracks\.find/, "Android search should resolve remembered versions only when version memory is enabled");
@@ -711,7 +833,7 @@ try {
   assert.match(androidClient, /function restorePlaybackQueue\(renderGuard = null\)[\s\S]*?readPlaybackQueuePreference\(\)[\s\S]*?state\.queue = queue[\s\S]*?openTrack\(trackId, \{ autoplay: false, renderGuard \}\)/, "Android music should restore the saved queue and selected track without autoplay");
   assert.match(androidMusicViewSource, /function restorePlaybackQueue\(renderGuard = null\) \{\s*if \(!state\.resumeQueue \|\| state\.current \|\| state\.loading \|\| ownsBatchPlaybackQueue\(\)\) return false;/, "Android queue restoration should work from restored browse and search routes without replacing a batch queue");
   assert.match(androidClient, /function rememberPlaybackQueue\(\)[\s\S]*?writePlaybackQueuePreference\(\{[\s\S]*?currentTrackId:[\s\S]*?queue:/, "Android music should persist the current track and a bounded playback queue");
-  assert.match(androidMusicViewSource, /const progressWriter = createMusicProgressWriter\(\{[\s\S]*?sendMusicProgress\(record, played\)[\s\S]*?progressWriter\.save\(record, \{ delayMs: 800 \}\)/, "Android playback progress must call its shared writer and captured transport");
+  assert.match(androidMusicViewSource, /const writeProgress = \(record, played, keepalive = false\) => sendMusicProgress\(record, played, keepalive\)[\s\S]*?const progressWriter = createMusicProgressWriter\(\{\s*send: writeProgress,\s*sendKeepalive\(record, played\) \{ return writeProgress\(record, played, true\); \}[\s\S]*?progressWriter\.save\(record, \{ delayMs: 800 \}\)/, "Android playback progress must call its shared writer and captured transport for normal and keepalive saves");
   const androidProgressTransport = fs.readFileSync(path.join(root, "android-client", "www", "modules", "music", "progress-transport.js"), "utf8");
   assert.match(androidProgressTransport, /fetchJson\(record\.activeUrl,[\s\S]*?encodeURIComponent\(record\.trackId\)[\s\S]*?accountScope/, "Android progress transport must preserve server and account ownership");
   assert.match(androidMusicProgressWriterSource, /playedQueue\.push\([\s\S]*?pendingProgressVersion[\s\S]*?function nextAction\([\s\S]*?isRetryableWriteBusy\(error\)/, "Android progress writer must serialize ordered played tokens with coalesced progress");

@@ -244,6 +244,43 @@ try {
   await page.waitForURL((url) => url.searchParams.get("sort") === "release");
   await rows.first().getByRole("heading", { name: "来源作品 2", exact: true }).waitFor();
 
+  await search.fill("vol.019");
+  await search.press("Enter");
+  await rows.getByRole("heading", { name: "已有作品" }).waitFor();
+  const beforeIme = requests.filter((path) => path === "/api/photo-catalog").length;
+  const ime = await search.evaluate((input) => {
+    const query = () => new URL(location.href).searchParams.get("q");
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    input.value = "zhongwen";
+    input.form.requestSubmit();
+    const afterSubmit = query();
+    input.value = "";
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    const afterClear = query();
+    input.value = "已有作品";
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    const enter = new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true });
+    input.dispatchEvent(enter);
+    input.form.requestSubmit();
+    const afterCandidateEnter = query();
+    input.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+    return { afterSubmit, afterClear, afterCandidateEnter, nativeEnter: !enter.defaultPrevented, draft: input.value };
+  });
+  assert.deepEqual(ime, {
+    afterSubmit: "vol.019", afterClear: "vol.019", afterCandidateEnter: "vol.019", nativeEnter: true, draft: "已有作品"
+  }, "IME confirmation and temporary clearing must preserve the committed catalogue search");
+  assert.equal(requests.filter((path) => path === "/api/photo-catalog").length, beforeIme);
+  assert.equal(await rows.getByRole("heading", { name: "已有作品" }).count(), 1);
+  await go();
+  await page.waitForURL((url) => url.searchParams.get("q") === "已有作品");
+  await rows.getByRole("heading", { name: "已有作品" }).waitFor();
+  await search.evaluate((input) => {
+    input.value = "";
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForURL((url) => !url.searchParams.has("q"));
+  await directory.getByText("已显示 40 / 42 部作品").waitFor();
+
   holdQuery = new Promise((resolve) => { releaseQuery = resolve; });
   const queryStarted = new Promise((resolve) => { heldQueryStarted = resolve; });
   const queryFinished = new Promise((resolve) => { heldQueryFinished = resolve; });
@@ -387,11 +424,49 @@ try {
       { status: "imported", post_id: 12345, sequence: 2, rar_path: path.join(temp.tempDir, "missing.rar"), bytes: 17, image_count: 30 }
     ]
   };
-  await intake.getByLabel("选择清单文件（选填）").setInputFiles({
+  const manifestFile = intake.getByLabel("选择清单文件（选填）");
+  const manifestDraft = intake.getByLabel("JSON 清单", { exact: true });
+  await manifestFile.setInputFiles({
     name: "fixture.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(manifest))
   });
+  await page.waitForFunction((contents) => document.querySelector('#intake-preview-form textarea[name="manifest"]').value === contents, JSON.stringify(manifest));
+
+  await page.evaluate(() => {
+    const readFile = File.prototype.text;
+    File.prototype.text = function () {
+      if (this.name !== "delayed.json") return readFile.call(this);
+      return new Promise((resolve, reject) => { window.__manifestRead = { resolve, reject }; });
+    };
+  });
+  const selectDelayedManifest = async () => {
+    await page.evaluate(() => { window.__manifestRead = null; });
+    await manifestFile.setInputFiles({ name: "delayed.json", mimeType: "application/json", buffer: Buffer.from("synthetic old file") });
+    await page.waitForFunction(() => Boolean(window.__manifestRead));
+  };
+  await selectDelayedManifest();
+  assert.equal(await previewButton.isDisabled(), true);
+  const manualManifest = JSON.stringify(manifest, null, 2);
+  await manifestDraft.fill(manualManifest);
+  const canPreviewEditedDraft = await previewButton.isEnabled();
+  await page.evaluate(() => window.__manifestRead.resolve("obsolete file content"));
+  assert.equal(await manifestDraft.inputValue(), manualManifest, "a late file read must not overwrite a subsequently edited JSON draft");
+  assert.equal(canPreviewEditedDraft, true, "the manual draft can be previewed before the abandoned read finishes");
+  assert.equal(await manifestFile.inputValue(), "");
+
+  await selectDelayedManifest();
+  await intake.getByLabel("资料来自").selectOption("local");
+  assert.equal(await previewButton.isEnabled(), true, "a pending JSON file cannot block another import mode");
+  await preview();
+  await choices.getByRole("heading", { name: "校正本地标题" }).waitFor();
+  assert.equal(calls.at(-1).body.mode, "local");
+  await page.evaluate(() => window.__manifestRead.reject(new Error("obsolete file failure")));
+  assert.doesNotMatch(await intake.locator("#intake-status").textContent(), /读取清单文件失败/);
+  await intake.getByLabel("资料来自").selectOption("manifest");
+  assert.equal(await manifestFile.inputValue(), "", "the failed file can be selected again on returning to the manifest mode");
+  assert.equal(await manifestDraft.inputValue(), manualManifest);
   await preview();
   await choices.getByText("当前套图索引未找到清单中的压缩包").waitFor();
+  assert.deepEqual(calls.at(-1).body, { mode: "manifest", manifest });
   assert.equal(await choices.getByRole("checkbox", { name: "选择此条入库" }).count(), 1);
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "catalog and preview fit a 320px viewport");
   await confirmation.check();

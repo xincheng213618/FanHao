@@ -1,15 +1,15 @@
-import { deleteJson, fetchJson, postJson } from "../../js/api.js?v=assets-c4f42b9a8348";
-import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c4f42b9a8348";
+import { deleteJson, fetchJson, postJson } from "../../js/api.js?v=assets-c54e60da5230";
+import { cacheAgeText, clearCachedJsonByPrefix, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c54e60da5230";
 import { formatBytes, formatNumber } from "../../js/format.js";
-import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-c4f42b9a8348";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
+import { deleteLocalNovelEntry, loadLocalNovelSummaries, readLocalNovelSummary, readLocalNovelCatalog, readLocalNovelChapter, readLocalNovelEntry, saveLocalNovelEntry, saveLocalNovelProgress, listLocalNovelRecoveryBooks, readLocalNovelRecoveryEntry } from "../../js/local-novels.js?v=assets-c54e60da5230";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c4f42b9a8348";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c54e60da5230";
 import { openChapterSearch } from "./chapter-search.js";
 import { createBookTextSearch } from "./book-text-search.js";
 import { openNovelReadLater, readNovelReadLater, toggleNovelReadLater } from "./read-later.js";
 import { mountNovelBookmarks } from "./bookmarks.js";
-import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js?v=assets-c4f42b9a8348";
+import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js?v=assets-c54e60da5230";
 
 const NOVEL_SETTINGS_KEY = "fanhao.android.novel.settings";
 const NOVEL_SORT_STORAGE_KEY = "fanhao.android.novelSort";
@@ -21,6 +21,7 @@ const NOVEL_READING_CHARS_PER_MINUTE = 450;
 const NOVEL_REMOTE_PAGE_SIZE = 80;
 const NOVEL_AUTHOR_PAGE_SIZE = 60;
 const NOVEL_CHAPTER_PREFETCH_LIMIT = 6;
+const NOVEL_FAILED_PROGRESS_LIMIT = 32;
 const NOVEL_SORT_OPTIONS = Object.freeze([
   { value: "updated", label: "最近更新" },
   { value: "progress", label: "最近阅读" },
@@ -106,11 +107,13 @@ export function createNovelViews(context) {
   const remoteChapterPrefetchRequests = new Map();
   const localProgressWriteIds = new Map();
   const remoteProgressWrites = new Map();
+  const failedRemoteProgress = new Map();
   let progressWriteId = 0;
   let chapterSearch = null;
   let pendingTextMatch = null;
   let readerBookmarkSheet = null;
   let pendingReaderBookmark = null;
+  let pendingReaderContinuation = null;
   const bookTextSearch = createBookTextSearch({ formatNumber });
   const readerState = {
     active: false,
@@ -175,6 +178,7 @@ export function createNovelViews(context) {
       bookTextSearch.close();
       if (event?.detail?.view !== "novelReader" || !matchesReaderChapterRoute(pendingTextMatch, event.detail.params)) pendingTextMatch = null;
       if (event?.detail?.view !== "novelReader" || !matchesReaderChapterRoute(pendingReaderBookmark, event.detail.params)) pendingReaderBookmark = null;
+      if (event?.detail?.view !== "novelReader" || !matchesReaderChapterRoute(pendingReaderContinuation, event.detail.params)) pendingReaderContinuation = null;
     };
     window.addEventListener("fanhaoViewWillRender", leave);
     window.addEventListener("fanhaoViewChanged", (event) => {
@@ -182,10 +186,14 @@ export function createNovelViews(context) {
     });
     window.addEventListener("pagehide", leave);
     window.addEventListener("fanhaoAccountOwnerChanged", (event) => {
+      for (const [key, candidate] of failedRemoteProgress) {
+        if (!isAccountOwnerCurrent(candidate.account)) failedRemoteProgress.delete(key);
+      }
       if (event.detail?.current?.origin !== captureAccountOwner(getActiveUrl()).origin) return;
       bookTextSearch.reset();
       pendingTextMatch = null;
       if (pendingReaderBookmark?.account) pendingReaderBookmark = null;
+      pendingReaderContinuation = null;
       if (readerState.session?.bookmarkAccount) {
         closeReaderBookmarks();
         scheduleReaderMenuAutoHide();
@@ -450,12 +458,19 @@ export function createNovelViews(context) {
   }
 
   function readNovelCollectionRemote(baseUrl, path, signal, accountScope) {
-    const cached = readCachedJson(baseUrl, path).catch(() => null);
-    // The fresh read can settle before local or cached data is ready to merge.
+    const cached = readCachedJson(baseUrl, path).then(entry => ({ cached: entry }), () => ({ cached: null }));
     const fresh = fetchJson(baseUrl, path, { timeoutMs: 16000, signal, accountScope }).then(
       data => ({ data }), error => ({ error })
     );
-    return { cached, fresh };
+    return { cached, fresh, first: Promise.race([cached, fresh]) };
+  }
+
+  async function settleNovelCollectionRemote(remote, showCached) {
+    const first = await remote.first;
+    if ("data" in first && ownsNovelPayload(first.data)) return first;
+    const { cached } = "cached" in first ? first : await remote.cached;
+    showCached(cached);
+    return remote.fresh;
   }
 
   function ownsNovelPayload(data) {
@@ -497,17 +512,14 @@ export function createNovelViews(context) {
     if (!isActive()) return;
     renderNovelListData(mergeNovelListData({}, page.localData));
     if (!remote) return;
-    const cached = await remote.cached;
-    if (!isActive()) return;
-    if (cached?.payload?.books && ownsNovelPayload(cached.payload) && canUseRemotePayload(activeUrl, cached.payload)) {
-      rememberRemoteSourceRealm(activeUrl, cached.payload, { cached: true });
-      renderedCache = true;
-      page.remoteData = cached.payload; page.remoteCache = cached;
-      renderNovelListData(mergeNovelListData(page.remoteData, page.localData), cached);
-    }
-
     try {
-      const result = await remote.fresh;
+      const result = await settleNovelCollectionRemote(remote, cached => {
+        if (!isActive() || !cached?.payload?.books || !ownsNovelPayload(cached.payload) || !canUseRemotePayload(activeUrl, cached.payload)) return;
+        rememberRemoteSourceRealm(activeUrl, cached.payload, { cached: true });
+        renderedCache = true;
+        page.remoteData = cached.payload; page.remoteCache = cached;
+        renderNovelListData(mergeNovelListData(page.remoteData, page.localData), cached);
+      });
       if (!isActive()) return;
       if ("error" in result) throw result.error;
       const { data } = result;
@@ -703,16 +715,15 @@ export function createNovelViews(context) {
         recordLocalLibraryError(page, error, page.refreshLocal);
       }
       if (!current()) return;
-      const cached = await remote.cached;
-      if (!current()) return;
-      if (cached?.payload?.books && canUseRemotePayload(page.sourceUrl, cached.payload)) {
+      const result = await settleNovelCollectionRemote(remote, cached => {
+        if (!current() || !cached?.payload?.books || !ownsNovelPayload(cached.payload) || !canUseRemotePayload(page.sourceUrl, cached.payload)) return;
         rememberRemoteSourceRealm(page.sourceUrl, cached.payload, { cached: true });
         publish(cached.payload, cached);
-      }
-      const result = await remote.fresh;
+      });
       if (!current()) return;
       if ("error" in result) throw result.error;
       const { data } = result;
+      if (!ownsNovelPayload(data)) return;
       rememberRemoteSourceRealm(page.sourceUrl, data);
       writeCachedJson(page.sourceUrl, path, data).catch(() => {});
       publish(data);
@@ -1298,6 +1309,7 @@ export function createNovelViews(context) {
     if (!book?.id || isLocalBookId(book.id)) return book;
     const entry = cachedRemoteEntryForSourceId(book.id, book.sourceRealm);
     const cachedBook = entry?.book;
+    const pendingProgress = cachedBook ? null : pendingRemoteReaderProgress(book)?.progress;
     const marked = {
       ...book,
       cachedLocal: Boolean(cachedBook),
@@ -1305,7 +1317,7 @@ export function createNovelViews(context) {
       cachedAt: cachedBook?.cachedAt || entry?.updatedAt || cachedBook?.updatedAt || "",
       localProgress: cachedBook?.progress || null,
       localProgressRecovery: cachedBook?.progressRecovery || null,
-      progress: book.progress || (book.progressRecovery ? null : cachedBook?.progress) || null
+      progress: pendingProgress || book.progress || (book.progressRecovery ? null : cachedBook?.progress) || null
     };
     remoteBookOrigins.set(marked, { sourceUrl: getActiveUrl(), page: novelPage });
     return marked;
@@ -2105,6 +2117,7 @@ export function createNovelViews(context) {
   }
 
   function openNovelBookActions(book = {}, savedScope) {
+    const page = novelPage;
     const localBook = Boolean(book.local || isLocalBookId(book.id));
     const cachedRemote = Boolean(book.cachedLocal && !localBook);
     const sheet = openMobileActionSheet({
@@ -2138,13 +2151,13 @@ export function createNovelViews(context) {
           label: "移除离线缓存",
           variant: "danger wide",
           hidden: !cachedRemote,
-          select: () => removeCachedRemoteBook(book)
+          select: () => { if (page?.isActive()) return removeCachedRemoteBook(book); }
         },
         {
           label: localBook ? "从手机书架移除" : "删除小说",
           variant: "danger wide",
           closeOnSelect: false,
-          select: (_value, button, close) => deleteNovelBook(book, button, close)
+          select: (_value, button, close) => { if (page?.isActive()) return deleteNovelBook(book, button, close); }
         }
       ]
     });
@@ -2231,7 +2244,13 @@ export function createNovelViews(context) {
       await renderLocalNovelDetail(bookId, page);
       return;
     }
+    if (!isActive()) return;
 
+    // Read live metadata while checking the legacy detail and offline copy.
+    // Keep either outcome owned by this page until those fallbacks are known.
+    const freshDetail = fetchJson(activeUrl, path, { timeoutMs: 16000, signal: isActive.signal }).then(
+      data => ({ data }), error => ({ error })
+    );
     let sourceRealm = expectedRealm || await readRemoteSourceRealm(activeUrl);
     const cached = expectedRealm ? null : await readCachedJson(activeUrl, fullDetailPath).catch(() => null);
     if (!isActive()) return;
@@ -2247,8 +2266,10 @@ export function createNovelViews(context) {
     if (!isActive()) return;
 
     try {
-      const data = await fetchJson(activeUrl, path, { timeoutMs: 16000, signal: isActive.signal });
+      const result = await freshDetail;
       if (!isActive() || page.preferRecoveredLocal) return;
+      if ("error" in result) throw result.error;
+      const { data } = result;
       const account = accountPayloadOwner(data) || captureAccountOwner(activeUrl);
       if (!isAccountOwnerCurrent(account)) return;
       if (!matchesRemotePayload(data, bookId, expectedRealm || undefined)) {
@@ -2357,11 +2378,14 @@ export function createNovelViews(context) {
     const remotePaged = Boolean(options.remotePaged);
     const suffix = cacheEntry ? ` · 缓存 ${cacheAgeText(cacheEntry.updatedAt)}` : "";
 
-    if (String(detailState.book?.id || "") !== String(book.id || "")) detailState.progressChapterTitle = "";
+    const detailProgressIndex = Number((book.localProgress || book.progress)?.chapterIndex || 0);
+    const previousProgressIndex = Number((detailState.book?.localProgress || detailState.book?.progress)?.chapterIndex || 0);
+    if (String(detailState.book?.id || "") !== String(book.id || "") || previousProgressIndex !== detailProgressIndex) {
+      detailState.progressChapterTitle = "";
+    }
     detailState.book = book;
     detailState.cacheEntry = cacheEntry;
     detailState.chapters = chapters;
-    const detailProgressIndex = Number((book.localProgress || book.progress)?.chapterIndex || 0);
     const detailProgressChapter = detailProgressIndex
       ? chapters.find((chapter) => Number(chapter.index) === detailProgressIndex)
       : null;
@@ -2854,7 +2878,15 @@ export function createNovelViews(context) {
     let renderedCache = false;
 
     const routeGuard = isActive;
+    const route = { ...anchor, id: bookId, chapterIndex: index };
+    const pending = pendingRemoteReaderProgress(route, activeUrl);
+    const continuation = Number(pending?.progress.chapterIndex) === Number(index)
+      ? { ...pending, params: route, sourceUrl: activeUrl }
+      : pendingReaderContinuation;
+    pendingReaderContinuation = null;
     const session = { sourceUrl: activeUrl, routeGuard, bookId, anchor,
+      continuation: matchesReaderChapterRoute(continuation, route) && continuation.sourceUrl === activeUrl
+        && isAccountOwnerCurrent(continuation.account) ? continuation : null,
       confirmProgress: anchor.confirmProgress === "1" };
     if (matchesReaderChapterRoute(pendingReaderBookmark, { ...anchor, id: bookId, chapterIndex: index })
       && pendingReaderBookmark.sourceUrl === activeUrl
@@ -2958,13 +2990,19 @@ export function createNovelViews(context) {
       renderNovelReaderData(cached.payload, cached);
     }
 
+    const key = prefetchKey();
+    const pendingPrefetch = openingBookmark ? null : remoteChapterPrefetchRequests.get(key);
+    const prefetchAccount = pendingPrefetch && captureAccountOwner(activeUrl);
+    const ownsChapterRead = () => isActive() && !page.preferRecoveredLocal
+      && (!prefetchAccount || isAccountOwnerCurrent(prefetchAccount));
     try {
-      const key = prefetchKey();
-      const pendingPrefetch = openingBookmark ? null : remoteChapterPrefetchRequests.get(key);
-      const data = await (pendingPrefetch || fetchJson(activeUrl, path, { timeoutMs: 18000, signal: isActive.signal,
-        ...(openingBookmark ? { accountScope: bookmarkAccount, cache: "no-store" } : {}) }));
+      // A failed speculative read must still give the opened chapter its own request.
+      const prefetched = pendingPrefetch ? await pendingPrefetch.catch(() => null) : null;
+      if (!ownsChapterRead()) return;
+      const data = prefetched || await fetchJson(activeUrl, path, { timeoutMs: 18000, signal: isActive.signal,
+        ...(openingBookmark ? { accountScope: bookmarkAccount, cache: "no-store" } : {}) });
+      if (!ownsChapterRead()) return;
       prefetchedRemoteChapters.delete(key);
-      if (!isActive() || page.preferRecoveredLocal) return;
       if (!matchesRemotePayload(data, bookId, undefined, index, anchor)) {
         const error = new Error("章节或内容版本已变化，请返回详情重新选择续读位置");
         error.status = 409;
@@ -2976,13 +3014,24 @@ export function createNovelViews(context) {
       writeCachedJson(activeUrl, path, data).catch(() => {});
       const sameContent = readerState.book?.catalogRevision === data.book?.catalogRevision
         && readerState.chapter?.id === data.chapter?.id && readerState.chapter?.content === data.chapter?.content;
-      const restoreRatio = renderedCache && sameContent && isReaderScreenMounted()
-        ? readerState.restoreFrame !== null ? readerState.restoreRatio : captureReaderRatio()
-        : undefined;
-      renderNovelReaderData(data, null, restoreRatio === undefined ? {} : { restoreRatio, preserveSearch: true });
+      const preserveSearch = renderedCache && sameContent && isReaderScreenMounted();
+      const cachedRatio = preserveSearch ? captureReaderPositionRatio() : undefined;
+      const cachedResume = session.cachedFailedResume;
+      session.cachedFailedResume = null;
+      const supersededResume = cachedResume && (data.book?.progressRecovery
+        || !isAccountOwnerCurrent(cachedResume.account) || !hasNewerReaderProgress(cachedResume, data.book));
+      if (supersededResume) {
+        const key = remoteChapterPrefetchKey(activeUrl, bookId, "progress", nextRealm);
+        if (failedRemoteProgress.get(key)?.progress === cachedResume.progress) failedRemoteProgress.delete(key);
+      }
+      const restoreConfirmedProgress = preserveSearch && supersededResume && isAtPassiveResumePosition(session.passiveResumePosition, cachedRatio);
+      // Merely opening this chapter cannot replace a newer position in a different one.
+      session.passiveResumePosition = restoreConfirmedProgress && !progressMatchesChapter(data.book, data.chapter) ? { ratio: null } : null;
+      const restoreRatio = restoreConfirmedProgress ? undefined : cachedRatio;
+      renderNovelReaderData(data, null, { restoreRatio, preserveSearch, restoreConfirmedProgress });
       prefetchNextRemoteChapter(activeUrl, data);
     } catch (error) {
-      if (!isActive() || page.preferRecoveredLocal) return;
+      if (!ownsChapterRead()) return;
       if (openingBookmark && !isAccountOwnerCurrent(bookmarkAccount)) return;
       if (error.status === 409 || error.statusCode === 409) {
         readerState.progressBlocked = true;
@@ -3001,6 +3050,16 @@ export function createNovelViews(context) {
         renderMessage("电脑端暂时连不上，当前显示的是本地缓存章节。", "quiet", false);
       } else {
         renderMessage(error.message || "章节读取失败", "error");
+        if (!status || status === 408 || status === 429 || status >= 500) {
+          const account = bookmarkAccount || captureAccountOwner(activeUrl);
+          const retry = actionButton("重新读取章节", () => {
+            if (!retry.isConnected || !isActive() || !isAccountOwnerCurrent(account)) return;
+            if (session.bookmark) pendingReaderBookmark = session.bookmark;
+            if (session.continuation) pendingReaderContinuation = session.continuation;
+            renderCurrentView();
+          });
+          els.viewContent.append(retry);
+        }
       }
     }
   }
@@ -3056,7 +3115,7 @@ export function createNovelViews(context) {
     if (!isCurrentReaderSession(readerState.session)) return;
     if (novelPage?.isActive()) novelPage.contentReady = true;
     if (options.preserveSearch && chapterSearch && isReaderScreenMounted() && !data.book?.progressRecovery) {
-      updateReaderDuringSearch(data);
+      updateReaderDuringSearch(data, options.restoreConfirmedProgress);
       return;
     }
     bookTextSearch.close();
@@ -3068,9 +3127,19 @@ export function createNovelViews(context) {
     readerState.progressTimer = null;
     if (readerState.progressFrame !== null) window.cancelAnimationFrame(readerState.progressFrame);
     readerState.progressFrame = null;
-    const book = data.book || {};
+    const incomingBook = data.book || {};
     const chapter = data.chapter || {};
     const session = readerState.session;
+    const continuation = session.continuation;
+    session.continuation = null;
+    const newerContinuation = continuation && (continuation.queued || hasNewerReaderProgress(continuation, incomingBook));
+    const resumedBook = newerContinuation && isAccountOwnerCurrent(continuation.account)
+      ? { ...incomingBook, progress: continuation.progress } : null;
+    const book = resumedBook && progressMatchesChapter(resumedBook, chapter) ? resumedBook : incomingBook;
+    if (cacheEntry && book === resumedBook && continuation.failed) {
+      session.cachedFailedResume = continuation;
+      session.passiveResumePosition = { ratio: null };
+    }
     if (!isLocalBookId(book.id)) {
       session.bookmarkAccount = options.bookmarkAccount || accountPayloadOwner(data) || session.bookmarkAccount || captureAccountOwner(session.sourceUrl);
     }
@@ -3202,9 +3271,9 @@ export function createNovelViews(context) {
     else if (options.restore !== false) restoreReaderScroll();
   }
 
-  function updateReaderDuringSearch({ book, chapter, prev, next, chapters }) {
+  function updateReaderDuringSearch({ book, chapter, prev, next, chapters }, restoreConfirmedProgress) {
     const screen = readerState.screen;
-    readerState.book = { ...book, progress: readerState.book.progress || book.progress };
+    readerState.book = restoreConfirmedProgress ? book : { ...book, progress: readerState.book.progress || book.progress };
     readerState.chapter = chapter;
     readerState.prev = prev || null;
     readerState.next = next || null;
@@ -3223,7 +3292,9 @@ export function createNovelViews(context) {
     const [previousButton, nextButton] = screen.querySelectorAll(".novel-reader-page-button");
     previousButton.disabled = !prev;
     nextButton.disabled = !next;
-    updateReaderProgressUi();
+    if (restoreConfirmedProgress) {
+      restoreReaderScroll(progressMatchesChapter(book, chapter) ? book.progress.scrollRatio : 0);
+    } else updateReaderProgressUi();
   }
 
   function createCatalogDrawer() {
@@ -3414,6 +3485,10 @@ export function createNovelViews(context) {
 
     const actionRow = document.createElement("div");
     actionRow.className = "novel-reader-action-row";
+    const catalog = readerToolButton("目录", ownAction(() => toggleCatalog()));
+    catalog.dataset.novelReaderCatalog = "";
+    const settings = readerToolButton("设置", ownAction(() => toggleSettingsPanel()));
+    settings.dataset.novelReaderSettings = "";
     const night = readerToolButton(readerState.settings.night ? "日间" : "夜间", ownAction(() => updateSettings({ night: !readerState.settings.night, eyeCare: false })));
     night.dataset.novelNightToggle = "";
     const find = readerToolButton("查找", ownAction(() => startReaderChapterSearch(content, find)), !content?.children.length);
@@ -3423,12 +3498,12 @@ export function createNovelViews(context) {
     auto.classList.add("novel-reader-auto-scroll-start");
     auto.setAttribute("aria-label", "自动滚动");
     actionRow.append(
-      readerToolButton("目录", ownAction(() => toggleCatalog())),
+      catalog,
       find,
       readerToolButton("书库", ownAction(() => openNovelLibrary())),
       night,
       auto,
-      readerToolButton("设置", ownAction(() => toggleSettingsPanel()))
+      settings
     );
 
     toolbar.append(progressRow, actionRow);
@@ -3451,6 +3526,16 @@ export function createNovelViews(context) {
   function closeReaderSearch(options) {
     if (!chapterSearch) return false;
     chapterSearch.close(options);
+    return true;
+  }
+
+  function closeReaderPanel() {
+    if (!isCurrentReaderSession(readerState.session) || !isReaderScreenMounted()) return false;
+    const catalogOpen = readerState.catalogOpen;
+    if (!catalogOpen && !readerState.settingsOpen) return false;
+    if (catalogOpen) toggleCatalog(false);
+    else toggleSettingsPanel();
+    readerState.screen.querySelector(catalogOpen ? "[data-novel-reader-catalog]" : "[data-novel-reader-settings]")?.focus({ preventScroll: true });
     return true;
   }
 
@@ -3959,16 +4044,26 @@ export function createNovelViews(context) {
       return;
     }
     const chapter = options.exactChapter ? options.chapter || {} : { id: target.progress?.chapterId };
-    showView("novelReader", {
+    const params = {
       id: target.id,
       chapterIndex: String(chapterIndex),
       ...chapterAnchor(target, chapter),
       ...(options.exactChapter ? { confirmProgress: "1" } : {})
-    }, { push: true });
+    };
+    const progress = target.progress;
+    if (!options.exactChapter && !isLocalBookId(target.id) && progress?.updatedAt) {
+      const sourceUrl = getActiveUrl();
+      const account = captureAccountOwner(sourceUrl);
+      if (account.owner !== "pending") pendingReaderContinuation = { params, sourceUrl, account, progress };
+    }
+    showView("novelReader", params, { push: true });
   }
 
   function readableBookForReader(book = {}) {
-    if (!book.cachedLocalId) return book;
+    if (!book.cachedLocalId) {
+      const pending = pendingRemoteReaderProgress(book);
+      return pending ? { ...book, progress: pending.progress } : book;
+    }
     const entry = localBooks.get(book.cachedLocalId);
     if (entry?.book) return entry.book;
     return {
@@ -4548,18 +4643,24 @@ export function createNovelViews(context) {
     };
   }
 
-  async function removeLocalBook(book = {}) {
-    if (!book.id || !isLocalBookId(book.id)) return;
+  async function removeLocalBook(book = {}, page = novelPage) {
+    if (!book.id || !isLocalBookId(book.id) || (page && !page.isActive())) return;
     const cachedRemote = isCachedRemoteBookForUi(book);
     const title = book.title || (cachedRemote ? "缓存小说" : "本地小说");
     const target = cachedRemote ? "离线缓存" : "本地书库";
     if (!window.confirm(`从手机${target}移除《${title}》？`)) return;
     invalidateLocalBookReads(book.id);
-    await deleteLocalNovelEntry(book.id);
+    try { await deleteLocalNovelEntry(book.id); }
+    catch (error) {
+      if (page?.isActive()) setStatus?.(`移除失败：${error.message || error}`, "error");
+      return;
+    }
     invalidateLocalBookReads(book.id);
     localBooks.delete(book.id);
-    setStatus?.(`已移除${cachedRemote ? "缓存" : "本地小说"}：${title}`);
-    showView("novels", {}, { resetStack: true });
+    const current = page?.isActive();
+    if (current) setStatus?.(`已移除${cachedRemote ? "缓存" : "本地小说"}：${title}`);
+    if (current && page.kind !== "collection") showView("novels", {}, { resetStack: true });
+    else if (novelPage?.kind === "collection" && novelPage.isActive()) renderCurrentViewPreservingScroll();
   }
 
   async function removeSelectedLocalBooks() {
@@ -4589,10 +4690,13 @@ export function createNovelViews(context) {
   }
 
   async function removeCachedRemoteBook(book = {}) {
+    const operation = captureRemoteOperation(book);
+    if (!operation.isActive()) return;
     const cachedId = book.cachedLocalId || remoteCacheIdFromSourceId(book.id, book.sourceRealm);
     if (!cachedId) return;
     const entry = await ensureLocalNovelEntry(cachedId).catch(() => null);
-    await removeLocalBook(entry?.book || { ...book, id: cachedId, local: true });
+    if (!operation.isActive()) return;
+    await removeLocalBook(entry?.book || { ...book, id: cachedId, local: true }, operation.page);
   }
 
   function createLocalBookEntry(file = {}) {
@@ -5284,6 +5388,9 @@ export function createNovelViews(context) {
     const chapterId = readerState.chapter.id;
     const catalogRevision = readerState.book.catalogRevision;
     const ratio = captureReaderRatio();
+    // A cache-only restore can still be superseded by an unread server position.
+    if (isAtPassiveResumePosition(session.passiveResumePosition, ratio)) return;
+    session.passiveResumePosition = null;
     readerState.book = {
       ...readerState.book,
       progress: {
@@ -5330,35 +5437,48 @@ export function createNovelViews(context) {
       ...(catalogRevision ? { chapterId, catalogRevision } : {}),
       scrollRatio: ratio,
       ...(normalizeSourceRealm(readerState.book.sourceRealm) ? { sourceRealm: readerState.book.sourceRealm } : {})
-    }, session);
+    }, session, readerState.book.progress.updatedAt);
   }
 
-  function queueRemoteReaderProgress(sourceUrl, bookId, progress, session = readerState.session) {
+  function queueRemoteReaderProgress(sourceUrl, bookId, progress, session, measuredAt) {
+    const account = session.bookmarkAccount;
+    if (!account || account.owner === "pending" || !isAccountOwnerCurrent(account)) return;
     const key = remoteChapterPrefetchKey(sourceUrl, bookId, "progress", progress.sourceRealm || "");
+    failedRemoteProgress.delete(key);
+    const next = { progress, session, measuredAt };
     let pending = remoteProgressWrites.get(key);
     if (pending) {
-      pending.next = { progress, session };
+      pending.progress = progress;
+      pending.next = next;
       return;
     }
-    pending = { next: { progress, session } };
+    pending = { account, progress, next };
     remoteProgressWrites.set(key, pending);
     void (async () => {
       try {
-        while (pending.next) {
-          const { progress: snapshot, session: owner } = pending.next;
+        while (pending.next && isAccountOwnerCurrent(account)) {
+          const { progress: snapshot, session: owner, measuredAt: updatedAt } = pending.next;
           pending.next = null;
+          const ownsReceipt = () => isAccountOwnerCurrent(account) && isCurrentReaderSession(owner)
+            && readerState.book?.id === bookId && readerState.book?.catalogRevision === snapshot.catalogRevision;
           try {
             const result = await fetchJson(sourceUrl, `/api/novels/${encodeURIComponent(bookId)}/progress`, {
-              method: "POST", body: snapshot, timeoutMs: 12000
+              method: "POST", body: snapshot, timeoutMs: 12000, accountScope: account
             });
-            if (isCurrentReaderSession(owner) && readerState.book?.id === bookId
-              && readerState.book?.catalogRevision === snapshot.catalogRevision
-              && readerState.chapter?.id === snapshot.chapterId) {
+            if (!pending.next && ownsReceipt() && readerState.chapter?.id === snapshot.chapterId) {
               readerState.book = { ...readerState.book, progress: result?.progress || snapshot, progressRecovery: null };
             }
           } catch (error) {
-            if (isCurrentReaderSession(owner) && readerState.book?.id === bookId
-              && readerState.book?.catalogRevision === snapshot.catalogRevision) {
+            const status = error?.status ?? error?.statusCode;
+            if (!pending.next && isAccountOwnerCurrent(account)
+              && (!status || status === 408 || status === 429 || status >= 500)) {
+              // Keep a bounded, session-scoped position available after the write queue drains.
+              failedRemoteProgress.set(key, { account, progress: { ...snapshot, updatedAt }, failed: true });
+              if (failedRemoteProgress.size > NOVEL_FAILED_PROGRESS_LIMIT) {
+                failedRemoteProgress.delete(failedRemoteProgress.keys().next().value);
+              }
+            }
+            if (ownsReceipt()) {
               if (error.status === 409 || error.statusCode === 409) {
                 readerState.progressBlocked = true;
                 setStatus?.("目录已更新，旧位置未覆盖；请返回详情确认续读章节", "error");
@@ -5370,6 +5490,27 @@ export function createNovelViews(context) {
         if (remoteProgressWrites.get(key) === pending) remoteProgressWrites.delete(key);
       }
     })().catch(() => {});
+  }
+
+  function pendingRemoteReaderProgress(book, sourceUrl = getActiveUrl()) {
+    if ((!remoteProgressWrites.size && !failedRemoteProgress.size)
+      || !book.id || isLocalBookId(book.id) || book.progressRecovery) return null;
+    const key = remoteChapterPrefetchKey(sourceUrl, book.id, "progress", normalizeSourceRealm(book.sourceRealm));
+    const pending = remoteProgressWrites.get(key);
+    if (pending && (pending.progress.catalogRevision || "") === (book.catalogRevision || "")) {
+      return { account: pending.account, progress: pending.progress, queued: true };
+    }
+    const candidate = failedRemoteProgress.get(key);
+    if (!candidate || (candidate.progress.catalogRevision || "") !== (book.catalogRevision || "")) return null;
+    return hasNewerReaderProgress(candidate, book) ? candidate : null;
+  }
+
+  function hasNewerReaderProgress(candidate, book) {
+    return Date.parse(candidate.progress.updatedAt) > (Date.parse(book?.progress?.updatedAt) || 0);
+  }
+
+  function isAtPassiveResumePosition(position, ratio) {
+    return position && (position.ratio === null || Math.abs(position.ratio - ratio) < 1e-6);
   }
 
   function flushReaderProgress() {
@@ -5469,6 +5610,8 @@ export function createNovelViews(context) {
     readerState.pagingRatioChanged?.(ratio);
     readerState.pendingScrollRatio = 0;
     const session = readerState.session;
+    const passiveResume = session?.passiveResumePosition;
+    const restorePassiveResume = isAtPassiveResumePosition(passiveResume, ratio);
     const screen = readerState.screen;
     const epoch = readerState.restoreEpoch;
     readerState.restoreFrame = window.requestAnimationFrame(() => {
@@ -5476,6 +5619,9 @@ export function createNovelViews(context) {
         || readerState.screen !== screen || !isReaderScreenMounted()) return;
       readerState.restoreFrame = null;
       scrollReaderToRatio(ratio);
+      if (restorePassiveResume && session.passiveResumePosition === passiveResume) {
+        passiveResume.ratio = captureReaderRatio();
+      }
       window.clearTimeout(readerState.progressTimer);
       readerState.progressTimer = window.setTimeout(() => {
         if (!isCurrentReaderSession(session) || readerState.screen !== screen) return;
@@ -5568,6 +5714,7 @@ export function createNovelViews(context) {
     renderNovelReader,
     closeBookTextSearch: bookTextSearch.close,
     closeReaderSearch,
+    closeReaderPanel,
     getNovelNavigationState,
     getNovelSortOptions,
     setNovelCategory,

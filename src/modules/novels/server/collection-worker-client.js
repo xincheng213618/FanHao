@@ -3,13 +3,13 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
 
-const METHODS = ["snapshot", "runtimeStatus", "listAdapters", "createAdapter", "updateAdapter", "deleteAdapter", "listTasks", "taskDetail", "createTask", "runTask", "cancelTask", "deleteTask", "invalidate"];
+const METHODS = ["snapshot", "runtimeStatus", "listAdapters", "createAdapter", "updateAdapter", "deleteAdapter", "listTasks", "taskDetail", "taskCreationReceipt", "createTask", "runTask", "cancelTask", "deleteTask", "invalidate"];
 const MUTATIONS = new Set(["createAdapter", "updateAdapter", "deleteAdapter", "createTask", "runTask", "cancelTask", "deleteTask"]);
 
 export function createNovelCollectionWorkerClient({
   dbPath, credentialRoot = path.join(path.dirname(dbPath), "novel-credentials"),
   outputRoot = path.join(path.dirname(dbPath), "novel-collection"), projectRoot = process.cwd(),
-  pythonPath = "python", runnerPath,
+  pythonPath = "python", runnerPath, novelDbPath,
   importCollectedBook,
   workerFactory = (url, options) => new Worker(url, options),
   workerUrl = new URL("./collection-worker.js", import.meta.url),
@@ -21,7 +21,7 @@ export function createNovelCollectionWorkerClient({
   readyTimeoutMs = 15_000, requestTimeoutMs = 60_000, stopTimeoutMs = 15_000
 }) {
   if (typeof importCollectedBook !== "function") throw new TypeError("collection Worker importCollectedBook is required");
-  const config = { dbPath, credentialRoot, outputRoot, projectRoot, pythonPath, ...(runnerPath ? { runnerPath } : {}) };
+  const config = { dbPath, credentialRoot, outputRoot, projectRoot, pythonPath, novelDbPath, ...(runnerPath ? { runnerPath } : {}) };
   const queue = [];
   let pendingBytes = 0;
   let active = null;
@@ -71,8 +71,8 @@ export function createNovelCollectionWorkerClient({
           job.resolve(result);
         } catch (error) {
           if (error.workerUnavailable && current) {
-            // Never retry a sent mutation: collection.sqlite has no receipt
-            // envelope proving whether its synchronous state transition committed.
+            // Leave sent mutations to caller-owned recovery. Task creation
+            // can recover using its request key after the Worker restarts.
             accepting = false;
             rejectQueued(stoppedError());
             try { await current.dispose(); }
@@ -245,7 +245,8 @@ export function createNovelCollectionWorkerClient({
       }
       // A sent import uses the one existing novels.sqlite receipt-aware writer.
       // Shutdown waits for it instead of guessing whether it committed.
-      const task = Promise.resolve().then(() => importCollectedBook(message.book, message.operationId ? { operationId: message.operationId } : undefined))
+      const { book, operationId, expectedBook } = message;
+      const task = Promise.resolve().then(() => importCollectedBook(book, operationId ? { operationId, ...(expectedBook ? { expectedBook } : {}) } : undefined))
         .then((data) => post({ type: "import-result", id: message.id, ok: true, data }),
           (error) => post({ type: "import-result", id: message.id, ok: false, ...serializeError(error) }))
         .finally(() => imports.delete(task));

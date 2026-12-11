@@ -8,7 +8,8 @@ export function createFanhaoDependencies(deps) {
     localLtx: deps.localLtx,
     duplicates: deps.duplicates,
     diskUsage: deps.diskUsage,
-    catalog: { ...pick(deps, ["codePrefixService", "notFound", "rankingService", "readJsonBody", "sendJson", "studioService"]), ltx: deps.ltxCatalog },
+    catalog: { ...pick(deps, ["codePrefixService", "notFound", "rankingService", "readJsonBody", "sendJson", "studioService"]),
+      ltx: deps.ltxCatalog, clm: deps.clmCatalog, prefixRefresh: deps.prefixRefresh },
     library: { ...pick(deps, [
       "appConfigService",
       "getLastScanError",
@@ -102,7 +103,7 @@ export function createFanhaoDependencies(deps) {
       "publicPerson",
       "publicWork",
       "publicWorkAvailability",
-      "publicWorkPeopleCountRecord",
+      "createWorkPeopleCountPresenter",
       "rankingMissingSearchWorks",
       "readJsonBody",
       "requireLocalAdmin",

@@ -12,7 +12,7 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
   const next = dialog.querySelector("[data-episode-picker-next]");
   const clear = dialog.querySelector("[data-episode-picker-clear]");
   const retry = dialog.querySelector("[data-episode-picker-retry]");
-  let page = null, request = null, failed = null, composing = false;
+  let page = null, request = null, failed = null, composing = false, followCurrentPosition = false;
 
   function cancelRead() {
     if (!request) return;
@@ -27,6 +27,7 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
     page = null;
     failed = null;
     composing = false;
+    followCurrentPosition = false;
     list.replaceChildren();
     dialog.removeAttribute("aria-busy");
   }
@@ -82,6 +83,7 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
   async function load(spec) {
     const owner = current();
     if (!dialog.open || !owner) return;
+    if (!spec.revealCurrent) followCurrentPosition = false;
     const intent = { spec, focus: document.activeElement, draft: input.value };
     if (request && request.ownerId === owner.id && request.intent.spec.offset === spec.offset && request.intent.spec.query === spec.query) {
       request.intent = intent;
@@ -92,7 +94,10 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
     const previousPage = page;
     request = active;
     failed = null;
-    list.replaceChildren();
+    if (previousPage?.query !== spec.query) {
+      page = null;
+      list.replaceChildren();
+    }
     status.textContent = "正在读取剧集…";
     syncControls();
     const showFailure = message => {
@@ -126,11 +131,7 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
       const changed = previousPage && previousPage.query === spec.query && previousPage.snapshot !== page.snapshot;
       const notice = latest.target > page.total && page.total ? `目录只有 ${formatNumber(page.total)} 集。` : changed ? "目录已更新。" : "";
       render(page, notice);
-      if (latest.revealCurrent) {
-        const currentButton = list.querySelector('[aria-current="true"]');
-        if (currentButton) list.scrollTop = currentButton.getBoundingClientRect().top - list.getBoundingClientRect().top
-          - (list.clientHeight - currentButton.offsetHeight) / 2;
-      }
+      if (latest.revealCurrent) revealCurrentItem();
       if (latest.target >= page.offset + 1 && latest.target <= page.offset + page.items.length && document.activeElement === input && input.value === draft) {
         const target = list.children[latest.target - page.offset - 1]?.querySelector("button");
         target?.focus();
@@ -144,9 +145,24 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
     } finally { window.clearTimeout(active.timeout); }
   }
 
+  function revealCurrentItem() {
+    const currentButton = list.querySelector('[aria-current="true"]');
+    if (currentButton) list.scrollTop += currentButton.getBoundingClientRect().top - list.getBoundingClientRect().top
+      - (list.clientHeight - currentButton.offsetHeight) / 2;
+  }
+
+  function syncCurrentPosition(position) {
+    if (!dialog.open || !followCurrentPosition || composing || input.value || document.activeElement !== input) return;
+    const offset = pageOffset(position);
+    if (request?.intent.spec.offset === offset || failed) return;
+    if (!request && page?.offset === offset) revealCurrentItem();
+    else void load({ offset, query: "", revealCurrent: true });
+  }
+
   function showDirectory() {
     input.value = "";
     clear.hidden = true;
+    followCurrentPosition = true;
     void load({ offset: pageOffset(current()?.position || 1), query: "", revealCurrent: true });
   }
 
@@ -168,6 +184,7 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
   });
   input.addEventListener("compositionstart", () => { composing = true; });
   input.addEventListener("compositionend", () => { composing = false; });
+  input.addEventListener("input", () => { followCurrentPosition = false; });
   input.addEventListener("keydown", event => {
     if (event.key === "Enter" && (composing || event.isComposing || event.keyCode === 229)) event.preventDefault();
   });
@@ -181,6 +198,7 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
     if (ordinal) {
       const target = Number(ordinal[1]);
       if (!Number.isSafeInteger(target) || target <= 0) {
+        followCurrentPosition = false;
         cancelRead();
         page = null;
         failed = null;
@@ -196,7 +214,7 @@ export function createEpisodePicker({ dialog, trigger, readPage, current, select
   previous.addEventListener("click", () => { if (page && !request) void load({ offset: Math.max(0, page.offset - PAGE_SIZE), query: page.query }); });
   next.addEventListener("click", () => { if (page && !request) void load({ offset: page.offset + PAGE_SIZE, query: page.query }); });
   retry.addEventListener("click", () => { if (failed && !request) void load(failed); });
-  return { close };
+  return { close, syncCurrentPosition };
 }
 
 function pageOffset(position) {

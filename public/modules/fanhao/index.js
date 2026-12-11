@@ -1,4 +1,4 @@
-export { createCodePrefixPage } from "./code-prefix-page.js?v=20261113-code-batch-lookup-01";
+export { createCodePrefixPage } from "./code-prefix-page.js?v=20261209-prefix-actors";
 export { createPeoplePage } from "./people-page.js?v=20261113-people-shortcuts-01";
 export { createPlaybackPrefetch } from "./playback-prefetch.js?v=20260717-fanhao-work-card-lifecycle-01";
 export { createRankingPage } from "./ranking-page.js?v=20261113-ranking-coverage-01";

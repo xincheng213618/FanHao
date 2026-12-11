@@ -393,7 +393,9 @@ async function bootShortVideoApp() {
   });
   await applyShortVideoRoute(initialRoute);
   state.routeReady = true;
-  replaceRoute();
+  replaceRoute(!state.shortVideo.current && initialRoute.shortVideoMode === "collection"
+    ? { shortVideoId: initialRoute.shortVideoId }
+    : {});
   markShortVideoPerformance("initial-route-ready", {
     videoId: state.shortVideo.current?.id || ""
   });

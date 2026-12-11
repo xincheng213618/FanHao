@@ -5,20 +5,20 @@ import { runMangaReaderFixture } from "./verify_manga_reader_requests.mjs";
 // Actual standalone host and native keyboard/pointer actions in a private
 // synthetic 1000-chapter catalog. No real library, image or service is used.
 const current = await runMangaReaderFixture({ casePattern: "directory return:" });
-assert.equal(current.checks, 5);
+assert.equal(current.checks, 7);
 const source = fs.readFileSync(new URL("../public/modules/photos/manga-page.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 for (const negative of [
   {
     name: "current chapter visibility",
-    marker: 'target.closest(".manga-chapter-row").scrollIntoView({ block: "center", behavior: "instant" });',
+    marker: 'target.row.scrollIntoView({ block: "center", behavior: "instant" });',
     replacement: "// Negative control: leave the current chapter outside the visible catalog.",
     casePattern: "directory return: keyboard return",
     failure: /returning from a deep chapter must reveal its current directory entry in the viewport/
   },
   {
     name: "pointer focus policy",
-    marker: "if (event.detail === 0) {",
-    replacement: "if (true) {",
+    marker: "focus: event.detail === 0,",
+    replacement: "focus: true,",
     casePattern: "directory return: pointer footer",
     failure: /pointer return must not force keyboard focus into the chapter catalog/
   },
@@ -36,4 +36,4 @@ for (const negative of [
   }), { name: "AssertionError", message: negative.failure });
   console.log(`PASS negative control detects missing ${negative.name}`);
 }
-console.log("Manga directory return passed (5 private Chromium scenarios + 3 independent negative controls)");
+console.log("Manga directory return passed (7 private Chromium scenarios + 3 independent negative controls)");

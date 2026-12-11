@@ -229,6 +229,7 @@ export function createReaderHarness(productionSource, { historical = null, defer
   window.localStorage = localStorage;
   const books = new Map(["local:a", "local:b"].map((id) => [id, localEntry(id)]));
   const queuedReads = new Map();
+  const queuedDeletes = new Map();
   const queuedListReads = [];
   const recoveryLists = [];
   const recoveryEntries = [];
@@ -249,6 +250,7 @@ export function createReaderHarness(productionSource, { historical = null, defer
   const cacheCalls = [];
   const savedEntries = [];
   const navigations = [];
+  const viewRenders = [];
   // Existing suites use their historical path-only fixture cache. Source
   // identity scenarios opt into independent URL/path keys and real cache writes.
   const cacheKey = (url, path) => strictCache ? JSON.stringify([url, path]) : path;
@@ -351,7 +353,11 @@ export function createReaderHarness(productionSource, { historical = null, defer
       books.set(entry.book.id, stored);
       return summaryOf(stored);
     },
-    deleteLocalNovelEntry: async (id) => { storageCalls.push({ kind: "delete", id }); return books.delete(id); },
+    deleteLocalNovelEntry: async (id) => {
+      storageCalls.push({ kind: "delete", id });
+      await queuedDeletes.get(id)?.promise;
+      return books.delete(id);
+    },
     readCachedJson: async (url, path) => {
       cacheCalls.push({ kind: "read", url, path });
       return cached.get(cacheKey(url, path)) || null;
@@ -381,16 +387,18 @@ export function createReaderHarness(productionSource, { historical = null, defer
   let activeUrl = "http://synthetic.invalid";
   const context = {
     els, getActiveUrl: () => activeUrl, showView: (...args) => navigations.push(args), goBack() {}, setActiveBottom() {},
-    renderCurrentView() {}, renderCurrentViewPreservingScroll() {}, setStatus: (...args) => statuses.push(args)
+    renderCurrentView: () => viewRenders.push("normal"), renderCurrentViewPreservingScroll: () => viewRenders.push("preserving"),
+    setStatus: (...args) => statuses.push(args)
   };
   const api = sandbox.createNovelViews(context);
   return {
-    api, state: api.__test.readerState, window, document, els, books, reads, saves, posts, fetches, cached, cacheKey, cacheCalls, savedEntries, navigations, frames, timers, scrolls, nativeCalls, statuses, storageCalls, recoveryCalls, objectUrls,
+    api, state: api.__test.readerState, window, document, els, books, reads, saves, posts, fetches, cached, cacheKey, cacheCalls, savedEntries, navigations, viewRenders, frames, timers, scrolls, nativeCalls, statuses, storageCalls, recoveryCalls, objectUrls,
     event: (name, options) => new FakeEvent(name, options),
     setActiveUrl(value) { activeUrl = value; },
     setAccount(owner) { sandbox.setAccountOwner(activeUrl, owner); },
     ownRemotePayload(data) { return sandbox.rememberAccountPayload(data, sandbox.captureAccountOwner(activeUrl)); },
     queueRead(id) { const wait = deferred(); if (!queuedReads.has(id)) queuedReads.set(id, []); queuedReads.get(id).push(wait); return wait; },
+    queueDelete(id) { const wait = deferred(); queuedDeletes.set(id, wait); return wait; },
     queueListRead() { const wait = deferred(); queuedListReads.push(wait); return wait; },
     queueRecoveryList() { const wait = deferred(); recoveryLists.push(wait); return wait; },
     queueRecoveryEntry() { const wait = deferred(); recoveryEntries.push(wait); return wait; },

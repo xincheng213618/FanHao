@@ -165,7 +165,7 @@ function pageBridge(f) {
       current.removeAttribute = name => { if (name === "src") current.src = ""; }; f.root.append(current);
     }
   });
-  vm.runInContext(`${pageFunction("refreshShortVideoHome")}\n${pageFunction("renderView")}\n${pageFunction("openRouteTarget")}\nglobalThis.api={renderView,openRouteTarget};`, env);
+  vm.runInContext(`${pageFunction("hasCurrentShortVideoHome")}\n${pageFunction("refreshShortVideoHome")}\n${pageFunction("renderView")}\n${pageFunction("openRouteTarget")}\nglobalThis.api={renderView,openRouteTarget};`, env);
   return { api: env.api, get current() { return current; } };
 }
 for (const failure of [false, true]) {

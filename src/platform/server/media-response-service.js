@@ -99,16 +99,19 @@ export function createMediaResponseService({
     return Buffer.from(blob);
   }
 
-  async function serveCoreImage(res, imageId, options = {}) {
-    const row = await cachedMediaBlobRow(`core:${imageId}:${options.version || ""}`, () => blobStore.coreImage(imageId));
-    if (!serveBlobRow(res, row, { defaultMime: "image/jpeg" })) {
-      notFound(res);
-    }
+  function assertMediaImageGeneration(generation) {
+    if (!accepting || generation !== mediaGeneration) throw mediaImageStoppedError();
+  }
+
+  function serveCoreImage(res, imageId, options = {}) {
+    return serveCatalogImage(res, `core:${imageId}:${options.version || ""}`, () => blobStore.coreImage(imageId), {
+      defaultMime: "image/jpeg"
+    });
   }
 
   async function serveActorAvatar(res, personId, options = {}) {
-    if (!accepting) throw Object.assign(new Error("媒体图片服务正在停止"), { statusCode: 503 });
     const generation = mediaGeneration;
+    assertMediaImageGeneration(generation);
     const version = String(options.version || "");
     let row = null;
     if (version) {
@@ -123,9 +126,11 @@ export function createMediaResponseService({
             ? await blobStore.actorAvatarVersion(personId, version)
             : await blobStore.actorAvatar(personId, version).then((value) => ({ status: value ? "available" : "missing", row: value }));
       } catch (error) {
+        assertMediaImageGeneration(generation);
         forgetMediaBlobRow(key);
         throw error;
       }
+      assertMediaImageGeneration(generation);
       if (authority?.status === "revoked") {
         forgetMediaBlobRow(key);
         res.writeHead(410, {
@@ -135,14 +140,10 @@ export function createMediaResponseService({
         res.end();
         return;
       }
-      // Capacity eviction during the await does not invalidate the captured
-      // row. A stop/restart does: its old bytes must not cross generations.
+      // Capacity eviction during the await does not invalidate an authorized row.
       const cacheToken = supportsCachedAuthority ? String(authority?.cacheToken || "") : "";
       const reuseCached = supportsCachedAuthority && authority?.status === "available" && !authority.row && cached?.cacheToken
         && cacheToken === cached.cacheToken;
-      if (reuseCached && (generation !== mediaGeneration || !accepting)) {
-        throw Object.assign(new Error("媒体图片服务正在停止"), { statusCode: 503 });
-      }
       if (authority?.status !== "available" || (!authority.row && !reuseCached)) {
         forgetMediaBlobRow(key);
         notFound(res);
@@ -153,9 +154,13 @@ export function createMediaResponseService({
       // a logical revoke in the same server process.
       row = supportsCachedAuthority
         ? authority.row || cached.row : mediaBlobCache.get(key)?.row || authority.row;
-      if (generation === mediaGeneration) rememberMediaBlobRow(key, supportsCachedAuthority ? row : authority.row, cacheToken);
+      rememberMediaBlobRow(key, supportsCachedAuthority ? row : authority.row, cacheToken);
     } else {
-      row = await blobStore.actorAvatar(personId, "");
+      try {
+        row = await blobStore.actorAvatar(personId, "");
+      } finally {
+        assertMediaImageGeneration(generation);
+      }
     }
     if (!serveBlobRow(res, row, {
       defaultMime: "image/jpeg",
@@ -165,9 +170,21 @@ export function createMediaResponseService({
     }
   }
 
-  async function serveWorkCover(res, workId, options = {}) {
-    const row = await cachedMediaBlobRow(`work:${workId}:${options.version || ""}`, () => blobStore.workCover(workId));
-    if (!serveBlobRow(res, row, { blobField: "cover_blob", mimeField: "cover_mime", defaultMime: "image/jpeg" })) {
+  function serveWorkCover(res, workId, options = {}) {
+    return serveCatalogImage(res, `work:${workId}:${options.version || ""}`, () => blobStore.workCover(workId), {
+      blobField: "cover_blob", mimeField: "cover_mime", defaultMime: "image/jpeg"
+    });
+  }
+
+  async function serveCatalogImage(res, key, load, options) {
+    const generation = mediaGeneration;
+    let row;
+    try {
+      row = await cachedMediaBlobRow(key, load);
+    } finally {
+      assertMediaImageGeneration(generation);
+    }
+    if (!serveBlobRow(res, row, options)) {
       notFound(res);
     }
   }
@@ -771,7 +788,7 @@ export function createMediaResponseService({
       cacheError = error ?? "远程图片缓存读取失败";
     }
     if (res.destroyed || res.writableEnded || req.aborted) return;
-    if (!accepting || generation !== mediaGeneration) throw mediaImageStoppedError();
+    assertMediaImageGeneration(generation);
     if (cacheError) warn("[remote-image-cache]", cacheError.message || cacheError);
     if (serveRemoteImageRow(res, cachedRow)) {
       return;
@@ -788,7 +805,7 @@ export function createMediaResponseService({
         clearTimeout(timer);
       }
       if (res.destroyed || res.writableEnded || req.aborted) return;
-      if (!accepting || generation !== mediaGeneration) throw mediaImageStoppedError();
+      assertMediaImageGeneration(generation);
       if (serveRemoteImageRow(res, row)) return;
       res.writeHead(pending ? 502 : 503, { "Cache-Control": "no-store" });
       res.end();

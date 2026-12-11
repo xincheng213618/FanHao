@@ -3,11 +3,16 @@ import path from "node:path";
 import readline from "node:readline";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 import { createNovelCollectionStore } from "./collection-store.js";
+import { collectedBookWriteArgs, collectionRunnerSourceUrl, countNovelCharacters, novelWriteOperationHash } from "./store.js";
 
 const MAX_RESULT_BYTES = 96 * 1024 * 1024;
 const MAX_CHECKPOINT_BYTES = 96 * 1024 * 1024;
 const MAX_LOG_LINES = 160;
+const QUEUE_LOCK_RETRY_MS = 500;
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
 const RESUMABLE_TASK_STATUSES = new Set(["failed", "cancelled"]);
 
 export function createNovelCollectionService({
@@ -28,6 +33,7 @@ export function createNovelCollectionService({
   let started = false;
   let stopping = false;
   let pumpScheduled = false;
+  let pumpTimer = null;
   let active = null;
   let runtimeProbe = {
     ready: false,
@@ -39,10 +45,29 @@ export function createNovelCollectionService({
     if (started) return;
     fs.mkdirSync(taskOutputRoot, { recursive: true });
     store.recoverInterruptedTasks();
+    recoverCommittedImports();
     started = true;
     stopping = false;
     runtimeProbe = await probeRuntime();
     schedulePump();
+  }
+
+  function recoverCommittedImports() {
+    if (!novelStore.readWriteReceipt) return;
+    for (const { id, operationId, sourceRealm, requestHash, bookId, summary, logTail } of store.interruptedImportReceipts()) {
+      try {
+        const receipt = novelStore.readWriteReceipt({ operationId, requestHash, sourceRealm });
+        const book = receipt?.result?.book;
+        if (receipt?.status === "committed" && book?.id === bookId) completeCollectedTask(id, book, summary, logTail, operationId);
+      } catch {
+        // A failed inspection leaves the task protected by its original intent.
+      }
+    }
+  }
+
+  function completeCollectedTask(id, book, summary, logTail, expectedOperationId) {
+    store.completeTask(id, { bookId: book.id, result: { ...summary, bookId: book.id },
+      message: `采集完成并已导入：${book.title}`, logTail, expectedOperationId });
   }
 
   async function stop() {
@@ -51,6 +76,11 @@ export function createNovelCollectionService({
       return;
     }
     stopping = true;
+    if (pumpTimer !== null) {
+      clearTimeout(pumpTimer);
+      pumpTimer = null;
+      pumpScheduled = false;
+    }
     const running = active;
     if (running) {
       running.stopRequested = true;
@@ -102,8 +132,8 @@ export function createNovelCollectionService({
     return { adapter: store.updateAdapter(id, body || {}) };
   }
 
-  function deleteAdapter(id) {
-    const adapter = store.deleteAdapter(id);
+  function deleteAdapter(id, options) {
+    const adapter = store.deleteAdapter(id, options);
     if (!adapter) return null;
     return { ok: true, adapter };
   }
@@ -116,62 +146,73 @@ export function createNovelCollectionService({
     return store.getTask(id);
   }
 
-  function createTask(body = {}) {
-    const existing = store.findReusableTask(body);
-    if (existing) {
-      assertKnownImport(existing);
-      if (["queued", "running", "cancelling"].includes(existing.status)) {
-        return { ok: true, task: existing, reused: true, resumed: false, alreadyActive: true };
+  function createTask(body = {}, { expectedBook, accountId } = {}) {
+    return admitTask(retry => store.recordTaskCreation(body, accountId, () => {
+      const existing = store.findReusableTask(body);
+      const sourceUrl = body.url || body.startUrl;
+      if (expectedBook && novelStore.collectedBookSnapshot && !isDeepStrictEqual(expectedBook, novelStore.collectedBookSnapshot(sourceUrl))) {
+        throw Object.assign(httpError(409, "书籍或书库已变化，请重新打开后再导入"), { code: "NOVEL_REIMPORT_BOOK_CHANGED" });
       }
-      const updated = store.updateTaskDefinition(existing.id, body);
-      const checkpointCount = RESUMABLE_TASK_STATUSES.has(existing.status)
-        ? readableCheckpointCount(updated)
-        : 0;
-      if (checkpointCount > 0) {
-        store.updateCheckpoint(updated.id, {
-          count: checkpointCount,
-          total: Math.max(updated.progressTotal, checkpointCount),
-          message: `已找到 ${checkpointCount} 章断点记录`
-        });
+      if (existing) {
+        const alreadyActive = ["queued", "running", "cancelling"].includes(existing.status);
+        // An intent can be reused only while its originating import is still active here.
+        const owningOperationId = alreadyActive && active?.taskId === existing.id ? active.importOperationId : "";
+        if (!owningOperationId || owningOperationId !== existing.result?.operationId) assertKnownImport(existing);
+        if (alreadyActive) return { ok: true, task: existing, reused: true, resumed: false, alreadyActive: true };
+        const resolved = store.resolveAdapter(sourceUrl || existing.startUrl, body.adapterId || existing.adapterId);
+        return retry(existing, { body, resolved, expectedBook });
       }
-      const task = store.prepareTaskRun(updated.id, { preserveCheckpoint: checkpointCount > 0 });
-      if (checkpointCount === 0) clearCheckpointFiles(updated.id);
-      schedulePump();
-      return {
-        ok: true,
-        task,
-        reused: true,
-        resumed: checkpointCount > 0,
-        alreadyActive: false
-      };
-    }
-    const task = store.createTask(body);
-    schedulePump();
-    return { ok: true, task, reused: false, resumed: false, alreadyActive: false };
+      const task = store.createTask(body, { expectedBook: expectedBook ?? captureCollectionBook(sourceUrl, body.mode) });
+      return { ok: true, task, reused: false, resumed: false, alreadyActive: false };
+    }));
   }
 
-  function runTask(id) {
-    const current = store.getTask(id);
+  function runTask(id, expectedRunId) {
+    const current = store.getTask(id, expectedRunId);
     if (!current) throw httpError(404, "采集任务不存在");
     assertKnownImport(current);
     if (current.status === "queued") {
       schedulePump();
       return { ok: true, task: current, reused: true, resumed: false, alreadyActive: true };
     }
-    const checkpointCount = RESUMABLE_TASK_STATUSES.has(current.status)
-      ? readableCheckpointCount(current)
-      : 0;
-    if (checkpointCount > 0) {
-      store.updateCheckpoint(current.id, {
-        count: checkpointCount,
-        total: Math.max(current.progressTotal, checkpointCount),
-        message: `已找到 ${checkpointCount} 章断点记录`
+    // Reject before inspecting or removing files belonging to the live collector.
+    if (["running", "cancelling"].includes(current.status)) throw httpError(409, "任务正在运行");
+    return admitTask(retry => retry(current));
+  }
+
+  function admitTask(submit) {
+    let previous;
+    let result;
+    try {
+      result = submit((current, options) => {
+        previous = current;
+        return prepareTaskRetry(current, options);
       });
+    } catch (error) {
+      // Staging can precede the receipt commit. Leave or restore the old run's files on rollback.
+      try {
+        if (previous && store.getTask(previous.id)?.runId === previous.runId) restoreCheckpointFiles(checkpointFiles(previous));
+      } catch {}
+      throw error;
     }
-    const task = store.prepareTaskRun(id, { preserveCheckpoint: checkpointCount > 0 });
-    // A rejected run can still have a collector writing these checkpoints.
-    if (checkpointCount === 0) clearCheckpointFiles(current.id);
-    schedulePump();
+    if (previous) discardPreviousCheckpoints(result.task);
+    if (result.task?.status === "queued") schedulePump();
+    return result;
+  }
+
+  function prepareTaskRetry(current, { body, resolved, expectedBook } = {}) {
+    const adapter = resolved?.adapter || store.getAdapter(current.adapterId) || current.adapterSnapshot;
+    if (!adapter) throw httpError(400, "任务缺少可用适配器");
+    const files = checkpointFiles(current);
+    restoreCheckpointFiles(files);
+    const sameParser = adapter.id === current.adapterId && adapter.driver === current.adapterSnapshot?.driver
+      && isDeepStrictEqual(checkpointParserConfig(adapter), checkpointParserConfig(current.adapterSnapshot));
+    const checkpointCount = sameParser && RESUMABLE_TASK_STATUSES.has(current.status) ? readableCheckpointCount(current) : 0;
+    const admission = expectedBook ?? captureCollectionBook(resolved?.url || current.startUrl, current.mode);
+    const task = store.prepareTaskRun(current.id, {
+      expectedRunId: current.runId, adapter, input: body, resolved, checkpointCount, expectedBook: admission,
+      stageCheckpoint: checkpointCount ? undefined : () => stageCheckpointFiles(files)
+    });
     return {
       ok: true,
       task,
@@ -181,13 +222,18 @@ export function createNovelCollectionService({
     };
   }
 
-  function cancelTask(id) {
-    const task = store.getTask(id);
+  function captureCollectionBook(url, mode) {
+    return mode === "test" ? undefined : novelStore.collectedBookSnapshot?.(url);
+  }
+
+  function cancelTask(id, expectedRunId) {
+    const task = store.getTask(id, expectedRunId);
     if (!task) throw httpError(404, "采集任务不存在");
     if (task.status === "queued") {
       return { ok: true, task: store.failTask(id, "任务已取消", { cancelled: true }) };
     }
     if (["running", "cancelling"].includes(task.status)) {
+      if (task.result?.outcome === "unknown") throw httpError(409, "正在导入书库，无法取消采集任务");
       const cancelling = store.markCancelling(id);
       if (active?.taskId === id) {
         active.cancelRequested = true;
@@ -200,20 +246,27 @@ export function createNovelCollectionService({
     return { ok: true, task };
   }
 
-  function deleteTask(id) {
-    const task = store.deleteTask(id);
+  function deleteTask(id, expectedRunId) {
+    const task = store.deleteTask(id, expectedRunId);
     if (!task) return null;
     return { ok: true, task };
   }
 
-  function schedulePump() {
+  function schedulePump(delay = 0) {
     if (!started || stopping || active || pumpScheduled) return;
     pumpScheduled = true;
-    queueMicrotask(() => {
+    const run = () => {
       pumpScheduled = false;
+      pumpTimer = null;
       try {
         pump().catch((error) => {
           console.error("[novel-collection] queue failed", error);
+          if (error?.code !== "ERR_SQLITE_ERROR") return;
+          // Extended SQLite result codes keep the primary result in their low byte.
+          const resultCode = error.errcode & 0xff;
+          if (resultCode === SQLITE_BUSY || resultCode === SQLITE_LOCKED) {
+            schedulePump(QUEUE_LOCK_RETRY_MS);
+          }
         });
       } finally {
         // pump reads/marks/spawns synchronously before awaiting the collector.
@@ -221,7 +274,13 @@ export function createNovelCollectionService({
         // stays silent, rather than retaining a handle until the next RPC.
         store.close();
       }
-    });
+    };
+    if (delay) {
+      pumpTimer = setTimeout(run, delay);
+      pumpTimer.unref();
+    } else {
+      queueMicrotask(run);
+    }
   }
 
   async function pump() {
@@ -252,6 +311,7 @@ export function createNovelCollectionService({
     const execution = {
       taskId: task.id,
       child: null,
+      importOperationId: "",
       cancelRequested: false,
       stopRequested: false,
       done
@@ -263,6 +323,7 @@ export function createNovelCollectionService({
     let stderr = null;
     try {
       fs.mkdirSync(taskDir, { recursive: true });
+      discardPreviousCheckpoints(task);
       const payload = {
         taskId: task.id,
         url: task.startUrl,
@@ -335,21 +396,21 @@ export function createNovelCollectionService({
         };
         persistProgress();
       } else if (event.event === "checkpoint") {
+        const initialLoad = event.loaded === true;
         const checkpointCount = Math.max(0, numberOr(event.saved, 0));
         const checkpointTotal = Math.max(0, numberOr(event.total, lastProgress.total));
         lastProgress = {
-          current: Math.max(lastProgress.current, checkpointCount),
-          total: checkpointTotal || lastProgress.total,
+          current: initialLoad ? checkpointCount : Math.max(lastProgress.current, checkpointCount),
+          total: initialLoad && !checkpointCount ? 0 : checkpointTotal || lastProgress.total,
           message: String(event.message || lastProgress.message || "").slice(0, 500)
         };
         try {
           store.updateCheckpoint(task.id, {
+            ...lastProgress,
             count: checkpointCount,
-            total: lastProgress.total,
-            message: lastProgress.message
+            logTail: logLines.join("\n")
           });
         } catch {}
-        persistProgress();
       } else if (event.event === "status" || event.event === "warning") {
         lastProgress.message = String(event.message || "").slice(0, 500);
         persistProgress();
@@ -402,21 +463,18 @@ export function createNovelCollectionService({
           });
         } else {
           const operationId = crypto.randomUUID();
+          const expectedBook = queuedTask.expectedBook;
+          const book = { ...result.book, adapterId: task.adapterId, adapterName: task.adapterName, collectedAt: new Date().toISOString() };
+          const receiptVerification = novelStore.readWriteReceipt && expectedBook?.sourceRealm && expectedBook.bookId ? {
+            requestHash: novelWriteOperationHash("importCollectedBook", collectedBookWriteArgs(book, expectedBook)),
+            sourceRealm: expectedBook.sourceRealm, bookId: expectedBook.bookId, summary
+          } : undefined;
           // Commit the intent before dispatching to the one receipt-aware
           // writer. A crash or failed completion keeps this replay guard.
-          store.markImportPending(task.id, { operationId });
-          const imported = await novelStore.importCollectedBook({
-            ...result.book,
-            adapterId: task.adapterId,
-            adapterName: task.adapterName,
-            collectedAt: new Date().toISOString()
-          }, { operationId });
-          store.completeTask(task.id, {
-            bookId: imported.book.id,
-            result: { ...summary, bookId: imported.book.id },
-            message: `采集完成并已导入：${imported.book.title}`,
-            logTail: logLines.join("\n")
-          });
+          store.markImportPending(task.id, { operationId, receiptVerification });
+          execution.importOperationId = operationId;
+          const imported = await novelStore.importCollectedBook(book, { operationId, ...(expectedBook ? { expectedBook } : {}) });
+          completeCollectedTask(task.id, imported.book, summary, logLines.join("\n"));
         }
         finishCommon();
       } catch (error) {
@@ -493,37 +551,81 @@ export function createNovelCollectionService({
   function readableCheckpointCount(task) {
     if (!task || task.mode !== "collect") return 0;
     const checkpointPath = path.join(taskOutputRoot, task.id, "checkpoint.json");
-    let stat;
+    let text;
     try {
-      stat = fs.statSync(checkpointPath);
-    } catch {
-      return 0;
+      const stat = fs.statSync(checkpointPath);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_CHECKPOINT_BYTES) return 0;
+      text = fs.readFileSync(checkpointPath, "utf8");
+    } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes(error.code)) return 0;
+      throw new Error(`无法读取采集断点：${error.message || error}`, { cause: error });
     }
-    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_CHECKPOINT_BYTES) return 0;
     try {
-      const payload = JSON.parse(fs.readFileSync(checkpointPath, "utf8"));
+      const payload = JSON.parse(text);
       const identity = payload?.identity || {};
       if (
-        String(identity.sourceUrl || "") !== task.startUrl
+        String(identity.sourceUrl || "") !== collectionRunnerSourceUrl(task.startUrl)
         || String(identity.adapterId || "") !== task.adapterId
         || String(identity.mode || "") !== task.mode
       ) {
         return 0;
       }
-      return Array.isArray(payload.chapters)
-        ? payload.chapters.filter((chapter) => String(chapter?.url || "").trim() && String(chapter?.content || "").trim()).length
-        : 0;
+      if (!Array.isArray(payload.chapters)) return 0;
+      const chapters = new Set();
+      for (const chapter of payload.chapters) {
+        if (typeof chapter?.content !== "string" || !chapter.content.trim() || typeof chapter.url !== "string") continue;
+        const url = chapter.url.trim();
+        if (!/^https?:\/\//i.test(url) || !URL.parse(url)?.hostname) continue;
+        chapters.add(url.split("#", 1)[0]);
+      }
+      return chapters.size;
     } catch {
       return 0;
     }
   }
 
-  function clearCheckpointFiles(taskId) {
-    const taskDir = path.join(taskOutputRoot, String(taskId || ""));
-    for (const filename of ["checkpoint.json", "checkpoint.json.tmp"]) {
+  function checkpointFiles(task) {
+    const taskDir = path.join(taskOutputRoot, task.id);
+    const runKey = checkpointRunKey(task.runId);
+    return ["checkpoint.json.tmp", "checkpoint.json"].map(filename => ({
+      current: path.join(taskDir, filename), staged: path.join(taskDir, `${filename}.${runKey}.retired`)
+    }));
+  }
+
+  function stageCheckpointFiles(files) {
+    for (const { current, staged } of files) {
       try {
-        fs.rmSync(path.join(taskDir, filename), { force: true });
-      } catch {}
+        if (fs.lstatSync(current).isDirectory()) throw new Error("断点路径是目录");
+        fs.renameSync(current, staged);
+      } catch (error) {
+        if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw new Error(`无法暂存旧采集断点：${error.message || error}`, { cause: error });
+      }
+    }
+  }
+
+  function restoreCheckpointFiles(files) {
+    for (const { current, staged } of files) {
+      if (fs.existsSync(current)) continue;
+      try {
+        fs.renameSync(staged, current);
+      } catch (error) {
+        if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw new Error(`无法恢复旧采集断点：${error.message || error}`, { cause: error });
+      }
+    }
+  }
+
+  function discardPreviousCheckpoints(task) {
+    const taskDir = path.join(taskOutputRoot, task.id);
+    const currentRun = checkpointRunKey(task.runId);
+    let filenames;
+    try {
+      if (!fs.lstatSync(taskDir).isDirectory()) return;
+      filenames = fs.readdirSync(taskDir);
+    } catch { return; }
+    for (const filename of filenames) {
+      const stagedRun = /^checkpoint\.json(?:\.tmp)?\.([a-f0-9]{64})\.retired$/.exec(filename)?.[1];
+      if (!stagedRun || stagedRun === currentRun) continue;
+      try { fs.rmSync(path.join(taskDir, filename), { force: true }); } catch {}
     }
   }
 
@@ -550,9 +652,19 @@ export function createNovelCollectionService({
     snapshot,
     start,
     stop,
+    taskCreationReceipt: store.taskCreationReceipt,
     taskDetail,
     updateAdapter
   };
+}
+
+function checkpointRunKey(runId) {
+  return crypto.createHash("sha256").update(runId).digest("hex");
+}
+
+function checkpointParserConfig(adapter) {
+  const { delayMs, timeoutMs, maxChapters, ...parserConfig } = adapter?.config || {};
+  return parserConfig;
 }
 
 function readResultFile(resultPath, { optional = false } = {}) {
@@ -574,7 +686,7 @@ function readResultFile(resultPath, { optional = false } = {}) {
 
 function summarizeCollectorResult(result) {
   const chapters = Array.isArray(result.book?.chapters) ? result.book.chapters : [];
-  const charCount = chapters.reduce((total, chapter) => total + String(chapter?.content || "").length, 0);
+  const charCount = chapters.reduce((total, chapter) => total + countNovelCharacters(String(chapter?.content || "")), 0);
   const first = chapters[0] || {};
   return {
     title: String(result.book?.title || ""),

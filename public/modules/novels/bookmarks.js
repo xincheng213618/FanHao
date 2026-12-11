@@ -2,9 +2,20 @@ import { captureWebAccount } from "../../platform/accounts/session-context.js";
 
 const NOVEL_BOOKMARK_LIMIT = 50;
 const BOOKMARK_PREFIX = "fanhao.novel.bookmarks.v1:";
+const BOOKMARK_STORAGE_HINT = "保存在当前浏览器，每本最多 50 个。";
+const mountedBookmarkPanels = new WeakMap();
+
+globalThis.addEventListener?.("storage", event => {
+  if (event.storageArea !== localStorage || (event.key !== null && !event.key.startsWith(BOOKMARK_PREFIX))) return;
+  for (const panel of document.querySelectorAll(".novel-bookmarks")) mountedBookmarkPanels.get(panel)?.(event.key);
+});
+
+export function bookmarkStoragePrefix(account, sourceRealm) {
+  return `${BOOKMARK_PREFIX}${JSON.stringify([account.owner || "guest", sourceRealm]).slice(0, -1)},`;
+}
 
 export function localBookmarkBooks(account, sourceRealm) {
-  const prefix = `${BOOKMARK_PREFIX}${JSON.stringify([account.owner || "guest", sourceRealm]).slice(0, -1)},`;
+  const prefix = bookmarkStoragePrefix(account, sourceRealm);
   const books = [];
   let unreadable = false;
   for (let index = 0; index < localStorage.length; index++) {
@@ -53,7 +64,7 @@ export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, 
   const list = document.createElement("ul");
   const message = document.createElement("p");
   message.setAttribute("role", "status");
-  message.textContent = "保存在当前浏览器，每本最多 50 个。";
+  message.textContent = BOOKMARK_STORAGE_HINT;
   const save = chapter ? document.createElement("button") : null;
   if (save) {
     save.type = "button";
@@ -91,6 +102,7 @@ export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, 
     for (const [index, item] of items.entries()) {
       const row = document.createElement("li");
       row.className = "novel-bookmark-row";
+      row.dataset.bookmarkId = item.id;
       const label = `${item.title.slice(0, 160)} · ${Math.round(item.ratio * 10000) / 100}%`;
       const open = document.createElement("button");
       open.type = "button";
@@ -101,7 +113,25 @@ export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, 
       open.addEventListener("click", () => {
         try {
           if (!open.isConnected || !current() || open.disabled) return;
-          Promise.resolve(openBookmark(item, document.activeElement === open)).catch(() => { if (current()) message.textContent = "书签打开失败，请重试。"; });
+          const items = read();
+          const mark = items.find(saved => saved.id === item.id);
+          if (!mark || mark.catalogRevision !== book.catalogRevision) {
+            refresh(items);
+            return;
+          }
+          const bookmarkStorage = {
+            key,
+            contains() {
+              try {
+                const latest = captureWebAccount();
+                return latest.owner === account.owner && latest.revision === account.revision && read().some(saved =>
+                  saved.id === mark.id && saved.catalogRevision === mark.catalogRevision && saved.chapterId === mark.chapterId
+                  && saved.chapterIndex === mark.chapterIndex && saved.ratio === mark.ratio);
+              } catch { return false; }
+            }
+          };
+          Promise.resolve(openBookmark(mark, document.activeElement === open, bookmarkStorage))
+            .catch(() => { if (current()) message.textContent = "书签打开失败，请重试。"; });
         } catch { fail(); }
       });
       const remove = document.createElement("button");
@@ -131,6 +161,23 @@ export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, 
       list.append(row);
     }
   };
+  const refresh = items => {
+    const focused = document.activeElement;
+    const previousRow = focused && list.contains(focused) ? focused.closest("li") : null;
+    const index = previousRow ? Array.from(list.children).indexOf(previousRow) : -1;
+    render(items);
+    message.textContent = BOOKMARK_STORAGE_HINT;
+    if (!previousRow) return;
+
+    const replacement = Array.from(list.children).find(row => row.dataset.bookmarkId === previousRow.dataset.bookmarkId)
+      || list.children[Math.min(index, list.childElementCount - 1)];
+    const selector = focused.classList.contains("novel-bookmark-remove") ? ".novel-bookmark-remove" : ".novel-bookmark-open:not(:disabled)";
+    (replacement?.querySelector(selector) || replacement?.querySelector(".novel-bookmark-remove") || save || summary).focus({ preventScroll: true });
+  };
+  mountedBookmarkPanels.set(panel, changedKey => {
+    if ((changedKey !== null && changedKey !== key) || !current()) return;
+    try { refresh(read()); } catch { fail(); }
+  });
   save?.addEventListener("click", () => {
     try {
       if (!current()) return;

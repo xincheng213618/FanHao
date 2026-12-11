@@ -95,8 +95,9 @@ export function createPhotoCoverWarmJob({ getDb, buildPlan, warmCover, warn = co
     load();
     if (closing) throw Object.assign(new Error("服务正在停止"), { statusCode: 503 });
     if (action === "pause" && job?.status === "running") {
-      job.status = "pausing";
-      save(getDb(), "progress", job);
+      const next = { ...job, status: "pausing" };
+      save(getDb(), "progress", next);
+      job = next;
     } else if (action === "resume" && job?.status === "paused") {
       const next = { ...job, status: "running", error: "" };
       save(getDb(), "progress", next);

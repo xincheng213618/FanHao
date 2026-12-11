@@ -272,6 +272,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       await run("person bulk selection retired controls cannot change a new person view", verifyPersonBulkRetiredControls);
       await run("1000-card local marker native roundtrip retains the current grid", verifyLocalMarkerNativeRoundtrip);
       await run("ordinary favorite pending follows same-ID replacement without duplicate toggles", verifyFavoritePendingReplacement);
+      await run("favorite rollback preserves a folder move confirmed while toggling", verifyFavoriteRollbackPreservesFolder);
       await run("ordinary favorite failure keeps a persistent safe feedback surface", verifyFavoriteFailureFeedback);
       for (const kind of ["settled prefetch", "adopted prefetch", "foreground request"]) {
         for (const failed of [false, true]) await run(`favorite search freshness: ${kind} after ${failed ? "failed" : "confirmed"} favorite`, () => verifyFavoriteSearchFreshness(kind, failed));
@@ -1110,6 +1111,33 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       assert.equal(runtime.posts, 1); assert.equal(runtime.favorites.has("f0000"), false);
       await favoritePendingSafety(page, ["POST /api/favorites/f0000", "PUT /api/favorites/f0000/folder"]);
     } finally { pending.release(); await page.close(); }
+  }
+  async function verifyFavoriteRollbackPreservesFolder() {
+    const page = await newFavoritePendingPage(true, true), pending = deferred(), rejectedMove = deferred();
+    const error = "Synthetic membership write failed after the move";
+    runtime.mutation = { ...pending, error };
+    try {
+      await page.goto(`${base}/fanhao/favorites`);
+      const button = star(page, "f0000");
+      const select = page.locator('.work-card[data-work-id="f0000"] .favorite-folder-select');
+      await button.focus(); await button.press("Enter"); await pending.requested;
+      runtime.mutation = null;
+      const move = page.waitForResponse(response => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/favorites/f0000/folder");
+      await select.selectOption("later"); await (await move).finished(); await pendingResponse(page);
+      assert.equal(await select.inputValue(), "later");
+      assert.equal(runtime.folderIds.get("f0000"), "later");
+
+      await releaseMutation(page, pending);
+      await favoriteFeedback(page, error);
+      assert.equal(await button.getAttribute("aria-label"), "取消收藏");
+      assert.equal(runtime.favorites.has("f0000"), true);
+      runtime.mutation = { ...rejectedMove, error: "Synthetic move back failed" };
+      await select.selectOption("default"); await rejectedMove.requested;
+      await releaseMutation(page, rejectedMove, "PUT");
+      assert.equal(runtime.folderIds.get("f0000"), "later");
+      assert.equal(await select.inputValue(), "later", "a later failed move must roll back to the folder confirmed during the unconfirmed toggle");
+      await favoritePendingSafety(page, ["POST /api/favorites/f0000", "PUT /api/favorites/f0000/folder", "PUT /api/favorites/f0000/folder"]);
+    } finally { pending.release(); rejectedMove.release(); await page.close(); }
   }
   async function favoriteFeedback(page, cause) {
     const root = '.work-card[data-work-id="f0000"] .favorite-error';

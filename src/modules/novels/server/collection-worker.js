@@ -3,6 +3,7 @@ import { PassThrough } from "node:stream";
 import { parentPort, workerData } from "node:worker_threads";
 import { createNovelCollectionService } from "./collection-service.js";
 import { createNovelCredentialService } from "./credential-service.js";
+import { createNovelStore } from "./store.js";
 
 const { generation, config } = workerData;
 const MAX_CHILD_LINE_BYTES = 1024 * 1024;
@@ -16,10 +17,11 @@ let operations = Promise.resolve();
 const send = (message) => parentPort.postMessage({ ...message, generation });
 
 const credentials = createNovelCredentialService({ credentialRoot: config.credentialRoot, pythonPath: config.pythonPath });
+const novelStore = config.novelDbPath ? createNovelStore({ dbPath: config.novelDbPath }) : null;
 const service = createNovelCollectionService({
   ...config,
   credentialService: credentials,
-  novelStore: { importCollectedBook: importCollectedBook },
+  novelStore: { importCollectedBook, collectedBookSnapshot: novelStore?.collectedBookSnapshot, readWriteReceipt: novelStore?.readWriteReceipt },
   spawnProcess: spawnProcess,
   probeProcess: probeProcess
 });
@@ -165,11 +167,11 @@ function probeProcess(command, args, options) {
   });
 }
 
-function importCollectedBook(book, { operationId } = {}) {
+function importCollectedBook(book, { operationId, expectedBook } = {}) {
   const id = ++importId;
   return new Promise((resolve, reject) => {
     imports.set(id, { resolve, reject });
-    send({ type: "import", id, book, operationId });
+    send({ type: "import", id, book, operationId, expectedBook });
   });
 }
 
@@ -179,4 +181,4 @@ function serializeError(error) {
 }
 function messageError(message) { return Object.assign(new Error(message.error || "采集后台操作失败"), { code: message.code, statusCode: message.statusCode, outcome: message.outcome, operationId: message.operationId }); }
 function stoppedError() { return Object.assign(new Error("采集后台正在停止"), { code: "NOVEL_COLLECTION_STOPPED", statusCode: 503 }); }
-const allowedMethods = new Set(["start", "snapshot", "runtimeStatus", "listAdapters", "createAdapter", "updateAdapter", "deleteAdapter", "listTasks", "taskDetail", "createTask", "runTask", "cancelTask", "deleteTask", "invalidate"]);
+const allowedMethods = new Set(["start", "snapshot", "runtimeStatus", "listAdapters", "createAdapter", "updateAdapter", "deleteAdapter", "listTasks", "taskDetail", "taskCreationReceipt", "createTask", "runTask", "cancelTask", "deleteTask", "invalidate"]);

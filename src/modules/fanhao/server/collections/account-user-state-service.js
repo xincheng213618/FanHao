@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { normalizeVideoProgressOrder } from "../playback/playback-progress-service.js";
+import { normalizeFavoriteToggleReceipts } from "./user-state-service.js";
 
 const MAX_CACHED_ACCOUNTS = 32;
 // Preserve the original CREATE text so existing tables qualify for narrow reads.
@@ -89,7 +90,9 @@ export function createAccountUserStateService({ dbPath, legacyStateService }) {
         ...(progressOrder ? { progressOrder } : {})
       }]];
     }));
-    return { favoriteFolders, favorites: normalizeFavorites(value?.favorites, favoriteFolders), progress };
+    const favoriteToggleReceipts = normalizeFavoriteToggleReceipts(value?.favoriteToggleReceipts);
+    return { favoriteFolders, favorites: normalizeFavorites(value?.favorites, favoriteFolders), progress,
+      ...(favoriteToggleReceipts.length ? { favoriteToggleReceipts } : {}) };
   }
 
   function emptyState() {

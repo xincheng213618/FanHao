@@ -207,6 +207,10 @@ function fixture(createMusicViews) {
       const request = requests[first]; assert.equal(request.options.method, "POST");
       assert.equal(new URL(request.url).pathname, kind.startsWith("add") ? `/api/music/playlists/${playlist.id}/tracks` : "/api/music/playlists");
       const body = JSON.parse(request.options.body);
+      if (!kind.startsWith("add")) {
+        assert.match(body.idempotencyKey, /^\d{1,10}(?:-\d{1,10}){3}$/);
+        delete body.idempotencyKey;
+      }
       if (kind === "create") assert.deepEqual(body, { name: "Edited fixture" });
       if (kind === "create-with-track" || kind === "create-current") assert.deepEqual(body, { name: "Edited fixture", trackIds: [kind === "create-current" ? current.id : other.id] });
       if (kind === "save") assert.deepEqual(body, { name: "Edited fixture", description: "从播放队列保存", trackIds: [current.id, other.id] });
@@ -799,7 +803,8 @@ try {
     await assert.rejects(() => assertRetired(createMutant, "edit", "account round trip"), /账号已切换/);
   });
   await runCase("negative control: unguarded POST refreshes a newer route", async () => {
-    const source = viewSource.replaceAll("if (!operation.isCurrent()) return null;", "").replaceAll("if (!operation.isCurrent()) return;", "");
+    const source = viewSource.replaceAll("if (!operation.isCurrent() || !data) return null;", "if (!data) return null;")
+      .replaceAll("if (!operation.isCurrent()) return null;", "").replaceAll("if (!operation.isCurrent()) return;", "");
     assert.notEqual(source, viewSource); const mutant = await importFactory(source);
     await assert.rejects(() => assertRetiredAddition(mutant, "create", "route"), /retired create after route/);
   });

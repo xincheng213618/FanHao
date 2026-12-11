@@ -196,6 +196,8 @@ if (process.argv.includes("--recommendation-only")) {
   await verifyRecommendationDislikeSelection();
   process.exit(0);
 }
+await verifyAdjacentCursor();
+if (process.argv.includes("--adjacent-cursor-only")) process.exit(0);
 await verifyNavigationListOrder();
 if (process.argv.includes("--navigation-only")) {
   console.log("short-video-store: navigation-only ok");
@@ -431,6 +433,97 @@ async function verifyFollowingAuthorSeeks() {
   } finally {
     DatabaseSync.prototype.prepare = nativePrepare;
     store.close();
+  }
+}
+
+async function verifyAdjacentCursor() {
+  const storeUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
+  const lookup = 'current = videoCatalogRowByAnyId(database, id, SHORT_VIDEO_NAVIGATION_CURSOR_COLUMNS);';
+  const legacyLookup = `current = videoCatalogRowByAnyId(database, id, "id, liked_at");
+      if (current) current = database.prepare("SELECT * FROM short_video_catalog WHERE id = ?").get(current.id);`;
+  assert.equal(shortVideoStoreSource.split(lookup).length, 2);
+  const legacySource = shortVideoStoreSource.replace(lookup, legacyLookup)
+    .replace(/from "(\.\.?\/[^"\n]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, storeUrl).href));
+  const { createShortVideoStore: createLegacyStore } = await import(
+    "data:text/javascript;base64," + Buffer.from(legacySource).toString("base64"));
+  const anchorMetadata = JSON.stringify({ raw: "x".repeat(256 * 1024) });
+  const prepare = DatabaseSync.prototype.prepare;
+  const owners = [];
+  function open(factory) {
+    const store = factory({ dbPath: ":memory:", roots: [], skipStartupMaintenance: true });
+    const owner = { store, db: null, anchorReads: 0, bytes: 0 };
+    owners.push(owner);
+    DatabaseSync.prototype.prepare = function (sql) { owner.db = this; return prepare.call(this, sql); };
+    try { store.prepareSchema(); } finally { DatabaseSync.prototype.prepare = prepare; }
+    const seed = owner.db.prepare(`INSERT INTO short_videos(id,aweme_id,source_path,title,published_at,liked_at,liked_sort_at,liked_sort_time,
+      digg_count,comment_count,duration_ms,size_bytes,metadata_json,author_name,media_type,is_liked)
+      VALUES (?,?,'','Fixture',?,?,?,?,?,?,?,?,?,'Fixture',?,1)`);
+    for (const [id, alias, order] of [["before", "12345678901234001", 1], ["anchor", "22345678901234001", 2], ["after", "32345678901234001", 3]]) {
+      seed.run(id, alias, `2026-01-0${order}`, `2026-01-0${order}`, `2026-01-0${order}`,
+        order, order, order, order, order, order === 2 ? anchorMetadata : "{}", order === 1 ? "gallery" : "video");
+      owner.db.prepare("INSERT INTO short_video_watch_history(local_user_id,video_id,last_watched_at) VALUES ('local:self',?,?)")
+        .run(id, `2026-02-0${order}`);
+    }
+    owner.db.prepare = sql => {
+      const statement = prepare.call(owner.db, sql);
+      if (!/^SELECT .* FROM short_video_catalog WHERE id = \?$/u.test(sql)) return statement;
+      return { get(id) {
+        const row = statement.get(id);
+        if (id === "anchor") {
+          owner.anchorReads++;
+          owner.bytes += Buffer.byteLength(row?.metadata_json || "");
+        }
+        return row;
+      } };
+    };
+    return owner;
+  }
+  async function request(owner, id, query) {
+    const response = {};
+    const url = new URL(`http://fixture.invalid/api/short-videos/${encodeURIComponent(id)}/adjacent?${query}`);
+    assert(await routeShortVideoApi({ method: "GET" }, response, url, {
+      shortVideoStore: owner.store,
+      sendJson: (res, status, data) => Object.assign(res, { status, body: JSON.stringify(data) }),
+      notFound: res => { res.status = 404; }
+    }));
+    return response;
+  }
+
+  try {
+    const before = open(createLegacyStore);
+    const after = open(process.argv.includes("--legacy-adjacent-cursor") ? createLegacyStore : createShortVideoStore);
+    const benchmarkQuery = "source=all&sort=published";
+    const expected = await request(before, "anchor", benchmarkQuery);
+    assert.equal(expected.status, 200);
+    assert.deepEqual(await request(after, "anchor", benchmarkQuery), expected);
+    assert.equal(before.anchorReads, 2);
+    assert.equal(after.anchorReads, 1, "the neighbor request must read its anchor only once");
+    assert.equal(before.bytes, Buffer.byteLength(anchorMetadata));
+    assert.equal(after.bytes, 0, "the anchor read must not copy raw metadata from SQLite");
+    const sorts = ["published", "publishedAsc", "likes", "likesAsc", "comments", "size", "duration"];
+    const contexts = [...sorts.map(sort => `source=all&sort=${sort}`), "source=liked&sort=published", "source=liked&sort=publishedAsc",
+      "source=history&sort=watched", "source=recommended", "source=all&sort=published&author=name:Fixture"];
+    for (const query of contexts) for (const direction of ["prev", "next"]) {
+      const params = `${query}&direction=${direction}`;
+      assert.deepEqual(await request(after, "anchor", params), await request(before, "anchor", params), params);
+    }
+    for (const id of ["22345678901234001", "2234567890", "missing"]) {
+      const expectedLookup = id === "missing" ? { status: 404 } : expected;
+      assert.deepEqual(await request(after, id, benchmarkQuery), expectedLookup, id);
+    }
+
+    for (const owner of [before, after]) {
+      const columns = owner.db.prepare("PRAGMA main.table_info(short_video_catalog)").all()
+        .map(row => row.name).filter(name => name !== "recommendation_order_score").join(", ");
+      owner.db.exec(`CREATE TEMP VIEW short_video_catalog AS SELECT ${columns} FROM main.short_video_catalog`);
+    }
+    const legacyView = "source=all&sort=published&author=name:Fixture";
+    const expectedView = await request(before, "anchor", legacyView);
+    assert.equal(expectedView.status, 200);
+    assert.deepEqual(await request(after, "anchor", legacyView), expectedView, "legacy catalog view can omit an unrelated sort key");
+    console.log("short-video-store: adjacent route parity and anchor SQL transfer checks passed");
+  } finally {
+    for (const owner of owners) owner.store.close();
   }
 }
 
@@ -1628,9 +1721,48 @@ async function verifyNavigationListOrder() {
         assert.equal(queries.filter(sql=>/AS value FROM short_videos/.test(sql)).length,1,"overlaid metric anchor needs one bounded scalar read");
       }
       verifyLikedFeedCounts(db, list, nullableLegacy);
+      verifyDeletedAuthorPages(db, list, columns, listOrder);
     } finally { db.close(); }
   }
   console.log(`short-video-store: ${checks} in-memory navigation/list order checks passed`);
+}
+
+function verifyDeletedAuthorPages(db, list, columns, listOrder) {
+  db.exec(`
+    INSERT INTO short_video_users(id,platform,sec_uid,nickname) VALUES
+      ('other:actor','fixture','actor','actor'), ('author:other','douyin','other','other');
+    UPDATE short_videos SET owner_user_id = 'author:other', visibility = 'local_only' WHERE id = 'A';
+    UPDATE short_videos SET owner_user_id = 'author:actor', visibility = 'local_only' WHERE id = 'B';
+    UPDATE short_videos SET owner_user_id = 'other:actor', author_sec_uid = 'old-actor' WHERE id = 'D';
+    UPDATE short_video_source_memberships SET is_missing_from_profile = 1;
+    INSERT INTO short_video_source_memberships(aweme_id,source_type,is_missing_from_profile) VALUES ('P','post',1);
+  `);
+  const scenarios = [
+    {}, { source: "posts" }, { source: "local" }, { source: "liked" },
+    { media: "gallery" }, { includePending: "1" }, { q: "xyz", topic: "chosen" }
+  ];
+  for (const scenario of scenarios) for (const sort of ["published", "publishedAsc", "likes"]) {
+    const filter = videoFilter(new URLSearchParams({ source: "all", author: "actor", deleted: "1", ...scenario }));
+    const orderBy = listOrder(sort);
+    const expected = db.prepare(`SELECT ${columns} FROM short_video_catalog WHERE ${filter.where} ORDER BY ${orderBy}, id DESC`).all(...filter.args);
+    for (const offset of [0, 1, expected.length]) {
+      const actual = list.fastDeletedAuthorVideoPage(db, filter, orderBy, 2, offset);
+      assert.deepEqual(actual, { total: expected.length, rows: expected.slice(offset, offset + 2) });
+    }
+  }
+  const exact = videoFilter(new URLSearchParams("source=all&author=actor&deleted=1"));
+  const queries = [];
+  const observed = { prepare(sql) { queries.push(sql); return db.prepare(sql); } };
+  const rows = list.fastDeletedAuthorVideoPage(observed, exact, listOrder("published"), 48, 0).rows;
+  assert.deepEqual(new Set(rows.map(row => row.id)), new Set(["B", "D", "F", "H", "O"]), "owner sec_uid takes precedence and an owner from another platform still matches");
+  const pageSql = queries.find(sql => sql.includes("author_video_ids") && sql.includes("LIMIT"));
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${pageSql}`).all("actor", "actor", "actor", "actor", 48, 0).map(row => row.detail).join("\n");
+  assert.match(plan, /idx_short_videos_author_published \(author_sec_uid=\?\)/);
+  assert.match(plan, /idx_short_videos_owner \(owner_user_id=\?\)/);
+  const name = videoFilter(new URLSearchParams("source=all&author=name:actor&deleted=1"));
+  assert.equal(list.fastDeletedAuthorVideoPage(db, name, listOrder("published"), 48, 0), null);
+  db.exec("CREATE TEMP VIEW short_video_catalog AS SELECT * FROM main.short_video_catalog");
+  assert.equal(list.fastDeletedAuthorVideoPage(db, exact, listOrder("published"), 48, 0), null);
 }
 
 function verifyLikedFeedCounts(db, list, nullableLegacy) {

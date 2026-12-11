@@ -11,6 +11,10 @@ const EXCLUDED = /^(?:\.|\$|System Volume Information$|Recovery$)/i;
 const ACTIVE = new Set(["running", "stopping"]);
 const within = (file, root) => { const r = path.relative(root, file); return !r || (!r.startsWith("..") && !path.isAbsolute(r)); };
 const signature = (s) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}`;
+const temporaryIdentity = (stat) => stat?.isFile() && stat.ino ? `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
+const readTemporary = (file) => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+const sameTemporary = (current, before) => current?.isFile() && temporaryIdentity(current) === temporaryIdentity(before)
+  && current.size === before.size && current.mtimeNs === before.mtimeNs;
 const fail = (message, statusCode = 409) => Object.assign(new Error(message), { statusCode });
 
 export function createFileWorkflowService({ dataDir, roots, indexedPaths = () => [], indexedPathRevision, maxFiles = 5000 }) {
@@ -50,7 +54,7 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
   function summary(job, includeItems = true) {
     const executable = job.items.filter((item) => !item.reason);
     let status = job.status;
-    if (ACTIVE.has(status) && active?.id !== job.id && !lockOwnerAlive()) status = "interrupted";
+    if (ACTIVE.has(status) && active?.id !== job.id && !lockOwnerAlive(job.id)) status = "interrupted";
     return {
       id: job.id, kind: job.kind, status, source: job.source, target: job.target,
       createdAt: job.createdAt, updatedAt: job.updatedAt, error: job.error || "",
@@ -60,9 +64,10 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
       items: includeItems ? job.items.map(({ source, target, code, bytes, reason, phase }) => ({ source, target, code, bytes, reason, phase })) : undefined
     };
   }
-  function lockOwnerAlive() {
+  function lockOwnerAlive(jobId) {
     try {
       const owner = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      if (typeof owner.jobId === "string" && owner.jobId !== jobId) return false;
       if (!Number.isInteger(owner.pid) || owner.pid <= 0) return true;
       process.kill(owner.pid, 0);
       return true;
@@ -170,7 +175,7 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
     }
   }
 
-  function claim() {
+  function claim(jobId) {
     fs.mkdirSync(stateDir, { recursive: true });
     if (fs.existsSync(lockPath)) {
       let owner;
@@ -182,7 +187,7 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
       fs.unlinkSync(lockPath);
     }
     const fd = fs.openSync(lockPath, "wx");
-    try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid })); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, jobId })); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   }
 
   function run(id) {
@@ -191,7 +196,7 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
     const job = read(id);
     if (job.status === "completed") return summary(job);
     if (!job.items.some((item) => !item.reason)) throw fail("没有可以执行的文件");
-    claim();
+    claim(id);
     active = job;
     job.status = "running"; job.error = "";
     try { save(job); } catch (error) { active = null; fs.unlinkSync(lockPath); throw error; }
@@ -230,11 +235,77 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
     } catch (error) { job.status = "blocked"; job.error = String(error.message || error); save(job); }
   }
 
+  function temporaryPath(job, item, index) {
+    const id = item.temporaryId ?? job.id;
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw fail("临时文件记录无效");
+    return `${item.target}.fanhao-${id}-${index}.partial`;
+  }
+
+  function requireTemporary(temporary, before) {
+    if (!sameTemporary(readTemporary(temporary), before)) throw fail("临时文件身份发生变化");
+  }
+
+  function withVerifiedTemporary(temporary, before, flags, operation) {
+    const fd = fs.openSync(temporary, flags);
+    try {
+      if (!temporaryIdentity(before) || !sameTemporary(fs.fstatSync(fd, { bigint: true }), before)) throw fail("临时文件身份发生变化");
+      operation(fd);
+    } finally { fs.closeSync(fd); }
+  }
+
+  function setTemporaryMode(temporary, before, sourceMode) {
+    const mode = sourceMode & 0o7777;
+    if ((before.mode & 0o7777n) !== BigInt(mode)) {
+      withVerifiedTemporary(temporary, before, "r", (fd) => fs.fchmodSync(fd, mode));
+    }
+    requireTemporary(temporary, before);
+  }
+
+  function syncTemporary(temporary, before) {
+    const mode = Number(before.mode & 0o7777n);
+    if (mode & 0o200) {
+      withVerifiedTemporary(temporary, before, "r+", fs.fsyncSync);
+      return;
+    }
+    // Windows needs a writable handle to flush a copy of a read-only source.
+    withVerifiedTemporary(temporary, before, "r", (fd) => {
+      fs.fchmodSync(fd, mode | 0o200);
+      try { withVerifiedTemporary(temporary, before, "r+", fs.fsyncSync); }
+      finally { fs.fchmodSync(fd, mode); }
+    });
+  }
+
+  async function copyToTemporary(job, item, temporary) {
+    await fsp.mkdir(path.dirname(item.target), { recursive: true });
+    checkDirectories(job, item);
+    validate(temporary);
+    item.phase = "copying";
+    item.temporaryIdentity = null;
+    save(job);
+    // The filesystem copy carries metadata such as NTFS alternate data streams.
+    await fsp.copyFile(item.source, temporary, fs.constants.COPYFILE_EXCL);
+    const written = readTemporary(temporary);
+    if (!written?.isFile()) throw fail("临时文件身份发生变化");
+    syncTemporary(temporary, written);
+    requireTemporary(temporary, written);
+    const hash = await hashFile(temporary);
+    if (hash !== await hashFile(item.source) || signature(await fsp.lstat(item.source)) !== item.signature) {
+      throw fail("复制期间源文件发生变化，保留源文件");
+    }
+    checkDirectories(job, item);
+    requireTemporary(temporary, written);
+    item.temporaryIdentity = temporaryIdentity(written);
+    item.hash = hash;
+    item.phase = "copied";
+    save(job);
+    return written;
+  }
+
   async function moveFile(job, item, index, assertSourceUnindexed) {
     checkDirectories(job, item);
     if (fs.lstatSync(item.target, { throwIfNoEntry: false })?.isSymbolicLink()) throw fail("目标文件变成了链接，停止任务");
     if (!within(item.source, job.source) || !within(item.target, job.target)) throw fail("任务路径不属于预览目录");
-    const temporary = `${item.target}.fanhao-${job.id}-${index}.partial`;
+    let temporary = temporaryPath(job, item, index);
     const sourceExists = fs.existsSync(item.source);
     if (!sourceExists) {
       if (item.phase === "published" && item.hash && await hashFile(item.target) === item.hash) { item.phase = "done"; save(job); await cleanupTemporary(job, item, index); return; }
@@ -248,27 +319,36 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
     } else {
       if (fs.existsSync(item.target)) {
         // A process may stop after linking but before persisting 'published'.
-        const t = fs.existsSync(temporary) ? await fsp.lstat(temporary) : null;
-        const d = await fsp.lstat(item.target);
-        if (item.phase !== "copied" || !t || t.isSymbolicLink() || d.isSymbolicLink() || t.ino !== d.ino || t.dev !== d.dev || await hashFile(item.target) !== item.hash) throw fail("目标已存在，未覆盖任何文件");
+        const identity = temporaryIdentity(readTemporary(temporary));
+        if (item.phase !== "copied" || !identity || identity !== temporaryIdentity(readTemporary(item.target))
+          || item.temporaryIdentity && identity !== item.temporaryIdentity
+          || await hashFile(item.target) !== item.hash) throw fail("目标已存在，未覆盖任何文件");
       } else {
-        if (fs.existsSync(temporary)) {
-          const stat = await fsp.lstat(temporary);
-          if (!stat.isFile() || stat.isSymbolicLink()) throw fail("临时文件身份发生变化");
-          await fsp.unlink(temporary);
+        let stage = readTemporary(temporary);
+        if (stage && (!stage.isFile() || item.temporaryIdentity && temporaryIdentity(stage) !== item.temporaryIdentity)) {
+          throw fail("临时文件身份发生变化");
         }
-        await fsp.mkdir(path.dirname(item.target), { recursive: true });
+        if (stage && item.phase === "planned") throw fail("临时文件路径已被占用，已保留现有文件");
+        if (stage && item.phase === "copied") {
+          if (!item.hash || await hashFile(temporary) !== item.hash) throw fail("临时文件内容发生变化，已保留现有文件");
+          if (await hashFile(item.source) !== item.hash || signature(await fsp.lstat(item.source)) !== item.signature) {
+            throw fail("恢复校验失败，保留源文件和临时文件");
+          }
+          checkDirectories(job, item);
+          requireTemporary(temporary, stage);
+        } else {
+          if (stage) {
+            // An incomplete copy may predate identity recording. Keep it and copy beside it.
+            item.temporaryId = crypto.randomUUID();
+            temporary = temporaryPath(job, item, index);
+          }
+          stage = await copyToTemporary(job, item, temporary);
+        }
         validate(item.target);
-        item.phase = "copying"; save(job);
-        await fsp.copyFile(item.source, temporary, fs.constants.COPYFILE_EXCL);
-        const handle = await fsp.open(temporary, "r+");
-        try { await handle.sync(); } finally { await handle.close(); }
-        item.hash = await hashFile(temporary);
-        if (item.hash !== await hashFile(item.source) || signature(await fsp.lstat(item.source)) !== item.signature) throw fail("复制期间源文件发生变化，保留源文件");
-        item.phase = "copied"; save(job);
-        validate(item.target);
+        setTemporaryMode(temporary, stage, sourceStat.mode);
         // Atomic no-overwrite publication, also for cross-volume source copies.
         await fsp.link(temporary, item.target);
+        requireTemporary(item.target, stage);
       }
       item.phase = "published"; save(job);
     }
@@ -300,12 +380,13 @@ export function createFileWorkflowService({ dataDir, roots, indexedPaths = () =>
   }
 
   async function cleanupTemporary(job, item, index) {
-    const temporary = `${item.target}.fanhao-${job.id}-${index}.partial`;
-    if (!fs.existsSync(temporary)) return;
+    const temporary = temporaryPath(job, item, index);
+    if (!readTemporary(temporary)) return;
     checkDirectories(job, item);
-    const left = await fsp.lstat(temporary), right = await fsp.lstat(item.target);
+    const identity = temporaryIdentity(readTemporary(temporary));
     // Only remove our remaining publication link, never a replacement file.
-    if (left.isFile() && !left.isSymbolicLink() && right.isFile() && !right.isSymbolicLink() && left.ino === right.ino && left.dev === right.dev) await fsp.unlink(temporary);
+    if (identity && identity === temporaryIdentity(readTemporary(item.target))
+      && (!item.temporaryIdentity || identity === item.temporaryIdentity)) fs.unlinkSync(temporary);
   }
 
   function beginStop() {

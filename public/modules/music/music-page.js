@@ -113,7 +113,7 @@ export function createMusicPage(deps) {
       onEnded: ({ stopAfterCurrent }) => {
         if (stopAfterCurrent && document.hidden) actions.flushProgressKeepalive(0);
         else actions.saveProgressSoon(0, { immediate: true });
-        if (stopAfterCurrent) {
+        if (stopAfterCurrent || state.music.openingTrackId) {
           updatePlaybackUi();
           return;
         }
@@ -161,8 +161,14 @@ export function createMusicPage(deps) {
     ensureMusicState(state);
     player.ensureAudio();
     if (!progressLifecycleInstalled) {
-      window.addEventListener("pagehide", () => actions.flushProgressKeepalive());
-      window.addEventListener("pageshow", () => actions.resumeProgress());
+      window.addEventListener("pagehide", () => {
+        actions.cancelPlaylistCreationReceiptRead();
+        actions.flushProgressKeepalive();
+      });
+      window.addEventListener("pageshow", event => {
+        actions.resumeProgress();
+        if (event.persisted) refreshPlaylistCreationRecovery();
+      });
       document.addEventListener("visibilitychange", () => { if (!document.hidden) actions.resumeProgress(); });
       progressLifecycleInstalled = true;
     }
@@ -191,10 +197,12 @@ export function createMusicPage(deps) {
     refreshCurrentTrackSurfaces,
     refreshLibrarySidebars,
     refreshSidebarPlaylists,
+    refreshPlaylistCreationRecovery,
     refreshPlaylistDialog,
     trackSelectionPlaylistSaved,
     trackSelectionPlaylistAdded,
     refreshMusicLibraryContent,
+    syncMusicRescanControls,
     appendLibraryTrackPage,
     appendIdleLibraryTrackPage,
     appendSearchTrackPage: appendStableLibraryTrackPage,
@@ -511,7 +519,7 @@ export function createMusicPage(deps) {
     syncFavoriteFeedback();
   }
 
-  function refreshMusicLibraryContent({ localSearch = false } = {}) {
+  function refreshMusicLibraryContent({ localSearch = false, appendStart = 0 } = {}) {
     const shell = els.workGrid?.querySelector?.(".music-shell.music-library-page");
     const currentPanel = shell?.querySelector?.(".music-track-panel");
     if (!shell || !currentPanel || state.music.trackPageOpen) return false;
@@ -528,7 +536,7 @@ export function createMusicPage(deps) {
     refreshLibrarySidebars();
     setTrackOpeningState(state.music.openingTrackId);
     setMusicListLoadingState(Boolean(state.music.loading || state.music.loadingMore), { append: state.music.loadingMore });
-    restoreMusicInputFocus(retained ? currentPanel : nextPanel, inputFocus);
+    restoreMusicInputFocus(retained ? currentPanel : nextPanel, inputFocus, appendStart);
     const surfacedTrackId = state.music.current?.id || state.music.queue[0]?.id || "";
     const emptyNowPanel = !surfacedTrackId && shell.querySelector(".music-now-empty");
     if (emptyNowPanel) emptyNowPanel.textContent = state.music.status || "选择一首歌开始播放。";
@@ -613,7 +621,7 @@ export function createMusicPage(deps) {
     };
   }
 
-  function restoreMusicInputFocus(shell, focus) {
+  function restoreMusicInputFocus(shell, focus, appendStart = 0) {
     const viewport = appendViewportRestore;
     appendViewportRestore = null;
     if (viewport && viewport.data === state.music.data && isListOwnerCurrent(viewport.owner)) {
@@ -625,7 +633,8 @@ export function createMusicPage(deps) {
       const panel = shell.matches(".music-track-panel") ? shell : shell.querySelector(".music-track-panel") || shell.closest(".music-track-panel");
       if (!panel) return;
       const items = musicListItems(panel);
-      let target = !focus.keepViewport && items.find(item => {
+      let target = !focus.keepViewport && items.find((item, index) => {
+        if (index < appendStart) return false;
         const result = listResultRecords.get(item);
         return result && !focus.results.has(result) && ![result.id, ...(result.duplicateIds || [])].some(id => id && focus.ids.has(String(id)));
       }) || panel.querySelector(".music-load-more");
@@ -742,6 +751,15 @@ export function createMusicPage(deps) {
     return true;
   }
 
+  function setMusicRescanControl(button) {
+    button.disabled = Boolean(state.music.rescanning);
+    button.textContent = button.disabled ? "刷新中" : "刷新";
+  }
+
+  function syncMusicRescanControls() {
+    for (const button of els.workGrid.querySelectorAll(".music-sidebar-scan")) setMusicRescanControl(button);
+  }
+
   function renderSidebar({ embedded = false } = {}) {
     const side = document.createElement("aside");
     side.className = `music-sidebar${embedded ? " embedded" : ""}`;
@@ -760,8 +778,7 @@ export function createMusicPage(deps) {
     const scan = document.createElement("button");
     scan.type = "button";
     scan.className = "music-sidebar-scan";
-    scan.textContent = state.music.rescanning ? "刷新中" : "刷新";
-    scan.disabled = Boolean(state.music.rescanning);
+    setMusicRescanControl(scan);
     scan.addEventListener("click", () => actions.startMusicRescan().catch(showError));
     const close = document.createElement("button");
     close.type = "button";
@@ -884,8 +901,46 @@ export function createMusicPage(deps) {
     const genreSection = h.sidebarSection("风格", genreList, { open: state.music.mode === "library" && state.music.genre !== "all", meta: state.music.genre === "all" ? formatNumber((state.music.genres || []).length) : state.music.genre });
     const artistSection = h.sidebarSection("歌手", artistList, { open: state.music.mode === "artists" || (state.music.mode === "library" && state.music.artistId !== "all"), meta: formatNumber(state.music.artists?.length || 0) });
     const albumSection = h.sidebarSection("专辑", albums, { open: state.music.mode === "albums" || (state.music.mode === "library" && state.music.albumId !== "all"), meta: formatNumber(state.music.albums?.length || 0) });
-    side.append(drawerHeader, libraryList, smartSection, playlistSection, languageSection, genreSection, artistSection, albumSection);
+    side.append(drawerHeader, libraryList, smartSection, playlistSection, renderPlaylistCreationRecovery(), languageSection, genreSection, artistSection, albumSection);
     return side;
+  }
+
+  function renderPlaylistCreationRecovery() {
+    const panel = document.createElement("div");
+    panel.dataset.musicPlaylistCreationRecovery = "";
+    const check = document.createElement("button");
+    check.type = "button";
+    check.className = "music-create-playlist";
+    check.textContent = "核对歌单创建回执";
+    check.addEventListener("click", () => {
+      if (panel.isConnected && check.getAttribute("aria-disabled") !== "true") actions.recoverPlaylistCreations().catch(showError);
+    });
+    const status = document.createElement("div");
+    status.className = "music-sidebar-empty";
+    status.setAttribute("role", "status");
+    status.tabIndex = -1;
+    panel.append(check, status);
+    updatePlaylistCreationRecovery(panel, actions.getPlaylistCreationRecovery());
+    return panel;
+  }
+
+  function updatePlaylistCreationRecovery(panel, { count, reading, notice }) {
+    const check = panel.querySelector("button"), status = panel.querySelector('[role="status"]');
+    const hadFocus = document.activeElement === check;
+    panel.hidden = !count && !notice;
+    check.hidden = !count;
+    check.setAttribute("aria-disabled", String(reading));
+    status.textContent = reading ? "正在核对歌单创建结果…" : notice;
+    status.hidden = !status.textContent;
+    if (hadFocus && check.hidden && !status.hidden) status.focus({ preventScroll: true });
+  }
+
+  function refreshPlaylistCreationRecovery() {
+    if (state.activeView !== "music") return;
+    const recovery = actions.getPlaylistCreationRecovery();
+    for (const panel of els.workGrid?.querySelectorAll("[data-music-playlist-creation-recovery]") || []) {
+      updatePlaylistCreationRecovery(panel, recovery);
+    }
   }
 
   function sidebarNavigationAction(side, action) {
@@ -3678,7 +3733,7 @@ export function createMusicPage(deps) {
     renderView();
   }
 
-  function closeTrackPage() {
+  async function closeTrackPage() {
     const returnContext = trackReturnContext;
     const navigation = resetReader();
     trackReturnContext = null;
@@ -3689,8 +3744,27 @@ export function createMusicPage(deps) {
     if (returnContext?.fresh) state.music.data = null;
     replaceRoute({ ...(returnContext?.route || router.overrides()), musicTrackId: "" });
     renderView();
-    restoreLibraryScroll(returnContext?.scroll, navigation);
-    if (!state.music.data) actions.loadMusic({ skipRoute: true, keepCurrent: true, restoreLast: false }).catch(showError);
+    const scroll = returnContext?.scroll;
+    if (state.music.data || !scroll) restoreLibraryScroll(scroll, navigation);
+    if (state.music.data) return;
+    const owner = scroll ? currentListOwner() : null;
+    const events = owner ? new AbortController() : null;
+    if (events) {
+      const retire = () => events.abort();
+      for (const type of ["pointerdown", "keydown", "wheel", "touchmove"]) {
+        document.addEventListener(type, retire, { capture: true, passive: true, signal: events.signal });
+      }
+    }
+    try {
+      await actions.loadMusic({ skipRoute: true, keepCurrent: true, restoreLast: false });
+      if (events && !events.signal.aborted && state.music.data && isListOwnerCurrent(owner)) {
+        restoreLibraryScroll(scroll, navigation);
+      }
+    } catch (error) {
+      showError(error);
+    } finally {
+      events?.abort();
+    }
   }
 
   function currentTrackReturnHistoryOwner() {
@@ -3739,8 +3813,9 @@ export function createMusicPage(deps) {
       window.scrollTo({ top: 0, behavior: "instant" });
       return;
     }
+    const owner = currentListOwner();
     window.requestAnimationFrame(() => {
-      if (!actions.isNavigationCurrent(navigation) || state.activeView !== "music" || state.music.trackPageOpen) return;
+      if (!actions.isNavigationCurrent(navigation) || !isListOwnerCurrent(owner)) return;
       window.scrollTo({ top: scroll.windowY || 0, behavior: "instant" });
       const targets = [
         [".music-sidebar.embedded", scroll.sidebar],

@@ -2,6 +2,7 @@ import { createLatestRequestGate } from "../../latest-request.js?v=20260717-fanh
 import { createPrefetchCache } from "../../prefetch-cache.js?v=20261004-fanhao-requests-01";
 import { resolveWorkPage } from "../works/work-page-state.js";
 import { compareSeriesByLocalCount, createStudioSeriesPicker } from "./series-picker.js?v=20261113-studio-series-picker-01";
+import { createReadRecoveryPanel } from "../../search-recovery.js";
 
 const STUDIO_DESKTOP_PAGE_SIZE = 48;
 const STUDIO_MOBILE_PAGE_SIZE = 32;
@@ -16,6 +17,7 @@ const STUDIO_SERIES_QUICK_LIMIT = 6;
 
 export function createStudioPage(deps) {
   const { api, appendLoadedWorkPage, appendEmpty, els, formatNumber, getWorkFilterMode, hidePersonProfile, onNavigationStarted, onWorkRead = () => null, renderStatsForWorks, renderWorks, resetWorkPaging, setMainHeader, state } = deps;
+  const isNavigationCurrent = deps.isNavigationCurrent || (() => true);
   const studioRequests = createLatestRequestGate();
   const studioIndexRequests = createLatestRequestGate();
   const studioPrefetches = createPrefetchCache({ limit: STUDIO_PREFETCH_LIMIT, ttlMs: STUDIO_PREFETCH_TTL_MS });
@@ -90,9 +92,11 @@ export function createStudioPage(deps) {
   }
 
   async function loadStudioDetail(studioId, seriesId = "all", options = {}) {
-    if (!options.append) {
+    const append = Boolean(options.append);
+    let navigationIntent = options.navigationIntent;
+    if (!append) {
       seriesPicker?.close();
-      onNavigationStarted?.(options);
+      navigationIntent = onNavigationStarted?.(options) ?? navigationIntent;
       studioPageOwner = null;
       state.studioWorksLoadingMore = false;
       state.studioWorksRawLoaded = null;
@@ -100,14 +104,13 @@ export function createStudioPage(deps) {
       retireStudioIndex();
     }
     cancelIndexRendering();
-    const append = Boolean(options.append);
     const request = studioRequests.begin();
     if (!append) els.workGrid.innerHTML = `<div class="empty-state">正在加载片商作品</div>`;
     const offset = append ? (Number.isSafeInteger(state.studioWorksRawLoaded) ? state.studioWorksRawLoaded : state.works.length) : 0;
     const path = studioDetailPath(studioId, seriesId, offset);
     const query = studioDetailPath(studioId, seriesId, 0);
-    const isCurrent = () => request.isCurrent() && state.activeView === "studios"
-      && query === studioDetailPath(studioId, seriesId, 0);
+    const ownsNavigation = () => state.activeView === "studios" && (append || isNavigationCurrent(navigationIntent));
+    const isCurrent = () => request.isCurrent() && ownsNavigation() && query === studioDetailPath(studioId, seriesId, 0);
     const finishWorkRead = onWorkRead(path, isCurrent, () => {
       cancelPendingRequests();
       return loadStudioDetail(studioId, seriesId);
@@ -134,8 +137,17 @@ export function createStudioPage(deps) {
       if (!isCurrent()) return;
       if (append) throw error;
       setMainHeader("片商", "读取失败");
-      els.workGrid.innerHTML = "";
-      appendEmpty(error.message || "片商作品读取失败");
+      els.workGrid.replaceChildren(createReadRecoveryPanel({
+        message: error?.message,
+        isCurrent: ownsNavigation,
+        heading: "片商作品暂时无法读取",
+        hintText: "重新读取会保留当前片商、系列和筛选条件。",
+        retryLabel: "重新读取",
+        className: "collection-error-state",
+        retryClass: "studio-detail-retry",
+        retry: () => loadStudioDetail(studioId, seriesId, { ...options, navigationIntent }),
+        getFocusTarget: () => els.workGrid.querySelector(".studio-detail-retry") || els.currentTitle
+      }));
     } finally {
       finishWorkRead?.();
       request.finish();

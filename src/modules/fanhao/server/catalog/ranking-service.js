@@ -5,6 +5,42 @@ const DEFAULT_RANKING_KEY = "y2025";
 const RANKING_PREWARM_PAGE_SIZE = 64;
 const RANKING_PAGE_CACHE_LIMIT = 64;
 
+const rankingSummarySql = `
+  WITH ranking_lists AS MATERIALIZED (
+    SELECT id, name, source_key, source_url,
+      ROW_NUMBER() OVER (ORDER BY
+        CASE WHEN source_key GLOB 'top:y[0-9][0-9][0-9][0-9]' THEN 0 ELSE 1 END,
+        source_key DESC, id
+      ) AS position
+    FROM collections WHERE type = 'ranking'
+  )
+  SELECT c.*, char(0) AS sqlite_nul,
+    (SELECT json_array(
+      CASE typeof(MAX(ci.updated_at)) WHEN 'blob' THEN json_array(hex(MAX(ci.updated_at))) ELSE MAX(ci.updated_at) END,
+      json_group_array(json_array(
+        CASE typeof(w.code_search) WHEN 'blob' THEN json_array(hex(w.code_search)) ELSE w.code_search END,
+        w.id,
+        CASE typeof(w.code) WHEN 'blob' THEN json_array(hex(w.code)) ELSE w.code END
+      )) FILTER (WHERE w.id IS NOT NULL)
+    )
+      FROM collection_items ci LEFT JOIN works w ON w.id = ci.work_id
+      WHERE ci.collection_id = c.id
+      HAVING COUNT(*) > 0
+    ) AS summary
+  FROM ranking_lists c
+`;
+
+function readRankingSummaryValue(value, truncateNul) {
+  // SQLite JSON preserves embedded NUL and cannot encode raw blobs. Some
+  // node:sqlite versions truncate native TEXT at NUL, so use the native probe.
+  if (truncateNul && typeof value === "string") {
+    const end = value.indexOf("\0");
+    return end < 0 ? value : value.slice(0, end);
+  }
+  if (Array.isArray(value)) return Uint8Array.from(Buffer.from(value[0], "hex"));
+  return value;
+}
+
 const rankingCoverSeekSql = `
   SELECT CAST(image.owner_id AS TEXT) AS work_id, image.remote_url
   FROM json_each(?) AS requested
@@ -117,14 +153,17 @@ export function createRankingService({
     const seen = new Set();
     const unique = [];
     for (const item of items || []) {
-      const codeKey = storedWorkCodeKey(item.code_key) || looseWorkCodeKey(item.code);
-      const workId = item.core_work_id ?? item.work_id ?? "";
-      const identity = codeKey ? `code:${codeKey}` : `work:${workId}`;
-      if ((!workId && !codeKey) || seen.has(identity)) continue;
+      const identity = rankingIdentity(storedWorkCodeKey(item.code_key), item.core_work_id ?? item.work_id, item.code);
+      if (!identity || seen.has(identity)) continue;
       seen.add(identity);
       unique.push(item);
     }
     return unique;
+  }
+
+  function rankingIdentity(storedKey, workId, code) {
+    const key = storedKey || looseWorkCodeKey(code);
+    return key ? `code:${key}` : workId ? `work:${workId}` : "";
   }
 
   function summaries() {
@@ -138,63 +177,63 @@ export function createRankingService({
     const result = [];
     let succeeded = true;
     try {
-      const rows = getCoreDb()
-        .prepare(
-          `
-          SELECT
-            c.id AS collection_id,
-            c.name AS list_label,
-            c.source_key,
-            MAX(ci.updated_at) AS updated_at,
-            MAX(c.source_url) AS page_url
-          FROM collections c
-          JOIN collection_items ci ON ci.collection_id = c.id
-          WHERE c.type = 'ranking'
-          GROUP BY c.id
-          ORDER BY
-            CASE WHEN c.source_key GLOB 'top:y[0-9][0-9][0-9][0-9]' THEN 0 ELSE 1 END,
-            c.source_key DESC
-          `
-        )
-        .all();
-
-      let listStatementDb = null;
-      let listStatement = null;
-      for (const row of rows) {
+      const db = getCoreDb();
+      let originalMembership;
+      // The active statement pins the SQLite snapshot, including any nested
+      // membership read for older lists with conflicting duplicate keys.
+      for (const row of db.prepare(rankingSummarySql).iterate()) {
+        if (row.summary === null) continue;
+        const [updatedAt, entries] = JSON.parse(row.summary);
+        const truncateNul = row.sqlite_nul === "";
         const { listType, listKey } = sourceParts(row.source_key);
-        const db = getCoreDb();
-        if (!listStatement || listStatementDb !== db || db.isOpen === false) {
-          listStatement = db.prepare(
-            `
-            SELECT w.code_search AS code_key, w.id AS work_id, w.code
-            FROM collection_items ci
-            JOIN works w ON w.id = ci.work_id
-            WHERE ci.collection_id = ?
-            `
-          );
-          listStatementDb = db;
+        const membership = new Map();
+        let total = 0, localTotal = 0;
+        for (const [rawKey, workId, code] of entries) {
+          if (typeof workId === "number" && Number.isInteger(workId) && !Number.isSafeInteger(workId)) {
+            throw new RangeError("Ranking work ID is not a safe integer");
+          }
+          const storedKey = storedWorkCodeKey(readRankingSummaryValue(rawKey, truncateNul));
+          const identity = rankingIdentity(storedKey, workId, storedKey ? "" : readRankingSummaryValue(code, truncateNul));
+          if (!identity) continue;
+          const local = localKeys.has(storedKey);
+          const previous = membership.get(identity);
+          if (previous === undefined) {
+            membership.set(identity, local);
+            total++;
+            if (local) localTotal++;
+          } else if (previous !== local) {
+            // A legacy code-only duplicate can win or lose to a stored key.
+            // Read that list in its original order when the winner matters.
+            originalMembership ??= db.prepare(`
+              SELECT w.code_search AS code_key, w.id AS work_id, w.code
+              FROM collection_items ci
+              JOIN works w ON w.id = ci.work_id
+              WHERE ci.collection_id = ?
+            `);
+            const unique = uniqueRankingRows(originalMembership.all(row.id));
+            total = unique.length;
+            localTotal = unique.filter(item => localKeys.has(storedWorkCodeKey(item.code_key))).length;
+            break;
+          }
         }
-        const listRows = listStatement.all(row.collection_id);
-        const uniqueRows = uniqueRankingRows(listRows);
-        const total = uniqueRows.length;
-        const localTotal = uniqueRows.filter((item) => localKeys.has(storedWorkCodeKey(item.code_key))).length;
-        result.push({
+        result.push([row.position, {
           type: listType,
           key: listKey,
-          label: listLabel(listType, listKey, row.list_label),
+          label: listLabel(listType, listKey, row.name),
           total,
           localTotal,
-          missingTotal: Math.max(0, total - localTotal),
-          updatedAt: row.updated_at || "",
-          pageUrl: row.page_url || ""
-        });
+          missingTotal: total - localTotal,
+          updatedAt: readRankingSummaryValue(updatedAt, truncateNul) || "",
+          pageUrl: row.source_url || ""
+        }]);
       }
     } catch (error) {
       succeeded = false;
       console.warn("[rankings]", error.message);
     }
-    if (succeeded && workInfoReadCacheable() !== false) rankingSummariesCache = { stamp, items: result };
-    return result;
+    const items = result.sort(([left], [right]) => left - right).map(([, item]) => item);
+    if (succeeded && workInfoReadCacheable() !== false) rankingSummariesCache = { stamp, items };
+    return items;
   }
 
   function rows(listType = "top", listKey = "") {

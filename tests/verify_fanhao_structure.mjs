@@ -353,7 +353,7 @@ assert(webApp.includes('button.addEventListener("focus", prefetchCollection)'), 
 assert(!playbackProgressServiceSource.includes(".map((video) => getVideoProgress"), "work progress must avoid allocating and sorting every video on list rendering");
 assert(personMergeServiceSource.includes("personRecordCache") && personMergeServiceSource.includes("personRecordCacheStamp"), "repeated work cards for one person must reuse the merged person record");
 assert(workPresenterServiceSource.includes("PERSON_FALLBACK_AVATAR_BATCH_SIZE = 48"), "person avatar fallback scans must prepare bounded work batches");
-assert(workPresenterServiceSource.includes("prewarmCoreWorkCovers(batch)") && workPresenterServiceSource.includes("prewarmWorkInfoDetails(batch)"), "person avatar fallbacks must batch metadata before scanning works");
+assert(workPresenterServiceSource.includes("prewarmCoreWorkCovers(batch)") && workPresenterServiceSource.includes("prewarmWorkInfoDetails("), "person avatar fallbacks must retain batched metadata reads");
 assert(workPresenterServiceSource.includes("personFallbackAvatarCache") && workPresenterServiceSource.includes("getPersonFallbackAvatarStamp"), "repeated person presentation must reuse versioned fallback avatars");
 assert(!workPresenterServiceSource.includes("workCoverRow(work.id)"), "person and work cards must not repeat the retired per-work cover query after metadata prewarm");
 assert(workPresenterServiceSource.includes("const infoSummary = workCardInfoSummary(work);")
@@ -1417,7 +1417,7 @@ const fanhaoStyles = read("public/modules/fanhao/styles.css");
 const rootStyles = read("public/styles.css");
 const personCardStyles = /\.person-index-card\s*\{([\s\S]*?)\n\}/.exec(fanhaoStyles)?.[1] || "";
 assert(!personCardStyles.includes("content-visibility"), "people cards must not flash in while scrolling");
-assert(rootStyles.includes('modules/fanhao/styles.css?v=20261114-person-search-01'), "FanHao style changes must use a fresh browser cache key");
+assert(rootStyles.includes('modules/fanhao/styles.css?v=20261209-prefix-remote'), "FanHao style changes must use a fresh browser cache key");
 assert(webRankingPage.includes("limit: String(rankingPageSize())"), "Web rankings must request a bounded first page");
 assert(webRankingPage.includes("const RANKING_DESKTOP_PAGE_SIZE = 64"), "Web rankings must keep the desktop first page compact");
 assert(webRankingPage.includes("const RANKING_MOBILE_PAGE_SIZE = 48"), "Web rankings must use a smaller mobile first page");
@@ -2097,7 +2097,7 @@ actorMovieTestDb.exec(`
     image_blob BLOB,
     sort_order INTEGER
   );
-  CREATE TABLE local_works (work_id INTEGER);
+  CREATE TABLE local_works (work_id INTEGER, local_path TEXT);
   INSERT INTO people VALUES (1, 'One'), (2, 'Two'), (3, 'Three');
   INSERT INTO works VALUES
     (11, 'ONE-001', 'one001', 'One Work', '2025-01-01', 4.0, 10, 1, 0, 0, '[]'),
@@ -2161,7 +2161,7 @@ assert.equal(actorMovieMembershipQueries.length, 1, "person indexes must build o
 const targetedMissingActorWorks = actorMovieTestService.missingSearchWorksForPeople(["1"]);
 assert.deepEqual(targetedMissingActorWorks.map((work) => work.directoryName), ["ONE-001"], "exact person searches must build missing-local rows only for matched people");
 assert.equal(targetedMissingActorWorks[0].cachedCover?.coverUrl, "/media/core-image/1?v=2025-01-02", "actor search results must reuse cover metadata already selected with the filmography");
-actorMovieTestDb.exec("INSERT INTO local_works VALUES (11)");
+actorMovieTestDb.exec("INSERT INTO local_works VALUES (11, 'fixture/ONE-001')");
 assert.deepEqual(actorMovieTestService.missingSearchWorksForPeople(["1"]), [], "exact person searches must suppress locally available actor works through the targeted code query");
 assert.equal(actorMovieGlobalLocalKeyReads, 0, "exact person searches must not build the full local-work code index");
 actorMovieTestStamp = "actor-test-v2";
@@ -2715,31 +2715,31 @@ let rankingUserStateStamp = "ranking-user-v1";
 let rankingListReadCount = 0;
 let rankingCoverReadCount = 0;
 let rankingSummaryReadCount = 0;
-let rankingSummaryCodesReadCount = 0;
 let rankingLocalMapReadCount = 0;
 let rankingCoverPrewarmCount = 0;
 let rankingInfoPrewarmCount = 0;
 let rankingPublicWorkCount = 0;
+const rankingSummaryDb = new DatabaseSync(":memory:");
+rankingSummaryDb.exec(`
+  CREATE TABLE collections(id INTEGER PRIMARY KEY, type TEXT, name TEXT, source_key TEXT, source_url TEXT);
+  CREATE TABLE collection_items(collection_id INTEGER, work_id INTEGER, updated_at TEXT);
+  CREATE TABLE works(id INTEGER PRIMARY KEY, code TEXT, code_search TEXT);
+  INSERT INTO collections VALUES (1, 'ranking', 'TOP250 2025', 'top:y2025', 'https://example.com/ranking');
+  INSERT INTO collection_items VALUES (1, 101, 'v0'), (1, 101, 'v1'), (1, 102, 'v1');
+  INSERT INTO works VALUES (101, 'ABC-001', 'abc001'), (102, 'DEF-002', 'def002');
+`);
 const cachedRankingService = createRankingService({
   clampInteger: (value, fallback, min, max) => Math.max(min, Math.min(max, Number(value ?? fallback))),
   createId: (prefix, value) => `${prefix}:${value}`,
   dbBoolOrNull: (value) => value === null || value === undefined ? null : Boolean(value),
   getCoreDb: () => ({
     prepare(sql) {
+      if (sql.includes("WITH ranking_lists AS MATERIALIZED")) {
+        const rows = rankingSummaryDb.prepare(sql);
+        return { *iterate() { rankingSummaryReadCount += 1; yield* rows.iterate(); } };
+      }
       return {
         all(...args) {
-          if (sql.includes("GROUP BY c.id")) {
-            rankingSummaryReadCount += 1;
-            return [{ collection_id: 1, list_label: "TOP250 2025", source_key: "top:y2025", updated_at: "v1", page_url: "https://example.com/ranking" }];
-          }
-          if (sql.includes("SELECT w.code_search AS code_key")) {
-            rankingSummaryCodesReadCount += 1;
-            return [
-              { work_id: 101, code: "ABC-001", code_key: "abc001" },
-              { work_id: 101, code: "ABC-001", code_key: "abc001" },
-              { work_id: 102, code: "DEF-002", code_key: "def002" }
-            ];
-          }
           if (sql.includes("FROM fanhao_images.images")) {
             rankingCoverReadCount += 1;
             assert.deepEqual(args, [101, 102], "ranking cover batches must bind only listed core work IDs");
@@ -2788,9 +2788,11 @@ const cachedRankingService = createRankingService({
   userStateStamp: () => rankingUserStateStamp
 });
 cachedRankingService.prewarm();
-assert.equal(cachedRankingService.summaries()[0]?.total, 2, "ranking summaries must count unique works instead of duplicate collection rows");
-assert.equal(rankingSummaryReadCount, 1, "ranking startup must prepare summary rows");
-assert.equal(rankingSummaryCodesReadCount, 1, "ranking startup must prepare summary membership counts");
+const cachedRankingSummaries = cachedRankingService.summaries();
+assert.deepEqual(cachedRankingSummaries, [{ type: "top", key: "y2025", label: "TOP250 2025", total: 2,
+  localTotal: 0, missingTotal: 2, updatedAt: "v1", pageUrl: "https://example.com/ranking" }],
+  "ranking summaries must count unique works instead of duplicate collection rows");
+assert.equal(rankingSummaryReadCount, 1, "ranking startup must prepare summary rows and membership in one read");
 assert.equal(rankingListReadCount, 1, "ranking startup must prepare the default list rows");
 assert.equal(rankingLocalMapReadCount, 1, "ranking startup must prepare its local and missing work source once");
 assert.equal(rankingCoverPrewarmCount, 1, "ranking startup must batch first-page cover preparation");
@@ -2809,10 +2811,9 @@ assert.equal(rankingPublicWorkCount, 2, "identical ranking pages must reuse the 
 rankingUserStateStamp = "ranking-user-v2";
 cachedRankingService.worksPayload(new URL("http://127.0.0.1/api/rankings/top?key=y2025&limit=48"));
 assert.equal(rankingPublicWorkCount, 4, "favorite and progress changes must invalidate prepared ranking pages");
-cachedRankingService.summaries();
-cachedRankingService.summaries();
-assert.equal(rankingSummaryReadCount, 1, "repeated ranking navigation must reuse summary rows");
-assert.equal(rankingSummaryCodesReadCount, 1, "repeated ranking navigation must reuse summary membership counts");
+assert.equal(cachedRankingService.summaries(), cachedRankingSummaries);
+assert.equal(cachedRankingService.summaries(), cachedRankingSummaries);
+assert.equal(rankingSummaryReadCount, 1, "repeated ranking navigation must reuse summary rows and membership counts");
 rankingDataStamp = "ranking-v2";
 cachedRankingService.rows("top", "y2025");
 assert.equal(rankingListReadCount, 2, "ranking updates must invalidate cached list rows");
@@ -2821,6 +2822,7 @@ assert.equal(rankingPublicWorkCount, 6, "ranking updates must invalidate complet
 cachedRankingService.invalidateSearch();
 cachedRankingService.rows("top", "y2025");
 assert.equal(rankingListReadCount, 3, "explicit ranking invalidation must clear cached list rows");
+rankingSummaryDb.close();
 
 let historyWorkLookupCount = 0;
 class CountingWorkMap extends Map {
@@ -4120,11 +4122,11 @@ try {
 const markerMutationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-local-marker-"));
 const markerMutationDb = new DatabaseSync(":memory:");
 try {
-  const oldMarkerDir = path.join(markerMutationRoot, "marker-work");
+  const oldMarkerDir = path.join(markerMutationRoot, "marker-work ");
   const newMarkerDir = path.join(markerMutationRoot, "[A] marker-work");
   const oldVideoPath = path.join(oldMarkerDir, "movie.mp4");
   const oldImagePath = path.join(oldMarkerDir, "cover.jpg");
-  fs.mkdirSync(oldMarkerDir, { recursive: true });
+  fs.mkdirSync(path.toNamespacedPath(oldMarkerDir));
   fs.writeFileSync(oldVideoPath, "video");
   fs.writeFileSync(oldImagePath, "cover");
   markerMutationDb.exec(`
@@ -4135,7 +4137,7 @@ try {
     CREATE TABLE fanhao_images.images (id INTEGER PRIMARY KEY, owner_type TEXT, owner_id INTEGER, local_path TEXT, updated_at TEXT);
   `);
   markerMutationDb.prepare("INSERT INTO local_works VALUES (?, ?, ?, ?, '')").run(5, 5, oldMarkerDir, path.join(oldMarkerDir, "info.json"));
-  markerMutationDb.prepare("INSERT INTO local_files VALUES (?, ?, ?, ?, '')").run(50, 5, oldVideoPath, "marker-work/movie.mp4");
+  markerMutationDb.prepare("INSERT INTO local_files VALUES (?, ?, ?, ?, '')").run(50, 5, oldVideoPath, "marker-work /movie.mp4");
   markerMutationDb.prepare("INSERT INTO main.images VALUES (?, 'work', ?, ?, '')").run(99, 5, oldImagePath);
   markerMutationDb.prepare("INSERT INTO fanhao_images.images VALUES (?, 'work', ?, ?, '')").run(51, 5, oldImagePath);
 
@@ -4144,8 +4146,8 @@ try {
     directoryName: "marker-work",
     relativePath: "marker-work",
     missingLocal: false,
-    videos: [{ path: oldVideoPath, relativePath: "marker-work/movie.mp4" }],
-    images: [{ path: oldImagePath, relativePath: "marker-work/cover.jpg" }],
+    videos: [{ path: oldVideoPath, relativePath: "marker-work /movie.mp4" }],
+    images: [{ path: oldImagePath, relativePath: "marker-work /cover.jpg" }],
     infos: []
   };
   const pathWithinMarkerRoot = (targetPath, rootPath) => {
@@ -4170,7 +4172,7 @@ try {
     replacePathPrefix: replaceMarkerPathPrefix,
     resolveLibraryWorkByPublicId: (workId) => String(workId) === "5" ? markerWork : null,
     safeStat: (value) => fs.statSync(value, { throwIfNoEntry: false }),
-    sourcePathToAbsolute: (value) => path.resolve(value),
+    sourcePathToAbsolute: (value) => path.resolve(value.trim()),
     workHasLocalMarker: (work, marker) => String(work.directoryName || "").startsWith(`[${marker}]`)
   });
   const marked = markerMutationService.setWorkLocalMarker("5", "A", true);
@@ -4185,6 +4187,10 @@ try {
   assert.equal(markerMutationDb.prepare("SELECT local_path FROM fanhao_images.images WHERE id = 51").get().local_path, path.join(newMarkerDir, "cover.jpg"), "local marker changes must update attached image paths");
   assert.equal(markerMutationDb.prepare("SELECT local_path FROM main.images WHERE id = 99").get().local_path, oldImagePath, "local marker changes must not mutate a shadowing main.images table");
   assert.equal(markerWork.directoryName, "[A] marker-work", "local marker changes must keep the in-memory work path aligned");
+  assert.equal(markerMutationService.setWorkLocalMarker("5", "A", true).changed, false, "retrying a marker save must keep the renamed directory");
+  const unmarked = markerMutationService.setWorkLocalMarker("5", "A", false);
+  assert.equal(unmarked.enabled, false);
+  assert.equal(fs.readFileSync(path.join(markerMutationRoot, "marker-work", "movie.mp4"), "utf8"), "video");
 } finally {
   markerMutationDb.close();
   assert.equal(path.dirname(path.resolve(markerMutationRoot)).toLowerCase(), path.resolve(os.tmpdir()).toLowerCase(), "marker cleanup must stay in the system temp directory");

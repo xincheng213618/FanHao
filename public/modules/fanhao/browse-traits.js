@@ -10,6 +10,7 @@ const VERSION_FILTERS = [
 const QUALITY_FILTERS = [["quality4k", "4K"], ["quality1080p", "1080p"], ["quality720p", "720p"]];
 const FORMAT_FILTERS = [["formatMp4", "MP4"], ["formatMkv", "MKV"], ["formatWmv", "WMV"]];
 export const EDITION_FILTERS = [...VERSION_FILTERS, ...QUALITY_FILTERS, ...FORMAT_FILTERS];
+export const QUICK_EDITION_FILTERS = ["quality4k", "ltx"];
 const CLASSIFICATION_FILTERS = new Map([["all", ""], ["ltx", "ltx"], ["ltx-local", "ltxLocal"],
   ...[...QUALITY_FILTERS, ...FORMAT_FILTERS].map(([filter, label]) => [label.toLowerCase(), filter])]);
 
@@ -73,15 +74,12 @@ export function loadedTraitFacets(works = []) {
 export function createBrowseTraitControls({ facets, filters = [], toggle, loadedOnly = false, showResultTotal = true, allowExclusion = false }) {
   const tags = new Map((facets?.tags || []).map((item) => [String(item.name), item]));
   const editions = new Map((facets?.editions || []).filter((item) => editionLabels.has(item.key)).map((item) => [item.key, item]));
-  // Keep selected conditions visible even when their intersection has no results.
-  for (const condition of filters) {
-    const filter = baseWorkFilter(condition);
+  // Both surfaces keep the shared controls available when their count is zero.
+  for (const filter of [...QUICK_EDITION_FILTERS, ...filters.map(baseWorkFilter)]) {
     const name = tagFilterName(filter);
     if (name && !tags.has(name)) tags.set(name, { name, count: 0 });
     if (editionLabels.has(filter) && !editions.has(filter)) editions.set(filter, { key: filter, count: 0 });
   }
-  if (!tags.size && !editions.size) return null;
-
   const root = document.createElement("section");
   root.className = "browse-traits";
   root.setAttribute("aria-label", "标签与版本筛选");

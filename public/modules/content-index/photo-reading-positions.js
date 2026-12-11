@@ -46,12 +46,11 @@ export function createPhotoReadingPositions() {
     const scope = account();
     const archive = archiveRevision(album);
     if (!scope || !album?.id || !archive || !Number.isSafeInteger(album.imageCount)) return null;
-    let lastPage = null;
     return (page) => {
-      if (!Number.isSafeInteger(page) || page < 1 || page > album.imageCount || page === lastPage) return;
+      if (!Number.isSafeInteger(page) || page < 1 || page > album.imageCount) return;
       const current = account();
       if (current?.key !== scope.key || current.revision !== scope.revision) return;
-      lastPage = page;
+      // The inline reader and pager can update the same saved position independently.
       const records = read(scope);
       const previous = records.find(record => record.id === album.id);
       if (previous?.archive === archive && previous.page === page && records[0] === previous) return;

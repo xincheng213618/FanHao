@@ -9,6 +9,7 @@ import { createMediaSettingsProvider } from "../src/modules/media/server/setting
 import { createPhotosSettingsProvider } from "../src/modules/photos/server/settings.js";
 import { createAdminSettingsService } from "../src/modules/system/server/admin-settings-service.js";
 import { createAppConfigService } from "../src/modules/system/server/app-config-service.js";
+import { createDoubanCookieService } from "../src/modules/system/server/douban-cookie-service.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-module-settings-"));
@@ -66,6 +67,7 @@ try {
   assert.deepEqual(mediaSettings.read().values, {}, "write-only Cookie must not be returned by its provider");
   assert.equal(mediaSettings.read().status.fields.doubanCookie.exists, true);
   assert.equal((await mediaSettings.action("test")).ok, true);
+  await verifyDoubanCookiePublication(path.join(tempRoot, "synthetic-credential", "cookie.txt"));
 
   const modulesDir = path.join(tempRoot, "modules");
   writeFixtureModule(modulesDir, "alpha", fixtureSettingsModule());
@@ -162,6 +164,51 @@ function verifyConfigPublication(service, configPath) {
   service.patch({ shortVideoTranscodeConcurrency: 3 });
   assert.equal(service.shortVideoTranscodeConcurrency(), 3);
   assert.deepEqual(createTestAppConfigService(configPath).load(), service.publicConfig(), "a successful retry publishes the same settings in memory and on disk");
+}
+
+async function verifyDoubanCookiePublication(cookiePath) {
+  const original = "fixture_session=synthetic-original";
+  const replacement = "fixture_session=synthetic-replacement";
+  let testedCookie;
+  const service = createDoubanCookieService({ cookiePath, testSubjectUrl: "https://example.invalid/fixture", fetchImpl(_url, options) {
+    testedCookie = options.headers.Cookie;
+    return Promise.resolve(new Response("<title>Fixture</title><script type='application/ld+json'>{}</script>"));
+  } });
+  const settings = createMediaSettingsProvider({ doubanCookieService: service });
+  const initial = settings.update({ doubanCookie: original });
+  async function checkOriginal() {
+    assert.equal(fs.readFileSync(cookiePath, "utf8"), original, "failed replacement must preserve the previous credential bytes");
+    assert.deepEqual(settings.read(), initial);
+    assert.deepEqual(fs.readdirSync(path.dirname(cookiePath)), [path.basename(cookiePath)], "failed saves must remove staging files");
+    assert.equal((await settings.action("test")).ok, true);
+    assert.equal(testedCookie, original, "the probe must still use the last saved credential");
+  }
+
+  const writeFileSync = fs.writeFileSync;
+  try {
+    fs.writeFileSync = (file, value, options) => {
+      if (file !== cookiePath && typeof file !== "number") return writeFileSync(file, value, options);
+      writeFileSync(file, "fixture_partial=", options);
+      throw Object.assign(new Error("fixture interrupted credential write"), { code: "ENOSPC" });
+    };
+    assert.throws(() => settings.update({ doubanCookie: replacement }), { code: "ENOSPC" });
+  } finally { fs.writeFileSync = writeFileSync; }
+  await checkOriginal();
+
+  const renameSync = fs.renameSync;
+  try {
+    fs.renameSync = (from, to) => {
+      if (to === cookiePath) throw Object.assign(new Error("fixture credential replacement failed"), { code: "EPERM" });
+      return renameSync(from, to);
+    };
+    assert.throws(() => settings.update({ doubanCookie: replacement }), { code: "EPERM" });
+  } finally { fs.renameSync = renameSync; }
+  await checkOriginal();
+
+  assert.deepEqual(settings.update({ doubanCookie: replacement }).values, {}, "a successful save remains write-only");
+  assert.equal((await settings.action("test")).ok, true);
+  assert.equal(testedCookie, replacement);
+  assert.deepEqual(fs.readdirSync(path.dirname(cookiePath)), [path.basename(cookiePath)]);
 }
 
 function writeFixtureModule(modulesDir, id, source) {

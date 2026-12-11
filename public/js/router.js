@@ -147,9 +147,10 @@ const FANHAO_SEARCH_SORTS = new Set([
   "ratingCountDesc", "popularityDesc", "progress", "sizeDesc", "durationDesc", "videos"
 ]);
 const FANHAO_CLASSIFICATION_SORTS = new Set(["ratingAsc", "sizeAsc", "durationAsc", "codeAsc", "codeDesc"]);
+export const DEFAULT_FANHAO_WORK_SORT = "popularityDesc";
 
 export function normalizeFanhaoSearchSort(value, classification = false) {
-  return FANHAO_SEARCH_SORTS.has(value) || (classification && FANHAO_CLASSIFICATION_SORTS.has(value)) ? value : "releaseDesc";
+  return FANHAO_SEARCH_SORTS.has(value) || (classification && FANHAO_CLASSIFICATION_SORTS.has(value)) ? value : DEFAULT_FANHAO_WORK_SORT;
 }
 
 function readFlagParam(params, key) {
@@ -259,7 +260,7 @@ export function normalizeRoute(route = {}) {
   const galleryPerson = galleryBrowse ? String(route.galleryPerson || "all").trim() || "all" : "all";
   const episodicGallery = galleryBrowse && ["tv", "media"].includes(galleryMode);
   const gallerySeriesKey = episodicGallery ? String(route.gallerySeriesKey || "").trim() : "";
-  const galleryEpisodeQuery = episodicGallery && !route.galleryMediaId && (gallerySeriesKey || galleryPerson !== "all")
+  const galleryEpisodeQuery = episodicGallery && (gallerySeriesKey || galleryPerson !== "all")
     ? String(route.galleryEpisodeQuery || "").trim().slice(0, 120).toWellFormed() : "";
   const galleryPhotoView = galleryBrowse && galleryMode === "photo" ? normalizeGalleryPhotoView(route.galleryPhotoView) : "albums";
   const galleryPhotoCollection = galleryBrowse && galleryPhotoView !== "people" ? String(route.galleryPhotoCollection || "").trim() : "";
@@ -459,7 +460,7 @@ export function routeUrl(route, options = {}) {
       if (classification.query) params.set("q", classification.query);
     } else params.set("q", next.q);
     if (next.searchFilters) params.set("filter", next.searchFilters);
-    if (next.searchSort && next.searchSort !== "releaseDesc") params.set("sort", next.searchSort);
+    if (next.searchSort && next.searchSort !== DEFAULT_FANHAO_WORK_SORT) params.set("sort", next.searchSort);
     if (next.searchShowMissing !== undefined) params.set("missing", next.searchShowMissing ? "1" : "0");
     if (next.searchShowCompilations !== undefined) params.set("compilations", next.searchShowCompilations ? "1" : "0");
   }

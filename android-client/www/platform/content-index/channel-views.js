@@ -1,6 +1,6 @@
-import { fetchJson } from "../../js/api.js?v=assets-c4f42b9a8348";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c4f42b9a8348";
-import { cacheAgeText, captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c4f42b9a8348";
+import { fetchJson } from "../../js/api.js?v=assets-c54e60da5230";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c54e60da5230";
+import { cacheAgeText, captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c54e60da5230";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../../js/account-owner.js";
 import { isChannelFavorite, toggleChannelFavorite } from "../../js/channel-favorites.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../../js/format.js";
@@ -35,6 +35,8 @@ const MANGA_READING_SCOPE_PREFIX = "fanhao.android.mangaReadingProgress.v2:";
 const MANGA_RESUME_REQUEST_STORAGE_KEY = "fanhao.android.mangaResumeRequest.v1";
 const MAX_MANGA_READING_PROGRESS = 60;
 const MANGA_LIBRARY_RESUME_LIMIT = 4;
+const MANGA_JOB_POLL_MS = 1200;
+const MANGA_JOB_RETRY_MS = 4000;
 
 export function mediaResumePosition(progress = {}, endMargin = 8) {
   const position = Number(progress?.position);
@@ -381,7 +383,7 @@ export function selectMangaTaskDisplayJobs(jobs = [], activeJob = null, limit = 
     if (!byId.has(id)) byId.set(id, job);
   }
   const newestByComic = new Map();
-  for (const job of [...byId.values()].sort((a, b) => mangaTaskStartedAt(b) - mangaTaskStartedAt(a))) {
+  for (const job of [...byId.values()].sort(compareMangaTaskRecency)) {
     const key = mangaTaskLogicalKey(job);
     if (!newestByComic.has(key)) newestByComic.set(key, job);
   }
@@ -389,7 +391,7 @@ export function selectMangaTaskDisplayJobs(jobs = [], activeJob = null, limit = 
     .sort((a, b) => {
       const runningDelta = Number(mangaTaskIsRunning(b)) - Number(mangaTaskIsRunning(a));
       const failureDelta = Number(b.status === "failed") - Number(a.status === "failed");
-      return runningDelta || failureDelta || mangaTaskStartedAt(b) - mangaTaskStartedAt(a);
+      return runningDelta || failureDelta || compareMangaTaskRecency(a, b);
     })
     .slice(0, Math.max(0, Number(limit || 0)));
 }
@@ -406,7 +408,7 @@ export function mergeMangaTaskState(previous, incoming = {}) {
   const sameJob = previous.id && String(previous.id) === String(incoming.id || "");
   if (!sameJob) {
     if (previous.status === "starting" && !previous.id) return mangaTaskIsRunning(incoming) ? incoming : previous;
-    return mangaTaskStartedAt(previous) > mangaTaskStartedAt(incoming) ? previous : incoming;
+    return compareMangaTaskRecency(previous, incoming) < 0 ? previous : incoming;
   }
   // A late list response must not resurrect a task already settled by its detail poll.
   const settled = previous.status === "complete" || (previous.status === "failed" && previous.finishedAt);
@@ -440,6 +442,13 @@ function mangaTaskStartedAt(job = {}) {
   if (Number.isFinite(parsed)) return parsed;
   const idTimestamp = Number(String(job.id || "").match(/(\d{10,})/u)?.[1] || 0);
   return Number.isFinite(idTimestamp) ? idTimestamp : 0;
+}
+
+function compareMangaTaskRecency(a, b) {
+  const time = mangaTaskStartedAt(b) - mangaTaskStartedAt(a);
+  if (time) return time;
+  const sequence = /^manga-update-\d+-(\d+)$/u;
+  return Number(sequence.exec(b.id)?.[1] || 0) - Number(sequence.exec(a.id)?.[1] || 0);
 }
 
 function mangaTaskIsRunning(job = {}) {
@@ -1826,15 +1835,16 @@ export function createChannelViews(context) {
     if (mangaAddPoll?.jobId === jobId && mangaAddPoll.generation === generation && mangaAddPoll.scope === scope) return mangaAddPoll.promise;
     const poll = { jobId, generation, scope, promise: null };
     const isCurrent = () => isMangaTaskScopeCurrent(scope) && generation === mangaAddGeneration && mangaAddJob?.id === jobId;
+    const isRunning = () => isCurrent() && mangaJobRunning(mangaAddJob);
     mangaAddPoll = poll;
     poll.promise = (async () => {
-      while (isCurrent() && mangaJobRunning(mangaAddJob)) {
-        await mangaPollDelay();
-        if (!isCurrent() || !mangaJobRunning(mangaAddJob)) break;
-        const data = await fetchJson(scope.activeUrl, `/api/manga/jobs/${encodeURIComponent(jobId)}`, {
-          timeoutMs: 12000, accountScope: scope.accountScope
+      while (isRunning()) {
+        const data = await readRunningMangaJob(scope, `/api/manga/jobs/${encodeURIComponent(jobId)}`, isRunning, () => {
+          poll.readInterrupted = true;
+          syncMangaTaskManager();
         });
-        if (!isCurrent()) break;
+        if (!data || !isRunning()) break;
+        poll.readInterrupted = false;
         const changed = updateMangaAddState(mergeMangaTaskJob(data.job || mangaAddJob));
         if (changed) await refreshMangaLibrary();
       }
@@ -1865,7 +1875,7 @@ export function createChannelViews(context) {
     const merged = mergeMangaTaskState(previous, job);
     if (index >= 0) mangaTaskJobs.splice(index, 1, merged);
     else mangaTaskJobs.unshift(merged);
-    mangaTaskJobs.sort((a, b) => Number(mangaJobRunning(b)) - Number(mangaJobRunning(a)) || mangaTaskStartedAt(b) - mangaTaskStartedAt(a));
+    mangaTaskJobs.sort((a, b) => Number(mangaJobRunning(b)) - Number(mangaJobRunning(a)) || compareMangaTaskRecency(a, b));
     mangaTaskJobs = mangaTaskJobs.slice(0, 12);
     rememberMangaUpdateJob(merged);
     if (mangaJobRunning(previous) && merged.status === "complete") showMangaTaskNotice(merged);
@@ -1957,11 +1967,7 @@ export function createChannelViews(context) {
       els.viewContent.querySelector(".manga-task-history-toggle")?.focus({ preventScroll: true });
       return;
     }
-    void refreshMangaTaskJobs().then(refreshMangaLibraryAfterTaskChange).catch((error) => {
-      if (!isMangaTaskScopeCurrent(scope)) return;
-      mangaTaskError = error.message || "漫画任务读取失败";
-      syncMangaTaskManager();
-    });
+    void refreshMangaTaskJobs(scope).then(refreshMangaLibraryAfterTaskChange);
   }
 
   function createMangaTaskManager() {
@@ -2087,13 +2093,7 @@ export function createChannelViews(context) {
       if (!isMangaTaskScopeCurrent(scope)) return;
       retry.disabled = true;
       retry.textContent = "连接中";
-      try {
-        await refreshMangaLibraryAfterTaskChange(await refreshMangaTaskJobs());
-      } catch (error) {
-        if (!isMangaTaskScopeCurrent(scope)) return;
-        mangaTaskError = error.message || "漫画任务读取失败";
-        syncMangaTaskManager();
-      }
+      await refreshMangaLibraryAfterTaskChange(await refreshMangaTaskJobs(scope));
     });
     notice.append(copy, retry);
     return notice;
@@ -2127,7 +2127,7 @@ export function createChannelViews(context) {
       open.addEventListener("click", () => showMangaDetail?.(job.comicId));
       actions.append(open);
     }
-    if (job.status === "failed" && job.id) {
+    if (job.status === "failed" && job.id && !job.retryJobId) {
       const retrying = mangaTaskRetrying.has(String(job.id));
       const retry = document.createElement("button");
       retry.type = "button";
@@ -2155,7 +2155,8 @@ export function createChannelViews(context) {
   async function retryMangaTask(job = {}) {
     const scope = ensureMangaTaskScope();
     const jobId = String(job.id || "").trim();
-    if (!jobId || job.status !== "failed" || mangaTaskRetrying.has(jobId)) return;
+    const previous = mangaTaskJobs.find(item => String(item.id || "") === jobId);
+    if (!jobId || job.status !== "failed" || job.retryJobId || previous?.retryJobId || mangaTaskRetrying.has(jobId)) return;
     mangaTaskRetrying.add(jobId);
     mangaTaskActionErrors.delete(jobId);
     mangaTaskActionError = "";
@@ -2167,7 +2168,12 @@ export function createChannelViews(context) {
         timeoutMs: 22000
       });
       if (!isMangaTaskScopeCurrent(scope)) return;
-      const next = result.job || { status: "running", message: "正在重新连接采集器" };
+      const next = result?.job;
+      if (!next?.id) throw new Error("未收到重试结果，请刷新查看任务");
+      if (next.id !== jobId) {
+        const original = mangaTaskJobs.find(item => String(item.id || "") === jobId);
+        if (original) original.retryJobId = next.id;
+      }
       mergeMangaTaskJob(next);
       if (mangaAddJob?.id === jobId) {
         const generation = ++mangaAddGeneration;
@@ -2219,15 +2225,16 @@ export function createChannelViews(context) {
       }
       mangaTaskActionErrors.clear();
       if (!mangaTaskJobs.length) mangaTaskHistoryOpen = false;
-      await refreshMangaTaskJobs();
     } catch (error) {
       if (isMangaTaskScopeCurrent(scope)) mangaTaskActionError = error.message || "漫画任务记录清理失败";
+      return;
     } finally {
       if (isMangaTaskScopeCurrent(scope)) {
         mangaTaskClearing = false;
         syncMangaTaskManager();
       }
     }
+    await refreshMangaLibraryAfterTaskChange(await refreshMangaTaskJobs(scope));
   }
 
   function syncMangaTaskManager() {
@@ -2254,11 +2261,21 @@ export function createChannelViews(context) {
   }
 
   async function refreshMangaTaskJobs(scope = ensureMangaTaskScope()) {
-    if (!isMangaTaskScopeCurrent(scope)) return false;
+    if (!isMangaTaskScopeCurrent(scope) || mangaTaskClearing) return false;
     const generation = ++mangaTaskListGeneration;
+    const ownsRead = () => isMangaTaskScopeCurrent(scope) && generation === mangaTaskListGeneration && !mangaTaskClearing;
     const requestedIds = new Set(mangaTaskJobs.map((job) => String(job.id || "")));
-    const data = await fetchJson(scope.activeUrl, "/api/manga/jobs?limit=12", { timeoutMs: 12000, accountScope: scope.accountScope });
-    if (!isMangaTaskScopeCurrent(scope) || generation !== mangaTaskListGeneration || mangaTaskClearing) return false;
+    let data;
+    try {
+      data = await fetchJson(scope.activeUrl, "/api/manga/jobs?limit=12", { timeoutMs: 12000, accountScope: scope.accountScope });
+    } catch (error) {
+      if (!ownsRead()) return false;
+      mangaTaskLoaded = true;
+      mangaTaskError = error.message || "漫画任务读取失败";
+      syncMangaTaskManager();
+      return false;
+    }
+    if (!ownsRead()) return false;
     const incoming = Array.isArray(data.jobs) ? data.jobs : [];
     const incomingIds = new Set(incoming.map((job) => String(job.id || "")));
     let settled = false;
@@ -2285,15 +2302,7 @@ export function createChannelViews(context) {
     if (mangaTaskMonitor) return mangaTaskMonitor;
     const monitor = (async () => {
       while (isMangaTaskScopeCurrent(scope) && els.viewContent.querySelector("[data-manga-task-manager]")) {
-        let shouldRefreshLibrary = false;
-        try {
-          shouldRefreshLibrary = await refreshMangaTaskJobs(scope);
-        } catch (error) {
-          if (!isMangaTaskScopeCurrent(scope)) return;
-          mangaTaskLoaded = true;
-          mangaTaskError = error.message || "漫画任务读取失败";
-          syncMangaTaskManager();
-        }
+        const shouldRefreshLibrary = await refreshMangaTaskJobs(scope);
         if (!isMangaTaskScopeCurrent(scope)) return;
         await refreshMangaLibraryAfterTaskChange(shouldRefreshLibrary);
         if (!isMangaTaskScopeCurrent(scope)) return;
@@ -2308,8 +2317,26 @@ export function createChannelViews(context) {
     return monitor;
   }
 
-  function mangaPollDelay() {
-    return new Promise((resolve) => window.setTimeout(resolve, 1200));
+  function mangaPollDelay(delay = MANGA_JOB_POLL_MS) {
+    return new Promise(resolve => window.setTimeout(resolve, delay));
+  }
+
+  async function readRunningMangaJob(scope, path, isRunning, showRetry) {
+    let delay = MANGA_JOB_POLL_MS;
+    while (isRunning()) {
+      await mangaPollDelay(delay);
+      if (!isRunning()) break;
+      try {
+        return await fetchJson(scope.activeUrl, path, { timeoutMs: 12000, accountScope: scope.accountScope });
+      } catch (error) {
+        if (!isRunning()) break;
+        const status = Number(error?.status || error?.statusCode || 0);
+        if (status && status !== 408 && status !== 429 && status < 500) throw error;
+        if (delay === MANGA_JOB_POLL_MS) showRetry();
+        delay = MANGA_JOB_RETRY_MS;
+      }
+    }
+    return null;
   }
 
   function mangaJobRunning(job) {
@@ -2317,6 +2344,13 @@ export function createChannelViews(context) {
   }
 
   function mangaJobMessage(job = {}) {
+    if (mangaJobRunning(job)) {
+      const updatePoll = mangaUpdatePolls.get(String(job.comicId || ""));
+      if ((mangaAddPoll?.readInterrupted && mangaAddPoll.jobId === job.id)
+        || (updatePoll?.readInterrupted && updatePoll.interruptedJobId === job.id)) {
+        return "状态暂时无法读取，正在重试。";
+      }
+    }
     if (job.message) return String(job.message);
     if (job.status === "starting") return "正在启动";
     if (job.status === "running") return "正在处理章节";
@@ -2988,7 +3022,23 @@ export function createChannelViews(context) {
       } else if (cachedAlbum) {
         renderMessage("电脑端暂时连不上，当前显示的是本地缓存套图。", "quiet", false);
       } else {
-        renderMessage(error.message || "套图读取失败", "error");
+        els.viewMeta.textContent = "读取失败";
+        const failure = renderMessage("", "error");
+        const detail = document.createElement("span");
+        detail.setAttribute("role", "alert");
+        detail.textContent = error.message || "套图读取失败";
+        const retryAccount = captureAccountOwner(activeUrl);
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "text-button";
+        retry.textContent = "重新读取套图";
+        retry.addEventListener("click", () => {
+          if (retry.disabled || !els.viewContent.contains(retry) || !ownsPayload() || !isAccountOwnerCurrent(retryAccount)) return;
+          retry.disabled = true;
+          if (resume && viewerGeneration === photoViewerGeneration && isAccountOwnerCurrent(resume.account)) photoResumeRequest = resume;
+          return renderCurrentView();
+        });
+        failure.append(detail, retry);
       }
     }
   }
@@ -3618,16 +3668,19 @@ export function createChannelViews(context) {
     cancelChannelRequest();
     resetMangaReaderProgressTracker();
     const mediaId = String(id || "").trim();
-    const resume = nextMediaResume?.id === mediaId ? nextMediaResume : null;
+    const activeUrl = getActiveUrl();
+    const ownsSelection = selection => selection?.id === mediaId && selection.sourceUrl === activeUrl
+      && isAccountOwnerCurrent(selection.accountScope);
+    const resume = ownsSelection(nextMediaResume) ? nextMediaResume : null;
     nextMediaResume = null;
-    const episodeHint = nextEpisodeNavigation?.id === mediaId ? nextEpisodeNavigation : null;
+    const episodeHint = ownsSelection(nextEpisodeNavigation) ? nextEpisodeNavigation : null;
     nextEpisodeNavigation = null;
     const path = mediaDetailPath(mediaId);
-    const activeUrl = getActiveUrl();
     let accountScope = null;
     const isCurrent = () => isActive() && !isActive.signal?.aborted && getActiveUrl() === activeUrl
       && (!accountScope || isAccountOwnerCurrent(accountScope));
     let playbackRequested = false;
+    let detailRetry = null;
     let progressHandler = null;
     let confirmEpisodeNav = null;
     let freshResumeDetail = null;
@@ -3643,7 +3696,7 @@ export function createChannelViews(context) {
         freshResumeDetail = null;
         return detail;
       },
-      onPlayRequested: () => { playbackRequested = true; },
+      onPlayRequested: () => { playbackRequested = true; detailRetry?.remove(); },
       setProgressHandler: handler => { progressHandler = handler; return progressListenerReady; },
       setEpisodeConfirmation: handler => { confirmEpisodeNav = handler; }
     };
@@ -3654,7 +3707,7 @@ export function createChannelViews(context) {
     let renderedCache = false;
     let renderedCacheSignature = "";
     const startSelectedMedia = item => {
-      if (resume?.sourceUrl === activeUrl && isAccountOwnerCurrent(resume.accountScope)) {
+      if (ownsSelection(resume)) {
         const panel = els.viewContent.querySelector(".media-player-panel");
         if (!panel) return;
         if (!["movie", "tv", "anime"].includes(normalizeChannelMode(item.mediaKind || item.type))
@@ -3667,7 +3720,7 @@ export function createChannelViews(context) {
         panel.querySelector(".media-native-play-surface")?.click();
         return;
       }
-      if (!episodeHint?.autoplay || episodeHint.sourceUrl !== activeUrl || !isAccountOwnerCurrent(episodeHint.accountScope)) return;
+      if (!episodeHint?.autoplay || !ownsSelection(episodeHint)) return;
       if (normalizeChannelMode(item.mediaKind || item.type) !== episodeHint.mode
         || String(item.seriesKey || item.tvSeries?.seriesKey || "").trim() !== episodeHint.seriesKey) {
         els.viewContent.querySelector(".media-player-panel")?.append(createMediaPlayerError("选集目录有变化，请重新选择要播放的剧集。"));
@@ -3691,7 +3744,7 @@ export function createChannelViews(context) {
     // A blocked response store should not delay a usable network result.
     const cacheRead = readCachedJson(activeUrl, path).catch(() => null);
     const freshRead = fetchJson(activeUrl, path, { timeoutMs: 16000, signal: isActive.signal,
-      ...(resume?.sourceUrl === activeUrl && isAccountOwnerCurrent(resume.accountScope)
+      ...(ownsSelection(resume)
         ? { accountScope: resume.accountScope, cache: "no-store" } : {}) }).then(data => {
       if (String(data?.item?.id || "") !== mediaId) throw new Error("媒体信息已变化，请返回列表刷新后重试。");
       return { data };
@@ -3733,11 +3786,29 @@ export function createChannelViews(context) {
       startSelectedMedia(data.item);
     } catch (error) {
       if (!isCurrent() || playbackRequested) return;
+      let failure;
       if (renderedCache) {
-        renderMessage("电脑端暂时连不上，当前显示的是本地缓存媒体信息。", "quiet", false);
+        failure = renderMessage("电脑端暂时连不上，当前显示的是本地缓存媒体信息。", "quiet", false);
+        if (!ownsSelection(resume) && !(episodeHint?.autoplay && ownsSelection(episodeHint))) return;
       } else {
-        renderMessage(error.message || "媒体读取失败", "error");
+        els.viewMeta.textContent = "读取失败";
+        failure = renderMessage(error.message || "媒体读取失败", "error");
+        failure.setAttribute("role", "alert");
       }
+      const retryAccount = captureAccountOwner(activeUrl);
+      const retry = detailRetry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "text-button media-detail-retry";
+      retry.textContent = "重新读取详情";
+      retry.addEventListener("click", () => {
+        if (retry.disabled || playbackRequested || !els.viewContent.contains(retry)
+          || !isCurrent() || !isAccountOwnerCurrent(retryAccount)) return;
+        retry.disabled = true;
+        nextMediaResume = ownsSelection(resume) ? resume : null;
+        nextEpisodeNavigation = ownsSelection(episodeHint) ? episodeHint : null;
+        return renderCurrentView();
+      });
+      failure.append(retry);
     }
   }
 
@@ -4550,20 +4621,30 @@ export function createChannelViews(context) {
       if (detail) detail.textContent = "电脑端响应较慢，最多再等待 10 秒";
     }, 2200);
 
-    const cached = await readCachedJson(activeUrl, path).catch(() => null);
-    if (!isActive()) return;
-    if (cached?.payload?.comic) {
-      acceptAccount(cached.payload);
-      renderedCache = true;
-      renderedSignature = mangaRenderSignature(cached.payload.comic, cached.payload.update);
-      renderMangaComic(cached.payload.comic, cached, cached.payload.update, owner);
-    }
-
+    const cacheRead = readCachedJson(activeUrl, path).then(cached => ({ cached }), () => ({ cached: null }));
+    const freshRead = fetchJson(activeUrl, path, { timeoutMs: 10000, signal: isActive.signal })
+      .then(data => ({ data }), error => ({ error }));
     try {
-      const data = await fetchJson(activeUrl, path, { timeoutMs: 10000, signal: isActive.signal });
-      writeCachedJson(activeUrl, path, data).catch(() => {});
+      const first = await Promise.race([cacheRead, freshRead]);
       if (!isActive()) return;
+      const cacheFirst = "cached" in first;
+      if (cacheFirst || "error" in first) {
+        const { cached } = cacheFirst ? first : await cacheRead;
+        if (!isActive()) return;
+        if (cached?.payload?.comic) {
+          acceptAccount(cached.payload);
+          renderedCache = true;
+          renderedSignature = mangaRenderSignature(cached.payload.comic, cached.payload.update);
+          renderMangaComic(cached.payload.comic, cached, cached.payload.update, owner);
+        }
+      }
+      const result = cacheFirst ? await freshRead : first;
+      if ("error" in result) throw result.error;
+      if (!isActive()) return;
+      const { data } = result;
       acceptAccount(data);
+      if (!isActive()) return;
+      writeCachedJson(activeUrl, path, data).catch(() => {});
       const nextSignature = mangaRenderSignature(data.comic, data.update);
       if (!renderedCache || nextSignature !== renderedSignature) {
         renderMangaComic(data.comic, null, data.update, owner);
@@ -4575,6 +4656,11 @@ export function createChannelViews(context) {
       if (mangaJobRunning(data.update)) void watchMangaUpdate(data.comic.id, data.comic);
     } catch (error) {
       if (!isActive()) return;
+      if (Number(error?.status || error?.statusCode || 0) === 404) {
+        releaseMangaDetail(owner);
+        renderMangaDetailFailure(error);
+        return;
+      }
       if (renderedCache) {
         prependMangaCacheNotice("电脑端暂时未连接，当前书籍资料和目录来自手机缓存。");
       } else if (continuation) {
@@ -4902,20 +4988,32 @@ export function createChannelViews(context) {
     mangaUpdatePolls.set(mangaId, poll);
     poll.promise = (async () => {
       while (isCurrent() && mangaJobRunning(mangaUpdateJobs.get(mangaId))) {
-        await mangaPollDelay();
-        if (!isCurrent() || !mangaJobRunning(mangaUpdateJobs.get(mangaId))) break;
-        const data = await fetchJson(scope.activeUrl, `/api/manga/${encodeURIComponent(mangaId)}/update`, {
-          timeoutMs: 12000, accountScope: scope.accountScope
+        const jobId = mangaUpdateJobs.get(mangaId).id;
+        const isRunning = () => {
+          const current = mangaUpdateJobs.get(mangaId);
+          return isCurrent() && mangaJobRunning(current) && current.id === jobId;
+        };
+        const data = await readRunningMangaJob(scope, `/api/manga/${encodeURIComponent(mangaId)}/update`, isRunning, () => {
+          poll.readInterrupted = true;
+          poll.interruptedJobId = jobId;
+          updateMangaDetailJob(mangaId, mangaUpdateJobs.get(mangaId));
+          syncMangaTaskManager();
         });
-        if (!isCurrent()) return null;
+        if (!data || !isRunning()) continue;
+        const recovered = poll.readInterrupted;
+        poll.readInterrupted = false;
         const job = mergeMangaTaskJob(data.job || { status: "idle" });
         const currentJob = job.status === "idle" ? job : rememberMangaUpdateJob({ ...job, comicId: mangaId });
         if (job.status === "idle") mangaUpdateJobs.set(mangaId, job);
         updateMangaDetailJob(mangaId, currentJob);
+        if (recovered) syncMangaTaskManager();
       }
       if (!isCurrent()) return null;
       const job = mangaUpdateJobs.get(mangaId) || { status: "idle" };
-      if (mangaJobNeedsDetailRefresh(job)) await refreshMangaDetail(mangaId, scope, job);
+      if (mangaJobNeedsDetailRefresh(job)) {
+        mangaUpdatePolls.delete(mangaId);
+        await refreshMangaDetail(mangaId, scope, job);
+      }
       return job;
     })().catch((error) => {
       if (!isCurrent()) return null;
@@ -4950,20 +5048,32 @@ export function createChannelViews(context) {
   }
 
   function mangaJobNeedsDetailRefresh(job) {
-    return job.status === "complete" || (job.status === "failed" && job.comicAvailable && job.failedChapters > 0);
+    return job.status === "complete" || (job.status === "failed" && job.comicAvailable
+      && (job.failedChapters > 0 || job.completedChapters > 0));
   }
 
   async function refreshMangaDetail(mangaId, scope = ensureMangaTaskScope(), job = null) {
     if (!isMangaTaskScopeCurrent(scope)) return;
+    const panel = els.viewContent.querySelector(".manga-detail-summary");
+    const isCurrent = () => {
+      if (!isMangaTaskScopeCurrent(scope)) return false;
+      if (!job) return true;
+      const current = mangaUpdateJobs.get(mangaId);
+      return current === job || Boolean(job.id && current?.id === job.id && current.status === job.status);
+    };
     channelPageState = null;
     const path = mangaDetailPath(mangaId);
     const cacheFence = captureCachedJsonFence(scope.activeUrl, scope.accountScope);
     const data = await fetchJson(scope.activeUrl, path, { timeoutMs: 16000, accountScope: scope.accountScope }).catch(error => {
-      if (job?.status !== "failed") throw error;
+      if (!job) throw error;
+      const canRetry = () => isMangaTaskScopeCurrent(scope) && panel?.isConnected && panel.dataset.mangaId === String(mangaId)
+        && els.viewContent.querySelector(".manga-detail-summary") === panel;
+      if (isCurrent() && canRetry()) prependMangaCacheNotice("当前仍显示上次读取的目录。", {
+        title: "章节目录暂未刷新", retryLabel: "重新读取目录", canRetry
+      });
       return null;
     });
-    if (!data) return;
-    if (!isMangaTaskScopeCurrent(scope)) return;
+    if (!data || !isCurrent()) return;
     writeCachedJson(scope.activeUrl, path, data, { fence: cacheFence }).catch(() => {});
     if (els.viewContent.querySelector(".manga-detail-summary")?.dataset.mangaId === String(mangaId)) {
       const finished = mangaUpdateJobs.get(mangaId) || data.update;
@@ -5161,8 +5271,11 @@ export function createChannelViews(context) {
       if (renderedCache) {
         prependMangaCacheNotice("电脑端暂时未连接，当前章节仍可继续阅读。");
       } else {
-        if (resumeRequest) requestMangaResume(mangaId, index, resumeRequest.pageIndex, account);
-        renderMangaChapterFailure(mangaId, error);
+        renderMangaChapterFailure(mangaId, error, () => {
+          if (!ownsRead()) return;
+          if (resumeRequest) requestMangaResume(mangaId, index, resumeRequest.pageIndex, account);
+          renderCurrentView();
+        });
       }
     } finally {
       window.clearTimeout(slowTimer);
@@ -5187,32 +5300,32 @@ export function createChannelViews(context) {
     return panel;
   }
 
-  function prependMangaCacheNotice(detailText) {
+  function prependMangaCacheNotice(detailText, { title: headline = "正在使用手机缓存", retryLabel = "重新连接", canRetry = null } = {}) {
     if (els.viewContent.querySelector(".manga-cache-notice")) return;
     const notice = document.createElement("aside");
     notice.className = "manga-cache-notice";
     const copy = document.createElement("div");
     const title = document.createElement("strong");
-    title.textContent = "正在使用手机缓存";
+    title.textContent = headline;
     const detail = document.createElement("span");
     detail.textContent = detailText;
     copy.append(title, detail);
     const retry = document.createElement("button");
     retry.type = "button";
-    retry.textContent = "重新连接";
-    retry.addEventListener("click", () => renderCurrentViewPreservingScroll());
+    retry.textContent = retryLabel;
+    retry.addEventListener("click", () => { if (!canRetry || canRetry()) renderCurrentViewPreservingScroll(); });
     notice.append(copy, retry);
     els.viewContent.prepend(notice);
   }
 
-  function renderMangaChapterFailure(mangaId, error) {
+  function renderMangaChapterFailure(mangaId, error, retry) {
     els.viewMeta.textContent = "读取失败";
     els.viewContent.innerHTML = "";
     els.viewContent.append(createMangaFailurePanel({
       title: "章节暂时打不开",
       message: mangaChapterFailureMessage(error),
       primaryLabel: "重新读取",
-      primaryAction: () => renderCurrentView(),
+      primaryAction: retry,
       secondaryLabel: "返回目录",
       secondaryAction: () => showMangaCatalog?.(mangaId)
     }));
@@ -5856,7 +5969,7 @@ export function createChannelViews(context) {
   }
 
   return {
-    deactivate: () => { photoResumeRequest = nextMediaResume = null; closeEpisodePicker(); releaseMangaDetail(); cancelChannelRequest(); cancelPhotoAdjacentRead(); cancelPhotoViewerRequest(); resetPreviewImageObserver(); resetMangaReaderProgressTracker(); },
+    deactivate: () => { photoResumeRequest = nextMediaResume = nextEpisodeNavigation = null; closeEpisodePicker(); releaseMangaDetail(); cancelChannelRequest(); cancelPhotoAdjacentRead(); cancelPhotoViewerRequest(); resetPreviewImageObserver(); resetMangaReaderProgressTracker(); },
     closeEpisodePicker,
     renderChannel,
     renderPhotoDetail,

@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { splitLocalWorkTitle } from "../../../../../lib/local-work-marker.js";
+import { parseVideoMarkerStem } from "../../../../../lib/video-marker-name.js";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 
 const runFile = promisify(execFile);
@@ -78,8 +79,11 @@ function matchesIntakeDescriptor(item, file, stat) {
     && (!item.relative || file.replaceAll("\\", "/").toLowerCase().endsWith(`/${item.relative.replaceAll("\\", "/").toLowerCase()}`));
 }
 
-async function searchIntakeFiles(roots, excludedRoots, wanted, excludePath) {
+async function searchIntakeFiles(roots, excludedRoots, wanted, excludePath, searchedRoots = []) {
   const searchRoots = new Map(roots.map((root) => [pathKey(root), root]));
+  for (const root of searchedRoots) searchRoots.delete(pathKey(root));
+  if (!searchRoots.size) return;
+  const separateRoots = new Set([...searchRoots.keys(), ...searchedRoots.map(pathKey)]);
   const signal = AbortSignal.timeout(5000);
   async function search(root) {
     const directories = [root];
@@ -95,7 +99,7 @@ async function searchIntakeFiles(roots, excludedRoots, wanted, excludePath) {
           if (EXCLUDED.test(entry.name) || entry.isSymbolicLink()) continue;
           const file = path.join(dir, entry.name);
           if (excludePath?.(file)) continue;
-          if (entry.isDirectory() && !searchRoots.has(pathKey(file))) directories.push(file);
+          if (entry.isDirectory() && !separateRoots.has(pathKey(file))) directories.push(file);
           if (!entry.isFile()) continue;
           const candidates = wanted.get(entry.name.toLowerCase());
           if (!candidates) continue;
@@ -119,7 +123,7 @@ async function searchIntakeFiles(roots, excludedRoots, wanted, excludePath) {
   finally { signal.removeEventListener("abort", onTimeout); }
 }
 
-export async function collectIntakeFiles(input, roots, { searchRoots = intakeSearchRoots, excludedRoots = [], findIndexed, excludePath } = {}) {
+export async function collectIntakeFiles(input, roots, { searchRoots = intakeSearchRoots, excludedRoots = [], findIndexed, findRelocated, excludePath } = {}) {
   const paths = new Map(), folderOrigins = new Map();
   let visited = 0;
   async function collect(dir, depth, match) {
@@ -156,13 +160,17 @@ export async function collectIntakeFiles(input, roots, { searchRoots = intakeSea
     if (!wanted.has(key)) wanted.set(key, []);
     wanted.get(key).push({ ...item, hits: new Map() });
   }
-  if (findIndexed) for (const items of wanted.values()) for (const item of items) {
-    for (const file of findIndexed(item.name, item.size)) {
-      if (item.hits.size >= 10) break;
-      if (excludePath?.(file)) continue;
-      try {
-        if (matchesIntakeDescriptor(item, file, await fsp.lstat(file))) item.hits.set(pathKey(file), checkedPath(file, excludedRoots));
-      } catch { /* The indexed file is unavailable. */ }
+  for (const locate of [findIndexed, findRelocated]) {
+    if (!locate) continue;
+    for (const items of wanted.values()) for (const item of items) {
+      if (item.hits.size) continue;
+      for (const file of locate(item.name, item.size)) {
+        if (item.hits.size >= 10) break;
+        if (excludePath?.(file)) continue;
+        try {
+          if (matchesIntakeDescriptor(item, file, await fsp.lstat(file))) item.hits.set(pathKey(file), checkedPath(file, excludedRoots));
+        } catch { /* The candidate is unavailable. */ }
+      }
     }
   }
   const unresolved = new Map();
@@ -170,7 +178,11 @@ export async function collectIntakeFiles(input, roots, { searchRoots = intakeSea
     const missing = items.filter((item) => !item.hits.size);
     if (missing.length) unresolved.set(name, missing);
   }
-  if (unresolved.size) await searchIntakeFiles([...roots, ...await searchRoots()], excludedRoots, unresolved, excludePath);
+  if (unresolved.size) {
+    await searchIntakeFiles(roots, excludedRoots, unresolved, excludePath);
+    // Check other drives for duplicates with a separate time budget.
+    await searchIntakeFiles(await searchRoots(), excludedRoots, unresolved, excludePath, roots);
+  }
   const unmatched = [];
   for (const items of wanted.values()) for (const item of items) {
     const hits = [...item.hits.values()];
@@ -290,15 +302,7 @@ function editionSuffix({ ltx, u, c }) {
 
 export function videoMarkerName(file, desired = null) {
   const { name, ext } = path.parse(file);
-  const [, markedName, localLtx = ""] = /^([\s\S]*?)(\s*\[LTX 本地\])?$/i.exec(name);
-  const [, base, edition = "", quality = ""] = /^([\s\S]*?)((?:[-_. ](?:LTXC?(?:[-_. ]?restored)?|UC|U|C)|\s*\[(?:LTXC?|UC|U|C)\])*)([-_. ](?:4K|2160P|1080P|720P))?$/i.exec(markedName);
-  const glued = /^((?:\[[^\]]+\][.\s_-]*)*(?:[A-Z]{2,12}[-_. ]?\d{2,8}|FC2[-_. ]*(?:PPV[-_. ]*)?\d{4,9}|\d{6}[-_]\d{2,4}|N\d{4}))(UC|U|C)$/i.exec(base);
-  const stem = glued?.[1] || base;
-  const tokens = [...edition.toUpperCase().matchAll(/LTXC?|UC|U|C/g)].map(([token]) => token);
-  if (glued) tokens.push(glued[2].toUpperCase() === "UC" ? "U" : glued[2].toUpperCase());
-  const hasLtxSuffix = tokens.some((token) => token.startsWith("LTX"));
-  const tags = { ltx: Boolean(localLtx) || hasLtxSuffix,
-    c: tokens.some((token) => token.endsWith("C")), u: tokens.some((token) => token.startsWith("U")) };
+  const { stem, quality, localLtx, hasLtxSuffix, tags } = parseVideoMarkerStem(name);
   if (!desired || Object.keys(tags).every((key) => tags[key] === desired[key])) return { name: name + ext, tags };
   if (!stem.trim()) throw intakeError("去除标签后没有可保留的文件名", 400);
   const next = { ...desired, ltx: desired.ltx && (!localLtx || hasLtxSuffix) };

@@ -163,7 +163,86 @@ async function logout(page) {
   await page.getByLabel("用户名", { exact: true }).waitFor();
   await page.waitForFunction(() => !document.querySelector(".account-ui")?.hasAttribute("aria-busy"));
 }
+
+async function verifyFavoriteTransportReplay(mode, workId) {
+  const page = await browser.newPage();
+  let probe;
+  try {
+    await routeAssets(page);
+    await page.route(origin + "/favicon.ico", route => route.fulfill({ status: 204 }));
+    await page.route(origin + "/favorite-replay-fixture", route => route.fulfill({
+      contentType: "text/html; charset=utf-8",
+      body: `<!doctype html><meta charset="utf-8"><button>切换收藏</button><script type="module" src="/favorite-replay-fixture.js"></script>`
+    }));
+    await page.route(origin + "/favorite-replay-fixture.js", route => route.fulfill({
+      contentType: "text/javascript",
+      body: mode === "Android" ? `
+        import { fetchJson } from '/android/js/api.js';
+        import { createFavoriteFolderFeature } from '/android/modules/fanhao/features/works/favorite-folders.js';
+        const { work } = await fetchJson(location.origin, '/api/works/${workId}');
+        const favorite = createFavoriteFolderFeature({getActiveUrl: () => location.origin, getLibrary: () => ({works: [work]})});
+        document.querySelector('button').onclick = () => favorite.toggleFavorite(work).then(
+          data => window.toggleResult = data, err => window.toggleResult = { error: err.message });
+        window.initialFavorite = work.favorite;` : `
+        import { createApiClient } from '/js/api.js';
+        import { createWorkActions } from '/modules/fanhao/features/works/work-actions.js';
+        const api = createApiClient();
+        const { work } = await api('/api/works/${workId}');
+        const actions = createWorkActions({api, state: {works: [work]}, renderWorks() {}, showError: message => { throw Error(message); }});
+        const button = document.querySelector('button');
+        button.onclick = () => actions.toggleFavorite(work.id, button).then(
+          data => window.toggleResult = data, err => window.toggleResult = { error: err.message });
+        window.initialFavorite = work.favorite;`
+    }));
+    for (const pathname of ["/js/api.js", "/platform/accounts/session-context.js", "/modules/fanhao/features/works/work-actions.js"]) {
+      await page.route(origin + pathname, route => route.fulfill({ contentType: "text/javascript", body: fs.readFileSync(`public${pathname}`) }));
+    }
+    probe = fixture.dropFirstFavoriteToggleReceipt(workId);
+    await page.goto(origin + "/favorite-replay-fixture");
+    await page.waitForFunction(() => typeof window.initialFavorite === "boolean");
+    // Chromium replays this failure on a reused HTTP/1.1 connection.
+    const initial = await page.evaluate(async () => {
+      await (await fetch("/api/favorite-folders?fixtureReplayWarm=1")).json();
+      document.querySelector("button").click();
+      return window.initialFavorite;
+    });
+    await page.waitForFunction(() => Object.hasOwn(window, "toggleResult"));
+    let outcome = await page.evaluate(() => window.toggleResult);
+    const { requests } = probe;
+    const transportReplay = requests.length === 2;
+    if (transportReplay) {
+      assert.ok(requests[0].socket === probe.warmSocket, `${mode} initial write uses the warm connection`);
+      assert.ok(requests[1].socket !== probe.warmSocket, `${mode} Chromium reconnects after the first receipt is lost`);
+    } else {
+      assert.equal(requests.length, 1);
+      assert.match(outcome?.error || "", /Failed to fetch/);
+      assert.equal(fixture.favorite.isFavoriteWork(workId), !initial, `${mode} first request commits even though the socket drops`);
+      // Some Chromium runs surface the disconnect to fetch. Resend the exact browser payload to cover both cases.
+      outcome = await page.evaluate(async ({ endpoint, body }) => {
+        const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        return response.json();
+      }, { endpoint: probe.endpoint, body: requests[0].body });
+    }
+    assert.equal(requests.length, 2, `${mode} fixture must exercise two physical POSTs after the first commit`);
+    assert.deepEqual(requests[0].body, requests[1].body, `${mode} transport replay must have the identical request body`);
+    assert.equal(outcome?.favorite, !initial, `${mode} replay must not undo the first toggle (${JSON.stringify(outcome)})`);
+    assert.equal(fixture.favorite.isFavoriteWork(workId), !initial);
+    assert.match(requests[0].body.operationId, /^[a-f0-9]{32}$/);
+
+    await page.evaluate(() => { window.toggleResult = null; });
+    await page.locator("button").click();
+    await page.waitForFunction(() => typeof window.toggleResult?.favorite === "boolean");
+    assert.equal(requests.length, 3, `${mode} next click performs a separate request`);
+    assert.notEqual(requests[2].body.operationId, requests[0].body.operationId);
+    assert.equal(await page.evaluate(() => window.toggleResult.favorite), initial);
+    assert.equal(fixture.favorite.isFavoriteWork(workId), initial, `${mode} independent clicks still toggle the current value`);
+    console.log(`${mode} favorite transport replay: ${transportReplay ? "native Chromium resend" : "exact payload resent after fetch surfaced the disconnect"}`);
+  } finally { probe?.finish(); await page.close(); }
+}
+
 try {
+  await verifyFavoriteTransportReplay("Web", "101");
+  await verifyFavoriteTransportReplay("Android", "102");
   await request("/api/accounts/register", { username: "alpha", password, displayName: "账号甲" });
   await request("/api/accounts/register", { username: "beta", password, displayName: "账号乙" });
   const phone = await browser.newPage({ viewport: { width: 412, height: 940 } }); await routeAssets(phone);

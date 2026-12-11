@@ -20,6 +20,27 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, "http://fixture");
+      if (runtime?.libraryAdmin !== undefined && url.pathname.startsWith("/api/")) {
+        res.setHeader("X-FanHao-Account-Owner", "guest");
+        res.setHeader("X-FanHao-Library-Admin", runtime.libraryAdmin ? "1" : "0");
+      }
+      const refresh = /^\/api\/code-prefixes\/([^/]+)\/refresh-remote$/.exec(url.pathname);
+      if (refresh) {
+        assert.ok(runtime.refresh, "only the remote metadata refresh fixtures can use this endpoint");
+        const prefix = decodeURIComponent(refresh[1]);
+        if (req.method === "POST") {
+          runtime.refresh.posts.push({ prefix, body: await readJsonBody(req) });
+          if (runtime.refresh.unavailable) return json(res, { error: "请求失败：405" }, 405);
+          return json(res, { job: runtime.refresh.job }, 202);
+        }
+        assert.equal(req.method, "GET");
+        runtime.refresh.polls.push({ prefix, query: url.search });
+        if (runtime.refresh.pendingPoll) {
+          runtime.refresh.pendingPoll.arrived();
+          await runtime.refresh.pendingPoll.wait;
+        }
+        return json(res, { job: runtime.refresh.posts.length ? runtime.refresh.job : null });
+      }
       if (url.pathname === "/api/code-prefixes/lookup") {
         assert.equal(req.method, "POST", "pasted filenames must be sent in a body");
         const { input } = await readJsonBody(req);
@@ -43,9 +64,32 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
       if (url.pathname === "/api/works/fixture-prefix-work") {
         return json(res, { work: { id: "fixture-prefix-work", title: "Synthetic work", infoSummary: { code: runtime.code }, videos: [] } });
       }
-      if (url.pathname.startsWith("/api/code-prefixes/")) { runtime.details.push(decodeURIComponent(url.pathname.split("/").at(-1))); return json(res, { codePrefix: { prefix: runtime.details.at(-1), localCount: 1 }, works: [{ id: "selected-work", title: "Selected synthetic work", videoCount: 1 }], total: 1, facets: { all: 1 } }); }
+      if (url.pathname.startsWith("/api/code-prefixes/")) {
+        const prefix = decodeURIComponent(url.pathname.split("/").at(-1));
+        runtime.details.push(prefix);
+        runtime.detailQueries?.push({ prefix, params: Object.fromEntries(url.searchParams) });
+        if (runtime.remoteIndexFixture) {
+          const local = { id: "22", title: "Local MIDV", videoCount: 1 };
+          const missing = [{ id: "23", title: "Existing unavailable MIDV", missingLocal: true }];
+          if (runtime.refresh.job.state === "succeeded") missing.push({
+            id: "remote-prefix:midv003", title: "New remote MIDV", missingLocal: true, remotePrefixOnly: true,
+            javdbUrl: "https://javdb.com/v/fixtureMIDV003", infoSummary: { code: "MIDV-003" }
+          });
+          const filter = url.searchParams.get("filter");
+          const works = filter === "missingLocal" ? missing : filter === "localOnly" ? [local] : [local, ...missing];
+          return json(res, { codePrefix: { prefix, localCount: 1, missingCount: missing.length }, works, total: works.length,
+            facets: { all: 1 + missing.length, localOnly: 1, missingLocal: missing.length } });
+        }
+        return json(res, { codePrefix: { prefix, localCount: 1, missingCount: 2 },
+          works: [{ id: "selected-work", title: "Selected synthetic work", videoCount: 1, coverId: "fixture-prefix-cover" }],
+          total: 1, facets: { all: 1, localOnly: 1 },
+          traitFacets: { total: 1, editions: [{ key: "quality4k", count: 1 }] } });
+      }
       if (url.pathname.startsWith("/api/")) return json(res, {});
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+      if (url.pathname === "/media/image/fixture-prefix-cover") {
+        return send(res, '<svg xmlns="http://www.w3.org/2000/svg" width="3" height="4"/>', "image/svg+xml");
+      }
       if (sourceOverrides[url.pathname] !== undefined) return send(res, sourceOverrides[url.pathname], "text/javascript");
       const filename = path.resolve(publicRoot, `.${decodeURIComponent(url.pathname)}`);
       assert(filename.startsWith(`${publicRoot}${path.sep}`));
@@ -85,6 +129,152 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
         await page.goto(playerUrl);
         await page.locator("#playerMeta").getByText(runtime.code, { exact: true }).waitFor();
         assert.equal(await page.locator("#playerMeta .player-code-prefix-link").count(), 0);
+      } finally { await page.close(); }
+    });
+    await run("prefix remote metadata refresh keeps the full-series profile, filters and sorting", async () => {
+      runtime = refreshRuntime();
+      const page = await browser.newPage({ viewport: { width: 390, height: 840 } });
+      page.on("pageerror", error => faults.push(error.message));
+      try {
+        await page.goto(`${base}/fanhao/codes?prefix=SONE&family=1`);
+        const profile = page.locator("#personProfile");
+        const link = profile.getByRole("link", { name: "资料页", exact: true });
+        const refreshButton = profile.getByRole("button", { name: "更新远端资料", exact: true });
+        await refreshButton.waitFor();
+        assert.equal(await link.getAttribute("href"), "https://javdb.com/video_codes/SONE");
+        assert.equal(await link.getAttribute("target"), "_blank");
+        await profile.locator('img[src="/media/image/fixture-prefix-cover"]').waitFor();
+        assert.equal(runtime.refresh.posts.length, 0, "opening the full series must not start a remote update");
+        assert.equal(await profile.getByRole("checkbox", { name: "显示抓取浏览器" }).isChecked(), false);
+
+        const advanced = page.getByRole("button", { name: "高级搜索", exact: true });
+        const pane = page.locator("#codePrefixAdvancedFilters");
+        assert.equal(await advanced.getAttribute("aria-expanded"), "false");
+        assert.equal(await page.locator(".toolbar #workCardSize").count(), 0);
+        assert.equal(await pane.locator(".browse-traits").isVisible(), false);
+        await advanced.click();
+        await pane.getByRole("button", { name: "4K，1 部", exact: true }).waitFor();
+        await pane.locator("#workCardSize").selectOption("compact");
+        assert.equal(await page.locator("#workGrid").getAttribute("data-work-card-size"), "compact");
+        await advanced.click();
+
+        const localFilter = page.getByRole("button", { name: "本地记录", exact: true });
+        const filtered = page.waitForResponse(response => prefixDetailResponse(response, "SONE", "localOnly", "popularityDesc"));
+        await localFilter.click();
+        await filtered;
+        const dateSort = page.locator(".person-work-sort");
+        const dateDescending = page.waitForResponse(response => prefixDetailResponse(response, "SONE", "localOnly", "releaseDesc"));
+        await dateSort.getByRole("button", { name: "发行日期", exact: true }).click();
+        await dateDescending;
+        const reSorted = page.waitForResponse(response => prefixDetailResponse(response, "SONE", "localOnly", "releaseAsc"));
+        await dateSort.getByRole("button", { name: "发行日期，降序", exact: true }).click();
+        await reSorted;
+        await refreshButton.waitFor();
+        await page.waitForFunction(() => {
+          const saved = JSON.parse(localStorage.getItem("fanhao.lastWorkBrowse") || "null");
+          return saved?.sort === "releaseAsc" && saved.filterMode === "localOnly";
+        });
+        const expectedQuery = runtime.detailQueries.at(-1);
+        const firstPoll = page.waitForResponse(response => new URL(response.url()).pathname === "/api/code-prefixes/SONE/refresh-remote"
+          && response.request().method() === "GET");
+        await refreshButton.click();
+        await firstPoll;
+        assert.deepEqual(runtime.refresh.posts, [{ prefix: "SONE", body: {} }]);
+        assert.deepEqual(runtime.refresh.polls[0], { prefix: "SONE", query: "" });
+        assert.equal(await profile.locator("[data-prefix-remote-refresh]").isDisabled(), true);
+        assert.match(await profile.locator("[data-prefix-refresh-status]").textContent(), /JavDB.*1 \/ 2 页/);
+
+        const reloaded = page.waitForResponse(response => prefixDetailResponse(response, "SONE", "localOnly", "releaseAsc"));
+        const message = "已保存 30 条远端资料，包含 28 张封面。";
+        runtime.refresh.job = { ...runtime.refresh.job, state: "succeeded", message, progress: { phase: "save", current: 2, total: 2 } };
+        await reloaded;
+        assert.deepEqual(runtime.detailQueries.at(-1), expectedQuery, "refresh must retain all current prefix/filter/sort params");
+        assert.equal(await page.locator("#sortSelect").inputValue(), "releaseAsc");
+        assert.equal(new URL(page.url()).searchParams.get("family"), "1");
+        assert.equal(runtime.refresh.posts.length, 1);
+        await profile.getByText(message, { exact: true }).waitFor();
+        assert.ok(await profile.evaluate(node => node.getBoundingClientRect().right <= innerWidth));
+
+        runtime.refresh.unavailable = true;
+        await refreshButton.click();
+        await profile.getByText("主服务加载新版本后即可更新远端资料。", { exact: true }).waitFor();
+        assert.equal(await refreshButton.isEnabled(), true);
+
+        const resumed = page.waitForResponse(response => prefixDetailResponse(response, "SONE", "localOnly", "releaseAsc"));
+        await page.goto(`${base}/fanhao`);
+        await resumed;
+        await page.waitForURL(`${base}/fanhao/codes?prefix=SONE&family=1`);
+        assert.equal(await page.locator("#sortSelect").inputValue(), "releaseAsc");
+      } finally { await page.close(); }
+    });
+    await run("prefix remote metadata refresh completion does not replace the index after navigating back", async () => {
+      runtime = refreshRuntime();
+      let arrived, release;
+      const pending = { requested: new Promise(resolve => { arrived = resolve; }), wait: new Promise(resolve => { release = resolve; }),
+        arrived: () => arrived(), release: () => { held.delete(pending); release(); } };
+      held.add(pending);
+      runtime.refresh.pendingPoll = pending;
+      const page = await browser.newPage();
+      page.on("pageerror", error => faults.push(error.message));
+      try {
+        await page.goto(`${base}/fanhao/codes?prefix=SONE`);
+        const isStatusRequest = (request) => request.method() === "GET"
+          && new URL(request.url()).pathname === "/api/code-prefixes/SONE/refresh-remote";
+        const pollRequested = page.waitForRequest(isStatusRequest, { timeout: 5000 });
+        const pollSettled = Promise.race([
+          page.waitForResponse(response => isStatusRequest(response.request())),
+          page.waitForEvent("requestfailed", { predicate: isStatusRequest })
+        ]);
+        const profile = page.locator("#personProfile");
+        await profile.getByRole("checkbox", { name: "显示抓取浏览器" }).check();
+        await profile.getByRole("button", { name: "更新远端资料", exact: true }).click();
+        await pollRequested;
+        await pending.requested;
+        assert.deepEqual(runtime.refresh.posts, [{ prefix: "SONE", body: { showBrowser: true } }]);
+        await page.getByRole("button", { name: "返回番号索引", exact: true }).click();
+        await page.waitForURL(`${base}/fanhao/codes`);
+        await page.locator(".code-prefix-row").first().waitFor();
+        const detailReads = runtime.detailQueries.length;
+        runtime.refresh.job = { ...runtime.refresh.job, state: "partial", message: "已保存 15 条远端资料。" };
+        pending.release();
+        await pollSettled;
+        await frames(page);
+        assert.equal(runtime.detailQueries.length, detailReads);
+        assert.equal(new URL(page.url()).searchParams.has("prefix"), false);
+        assert.equal(await page.locator("#personProfile").isVisible(), false);
+      } finally { pending.release(); await page.close(); }
+    });
+    await run("prefix remote metadata expands the missing filter without changing local works", async () => {
+      runtime = { ...refreshRuntime(), remoteIndexFixture: true };
+      const page = await browser.newPage();
+      page.on("pageerror", error => faults.push(error.message));
+      try {
+        await page.goto(`${base}/fanhao/codes?prefix=MIDV`);
+        const profile = page.locator("#personProfile");
+        const summary = profile.getByText(/本地作品 1 部 · 未下载/);
+        await summary.filter({ hasText: "未下载 1 部" }).waitFor();
+        const filter = page.getByRole("button", { name: "未下载", exact: true });
+        await filter.click();
+        await page.locator('.work-card[data-work-id="22"]').waitFor({ state: "detached" });
+        await page.locator('.work-card[data-work-id="23"]').waitFor();
+
+        runtime.refresh.job = { ...runtime.refresh.job, state: "succeeded", message: "已保存远端资料。" };
+        await profile.getByRole("button", { name: "更新远端资料", exact: true }).click();
+        const remoteCard = page.locator('.work-card[data-work-id="remote-prefix:midv003"]');
+        await remoteCard.waitFor();
+        await summary.filter({ hasText: "未下载 2 部" }).waitFor();
+        assert.equal(await filter.getAttribute("aria-pressed"), "true");
+        assert.equal(await page.locator(".work-card").count(), 2);
+        assert.equal(await remoteCard.getByRole("button", { name: "标为合集", exact: true }).count(), 0);
+        assert.equal(await remoteCard.locator("[data-playback-work-id]").count(), 0);
+
+        await page.evaluate(() => {
+          window.open = (...args) => { window.__openedPrefixRemote = args; return null; };
+        });
+        await remoteCard.getByRole("button", { name: "打开 JavDB：New remote MIDV", exact: true }).click();
+        assert.deepEqual(await page.evaluate(() => window.__openedPrefixRemote),
+          ["https://javdb.com/v/fixtureMIDV003", "_blank", "noreferrer"]);
+        assert.equal(new URL(page.url()).pathname, "/fanhao/codes");
       } finally { await page.close(); }
     });
     await run("batch code lookup classifies a pasted list without leaving the index", async () => {
@@ -274,6 +464,14 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
     if (waitForRows) await page.locator(".code-prefix-row").first().waitFor(); return page;
   }
   async function frames(page) { await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
+}
+function refreshRuntime() {
+  return { reads: 0, details: [], detailQueries: [], libraryAdmin: true, refresh: { posts: [], polls: [],
+    job: { id: "fixture-prefix-refresh", state: "running", progress: { phase: "search", current: 1, total: 2 } } } };
+}
+function prefixDetailResponse(response, prefix, filter, sort) {
+  const url = new URL(response.url());
+  return url.pathname === `/api/code-prefixes/${prefix}` && url.searchParams.get("filter") === filter && url.searchParams.get("sort") === sort;
 }
 function send(res, body, type) { if (!res.destroyed) { res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); } }
 function json(res, body, status = 200) { if (!res.destroyed) { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); } }

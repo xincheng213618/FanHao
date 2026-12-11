@@ -8,6 +8,8 @@ import {
 } from "./collection-navigation.js?v=20261027-collection-lifecycle-01";
 import { retryShortVideoCollectionRequest } from "./collection-request.js?v=20261027-detail-lifecycle-01";
 import { runShortVideoRead } from "./read-request.js?v=20261027-detail-lifecycle-01";
+import { collectionCreationReceipts, forgetCollectionCreation, rememberCollectionCreation, sameCollectionAccount } from "./collection-creation-recovery.js";
+import { captureWebAccount } from "../../platform/accounts/session-context.js";
 
 const COLLECTION_PAGE_SIZE = 48;
 
@@ -39,6 +41,8 @@ export function createShortVideoCollectionsController(dependencies) {
   let collectionVideoRequestId = 0;
   let collectionsRevision = 0;
   const collectionRevisions = new Map();
+  const collectionRenames = new Map();
+  const deletedCollections = new Set();
   const deletedVideos = new Set();
   let collectionVideoEnteredWithinApp = false;
   let collectionVideoReturnWindow = null;
@@ -47,9 +51,14 @@ export function createShortVideoCollectionsController(dependencies) {
   let collectionsReadController = null;
   let collectionVideoRequest = null;
   let collectionPageMount = null;
+  let collectionDeepLink = null;
+  let mountedSidebar = null;
   let activePicker = null;
-  const collectionApi = (path, options = {}) => options.method && options.method.toUpperCase() !== "GET"
-    ? retryShortVideoCollectionRequest(() => api(path, options))
+  const collectionApi = (path, options = {}, beforeWrite) => options.method && options.method.toUpperCase() !== "GET"
+    ? retryShortVideoCollectionRequest(() => {
+      beforeWrite?.();
+      return api(path, options);
+    })
     : runShortVideoRead(signal => retryShortVideoCollectionRequest(() => api(path, { ...options, signal }), { signal }), { signal: options.signal });
 
   function cancelReads() {
@@ -64,6 +73,7 @@ export function createShortVideoCollectionsController(dependencies) {
     collectionsReadController = null;
     collectionsRequest = null;
     collectionPageMount = null;
+    mountedSidebar = null;
     state.shortVideo.collectionLoading = false;
     state.shortVideo.collectionsLoading = false;
   }
@@ -88,6 +98,7 @@ export function createShortVideoCollectionsController(dependencies) {
 
   function changeViewIntent() {
     cancelReads();
+    collectionDeepLink = null;
     collectionViewGeneration += 1;
     collectionVideoRequestId += 1;
     collectionRequestId += 1;
@@ -213,6 +224,7 @@ export function createShortVideoCollectionsController(dependencies) {
   function renderSidebar() {
     ensureState();
     const sidebar = document.createElement("aside");
+    mountedSidebar = sidebar;
     sidebar.className = "short-video-collection-sidebar";
     sidebar.setAttribute("aria-label", "我的清单");
     const heading = document.createElement("div");
@@ -226,6 +238,13 @@ export function createShortVideoCollectionsController(dependencies) {
     create.addEventListener("click", () => showPicker(null, { createOnly: true }));
     heading.append(title, create);
     sidebar.append(heading);
+    const recover = document.createElement("button");
+    recover.type = "button";
+    recover.className = "short-video-collection-recover";
+    recover.hidden = !pendingCollectionCreations().length;
+    recover.textContent = "核对清单回执";
+    recover.addEventListener("click", () => showPicker(null, { recoveryOnly: true, trigger: recover }));
+    sidebar.append(recover);
 
     if (!state.shortVideo.collectionsLoaded) {
       const status = document.createElement("span");
@@ -237,6 +256,7 @@ export function createShortVideoCollectionsController(dependencies) {
         loadCollections().then(() => { if (ownsView(owner) && sidebar.isConnected) render(); }).catch((error) => {
           if (!ownsView(owner) || !sidebar.isConnected) return;
           status.textContent = error?.message || "清单读取失败";
+          updateCollectionRecoveryButtons();
         });
       }
       return sidebar;
@@ -244,6 +264,16 @@ export function createShortVideoCollectionsController(dependencies) {
 
     sidebar.append(renderCollectionSidebarList());
     return sidebar;
+  }
+
+  function pendingCollectionCreations() {
+    try { return collectionCreationReceipts(captureWebAccount()); }
+    catch { return []; }
+  }
+
+  function updateCollectionRecoveryButtons() {
+    const visible = Boolean(pendingCollectionCreations().length);
+    for (const button of document.body.querySelectorAll(".short-video-collection-recover")) button.hidden = !visible;
   }
 
   function renderCollectionSidebarList() {
@@ -276,7 +306,7 @@ export function createShortVideoCollectionsController(dependencies) {
   }
 
   async function showPicker(video = null, options = {}) {
-    const { trigger, playerBrowser, isPlayerCurrent } = options;
+    const { trigger, playerBrowser, isPlayerCurrent, recoveryOnly } = options;
     const owner = captureViewOwner({ video: true });
     const ownsPlayer = () => !playerBrowser || (playerBrowser.isConnected && isPlayerCurrent?.());
     if (!ownsPlayer()) return;
@@ -290,9 +320,10 @@ export function createShortVideoCollectionsController(dependencies) {
     dialog.className = "short-video-collection-picker-dialog";
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
-    dialog.setAttribute("aria-label", video ? "加入清单" : "新建清单");
+    dialog.setAttribute("aria-label", recoveryOnly ? "清单创建回执" : video ? "加入清单" : "新建清单");
     dialog.tabIndex = -1;
     let closed = false;
+    const recoveryReads = new AbortController();
     let releasePlayerPicker;
     const ownsPicker = () => !closed && overlay.isConnected && overlay.parentElement === host
       && ownsView(owner) && ownsPlayer();
@@ -300,14 +331,17 @@ export function createShortVideoCollectionsController(dependencies) {
       if (closed) return;
       const current = ownsPicker();
       closed = true;
+      recoveryReads.abort();
       if (activePicker?.close === closePicker) activePicker = null;
       overlay.remove();
       releasePlayerPicker?.({ restorePlayback: restorePlayback && current });
       if (!restoreFocus || !current) return;
       const reel = playerBrowser?.querySelector(".short-video-reel-panel.is-current");
-      const fallback = playerBrowser ? reel?.querySelector(".short-video-rail-button.is-collection")
-        : document.querySelector(".short-video-rail-button.is-collection") || document.querySelector(".short-video-collection-create");
-      const validFocus = returnFocus?.isConnected && (!playerBrowser || reel?.contains(returnFocus));
+      const fallback = playerBrowser ? reel?.querySelector(".short-video-rail-button.is-more")
+        : document.querySelector(".short-video-collection-create");
+      const triggerReel = returnFocus?.closest?.(".short-video-reel-panel");
+      const validFocus = returnFocus?.isConnected && (!playerBrowser
+        || (playerBrowser.contains(returnFocus) && (!triggerReel || triggerReel === reel)));
       (validFocus ? returnFocus : fallback)?.focus?.({ preventScroll: true });
     };
     overlay._closeCollectionPicker = closePicker;
@@ -342,7 +376,7 @@ export function createShortVideoCollectionsController(dependencies) {
     });
     const header = document.createElement("header");
     const title = document.createElement("strong");
-    title.textContent = video ? "加入清单" : "我的清单";
+    title.textContent = recoveryOnly ? "清单创建回执" : video ? "加入清单" : "我的清单";
     const close = document.createElement("button");
     close.type = "button";
     close.className = "short-video-collection-picker-close";
@@ -399,13 +433,24 @@ export function createShortVideoCollectionsController(dependencies) {
     list.className = "short-video-collection-picker-list";
     list.setAttribute("aria-label", "清单选项");
     list.hidden = true;
-    if (showChoices) dialog.append(header, controls, status, retry, empty, list, form);
-    else dialog.append(header, form, status);
+    const recovery = document.createElement("section");
+    recovery.className = "short-video-collection-picker-recovery";
+    const checkReceipts = document.createElement("button");
+    checkReceipts.className = "short-video-collection-picker-retry";
+    checkReceipts.type = "button";
+    checkReceipts.textContent = recoveryOnly ? "重新核对" : "核对清单回执";
+    const receiptRows = document.createElement("div");
+    recovery.append(checkReceipts, receiptRows);
+    if (showChoices) dialog.append(header, controls, status, retry, empty, list, form, recovery);
+    else if (recoveryOnly) dialog.append(header, status, recovery);
+    else dialog.append(header, form, status, recovery);
     let composing = false;
     let query = "";
     let multiple = false;
     let writing = false;
     let reading = false;
+    let creationBody = null;
+    let creationAccount = null;
     let createdCollection = null;
     const selected = new Set();
     const completed = new Set();
@@ -439,6 +484,10 @@ export function createShortVideoCollectionsController(dependencies) {
       empty.hidden = Boolean(visible || !rows.size);
       empty.textContent = empty.hidden ? "" : "没有匹配的清单";
       list.hidden = !visible;
+      const pendingReceipts = Boolean(pendingCollectionCreations().length);
+      recovery.hidden = !recoveryOnly && !pendingReceipts && !receiptRows.childElementCount;
+      checkReceipts.hidden = !pendingReceipts;
+      for (const button of recovery.querySelectorAll("button")) button.disabled = writing;
     }
 
     function updateFilter() {
@@ -477,8 +526,18 @@ export function createShortVideoCollectionsController(dependencies) {
       }
     }
 
-    async function addToCollection(collection) {
-      const result = await collectionApi(`/api/short-videos/collections/${encodeURIComponent(collection.id)}/videos/${encodeURIComponent(video.id)}`, { method: "PUT" });
+    async function addToCollection(collection, beforeWrite, trackedCreation) {
+      const videoId = trackedCreation?.videoId || String(video.id);
+      const result = await collectionApi(`/api/short-videos/collections/${encodeURIComponent(collection.id)}/videos/${encodeURIComponent(videoId)}`, { method: "PUT" }, beforeWrite);
+      if (trackedCreation) {
+        if (typeof result?.added !== "boolean" || result.collectionId !== collection.id || result.videoId !== videoId) {
+          throw new Error("未收到有效的加入回执，可重新核对。");
+        }
+        if (!sameCollectionAccount(trackedCreation, captureWebAccount()) && trackedCreation.owner) {
+          throw new Error("账号已切换，请重新打开清单窗口");
+        }
+        settleCreationReceipt(trackedCreation, trackedCreation.key);
+      }
       invalidateCollection(collection.id);
       const latest = state.shortVideo.collections.find(item => item.id === collection.id) || collection;
       syncCollectionSummary({ ...latest, itemCount: Math.max(0, Number(latest.itemCount || 0)) + Number(Boolean(result.added)) });
@@ -546,15 +605,134 @@ export function createShortVideoCollectionsController(dependencies) {
       }
     }
 
+    function checkCreationAccount() {
+      const account = captureWebAccount();
+      if (creationAccount && (creationAccount.revision !== account.revision || (creationAccount.owner && creationAccount.owner !== account.owner))) {
+        throw new Error("账号已切换，请重新打开清单窗口");
+      }
+      creationAccount = account;
+    }
+
+    function beforeCreationWrite() {
+      if (!ownsPicker()) throw new Error("清单窗口已关闭，请重新操作");
+      checkCreationAccount();
+    }
+
+    function settleCreationReceipt(account, key) {
+      if (account.owner && key) forgetCollectionCreation(account, key);
+      updateCollectionRecoveryButtons();
+    }
+
+    function saveCreationReceipt(account, key) {
+      rememberCollectionCreation(account, key, String(video?.id ?? ""));
+      updateCollectionRecoveryButtons();
+    }
+
+    function beforeRecoveryAction(record) {
+      if (!ownsPicker() || !sameCollectionAccount(record, captureWebAccount())) {
+        throw new Error("当前清单窗口已失效，请重新核对。");
+      }
+    }
+
+    function appendRecoveryRow(text, collection, record, pendingVideo) {
+      const row = document.createElement("div");
+      row.className = "short-video-collection-picker-recovery-row";
+      const description = document.createElement("span");
+      description.textContent = text;
+      row.append(description);
+      if (collection) {
+        const action = document.createElement("button");
+        action.type = "button";
+        action.className = "short-video-collection-picker-retry";
+        action.textContent = pendingVideo ? "继续加入视频" : "打开清单";
+        action.addEventListener("click", () => {
+          void write(async () => {
+            beforeRecoveryAction(record);
+            if (pendingVideo) {
+              const added = await addToCollection(collection, () => beforeRecoveryAction(record), record);
+              finishPicker(added ? `已加入“${collection.name}”` : `已经在“${collection.name}”中`);
+            } else if (finishPicker()) {
+              await openCollection(collection.id);
+            }
+          }, pendingVideo ? "加入清单失败，可重新核对。" : "清单读取失败", () => action);
+        });
+        row.append(action);
+      }
+      receiptRows.append(row);
+    }
+
+    function verifyCreationReceipts() {
+      return write(async () => {
+        const pending = pendingCollectionCreations();
+        receiptRows.replaceChildren();
+        status.textContent = pending.length ? "正在核对清单回执…" : "当前没有待核对的清单。";
+        for (const record of pending) {
+          beforeRecoveryAction(record);
+          let result;
+          try {
+            const query = record.videoId ? `?${new URLSearchParams({ videoId: record.videoId })}` : "";
+            result = await collectionApi(`/api/short-videos/collections/creation-receipts/${record.key}${query}`, {
+              signal: recoveryReads.signal, cache: "no-store"
+            });
+          } catch (error) {
+            beforeRecoveryAction(record);
+            const code = error?.status ?? error?.statusCode;
+            if (code === 410) settleCreationReceipt(record, record.key);
+            appendRecoveryRow(code === 410 ? "原清单已删除。" : code === 404 ? "暂未查到原清单，可稍后核对。" : "暂时无法读取回执，可重试。");
+            continue;
+          }
+          beforeRecoveryAction(record);
+          const collection = result?.collection;
+          if (typeof collection?.id !== "string" || !collection.id || typeof collection.name !== "string"
+            || record.videoId && result.video !== null && (result.video?.id !== record.videoId || typeof result.video.added !== "boolean")) {
+            appendRecoveryRow("回执不完整，可重新核对。");
+            continue;
+          }
+          const pendingVideo = Boolean(result.video && record.videoId && !result.video.added);
+          if (!pendingVideo) settleCreationReceipt(record, record.key);
+          const detail = pendingVideo ? `待加入：${result.video.title || record.videoId}`
+            : result.video?.added ? "视频已在清单中" : record.videoId ? "原视频已无法读取" : "已创建";
+          appendRecoveryRow(`${collection.name} · ${detail}`, collection, record, pendingVideo);
+        }
+        if (pending.length) status.textContent = "";
+      }, "清单回执读取失败", () => checkReceipts);
+    }
+
+    checkReceipts.addEventListener("click", () => void verifyCreationReceipts());
+
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       void write(async () => {
         if (!createdCollection) {
-          const result = await collectionApi("/api/short-videos/collections", { method: "POST", body: { name: input.value } });
+          const name = input.value.normalize("NFKC").replace(/\s+/gu, " ").trim();
+          if (creationBody?.name !== name) {
+            const idempotencyKey = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+            creationBody = { name, idempotencyKey };
+          }
+          beforeCreationWrite();
+          const { idempotencyKey } = creationBody;
+          const previouslyPending = collectionCreationReceipts(creationAccount).some(record => record.key === idempotencyKey);
+          saveCreationReceipt(creationAccount, idempotencyKey);
+          let result;
+          try {
+            result = await collectionApi("/api/short-videos/collections", { method: "POST", body: creationBody }, beforeCreationWrite);
+          } catch (error) {
+            const code = error?.status ?? error?.statusCode;
+            if (!previouslyPending && (code === 400 || code === 409) && error?.code !== "ACCOUNT_CHANGED") {
+              settleCreationReceipt(creationAccount, idempotencyKey);
+            }
+            throw error;
+          }
+          checkCreationAccount();
+          if (typeof result?.collection?.id !== "string" || !result.collection.id || typeof result.collection.name !== "string") {
+            throw new Error("未收到清单创建结果，请重试");
+          }
           createdCollection = result.collection;
-          if (!createdCollection?.id) throw new Error("清单创建失败");
+          if (video) saveCreationReceipt(creationAccount, idempotencyKey);
+          else settleCreationReceipt(creationAccount, idempotencyKey);
           collectionsRevision += 1;
-          syncCollectionSummary(createdCollection);
+          const latest = state.shortVideo.collections.find(item => item.id === createdCollection.id);
+          if (!latest || !latest.updatedAt || latest.updatedAt <= createdCollection.updatedAt) syncCollectionSummary(createdCollection);
           state.shortVideo.collectionsLoaded = true;
         }
         if (!ownsPicker()) return;
@@ -564,7 +742,9 @@ export function createShortVideoCollectionsController(dependencies) {
         }
         mountChoice(createdCollection);
         submit.textContent = "重试加入";
-        const added = await addToCollection(createdCollection);
+        const added = await addToCollection(createdCollection, beforeCreationWrite, {
+          ...creationAccount, key: creationBody.idempotencyKey, videoId: String(video.id)
+        });
         finishPicker(added ? `已加入“${createdCollection.name}”` : `已经在“${createdCollection.name}”中`);
       }, createdCollection ? "加入清单失败" : "清单创建失败", () => createdCollection ? submit : input);
     });
@@ -610,9 +790,13 @@ export function createShortVideoCollectionsController(dependencies) {
     });
     retry.addEventListener("click", () => { void readChoices(); });
 
+    syncChoices();
     if (showChoices) {
       dialog.focus({ preventScroll: true });
       await readChoices();
+    } else if (recoveryOnly) {
+      dialog.focus({ preventScroll: true });
+      await verifyCreationReceipts();
     } else {
       input.focus({ preventScroll: true });
     }
@@ -686,12 +870,31 @@ export function createShortVideoCollectionsController(dependencies) {
       const owner = captureViewOwner({ video: true });
       retry.addEventListener("click", () => {
         if (!retry.isConnected || !ownsView(owner)) return;
-        openCollection(owner.collectionId, { skipRoute: true }).catch(error => {
+        const link = currentCollectionDeepLink();
+        openCollection(owner.collectionId, { skipRoute: true, videoId: link?.videoId }).catch(error => {
           if (ownsView(owner)) showToast(error?.message || "清单读取失败");
         });
       });
       main.append(retry);
       return shell;
+    }
+
+    const link = currentCollectionDeepLink();
+    if (link?.error) {
+      const panel = document.createElement("div");
+      panel.className = "short-video-status";
+      const status = document.createElement("span");
+      status.setAttribute("role", "status");
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "重试打开作品";
+      retry.addEventListener("click", () => {
+        if (retry.isConnected && ownsCollectionMount(mount)) void openLinkedCollectionVideo(link);
+      });
+      panel.append(status, document.createTextNode(" "), retry);
+      mount.linkRecovery = { link, panel, status, retry };
+      updateLinkedVideoRecovery(mount.linkRecovery);
+      main.append(panel);
     }
 
     if (!getListCards() && (data?.videos || []).length) {
@@ -856,19 +1059,24 @@ export function createShortVideoCollectionsController(dependencies) {
       const collection = state.shortVideo.collections.find((item) => item.id === collectionId);
       const latest = state.shortVideo.collectionData?.collection?.id === collectionId ? state.shortVideo.collectionData : data;
       if (collection) collection.itemCount = latest.total;
-      if (!ownsCollectionMount(mount) || !button.isConnected) return;
-      const restoreFocus = record.card.contains(document.activeElement) || (focused && document.activeElement === document.body);
-      const neighbor = record.card.nextElementSibling || record.card.previousElementSibling;
-      releaseCardCovers?.([record.card]);
-      record.card.remove();
-      mount.cards.delete(record.id);
-      mount.videos = mount.videos.filter(item => String(item.id) !== record.id);
-      showToast("已移出清单");
-      if (!appendMountedCollectionVideos(mount, latest)) { render(); return; }
+      const current = collectionPageMount;
+      if (!current?.grid || current.owner.collectionId !== collectionId || !ownsCollectionMount(current)) return;
+      const displayed = current.cards.get(record.id);
+      const restoreFocus = displayed && (displayed.card.contains(document.activeElement)
+        || (current === mount && focused && document.activeElement === document.body));
+      const neighbor = displayed?.card.nextElementSibling || displayed?.card.previousElementSibling;
+      if (displayed) {
+        releaseCardCovers?.([displayed.card]);
+        displayed.card.remove();
+        current.cards.delete(record.id);
+        current.videos = current.videos.filter(item => String(item.id) !== record.id);
+      }
+      if (current === mount) showToast("已移出清单");
+      if (!appendMountedCollectionVideos(current, latest)) { render(); return; }
       if (restoreFocus) {
         const remove = neighbor?.querySelector(".short-video-collection-remove");
         const target = remove && !remove.disabled ? remove
-          : neighbor?.querySelector(".short-video-thumb-open") || (mount.more?.disabled ? null : mount.more) || mount.back;
+          : neighbor?.querySelector(".short-video-thumb-open") || (current.more?.disabled ? null : current.more) || current.back;
         target.focus({ preventScroll: true });
       }
     } catch (error) {
@@ -882,21 +1090,65 @@ export function createShortVideoCollectionsController(dependencies) {
   async function renameActiveCollection() {
     const data = state.shortVideo.collectionData;
     const owner = captureViewOwner({ video: true });
-    if (!data?.collection?.id) return;
+    const id = String(data?.collection?.id || "");
+    if (!id) return;
     const name = window.prompt("清单名称", data.collection.name);
     if (name == null) return;
+    const pending = collectionRenames.get(id) || { count: 0, accepted: null };
+    pending.count += 1;
+    collectionRenames.set(id, pending);
     try {
-      const result = await collectionApi(`/api/short-videos/collections/${encodeURIComponent(data.collection.id)}`, {
+      const result = await collectionApi(`/api/short-videos/collections/${encodeURIComponent(id)}`, {
         method: "PATCH",
         body: { name }
       });
-      invalidateCollection(data.collection.id);
-      data.collection = result.collection;
-      syncCollectionSummary(result.collection);
-      if (ownsView(owner)) { showToast("清单已重命名"); render(); }
+      if (deletedCollections.has(id)) return;
+      let renamed = result?.collection;
+      if (String(renamed?.id || "") !== id) throw new Error("清单重命名响应不匹配，请重试");
+      const accepted = pending.accepted;
+      if (accepted) {
+        // Membership updates also change a collection summary's timestamp.
+        // Compare rename receipts here so a newer count cannot hide a rename.
+        if (renamed.updatedAt && accepted.updatedAt && renamed.updatedAt !== accepted.updatedAt) {
+          if (renamed.updatedAt < accepted.updatedAt) return;
+        } else if (renamed.name !== accepted.name) {
+          const catalogue = await collectionApi("/api/short-videos/collections");
+          if (pending.accepted !== accepted || deletedCollections.has(id)) return;
+          renamed = Array.isArray(catalogue?.collections) && catalogue.collections.find(collection => String(collection.id) === id);
+          if (!renamed) return;
+        }
+      }
+      pending.accepted = renamed;
+      invalidateCollection(id);
+      const applyRename = (collection) => {
+        const next = { ...collection, name: renamed.name };
+        if (renamed.updatedAt > (collection.updatedAt || "")) next.updatedAt = renamed.updatedAt;
+        return next;
+      };
+      const windows = [state.shortVideo.collectionData, collectionVideoReturnWindow?.data, collectionFeedReturnWindow?.state?.collectionData];
+      for (const current of windows) {
+        if (String(current?.collection?.id || "") === id) current.collection = applyRename(current.collection);
+      }
+      const summary = state.shortVideo.collections.find(collection => String(collection.id) === id);
+      syncCollectionSummary(applyRename({ ...renamed, ...summary }));
+
+      // The accepted name belongs to this collection even if the user left
+      // and reopened it. Patch the live labels without remounting its cards.
+      const mount = collectionPageMount;
+      if (mount?.owner.collectionId === id && ownsCollectionMount(mount)) mount.title.textContent = renamed.name;
+      if (mountedSidebar?.isConnected && (state.activeView == null || state.activeView === "shortVideos")) {
+        const row = [...mountedSidebar.querySelectorAll(".short-video-collection-sidebar-item")]
+          .find(button => button.dataset.collectionId === id);
+        const label = row?.querySelector("span");
+        if (label) label.textContent = renamed.name;
+      }
+      if (ownsView(owner)) showToast("清单已重命名");
     } catch (error) {
       if (!ownsView(owner)) return;
       showToast(error?.message || "重命名失败");
+    } finally {
+      pending.count -= 1;
+      if (!pending.count) collectionRenames.delete(id);
     }
   }
 
@@ -904,8 +1156,10 @@ export function createShortVideoCollectionsController(dependencies) {
     const collection = state.shortVideo.collectionData?.collection;
     const owner = captureViewOwner();
     if (!collection?.id || !window.confirm(`删除清单“${collection.name}”？视频文件不会被删除。`)) return;
+    const id = String(collection.id);
     try {
-      await collectionApi(`/api/short-videos/collections/${encodeURIComponent(collection.id)}`, { method: "DELETE" });
+      await collectionApi(`/api/short-videos/collections/${encodeURIComponent(id)}`, { method: "DELETE" });
+      deletedCollections.add(id);
       invalidateCollection(collection.id);
       state.shortVideo.collections = state.shortVideo.collections.filter((item) => item.id !== collection.id);
       if (collectionFeedReturnWindow?.state) {
@@ -914,7 +1168,9 @@ export function createShortVideoCollectionsController(dependencies) {
         if (feed.collectionData?.collection?.id === collection.id) feed.collectionData = null;
       }
       if (collectionVideoReturnWindow?.collectionId === collection.id) collectionVideoReturnWindow = null;
-      if (!ownsView(owner)) return;
+      // A reopened page still represents the collection the server deleted.
+      if ((state.activeView != null && state.activeView !== "shortVideos") || state.shortVideo.mode !== "collection"
+        || String(state.shortVideo.collectionId || "") !== id) return;
       state.shortVideo.collectionData = null;
       state.shortVideo.collectionId = "";
       showToast("清单已删除");
@@ -946,6 +1202,8 @@ export function createShortVideoCollectionsController(dependencies) {
     const request = { id: videoId, owner, controller: new AbortController(), promise: null };
     collectionVideoRequest = request;
     if (!options.deepLink) {
+      collectionDeepLink = null;
+      collectionPageMount?.linkRecovery?.panel.remove();
       collectionVideoEnteredWithinApp = true;
       collectionVideoReturnWindow = captureCollectionWindow(
         state.shortVideo,
@@ -967,6 +1225,41 @@ export function createShortVideoCollectionsController(dependencies) {
       }
     })();
     return request.promise;
+  }
+
+  function currentCollectionDeepLink() {
+    return collectionDeepLink && ownsView(collectionDeepLink.owner) ? collectionDeepLink : null;
+  }
+
+  function updateLinkedVideoRecovery({ link, panel, status, retry }) {
+    panel.classList.toggle("is-error", !link.opening);
+    status.textContent = link.opening ? "正在重新打开作品…" : link.error;
+    retry.setAttribute("aria-disabled", String(link.opening));
+  }
+
+  function syncLinkedVideoRecovery(link) {
+    const mount = collectionPageMount;
+    if (mount?.linkRecovery?.link !== link || !ownsCollectionMount(mount)) return false;
+    updateLinkedVideoRecovery(mount.linkRecovery);
+    return true;
+  }
+
+  async function openLinkedCollectionVideo(link) {
+    if (currentCollectionDeepLink() !== link || link.opening) return;
+    link.opening = true;
+    syncLinkedVideoRecovery(link);
+    collectionVideoEnteredWithinApp = false;
+    collectionVideoReturnWindow = captureCollectionWindow(state.shortVideo, 0, link.videoId);
+    try {
+      const opened = await openCollectionVideo(link.videoId, { deepLink: true, skipRoute: true });
+      if (opened === false) throw new Error("作品暂时打不开");
+      if (collectionDeepLink === link) collectionDeepLink = null;
+    } catch (error) {
+      if (currentCollectionDeepLink() === link) link.error = error?.message || "作品暂时打不开";
+    } finally {
+      link.opening = false;
+      if (currentCollectionDeepLink() === link && !syncLinkedVideoRecovery(link)) render();
+    }
   }
 
   function collectionNavigation(videoId) {
@@ -1024,6 +1317,8 @@ export function createShortVideoCollectionsController(dependencies) {
     state.shortVideo.nextId = "";
     state.shortVideo.data = null;
     const owner = captureViewOwner({ video: true });
+    if (options.videoId) collectionDeepLink = { owner, videoId: options.videoId, error: "", opening: false };
+    const link = collectionDeepLink;
     setMainHeader("我的清单", "短视频 / 自定义清单");
     if (!options.skipRoute) {
       pushRoute({
@@ -1051,18 +1346,21 @@ export function createShortVideoCollectionsController(dependencies) {
       if (ownsView(owner) && !state.shortVideo.collectionLoading && !refreshMountedCollectionSidebar()) render();
     }).catch(() => []);
     try {
-    const loaded = await loadCollection(id);
-    if (!ownsView(owner) || !loaded) return false;
-    if (options.videoId) {
-      collectionVideoEnteredWithinApp = false;
-      collectionVideoReturnWindow = captureCollectionWindow(state.shortVideo, 0, options.videoId);
-      await openCollectionVideo(options.videoId, { deepLink: true, skipRoute: true });
-      return;
-    }
-    render();
+      let loaded, revision;
+      do {
+        revision = collectionRevision(id);
+        loaded = await loadCollection(id);
+      } while (!loaded && ownsView(owner) && collectionRevision(id) !== revision);
+      if (!ownsView(owner) || !loaded) return false;
+      if (link) {
+        await openLinkedCollectionVideo(link);
+        return;
+      }
+      render();
     } catch (error) {
       if (!ownsView(owner)) return false;
       render();
+      if (link) return false;
       throw error;
     }
   }
@@ -1138,7 +1436,7 @@ export function createShortVideoCollectionsController(dependencies) {
   }
 
   function syncCollectionSummary(collection) {
-    if (!collection?.id) return;
+    if (!collection?.id || deletedCollections.has(String(collection.id))) return;
     for (const target of [state.shortVideo, collectionFeedReturnWindow?.state]) {
       if (!target) continue;
       target.collections = Array.isArray(target.collections) ? target.collections : [];

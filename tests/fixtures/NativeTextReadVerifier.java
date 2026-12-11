@@ -100,6 +100,8 @@ class Activity extends Context {
   volatile Intent intent = new Intent(Intent.ACTION_MAIN);
   final BlockingQueue<Runnable> tasks = new LinkedBlockingQueue<>();
   Intent getIntent() { return intent; }
+  boolean isDestroyed() { return false; }
+  boolean isFinishing() { return false; }
   void setIntent(Intent value) { intent = value; }
   void runOnUiThread(Runnable action) { tasks.add(action); }
   void drain() { Runnable action; while ((action = tasks.poll()) != null) action.run(); }
@@ -124,7 +126,7 @@ class PluginCall {
 class ReadHost {
   // Deliberate 64-byte scaling: production method bodies otherwise unchanged.
   static final long MAX_TEXT_BYTES = 64L;
-  static final PendingTextImportQueue<Intent> pendingTextIntents = new PendingTextImportQueue<>();
+  static final PendingTextImportQueue<Intent, JSObject> pendingTextIntents = new PendingTextImportQueue<>();
   final Activity activity = new Activity();
   Activity getActivity() { return activity; }
   Context getContext() { return activity; }
@@ -172,7 +174,7 @@ public class NativeTextReadVerifier {
   static void offer(ReadHost host, Intent intent) { host.activity.intent = intent; ReadHost.capturePendingTextIntent(host.activity, intent); }
   static void resetQueue() {
     check(!ReadHost.pendingTextIntents.isBusy(), "claim must have been completed");
-    PendingTextImportQueue.Claim<Intent> claim;
+    PendingTextImportQueue.Claim<Intent, JSObject> claim;
     while ((claim = ReadHost.pendingTextIntents.claim()) != null) ReadHost.pendingTextIntents.complete(claim);
   }
   static void settle(ReadHost host, PluginCall call, String label) throws Exception {

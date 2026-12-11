@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import { once } from "node:events";
 import { performance } from "node:perf_hooks";
@@ -21,6 +22,9 @@ import { createWorkImageService } from "../src/modules/fanhao/server/works/image
 import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS } from "../src/modules/fanhao/server/works/work-category.js";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "../src/modules/fanhao/server/works/work-cache-budget.js";
 import { normalizePersonWorkYear, personWorkYearOptions, worksForPersonYear } from "../src/modules/fanhao/server/people/person-work-year.js";
+import { createWorkTitleMatcher } from "../src/modules/fanhao/server/works/work-title-search.js";
+import { baseWorkFilter } from "../public/modules/fanhao/work-filter-condition.js";
+import { createPersonWorkMatcher, isVrWork as isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../public/modules/fanhao/file-workflows/intake-work-matches.js";
 
 const LOCAL_WORK_COUNT = 20_000;
 const ACTOR_ROW_COUNT = 65_000;
@@ -1234,17 +1238,20 @@ function personSourceFactories(legacy = false, observeBudget = () => {}) {
     personSource = restore(personSource, "detailPageCacheKey", "readCachedPage", LEGACY_PERSON_PAGE_KEY);
     personSource = personSource.replace("      filterCache: new Map(),\n", "");
   }
-  const query = new Function("classifyWorkCategory", "normalizeWorkCategory", "summarizeWorkCategories", "WORK_CATEGORY_OPTIONS",
-    "createWorkSorter", "createWeightedCacheBudget", "normalizeWorkSortMode",
-    "deriveWorkTraits", "isTraitFilter", "matchesWorkTraitFilter", "mediaClassificationSearch", "summarizeWorkTraits",
-    querySource.replace(/^import .*;\n/gm, "").replace("export function createWorkQueryService", "function createWorkQueryService")
-      + "\nreturn createWorkQueryService;")(
-    classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS, createWorkSorter,
-    (...args) => {
+  const queryImports = {
+    createHash, randomUUID, classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS,
+    createPersonWorkMatcher, isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr,
+    baseWorkFilter, createWorkTitleMatcher, createWorkSorter, normalizeWorkSortMode, deriveWorkTraits,
+    isTraitFilter: isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, summarizeWorkTraits,
+    createWeightedCacheBudget(...args) {
       const budget = createWeightedCacheBudget(...args);
       if (args[0] === 4_000_000) observeBudget(budget);
       return budget;
-    }, normalizeWorkSortMode, deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, summarizeWorkTraits);
+    }
+  };
+  const query = new Function(...Object.keys(queryImports),
+    querySource.replace(/^import .*;\n/gm, "").replace("export function createWorkQueryService", "function createWorkQueryService")
+      + "\nreturn createWorkQueryService;")(...Object.values(queryImports));
   const person = new Function("normalizePersonWorkYear", "personWorkYearOptions", "worksForPersonYear", "createWeightedCacheBudget",
     personSource.replace(/^import .*;\n/gm, "").replace(/export function /g, "function ") + "\nreturn createPersonDetailService;")(
     normalizePersonWorkYear, personWorkYearOptions, worksForPersonYear, createWeightedCacheBudget);

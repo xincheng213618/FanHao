@@ -129,9 +129,19 @@ export async function routeMusicApi(req, res, url, deps) {
   if (url.pathname === "/api/music/playlists" && req.method === "POST") {
     try {
       const body = await readJsonBody(req);
-      sendJson(res, 200, musicStore.createPlaylist(body || {}));
+      sendJson(res, 200, musicStore.createPlaylist(body || {}, { accountId: req.authenticatedUser?.id }));
     } catch (error) {
       sendMusicPublicError(res, sendJson, error, "创建歌单失败");
+    }
+    return true;
+  }
+
+  const playlistCreationReceiptMatch = /^\/api\/music\/playlists\/creation-receipts\/([^/]*)$/.exec(url.pathname);
+  if (playlistCreationReceiptMatch && req.method === "GET") {
+    try {
+      sendJson(res, 200, musicStore.playlistCreationReceipt(playlistCreationReceiptMatch[1], { accountId: req.authenticatedUser?.id }));
+    } catch (error) {
+      sendMusicPublicError(res, sendJson, error, "歌单创建回执读取失败");
     }
     return true;
   }
@@ -140,7 +150,7 @@ export async function routeMusicApi(req, res, url, deps) {
     if (!requireLocalAdmin(req, res)) return true;
     try {
       const body = await readJsonBody(req);
-      sendJson(res, 200, musicStore.importM3uPlaylist(body || {}));
+      sendJson(res, 200, musicStore.importM3uPlaylist(body || {}, { accountId: req.authenticatedUser?.id }));
     } catch (error) {
       sendMusicPublicError(res, sendJson, error, "导入 M3U 歌单失败");
     }

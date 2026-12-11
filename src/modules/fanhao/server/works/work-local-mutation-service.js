@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 
 export function assertWorkTagCorrectionIdle(db, workId) {
   const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_intake_jobs'").get();
@@ -135,19 +136,16 @@ export function createWorkLocalMutationService({
       throw error;
     }
 
-    const oldDir = sourcePathToAbsolute(row.local_path);
+    // Preserve the exact indexed directory name, including trailing spaces.
+    const oldDir = path.resolve(row.local_path);
     const stat = safeStat(oldDir);
     if (!stat?.isDirectory()) {
       const error = new Error("本地作品文件夹不存在");
       error.statusCode = 404;
       throw error;
     }
-    const allowed = libraryOpenRoots().some((rootPath) => pathWithinRoot(oldDir, rootPath));
-    if (!allowed) {
-      const error = new Error("作品文件夹不在资料库根目录内");
-      error.statusCode = 400;
-      throw error;
-    }
+    const roots = libraryOpenRoots();
+    ensureRealPathWithinRoots(oldDir, roots, "作品文件夹");
 
     const oldBase = path.basename(oldDir);
     const newBase = markerDirectoryName(oldBase, key, Boolean(enabled));
@@ -156,12 +154,7 @@ export function createWorkLocalMutationService({
     }
 
     const newDir = path.join(path.dirname(oldDir), newBase);
-    const targetAllowed = libraryOpenRoots().some((rootPath) => pathWithinRoot(newDir, rootPath));
-    if (!targetAllowed) {
-      const error = new Error("目标文件夹不在资料库根目录内");
-      error.statusCode = 400;
-      throw error;
-    }
+    ensureRealPathWithinRoots(newDir, roots, "目标文件夹");
     if (fs.existsSync(newDir)) {
       const error = new Error(`目标文件夹已存在：${relativeFromRoot(newDir)}`);
       error.statusCode = 409;

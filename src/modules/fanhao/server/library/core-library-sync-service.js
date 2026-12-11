@@ -1,6 +1,7 @@
 import fs from "node:fs";
 
 import { parseCoreInfoCandidates, applyParsedInfoToCoreWork } from "../../../../../lib/core-info-metadata.js";
+import { LOCAL_WORK_PATH_IS_NOT_WEB_URL } from "./library-paths.js";
 import { storedVideosMatch } from "./local-video-identity.js";
 
 export function createCoreLibrarySyncService({
@@ -250,9 +251,10 @@ export function createCoreLibrarySyncService({
       throw error;
     }
 
-    const remainingLocalWork = db.prepare(
-      "SELECT 1 FROM local_works WHERE work_id = ? LIMIT 1"
-    );
+    const remainingLocalWork = db.prepare(`
+      SELECT 1 FROM local_works lw WHERE lw.work_id = ? AND ${LOCAL_WORK_PATH_IS_NOT_WEB_URL}
+      LIMIT 1
+    `);
     const deletedWorkIds = [...new Set(staleRows.map((row) => Number(row.work_id)))]
       .filter((workId) => !remainingLocalWork.get(workId))
       .map(String);

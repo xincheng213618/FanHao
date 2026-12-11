@@ -325,6 +325,48 @@ try {
       assert.equal(await page.locator('.gallery-photo-album-card').count(), 80);
     } finally { await releaseReturnFrames(page); await page.close(); }
   });
+  await run('photo category cover closes on history navigation and retires its pending read', async () => {
+    const page = await newPage({ mode: 'photo' });
+    const endpoint = (url, category) => url.pathname === '/api/image-library/photo-category-cover' && url.searchParams.get('category') === category;
+    const choices = title => ({
+      settings: { source: 'default', coverUrl: '' },
+      choices: [{ id: title, title, coverUrl: '' }], total: 1, nextOffset: null
+    });
+    const first = hold(url => endpoint(url, 'first'), choices('First album'));
+    const second = hold(url => endpoint(url, 'second'), choices('Second album'));
+    const dialog = page.locator('.photo-category-cover-dialog');
+    const open = page.getByRole('button', { name: '设置封面', exact: true });
+    const seedCategory = category => page.evaluate(({ category, data }) => {
+      history.pushState(null, '', `/photo?category=${category}`);
+      fixture.seed(data, { photoView: 'collections', category });
+    }, { category, data: body(0, 0, 'photo', { collectionPage: true, total: 0 }) });
+    try {
+      await page.evaluate(() => history.replaceState(null, '', '/photo'));
+      await seedCategory('first');
+      await open.click();
+      await requested(first);
+      assert.equal(await dialog.isVisible(), true);
+
+      await page.evaluate(() => history.pushState(null, '', '#section'));
+      await page.goBack();
+      assert.equal(await dialog.isVisible(), true, 'fragment-only navigation within the category keeps its cover picker');
+      await page.goBack();
+      await frames(page);
+      assert.equal(new URL(page.url()).search, '');
+      assert.equal(await dialog.count(), 0, 'going back to another gallery route must remove the old modal');
+      assert.equal(await page.evaluate(url => __transport.aborted.includes(url), first.url), true, 'the old category choices request is aborted');
+
+      await seedCategory('second');
+      await open.click();
+      await requested(second);
+      second.release(); await settled(page, second);
+      await dialog.getByRole('button', { name: 'Second album', exact: true }).waitFor();
+      first.release(); await settled(page, first);
+      assert.equal(await dialog.getByRole('button', { name: 'First album', exact: true }).count(), 0);
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await dialog.waitFor({ state: 'detached' });
+    } finally { first.release(); second.release(); await page.close(); }
+  });
   await run('photo category strip resize: one line and only overflow in the menu', async () => {
     const page = await newPage({ mode: 'photo', controlRoutes: true });
     const long = '一个只在较宽窗口中才足以完整显示的分类名称';

@@ -8,9 +8,10 @@ export function readingLaterBookKey(book) {
   return `read-later:${JSON.stringify([book.sourceRealm, String(book.id)])}`;
 }
 
-export function createNovelReadLater({ formatNumber, openBook }) {
+export function createNovelReadLater({ formatNumber, openBook, isOpening }) {
   let cached = null;
   let browse = null;
+  const mountedViews = new WeakMap();
 
   function scopeFor(sourceRealm) {
     if (typeof sourceRealm !== "string" || !sourceRealm) return null;
@@ -49,6 +50,26 @@ export function createNovelReadLater({ formatNumber, openBook }) {
     cached = { key: scope.key, raw, books };
   }
 
+  function refreshMounted(key) {
+    let account;
+    try { account = captureWebAccount(); } catch { return; }
+    const lists = new Map();
+    for (const node of document.querySelectorAll(".novel-read-later-control, .novel-read-later")) {
+      const view = mountedViews.get(node);
+      if (!view) continue;
+      const { scope, refresh } = view;
+      if ((key !== null && key !== scope.key) || account.owner !== scope.account.owner || account.revision !== scope.account.revision) continue;
+      if (!lists.has(scope.key)) {
+        try { lists.set(scope.key, read(scope)); } catch { lists.set(scope.key, null); }
+      }
+      refresh(lists.get(scope.key));
+    }
+  }
+
+  globalThis.addEventListener?.("storage", event => {
+    if (event.storageArea === localStorage && (event.key === null || event.key.startsWith(STORAGE_PREFIX))) refreshMounted(event.key);
+  });
+
   function toggleControl(book, fallbackRealm) {
     const scope = scopeFor(book.sourceRealm || fallbackRealm);
     const id = String(book.id ?? "");
@@ -62,7 +83,9 @@ export function createNovelReadLater({ formatNumber, openBook }) {
     status.className = "novel-read-later-feedback";
     status.setAttribute("role", "status");
     control.append(button, status);
-    const sync = (saved) => {
+    let saved = false;
+    const sync = (nextSaved) => {
+      saved = nextSaved;
       button.textContent = saved ? "已加入待读" : "加入待读";
       button.setAttribute("aria-pressed", String(saved));
       button.title = saved ? "从「我的阅读」的待读清单移除" : "加入「我的阅读」的待读清单";
@@ -70,19 +93,23 @@ export function createNovelReadLater({ formatNumber, openBook }) {
     const reportError = () => { status.textContent = "待读清单无法读取或保存，请检查浏览器存储。"; };
     sync(false);
     try { sync(read(scope).has(id)); } catch { /* Report storage failure if the user tries to change the list. */ }
+    mountedViews.set(control, { scope, refresh(books) {
+      if (!books) return;
+      const nextSaved = books.has(id);
+      if (nextSaved !== saved) sync(nextSaved);
+    } });
     button.addEventListener("click", () => {
       if (!button.isConnected || !isCurrent(scope)) return;
       try {
+        const shouldAdd = !saved;
         const next = new Map(read(scope));
-        const saved = next.has(id);
-        if (saved) next.delete(id);
-        else {
+        if (shouldAdd && !next.has(id)) {
           if (next.size >= BOOK_LIMIT) { status.textContent = `待读清单已满，最多保存 ${BOOK_LIMIT} 本。`; return; }
           const entry = { id, title: String(book.title || id).slice(0, 200), author: String(book.author || "").slice(0, 120) };
           write(scope, new Map([[id, entry], ...next]));
         }
-        if (saved) write(scope, next);
-        sync(!saved);
+        if (!shouldAdd && next.delete(id)) write(scope, next);
+        refreshMounted(scope.key);
         status.textContent = "";
       } catch { reportError(); }
     });
@@ -121,12 +148,14 @@ export function createNovelReadLater({ formatNumber, openBook }) {
     const current = () => section.isConnected && isCurrent(scope);
     const normalize = value => value.normalize("NFKC").trim().toLocaleLowerCase();
     let mounted = null;
-    const render = ({ append = false } = {}) => {
-      let books;
-      try { books = read(scope); }
-      catch {
+    const render = ({ append = false, books } = {}) => {
+      if (books === undefined) {
+        try { books = read(scope); } catch { books = null; }
+      }
+      if (!books) {
         list.replaceChildren();
         mounted = null;
+        count.textContent = "";
         more.hidden = true;
         status.textContent = "待读清单无法读取，请检查浏览器存储。";
         return;
@@ -154,7 +183,19 @@ export function createNovelReadLater({ formatNumber, openBook }) {
         open.type = "button";
         open.className = "novel-read-later-open";
         open.textContent = book.title;
-        open.addEventListener("click", () => { if (open.isConnected && current()) openBook(book); });
+        if (isOpening(book, scope.account)) open.setAttribute("aria-busy", "true");
+        open.addEventListener("click", () => {
+          if (!open.isConnected || !current()) return;
+          const membership = {
+            key: scope.key,
+            contains() {
+              try { return isCurrent(scope) && read(scope).has(book.id); }
+              catch { return false; }
+            }
+          };
+          if (!membership.contains()) { refreshMounted(scope.key); return; }
+          openBook(book, membership);
+        });
         const author = document.createElement("small");
         author.textContent = book.author;
         const copy = document.createElement("div");
@@ -167,17 +208,9 @@ export function createNovelReadLater({ formatNumber, openBook }) {
         remove.addEventListener("click", () => {
           if (!remove.isConnected || !current()) return;
           try {
-            const focused = document.activeElement === remove;
             const next = new Map(read(scope));
-            next.delete(book.id);
-            write(scope, next);
-            render();
-            if (focused) {
-              const controls = list.querySelectorAll(".novel-read-later-remove");
-              const fallback = search.hidden ? heading : search;
-              if (fallback === heading) heading.tabIndex = -1;
-              (controls[Math.min(index, controls.length - 1)] || fallback).focus({ preventScroll: true });
-            }
+            if (next.delete(book.id)) write(scope, next);
+            refreshMounted(scope.key);
           } catch { status.textContent = "移除失败，待读记录仍保留。"; }
         });
         row.append(copy, remove);
@@ -185,12 +218,36 @@ export function createNovelReadLater({ formatNumber, openBook }) {
       }
       more.hidden = matches.length <= presentation.limit;
     };
-    search.addEventListener("input", () => {
-      if (!current()) return;
+
+    const refresh = books => {
+      if (mounted?.books === books) return;
+      const focused = document.activeElement;
+      const row = list.contains(focused) ? focused.closest("li") : null;
+      const index = row ? Array.from(list.children).indexOf(row) : -1;
+      render({ books });
+      if (index < 0 && (focused !== more || !more.hidden)) return;
+
+      const replacement = index >= 0 ? Array.from(list.children).find(item => item.dataset.novelBookKey === row.dataset.novelBookKey)
+        || list.children[Math.min(index, list.childElementCount - 1)] : list.lastElementChild;
+      const selector = focused.classList.contains("novel-read-later-remove") ? ".novel-read-later-remove" : ".novel-read-later-open";
+      const fallback = search.hidden ? heading : search;
+      if (fallback === heading) heading.tabIndex = -1;
+      (replacement?.querySelector(selector) || fallback).focus({ preventScroll: true });
+    };
+    mountedViews.set(section, { scope, refresh });
+    let composing = false;
+    const updateSearch = event => {
+      if (!current() || composing || event.isComposing || search.value === presentation.query) return;
       presentation.query = search.value;
       presentation.limit = PAGE_SIZE;
       render();
+    };
+    search.addEventListener("compositionstart", () => { composing = true; });
+    search.addEventListener("compositionend", event => {
+      composing = false;
+      updateSearch(event);
     });
+    search.addEventListener("input", updateSearch);
     more.addEventListener("click", () => {
       if (!current()) return;
       const focused = document.activeElement === more;

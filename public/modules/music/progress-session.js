@@ -34,6 +34,51 @@ export function musicProgressBody(record, played) {
   return body;
 }
 
+export function createMusicResumePositions() {
+  const positions = new Map();
+  const keyFor = (trackId, owner, revision) => JSON.stringify([trackId, owner, revision]);
+  const recordKey = record => keyFor(record.trackId, record.webAccountOwner, record.webAccountRevision);
+  return {
+    remember(record) {
+      const key = recordKey(record);
+      const entry = positions.get(key) || {};
+      entry.record = record;
+      entry.rejected = false;
+      positions.delete(key);
+      positions.set(key, entry);
+      if (positions.size > 64) positions.delete(positions.keys().next().value);
+    },
+    atRead(trackId, account) {
+      const key = keyFor(trackId, account.owner, account.revision);
+      return { key, entry: positions.get(key) };
+    },
+    positionFor(read, trackId, account) {
+      const key = keyFor(trackId, account.owner, account.revision);
+      const entry = positions.get(key) || (key === read.key ? read.entry : null);
+      return entry && !entry.rejected ? entry.record.positionMs : null;
+    },
+    confirm(record, receipt) {
+      if (receipt?.ok !== true || receipt.track?.id !== record.trackId) return;
+      const key = recordKey(record);
+      const entry = positions.get(key);
+      const pending = entry?.record;
+      if (!pending || pending.progressSessionId !== record.progressSessionId || pending.progressSequence !== record.progressSequence
+        || pending.positionMs !== record.positionMs) return;
+      // A GET started before a confirming write may still be returning the old
+      // snapshot. It can reuse an accepted sample, but never a rejected one.
+      entry.rejected = receipt.progressApplied === false && receipt.track.positionMs !== record.positionMs;
+      positions.delete(key);
+    },
+    expire(record) {
+      const key = recordKey(record);
+      const entry = positions.get(key);
+      if (!entry || entry.record.progressSessionId !== record.progressSessionId) return;
+      entry.rejected = true;
+      positions.delete(key);
+    }
+  };
+}
+
 function uuid() {
   const random = globalThis.crypto;
   if (random?.randomUUID) return random.randomUUID();

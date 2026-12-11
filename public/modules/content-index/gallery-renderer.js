@@ -9,7 +9,7 @@ import { createPhotoReadingPositions } from "./photo-reading-positions.js";
 import { createGalleryImageOverview } from "./gallery-image-overview.js?v=20261113-photo-preview-01";
 import { routeUrl } from "../../js/router.js?v=20261113-series-episode-search-01";
 import { isTrustedNetworkFeatureAvailable } from "../../js/client-shell.js?v=20260712-project-refactor-03";
-import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
+import { canManageWebLibrary, captureWebAccount } from "../../platform/accounts/session-context.js";
 
 const DEFAULT_GALLERY_PHOTO_CATEGORY = "all";
 const PHOTO_CATEGORY_LABELS = new Map([
@@ -87,6 +87,7 @@ export function createGalleryRenderer(deps) {
   const pendingPhotoCardCounts = new Map();
   const knownPhotoCardCounts = new WeakMap();
   const pendingPhotoMarks = new Set();
+  const pendingPhotoCoverWrites = new Set();
   const photoReadingPositions = createPhotoReadingPositions();
   const watchlist = deps.createMediaWatchlist?.({
     root: els.workGrid,
@@ -112,6 +113,7 @@ export function createGalleryRenderer(deps) {
   let galleryMoreGestureConsumed = false;
   let galleryMoreGestureReleaseTimer = 0;
   let galleryPagerCleanup = null;
+  let capturePhotoArchivePager = null;
   let galleryPagerGeneration = 0;
   let galleryScrollRestoreGeneration = 0;
   let galleryListReturnRestore = null;
@@ -2565,17 +2567,36 @@ function setupGalleryMoreAutoload(button) {
   galleryMoreScrollCleanup = cleanup;
 }
 
-function firstGalleryReaderFigureAtLine(figures, line, includeBoundary = true) {
+function firstGalleryReaderFigureIndexAtLine(figures, line, includeBoundary = true, hint = -1, afterFigure = null) {
   // Reader figures occupy consecutive rows. Live geometry accounts for image
   // loads, width changes and appends without retaining old measurements.
   let start = 0, end = figures.length;
+  const beforeLine = (index) => {
+    const figure = figures[index];
+    if (afterFigure && !(afterFigure.compareDocumentPosition(figure) & Node.DOCUMENT_POSITION_FOLLOWING)) return true;
+    const bottom = figure.getBoundingClientRect().bottom;
+    return bottom < line || (!includeBoundary && bottom === line);
+  };
+  if (hint >= 0 && hint < end) {
+    if (beforeLine(hint)) {
+      start = hint + 1;
+      if (start === end || !beforeLine(start)) return start;
+      start++;
+    } else {
+      if (hint === 0 || beforeLine(hint - 1)) return hint;
+      end = hint - 1;
+    }
+  }
   while (start < end) {
     const middle = Math.floor((start + end) / 2);
-    const bottom = figures[middle].getBoundingClientRect().bottom;
-    if (bottom < line || (!includeBoundary && bottom === line)) start = middle + 1;
+    if (beforeLine(middle)) start = middle + 1;
     else end = middle;
   }
-  return figures[start] || null;
+  return start;
+}
+
+function firstGalleryReaderFigureAtLine(figures, line, includeBoundary = true) {
+  return figures[firstGalleryReaderFigureIndexAtLine(figures, line, includeBoundary)] || null;
 }
 
 function activateGalleryReaderImages(root) {
@@ -2594,14 +2615,16 @@ function activateGalleryReaderImages(root) {
   const rememberPosition = root.dataset.photoAlbumId && root.dataset.photoAlbumId === state.gallery.album?.id
     ? photoPositionRecorder(state.gallery.album) : null;
   let previousPage = null;
+  let progressFigureIndex = 0;
   let lastScrollY = window.scrollY;
   let scrollIntentUntil = 0;
   let saveScrolledPage = false;
-  let progressTicking = false;
+  let progressFrame = null;
   const reportProgress = () => {
-    progressTicking = false;
+    if (galleryReaderRegistration !== registration || !root.isConnected) return;
     const readingLine = Math.max(1, window.innerHeight * 0.46);
-    const current = firstGalleryReaderFigureAtLine(figures, readingLine) || figures.at(-1);
+    progressFigureIndex = Math.min(firstGalleryReaderFigureIndexAtLine(figures, readingLine, true, progressFigureIndex), figures.length - 1);
+    const current = figures[progressFigureIndex];
     const currentIndex = Math.max(1, Number(current?.dataset.imageIndex || 1));
     const totalCount = Math.max(currentIndex, Number(root.dataset.totalCount || figures.length));
     const toolbar = root.parentElement?.querySelector(".gallery-reader-toolbar");
@@ -2620,9 +2643,11 @@ function activateGalleryReaderImages(root) {
     previousPage = currentIndex;
   };
   const requestProgress = () => {
-    if (progressTicking) return;
-    progressTicking = true;
-    window.requestAnimationFrame(reportProgress);
+    if (progressFrame !== null) return;
+    progressFrame = window.requestAnimationFrame(() => {
+      progressFrame = null;
+      reportProgress();
+    });
   };
   const cancelWidthRestoreForInput = (event) => {
     if (galleryReaderWidthRestore?.viewer !== root) return;
@@ -2656,7 +2681,7 @@ function activateGalleryReaderImages(root) {
     requestProgress();
   };
   let checkNewFigures = null;
-  galleryReaderRegistration = {
+  const registration = {
     root,
     figures,
     register(newFigures) {
@@ -2666,9 +2691,12 @@ function activateGalleryReaderImages(root) {
       requestProgress();
     }
   };
+  galleryReaderRegistration = registration;
   window.addEventListener("scroll", onScroll, { passive: true });
   window.addEventListener("resize", requestProgress);
   galleryReaderScrollCleanup = () => {
+    if (progressFrame !== null) window.cancelAnimationFrame(progressFrame);
+    progressFrame = null;
     window.removeEventListener("scroll", onScroll);
     window.removeEventListener("resize", requestProgress);
     for (const type of widthInputTypes) window.removeEventListener(type, cancelWidthRestoreForInput);
@@ -2692,28 +2720,64 @@ function activateGalleryReaderImages(root) {
     return;
   }
 
-  let ticking = false;
+  const loadedFigures = new Set(root.querySelectorAll(".gallery-reader-figure.loaded"));
+  registration.recordLoaded = (figure) => {
+    if (figure.parentElement === root) loadedFigures.add(figure);
+  };
+  const retire = (figure) => {
+    releaseGalleryReaderFigure(figure);
+    if (!figure.classList.contains("loaded")) loadedFigures.delete(figure);
+  };
+  let firstNearIndex = 0;
+  let viewportFrame = null;
   const loadNearViewport = () => {
-    ticking = false;
+    if (galleryReaderRegistration !== registration || !root.isConnected) return;
     const lower = window.innerHeight + 420;
     const upper = -420;
-    for (const figure of figures) {
-      if (!figure.dataset.gallerySrc) continue;
+    const tracked = [...new Set([...loadedFigures, ...galleryReaderImageQueue.keys()])]
+      .filter(figure => figure.parentElement === root && figure.dataset.gallerySrc)
+      .sort((left, right) => left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+    // Dropping a decoded image above the viewport restores its placeholder height.
+    // Re-read the window after those releases, without revisiting the retired prefix.
+    let nextTracked = 0, retiredAbove = null;
+    for (; nextTracked < tracked.length; nextTracked++) {
+      const figure = tracked[nextTracked];
+      if (figure.getBoundingClientRect().bottom >= upper) break;
+      retire(figure);
+      retiredAbove = figure;
+    }
+    firstNearIndex = firstGalleryReaderFigureIndexAtLine(figures, upper, true, firstNearIndex, retiredAbove);
+    const near = new Set();
+    for (let index = firstNearIndex; index < figures.length; index++) {
+      const figure = figures[index];
       const rect = figure.getBoundingClientRect();
-      if (rect.top <= lower && rect.bottom >= upper) enqueueGalleryReaderFigure(figure);
-      else releaseGalleryReaderFigure(figure);
+      if (rect.top > lower) break;
+      if (!figure.dataset.gallerySrc) continue;
+      if (rect.bottom < upper) retire(figure);
+      else {
+        near.add(figure);
+        enqueueGalleryReaderFigure(figure);
+      }
+    }
+    for (; nextTracked < tracked.length; nextTracked++) {
+      const figure = tracked[nextTracked];
+      if (!near.has(figure)) retire(figure);
     }
   };
   const requestCheck = () => {
-    if (ticking) return;
-    ticking = true;
-    window.requestAnimationFrame(loadNearViewport);
+    if (viewportFrame !== null) return;
+    viewportFrame = window.requestAnimationFrame(() => {
+      viewportFrame = null;
+      loadNearViewport();
+    });
   };
   checkNewFigures = requestCheck;
   window.addEventListener("scroll", requestCheck, { passive: true });
   window.addEventListener("resize", requestCheck);
   const cleanupProgress = galleryReaderScrollCleanup;
   galleryReaderScrollCleanup = () => {
+    if (viewportFrame !== null) window.cancelAnimationFrame(viewportFrame);
+    viewportFrame = null;
     window.removeEventListener("scroll", requestCheck);
     window.removeEventListener("resize", requestCheck);
     cleanupProgress?.();
@@ -2721,9 +2785,10 @@ function activateGalleryReaderImages(root) {
   loadNearViewport();
 }
 
-function enqueueGalleryReaderFigure(figure, { keepQueued = false, onSettled } = {}) {
+function enqueueGalleryReaderFigure(figure, { keepQueued = false, retryFailed = false, onSettled } = {}) {
   if (!figure?.isConnected || !figure.dataset.gallerySrc || figure.classList.contains("loaded") || figure.dataset.galleryLoading === "1"
-      || figure.dataset.galleryArchiveRetry === "1" && !onSettled) return false;
+      || (!retryFailed && figure.classList.contains("failed"))
+      || (figure.dataset.galleryArchiveRetry === "1" && !onSettled)) return false;
   const pending = galleryReaderImageQueue.get(figure);
   if (pending) {
     pending.keepQueued ||= keepQueued;
@@ -2771,7 +2836,8 @@ function drainGalleryReaderImageQueue() {
           figure.style.removeProperty("background-size");
         }
         if (figure.dataset.galleryAriaLabel) figure.setAttribute("aria-label", figure.dataset.galleryAriaLabel);
-        if (!galleryReaderFigureNearViewport(figure)) releaseGalleryReaderFigure(figure);
+        if (galleryReaderFigureNearViewport(figure)) galleryReaderRegistration?.recordLoaded?.(figure);
+        else releaseGalleryReaderFigure(figure);
       } else {
         img.removeAttribute("src");
         figure.classList.add("failed");
@@ -4288,16 +4354,17 @@ function restoreGalleryReaderScrollAnchor(anchor, viewer, { waitForImage = false
   if (!target) return;
   const owner = { anchor, viewer, generation: galleryReaderImageGeneration };
   galleryReaderWidthRestore = owner;
-  const schedule = (finish) => window.requestAnimationFrame(() => {
-    window.requestAnimationFrame(() => {
-      if (galleryReaderWidthRestore !== owner) return;
-      if (finish) galleryReaderWidthRestore = null;
-      if (owner.generation !== galleryReaderImageGeneration || !viewer.isConnected || state.activeView !== "gallery"
-          || els.workGrid.querySelector(".gallery-reader-images") !== viewer) return;
-      if (target.parentElement !== viewer) return;
-      window.scrollBy({ top: target.getBoundingClientRect().top - Number(anchor.top || 0), behavior: "auto" });
-    });
-  });
+  const align = (finish, verify = finish && waitForImage) => {
+    if (galleryReaderWidthRestore !== owner) return;
+    if (finish && !verify) galleryReaderWidthRestore = null;
+    if (owner.generation !== galleryReaderImageGeneration || !viewer.isConnected || state.activeView !== "gallery"
+        || els.workGrid.querySelector(".gallery-reader-images") !== viewer) return;
+    if (target.parentElement !== viewer) return;
+    window.scrollBy({ top: target.getBoundingClientRect().top - Number(anchor.top || 0), behavior: "auto" });
+    // Native scroll anchoring may still adjust the viewport after the decode correction.
+    if (verify) window.requestAnimationFrame(() => align(true, false));
+  };
+  const schedule = finish => window.requestAnimationFrame(() => window.requestAnimationFrame(() => align(finish)));
   const image = waitForImage && target.querySelector("img");
   if (image && !target.classList.contains("loaded")) {
     // A fresh archive starts with placeholder geometry. Keep this anchor
@@ -4534,6 +4601,19 @@ function closeGalleryImagePager() {
   const cleanup = galleryPagerCleanup;
   galleryPagerCleanup = null;
   cleanup();
+  if (state.activeView === "gallery" && state.gallery.album) refreshPhotoResumeControl(state.gallery.album);
+}
+
+function reopenPhotoArchivePager(album, { index, zoom, jump }, images = album.images) {
+  if (state.activeView !== "gallery" || state.gallery.album !== album || galleryPagerCleanup || !images.length) return;
+  const fresh = photoReaderOptions(album);
+  const target = Math.min(index, fresh.totalCount - 1);
+  els.workGrid.querySelector(".gallery-reader-open")?.focus({ preventScroll: true });
+  openGalleryImagePager(images, target, fresh.title, fresh.meta, {
+    ...fresh, deferFullImages: fresh.totalCount > images.length,
+    recoveryIndex: target >= images.length ? target : undefined,
+    initialZoom: target === index ? zoom : undefined, initialJump: jump
+  });
 }
 
 function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "", options = {}) {
@@ -4550,7 +4630,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
   let imagePan = null;
   let rangeScrubbing = false;
   let pendingRangeImages = null;
-  let zoomLevel = 1;
+  let zoomLevel = options.initialZoom ?? 1;
   let imageFailed = false;
   let imageRetrying = false;
   let imageRetryRequest = null;
@@ -4737,6 +4817,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
   jumpCancel.type = "button";
   jumpCancel.className = "gallery-image-pager-button";
   jumpCancel.textContent = "取消跳转";
+  const jumpControls = [jumpInput, jumpSubmit, jumpCancel];
   jumpActions.append(jumpSubmit, jumpCancel);
   jumpPanel.append(jumpLabel, jumpHint, jumpError, jumpActions);
   let jumpComposing = false;
@@ -5047,13 +5128,13 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
     if (coverSaving || overview.isOpen()) return;
     if (!jumpPanel.hidden) closeJump();
     const nextIndex = clampPagerIndex(index);
-    if (nextIndex !== currentIndex) recoveryIndex = undefined;
+    // A step clamped at the edge of the loaded prefix leaves the recovery target pending.
+    if (nextIndex !== currentIndex || index === currentIndex) recoveryIndex = undefined;
     rangeScrubbing = false;
     if (pendingRangeImages) {
       const pending = pendingRangeImages;
       pendingRangeImages = null;
       updateImages(pending.images, { ...pending.options, index: nextIndex });
-      options.rememberPosition?.(Number(list[currentIndex]?.index || currentIndex + 1));
       return;
     }
     if (nextIndex === currentIndex) {
@@ -5081,7 +5162,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
       jumpSubmit.textContent = "正在保存…";
       try {
         const image = list[target - 1];
-        const result = await options.saveCover(image, abortController.signal);
+        const result = await options.saveCover(image);
         if (abortController.signal.aborted) return;
         coverSaving = false;
         closeJump();
@@ -5116,8 +5197,9 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
     const current = list[currentIndex] || {};
     const previousIndex = currentIndex;
     const requestedIndex = Number(updateOptions.index);
+    const hasRequestedIndex = Number.isFinite(requestedIndex) && requestedIndex >= 0;
     const matchedIndex = current.url ? nextList.findIndex((item) => item.url === current.url) : -1;
-    currentIndex = Number.isFinite(requestedIndex) && requestedIndex >= 0
+    currentIndex = hasRequestedIndex
       ? Math.min(nextList.length - 1, requestedIndex)
       : matchedIndex >= 0
         ? matchedIndex
@@ -5126,6 +5208,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
     list = nextList;
     if (currentIndex !== previousIndex || !preserveView) clearSlideshowTimer();
     update({ preserveView });
+    if (hasRequestedIndex) options.rememberPosition?.(Number(list[currentIndex]?.index || currentIndex + 1));
     overview.refresh();
     return true;
   };
@@ -5301,15 +5384,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
       let album;
       try { album = await options.refreshArchive(isCurrent); } catch { /* The current image stays retryable. */ }
       if (album) {
-        if (state.activeView === "gallery" && state.gallery.album === album && !galleryPagerCleanup && album.images.length) {
-          const fresh = photoReaderOptions(album);
-          const target = Math.min(retry.index, fresh.totalCount - 1);
-          els.workGrid.querySelector(".gallery-reader-open")?.focus({ preventScroll: true });
-          openGalleryImagePager(album.images, target, fresh.title, fresh.meta, {
-            ...fresh, deferFullImages: fresh.totalCount > album.images.length,
-            recoveryIndex: target >= album.images.length ? target : undefined
-          });
-        }
+        reopenPhotoArchivePager(album, { index: retry.index });
         return;
       }
       if (!isCurrent()) return;
@@ -5491,7 +5566,18 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
     }
   }, listenerOptions);
 
+  if (sourceKey.startsWith("photo:")) {
+    capturePhotoArchivePager = albumId => {
+      if (sourceKey !== `photo:${albumId}`) return null;
+      const focus = jumpControls.indexOf(document.activeElement);
+      const jump = !jumpPanel.hidden && !editingCover && focus >= 0
+        ? { value: jumpInput.value, start: jumpInput.selectionStart, end: jumpInput.selectionEnd, focus }
+        : null;
+      return { index: recoveryIndex ?? currentIndex, zoom: recoveryIndex === undefined ? zoomLevel : undefined, jump };
+    };
+  }
   galleryPagerCleanup = () => {
+    capturePhotoArchivePager = null;
     window.clearTimeout(hideTimer);
     stopSlideshow();
     pendingRangeImages = null;
@@ -5510,9 +5596,16 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
   document.body.classList.add("gallery-image-pager-open");
   document.body.style.overflow = "hidden";
   document.body.append(overlay);
-  update();
+  update({ preserveView: zoomLevel > 1 });
   if (currentIndex > 0) options.rememberPosition?.(Number(list[currentIndex]?.index || currentIndex + 1));
   stage.focus({ preventScroll: true });
+  if (options.initialJump) {
+    const { value, start, end, focus } = options.initialJump;
+    openJump();
+    jumpInput.value = value;
+    jumpInput.setSelectionRange(start, end);
+    jumpControls[focus].focus({ preventScroll: true });
+  }
   if (options.deferFullImages) {
     catalog.hidden = false;
     catalogText.textContent = `套图已更新，当前可浏览 ${formatNumber(list.length)} 张。`;
@@ -5590,7 +5683,7 @@ function createGalleryReaderFigure(image, index, list, options = {}) {
 
 function retryGalleryReaderFigure(figure, refreshArchive) {
   if (!refreshArchive) {
-    enqueueGalleryReaderFigure(figure, { keepQueued: true });
+    enqueueGalleryReaderFigure(figure, { keepQueued: true, retryFailed: true });
     return;
   }
   const viewer = figure.parentElement, generation = galleryReaderImageGeneration;
@@ -5603,7 +5696,7 @@ function retryGalleryReaderFigure(figure, refreshArchive) {
   };
   figure.dataset.galleryArchiveRetry = "1";
   figure.setAttribute("aria-busy", "true");
-  const started = enqueueGalleryReaderFigure(figure, { keepQueued: true, onSettled: async loaded => {
+  const started = enqueueGalleryReaderFigure(figure, { keepQueued: true, retryFailed: true, onSettled: async loaded => {
     if (loaded || !isCurrent()) { finish(); return; }
     const failureLabel = figure.getAttribute("aria-label"), retryLabel = retry.textContent;
     const checking = "正在检查套图是否已更新";
@@ -5667,7 +5760,7 @@ function photoReaderOptions(album) {
     sourceKey: albumId ? `photo:${albumId}` : "", previewUrl: album.coverUrl, fullImages: () => fullPhotoReaderImages({ id: albumId }),
     rememberPosition: photoPositionRecorder(album),
     refreshArchive: album.imageRevision ? (isCurrent, beforeReplace) => getGalleryPage().refreshPhotoReaderArchive(albumId, album.imageRevision, isCurrent, beforeReplace) : null,
-    saveCover: album.coverEditable && canManageWebLibrary() ? (image, signal) => savePhotoReaderCover(albumId, image, signal) : null };
+    saveCover: album.coverEditable && canManageWebLibrary() ? image => savePhotoReaderCover(album, image) : null };
 }
 
 function photoPositionRecorder(album) {
@@ -5683,8 +5776,22 @@ function isCurrentPhotoReadingArchive(album) {
     && (current.imageRevision || current.archiveIdentity) === (album.imageRevision || album.archiveIdentity);
 }
 
-function createPhotoResumeControl(album) {
+function refreshPhotoResumeControl(album) {
+  const actions = els.workGrid.querySelector(".gallery-reader-toolbar .gallery-reader-actions");
+  if (!actions) return;
+  const control = actions.querySelector(".gallery-photo-resume");
   const position = photoReadingPositions.positionFor(album);
+  const hasResume = Boolean(position && !position.expired);
+  if (hasResume === Boolean(control?.querySelector(".gallery-photo-resume-button")) && !position?.expired) return;
+  const replacement = createPhotoResumeControl(album, position);
+  const restoreFocus = control?.contains(document.activeElement);
+  if (control && replacement) control.replaceWith(replacement);
+  else if (control) control.remove();
+  else if (replacement) actions.append(replacement);
+  if (restoreFocus) actions.querySelector(".gallery-reader-open")?.focus({ preventScroll: true });
+}
+
+function createPhotoResumeControl(album, position = photoReadingPositions.positionFor(album)) {
   if (!position) return null;
   const control = document.createElement("div");
   control.className = "gallery-photo-resume";
@@ -5739,21 +5846,56 @@ function createPhotoResumeControl(album) {
   return control;
 }
 
-async function savePhotoReaderCover(albumId, image, signal) {
-  const cover = await api(`/api/photo-sets/${encodeURIComponent(albumId)}/cover`, {
-    method: "PUT", body: { imageIndex: image.index, memberPath: image.archivePath }, signal
-  });
-  if (signal.aborted || state.gallery.album?.id !== albumId) return cover;
-  Object.assign(state.gallery.album, cover);
-  const list = state.gallery.list;
-  if (list) {
-    const path = cover.coverUrl.split("?")[0];
-    const updateCover = item => item && (item.id === albumId || item.coverUrl?.split("?")[0] === path)
-      ? { ...item, coverUrl: cover.coverUrl } : item;
-    list.items = list.items?.map(updateCover);
-    list.collectionSummary = updateCover(list.collectionSummary);
+async function savePhotoReaderCover(album, image) {
+  const albumId = album.id;
+  if (pendingPhotoCoverWrites.has(albumId)) throw new Error("正在保存这套图的封面，请稍后重试。");
+  const account = captureWebAccount();
+  const ownsAccount = () => {
+    const current = captureWebAccount();
+    return current.revision === account.revision && current.owner === account.owner;
+  };
+  const albumPath = `/api/photo-sets/${encodeURIComponent(albumId)}`;
+  const matchesCover = cover => cover?.coverImageIndex === image.index
+    && typeof cover?.coverUrl === "string" && cover.coverUrl.length > 0;
+  // Keep the cover write pending through its receipt even if the pager closes.
+  pendingPhotoCoverWrites.add(albumId);
+  try {
+    let cover;
+    try {
+      cover = await api(`${albumPath}/cover`, { method: "PUT", body: {
+        imageIndex: image.index, memberPath: image.archivePath, imageRevision: album.imageRevision || undefined
+      } });
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+    }
+    if (!matchesCover(cover)) {
+      const unconfirmed = () => new Error("封面保存结果尚未确认，请重新打开套图查看。");
+      const revision = album.imageRevision || album.archiveIdentity;
+      if (!revision || !ownsAccount()) throw unconfirmed();
+      const data = await api(`${albumPath}?imageLimit=1`, { cache: "no-store" }).catch(error => {
+        if (error?.code === "ACCOUNT_CHANGED") throw error;
+        throw unconfirmed();
+      });
+      const current = data?.album;
+      if (!ownsAccount() || current?.id !== albumId
+          || (current.imageRevision || current.archiveIdentity) !== revision || !matchesCover(current)) throw unconfirmed();
+      cover = { coverImageIndex: current.coverImageIndex, coverUrl: current.coverUrl };
+    }
+    if (isCurrentPhotoReadingArchive(album)) {
+      Object.assign(state.gallery.album, cover);
+      const list = state.gallery.list;
+      if (list) {
+        const path = cover.coverUrl.split("?")[0];
+        const updateCover = item => item && (item.id === albumId || item.coverUrl?.split("?")[0] === path)
+          ? { ...item, coverUrl: cover.coverUrl } : item;
+        list.items = list.items?.map(updateCover);
+        list.collectionSummary = updateCover(list.collectionSummary);
+      }
+    }
+    return cover;
+  } finally {
+    pendingPhotoCoverWrites.delete(albumId);
   }
-  return cover;
 }
 
 function appendPhotoReaderImages(album) {
@@ -6430,6 +6572,8 @@ function renderGalleryView(options = {}) {
   const scrollAnchor = options.preserveScroll ? captureGalleryScrollPosition() : null;
   if (!scrollAnchor) galleryScrollRestoreGeneration += 1;
   const searchValueToRestore = activeGallerySearchValue();
+  const archive = options.reopenPhotoPager ? state.gallery.album : null;
+  const pager = archive ? capturePhotoArchivePager?.(archive.id) : null;
   resetGalleryRenderedState();
   watchlist?.close({ restoreFocus: false });
 
@@ -6458,9 +6602,11 @@ function renderGalleryView(options = {}) {
   renderGalleryContent(content);
   shell.append(content);
   els.workGrid.append(shell);
+  getGalleryPage().syncPhotoOpenRecovery?.();
   observePhotoCategoryStrip(shell.querySelector(".gallery-photo-category-strip"));
   if (searchValueToRestore !== null) restoreGallerySearchFocus();
   restoreGalleryScrollPosition(scrollAnchor);
+  if (pager) reopenPhotoArchivePager(archive, pager, archive.fullImages);
 }
   document.addEventListener("keydown", event => {
     if (event.defaultPrevented || event.key !== "/" || event.altKey || event.ctrlKey || event.metaKey || event.isComposing

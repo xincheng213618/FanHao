@@ -1,22 +1,22 @@
 /* Shared application foundation. Keep imports in cascade order. */
 @import "./css/foundation.css?v=20260710-web-css-modules-01";
 @import "./modules/novels/styles.css?v=20260727-novel-manage-04";
-@import "./css/shell.css?v=20260713-search-index-02";
+@import "./css/shell.css?v=20261209-prefix-remote";
 
 /* Main library modules. */
-@import "./modules/fanhao/styles.css?v=20261114-person-search-01";
+@import "./modules/fanhao/styles.css?v=20261209-prefix-remote";
 @import "./modules/content-index/styles.css?v=20261113-series-episode-search-01";
 @import "./modules/fanhao/work-cards.css?v=20261112-cover-markers-07";
 @import "./modules/system/admin.css?v=20260727-hidden-overlays-01";
 @import "./css/player.css?v=20260710-web-css-modules-01";
-@import "./css/responsive.css?v=20260712-module-settings-02";
+@import "./css/responsive.css?v=20261209-prefix-remote";
 
 /* Standalone feature modules. */
-@import "./modules/short-videos/styles/list.css?v=20261116-author-collector-status-01";
-@import "./modules/short-videos/styles/viewer.css?v=20261027-caption-01";
+@import "./modules/short-videos/styles/list.css?v=20261202-author-toolbar-01";
+@import "./modules/short-videos/styles/viewer.css?v=20261202-player-rail-01";
 @import "./modules/short-videos/styles/gallery-navigation.css?v=20260711-player-modal-focus-75";
-@import "./modules/short-videos/styles/panels.css?v=20261027-speed-picker-01";
-@import "./modules/short-videos/styles/responsive.css?v=20261027-caption-01";
+@import "./modules/short-videos/styles/panels.css?v=20261202-player-rail-01";
+@import "./modules/short-videos/styles/responsive.css?v=20261202-author-layout-01";
 @import "./modules/music/styles/foundation.css?v=20260711-music-compact-sidebar-10";
 @import "./modules/music/styles/library.css?v=20260711-music-content-visibility-43";
 @import "./modules/music/styles/player.css?v=20260711-music-content-visibility-43";

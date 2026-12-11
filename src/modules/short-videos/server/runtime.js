@@ -50,6 +50,7 @@ const SHORT_VIDEO_LIST_CACHE_FRESH_MS = 2 * 60 * 1000;
 const SHORT_VIDEO_LIST_CACHE_SCHEMA = "aggregate-search-v5-action-baselines";
 const SHORT_VIDEO_LIST_STABLE_QUERY_ATTEMPTS = 3;
 const SHORT_VIDEO_SMOOTH_RECENT_JOB_LIMIT = 12;
+const SHORT_VIDEO_SYNCED_COLLECTOR_JOB_LIMIT = 256;
 const STORE_MEDIA_DELETE_METHODS = new Set(["cleanupAuthorUnliked", "deleteAuthorAllWorks", "deleteVideo", "deleteVideoGroup", "deleteVideos"]);
 
 export function createShortVideosRuntime({
@@ -175,6 +176,7 @@ export function createShortVideosRuntime({
     }
   });
   const syncedCollectorJobs = new Set();
+  const pendingCollectorSyncs = new Map();
   const videoCacheQueue = [];
   const videoCacheJobs = new Map();
   let videoCacheTimer = null;
@@ -353,9 +355,8 @@ export function createShortVideosRuntime({
         const state = await downloadManagerRequest("/api/state");
         const jobId = Number(url.searchParams.get("jobId") || 0);
         const data = collectorStatus(state, secUid, jobId);
-        if (jobId && ["complete", "failed", "stopped"].includes(data.job?.status) && !syncedCollectorJobs.has(jobId)) {
-          syncedCollectorJobs.add(jobId);
-          data.sync = await downloadManagerSync.sync({ force: true }) || null;
+        if (jobId && String(downloadManagerDbPath || "").trim() && ["complete", "failed", "stopped"].includes(data.job?.status)) {
+          Object.assign(data, await syncCollectorJob(jobId));
         }
         sendJson(res, 200, data);
       } catch (error) {
@@ -1462,6 +1463,25 @@ export function createShortVideosRuntime({
       progress: publicJob(progressJob),
       job: publicJob(job)
     };
+  }
+
+  async function syncCollectorJob(jobId) {
+    if (syncedCollectorJobs.has(jobId)) return { syncPending: false };
+    let pending = pendingCollectorSyncs.get(jobId);
+    if (!pending) {
+      pending = downloadManagerSync.sync({ force: true }).then((sync) => {
+        const synced = sync?.ok === true && !sync.hasMore;
+        if (synced) {
+          syncedCollectorJobs.add(jobId);
+          if (syncedCollectorJobs.size > SHORT_VIDEO_SYNCED_COLLECTOR_JOB_LIMIT) {
+            syncedCollectorJobs.delete(syncedCollectorJobs.values().next().value);
+          }
+        }
+        return { sync: sync || null, syncPending: !synced && !sync?.requiresJournalUpgrade };
+      }).finally(() => pendingCollectorSyncs.delete(jobId));
+      pendingCollectorSyncs.set(jobId, pending);
+    }
+    return pending;
   }
 
   function collectorProfile(state, secUid) {

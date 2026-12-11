@@ -7,6 +7,7 @@ export function createShortVideoWatchResumeController({
   const videoId = String(video?.id || "");
   let currentVideo = video, pending = null, bootstrapFrame = 0, disposed = false, restored = false, initialWrite = false;
   let observedVideo = null, observedWatch = null;
+  let recoveredSeekTarget = null;
   let autoSeek = null, seekOwner = null, lastValidPosition = null, reloadPosition = null, cancelledBeforePosition = false;
   let holdingPresentation = player.dataset.shortVideoWatchGated === "1";
   let presentationTimer = null, presentationFailed = false;
@@ -36,13 +37,15 @@ export function createShortVideoWatchResumeController({
   const write = (options = {}) => {
     if (!canPersist()) return false;
     lastValidPosition = Math.max(0, Number(player.currentTime));
-    persist(latestVideo(), player, options);
+    persist(latestVideo(), player, recoveredSeekTarget === null ? options : { ...options, recoveredSeekTarget });
+    recoveredSeekTarget = null;
     initialWrite = false;
     return true;
   };
-  const markRestored = () => {
+  const markRestored = (pendingSeekTarget = null) => {
     restored = true;
     initialWrite = true;
+    recoveredSeekTarget = pendingSeekTarget;
     player.dataset.watchRestored = "1";
     player.dataset.watchRestoredAt = String(now());
   };
@@ -88,7 +91,7 @@ export function createShortVideoWatchResumeController({
       reloadPosition = null; markRestored();
       releasePresentation(false);
     }
-    else { restored = false; initialWrite = false; presentationFailed = false; delete player.dataset.watchRestored; }
+    else { restored = false; initialWrite = false; recoveredSeekTarget = null; presentationFailed = false; delete player.dataset.watchRestored; }
   }
   function commitSeek(seconds) {
     if (!isCurrent() || player.readyState < 1 || !duration()
@@ -100,27 +103,42 @@ export function createShortVideoWatchResumeController({
     persist(latestVideo(), player, { force: true, seekTarget: seconds });
     return true;
   }
+  function resumePoint(watch, attempt) {
+    if (!resume) return null;
+    const progress = Number(watch?.progressMs || 0);
+    const progressMs = Number.isFinite(progress) ? Math.max(0, progress) : 0;
+    const target = progressMs / 1000;
+    const remainingMs = duration() * 1000 - progressMs;
+    // A pending seek is an explicit position awaiting confirmation. The usual
+    // resume thresholds apply only to previously recorded playback progress.
+    // A matching acknowledgement can remove the checkpoint during this restore.
+    const pendingSeek = watch?.pendingSeek === true || (attempt?.pendingSeek === true && attempt.target === target);
+    const eligible = pendingSeek ? remainingMs >= 0 : progressMs >= 1500 && remainingMs >= 1500;
+    return eligible ? { target, pendingSeek } : null;
+  }
+
+  function beginRestore(target, restoringSource, pendingSeek) {
+    const attempt = { identity: identity(), abort: new AbortController(), frame: 0, target, restoringSource, pendingSeek };
+    pending = attempt;
+    player.dataset.watchRestoreScheduled = "1";
+    return attempt;
+  }
+
   function scheduleRestore() {
     if (!isCurrent() || restored || pending || presentationFailed || !duration()) return;
     const watch = getWatch(latestVideo());
     if (reloadPosition === null && resume && (!watch || typeof watch !== "object")) return;
-    const progress = Number(watch?.progressMs || 0);
-    const progressMs = Number.isFinite(progress) ? Math.max(0, progress) : 0;
-    // completed is historical/sticky in the store. Only the latest position
-    // and the existing 1.5s bounds decide whether the current viewing resumes.
     const restoringSource = reloadPosition !== null;
-    const target = restoringSource ? Math.min(reloadPosition, Math.max(0, duration() - .2)) : progressMs / 1000;
-    const eligible = restoringSource ? target > 0 : resume && progressMs >= 1500 && duration() * 1000 - progressMs >= 1500;
-    if (!eligible) {
+    const point = restoringSource ? null : resumePoint(watch);
+    const target = restoringSource ? Math.min(reloadPosition, Math.max(0, duration() - .2)) : (point?.target ?? null);
+    if (target === null || (restoringSource && target <= 0)) {
       reloadPosition = null;
       markRestored();
       releasePresentation(true);
       write({ force: true });
       return;
     }
-    const owner = { identity: identity(), abort: new AbortController(), frame: 0, target, restoringSource };
-    pending = owner;
-    player.dataset.watchRestoreScheduled = "1";
+    const owner = beginRestore(target, restoringSource, point?.pendingSeek === true);
     if (holdingPresentation) {
       seekBeforePresentation(owner);
       return;
@@ -141,16 +159,16 @@ export function createShortVideoWatchResumeController({
           // first frame/RAF is pending. Commit the latest saved point only.
           const latestWatch = getWatch(latestVideo());
           if (!latestWatch || typeof latestWatch !== "object") { stopPending(); return; }
-          const latestProgress = Number(latestWatch.progressMs || 0);
-          const latestMs = Number.isFinite(latestProgress) ? Math.max(0, latestProgress) : 0;
-          if (latestMs < 1500 || duration() * 1000 - latestMs < 1500) {
+          const latestPoint = resumePoint(latestWatch, owner);
+          if (!latestPoint) {
             pending = null;
             delete player.dataset.watchRestoreScheduled;
             markRestored();
             write({ force: true });
             return;
           }
-          owner.target = latestMs / 1000;
+          owner.target = latestPoint.target;
+          owner.pendingSeek = latestPoint.pendingSeek;
         }
         pending = null;
         delete player.dataset.watchRestoreScheduled;
@@ -159,8 +177,8 @@ export function createShortVideoWatchResumeController({
           player.currentTime = owner.target;
           reloadPosition = null;
           cancelledBeforePosition = false;
-          markRestored();
-          if (!owner.restoringSource) onResume(owner.target);
+          markRestored(owner.pendingSeek ? owner.target : null);
+          if (!owner.restoringSource && owner.target > 0) onResume(owner.target);
           write({ force: true });
         } catch {
           autoSeek = null;
@@ -172,6 +190,28 @@ export function createShortVideoWatchResumeController({
     try { Promise.resolve(waitForFirstFrame(player, 1800, { signal: owner.abort.signal })).then(afterFrame, () => afterFrame(false)); }
     catch { afterFrame(false); }
   }
+
+  function reconcilePresentationTarget(owner) {
+    if (owner.restoringSource) return true;
+    const watch = getWatch(latestVideo());
+    if (!watch || typeof watch !== "object") {
+      stopPending();
+      autoSeek = null;
+      return false;
+    }
+    const point = resumePoint(watch, owner);
+    const target = point?.target ?? 0;
+    const pendingSeek = point?.pendingSeek === true;
+    if (target === owner.target) {
+      owner.pendingSeek = pendingSeek;
+      return true;
+    }
+    stopPending();
+    autoSeek = null;
+    seekBeforePresentation(beginRestore(target, false, pendingSeek));
+    return false;
+  }
+
   function seekBeforePresentation(owner) {
     const { target } = owner;
     const canObserveFrame = typeof player.requestVideoFrameCallback === "function";
@@ -180,11 +220,11 @@ export function createShortVideoWatchResumeController({
     const positioned = () => player.paused && !player.seeking && player.readyState >= 2
       && Math.abs(player.currentTime - target) < .05;
     const finish = () => {
-      if (!currentAttempt() || !positioned()) return;
+      if (!currentAttempt() || !positioned() || !reconcilePresentationTarget(owner)) return;
       stopPending();
       reloadPosition = null;
       cancelledBeforePosition = false;
-      markRestored();
+      markRestored(owner.pendingSeek ? owner.target : null);
       if (presentedTime !== null) player.shortVideoPresentedTime = presentedTime;
       if (player.dataset.shortVideoFrameReady !== "1") {
         player.dataset.shortVideoFrameReady = "1";
@@ -192,7 +232,7 @@ export function createShortVideoWatchResumeController({
         player.dispatchEvent(new Event("shortvideoframeready"));
       }
       releasePresentation(true, true);
-      if (!owner.restoringSource) onResume(target);
+      if (!owner.restoringSource && target > 0) onResume(target);
       if (initialWrite) write({ force: true });
     };
     const sampleFrame = () => {
@@ -275,6 +315,7 @@ export function createShortVideoWatchResumeController({
     update(next) {
       if (disposed || String(next?.id || "") !== videoId) return false;
       currentVideo = { ...currentVideo, ...next, ...(next.watch === undefined && currentVideo.watch !== undefined ? { watch: currentVideo.watch } : {}) };
+      if (holdingPresentation && pending && owns(pending)) reconcilePresentationTarget(pending);
       scheduleRestore();
       return true;
     },

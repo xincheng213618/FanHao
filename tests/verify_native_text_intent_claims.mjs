@@ -20,7 +20,7 @@ function method(name) {
   return found[0];
 }
 const field = legacy ? "private static Intent pendingTextIntent = null;"
-  : source.match(/^  private static final PendingTextImportQueue<Intent> pendingTextIntents[^\r\n]+/m)?.[0];
+  : source.match(/^  private static final PendingTextImportQueue<Intent, JSObject> pendingTextIntents[^\r\n]+/m)?.[0];
 assert(field, "Production queue field missing");
 const production = `package local.fanhao.library;
 import java.util.*;
@@ -29,6 +29,7 @@ public class FanHaoNovelPlugin {
   ${field}
 ${method("capturePendingTextIntent")}
 ${method("consumePendingTextFile")}
+${legacy ? "" : method("readPendingTextResult")}
 ${method("clearPendingIntent")}
   final Activity activity;
   final Context context = new Context();
@@ -51,7 +52,7 @@ ${method("clearPendingIntent")}
     return new JSObject(true, intent.text);
   }
   static void testReset() {
-    ${legacy ? "pendingTextIntent = null;" : "if (pendingTextIntents.isBusy()) throw new AssertionError(\"Prior test leaked an active claim\"); PendingTextImportQueue.Claim<Intent> claim; while ((claim = pendingTextIntents.claim()) != null) pendingTextIntents.complete(claim);"}
+    ${legacy ? "pendingTextIntent = null;" : "if (pendingTextIntents.isBusy()) throw new AssertionError(\"Prior test leaked an active claim\"); for (var claim = pendingTextIntents.claim(); claim != null; claim = pendingTextIntents.claim()) pendingTextIntents.complete(claim);"}
   }
 }
 class Context { String getPackageName() { return "local.fanhao.library"; } }
@@ -66,10 +67,13 @@ class Intent {
 }
 class Activity extends Context {
   private volatile Intent intent = new Intent(Intent.ACTION_MAIN);
+  volatile boolean destroyed;
   final Queue<Runnable> mainTasks = new ConcurrentLinkedQueue<>();
   final Thread mainThread = Thread.currentThread();
   int offMainIntentWrites;
   Intent getIntent() { return intent; }
+  boolean isDestroyed() { return destroyed; }
+  boolean isFinishing() { return false; }
   void setIntent(Intent value) { if (Thread.currentThread() != mainThread) offMainIntentWrites++; intent = value; }
   void runOnUiThread(Runnable task) { mainTasks.add(task); }
   void drainMain() { Runnable task; while ((task = mainTasks.poll()) != null) task.run(); }

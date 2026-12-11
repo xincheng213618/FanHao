@@ -19,6 +19,7 @@ const credentialRoot = path.join(tempDir, "credentials");
 const novelStore = createNovelStore({ dbPath: novelsDbPath });
 let fixtureRevision = 1;
 let blockResumeChapterTwo = true;
+let resumeCatalogUnavailable = false;
 const requestCounts = new Map();
 const aliceswCookieHeaders = [];
 
@@ -68,6 +69,10 @@ const fixtureServer = http.createServer((req, res) => {
     return;
   }
   if (url.pathname === "/resume-catalog") {
+    if (resumeCatalogUnavailable) {
+      res.end('<h1>暂时无法取得目录</h1><div class="chapters"></div>');
+      return;
+    }
     res.end(`
       <!doctype html>
       <h1 id="book-title">断点续采回归小说</h1>
@@ -83,7 +88,7 @@ const fixtureServer = http.createServer((req, res) => {
     res.end(`
       <!doctype html>
       <h1 class="chapter-title">第一章 已保存</h1>
-      <article class="body"><p>第一章只应该请求一次。</p></article>
+      <article class="body"><p>第一章只应该请求一次。𠀀🙂</p></article>
     `);
     return;
   }
@@ -255,9 +260,16 @@ try {
   assert.match(novelStore.chapterDetail(collected.bookId, 1).chapter.content, /版本 2/);
   assert.equal(novelStore.bookMeta(collected.bookId).book.progress.chapterIndex, 2, "collection updates must preserve reading progress");
 
+  const emptyDelimiters = service.createTask({ url: `${baseUrl}/catalog;?`, adapterId: adapter.id, mode: "collect" }).task;
+  assert.equal(emptyDelimiters.id, collectTask.id, "equivalent URLs retain the existing collection history");
+  const normalized = await waitForTask(service, emptyDelimiters.id, 3);
+  assert.equal(normalized.status, "succeeded", normalized.error || normalized.message);
+  assert.equal(normalized.bookId, collected.bookId, "the Python-normalized source keeps its original collected book ID");
+  assert.equal(novelStore.summary().totals.books, 1);
+
   const resumableTask = service.createTask({
     name: "断点续采回归",
-    url: `${baseUrl}/resume-catalog`,
+    url: `${baseUrl}/resume-catalog;?`,
     adapterId: adapter.id,
     mode: "collect"
   }).task;
@@ -267,12 +279,20 @@ try {
   assert.equal(firstChapterRequests, 1, "the first chapter should have been fetched exactly once before restart");
   const checkpointPath = path.join(outputRoot, resumableTask.id, "checkpoint.json");
   const firstCheckpoint = JSON.parse(fs.readFileSync(checkpointPath, "utf8"));
+  assert.equal(firstCheckpoint.identity.sourceUrl, `${baseUrl}/resume-catalog`);
   assert.equal(firstCheckpoint.chapters.length, 1, "checkpoint file must persist each completed chapter immediately");
 
   await service.stop();
   const interrupted = service.taskDetail(resumableTask.id);
   assert.equal(interrupted.status, "failed", "stopping the service must leave the task available for retry");
   assert.equal(interrupted.checkpointCount, 1, "service restart must retain the completed chapter count");
+
+  firstCheckpoint.chapters[0].order = "damaged optional ordinal";
+  firstCheckpoint.chapters.push(
+    { url: "http://[bad-host", content: "This malformed URL cannot be resumed." },
+    { url: `${baseUrl}/resume-chapter-2`, content: { draft: "This is not chapter text." } }
+  );
+  fs.writeFileSync(checkpointPath, JSON.stringify(firstCheckpoint));
 
   blockResumeChapterTwo = false;
   await service.start();
@@ -285,9 +305,15 @@ try {
   assert.equal(reused.task.id, resumableTask.id, "same URL and mode must reuse the original task record");
   assert.equal(reused.reused, true);
   assert.equal(reused.resumed, true, "failed task with a checkpoint must resume instead of starting over");
+  assert.equal(reused.task.checkpointCount, 1, "only the usable cached chapter should contribute to queued progress");
   const resumed = await waitForTask(service, resumableTask.id, 2);
   assert.equal(resumed.status, "succeeded", resumed.error || resumed.message);
   assert.equal(resumed.checkpointCount, 2);
+  assert.match(novelStore.chapterDetail(resumed.bookId, 2).chapter.content, /第二章在服务重启后完成/);
+  const resumedChapters = novelStore.bookDetail(resumed.bookId).chapters.map(({ index }) => novelStore.chapterDetail(resumed.bookId, index).chapter);
+  assert.match(resumedChapters[0].content, /𠀀🙂/u);
+  assert.equal(resumed.result.charCount, resumedChapters.reduce((total, chapter) => total + [...chapter.content].length, 0),
+    "the real collector reports code points in its complete chapter bodies");
   assert.equal(
     Number(requestCounts.get("/resume-chapter-1") || 0),
     firstChapterRequests,
@@ -303,6 +329,55 @@ try {
     /attempt 1 started[\s\S]*attempt 2 started/,
     "task log must retain attempt history"
   );
+
+  blockResumeChapterTwo = true;
+  const lostCheckpointTask = service.createTask({
+    url: `${baseUrl}/resume-catalog?scenario=checkpoint-lost-before-start`,
+    adapterId: adapter.id,
+    mode: "collect"
+  }).task;
+  await waitForCheckpoint(service, lostCheckpointTask.id, 1);
+  await service.stop();
+  const lostCheckpointPath = path.join(outputRoot, lostCheckpointTask.id, "checkpoint.json");
+  const partialCheckpoint = fs.readFileSync(lostCheckpointPath, "utf8");
+  const additionalChapter = JSON.parse(partialCheckpoint);
+  additionalChapter.chapters.push({ url: `${baseUrl}/resume-chapter-2`, content: "Previously saved second chapter." });
+  fs.writeFileSync(lostCheckpointPath, JSON.stringify(additionalChapter));
+  resumeCatalogUnavailable = true;
+  const validQueued = service.runTask(lostCheckpointTask.id);
+  assert.equal(validQueued.task.status, "queued");
+  assert.equal(validQueued.task.checkpointCount, 2);
+  fs.writeFileSync(lostCheckpointPath, partialCheckpoint);
+  await service.start();
+  const interruptedAgain = await waitForTask(service, lostCheckpointTask.id, 2);
+  assert.equal(interruptedAgain.status, "failed");
+  assert.match(interruptedAgain.error, /章节链接选择器没有解析出任何章节/);
+  assert.equal(interruptedAgain.checkpointCount, 1, "an early retry failure must retain a checkpoint loaded successfully");
+  assert.equal(interruptedAgain.progressCurrent, 1, "displayed progress must match the restorable chapter count");
+
+  await service.stop();
+  const queuedBeforeLoss = service.runTask(lostCheckpointTask.id);
+  assert.equal(queuedBeforeLoss.task.checkpointCount, 1);
+  assert.equal(queuedBeforeLoss.task.status, "queued");
+  fs.writeFileSync(lostCheckpointPath, "unreadable checkpoint JSON");
+  await service.start();
+  const failedAfterLoss = await waitForTask(service, lostCheckpointTask.id, 3);
+  assert.equal(failedAfterLoss.status, "failed");
+  assert.match(failedAfterLoss.error, /章节链接选择器没有解析出任何章节/);
+  assert.match(failedAfterLoss.logTail, /断点记录无法读取/);
+  assert.equal(failedAfterLoss.checkpointCount, 0, "a failed load must retire queued checkpoint information");
+  assert.equal(failedAfterLoss.checkpointUpdatedAt, "");
+  assert.equal(failedAfterLoss.progressCurrent, 0);
+  assert.equal(failedAfterLoss.progressTotal, 0);
+
+  resumeCatalogUnavailable = false;
+  blockResumeChapterTwo = false;
+  const freshRetry = service.runTask(lostCheckpointTask.id);
+  assert.equal(freshRetry.resumed, false);
+  const recovered = await waitForTask(service, lostCheckpointTask.id, 4);
+  assert.equal(recovered.status, "succeeded", recovered.error || recovered.message);
+  assert.equal(recovered.checkpointCount, 2);
+  assert.equal(novelStore.bookDetail(recovered.bookId).chapters.length, 2);
 
   const aliceswTask = service.createTask({
     name: "爱丽丝正文容器回归",

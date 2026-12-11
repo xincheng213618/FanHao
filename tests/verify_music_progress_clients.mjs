@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
-import { createMusicProgressSession, createMusicPlayedReport, musicProgressBody } from "../public/modules/music/progress-session.js";
+import { createMusicProgressSession, createMusicPlayedReport, createMusicResumePositions as createWebMusicResumePositions, musicProgressBody } from "../public/modules/music/progress-session.js";
 import { createMusicApi } from "../public/modules/music/api.js";
-import { captureMusicProgressOwner, sendMusicProgress } from "../android-client/www/modules/music/progress-transport.js";
+import { captureMusicProgressOwner, createMusicResumePositions, sendMusicProgress } from "../android-client/www/modules/music/progress-transport.js";
 import { createMusicTrackPreferences } from "../android-client/www/modules/music/music-track-preferences.js";
 import { captureAccountOwner, isAccountOwnerCurrent, setAccountOwner } from "../android-client/www/js/account-owner.js";
 
@@ -25,6 +25,33 @@ test("server-issued owner is retained while local sequence continues", () => {
   assert.equal(owner.capture({ trackId: "track" }).progressSequence, 2);
   for (const clock of [undefined, NaN, -1, 1.5, "1"]) assert.equal(createMusicProgressSession("track", "", clock), null);
   assert.equal(createMusicProgressSession("track", "", 1, "invalid"), null);
+});
+
+test("Web detail reads keep the accepted position across acknowledgments and account changes", () => {
+  const positions = createWebMusicResumePositions();
+  const account = { owner: "account:fixture", revision: 1 };
+  const session = createMusicProgressSession("track", "", 1800000000000);
+  const sample = positionMs => session.capture({ trackId: "track", positionMs,
+    webAccountOwner: account.owner, webAccountRevision: account.revision });
+  const receipt = (positionMs, progressApplied = true) => ({ ok: true, progressApplied, track: { id: "track", positionMs } });
+  const initial = sample(92000);
+  positions.remember(initial);
+  const read = positions.atRead("track", account);
+  const newest = sample(0);
+  positions.remember(newest);
+  positions.confirm(initial, receipt(92000));
+  assert.equal(positions.positionFor(read, "track", account), 0, "an old acknowledgment leaves the latest sample available");
+  positions.confirm(newest, receipt(0));
+  assert.equal(positions.positionFor(read, "track", account), 0, "an already-started detail read retains the accepted sample");
+  assert.equal(positions.positionFor(positions.atRead("track", account), "track", account), null, "a later read can trust the refreshed server");
+  assert.equal(positions.positionFor(read, "track", { ...account, revision: 2 }), null);
+  assert.equal(positions.positionFor(read, "different-track", account), null);
+
+  const superseded = sample(42000);
+  positions.remember(superseded);
+  const stale = positions.atRead("track", account);
+  positions.confirm(superseded, receipt(12000, false));
+  assert.equal(positions.positionFor(stale, "track", account), null, "an ignored write cannot replace newer server progress");
 });
 
 test("payload keeps played receipt separate and omits local account metadata", () => {
@@ -116,10 +143,11 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
   const base = "http://scope-a.invalid:19101";
   const deps = { claims, reads, saved, playedRecords, leave, audioAttempts, loaded, retired, fades, events, media,
     createMusicProgressSession, createMusicPlayedReport, captureMusicProgressOwner, captureAccountOwner, isAccountOwnerCurrent, CLOCK, ID, modern, playId, base,
+    resumePositions: platform === "Web" ? createWebMusicResumePositions() : createMusicResumePositions(),
     createTrackPreferences: () => createMusicTrackPreferences({ send: () => assert.fail("progress fixture must not send preference writes") }) };
   const common = `
     const {claims,reads,saved,playedRecords,leave,audioAttempts,loaded,retired,fades,events,media,
-      createMusicProgressSession,createMusicPlayedReport,captureMusicProgressOwner,captureAccountOwner,isAccountOwnerCurrent,CLOCK,ID,modern,playId,base}=deps;
+      createMusicProgressSession,createMusicPlayedReport,captureMusicProgressOwner,captureAccountOwner,isAccountOwnerCurrent,resumePositions,CLOCK,ID,modern,playId,base}=deps;
     const state={music:{current:{id:"A",durationMs:200000,streamUrl:"/A"},playReportedTrackId:""},
       current:{id:"A",durationMs:200000,streamUrl:"/A"},playReportedTrackId:"",
       queue:[{id:"A",streamUrl:"/A"},{id:"B",streamUrl:"/B"}],gapless:true,
@@ -151,12 +179,15 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
   const androidNames = ["transitionPreloadEnabled", "scheduleGaplessPreload", "nextQueueCandidate",
     "createAudioPlayback", "currentAudioPlayback", "attachedAudioPlayback", "seekCurrentAudio",
     "tryPromoteGaplessPreload", "hydratePromotedTrack", "reportPlayedOnce", "saveProgressSoon", "saveProgress",
-    "currentProgressRecord", "cancelProgressClock", "refreshProgressClock", "seekToLyric",
+    "currentProgressRecord", "cancelProgressClock", "refreshProgressClock", "seekToLyric", "setLyricFollowPaused",
     "installMediaSessionHandlers", "setMediaAction", "seekRelative", "installLifecycle"];
   const androidSetup = `
     const trackPreferences=deps.createTrackPreferences();
-    // No fullscreen or search surface is mounted in this progress fixture.
+    // The progress fixture does not mount playlist, fullscreen or search UI.
+    const playlistReceipts={cancel(){}};
+    const refreshPlaylistReceiptUi=()=>{};
     let miniFullscreenSession=null,pendingSearchFocus=null;
+    const mountedFullPlayer=null;
     const window={addEventListener(name,callback){events[name]=callback;}};
     const navigator={mediaSession:{setActionHandler(name,callback){media[name]=callback;}}};
     const els={viewContent:{querySelector(){return null;}}};

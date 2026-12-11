@@ -31,7 +31,7 @@ import {
 } from "./import-item-mapper.js";
 import { boundedRelatedEngagementCandidates, createShortVideoListPageQueries, indexedRelatedCandidates } from "./list-page-queries.js";
 import { shortVideoLibraryInsights } from "./library-insights.js";
-import { createShortVideoNavigationQueries } from "./navigation-queries.js";
+import { createShortVideoNavigationQueries, SHORT_VIDEO_NAVIGATION_CURSOR_COLUMNS } from "./navigation-queries.js";
 import {
   createShortVideoPublicVideoMapper,
   shortVideoMediaUrl,
@@ -157,6 +157,7 @@ const {
   authorDeletedVideoTotal,
   authorVideoCount,
   decodeShortVideoListCursor,
+  fastDeletedAuthorVideoPage,
   fastFilteredVideoPage,
   fastFtsPublishedRows,
   fastHistoryVideoPage,
@@ -230,6 +231,14 @@ export function createShortVideoStore(options = {}) {
   });
   const collections = createShortVideoCollectionsRepository({
     database: databaseOrOpen,
+    readCreationDatabase(work) {
+      if (db) return work(db);
+      if (!fs.existsSync(dbPath)) return work(null);
+      // Receipt lookup can be the first request after restarting with an older catalog.
+      const reader = new DatabaseSync(dbPath, { readOnly: true });
+      try { return work(reader); }
+      finally { reader.close(); }
+    },
     publicVideo,
     resolveVideo: videoCatalogRowByAnyId,
     runBusyRetry: runSqliteBusyRetry
@@ -280,6 +289,13 @@ export function createShortVideoStore(options = {}) {
           recreateShortVideoCatalogView(opened);
         }
         if (!readOnly) opened.exec(`
+          CREATE TABLE IF NOT EXISTS short_video_collection_creation_receipts (
+            owner TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            requested_name TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+            PRIMARY KEY(owner, idempotency_key)
+          );
           CREATE INDEX IF NOT EXISTS idx_short_videos_owner_visibility
             ON short_videos(owner_user_id, visibility);
           CREATE INDEX IF NOT EXISTS idx_short_videos_author_facet
@@ -1123,6 +1139,7 @@ function summary() {
       : fastHistoryVideoPage(database, filter, sort, limit, offset)
         ?? fastShortQueryVideoPage(database, filter, sort, limit, offset)
         ?? fastFilteredVideoPage(database, filter, sort, limit, offset, sourceTotalOverride, listCursor)
+        ?? fastDeletedAuthorVideoPage(database, filter, orderBy, limit, offset)
         ?? fastPublishedVideoPage(database, filter, sort, limit, offset, sourceTotalOverride);
     if (sourceTotalKey && fastPage && sourceTotalOverride === undefined) {
       catalogCache.sourceTotals.set(sourceTotalKey, Number(fastPage.total || 0));
@@ -1906,29 +1923,35 @@ function summary() {
 
   function adjacentVideo(id, direction, urlOrOptions = {}) {
     const database = databaseOrOpen();
-    const current = videoCatalogRowByAnyId(database, id, "id, liked_at");
+    let current;
+    try {
+      current = videoCatalogRowByAnyId(database, id, SHORT_VIDEO_NAVIGATION_CURSOR_COLUMNS);
+    } catch (error) {
+      // A legacy catalog view may lack a key used by an unrelated sort.
+      if (error?.errcode !== 1 || !/^no such column: /u.test(error.message)) throw error;
+      current = videoCatalogRowByAnyId(database, id);
+    }
     if (!current) return null;
-    const fullCurrent = database.prepare("SELECT * FROM short_video_catalog WHERE id = ?").get(current.id);
     const filter = videoFilter(urlOrOptions?.searchParams || new URLSearchParams());
     const order = adjacentOrder(urlOrOptions);
     let fastRows = null;
     if (filter.source !== "recommended") {
-      fastRows = fastHistoryAdjacentRows(database, fullCurrent, direction, filter, order, 1);
+      fastRows = fastHistoryAdjacentRows(database, current, direction, filter, order, 1);
       if (fastRows == null) {
-        fastRows = fastLikedAdjacentRows(database, fullCurrent, direction, filter, order, 1);
+        fastRows = fastLikedAdjacentRows(database, current, direction, filter, order, 1);
       }
       if (fastRows == null) {
-        fastRows = fastPublishedAdjacentRows(database, fullCurrent, direction, filter, order, 1);
+        fastRows = fastPublishedAdjacentRows(database, current, direction, filter, order, 1);
       }
       if (fastRows == null) {
-        fastRows = fastMetricAdjacentRows(database, fullCurrent, direction, filter, order, 1);
+        fastRows = fastMetricAdjacentRows(database, current, direction, filter, order, 1);
       }
     }
     const adjacent = fastRows !== null
       ? fastRows[0] || null
       : filter.source === "recommended"
-        ? recommendedAdjacentRow(database, fullCurrent, direction, false, filter, order)
-        : adjacentRow(database, fullCurrent, direction, order, false, filter);
+        ? recommendedAdjacentRow(database, current, direction, false, filter, order)
+        : adjacentRow(database, current, direction, order, false, filter);
     if (!adjacent?.id) return null;
     if (fastRows !== null) return publicVideo(adjacent);
     const row = database.prepare("SELECT * FROM short_video_catalog WHERE id = ?").get(adjacent.id);
@@ -3554,6 +3577,7 @@ function summary() {
     listAuthors,
     listCollections: collections.listCollections,
     listCollectionVideos: collections.listCollectionVideos,
+    readCollectionCreationReceipt: collections.readCollectionCreationReceipt,
     likeDistribution,
     listVideos,
     localComments,

@@ -38,6 +38,7 @@ await verifyPreparedPhotoFacetCache(createTestableImageLibraryService);
 await verifyImageSortBoundaries(createTestableImageLibraryService);
 verifyImageCollationWork();
 await verifyImageSearchWork();
+await verifyPhotoPeopleSearchWork();
 await verifyYearSortWork();
 await verifyTvNormalizationWork();
 await verifyMetadataConnectionRecovery();
@@ -1001,6 +1002,59 @@ async function verifyImageSearchWork() {
   } finally {
     delete globalThis.__imageSearchEntries;
     delete globalThis.__imageSearchDate;
+  }
+}
+
+async function verifyPhotoPeopleSearchWork() {
+  const cachedSearch = `    if (searchSpec) people = people.filter(facet => {
+      const name = facet.searchName ??= compactImageSearchValue(facet.value);`;
+  const previousSearch = `    if (searchSpec) people = people.filter(({ value }) => {
+      const name = compactImageSearchValue(value);`;
+  // Fix the independent service realms so the full JSON, including its
+  // revision, can be compared byte for byte.
+  const fixture = replaceOnce(serviceSource, "const listRealm = randomUUID();", 'const listRealm = "fixture-photo-people-search";', "share one fixture list realm");
+  const measured = replaceOnce(fixture, "  function compactImageSearchValue(value) {", `  function compactImageSearchValue(value) {
+    if (String(value).startsWith("人物 Ａ-")) globalThis.__photoPeopleSearchDerivations++;`, "count name normalization, excluding query terms");
+  const load = async source => (await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)).createImageLibraryService;
+  const [currentFactory, previousFactory] = await Promise.all([
+    load(measured), load(replaceOnce(measured, cachedSearch, previousSearch, "restore per-request name normalization"))
+  ]);
+  const distinctPeople = 96;
+  let snapshot = {
+    scannedAt: "initial",
+    photoSets: index.photoSets.slice(0, distinctPeople * 3).map((item, i) => ({
+      ...item, personName: `人物 Ａ-${10 + i % distinctPeople} Fóó`
+    }))
+  };
+  const current = createService(currentFactory, () => snapshot);
+  const previous = createService(previousFactory, () => snapshot);
+  const read = (service, options) => {
+    globalThis.__photoPeopleSearchDerivations = 0;
+    const response = service.itemsPayload(request({ mode: "photo", photoView: "people", limit: "6", ...options }));
+    return { response, derivations: globalThis.__photoPeopleSearchDerivations };
+  };
+  function compare(options, expectedCurrentDerivations) {
+    const actual = read(current, options);
+    const control = read(previous, options);
+    assert.equal(JSON.stringify(actual.response), JSON.stringify(control.response), "person directory search must preserve full response bytes");
+    assert.equal(actual.derivations, expectedCurrentDerivations, "each search name is derived once for a directory snapshot");
+    assert.equal(control.derivations, options.q ? distinctPeople : 0, "the previous algorithm normalized every person on each search");
+    return actual.response;
+  }
+  try {
+    compare({}, 0);
+    const first = compare({ q: "人物 FÓÓ" }, distinctPeople);
+    assert.equal(first.total, distinctPeople);
+    compare({ q: "人物 FÓÓ", offset: "6" }, 0);
+    compare({ q: "人物Ａ-2", sort: "title", direction: "desc" }, 0);
+    assert.equal(compare({ q: "不存在" }, 0).total, 0);
+    snapshot = { ...snapshot, scannedAt: "updated", photoSets: snapshot.photoSets.map((item, i) =>
+      i % distinctPeople === 0 ? { ...item, personName: "人物 Ａ-UPDATED Fóó" } : item) };
+    const latest = compare({ q: "updated" }, distinctPeople);
+    assert.equal(latest.items[0]?.name, "人物 Ａ-UPDATED Fóó");
+    assert.notEqual(latest.listRevision, first.listRevision);
+  } finally {
+    delete globalThis.__photoPeopleSearchDerivations;
   }
 }
 

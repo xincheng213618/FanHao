@@ -11,7 +11,7 @@ const RELATED_TAG_CANDIDATE_LIMIT = 1024;
 const SHORT_QUERY_PREFIX_ROWS = 128;
 const LIKED_FEED_INDEX = "idx_short_videos_liked_sort_all";
 
-export function indexedAuthorVideoScope(authorValue) {
+export function indexedAuthorVideoScope(authorValue, { includeAllPlatforms = false } = {}) {
   const author = String(authorValue || "").trim();
   if (!author || author === "all" || author.startsWith("name:")) return null;
   return {
@@ -24,8 +24,7 @@ export function indexedAuthorVideoScope(authorValue) {
       FROM short_video_users author
       CROSS JOIN short_videos video INDEXED BY idx_short_videos_owner
         ON video.owner_user_id = author.id
-      WHERE author.platform = 'douyin'
-        AND author.sec_uid = ?
+      WHERE ${includeAllPlatforms ? "" : "author.platform = 'douyin' AND "}author.sec_uid = ?
         AND author.sec_uid <> ''
         AND COALESCE(video.author_sec_uid, '') <> ?
     )`,
@@ -667,6 +666,32 @@ export function createShortVideoListPageQueries({ listVideoColumns }) {
     };
   }
 
+  function fastDeletedAuthorVideoPage(database, filter, orderBy, limit, offset) {
+    if (filter.deleted !== "deleted") return null;
+    const authorScope = indexedAuthorVideoScope(filter.author, { includeAllPlatforms: true });
+    if (!authorScope || !hasCanonicalShortVideoCatalogViews(database)) return null;
+
+    // The catalog prefers the owner's sec_uid over the stored video's sec_uid.
+    // Keep its original filters to reject raw matches owned by another author.
+    const from = `
+      FROM (SELECT id AS candidate_id FROM author_video_ids) author_match
+      CROSS JOIN short_video_catalog ON short_video_catalog.id = author_match.candidate_id
+      WHERE ${filter.where}
+    `;
+    const args = [...authorScope.args, ...filter.args];
+    const total = Number(database.prepare(`
+      ${authorScope.queryPrefix}
+      SELECT COUNT(*) AS count ${from}
+    `).get(...args)?.count || 0);
+    const rows = database.prepare(`
+      ${authorScope.queryPrefix}
+      SELECT ${listVideoColumns} ${from}
+      ORDER BY ${orderBy}, id DESC
+      LIMIT ? OFFSET ?
+    `).all(...args, limit, offset);
+    return { total, rows };
+  }
+
   function authorDeletedVideoTotal(database, filter = {}) {
     const author = String(filter.author || "").trim();
     if (!author || author === "all") return 0;
@@ -748,6 +773,7 @@ export function createShortVideoListPageQueries({ listVideoColumns }) {
     authorDeletedVideoTotal,
     authorVideoCount,
     decodeShortVideoListCursor,
+    fastDeletedAuthorVideoPage,
     fastFilteredVideoPage,
     fastFtsPublishedRows,
     fastHistoryVideoPage,

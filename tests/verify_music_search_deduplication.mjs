@@ -7,7 +7,7 @@ import { runMusicReaderFixture } from "./verify_music_reader_requests.mjs";
 
 // The unchanged stateless function is an independent full-prefix oracle.
 // Counters only surround the actual accumulator, never the oracle itself.
-export function verifySearchDedupPure({ factory = createDuplicateTrackAccumulator, scenario = "" } = {}) {
+export function verifySearchDedupPure({ factory = createDuplicateTrackAccumulator, scenario = "", platform = "Web" } = {}) {
   let checks = 0;
   if (!scenario || scenario === "budget") {
     const raw = scaleTracks();
@@ -25,7 +25,7 @@ export function verifySearchDedupPure({ factory = createDuplicateTrackAccumulato
     } finally { counting = false; String.prototype.normalize = normalize; }
     assert(normalizations > 0 && normalizations <= raw.length * 2,
       `incremental duplicate keys must normalize only newly ingested raw tracks, saw ${normalizations} NFKC calls for ${raw.length} tracks`);
-    console.log("MUSIC_DEDUP_SCALE", JSON.stringify({ raw: raw.length, pageSize: 120, prefixes: 100, keyNormalizations: normalizations, oracle: "unchanged stateless full prefix", outputGroups: previous.length }));
+    console.log("MUSIC_DEDUP_SCALE", JSON.stringify({ platform, raw: raw.length, pageSize: 120, prefixes: 100, keyNormalizations: normalizations, oracle: "unchanged stateless full prefix", outputGroups: previous.length }));
     checks++;
   }
   if (!scenario || scenario === "edges") {
@@ -62,7 +62,7 @@ export function verifySearchDedupPure({ factory = createDuplicateTrackAccumulato
     assert.equal(snapshot.find(track => track.title === "Equal score").id, "equal-first", "equal scores must keep the earliest raw member");
     assert.deepEqual(accumulator.append(null), collapseDuplicateTracks(prefix));
     assert.deepEqual(accumulator.append([]), collapseDuplicateTracks(prefix));
-    console.log("PASS pure duplicate edge prefixes, singleton identity, poison representative and immutable snapshots"); checks++;
+    console.log(`PASS ${platform} duplicate edge prefixes, singleton identity, poison representative and immutable snapshots`); checks++;
   }
   if (!scenario || scenario === "fresh") {
     const first = factory(), firstItems = [sample("session-a", "Same session key"), sample("session-a2", "Same session key")];
@@ -70,7 +70,7 @@ export function verifySearchDedupPure({ factory = createDuplicateTrackAccumulato
     const second = factory(), secondItems = [sample("session-b", "Same session key")];
     assert.deepEqual(second.append(secondItems), collapseDuplicateTracks(secondItems), "a fresh accumulator session must contain no groups or member IDs from an earlier search");
     assert.deepEqual(first.append([]), collapseDuplicateTracks(firstItems)); assert.deepEqual(firstResult, saved);
-    console.log("PASS pure fresh search sessions stay isolated"); checks++;
+    console.log(`PASS ${platform} fresh search sessions stay isolated`); checks++;
   }
   return { checks };
 }
@@ -132,7 +132,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "", negativeOnly = process.argv.includes("--negative-only"), pureOnly = process.argv.includes("--pure-only");
   assert(!(negativeOnly && pattern) && !(pureOnly && pattern) && !(pureOnly && negativeOnly), "--case, --negative-only and --pure-only cannot be combined");
   if (!negativeOnly) {
-    if (!pattern) { assert.equal(verifySearchDedupPure().checks, 3); await verifySearchActionsScale(); }
+    if (!pattern) {
+      assert.equal(verifySearchDedupPure().checks, 3);
+      const { createDuplicateTrackAccumulator: androidAccumulator } = await import("../android-client/www/modules/music/music-state.js");
+      assert.equal(typeof androidAccumulator, "function", "Android must provide its own incremental duplicate accumulator");
+      assert.equal(verifySearchDedupPure({ factory: androidAccumulator, platform: "Android" }).checks, 3);
+      await verifySearchActionsScale();
+    }
     if (!pureOnly) { const result = await runMusicReaderFixture({ casePattern: pattern || "search append " }); if (!pattern) assert.equal(result.checks, 7); }
   }
   if (!pattern && !pureOnly) {
@@ -147,7 +153,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       sourceOverrides: { [actionPath]: source.replace(appendSearch, "false") } }),
     { name: "AssertionError", message: /a search append with the same accepted result prefix must keep its existing rows/ });
     console.log("PASS negative control detects missing search result prefix reuse");
-    const rawSync = "    if (Array.isArray(music().data?.rawTracks)) {\n      music().data.rawTracks = music().data.rawTracks.map((track) => (track?.id === updated.id ? { ...track, ...updated } : track));\n    }";
+    const rawSync = "    if (Array.isArray(music().data?.rawTracks)) {\n      music().data.rawTracks = music().data.rawTracks.map(patchTrack);\n    }";
     assert.equal(source.split(rawSync).length, 2, "raw-confirmation negative must remove one actual update block");
     await assert.rejects(() => runMusicReaderFixture({ casePattern: "search append confirmed writes", sourceOverrides: { [actionPath]: source.replace(rawSync, "") } }),
       { name: "AssertionError", message: /a confirmed search metadata write must update its matching raw member before another append/ });
@@ -157,5 +163,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "AssertionError", message: /a fresh accumulator session must contain no groups or member IDs from an earlier search/ });
     console.log("PASS negative control detects globally shared search groups");
   }
-  console.log(`Music search deduplication passed (${pattern ? "selected browser family" : pureOnly ? "4 pure/actions behavior families" : negativeOnly ? "4 independent negative controls" : "4 pure/actions + 7 browser families + 4 independent negative controls"})`);
+  console.log(`Music search deduplication passed (${pattern ? "selected browser family" : pureOnly ? "7 pure/actions behavior families" : negativeOnly ? "4 independent negative controls" : "7 pure/actions + 7 browser families + 4 independent negative controls"})`);
 }

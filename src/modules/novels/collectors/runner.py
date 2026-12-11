@@ -85,12 +85,14 @@ def execute(payload: dict[str, Any], output_dir: Path, result_path: Path) -> Non
             "mode": mode,
         },
     )
-    if context.checkpoint_count:
+    if checkpoint_path is not None:
+        saved = context.checkpoint_count
         emit(
             "checkpoint",
-            saved=context.checkpoint_count,
+            loaded=True,
+            saved=saved,
             total=0,
-            message=f"找到断点记录：已保存 {context.checkpoint_count} 章，正在继续",
+            message=f"找到断点记录：已保存 {saved} 章，正在继续" if saved else "",
         )
     book = collect(payload, context)
     chapters = list(book.get("chapters") or [])

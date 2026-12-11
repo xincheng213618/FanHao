@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FanHao · Jasna-LTX 目录同步 (加密站 v2)
 // @namespace    fanhao.ltx
-// @version      2.3.5
+// @version      2.3.7
 // @match        https://ltxlib.dpdns.org/*
 // @run-at       document-start
 // @grant        unsafeWindow
@@ -27,6 +27,8 @@
   const MAX_BYTES = 32 * 1024 * 1024;
   const PAGE_SIZE = 100;
   const MAX_PAGES = 120;
+  const CATALOG_POPUP_PROTOCOL = 2;
+  const STANDALONE_SESSION_WAIT_MS = 90_000;
   const ITEM_FIELDS = ["code", "title", "title_zh", "actors", "maker", "cover", "url", "subtitle",
     "added_at", "date", "score", "votes", "genres", "pending", "waiting", "missing"];
 
@@ -223,10 +225,11 @@
     throw new Error("官网目录超过分页上限，无法导入最近收录。");
   }
 
-  async function collect(reportProgress, cutoff) {
+  async function collect(reportProgress, cutoff, opener) {
     const state = { session: null };
-    const deadline = Date.now() + 90_000;
-    while (!state.session && Date.now() < deadline) {
+    const standaloneDeadline = Date.now() + STANDALONE_SESSION_WAIT_MS;
+    // The FanHao page closes the popup when the sync attempt expires.
+    while (!state.session && (opener ? !opener.closed : Date.now() < standaloneDeadline)) {
       try { state.session = await negotiate(); }
       catch (error) {
         log("等待官网人机验证/会话…", error.message);
@@ -355,7 +358,7 @@
     if (inUserscript && !popupMode) return;
     if (recentId !== null && (!popupMode || !Number.isSafeInteger(cutoff) || cutoff < 0)) return;
     const status = popupMode ? createPopupStatus() : null;
-    if (popupMode) opener.postMessage({ type: "fanhao:ltx:ready", id }, origin);
+    if (popupMode) opener.postMessage({ type: "fanhao:ltx:ready", id, catalogProtocol: CATALOG_POPUP_PROTOCOL }, origin);
 
     let reading = false;
     try {
@@ -369,12 +372,13 @@
           : cutoff !== null ? `FanHao 同步 · 已检查最近收录的 ${loaded.toLocaleString("zh-CN")} 部`
             : `FanHao 同步 · 已拉取 ${count} · 最近收到数据 ${updatedAt}`;
         opener.postMessage({ type: "fanhao:ltx:progress", id, loaded, total }, origin);
-      }, cutoff);
+      }, cutoff, popupMode ? opener : null);
       const json = JSON.stringify(catalog);
       if (new Blob([json]).size > MAX_BYTES) throw new Error("目录超过 32 MiB 限制。");
       if (popupMode) {
         status.textContent = `FanHao 同步 · 已回传 ${catalog.items.length.toLocaleString("zh-CN")} 部，正在导入…`;
-        opener.postMessage({ type: cutoff === null ? "fanhao:ltx:catalog" : "fanhao:ltx:recent", id, json }, origin);
+        opener.postMessage({ type: cutoff === null ? "fanhao:ltx:catalog" : "fanhao:ltx:recent", id, json,
+          catalogProtocol: CATALOG_POPUP_PROTOCOL }, origin);
         log("已回传给 FanHao，可以关闭本小窗。");
       } else {
         download(catalog);

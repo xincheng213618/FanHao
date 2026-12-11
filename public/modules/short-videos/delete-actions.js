@@ -1,41 +1,29 @@
 import { requestShortVideoDelete } from "./delete-contract.js?v=20260813-delete-recovery-01";
+import { beginShortVideoDeleteAction } from "./delete-recovery.js";
 import { shortVideoDeleteApiPath } from "./router.js?v=20260813-delete-recovery-01";
 
 export function createShortVideoDeleteActions(options = {}) {
   const { api, recovery, showToast } = options;
   const confirmDelete = options.confirmDelete || showShortVideoDeleteConfirm;
   if (typeof api !== "function" || !recovery) throw new TypeError("delete action dependencies are required");
-  let requestInFlight = false;
-  let confirmationInFlight = false;
-
-  function deleteOperationActive() {
-    return confirmationInFlight || requestInFlight || recovery.hasPending();
-  }
 
   async function runDelete(prompt, request) {
-    if (deleteOperationActive()) {
+    const release = beginShortVideoDeleteAction(recovery);
+    if (!release) {
       showToast?.("请先等待上一项删除恢复完成");
       return null;
     }
-    confirmationInFlight = true;
-    let confirmed = false;
     try {
-      confirmed = Boolean(await confirmDelete(prompt));
-    } finally {
-      confirmationInFlight = false;
-    }
-    if (!confirmed) return null;
-    if (deleteOperationActive()) {
-      showToast?.("请先等待上一项删除恢复完成");
-      return null;
-    }
-    requestInFlight = true;
-    try {
+      if (!await confirmDelete(prompt)) return null;
+      if (recovery.hasPending()) {
+        showToast?.("请先等待上一项删除恢复完成");
+        return null;
+      }
       const result = await request();
       recovery.track(result);
       return result;
     } finally {
-      requestInFlight = false;
+      release();
     }
   }
 

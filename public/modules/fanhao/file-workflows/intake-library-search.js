@@ -56,7 +56,7 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
   const pageSize = catalog ? 18 : 12;
   let classification = "", selectedWorkId = "", lastWorkId = "";
   let excludeChinese = false, excludeVr = false, onlyMarkedA = false, onlyUnreviewed = false, personId = "", currentQuery = "", feed;
-  let request, selecting = false, peopleScan;
+  let request, selecting = false, peopleScan, deferredFileListReload;
   const reviewed = catalog ? storedReviews() : new Set();
   const subtitleChanges = new Map(), subtitleReads = new Map();
   const observer = catalog && new IntersectionObserver((entries) => {
@@ -245,7 +245,14 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
     showStatus(text);
     try { return await task(signal); }
     catch (error) { if (!signal.aborted) onError(error); }
-    finally { if (request === owner) selecting = false; }
+    finally {
+      if (request === owner) {
+        selecting = false;
+        const reload = deferredFileListReload;
+        deferredFileListReload = null;
+        if (!signal.aborted) reload?.();
+      }
+    }
   }
 
   function control(label, action, detail) {
@@ -311,7 +318,13 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
     const choices = videos.map((video) => control(video.name,
       () => void run("正在加入字幕工作台…", (nextSignal) => openVideo(video, work, showWorks, nextSignal), { selection: true }), video.sourcePath));
     if (catalog) {
-      catalog.showFiles(work, choices, videos, () => openWork(work, showWorks, true));
+      catalog.showFiles(work, choices, videos, ({ isCurrent } = {}) => {
+        const reload = () => {
+          if (!isCurrent || isCurrent()) openWork(work, showWorks, true);
+        };
+        if (isCurrent && selecting) deferredFileListReload = reload;
+        else reload();
+      });
       if (videos.length) rememberWork(owner, work.id);
       showWorks(true);
       return true;

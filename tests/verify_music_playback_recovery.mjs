@@ -16,7 +16,7 @@ export async function runMusicPlaybackRecoveryFixture({ casePattern = "", source
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "Chrome or Edge required for native music recovery fixture");
   const wav = silentWav(60), faults = [], unexpected = [], requests = new Map(), failures = new Set(), heldStreams = new Map(), heldClaims = new Map();
-  const savedPositions = new Map();
+  const savedPositions = new Map(), heldDetails = new Map(), detailFailures = new Set();
   const overrides = new Map(Object.entries(sourceOverrides));
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
@@ -37,7 +37,17 @@ export async function runMusicPlaybackRecoveryFixture({ casePattern = "", source
         res.end(wav.subarray(start, end + 1)); return;
       }
       const detail = /^\/api\/music\/tracks\/([AB])$/.exec(url.pathname);
-      if (detail && req.method === "GET") { json(res, { track: { ...track(detail[1]), positionMs: savedPositions.get(detail[1]) || 0 }, lyrics: { raw: "", lines: [] }, serverClockMs: Date.now() }); return; }
+      if (detail && req.method === "GET") {
+        const id = detail[1], held = heldDetails.get(id);
+        if (held) { held.requestedResolve(); await held.promise; }
+        if (detailFailures.has(id)) { respond(res, JSON.stringify({ error: "Synthetic song detail failed" }), "application/json", 503); return; }
+        json(res, { track: { ...track(id), positionMs: savedPositions.get(id) || 0 }, lyrics: { raw: "", lines: [] }, serverClockMs: Date.now() }); return;
+      }
+      const favorite = /^\/api\/music\/tracks\/([AB])\/favorite$/.exec(url.pathname);
+      if (favorite && req.method === "POST") {
+        const body = await readBody(req);
+        json(res, { track: { ...track(favorite[1]), favorite: body.favorite } }); return;
+      }
       const progress = /^\/api\/music\/tracks\/([AB])\/(progress|progress-session|progress-clock)$/.exec(url.pathname);
       if (progress) {
         if (progress[2] === "progress-clock") assert.equal(req.method, "GET");
@@ -60,6 +70,77 @@ export async function runMusicPlaybackRecoveryFixture({ casePattern = "", source
   let checks = 0;
   const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
   try {
+    await run("failed library track selection keeps the playing queue", async () => {
+      const page = await newPage(), held = holdRequest(heldDetails, "B");
+      const libraryTrack = id => page.locator(`.music-track-table [data-music-track-id="${id}"] .music-track-title`);
+      const queue = () => page.evaluate(() => fixture.state.music.queue.map(item => item.id));
+      try {
+        await libraryTrack("A").click();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "A" && __audios[0].readyState >= 1 && !__audios[0].paused);
+        await page.locator('.music-queue-row[data-music-track-id="B"]').getByRole("button", { name: "移出队列", exact: true }).click();
+        assert.deepEqual(await queue(), ["A"]);
+        detailFailures.add("B");
+        await libraryTrack("B").click(); await held.requested;
+        const pendingQueue = await queue();
+        held.release();
+        await page.waitForFunction(() => fixture.state.music.status === "Synthetic song detail failed" && !fixture.state.music.openingTrackId);
+        assert.deepEqual(await queue(), ["A"], "a failed song selection must leave the previously playing queue intact");
+        assert.deepEqual(pendingQueue, ["A"], "pending library detail must not replace the live queue");
+        assert.equal(await page.evaluate(() => fixture.state.music.current?.id === "A" && !__audios[0].paused), true);
+        detailFailures.delete("B");
+        await libraryTrack("B").click();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "B" && __audios[0].readyState >= 1 && !__audios[0].paused);
+        assert.deepEqual(await queue(), ["A", "B"], "the selected list should become the queue when playback opens successfully");
+      } finally { held.release(); detailFailures.delete("B"); await page.close(); }
+    });
+    await run("pending library track selection preserves a newer queue edit", async () => {
+      const page = await newPage(), held = holdRequest(heldDetails, "B");
+      const libraryTrack = id => page.locator(`.music-track-table [data-music-track-id="${id}"] .music-track-title`);
+      const queue = () => page.evaluate(() => fixture.state.music.queue.map(item => item.id));
+      try {
+        await libraryTrack("A").click();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "A" && __audios[0].readyState >= 1 && !__audios[0].paused);
+        await libraryTrack("B").click(); await held.requested;
+        await page.locator('.music-queue-row[data-music-track-id="B"]').getByRole("button", { name: "上移", exact: true }).click();
+        assert.deepEqual(await queue(), ["B", "A"]);
+        held.release();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "B" && __audios[0].readyState >= 1 && !__audios[0].paused);
+        assert.deepEqual(await queue(), ["B", "A"], "the arriving detail must not undo a newer queue reordering");
+      } finally { held.release(); await page.close(); }
+    });
+    await run("pending library track selection keeps a confirmed favorite", async () => {
+      const page = await newPage(), held = holdRequest(heldDetails, "B");
+      try {
+        await page.locator('.music-track-table [data-music-track-id="A"] .music-track-title').click();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "A" && !__audios[0].paused);
+        await page.locator('.music-track-table [data-music-track-id="B"] .music-track-title').click(); await held.requested;
+        await page.locator(".music-now-panel").getByRole("button", { name: "收藏", exact: true }).click();
+        await page.waitForFunction(() => fixture.state.music.current?.favorite === true);
+        held.release();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "B" && !__audios[0].paused);
+        assert.equal(await page.evaluate(() => fixture.state.music.queue.find(item => item.id === "A")?.favorite), true,
+          "a staged queue must retain track updates confirmed before it opens");
+      } finally { held.release(); await page.close(); }
+    });
+    await run("pending library track selection survives the previous song ending", async () => {
+      const page = await newPage(), held = holdRequest(heldDetails, "B");
+      const priorReads = requests.get("/api/music/tracks/B") || 0;
+      try {
+        await page.locator('.music-track-table [data-music-track-id="A"] .music-track-title').click();
+        await page.waitForFunction(() => __audios[0].readyState >= 1 && !__audios[0].paused);
+        await page.locator('.music-queue-row[data-music-track-id="B"]').getByRole("button", { name: "移出队列", exact: true }).click();
+        await page.locator('.music-track-table [data-music-track-id="B"] .music-track-title').click(); await held.requested;
+        await page.evaluate(() => {
+          __audios[0].addEventListener("ended", () => { window.__previousSongEnded = true; }, { once: true });
+        });
+        await page.locator(".music-progress input").fill("1000");
+        await page.waitForFunction(() => window.__previousSongEnded);
+        assert.equal(await page.evaluate(() => fixture.state.music.openingTrackId), "B", "the ended event must not supersede a selected song still opening");
+        assert.equal(requests.get("/api/music/tracks/B"), priorReads + 1, "the ended event must not reread the pending song");
+        held.release();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "B" && !__audios[0].paused);
+      } finally { held.release(); await page.close(); }
+    });
     for (const paused of [false, true]) await run(`native playback volume stays consistent across views while ${paused ? "paused" : "playing"}`, async () => {
       const page = await newPage();
       try {

@@ -53,6 +53,14 @@ try {
   assert.equal(running.collection.title, "第一辑");
   assert.equal((await request(first, "start")).status, "running");
   assert.deepEqual(started, ["a", "b"], "starting twice must not dispatch another batch");
+  db.exec(`CREATE TEMP TRIGGER refuse_pause_checkpoint BEFORE INSERT ON photo_cover_warm_job
+    WHEN NEW.key = 'progress' AND json_extract(NEW.value, '$.status') = 'pausing'
+    BEGIN SELECT RAISE(ABORT, 'fixture rejected pause checkpoint'); END`);
+  await assert.rejects(request(first, "pause"), /fixture rejected pause checkpoint/);
+  assert.deepEqual(await request(first), running, "a failed pause must leave the live job running");
+  const progress = db.prepare("SELECT value FROM photo_cover_warm_job WHERE key = 'progress'").get();
+  assert.equal(JSON.parse(progress.value).status, "running");
+  db.exec("DROP TRIGGER temp.refuse_pause_checkpoint");
   const pausing = await request(first, "pause");
   assert.equal(pausing.status, "pausing");
   assert.equal(pausing.done, 0);
@@ -91,7 +99,9 @@ try {
   await verifyWarmCoverPresence();
   console.log("Photo cover warm job passed (admin access, pause, resume, checkpoint and restart)");
 } finally {
+  first.beginStop();
   firstBatch.resolve();
+  await first.stop();
   db.close();
 }
 

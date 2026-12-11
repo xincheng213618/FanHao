@@ -149,6 +149,37 @@ const defaults = count => folder("default", "默认收藏", count);
 }
 
 {
+  const origin = "http://folder-shared-work-receipt.fixture";
+  setAccountOwner(origin, "account:alpha");
+  const toggleReceipt = deferred(), moveReceipt = deferred(), moveStarted = deferred();
+  const detail = { id: "101", favorite: false, favoriteFolderId: "", favoriteFolderName: "" };
+  const card = { ...detail };
+  const unrelated = { ...detail, id: "102" };
+  const feature = createFavoriteFolderFeature({ getActiveUrl: () => origin, clearCachedJsonByPrefix: async () => {}, api: async (_base, pathname, options) => {
+    if (pathname === "/api/favorite-folders") return { folders: [defaults(1), folder("later", "稍后看")] };
+    if (options.method === "POST") return toggleReceipt.promise;
+    moveStarted.resolve();
+    return moveReceipt.promise;
+  } });
+  feature.rememberFolders([defaults(0), folder("later", "稍后看")]);
+  feature.rememberWorks([detail, card, unrelated]);
+  const first = feature.toggleFavorite(detail);
+  const second = assert.rejects(feature.moveFavorite(card, "later"), /move failed/);
+  try {
+    toggleReceipt.resolve({ favorite: true, favoriteFolder: { folderId: "default", folderName: "默认收藏" }, folders: [defaults(1), folder("later", "稍后看")] });
+    await first;
+    await moveStarted.promise;
+    assert.equal(card.favorite, true, "a queued edit from another item snapshot must see the accepted favorite status");
+    assert.equal(card.favoriteFolderId, "later");
+  } finally {
+    moveReceipt.reject(new Error("move failed"));
+    await second;
+  }
+  assert.deepEqual(card, detail, "a failed move must restore the last confirmed favorite, even through a different snapshot");
+  assert.equal(unrelated.favorite, false);
+}
+
+{
   for (const method of ["toggle", "move"]) for (const change of ["navigate", "account", "reuse"]) {
     const serverA = `http://folder-cache-${method}-${change}-a.fixture`; const serverB = `http://folder-cache-${method}-${change}-b.fixture`;
     setAccountOwner(serverA, "account:alpha"); setAccountOwner(serverB, "account:beta");
@@ -493,14 +524,17 @@ async function verifyLocalDetailActions(page) {
             activeUrl = destination;
             Object.assign(work, sentinel.work);
           }
+          const expected = action === 'local-marker' && boundary === 'current'
+            ? { ...accepted, title: 'Newer same-mount title' } : accepted;
+          if (expected !== accepted) work.title = expected.title;
           release();
           let values;
           for (let n = 0; n < 100; n++) {
             values = await Promise.all([source, destination].map(base => cache.readCachedJson(base, pathname)));
-            if (values.some(value => value?.payload?.work?.title === accepted.title)) break;
+            if (values.some(value => value?.payload?.work?.title === expected.title)) break;
             await new Promise(resolve => setTimeout(resolve, 0));
           }
-          collected.push({ action, boundary, method, work, accepted, sentinel, source: values[0]?.payload,
+          collected.push({ action, boundary, method, work, expected, sentinel, source: values[0]?.payload,
             destination: values[1]?.payload, messages, refreshed });
           row.remove();
         }
@@ -512,7 +546,7 @@ async function verifyLocalDetailActions(page) {
     const label = `${result.action} after ${result.boundary}`;
     assert.equal(result.method, "POST", label);
     assert.deepEqual(result.destination, result.sentinel, `${label}: must not overwrite the other server's same-ID cache`);
-    assert.deepEqual(result.source?.work, result.accepted, `${label}: accepted result stays in the original server cache`);
+    assert.deepEqual(result.source?.work, result.expected, `${label}: the receipt stays on its server and preserves newer mounted metadata`);
     assert.equal(result.messages.length, Number(result.boundary === "current"), `${label}: feedback belongs to the visible detail`);
     assert.deepEqual(result.refreshed, result.boundary === "current" && result.action.endsWith("/delete") ? ["shared"] : [], label);
     if (result.boundary === "server") assert.deepEqual(result.work, result.sentinel.work, `${label}: must not replace a reused work object`);

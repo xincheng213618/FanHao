@@ -15,7 +15,7 @@ function lookupLines(input) {
   return lines;
 }
 
-function parseLookupCode(value) {
+export function parseLookupCode(value) {
   const text = String(value || "").normalize("NFKC");
   // The general filename parser treats leading digits as site noise. Keep
   // joined numeric series prefixes such as 300MIUM distinct in exact lookup.

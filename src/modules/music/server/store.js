@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { MUSIC_LANGUAGES, buildArtistLanguageConsensus, musicLanguageForArtist, musicLanguageFromPath, normalizeMusicLanguage } from "./language.js";
 import { buildMusicIdentityKnowledge, isUnknownMusicArtist, resolveMusicTrackIdentity } from "./identity.js";
 
-import { DEFAULT_LIMIT, MAX_LIMIT, MAX_PAGE_LIMIT } from "./constants.js";
+import { DEFAULT_LIMIT, MAX_LIMIT, MAX_PAGE_LIMIT, MUSIC_FACET_CACHE } from "./constants.js";
 import { SMART_MIXES, findSmartMix, isMetadataOnlySmartMix, smartMixCondition, smartMixRequiresState } from "./smart-mix.js";
 import {
   canUseShortVocabularyCount,
@@ -22,7 +22,7 @@ import {
   phoneticEntityCondition,
   searchRankSql
 } from "./search.js";
-import { createM3uTrackMatcher, formatM3uPlaylist, parseM3u, playlistTrackIdsFromInput, readM3uInput, safePlaylistFileName } from "./m3u.js";
+import { createM3uTrackMatcher, describeM3uInput, formatM3uPlaylist, parseM3u, playlistTrackIdsFromInput, readM3uInput, safePlaylistFileName } from "./m3u.js";
 import { adjacentTracks, lyricsForTrack, publicAlbum, publicArtist, publicPlaylist, publicReportArtist, publicSmartPlaylist, publicTrack, trackRow } from "./serializers.js";
 import { ARTIST_FACET_COLUMNS, prepareArtistFacet, ALBUM_FACET_COLUMNS, prepareAlbumFacet, readTitleOnlyAlbumSuggestions, readUpdatedAlbumPage, albumFacet, artistFacet, cachedMusicFacet, genreFacet, languageFacet, smartMixCount, smartMixListCounts } from "./facets.js";
 import { catalogFilter } from "./query.js";
@@ -39,6 +39,17 @@ import { sparseMusicReportRankings } from "./report-rankings.js";
 
 const artistNameCollator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
 const ARTIST_BROWSER_COLUMNS = "id,name,language,album_count,track_count,duration_ms,size_bytes";
+const MAX_CATALOGUE_COUNT_FILTERS = 32;
+const MAX_CATALOGUE_COUNT_KEY_LENGTH = 4096;
+const PLAYLIST_CREATION_KEY = /^[a-zA-Z0-9_-]{1,80}$/u;
+
+function playlistCreationOwner(accountId) {
+  return accountId ? `account:${accountId}` : "guest";
+}
+
+function validatePlaylistCreationKey(key) {
+  if (typeof key !== "string" || !PLAYLIST_CREATION_KEY.test(key)) throw httpError(400, "歌单创建请求标识无效");
+}
 
 function prepareArtistBrowserRows(database, conditions, query) {
   const where = conditions.join(" AND ");
@@ -221,8 +232,11 @@ export function createMusicStore(options = {}) {
   let schemaReady = false;
   let summaryCache = null;
   let summaryCachedAt = 0;
-  let activeTrackCount = null;
+  let catalogueTrackCounts = null;
   let trackCountStampStatement = null;
+  let dataVersionStatement = null;
+  let scanPublicationStatement = null;
+  let scanPublication = null;
   const coverFileTasks = new Map();
 
   function database() {
@@ -247,14 +261,78 @@ export function createMusicStore(options = {}) {
 
   function invalidate() {
     if (!db) return;
+    clearCatalogueReadCaches(db);
     try {
       db.close();
     } catch {}
     db = null;
+    trackCountStampStatement = null;
+    dataVersionStatement = null;
+    scanPublicationStatement = null;
+    scanPublication = null;
+  }
+
+  function clearCatalogueReadCaches(database) {
+    MUSIC_FACET_CACHE.delete(database);
     summaryCache = null;
     summaryCachedAt = 0;
-    activeTrackCount = null;
-    trackCountStampStatement = null;
+    catalogueTrackCounts = null;
+  }
+
+  function catalogueDatabase() {
+    const database = dbOrOpen();
+    if (!database.isTransaction) refreshCatalogueReadCaches(database);
+    return database;
+  }
+
+  function readScanPublication(database) {
+    scanPublicationStatement ||= database.prepare(`
+      SELECT (SELECT value FROM main.music_meta WHERE key = 'scan_publication') AS revision,
+             (SELECT value FROM main.music_meta WHERE key = 'scanned_at') AS scanned_at
+    `);
+    const { revision, scanned_at: scannedAt } = scanPublicationStatement.get();
+    return { revision, scannedAt };
+  }
+
+  function refreshCatalogueReadCaches(database) {
+    // An independent scanner can publish to the same file. Other SQLite
+    // commits still use the existing summary and facet cache lifetimes.
+    try {
+      dataVersionStatement ||= database.prepare("PRAGMA main.data_version");
+      const version = dataVersionStatement.get().data_version;
+      if (scanPublication?.version !== version) {
+        const { revision, scannedAt } = readScanPublication(database);
+        if (!scanPublication || scanPublication.revision !== revision || scanPublication.scannedAt !== scannedAt) {
+          clearCatalogueReadCaches(database);
+        }
+        scanPublication = { version, revision, scannedAt };
+      }
+      return scanPublication;
+    } catch (error) {
+      if (!isMusicDatabaseBusyError(error)) throw error;
+      return null;
+    }
+  }
+
+  function pageCatalogueRevision(database, ownsSnapshot) {
+    // data_version pins the same main WAL snapshot as subsequent page reads.
+    // Callers' transactions may roll back and cannot publish cached state.
+    const publication = (ownsSnapshot ? refreshCatalogueReadCaches(database) : null) || readScanPublication(database);
+    return JSON.stringify([publication.revision ?? "", publication.scannedAt ?? ""]);
+  }
+
+  function readCataloguePage(read, urlOrOptions) {
+    const database = dbOrOpen();
+    const ownsSnapshot = !database.isTransaction;
+    if (ownsSnapshot) database.exec("SAVEPOINT music_catalogue_page");
+    let page, catalogueRevision;
+    try {
+      catalogueRevision = pageCatalogueRevision(database, ownsSnapshot);
+      page = read(database, urlOrOptions, ownsSnapshot);
+    } finally {
+      if (ownsSnapshot) database.exec("RELEASE music_catalogue_page");
+    }
+    return { ...page, catalogueRevision, languages: languageFacet(database), summary: readSummary(database) };
   }
 
   function mutate(operation, invalidatesSummary = true) {
@@ -267,8 +345,11 @@ export function createMusicStore(options = {}) {
   }
 
   function summary() {
+    return readSummary(catalogueDatabase());
+  }
+
+  function readSummary(database) {
     if (summaryCache && Date.now() - summaryCachedAt < 5000) return summaryCache;
-    const database = dbOrOpen();
     const totals =
       database
         .prepare(
@@ -355,9 +436,9 @@ export function createMusicStore(options = {}) {
   }
 
   function facets() {
-    const database = dbOrOpen();
+    const database = catalogueDatabase();
     return {
-      summary: summary(),
+      summary: readSummary(database),
       artists: artistFacet(database),
       albums: albumFacet(database),
       genres: genreFacet(database),
@@ -366,8 +447,8 @@ export function createMusicStore(options = {}) {
   }
 
   function report() {
-    const database = dbOrOpen();
-    const overview = summary();
+    const database = catalogueDatabase();
+    const overview = readSummary(database);
     const favorites = Number(
       database
         .prepare(
@@ -589,13 +670,16 @@ export function createMusicStore(options = {}) {
   }
 
   function listArtists(urlOrOptions = {}) {
+    return readCataloguePage(readArtistPage, urlOrOptions);
+  }
+
+  function readArtistPage(database, urlOrOptions, ownsSnapshot) {
     const params = urlOrOptions?.searchParams || new URLSearchParams();
     const query = String(params.get("q") || params.get("search") || "").trim();
     const language = normalizeMusicLanguage(params.get("language") || params.get("lang"));
     const sort = String(params.get("sort") || "count").trim().toLowerCase() === "name" ? "name" : "count";
     const limit = clampInt(params.get("limit"), 80, 1, MAX_PAGE_LIMIT);
     const offset = clampInt(params.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
-    const database = dbOrOpen();
     const conditions = ["track_count > 0"];
     const args = [];
     const searchMode = musicSearchIndexKind(query);
@@ -651,7 +735,7 @@ export function createMusicStore(options = {}) {
           .map(row => ({ row, key: artistNameForSort(row.name) }))
           .sort((left, right) => artistNameCollator.compare(left.key, right.key))
           .map(entry => entry.row);
-      const sortedRows = query
+      const sortedRows = query || !ownsSnapshot
         ? buildSortedRows()
         : cachedMusicFacet(database, JSON.stringify(["artist-browser", language, effectiveLetter, "name"]), buildSortedRows);
       total = sortedRows.length;
@@ -680,13 +764,15 @@ export function createMusicStore(options = {}) {
       letter,
       sort,
       searchMode,
-      correctedQuery,
-      languages: languageFacet(database),
-      summary: summary()
+      correctedQuery
     };
   }
 
   function listAlbums(urlOrOptions = {}) {
+    return readCataloguePage(readAlbumPage, urlOrOptions);
+  }
+
+  function readAlbumPage(database, urlOrOptions, ownsSnapshot) {
     const params = urlOrOptions?.searchParams || new URLSearchParams();
     const filter = catalogFilter(params);
     const letter = String(params.get("letter") || "").trim();
@@ -709,7 +795,6 @@ export function createMusicStore(options = {}) {
       tracks: "al.track_count DESC, al.title COLLATE NOCASE ASC",
       updated: "al.updated_at DESC, al.title COLLATE NOCASE ASC"
     }[sort] || "al.updated_at DESC, al.title COLLATE NOCASE ASC";
-    const database = dbOrOpen();
     // Search can match the artist name, language belongs to the artist, and
     // the 待 letter checks its name. Other album count filters only use al.
     const countArtistJoin = filter.q || filter.language || letter === "待"
@@ -732,7 +817,7 @@ export function createMusicStore(options = {}) {
     const searchPage = filter.q ? readAlbumSearchPage(database, countSql, pageSql, albumArgs, limit, offset) : null;
     const total = searchPage?.total ?? Number(database.prepare(countSql).get(...albumArgs)?.count || 0);
     const rankedPage = !where && sort === "updated" && total >= 4096
-      ? readUpdatedAlbumPage(database, pageSql, order, limit, offset) : null;
+      ? readUpdatedAlbumPage(database, pageSql, order, limit, offset, ownsSnapshot) : null;
     const rows = searchPage?.rows ?? rankedPage ?? prepareAlbumFacet(database, pageSql).all(...albumArgs, limit, offset);
     const matchQuery = filter.searchTerm || filter.q;
     const matchContext = matchQuery && rows.length ? createMusicSearchMatchContext(matchQuery) : null;
@@ -748,9 +833,7 @@ export function createMusicStore(options = {}) {
       language: filter.language,
       letter,
       sort,
-      searchMode: filter.searchKind,
-      languages: languageFacet(database),
-      summary: summary()
+      searchMode: filter.searchKind
     };
   }
 
@@ -765,6 +848,7 @@ export function createMusicStore(options = {}) {
     // lifetimes; a writer cannot make an already-empty page become nonempty.
     database.exec("SAVEPOINT music_track_page");
     try {
+      const catalogueRevision = pageCatalogueRevision(database, reusableCount);
       const resolvedSearch = resolveTrackSearch(database, params, catalogFilter(params), reusableCount);
       const filter = resolvedSearch.filter;
       const smartMix = findSmartMix(filter.smartId);
@@ -818,6 +902,7 @@ export function createMusicStore(options = {}) {
         limit,
         offset,
         hasMore: offset + rows.length < Number(total || 0),
+        catalogueRevision,
         query: filter.q,
         artistId: filter.artistId,
         albumId: filter.albumId,
@@ -833,7 +918,7 @@ export function createMusicStore(options = {}) {
         smartPlaylist: smartMix ? publicSmartPlaylist(smartMix, total) : null,
         sort,
         relevance: Boolean(rank.sql),
-        summary: summary(),
+        summary: readSummary(database),
         languages: languageFacet(database),
         artists: artistFacet(database, filter.language, filter.artistId),
         albums: albumFacet(database, filter.artistId, filter.genre, filter.language, filter.albumId),
@@ -871,8 +956,8 @@ export function createMusicStore(options = {}) {
 
   function resolveTrackSearch(database, params, initialFilter, reusableCount) {
     let filter = initialFilter;
-    let total = reusableCount && filter.trackWhere === "t.status = 'ok'" && !filter.searchKind && !filter.needsState
-      ? activeTrackTotal(database, filter)
+    let total = reusableCount && !filter.q && !filter.needsState && !filter.smartId
+      ? catalogueTrackTotal(database, filter)
       : trackFilterTotal(database, filter);
     let correctedQuery = "";
     if (filter.q && total === 0 && filter.searchKind !== "phonetic") {
@@ -898,7 +983,9 @@ export function createMusicStore(options = {}) {
     return { filter, total, correctedQuery };
   }
 
-  function activeTrackTotal(database, filter) {
+  function catalogueTrackTotal(database, filter) {
+    const key = JSON.stringify([filter.trackWhere, filter.trackArgs]);
+    if (key.length > MAX_CATALOGUE_COUNT_KEY_LENGTH) return trackFilterTotal(database, filter);
     let stamp;
     try {
       // This read starts the page's WAL snapshot. Include local changes and
@@ -912,18 +999,25 @@ export function createMusicStore(options = {}) {
           WHERE type = 'table' AND name = 'music_tracks' COLLATE NOCASE AND substr(sql, 1, 13) = 'CREATE TABLE '
         ) AND NOT EXISTS (
           SELECT 1 FROM temp.sqlite_schema WHERE name = 'music_tracks' COLLATE NOCASE
-        )
+        ) AND (? = 0 OR NOT EXISTS (
+          SELECT 1 FROM pragma_function_list WHERE name IN ('coalesce', 'lower') AND builtin = 0
+        ))
       `);
-      stamp = trackCountStampStatement.get();
+      stamp = trackCountStampStatement.get(filter.quality || filter.lyrics ? 1 : 0);
     } catch {
       trackCountStampStatement = null;
     }
-    if (stamp && activeTrackCount?.data_version === stamp.data_version
-      && activeTrackCount.local_changes === stamp.local_changes && activeTrackCount.schema_version === stamp.schema_version) {
-      return activeTrackCount.total;
+    if (!stamp) return trackFilterTotal(database, filter);
+    if (catalogueTrackCounts?.data_version !== stamp.data_version
+      || catalogueTrackCounts.local_changes !== stamp.local_changes || catalogueTrackCounts.schema_version !== stamp.schema_version) {
+      catalogueTrackCounts = { ...stamp, counts: new Map() };
     }
+    const counts = catalogueTrackCounts.counts;
+    const cached = counts.get(key);
+    if (cached !== undefined) return cached;
     const total = trackFilterTotal(database, filter);
-    activeTrackCount = stamp ? { ...stamp, total } : null;
+    if (counts.size >= MAX_CATALOGUE_COUNT_FILTERS) counts.delete(counts.keys().next().value);
+    counts.set(key, total);
     return total;
   }
 
@@ -1062,13 +1156,13 @@ export function createMusicStore(options = {}) {
   function listHistory(urlOrOptions = {}) {
     const params = urlOrOptions?.searchParams || new URLSearchParams();
     const limit = clampInt(params.get("limit"), 100, 1, MAX_LIMIT);
-    const database = dbOrOpen();
+    const database = catalogueDatabase();
     const rows = readMusicHistoryRows(database, limit);
     return {
       tracks: rows.map(publicTrack),
       total: rows.length,
       limit,
-      summary: summary(),
+      summary: readSummary(database),
       artists: artistFacet(database),
       albums: albumFacet(database),
       genres: genreFacet(database)
@@ -1109,14 +1203,14 @@ export function createMusicStore(options = {}) {
   }
 
   function listSmartPlaylists() {
-    const database = dbOrOpen();
+    const database = catalogueDatabase();
     const counts = smartMixListCounts(database);
     const smartPlaylists = SMART_MIXES.map((mix) => publicSmartPlaylist(mix,
       counts.has(mix.id) ? counts.get(mix.id) : smartMixCount(database, mix)));
     return {
       smartPlaylists,
       total: smartPlaylists.length,
-      summary: summary()
+      summary: readSummary(database)
     };
   }
 
@@ -1126,7 +1220,7 @@ export function createMusicStore(options = {}) {
     const params = urlOrOptions?.searchParams || new URLSearchParams();
     const limit = clampInt(params.get("limit"), mix.limit || DEFAULT_LIMIT, 1, MAX_LIMIT);
     const offset = clampInt(params.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
-    const database = dbOrOpen();
+    const database = catalogueDatabase();
     if (!mix.uniqueStateOrder || database.isTransaction) return readSmartPlaylistDetail(database, mix, limit, offset);
     database.exec("SAVEPOINT music_smart_playlist_page");
     try {
@@ -1175,7 +1269,7 @@ export function createMusicStore(options = {}) {
       limit,
       offset,
       hasMore: offset + rows.length < Number(total || 0),
-      summary: summary(),
+      summary: readSummary(database),
       artists: artistFacet(database),
       albums: albumFacet(database),
       genres: genreFacet(database)
@@ -1199,18 +1293,32 @@ export function createMusicStore(options = {}) {
     `);
   }
 
-  function createPlaylist(input = {}) {
+  function createPlaylist(input = {}, { accountId } = {}) {
     const name = String(typeof input === "string" ? input : input.name || "").trim().slice(0, 80);
     if (!name) throw httpError(400, "歌单名称不能为空");
+    const description = String(input.description || "").trim().slice(0, 300);
     const trackIds = playlistTrackIdsFromInput(input);
-    const now = new Date().toISOString();
-    const id = hashText(`playlist:${now}:${name}:${crypto.randomBytes(8).toString("hex")}`).slice(0, 20);
+    const key = input.idempotencyKey;
+    if (key !== undefined) validatePlaylistCreationKey(key);
+    const owner = playlistCreationOwner(accountId);
+    const requestHash = key ? crypto.createHash("sha256").update(JSON.stringify([name, description, trackIds])).digest("hex") : "";
     return mutate((database) => {
+      if (key) {
+        const receipt = database.prepare("SELECT request_hash, playlist_id FROM music_playlist_creation_receipts WHERE owner = ? AND idempotency_key = ?").get(owner, key);
+        if (receipt) {
+          if (receipt.request_hash !== requestHash) throw httpError(409, "歌单创建请求已用于其他内容");
+          const playlist = playlistDetail(receipt.playlist_id);
+          if (!playlist) throw httpError(409, "此请求创建的歌单已删除，请重新创建");
+          return playlist;
+        }
+      }
+      const now = new Date().toISOString();
+      const id = hashText(`playlist:${now}:${name}:${crypto.randomBytes(8).toString("hex")}`).slice(0, 20);
       const insertPlaylist = database.prepare("INSERT INTO music_playlists (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)");
       const insertItem = database.prepare("INSERT OR IGNORE INTO music_playlist_items (playlist_id, track_id, sort_order, added_at) VALUES (?, ?, ?, ?)");
       const findTrack = database.prepare("SELECT id FROM music_tracks WHERE id = ? AND status = 'ok'");
       let addedTracks = 0;
-      insertPlaylist.run(id, name, String(input.description || "").trim().slice(0, 300), now, now);
+      insertPlaylist.run(id, name, description, now, now);
       for (const trackId of trackIds) {
         const track = findTrack.get(trackId);
         if (!track?.id) continue;
@@ -1218,8 +1326,45 @@ export function createMusicStore(options = {}) {
         insertItem.run(id, track.id, addedTracks, now);
       }
       if (trackIds.length && !addedTracks) throw httpError(400, "没有可加入歌单的歌曲");
+      if (key) {
+        database.prepare("INSERT INTO music_playlist_creation_receipts (owner, idempotency_key, request_hash, playlist_id) VALUES (?, ?, ?, ?)").run(owner, key, requestHash, id);
+      }
       return playlistDetail(id);
     });
+  }
+
+  function playlistCreationReceipt(key, { accountId } = {}) {
+    validatePlaylistCreationKey(key);
+    const current = db;
+    if (!current && !fs.existsSync(dbPath)) throw httpError(404, "暂未找到歌单创建回执");
+    // A receipt can be the first request after restart, including for a legacy database.
+    const reader = current || new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      if (!current && !reader.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'music_playlist_creation_receipts'").get()) {
+        throw httpError(404, "暂未找到歌单创建回执");
+      }
+      const row = reader.prepare(`
+        SELECT p.*, r.*, (
+          SELECT COUNT(*) FROM music_playlist_items AS i
+          JOIN music_tracks AS t ON t.id = i.track_id AND t.status = 'ok'
+          WHERE i.playlist_id = p.id
+        ) AS track_count
+        FROM music_playlist_creation_receipts AS r
+        LEFT JOIN music_playlists AS p ON p.id = r.playlist_id
+        WHERE r.owner = ? AND r.idempotency_key = ?
+      `).get(playlistCreationOwner(accountId), key);
+      if (!row) throw httpError(404, "暂未找到歌单创建回执");
+      if (!row.id) throw httpError(410, "此请求创建的歌单已删除，请重新创建");
+      const result = { playlist: publicPlaylist(row) };
+      // Older keyed-creation tables lack this column. The row still supports a cold read.
+      if (row.import_summary_json) {
+        const { matched, missing, total } = JSON.parse(row.import_summary_json);
+        result.importSummary = { matched, missing, total };
+      }
+      return result;
+    } finally {
+      if (!current) reader.close();
+    }
   }
 
   function updatePlaylist(playlistId, input = {}) {
@@ -1237,15 +1382,53 @@ export function createMusicStore(options = {}) {
     return updated || null;
   }
 
-  function importM3uPlaylist(input = {}) {
-    const source = readM3uInput(input);
-    const parsed = parseM3u(source.content);
-    if (!parsed.entries.length) throw httpError(400, "M3U 文件里没有可导入的歌曲路径");
+  function replayM3uImport(database, { owner, key, requestHash, source }) {
+    const receipt = database.prepare(`
+      SELECT request_hash, playlist_id, import_summary_json
+      FROM music_playlist_creation_receipts WHERE owner = ? AND idempotency_key = ?
+    `).get(owner, key);
+    if (!receipt) return null;
+    if (receipt.request_hash !== requestHash) throw httpError(409, "歌单创建请求已用于其他内容");
+    const detail = playlistDetail(receipt.playlist_id);
+    if (!detail) throw httpError(409, "此请求创建的歌单已删除，请重新创建");
+    return { ...detail, importSummary: { source, ...JSON.parse(receipt.import_summary_json) } };
+  }
+
+  function importM3uPlaylist(input = {}, { accountId } = {}) {
+    const key = input.idempotencyKey;
+    if (key !== undefined) validatePlaylistCreationKey(key);
+    const requestedName = String(input.name || "").trim().slice(0, 80);
+    const description = String(input.description || "M3U 导入").trim().slice(0, 300);
+    let intent;
+    if (key) {
+      const source = describeM3uInput(input);
+      // Fingerprint the submitted source so replay does not reopen a moved or edited file.
+      const requestHash = `m3u:${crypto.createHash("sha256").update(JSON.stringify([
+        source.source, source.content ?? null, requestedName, description
+      ])).digest("hex")}`;
+      intent = { owner: playlistCreationOwner(accountId), key, requestHash, source: source.source };
+      const replay = replayM3uImport(dbOrOpen(), intent);
+      if (replay) return replay;
+    }
+    let source, parsed;
+    try {
+      source = readM3uInput(input);
+      parsed = parseM3u(source.content);
+      if (!parsed.entries.length) throw httpError(400, "M3U 文件里没有可导入的歌曲路径");
+    } catch (error) {
+      // The file can disappear just after another writer commits the same import.
+      const replay = intent && replayM3uImport(dbOrOpen(), intent);
+      if (replay) return replay;
+      throw error;
+    }
     const now = new Date().toISOString();
-    const requestedName = String(input.name || "").trim();
     const name = (requestedName || parsed.name || source.name || "导入歌单").slice(0, 80);
     const id = hashText(`playlist:${now}:${name}:${crypto.randomBytes(8).toString("hex")}`).slice(0, 20);
-    const importResult = mutate((database) => {
+    return mutate((database) => {
+      if (intent) {
+        const replay = replayM3uImport(database, intent);
+        if (replay) return replay;
+      }
       const matcher = createM3uTrackMatcher(database, parsed.entries, source.baseDir);
       const matched = [];
       const missing = [];
@@ -1262,25 +1445,26 @@ export function createMusicStore(options = {}) {
       if (!matched.length) throw httpError(400, "没有匹配到音乐库里的歌曲");
       const insertPlaylist = database.prepare("INSERT INTO music_playlists (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)");
       const insertItem = database.prepare("INSERT OR IGNORE INTO music_playlist_items (playlist_id, track_id, sort_order, added_at) VALUES (?, ?, ?, ?)");
-      insertPlaylist.run(id, name, String(input.description || "M3U 导入").trim().slice(0, 300), now, now);
+      insertPlaylist.run(id, name, description, now, now);
       matched.forEach((trackId, index) => insertItem.run(id, trackId, index + 1, now));
-      return { detail: playlistDetail(id), matched, missing };
-    });
-
-    return {
-      ...importResult.detail,
-      importSummary: {
-        source: source.source,
-        matched: importResult.matched.length,
-        missing: importResult.missing.length,
+      const summary = {
+        matched: matched.length,
+        missing: missing.length,
         total: parsed.entries.length,
-        missingEntries: importResult.missing.slice(0, 20)
+        missingEntries: missing.slice(0, 20)
+      };
+      if (intent) {
+        database.prepare(`
+          INSERT INTO music_playlist_creation_receipts (owner, idempotency_key, request_hash, playlist_id, import_summary_json)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(intent.owner, intent.key, intent.requestHash, id, JSON.stringify(summary));
       }
-    };
+      return { ...playlistDetail(id), importSummary: { source: source.source, ...summary } };
+    });
   }
 
   function playlistDetail(playlistId) {
-    const database = dbOrOpen();
+    const database = catalogueDatabase();
     const row = database.prepare("SELECT * FROM music_playlists WHERE id = ?").get(playlistId);
     if (!row) return null;
     const tracks = prepareTrackList(database,
@@ -1304,7 +1488,7 @@ export function createMusicStore(options = {}) {
       playlist: publicPlaylist({ ...row, track_count: tracks.length }),
       tracks,
       total: tracks.length,
-      summary: summary(),
+      summary: readSummary(database),
       artists: artistFacet(database),
       albums: albumFacet(database),
       genres: genreFacet(database)
@@ -1555,6 +1739,7 @@ export function createMusicStore(options = {}) {
     listSmartPlaylists,
     listTracks,
     importM3uPlaylist,
+    playlistCreationReceipt,
     playlistDetail,
     playlistM3u,
     progressClock,

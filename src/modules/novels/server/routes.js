@@ -62,7 +62,8 @@ export async function routeNovelApi(req, res, url, deps) {
   if (adapterMatch && req.method === "DELETE") {
     if (!requireLocalAdmin(req, res)) return true;
     try {
-      const data = await collectionService.deleteAdapter(decodeURIComponent(adapterMatch[1]));
+      const expectedUpdatedAt = url.searchParams.get("expectedUpdatedAt") ?? undefined;
+      const data = await collectionService.deleteAdapter(decodeURIComponent(adapterMatch[1]), { expectedUpdatedAt });
       if (!data) {
         notFound(res);
         return true;
@@ -88,9 +89,23 @@ export async function routeNovelApi(req, res, url, deps) {
     if (!requireLocalAdmin(req, res)) return true;
     try {
       const body = await readJsonBody(req);
-      sendJson(res, 201, await collectionService.createTask(body || {}));
+      sendJson(res, 201, await collectionService.createTask(body || {}, { accountId: req.authenticatedUser?.id }));
     } catch (error) {
       sendJson(res, error.statusCode || 500, writeErrorPayload(error, "采集任务创建失败"));
+    }
+    return true;
+  }
+
+  const creationReceiptMatch = /^\/api\/novels\/collection\/creation-receipts\/([^/]+)$/.exec(url.pathname);
+  if (creationReceiptMatch && req.method === "GET") {
+    if (!requireLocalAdmin(req, res)) return true;
+    res.setHeader?.("Cache-Control", "no-store");
+    try {
+      const result = await collectionService.taskCreationReceipt(creationReceiptMatch[1], { accountId: req.authenticatedUser?.id });
+      if (result) sendJson(res, 200, result);
+      else sendJson(res, 404, { error: "暂未找到采集任务创建回执" });
+    } catch (error) {
+      sendJson(res, error.statusCode || 500, { error: error.statusCode ? error.message : "采集任务回执读取失败" });
     }
     return true;
   }
@@ -100,9 +115,10 @@ export async function routeNovelApi(req, res, url, deps) {
     if (!requireLocalAdmin(req, res)) return true;
     try {
       const taskId = decodeURIComponent(taskActionMatch[1]);
+      const expectedRunId = url.searchParams.get("expectedRunId") ?? undefined;
       const data = taskActionMatch[2] === "cancel"
-        ? await collectionService.cancelTask(taskId)
-        : await collectionService.runTask(taskId);
+        ? await collectionService.cancelTask(taskId, expectedRunId)
+        : await collectionService.runTask(taskId, expectedRunId);
       sendJson(res, 200, data);
     } catch (error) {
       sendJson(res, error.statusCode || 500, writeErrorPayload(error, "采集任务操作失败"));
@@ -128,7 +144,8 @@ export async function routeNovelApi(req, res, url, deps) {
   if (taskMatch && req.method === "DELETE") {
     if (!requireLocalAdmin(req, res)) return true;
     try {
-      const data = await collectionService.deleteTask(decodeURIComponent(taskMatch[1]));
+      const expectedRunId = url.searchParams.get("expectedRunId") ?? undefined;
+      const data = await collectionService.deleteTask(decodeURIComponent(taskMatch[1]), expectedRunId);
       if (!data) {
         notFound(res);
         return true;
@@ -205,7 +222,11 @@ export async function routeNovelApi(req, res, url, deps) {
     if (req.aborted || res.destroyed) abort();
     try {
       const body = await readJsonBody(req, novelUploadMaxBodyBytes);
-      const data = await reimportService.reimport(decodeURIComponent(reimportMatch[1]), body || {}, { signal: controller.signal });
+      const data = await reimportService.reimport(decodeURIComponent(reimportMatch[1]), body || {}, {
+        signal: controller.signal,
+        sourceRealm: url.searchParams.get("sourceRealm") ?? undefined,
+        catalogRevision: url.searchParams.get("catalogRevision") ?? undefined
+      });
       if (!data) {
         notFound(res);
         return true;
@@ -360,7 +381,8 @@ export async function routeNovelApi(req, res, url, deps) {
     if (!requireLocalAdmin(req, res)) return true;
     try {
       const body = await readJsonBody(req);
-      const book = await novelStore.updateBookMetadata(decodeURIComponent(bookMatch[1]), body || {});
+      const sourceRealm = url.searchParams.get("sourceRealm") ?? undefined;
+      const book = await novelStore.updateBookMetadata(decodeURIComponent(bookMatch[1]), body || {}, { sourceRealm });
       if (!book) {
         notFound(res);
         return true;
@@ -392,9 +414,13 @@ export async function routeNovelApi(req, res, url, deps) {
 }
 
 function writeErrorPayload(error, fallback) {
+  const code = [
+    "NOVEL_PROGRESS_SESSION_EXPIRED", "NOVEL_PROGRESS_BUSY", "NOVEL_REIMPORT_BOOK_CHANGED",
+    "NOVEL_BOOK_REALM_CHANGED", "NOVEL_COLLECTION_ADAPTER_CHANGED", "NOVEL_COLLECTION_RUN_CHANGED"
+  ].includes(error.code) ? error.code : null;
   return {
     error: error.message || fallback,
-    ...(error.code === "NOVEL_PROGRESS_SESSION_EXPIRED" || error.code === "NOVEL_PROGRESS_BUSY" ? { code: error.code } : {}),
+    ...(code ? { code } : {}),
     ...(error.outcome === "unknown" ? { outcome: "unknown", operationId: error.operationId } : {})
   };
 }

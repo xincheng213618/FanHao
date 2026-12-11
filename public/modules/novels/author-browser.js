@@ -4,7 +4,7 @@ export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose
   let dialog = null, controller = null, lifetime = null, requestId = 0;
   let applied = null, failed = null, busy = false, composing = false;
   let retryButton = null, intentRevision = 0, focusOwner = null;
-  let opener, scroll, overflow, input, sort, results, status, previous, next;
+  let opener, scroll, overflow, input, sort, results, feedback, status, previous, next;
   const current = () => Boolean(dialog?.isConnected && dialog.open && isCurrent());
   const close = () => {
     if (!dialog) return;
@@ -25,10 +25,15 @@ export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose
     const focused = focusOwner, intent = intentRevision;
     controller?.abort(); controller = new AbortController();
     busy = true; failed = null;
+    results.setAttribute("aria-busy", "true");
     status.textContent = "正在读取作者…";
     previous.setAttribute("aria-disabled", "true"); next.setAttribute("aria-disabled", "true");
+    if (applied && (spec.query !== applied.query || spec.sort !== applied.sort)) {
+      applied = null;
+      results.textContent = "";
+      retryButton?.remove();
+    }
     if (retryButton?.isConnected) { retryButton.setAttribute("aria-disabled", "true"); retryButton.textContent = "正在读取…"; }
-    else results.textContent = "";
     const params = new URLSearchParams({ q: spec.query, sort: spec.sort, limit: String(NOVEL_AUTHOR_PAGE_SIZE), offset: String(spec.offset) });
     try {
       const data = await api(`/api/novels/authors?${params}`, { signal: controller.signal });
@@ -42,6 +47,7 @@ export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose
       }
       applied = { ...spec, clamped: false, offset: total ? offset : 0, history: total ? spec.history : [0], index: total ? spec.index : 0,
         nextOffset: offset + data.authors.length, hasNext: data.authors.length > 0 && offset + data.authors.length < total };
+      retryButton?.remove();
       results.textContent = "";
       status.textContent = `${spec.query ? `“${spec.query}” · ` : "全库 · "}${!total ? "没有匹配的作者" : !data.authors.length ? `此页暂无作者（共 ${total} 位），可返回上一页或重新搜索。` : `显示 ${offset + 1}–${offset + data.authors.length} / ${total} 位作者`}`;
       for (const author of data.authors) {
@@ -51,9 +57,10 @@ export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose
         const name = document.createElement("strong"), count = document.createElement("span");
         name.textContent = author.name; count.textContent = `${Number(author.bookCount || 0).toLocaleString()} 本 · ${Number(author.chapterCount || 0).toLocaleString()} 章`;
         button.append(name, count);
-        button.addEventListener("click", () => { if (!button.isConnected || !current() || busy) return; close(); selectAuthor(author.name); });
+        button.addEventListener("click", () => { if (!button.isConnected || !current()) return; close(); selectAuthor(author.name); });
         row.append(button); results.append(row);
       }
+      results.scrollTop = 0;
     } catch (error) {
       if (!current() || id !== requestId) return;
       failed = spec;
@@ -63,12 +70,13 @@ export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose
         retryButton.addEventListener("click", () => { if (retryButton.isConnected && current() && !busy && failed) void load(failed); });
       }
       retryButton.textContent = "重试作者列表"; retryButton.removeAttribute("aria-disabled");
-      if (!retryButton.isConnected) { const row = document.createElement("li"); row.append(retryButton); results.append(row); }
+      if (!retryButton.isConnected) feedback.append(retryButton);
     } finally {
       if (current() && id === requestId) {
         busy = false;
-        previous.disabled = Boolean(failed) || !applied || applied.index === 0;
-        next.disabled = Boolean(failed) || !applied?.hasNext;
+        results.removeAttribute("aria-busy");
+        previous.disabled = !applied || applied.index === 0;
+        next.disabled = !applied?.hasNext;
         previous.setAttribute("aria-disabled", String(previous.disabled)); next.setAttribute("aria-disabled", String(next.disabled));
         if (intent === intentRevision && [previous, next, retryButton].includes(focused) && document.activeElement === document.body && document.hasFocus()) {
           status.tabIndex = -1; status.focus({ preventScroll: true });
@@ -99,14 +107,16 @@ export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose
       const searchFirstPage = () => { if (current() && !composing) void load({ query: input.value.trim(), sort: sort.value, offset: 0, history: [0], index: 0 }); };
       form.addEventListener("submit", event => { event.preventDefault(); searchFirstPage(); }); sort.addEventListener("change", searchFirstPage);
       form.append(input, search, sort);
+      feedback = document.createElement("div");
       status = document.createElement("p"); status.className = "novel-author-status"; status.setAttribute("role", "status");
+      feedback.append(status);
       results = document.createElement("ul"); results.className = "novel-author-results";
       const pager = document.createElement("nav"); pager.setAttribute("aria-label", "作者分页");
       previous = document.createElement("button"); previous.type = "button"; previous.textContent = "上一页"; previous.setAttribute("aria-label", "上一页作者");
       next = document.createElement("button"); next.type = "button"; next.textContent = "下一页"; next.setAttribute("aria-label", "下一页作者");
       previous.addEventListener("click", () => { if (current() && !busy && applied?.index > 0) void load({ ...applied, offset: applied.history[applied.index - 1], index: applied.index - 1 }); });
       next.addEventListener("click", () => { if (current() && !busy && applied?.hasNext) { const history = [...applied.history.slice(0, applied.index + 1), applied.nextOffset]; void load({ ...applied, offset: applied.nextOffset, history, index: history.length - 1 }); } });
-      pager.append(previous, next); dialog.append(head, form, status, results, pager); document.body.append(dialog);
+      pager.append(previous, next); dialog.append(head, form, feedback, results, pager); document.body.append(dialog);
       dialog.addEventListener("cancel", event => { if (composing) event.preventDefault(); });
       dialog.addEventListener("close", close, { signal: lifetime.signal }); window.addEventListener("pagehide", close, { once: true, signal: lifetime.signal });
       document.body.style.overflow = "hidden"; dialog.showModal(); input.focus(); searchFirstPage();

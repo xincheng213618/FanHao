@@ -23,20 +23,17 @@ export async function routeWorksMedia(req, res, url, deps) {
 
   const actorAvatarMatch = /^\/media\/actor\/([^/]+)\/avatar$/.exec(url.pathname);
   if (actorAvatarMatch && req.method === "GET") {
-    await mediaResponseService.serveActorAvatar(res, decodeURIComponent(actorAvatarMatch[1]), { version: url.searchParams.get("v") || "" });
-    return true;
+    return serveCatalogImage(req, res, url, actorAvatarMatch[1], mediaResponseService.serveActorAvatar);
   }
 
   const workCoverMatch = /^\/media\/work\/([^/]+)\/cover$/.exec(url.pathname);
   if (workCoverMatch && req.method === "GET") {
-    await mediaResponseService.serveWorkCover(res, decodeURIComponent(workCoverMatch[1]), { version: url.searchParams.get("v") || "" });
-    return true;
+    return serveCatalogImage(req, res, url, workCoverMatch[1], mediaResponseService.serveWorkCover);
   }
 
   const coreImageMatch = /^\/media\/core-image\/([^/]+)$/.exec(url.pathname);
   if (coreImageMatch && req.method === "GET") {
-    await mediaResponseService.serveCoreImage(res, decodeURIComponent(coreImageMatch[1]), { version: url.searchParams.get("v") || "" });
-    return true;
+    return serveCatalogImage(req, res, url, coreImageMatch[1], mediaResponseService.serveCoreImage);
   }
 
   const imageMatch = /^\/media\/image\/([^/]+)$/.exec(url.pathname);
@@ -79,4 +76,17 @@ export async function routeWorksMedia(req, res, url, deps) {
   }
 
   return false;
+}
+
+async function serveCatalogImage(req, res, url, encodedId, serve) {
+  try {
+    await serve(res, decodeURIComponent(encodedId), { version: url.searchParams.get("v") || "" });
+  } catch (error) {
+    if (error?.code !== "MEDIA_IMAGE_STOPPED") throw error;
+    if (!req.aborted && !res.destroyed && !res.writableEnded) {
+      res.writeHead(503, { "Cache-Control": "no-store", "Content-Length": 0 });
+      res.end();
+    }
+  }
+  return true;
 }

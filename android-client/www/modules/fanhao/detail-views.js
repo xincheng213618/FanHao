@@ -1,18 +1,18 @@
-import { createAndroidVideoSection } from "../../js/android-player.js?v=assets-c4f42b9a8348";
-import { cacheAgeText } from "../../js/cache.js?v=assets-c4f42b9a8348";
+import { createAndroidVideoSection } from "../../js/android-player.js?v=assets-c54e60da5230";
+import { cacheAgeText } from "../../js/cache.js?v=assets-c54e60da5230";
 import { createDetailSectionTitle } from "../../js/detail-ui.js";
 import { extractWorkCode, formatBytes, formatNumber } from "../../js/format.js";
 import { createInfoPreviewSection } from "../../js/info-preview.js";
-import { absoluteUrl, createFallbackCover, imageUrlForWork, loadPreviewImage, portraitUrlForPerson } from "../../js/image.js?v=assets-c4f42b9a8348";
-import { getWorkSource } from "../../js/work-source.js?v=assets-c4f42b9a8348";
-import { personDetailPath } from "./features/people/detail-request.js?v=assets-c4f42b9a8348";
-import { createPersonDetailHero } from "./features/people/detail-hero.js?v=assets-c4f42b9a8348";
-import { createPersonDetailWorkToolbar } from "./features/people/detail-work-toolbar.js?v=assets-c4f42b9a8348";
-import { mergePersonIdentity } from "./features/people/person-portrait.js?v=assets-c4f42b9a8348";
-import { createWorkActions } from "./features/works/actions.js?v=assets-c4f42b9a8348";
-import { createWorkDetailToolbar } from "./features/works/detail-toolbar.js?v=assets-c4f42b9a8348";
-import { createAndroidWorkMoveController } from "./features/works/work-move.js?v=assets-c4f42b9a8348";
-import { createWorkPreviewMedia } from "./features/works/preview-media.js?v=assets-c4f42b9a8348";
+import { absoluteUrl, createFallbackCover, imageUrlForWork, loadPreviewImage, portraitUrlForPerson } from "../../js/image.js?v=assets-c54e60da5230";
+import { getWorkSource } from "../../js/work-source.js?v=assets-c54e60da5230";
+import { personDetailPath } from "./features/people/detail-request.js?v=assets-c54e60da5230";
+import { createPersonDetailHero } from "./features/people/detail-hero.js?v=assets-c54e60da5230";
+import { createPersonDetailWorkToolbar } from "./features/people/detail-work-toolbar.js?v=assets-c54e60da5230";
+import { mergePersonIdentity } from "./features/people/person-portrait.js?v=assets-c54e60da5230";
+import { createWorkActions } from "./features/works/actions.js?v=assets-c54e60da5230";
+import { createWorkDetailToolbar } from "./features/works/detail-toolbar.js?v=assets-c54e60da5230";
+import { createAndroidWorkMoveController } from "./features/works/work-move.js?v=assets-c54e60da5230";
+import { createWorkPreviewMedia } from "./features/works/preview-media.js?v=assets-c54e60da5230";
 
 const PLAY_OPEN_COOLDOWN_MS = 1400;
 const MAX_WORK_ACTOR_CARDS = 10;
@@ -56,6 +56,7 @@ export function createDetailViews(context) {
     favoriteFolders,
     formatNumber,
     getActiveUrl,
+    invalidateWorkDetail: (baseUrl, workId) => pageDataService.invalidate(baseUrl, workDetailDataService.path(workId), { exact: true }),
     onUserStateChange,
     renderMessage,
     renderWorkDetail: () => renderCurrentView(),
@@ -262,14 +263,18 @@ export function createDetailViews(context) {
       void workMove.attach(work, { isActive });
     };
     try {
-      const result = await workDetailDataService.load(workId, {
+      const loadOptions = {
         signal: isActive.signal,
         isActive,
         onCached(data, cacheEntry) {
           renderedCache = true;
           renderWorkData(data, cacheEntry);
         }
-      });
+      };
+      let result = await workDetailDataService.load(workId, loadOptions);
+      // A marker receipt can retire a read from before a directory rename.
+      // If this mount has no cache to keep visible, read the current detail.
+      if (!result && !renderedCache && isActive()) result = await workDetailDataService.load(workId, loadOptions);
       if (!result || !isActive()) return;
       if (result.unchanged) {
         applyWorkHeader(result.data);

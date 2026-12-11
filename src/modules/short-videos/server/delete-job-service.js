@@ -2197,9 +2197,8 @@ export function createShortVideoDeleteJobService({
       assertCurrent();
       ensureSchema(db);
       const selected = jobId ? readJob(db, jobId) : null;
-      if (jobId && !selected) {
-        throw statusError("短视频删除作业不存在", 404, "SHORT_VIDEO_DELETE_JOB_NOT_FOUND");
-      }
+      // Terminal operation receipts can outlive their recoverable job rows.
+      if (jobId && !selected) return status(db, { jobId });
       const rows = jobId
         ? [selected]
         : db.prepare(`

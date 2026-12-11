@@ -15,7 +15,8 @@ import { routeLibraryReadApi } from "../src/modules/fanhao/server/library/routes
 // attached cover database. No service, worker, media or filesystem fixture.
 assert.ok(process.argv.slice(2).every(value => value === "--legacy-poison"));
 const source = fs.readFileSync(new URL("../src/modules/fanhao/server/people/actor-movie-service.js", import.meta.url), "utf8");
-let previousSource = source;
+const libraryPathsUrl = new URL("../src/modules/fanhao/server/library/library-paths.js", import.meta.url);
+let previousSource = source.replace('"../library/library-paths.js"', JSON.stringify(libraryPathsUrl.href));
 for (const [current, previous] of [
   ["return { rows: actorMovieCache?.rows || rowsByPersonMap, cacheable: false };",
     "if (actorMovieCache?.rows) return { rows: actorMovieCache.rows, cacheable: true };"],
@@ -27,8 +28,7 @@ for (const [current, previous] of [
   assert.equal(previousSource.split(current).length, 2, "one restoration site for the former cache write");
   previousSource = previousSource.replace(current, previous);
 }
-const previousFactory = new Function(previousSource.replace("export function createActorMovieService", "function createActorMovieService")
-  + "\nreturn createActorMovieService;")();
+const { createActorMovieService: previousFactory } = await import(`data:text/javascript,${encodeURIComponent(previousSource)}`);
 const factory = process.argv.includes("--legacy-poison") ? previousFactory : createActorMovieService;
 const owners = new WeakMap(), databases = [], warnings = [];
 const prepare = DatabaseSync.prototype.prepare, warn = console.warn;
@@ -228,7 +228,7 @@ function seed(count = 3, local = false) {
     CREATE TABLE person_external_refs(id INTEGER PRIMARY KEY,person_id INTEGER,provider TEXT,external_key TEXT,url TEXT);
     CREATE TABLE person_aliases(person_id INTEGER,alias TEXT);
     CREATE TABLE work_external_refs(id INTEGER PRIMARY KEY,work_id INTEGER,provider TEXT,url TEXT);
-    CREATE TABLE local_works(work_id INTEGER);
+    CREATE TABLE local_works(work_id INTEGER, local_path TEXT);
     CREATE TABLE fanhao_images.images(id INTEGER PRIMARY KEY,owner_type TEXT,owner_id INTEGER,kind TEXT,remote_url TEXT,local_path TEXT,source TEXT,updated_at TEXT,image_blob BLOB,sort_order INTEGER,mime TEXT,legacy_key TEXT);
     INSERT INTO people(id,name) VALUES(1,'Person 1'),(2,'Person 2');
     INSERT INTO person_external_refs VALUES(1,1,'javdb-actor','fixture-actor','https://fixture.invalid/actor');`);
@@ -242,7 +242,7 @@ function seed(count = 3, local = false) {
     ref.run(id, id, `https://fixture.invalid/work/${id}`);
     cover.run(id, id, `https://fixture.invalid/cover/${id}`, id % 2 ? new Uint8Array([1]) : null);
   }
-  if (local && count) db.exec("INSERT INTO local_works VALUES(1)");
+  if (local && count) db.exec("INSERT INTO local_works VALUES(1, 'fixture/ABC-001')");
   return db;
 }
 function fixture(create, { count = 3, local = false, members = null, readCodeKey = key } = {}) {
@@ -319,7 +319,10 @@ function verifyEmptyAndOwnership() {
   one.service.missingSearchWorks(); two.state.db.exec("UPDATE works SET title='Owner two' WHERE id=1");
   assert.equal(two.service.missingSearchWorks()[0].title, "Owner two");
   assert.equal(one.service.missingSearchWorks()[0].title, "Actor title 1", "distinct owners never share cached rows");
-  one.state.db.exec("INSERT INTO local_works VALUES(1)"); one.service.invalidateSearch();
+  one.state.db.exec("INSERT INTO local_works VALUES(1, 'https://example.invalid/v/metadata')");
+  assert(one.service.missingWorksResultForPerson(one.library.people[0]).works.some((work) => work.infoSummary.code === "ABC-001"),
+    "a legacy web URL does not make an actor filmography entry local");
+  one.state.db.exec("INSERT INTO local_works VALUES(1, 'fixture/ABC-001')"); one.service.invalidateSearch();
   assert.equal(one.service.missingSearchWorks().length, 2); assert.equal(one.state.counts.rows, 1);
   one.state.db.exec("UPDATE works SET title='After invalidate' WHERE id=2"); one.service.invalidate();
   assert.equal(one.service.missingSearchWorks()[0].title, "After invalidate");

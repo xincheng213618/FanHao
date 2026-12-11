@@ -6,7 +6,7 @@
     <title>FanHao 播放</title>
     <link rel="stylesheet" href="/css/foundation.css?v=20260717-player-startup-01" />
     <link rel="stylesheet" href="/vendor/plyr/plyr.css" />
-    <link rel="modulepreload" href="/js/player-page.js?v=20261120-file-resume-01" />
+    <link rel="modulepreload" href="/js/player-page.js?v=20261202-startup-resume-01" />
     <style>
       html.app-module-loading body {
         visibility: hidden;
@@ -444,6 +444,18 @@
         color: rgba(238, 247, 242, 0.72);
         font-weight: 800;
       }
+      .player-notice-content {
+        display: grid;
+        justify-items: center;
+        gap: 12px;
+        padding: 16px;
+        text-align: center;
+      }
+      .player-notice-retry {
+        min-height: 44px;
+        padding: 0 16px;
+      }
+      .player-notice-retry[aria-disabled="true"] { opacity: 0.65; cursor: wait; }
       .player-side {
         position: absolute;
         inset: auto 12px 82px auto;
@@ -915,7 +927,12 @@
               </button>
             </div>
           </div>
-          <div class="player-notice" id="playerNotice">正在读取作品</div>
+          <div class="player-notice" id="playerNotice">
+            <div class="player-notice-content">
+              <span id="playerNoticeMessage" role="status">正在读取作品</span>
+              <button class="text-button player-notice-retry" id="playerRetrySource" type="button" hidden>重试读取</button>
+            </div>
+          </div>
           <video id="playerVideo" playsinline preload="metadata" autoplay hidden></video>
           <button class="player-stream-start" id="playerStreamStart" type="button" aria-label="开始播放" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10-6.5z"></path></svg>
@@ -1061,7 +1078,7 @@
     <script src="/vendor/plyr/plyr.min.js"></script>
     <script type="module">
       try {
-        await import("/js/player-page.js?v=20261120-file-resume-01");
+        await import("/js/player-page.js?v=20261202-startup-resume-01");
       } finally {
         document.documentElement.classList.remove("app-module-loading");
       }

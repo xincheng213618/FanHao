@@ -75,6 +75,47 @@ export async function runWebSettingsFixture({ casePattern = "", sourceOverride =
       } finally { await page.close(); }
     });
 
+    await run("settings drafts IME candidate keys never save a section", async () => {
+      const { page, runtime } = await open();
+      try {
+        const general = form(page, "alpha", "general"), name = field(general, "name");
+        const writes = () => runtime.calls.filter(call => call.method === "PATCH");
+        await name.focus();
+        await name.evaluate(input => {
+          input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+          input.value = "zhongwen";
+          input.form.requestSubmit();
+        });
+        await frames(page);
+        assert.equal(writes().length, 0, "IME candidate confirmation must never submit an unfinished settings draft");
+        assert.equal(await name.inputValue(), "zhongwen");
+
+        const nativeCandidateKeys = await name.evaluate(input => {
+          input.value = "已选中文";
+          input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+          return [{ isComposing: true }, { keyCode: 229 }].map(flags => {
+            const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...flags });
+            input.dispatchEvent(event);
+            input.form.requestSubmit();
+            input.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+            return !event.defaultPrevented;
+          });
+        });
+        await frames(page);
+        assert.deepEqual(nativeCandidateKeys, [true, true], "native IME confirmation must remain available");
+        assert.equal(writes().length, 0, "trailing IME candidate keys must never submit settings after compositionend");
+        assert.equal(runtime.modules[0].values.name, "alpha saved");
+
+        await name.press("Enter"); await saved(page, 1);
+        assert.equal(writes().length, 1);
+        assert.equal(writes()[0].body.values.name, "已选中文");
+        await name.fill("按钮保存");
+        await general.getByRole("button", { name: "Save general", exact: true }).click(); await saved(page, 2);
+        assert.equal(writes().length, 2);
+        assert.equal(writes()[1].body.values.name, "按钮保存");
+      } finally { await page.close(); }
+    });
+
     await run("settings drafts late save yields to newer edits composition and selection", async () => {
       const { page, runtime } = await open();
       const pending = hold(runtime, "PATCH", "/api/admin/settings/alpha");
@@ -391,7 +432,9 @@ async function runNegativeControls() {
     { name: "newer native selection ownership", marker: "const selectedLater = submitted && document.activeElement === control && selection && submitted.selection\n            && (selection.start !== submitted.selection.start || selection.end !== submitted.selection.end || selection.direction !== submitted.selection.direction);", replacement: "const selectedLater = false;",
       pattern: "late save preserves a newer native keyboard selection", failure: /a settings acknowledgement must preserve a later native keyboard selection and its raw text without an input event/ },
     { name: "catalog post-request edit revision", marker: "const editedAfterRead = observed && (observed.revision !== binding.revision || (document.activeElement === control && selection && observed.selection\n            && (selection.start !== observed.selection.start || selection.end !== observed.selection.end || selection.direction !== observed.selection.direction)));", replacement: "const editedAfterRead = false;",
-      pattern: "newer reads win", failure: /a pending catalog must preserve a new edit reverted to its old baseline/ }
+      pattern: "newer reads win", failure: /a pending catalog must preserve a new edit reverted to its old baseline/ },
+    { name: "settings IME submit guard", marker: "if (form.contains(activeControl) && (activeField?.composing || activeField?.candidateSubmit)) return;", replacement: "",
+      pattern: "IME candidate keys", failure: /IME candidate confirmation must never submit an unfinished settings draft/ }
   ]) {
     const normalized = source.replaceAll("\r\n", "\n");
     assert.equal(normalized.split(control.marker).length, 2, `negative control source marker must be unique: ${control.name}`);
@@ -408,9 +451,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   assert(!(negativeOnly && (pattern || sourceFile)), "--negative-only cannot be combined with --case or --source-file");
   const current = negativeOnly ? null : await runWebSettingsFixture({ casePattern: pattern, sourceOverride: sourceFile ? fs.readFileSync(sourceFile, "utf8") : null });
   if (!pattern && !sourceFile) {
-    if (!negativeOnly) assert.equal(current.checks, 11, "the default settings browser entry must exercise all current scenarios");
+    if (!negativeOnly) assert.equal(current.checks, 12, "the default settings browser entry must exercise all current scenarios");
     const negatives = await runNegativeControls();
-    assert.equal(negatives, 6, "the settings browser entry must retain its behavior negative controls");
+    assert.equal(negatives, 7, "the settings browser entry must retain its behavior negative controls");
     console.log(`Web settings drafts complete (${current?.checks || 0} actual-controller Chromium scenarios + ${negatives} behavior negative controls; synthetic API and composition only)`);
   }
 }

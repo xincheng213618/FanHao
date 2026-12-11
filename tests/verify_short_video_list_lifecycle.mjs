@@ -18,7 +18,7 @@ function take(name) {
 }
 const names = ["shortVideoNavigationScope", "shortVideoFeedParams", "shortVideoListScope", "needsAuthorFirstPageRetry", "invalidateShortVideoListWork",
   "captureShortVideoListOwner", "ownsShortVideoListOwner", "shortVideoListHasViewer", "staleShortVideoListResult", "handleShortVideoListFailure",
-  "cancelShortVideoListRead", "readShortVideoList", "loadVideos", "startSearchUsers", "cancelSearchUsers", "publishSearchUsers", "openVideo", "refreshShortVideoHome", "renderView", "applyRouteState", "openRouteTarget"];
+  "cancelShortVideoListRead", "readShortVideoList", "loadVideos", "loadAuthorProfile", "startSearchUsers", "cancelSearchUsers", "publishSearchUsers", "openVideo", "hasCurrentShortVideoHome", "refreshShortVideoHome", "renderView", "applyRouteState", "openRouteTarget"];
 const implementation = names.map(take).join("\n");
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const settle = async () => { for (let turn = 0; turn < 30; turn++) await Promise.resolve(); };
@@ -45,7 +45,7 @@ function fixture({ code = implementation, authorIndex = false, authorPage = "" }
     document: { documentElement: { dataset: {}, classList: { remove() {} } }, activeElement: null },
     window: { scrollY: 0, scrollTo() {}, history: { length: 1 }, requestAnimationFrame: callback => { frames.push(callback); return frames.length; } },
     // This VM has no mounted home DOM; the actual retention helper takes its null-view fallback.
-    shortVideoHomePresentation: null, acceptedAuthorScope: null, failedAuthorScope: null, failedVideoSearchScope: null,
+    shortVideoHomePresentation: null, shortVideoAuthorProfileRequestId: 0, acceptedAuthorScope: null, failedAuthorScope: null, failedVideoSearchScope: null,
     els: { workGrid: root }, shortVideoListRequestId: 0, shortVideoListReadController: null, searchUsersRequest: null, shortVideoOpenRequestId: 0,
     shortVideoOpeningId: "", shortVideoOpenError: "", shortVideoOpenReadController: null, shortVideoListCards: {}, initialVideoLimit: 36, appendVideoLimit: 48, AUTHOR_PAGE_SIZE: 36,
     ensureState() {}, syncAuthorCollectorRouteLifecycle() {}, cancelAuthorCollectorPolling() {}, cancelShortVideoNavigation() {},

@@ -1,4 +1,4 @@
-import { getTrackVersionInfo } from "./track-versions.js?v=assets-c4f42b9a8348";
+import { getTrackVersionInfo } from "./track-versions.js?v=assets-c54e60da5230";
 
 export const DEFAULT_MODE = "library";
 export const DEFAULT_SORT = "album";
@@ -55,37 +55,50 @@ export function emptySearchRecovery() {
 }
 
 export function collapseDuplicateTracks(tracks = []) {
+  return createDuplicateTrackAccumulator().append(tracks);
+}
+
+// Each accepted search prefix owns its group order and representative scores.
+export function createDuplicateTrackAccumulator() {
   const groups = new Map();
   const result = [];
-  for (const source of Array.isArray(tracks) ? tracks : []) {
-    if (!source?.id) continue;
-    const key = duplicateTrackKey(source);
-    const existing = groups.get(key);
-    if (!existing) {
-      const entry = { index: result.length, tracks: [source], selected: source };
-      groups.set(key, entry);
-      result.push(source);
-      continue;
+  return {
+    append(tracks = []) {
+      const changed = new Set();
+      for (const source of Array.isArray(tracks) ? tracks : []) {
+        if (!source?.id) continue;
+        const key = duplicateTrackKey(source);
+        const group = groups.get(key);
+        if (!group) {
+          groups.set(key, {
+            index: result.length, selected: source, selectedScore: null,
+            ids: [source.id], favorite: Boolean(source.favorite),
+            rating: Number(source.rating || 0), playCount: Number(source.playCount || 0)
+          });
+          result.push(source);
+          continue;
+        }
+        group.selectedScore ??= duplicateTrackScore(group.selected);
+        const score = duplicateTrackScore(source);
+        if (score > group.selectedScore) {
+          group.selected = source;
+          group.selectedScore = score;
+        }
+        group.ids.push(source.id);
+        group.favorite ||= Boolean(source.favorite);
+        group.rating = Math.max(group.rating, Number(source.rating || 0));
+        group.playCount = Math.max(group.playCount, Number(source.playCount || 0));
+        changed.add(group);
+      }
+      for (const group of changed) {
+        result[group.index] = {
+          ...group.selected, duplicateCount: group.ids.length, duplicateIds: [...group.ids],
+          favorite: group.favorite, rating: group.rating, playCount: group.playCount
+        };
+      }
+      return result.slice();
     }
-    existing.tracks.push(source);
-    if (duplicateTrackScore(source) > duplicateTrackScore(existing.selected)) {
-      existing.selected = source;
-      result[existing.index] = source;
-    }
-  }
-  for (const group of groups.values()) {
-    if (group.tracks.length < 2) continue;
-    const selected = result[group.index];
-    result[group.index] = {
-      ...selected,
-      duplicateCount: group.tracks.length,
-      duplicateIds: group.tracks.map((track) => track.id),
-      favorite: group.tracks.some((track) => Boolean(track.favorite)),
-      rating: Math.max(...group.tracks.map((track) => Number(track.rating || 0))),
-      playCount: Math.max(...group.tracks.map((track) => Number(track.playCount || 0)))
-    };
-  }
-  return result;
+  };
 }
 
 export function duplicateTrackKey(track = {}) {
@@ -144,15 +157,27 @@ export function shuffleTrackQueue(tracks = [], random = Math.random) {
 }
 
 export function bestAudioQualityTrack(tracks = [], fallback = null) {
+  let bestRank = null;
   return (Array.isArray(tracks) ? tracks : []).reduce((best, track) => {
-    if (!best) return track;
-    return compareAudioQuality(track, best) > 0 ? track : best;
+    if (!best) {
+      bestRank = null;
+      return track;
+    }
+    const rank = audioQualityRank(track);
+    bestRank ??= audioQualityRank(best);
+    if (compareAudioQualityRanks(rank, bestRank) > 0) {
+      bestRank = rank;
+      return track;
+    }
+    return best;
   }, null) || fallback;
 }
 
 export function compareAudioQuality(left = {}, right = {}) {
-  const leftRank = audioQualityRank(left);
-  const rightRank = audioQualityRank(right);
+  return compareAudioQualityRanks(audioQualityRank(left), audioQualityRank(right));
+}
+
+function compareAudioQualityRanks(leftRank, rightRank) {
   for (let index = 0; index < leftRank.length; index += 1) {
     if (leftRank[index] !== rightRank[index]) return leftRank[index] - rightRank[index];
   }

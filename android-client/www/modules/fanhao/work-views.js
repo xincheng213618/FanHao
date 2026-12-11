@@ -1,23 +1,23 @@
-import { fetchJson } from "../../js/api.js?v=assets-c4f42b9a8348";
+import { fetchJson } from "../../js/api.js?v=assets-c54e60da5230";
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c4f42b9a8348";
-import { cacheAgeText, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c4f42b9a8348";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-c54e60da5230";
+import { cacheAgeText, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-c54e60da5230";
 import { formatNumber } from "../../js/format.js";
-import { createWorkListState } from "../../js/work-filtering.js?v=assets-c4f42b9a8348";
-import { createWorkCards } from "./features/works/cards.js?v=assets-c4f42b9a8348";
-import { workCollectionPath } from "./features/works/collection-request.js?v=assets-c4f42b9a8348";
-import { createFavoriteWorkViews } from "./features/works/favorite-page.js?v=assets-c4f42b9a8348";
-import { workDataSignature } from "./features/works/work-data-signature.js?v=assets-c4f42b9a8348";
-import { createRankingViews } from "./features/rankings/ranking-views.js?v=assets-c4f42b9a8348";
-import { createWorkPageDataService } from "./features/works/page-data-service.js?v=assets-c4f42b9a8348";
-import { createWorkSearchDataService } from "./features/works/search-data-service.js?v=assets-c4f42b9a8348";
-import { createWorkDetailDataService } from "./features/works/detail-data-service.js?v=assets-c4f42b9a8348";
-import { createProgressiveWorkListRenderer } from "./features/works/progressive-list-renderer.js?v=assets-c4f42b9a8348";
-import { mountSearchResultToolbar } from "./features/works/search-result-toolbar.js?v=assets-c4f42b9a8348";
-import { createFanhaoSearchPage } from "./search-page.js?v=assets-c4f42b9a8348";
-import { normalizeStudioSort, selectStudios, studioWorkCount, STUDIO_SORT_OPTIONS } from "./features/studios/index-model.js?v=assets-c4f42b9a8348";
-import { createBrandModeSwitch } from "./features/brands/brand-switch.js?v=assets-c4f42b9a8348";
-import { createCategoryViews } from "./features/categories/category-views.js?v=assets-c4f42b9a8348";
+import { createWorkListState } from "../../js/work-filtering.js?v=assets-c54e60da5230";
+import { createWorkCards } from "./features/works/cards.js?v=assets-c54e60da5230";
+import { workCollectionPath } from "./features/works/collection-request.js?v=assets-c54e60da5230";
+import { createFavoriteWorkViews } from "./features/works/favorite-page.js?v=assets-c54e60da5230";
+import { workDataSignature } from "./features/works/work-data-signature.js?v=assets-c54e60da5230";
+import { createRankingViews } from "./features/rankings/ranking-views.js?v=assets-c54e60da5230";
+import { createWorkPageDataService } from "./features/works/page-data-service.js?v=assets-c54e60da5230";
+import { createWorkSearchDataService } from "./features/works/search-data-service.js?v=assets-c54e60da5230";
+import { createWorkDetailDataService } from "./features/works/detail-data-service.js?v=assets-c54e60da5230";
+import { createProgressiveWorkListRenderer } from "./features/works/progressive-list-renderer.js?v=assets-c54e60da5230";
+import { mountSearchResultToolbar } from "./features/works/search-result-toolbar.js?v=assets-c54e60da5230";
+import { createFanhaoSearchPage } from "./search-page.js?v=assets-c54e60da5230";
+import { normalizeStudioSort, selectStudios, studioWorkCount, STUDIO_SORT_OPTIONS } from "./features/studios/index-model.js?v=assets-c54e60da5230";
+import { createBrandModeSwitch } from "./features/brands/brand-switch.js?v=assets-c54e60da5230";
+import { createCategoryViews } from "./features/categories/category-views.js?v=assets-c54e60da5230";
 const CONTINUE_PREVIEW_DAYS = 30;
 const CONTINUE_PREVIEW_LIMIT = 8;
 const STUDIO_SORT_STORAGE_KEY = "fanhao.android.studioSort";
@@ -227,7 +227,7 @@ export function createWorkViews(context) {
       params: JSON.stringify(getCurrentParams()), filter: workListState.getServerFilterMode(), sort: workListState.getServerSortMode(),
       life: new AbortController(), moreLife: null, data: null, visible: [], records: [],
       grid: null, controls: null, more: null, pending: null, retryLimit: null, request: 0, moreStep: 48, moreText: "",
-      focusedMore: null, restoreMoreFocus: false, scrollRestore: null
+      focusedMore: null, restoreMoreFocus: false, scrollRestore: null, readFailure: null
     };
     mountedAllWorks = owner;
     owner.onAbort = () => releaseAllWorks(owner);
@@ -431,7 +431,7 @@ export function createWorkViews(context) {
       owner.moreLife.abort();
       owner.more?.remove();
       owner.more = null;
-      owner.restoreMoreFocus = focused;
+      owner.restoreMoreFocus ||= focused;
       restoreAllWorksFocus(owner);
     }
     applyAllWorksHeader(data, cacheEntry);
@@ -452,7 +452,41 @@ export function createWorkViews(context) {
     return owner.pending;
   }
 
-  async function loadAllWorks(owner, limit, initial) {
+  function showAllWorksReadFailure(owner, limit, initial, cached, error) {
+    if (!owner.readFailure) {
+      const box = document.createElement("div");
+      const message = document.createElement("span");
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "text-button";
+      box.append(message, retry);
+      const failure = { box, message, retry, limit, initial };
+      owner.readFailure = failure;
+      retry.addEventListener("click", () => {
+        if (!ownsAllWorks(owner) || owner.readFailure !== failure || !retry.isConnected || owner.pending) return;
+        retry.setAttribute("aria-disabled", "true");
+        retry.textContent = "正在重试读取作品…";
+        owner.pending = loadAllWorks(owner, failure.limit, failure.initial, true);
+        syncAllWorksMore(owner);
+      });
+    }
+    const failure = owner.readFailure;
+    failure.limit = limit;
+    failure.initial = initial;
+    failure.box.className = `message-box ${cached ? "quiet" : "error"}`;
+    failure.message.setAttribute("role", cached ? "status" : "alert");
+    failure.message.textContent = cached ? "电脑端暂时连不上，当前显示的是本地缓存作品。" : error?.message || "作品读取失败。";
+    failure.retry.textContent = "重试读取作品";
+    failure.retry.removeAttribute("aria-disabled");
+    if (!cached) {
+      els.viewMeta.textContent = "作品读取失败";
+      if (!failure.box.isConnected) els.viewContent.replaceChildren(failure.box);
+    } else if (!failure.box.isConnected) {
+      els.viewContent.append(failure.box);
+    }
+  }
+
+  async function loadAllWorks(owner, limit, initial, retrying = false) {
     const request = ++owner.request;
     const current = () => ownsAllWorks(owner) && owner.request === request;
     const path = `/api/works?limit=${limit}&offset=0&sort=${encodeURIComponent(owner.sort)}&filter=${encodeURIComponent(owner.filter)}`;
@@ -469,21 +503,23 @@ export function createWorkViews(context) {
         isActive: current,
         signature: workDataSignature,
         onCached(data, cacheEntry) {
-          publish(data, cacheEntry);
+          if (!retrying) publish(data, cacheEntry);
         }
       });
       // Even the old coarse signature's unchanged response may contain a new
       // cover/person record. Validate the complete fresh prefix before reuse.
-      if (result && current()) publish(result.data);
+      if (!current()) return;
+      if (!result) throw new Error("作品列表已更新，请重试读取。");
+      if (owner.readFailure) {
+        if (owner.readFailure.retry === document.activeElement) owner.restoreMoreFocus = true;
+        owner.readFailure.box.remove();
+        owner.readFailure = null;
+      }
+      publish(result.data);
     } catch (error) {
       if (!current()) return;
-      if (accepted) {
-        renderMessage("电脑端暂时连不上，当前显示的是本地缓存作品。", "quiet", false);
-      } else if (initial) {
-        renderMessage(error.message, "error");
-      } else {
-        throw error;
-      }
+      if (!accepted && !initial && !retrying) throw error;
+      showAllWorksReadFailure(owner, limit, initial, accepted || (retrying && Boolean(owner.data)), error);
     } finally {
       if (current()) {
         owner.pending = null;

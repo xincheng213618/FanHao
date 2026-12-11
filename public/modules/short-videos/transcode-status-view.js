@@ -189,7 +189,7 @@ export function createShortVideoTranscodeStatusView({ api, formatBytes }) {
       renderStatus(latestData);
     } catch (error) {
       if (!ownsMount(owner) || readEpoch !== mutationEpoch) return;
-      renderError(error, !latestData);
+      renderError(error?.message, !latestData);
     } finally {
       if (ownsMount(owner) && refreshRequest === request) {
         refreshRequest = null;
@@ -210,12 +210,14 @@ export function createShortVideoTranscodeStatusView({ api, formatBytes }) {
     content.replaceChildren(loading);
   }
 
-  function renderError(error, replace) {
+  function renderError(message, replace, kind = "status") {
     if (!ownsMount(mountOwner) || !content) return;
-    content.querySelector(".short-video-transcode-error")?.remove();
+    const errorClass = `short-video-transcode-${kind}-error`;
+    content.querySelector(`.${errorClass}`)?.remove();
     const banner = document.createElement("div");
-    banner.className = "short-video-transcode-error";
-    banner.textContent = error?.message || "转码状态读取失败";
+    banner.className = `short-video-transcode-error ${errorClass}`;
+    banner.setAttribute("role", "alert");
+    banner.textContent = message || "转码状态读取失败";
     if (replace) content.replaceChildren(banner);
     else content.prepend(banner);
   }
@@ -255,8 +257,9 @@ export function createShortVideoTranscodeStatusView({ api, formatBytes }) {
       pipeline: JSON.stringify(pipeline),
       recent: JSON.stringify(recent)
     };
-    content.querySelector(".short-video-transcode-error")?.remove();
+    content.querySelector(".short-video-transcode-status-error")?.remove();
     if (!hasMountedStatusRegions()) {
+      const cleanupError = content.querySelector(".short-video-transcode-cleanup-error");
       const lower = document.createElement("div");
       lower.className = "short-video-transcode-lower-grid";
       regions = {
@@ -270,6 +273,7 @@ export function createShortVideoTranscodeStatusView({ api, formatBytes }) {
       };
       lower.append(regions.queue, regions.pipeline);
       content.replaceChildren(regions.live, regions.overview, regions.current, lower, regions.recent);
+      if (cleanupError) content.prepend(cleanupError);
       regionSignatures = signatures;
     } else {
       replaceStatusRegion("live", signatures.live, () => renderLiveBanner(smooth));
@@ -661,7 +665,7 @@ export function createShortVideoTranscodeStatusView({ api, formatBytes }) {
       succeeded = true;
     } catch (error) {
       if (!ownsMount(owner)) return;
-      renderError(error, false);
+      renderError(error?.message, false);
     } finally {
       if (ownsMount(owner)) {
         transcodeControlBusy = false;
@@ -677,18 +681,27 @@ export function createShortVideoTranscodeStatusView({ api, formatBytes }) {
   async function cleanupTranscodeCache() {
     const owner = mountOwner;
     if (!ownsMount(owner) || cacheCleanupBusy || transcodeControlBusy || !window.confirm("只删除转码生成的流畅版缓存，不会删除源视频。确定清除吗？")) return;
+    const unconfirmed = "转码缓存清除结果未确认，请先刷新查看当前状态。";
     invalidateStatusRead();
     cacheCleanupBusy = true;
+    content.querySelector(".short-video-transcode-cleanup-error")?.remove();
     if (latestData) renderStatus(latestData);
     try {
       const result = await api("/api/short-videos/playback-cache-cleanup", { method: "POST" });
       if (!ownsMount(owner)) return;
-      latestData = result?.status || latestData;
-      const bytes = Math.max(0, Number(result?.removed?.removedBytes || 0));
-      window.alert(`已清除 ${result?.removed?.removedCount || 0} 个转码缓存，释放 ${formatBytes(bytes)}。`);
+      const { removedCount, removedBytes } = result?.removed || {};
+      if (result?.ok !== true || !Number.isSafeInteger(removedCount) || removedCount < 0
+          || !Number.isSafeInteger(removedBytes) || removedBytes < 0) {
+        renderError(unconfirmed, false, "cleanup");
+        return;
+      }
+      if (result.status?.smooth && typeof result.status.smooth === "object") latestData = result.status;
+      window.alert(`已清除 ${removedCount} 个转码缓存，释放 ${formatBytes(removedBytes)}。`);
     } catch (error) {
       if (!ownsMount(owner)) return;
-      renderError(error, false);
+      const status = error?.statusCode ?? error?.status;
+      const rejected = status >= 400 && status < 500 && status !== 408;
+      renderError(rejected ? error.message || "转码缓存清除失败" : unconfirmed, false, "cleanup");
     } finally {
       if (ownsMount(owner)) {
         cacheCleanupBusy = false;

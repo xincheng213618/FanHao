@@ -240,7 +240,7 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
       render();
       if (!request.quiet && canReport()) setNotice(`已读取 ${state.jobs.length} 条任务`);
     } catch (error) {
-      if (request.generation === state.generation && canReport()) setNotice(error.message || "读取作品迁移任务失败");
+      if (request.reportError && request.generation === state.generation && canReport()) setNotice(error.message || "读取作品迁移任务失败");
     }
   }
 
@@ -258,10 +258,10 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
     }
   }
 
-  function load({ quiet = false } = {}) {
+  function load({ quiet = false, reportError = true } = {}) {
     if (!root) return Promise.resolve();
     if (!quiet) noticeRevision++;
-    const request = { generation: ++state.generation, path: queryPath(), quiet, noticeRevision };
+    const request = { generation: ++state.generation, path: queryPath(), quiet, reportError, noticeRevision };
     if (state.loading) {
       queuedLoad = request;
       return activeLoad;
@@ -284,12 +284,18 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
     setNotice(checking ? `正在核对 ${job.id} 的重试结果` : `正在重试 ${job.id}`);
     try {
       let receipt;
+      let conflict = false;
       if (!attempt.needsReceipt) {
+        const expected = Number.isSafeInteger(job.attempts) ? `?expectedAttempts=${job.attempts}` : "";
         try {
-          receipt = retryReceipt(await api(`${path}/retry`, { method: "POST", signal: AbortSignal.timeout(15_000) }), job);
+          receipt = retryReceipt(await api(`${path}/retry${expected}`, { method: "POST", signal: AbortSignal.timeout(15_000) }), job);
         } catch (error) {
           const status = Number(error.statusCode || error.status || 0);
-          if (status >= 400 && status < 500 && status !== 408) throw error;
+          if (status === 409 && ["WORK_MOVE_RETRY_CONFLICT", "WORK_MOVE_MANUAL_INTERVENTION_REQUIRED"].includes(error.code)) {
+            receipt = retryReceipt(error, job);
+            conflict = Boolean(receipt);
+          }
+          if (!conflict && status >= 400 && status < 500 && status !== 408) throw error;
         }
         attempt.needsReceipt = !receipt;
       }
@@ -300,13 +306,14 @@ export function createWorkMoveOpsController({ api, formatBytes, formatDateTime, 
       const previous = attempt.job;
       const confirmed = receipt.attempts > previous.attempts || receipt.status === "completed"
         || (ACTIVE_STATUSES.has(receipt.status) && !moveJobCanRetry(receipt));
-      attempt.needsReceipt = !confirmed && !checking;
+      attempt.needsReceipt = !conflict && !confirmed && !checking;
       state.jobs = state.jobs.map((item) => item.id === previous.id && item.status === previous.status
         && item.updatedAt === previous.updatedAt && item.attempts === previous.attempts ? receipt : item);
-      if (workMoveOpsPanelIsVisible(root)) await load({ quiet: true });
+      if (workMoveOpsPanelIsVisible(root)) void load({ quiet: true, reportError: false });
       if (canReport()) {
         const status = `任务 ${job.id} · ${moveJobStatusLabel(receipt.status)}`;
-        if (confirmed) setNotice(status);
+        if (conflict) setNotice(`任务状态已变化。${status}，请核对最新详情。`);
+        else if (confirmed) setNotice(status);
         else if (attempt.needsReceipt) setNotice(`尚未确认重试已接单。${status}，请核对重试结果。`);
         else setNotice(`仍未看到新的重试记录。${status}，可再次重试。`);
       }

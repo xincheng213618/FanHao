@@ -19,6 +19,26 @@ function fixtureStorage() {
 
 {
   const storage = fixtureStorage();
+  const options = { getStorage: () => storage };
+  const earlier = createShortVideoGalleryCheckpointStore(options);
+  earlier.save("motion", gallery, account, { index: 0, paused: false });
+
+  const later = createShortVideoGalleryCheckpointStore(options);
+  const pausedMotion = { index: 1, paused: true, motionTime: 2.5 };
+  later.save("motion", gallery, account, pausedMotion);
+  later.save("another", gallery, account, { index: 2, paused: true });
+  earlier.save("third", gallery, account, { index: 0, paused: false });
+
+  const restored = createShortVideoGalleryCheckpointStore(options);
+  assert.deepEqual(restored.read("motion", gallery, account), pausedMotion,
+    "saving a different album from an earlier document must retain the newer album position");
+  assert.deepEqual(restored.read("another", gallery, account), { index: 2, paused: true });
+  assert.deepEqual(later.read("third", gallery, account), { index: 0, paused: false },
+    "an existing document must read album positions saved after it first loaded");
+}
+
+{
+  const storage = fixtureStorage();
   const store = createShortVideoGalleryCheckpointStore({ getStorage: () => storage });
   assert.equal(store.read("gallery", gallery, account), null);
   assert.equal(store.save("gallery", gallery, account, { index: 1, paused: true }), true);

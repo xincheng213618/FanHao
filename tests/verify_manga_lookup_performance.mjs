@@ -154,6 +154,7 @@ try {
   try { assert.equal(fixture.service.publicSummary(target).id, id); } finally { fixture.db.exec("ROLLBACK"); }
   checks += 1;
   if (!diagnose) {
+    if (!legacy) verifyDirectorySorting();
     verifyInvalidation(fixture, target, id);
     verifyCrossRootIdentity();
     verifyDuplicateLegacySqlKey();
@@ -184,6 +185,38 @@ try {
     fs.rmdirSync(directory);
   }
   assert.equal(fs.existsSync(resolved), false);
+}
+
+function verifyDirectorySorting() {
+  const fixture = fresh("directory-sorting");
+  const sharedSource = "https://synthetic.invalid/book/shared-order";
+  const duplicates = new Set(["jmd9_cache_2", "jmd9_cache_02"]);
+  const names = ["jmd9_cache_10", ...duplicates, "jmd9_cache_1"];
+  for (const [index, name] of names.entries()) {
+    addBook(fixture, index, { name, ...(duplicates.has(name) ? { sourceUrl: sharedSource } : {}) });
+  }
+  // Equal numeric keys use the enumeration order to break a duplicate-source tie.
+  const compare = String.prototype.localeCompare;
+  const ordered = fs.readdirSync(fixture.root).filter(name => names.includes(name)).sort((a, b) =>
+    compare.call(a, b, undefined, { numeric: true, sensitivity: "base" }));
+  const winner = ordered.find(name => duplicates.has(name));
+  const expected = ordered.filter(name => !duplicates.has(name) || name === winner);
+  let optionedComparisons = 0;
+  let summaries;
+  String.prototype.localeCompare = function (other, locales, options) {
+    if (options?.numeric && options.sensitivity === "base" && names.includes(String(this)) && names.includes(other)) {
+      optionedComparisons++;
+    }
+    return compare.call(this, other, locales, options);
+  };
+  try {
+    summaries = fixture.service.publicSummaries();
+  } finally {
+    String.prototype.localeCompare = compare;
+  }
+  assert.deepEqual(summaries.map(book => book.dirName), expected, "list summaries preserve natural directory order and the original duplicate winner");
+  assert.equal(optionedComparisons, 0, "the list sort must reuse collation instead of passing options on every comparison");
+  checks++;
 }
 
 async function uncachedFirstImageModules() {

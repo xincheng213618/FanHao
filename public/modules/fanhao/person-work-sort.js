@@ -1,4 +1,5 @@
 const sortOptions = [
+  { label: "热度", first: "popularityDesc", path: "M12 22c4.4 0 8-3.3 8-7.5 0-3.1-1.5-5.5-3.3-7-.2 2.1-1.3 3.2-2.2 3.8C14.4 7.4 12.4 4.3 10 2c.4 3.5-1.7 6.4-3.5 8.6C5.1 12.3 4 14 4 16c0 3.3 3.6 6 8 6Z" },
   { label: "评分", first: "ratingDesc", second: "ratingAsc", path: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9Z" },
   { label: "发行日期", first: "releaseDesc", second: "releaseAsc", path: "M8 2v4m8-4v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" },
   { label: "最近更新", first: "updated", path: "M12 8v4l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" },

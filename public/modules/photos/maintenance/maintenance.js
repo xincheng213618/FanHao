@@ -15,7 +15,8 @@ const scanLog = document.querySelector("#scan-log");
 const scanLogText = document.querySelector("#scan-log-text");
 const progressPrefix = "IMAGE_LIBRARY_PROGRESS ";
 const scanLabels = { running: "正在刷新", stopping: "正在停止", stopped: "已中断", done: "刷新完成", error: "刷新失败" };
-let scanTimer, scanBusy = false, scanTask = null;
+const scanStatusTimeoutMs = 15000;
+let scanTimer, scanRequest, scanTask = null;
 
 function latestProgress(logs) {
   for (const line of logs.slice().reverse()) {
@@ -26,13 +27,23 @@ function latestProgress(logs) {
 }
 
 async function updateScan(method = "GET") {
-  if (scanBusy) return;
-  scanBusy = true;
+  const starting = method === "POST";
+  if (starting ? scanStart.disabled : scanRequest) return;
+  const previous = scanRequest;
+  const request = new AbortController();
+  scanRequest = request;
+  previous?.abort();
   window.clearTimeout(scanTimer);
-  scanStart.disabled = true;
+  if (starting) scanStart.disabled = true;
+  const timeout = starting ? null : window.setTimeout(() => {
+    request.abort(new Error("读取索引任务超时，正在重试。"));
+  }, scanStatusTimeoutMs);
   let canManage = true;
   try {
-    ({ task: scanTask } = await api(scanEndpoint, { method, cache: "no-store" }));
+    const { task } = await api(scanEndpoint, { method, cache: "no-store", signal: request.signal });
+    if (scanRequest !== request) return;
+    request.signal.throwIfAborted();
+    scanTask = task;
     const logs = scanTask?.logs || [];
     const progress = latestProgress(logs);
     const label = scanLabels[scanTask?.status] || "暂无刷新任务";
@@ -42,13 +53,17 @@ async function updateScan(method = "GET") {
     scanLog.hidden = logs.length === 0;
     scanLogText.textContent = logs.join("\n");
   } catch (error) {
+    if (scanRequest !== request) return;
     canManage = error.status !== 403 && error.status !== 404;
     scanStatus.textContent = error.message || "索引任务读取失败";
   } finally {
-    scanBusy = false;
-    const running = ["running", "stopping"].includes(scanTask?.status);
-    scanStart.disabled = !canManage || running;
-    if (canManage) scanTimer = window.setTimeout(updateScan, running ? 1500 : 5000);
+    window.clearTimeout(timeout);
+    if (scanRequest === request) {
+      scanRequest = null;
+      const running = ["running", "stopping"].includes(scanTask?.status);
+      scanStart.disabled = !canManage || running;
+      if (canManage) scanTimer = window.setTimeout(updateScan, running ? 1500 : 5000);
+    }
   }
 }
 

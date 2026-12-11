@@ -45,7 +45,11 @@ export async function routeFileWorkflows(req, res, url, { intake, requireLocalAd
       res.once("close", abort);
       try { result = await intake[route](input, { signal: controller.signal }); }
       finally { res.off("close", abort); }
-    } else if (["scan", "metadata", "metadata-batch", "prepare", "open"].includes(route) && req.method === "POST") result = await intake[route](await readJsonBody(req));
+    } else if (route === "prepare" && req.method === "POST") {
+      result = await intake.prepare(await readJsonBody(req), { accountId: req.authenticatedUser?.id });
+    } else if (route.startsWith("prepare-receipts/") && req.method === "GET") {
+      result = intake.prepareReceipt(route.slice("prepare-receipts/".length), { accountId: req.authenticatedUser?.id });
+    } else if (["scan", "metadata", "metadata-batch", "open"].includes(route) && req.method === "POST") result = await intake[route](await readJsonBody(req));
     else {
       const match = /^jobs\/([0-9a-f-]{36})(?:\/(run|cancel))?$/.exec(route);
       if (match && !match[2] && req.method === "GET") result = intake.detail(match[1], { cancelReceipt: url.searchParams.get("cancelReceipt") === "1" });

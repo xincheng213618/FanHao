@@ -133,7 +133,21 @@ test("an old failure cannot requeue its position over the latest pending record"
   assert.equal(f.errors[0].record.revision, 1); assert.equal(f.errors[0].error, error);
   assert.equal(f.normal[1].record.revision, 2);
   await acknowledge(f.normal[1]);
+  assert.equal(f.writer.pendingAutomatic(record(1)), null);
   assert.equal(f.normal.length, 2, "unknown outcomes must not create automatic retries");
+});
+
+test("recoverable ordinary failures remain available for resume without retrying the failed packet", async () => {
+  for (const [status, code, canResume] of [[409, undefined, false], [409, "NOVEL_PROGRESS_SESSION_EXPIRED", true], [503, undefined, true]]) {
+    const f = fixture();
+    f.writer.save(record(1));
+    f.normal[0].reject(Object.assign(new Error("ordinary progress failed"), { status, code }));
+    await tick();
+    assert.equal(f.writer.pendingAutomatic(record(1)), canResume ? f.normal[0].record : null);
+    f.writer.flushKeepalive(); f.writer.resume();
+    assert.equal(f.normal.length, 1);
+    assert.equal(f.keepalive.length, 0);
+  }
 });
 
 test("an explicit transport failure rejects its receipt and permits a fresh attempt", async () => {
@@ -141,6 +155,7 @@ test("an explicit transport failure rejects its receipt and permits a fresh atte
   const pending = f.writer.save(record(1), { explicit: true });
   const rejected = assert.rejects(pending, /synthetic failure/);
   f.normal[0].reject(new Error("synthetic failure")); await rejected;
+  assert.equal(f.writer.pendingAutomatic(record(1)), null);
   const retry = f.writer.save(record(2), { explicit: true });
   await acknowledge(f.normal[1]); await retry;
   assert.deepEqual(f.normal.map(entry => entry.record.body.progressSequence), [1, 2]);
@@ -183,6 +198,73 @@ test("keepalive chooses the higher same-session sequence without changing its id
   await acknowledge(f.normal[0]);
 });
 
+test("overlapping keepalive receipts keep the latest resume candidate until it settles", async () => {
+  const f = fixture({ sendKeepalive(value) {
+    return new Promise(resolve => f.keepalive.push({ record: value, resolve }));
+  } });
+  f.writer.save(record(1));
+  f.writer.flushKeepalive(record(2));
+  f.writer.flushKeepalive(record(3));
+  assert.equal(f.writer.pendingAutomatic(record(1)).revision, 3);
+  await acknowledge(f.keepalive[0]);
+  assert.equal(f.writer.pendingAutomatic(record(1)).revision, 3, "an earlier receipt must not retire a newer keepalive candidate");
+  await acknowledge(f.keepalive[1]);
+  assert.equal(f.writer.pendingAutomatic(record(1)), null, "the old normal write must not return as the resume candidate");
+  await acknowledge(f.normal[0]);
+});
+
+test("a newer normal save prevents a still-pending keepalive from taking over resume", async () => {
+  const f = fixture({ sendKeepalive(value) {
+    return new Promise(resolve => f.keepalive.push({ record: value, resolve }));
+  } });
+  f.writer.save(record(1));
+  f.writer.flushKeepalive(record(2));
+  f.writer.save(record(3));
+  assert.equal(f.writer.pendingAutomatic(record(1)).revision, 3);
+  await acknowledge(f.normal[0]);
+  await acknowledge(f.normal[1]);
+  assert.equal(f.writer.pendingAutomatic(record(1)), null, "the earlier keepalive must not replace the newer normal save");
+  await acknowledge(f.keepalive[0]);
+});
+
+test("a normal acknowledgement retires its failed keepalive mirror in either settlement order", async () => {
+  for (const failFirst of [false, true]) {
+    const f = fixture({ sendKeepalive(value) {
+      return new Promise((resolve, reject) => f.keepalive.push({ record: value, reject }));
+    } });
+    f.writer.save(record(1));
+    f.writer.flushKeepalive();
+    assert.equal(f.normal[0].record, f.keepalive[0].record);
+    if (!failFirst) await acknowledge(f.normal[0]);
+    f.keepalive[0].reject(Object.assign(new Error("mirror failed"), { status: 503 }));
+    await tick();
+    if (failFirst) await acknowledge(f.normal[0]);
+    assert.equal(f.writer.pendingAutomatic(record(1)), null);
+  }
+});
+
+test("an older normal acknowledgement leaves a newer keepalive position available", async () => {
+  const f = fixture({ sendKeepalive(value) {
+    return new Promise(resolve => f.keepalive.push({ record: value, resolve }));
+  } });
+  f.writer.save(record(1));
+  f.writer.flushKeepalive(record(2));
+  await acknowledge(f.normal[0]);
+  assert.equal(f.writer.pendingAutomatic(record(2)).revision, 2);
+  await acknowledge(f.keepalive[0]);
+});
+
+test("a confirmed keepalive mirror prevents its ordinary failure from returning as a resume candidate", async () => {
+  const f = fixture();
+  f.writer.save(record(1));
+  f.writer.flushKeepalive();
+  await tick();
+  assert.equal(f.keepalive[0], f.normal[0].record);
+  f.normal[0].reject(Object.assign(new Error("ordinary mirror failed"), { status: 503 }));
+  await tick();
+  assert.equal(f.writer.pendingAutomatic(record(1)), null);
+});
+
 test("a fresh save resumes after pagehide while explicit work still receives its own receipt", async () => {
   const f = fixture(); f.writer.save(record(1));
   const explicit = f.writer.save(record(2, { bookId: "B" }), { explicit: true });
@@ -218,6 +300,23 @@ test("keepalive failures preserve their record identity and do not restart an ob
   await acknowledge(f.normal[0]); assert.equal(f.normal.length, 1);
   f.writer.save(record(4)); await acknowledge(f.normal[1]);
   assert.equal(f.normal[1].record.body.progressSequence, 4);
+});
+
+test("transient keepalive failures retain bounded resume positions without resending them", async () => {
+  const f = fixture({ maxPendingKeys: 2, async sendKeepalive(value) {
+    f.keepalive.push(value);
+    throw Object.assign(new Error("keepalive failed"), { status: value.bookId === "D" ? 409 : 503 });
+  } });
+  for (const [index, bookId] of ["A", "B", "C", "D"].entries()) f.writer.flushKeepalive(record(index + 1, { bookId }));
+  await tick();
+  assert.deepEqual(["A", "B", "C", "D"].map(bookId => f.writer.pendingAutomatic(record(1, { bookId }))?.revision),
+    [undefined, 2, 3, undefined], "keep the latest bounded transient positions and discard version conflicts");
+  f.writer.resume(); f.writer.flushKeepalive();
+  assert.equal(f.keepalive.length, 4);
+  assert.equal(f.normal.length, 0);
+  f.writer.save(record(5, { bookId: "B" }));
+  await acknowledge(f.normal[0]);
+  assert.equal(f.writer.pendingAutomatic(record(1, { bookId: "B" })), null, "a newer save retires a failed keepalive candidate");
 });
 
 test("invalid capacities and nested bodies fail before they can be retained", () => {

@@ -6,10 +6,11 @@ import java.util.ArrayList;
 import java.util.Iterator;
 
 /** Process-local FIFO. Only claim bookkeeping is synchronized, never provider I/O. */
-final class PendingTextImportQueue<T> {
-  static final class Claim<T> {
+final class PendingTextImportQueue<T, R> {
+  static final class Claim<T, R> {
     final T source;
     final T snapshot;
+    R result;
 
     Claim(T source, T snapshot) {
       this.source = source;
@@ -17,9 +18,9 @@ final class PendingTextImportQueue<T> {
     }
   }
 
-  private final ArrayDeque<Claim<T>> pending = new ArrayDeque<>();
+  private final ArrayDeque<Claim<T, R>> pending = new ArrayDeque<>();
   private final ArrayList<WeakReference<T>> seenSources = new ArrayList<>();
-  private Claim<T> inFlight;
+  private Claim<T, R> inFlight;
 
   synchronized boolean hasSeen(T source) {
     if (source == null) return false;
@@ -38,13 +39,20 @@ final class PendingTextImportQueue<T> {
     pending.addLast(new Claim<>(source, snapshot));
   }
 
-  synchronized Claim<T> claim() {
+  synchronized Claim<T, R> claim() {
     if (inFlight != null) return null;
     inFlight = pending.pollFirst();
     return inFlight;
   }
 
-  synchronized void complete(Claim<T> claim) {
+  synchronized void defer(Claim<T, R> claim, R result) {
+    if (inFlight != claim) return;
+    claim.result = result;
+    pending.addFirst(claim);
+    inFlight = null;
+  }
+
+  synchronized void complete(Claim<T, R> claim) {
     if (inFlight == claim) inFlight = null;
   }
 

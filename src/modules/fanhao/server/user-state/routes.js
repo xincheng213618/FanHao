@@ -55,7 +55,8 @@ export async function routeUserStateApi(req, res, url, deps) {
         user: playbackProgressService.userStateSummary()
       });
     } catch (error) {
-      sendJson(res, error.statusCode || 400, { error: error.message || "创建收藏夹失败" });
+      const status = error.statusCode || 503;
+      sendJson(res, status, { error: status < 500 ? error.message || "创建收藏夹失败" : "创建收藏夹失败，请重试" });
     }
     return true;
   }
@@ -115,7 +116,8 @@ export async function routeUserStateApi(req, res, url, deps) {
         user: playbackProgressService.userStateSummary()
       });
     } catch (error) {
-      sendJson(res, error.statusCode || 400, { error: error.message || "移动收藏夹失败" });
+      const status = error.statusCode || 503;
+      sendJson(res, status, { error: status < 500 ? error.message || "移动收藏夹失败" : "移动收藏夹失败，请重试" });
     }
     return true;
   }
@@ -146,7 +148,15 @@ export async function routeUserStateApi(req, res, url, deps) {
     }
 
     const body = await readJsonBody(req);
-    sendJson(res, 200, { ...favoriteStateService.toggleFavorite(workId, body), user: playbackProgressService.userStateSummary() });
+    let result;
+    try {
+      result = favoriteStateService.toggleFavorite(workId, body);
+    } catch (error) {
+      const status = error.statusCode || 503;
+      sendJson(res, status, { error: status < 500 ? error.message || "收藏操作失败" : "收藏保存失败，请重试" });
+      return true;
+    }
+    sendJson(res, 200, { ...result, user: playbackProgressService.userStateSummary() });
     return true;
   }
 
@@ -163,7 +173,8 @@ export async function routeUserStateApi(req, res, url, deps) {
     try {
       sendJson(res, 200, { ok: true, progress: playbackProgressService.saveVideoProgress(videoId, body), user: playbackProgressService.userStateSummary() });
     } catch (error) {
-      sendJson(res, error.statusCode || 400, { error: error.message || "播放进度无效" });
+      const status = error.statusCode || 400;
+      sendJson(res, status, { error: status < 500 ? error.message || "播放进度无效" : "播放进度保存失败，请重试" });
     }
     return true;
   }

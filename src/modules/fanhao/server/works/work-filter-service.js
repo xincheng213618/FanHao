@@ -27,7 +27,7 @@ export function createWorkFilterService({
       case "playable": return Number(work.playableCount || 0) > 0;
       case "favorite": return favoriteStateService.isFavoriteWork(work.id);
       case "progress": return Boolean(playbackProgressService.getWorkProgress(work));
-      case "info": return Boolean(workInfoFacetRow(work.id)) || Number(work.infoCount || 0) > 0;
+      case "info": return work.remotePrefixOnly || Boolean(workInfoFacetRow(work.id)) || Number(work.infoCount || 0) > 0;
       case "rated": return ratingFor(work) !== null;
       case "highRating": return (ratingFor(work) ?? -Infinity) >= 4;
       case "vr": return isVrWork(work);
@@ -59,12 +59,12 @@ export function createWorkFilterService({
     };
     for (const work of works) {
       const missingLocal = Boolean(work.missingLocal);
-      const infoRow = workInfoFacetRow(work.id);
+      const infoRow = work.remotePrefixOnly ? null : workInfoFacetRow(work.id);
       const rating = optionalNumber(infoRow?.rating, work.infoSummary?.rating);
       if (Number(work.playableCount || 0) > 0) counts.playable += 1;
       if (favoriteStateService.isFavoriteWork(work.id)) counts.favorite += 1;
       if (playbackProgressService.getWorkProgress(work)) counts.progress += 1;
-      if (infoRow || Number(work.infoCount || 0) > 0) counts.info += 1;
+      if (work.remotePrefixOnly || infoRow || Number(work.infoCount || 0) > 0) counts.info += 1;
       if (missingLocal) counts.missingLocal += 1;
       else counts.localOnly += 1;
       if (rating !== null) counts.rated += 1;

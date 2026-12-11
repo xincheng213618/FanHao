@@ -33,10 +33,10 @@ export function createShortVideoAuthorPages(deps) {
     pushRoute,
     renderDeleteSelectionActions,
     replaceRoute,
+    returnToShortVideoHome,
     runShortVideoLocalAction,
     setAuthorPanelReturnFeed,
     shortVideoAuthorMentionCache,
-    shortVideoCardCoverUrl,
     shortVideoSearch,
     showBrowserToast,
     showError,
@@ -77,23 +77,10 @@ export function createShortVideoAuthorPages(deps) {
     const back = document.createElement("button");
     back.type = "button";
     back.className = "short-video-author-page-back";
-    back.setAttribute("aria-label", "返回作者列表");
-    back.append(createIcon("chevronLeft"), document.createTextNode("返回作者列表"));
-    back.addEventListener("click", returnToShortVideoAuthorIndex);
+    back.setAttribute("aria-label", "返回主页");
+    back.append(createIcon("chevronLeft"), document.createTextNode("返回主页"));
+    back.addEventListener("click", returnToShortVideoHome);
     head.append(back);
-    const heroCoverUrl = shortVideoCardCoverUrl(authorVideo || {});
-    if (heroCoverUrl) {
-      const hero = document.createElement("div");
-      hero.className = "short-video-author-page-hero";
-      hero.setAttribute("aria-hidden", "true");
-      const heroImage = document.createElement("img");
-      heroImage.src = heroCoverUrl;
-      heroImage.alt = "";
-      heroImage.loading = "eager";
-      heroImage.decoding = "async";
-      hero.append(heroImage);
-      head.append(hero);
-    }
     const avatar = authorAvatar(author, "short-video-author-page-avatar");
     const copy = document.createElement("div");
     copy.className = "short-video-author-page-copy";
@@ -144,40 +131,12 @@ export function createShortVideoAuthorPages(deps) {
       cell.append(strong, small);
       stats.append(cell);
     }
-    const libraryMeta = document.createElement("div");
-    libraryMeta.className = "short-video-author-page-library-meta";
-    const localTotal = Math.max(0, Number(author.count || data.total || 0));
-    const localCount = document.createElement("b");
-    localCount.textContent = `${formatNumber(localTotal)} 个本地作品`;
-    libraryMeta.append(localCount);
-    const homeCount = profileNumber(author.awemeCount);
-    if (homeCount !== null) {
-      const comparison = document.createElement("span");
-      comparison.textContent = `主页 ${formatNumber(homeCount)}`;
-      libraryMeta.append(comparison);
-    }
-    const deletedTotal = Math.max(0, Number(data.deletedTotal || 0));
-    if (deletedTotal) {
-      const deleted = document.createElement("span");
-      deleted.className = "short-video-author-page-deleted";
-      deleted.textContent = `主页已删除 ${formatNumber(deletedTotal)}`;
-      libraryMeta.append(deleted);
-    } else if (homeCount !== null && localTotal > homeCount) {
-      const pendingDifference = document.createElement("span");
-      pendingDifference.className = "short-video-author-page-pending-difference";
-      pendingDifference.textContent = `待确认差 ${formatNumber(localTotal - homeCount)}`;
-      pendingDifference.title = "本地作品数多于主页作品数，可点击“确认数量”执行一次完整主页扫描";
-      libraryMeta.append(pendingDifference);
-    }
-    const collectedAt = formatDate(author.profileCollectedAt);
-    if (collectedAt) {
-      const collected = document.createElement("span");
-      collected.textContent = `资料更新 ${collectedAt}`;
-      libraryMeta.append(collected);
-    }
-    copy.append(eyebrow, nameRow, stats, identity, signature, ...renderShortVideoAuthorProfileHistory(author, { formatCompact, formatDate }), libraryMeta);
+    copy.append(eyebrow, nameRow, stats, identity, signature, ...renderShortVideoAuthorProfileHistory(author, { formatCompact, formatDate }),
+      renderAuthorLibraryMeta(author, data));
     const actions = document.createElement("div");
     actions.className = "short-video-author-page-actions";
+    const actionButtons = document.createElement("div");
+    actionButtons.className = "short-video-author-page-action-buttons";
     const follow = createAuthorFollowButton(authorVideo, author, "page");
     const douyin = document.createElement("button");
     douyin.type = "button";
@@ -214,9 +173,57 @@ export function createShortVideoAuthorPages(deps) {
     if (collectorFeedback?.authorId !== authorId) collectorFeedback = null;
     collectorControls = { authorId, status, quickRefresh, fullRefresh, fullLabel: fullRefresh.textContent };
     renderCollectorFeedback();
-    actions.append(follow, douyin, authorFolder, quickRefresh, fullRefresh, authorDelete.button(author, authorId), status);
+    actionButtons.append(follow, douyin, authorFolder, quickRefresh, fullRefresh, authorDelete.button(author, authorId));
+    actions.append(actionButtons, status);
     head.append(avatar, copy, actions);
     return head;
+  }
+
+  function renderAuthorLibraryMeta(author, data) {
+    const libraryMeta = document.createElement("div");
+    libraryMeta.className = "short-video-author-page-library-meta";
+    const localTotal = authorLibraryWorkCount(author, data);
+    const localCount = document.createElement("b");
+    localCount.textContent = `${formatNumber(localTotal)} 个本地作品`;
+    libraryMeta.append(localCount);
+    const homeCount = profileNumber(author.awemeCount);
+    if (homeCount !== null) {
+      const comparison = document.createElement("span");
+      comparison.textContent = `主页 ${formatNumber(homeCount)}`;
+      libraryMeta.append(comparison);
+    }
+    const deletedTotal = Math.max(0, Number(data.deletedTotal || 0));
+    if (deletedTotal) {
+      const deleted = document.createElement("span");
+      deleted.className = "short-video-author-page-deleted";
+      deleted.textContent = `主页已删除 ${formatNumber(deletedTotal)}`;
+      libraryMeta.append(deleted);
+    } else if (homeCount !== null && localTotal > homeCount) {
+      const pendingDifference = document.createElement("span");
+      pendingDifference.className = "short-video-author-page-pending-difference";
+      pendingDifference.textContent = `待确认差 ${formatNumber(localTotal - homeCount)}`;
+      pendingDifference.title = "本地作品数多于主页作品数，可点击“确认数量”执行一次完整主页扫描";
+      libraryMeta.append(pendingDifference);
+    }
+    const collectedAt = formatDate(author.profileCollectedAt);
+    if (collectedAt) {
+      const collected = document.createElement("span");
+      collected.textContent = `资料更新 ${collectedAt}`;
+      libraryMeta.append(collected);
+    }
+    return libraryMeta;
+  }
+
+  function authorLibraryWorkCount(author, data) {
+    const deleted = (data.deleted ?? state.shortVideo.deleted) === "deleted";
+    return Math.max(0, Number(author.count ?? (deleted ? 0 : data.total || 0)));
+  }
+
+  function syncAuthorLibraryMeta(head, data) {
+    const meta = head?.querySelector(".short-video-author-page-library-meta");
+    if (!meta) return;
+    const next = renderAuthorLibraryMeta(state.shortVideo.authorDetail || {}, data);
+    if (meta.textContent !== next.textContent) meta.replaceWith(next);
   }
 
   function renderCollectorFeedback() {
@@ -310,7 +317,7 @@ export function createShortVideoAuthorPages(deps) {
     heading.setAttribute("role", "tablist");
     heading.setAttribute("aria-label", "作者作品来源");
     const author = currentShortVideoAuthorDetail(data);
-    const authorTotal = author.count || data.total || 0;
+    const authorTotal = authorLibraryWorkCount(author, data);
     const activeSource = ["all", "posts", "liked", "local"].includes(state.shortVideo.source)
       ? state.shortVideo.source
       : "all";
@@ -677,8 +684,13 @@ export function createShortVideoAuthorPages(deps) {
     detail.name = preserveCachedProfile
       ? (fromCache.name || fromFacet.name || fromVideo.name || authorNameFromFilter(filter))
       : (fromFacet.name || fromVideo.name || fromCache.name || authorNameFromFilter(filter));
-    if (state.shortVideo.source === "all" && Number.isFinite(Number(data.total))) {
+    if (state.shortVideo.source === "all" && (data.deleted ?? state.shortVideo.deleted) !== "deleted"
+      && !(data.query ?? state.shortVideo.query) && !(data.topic ?? state.shortVideo.topic) && !(data.sound ?? state.shortVideo.sound)
+      && (!data.media || data.media === "all") && (!data.quality || data.quality === "all")
+      && Number.isFinite(Number(data.total))) {
       detail.count = Math.max(0, Number(data.total));
+    } else if (fromCache.count != null) {
+      detail.count = fromCache.count;
     }
     if (detail.secUid || detail.name) {
       state.shortVideo.authorDetail = { ...detail };
@@ -718,6 +730,7 @@ export function createShortVideoAuthorPages(deps) {
 
   return {
     appendVisibleAuthorsIfNeeded,
+    authorLibraryWorkCount,
     authorNameFromFilter,
     currentShortVideoAuthorDetail,
     isShortVideoAuthorDetailPage,
@@ -737,6 +750,7 @@ export function createShortVideoAuthorPages(deps) {
     shortVideoAuthorDisplayName,
     shortVideoAuthorFilterValue,
     shortVideoAuthorHandle,
-    syncAuthorCollectorRouteLifecycle
+    syncAuthorCollectorRouteLifecycle,
+    syncAuthorLibraryMeta
   };
 }

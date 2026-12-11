@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -8,6 +9,9 @@ import { DatabaseSync } from "node:sqlite";
 import { routeShortVideoApi } from "../src/modules/short-videos/server/routes.js";
 import { ensureShortVideoCollectionSchema } from "../src/modules/short-videos/server/schema.js";
 import { createShortVideoStore as createCurrentShortVideoStore } from "../src/modules/short-videos/server/store.js";
+import { createRequestHandler } from "../src/platform/server/http-app.js";
+import { readJsonBody } from "../src/platform/server/request-io.js";
+import { sendJson, sendText } from "../src/platform/server/responses.js";
 
 const args = process.argv.slice(2);
 assert(args.every((arg) => arg === "--legacy-page-total"), "known arguments");
@@ -45,6 +49,7 @@ try {
   await verifyBusyContract(fixtures);
   await verifyInjectedBusyPhases();
   verifyLegacyMigration();
+  await verifyCreateReplay();
   console.log("short-video-collections: ok (cursor, native offset fallback, detail, constraints, concurrency, busy)");
 } finally {
   store.close();
@@ -162,8 +167,11 @@ async function legacyCountStoreFactory() {
   const dataUrl = (source) => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
   const absoluteImports = (source) => source.replace(/from\s+"(\.{1,2}\/[^\"]+)"/g,
     (_match, relative) => `from ${JSON.stringify(new URL(relative, root).href)}`);
-  const repository = fs.readFileSync(new URL("collections-repository.js", root), "utf8")
-    .replace("const revision = collectionReadRevision(db);", "const revision = null;")
+  const sourceRepository = fs.readFileSync(new URL("collections-repository.js", root), "utf8").replaceAll("\r\n", "\n");
+  const pageRevision = "const revision = collectionReadRevision(db);\n        const cached = collectionReadSnapshot;";
+  assert.equal(sourceRepository.split(pageRevision).length, 2, "the legacy page control must disable only the page revision check");
+  const repository = sourceRepository
+    .replace(pageRevision, pageRevision.replace("collectionReadRevision(db)", "null"))
     .replace("const total = Number(collection.item_count || 0);", `const total = Number(db.prepare(\`
         SELECT COUNT(*) AS count
         FROM short_video_collection_items item
@@ -277,12 +285,16 @@ function verifyCollectionPageCountReuse() {
     const oldCount = countedCollectionPage(() => legacy.listCollectionVideos(mixed.id, pageUrl));
     assert.equal(oldCount.reads, 4, "legacy page count control must perform four reads");
     assert.equal(oldCount.schemaReads, 2, "warm projection keeps both schema identity probes visible");
-    for (const collection of [mixed, empty, orphanOnly]) {
-      const cold = countedCollectionPage(() => store.listCollectionVideos(collection.id, pageUrl));
+    // Start a new revision after the equivalence matrix has warmed these IDs.
+    db.prepare("UPDATE short_video_collections SET updated_at = ? WHERE id = ?").run("2026-04-30T00:00:00.000Z", mixed.id);
+    const collections = [mixed, empty, orphanOnly];
+    const coldPages = collections.map(collection => countedCollectionPage(() => store.listCollectionVideos(collection.id, pageUrl)));
+    for (const [index, collection] of collections.entries()) {
+      const cold = coldPages[index];
       const warm = countedCollectionPage(() => store.listCollectionVideos(collection.id, pageUrl));
       assert.deepEqual(warm.page, cold.page);
       assert.equal(cold.reads, 3, "collection page must use three reads without a second total aggregate");
-      assert.equal(warm.reads, 2, "repeated page skips the remaining aggregate");
+      assert.equal(warm.reads, 2, "returning to a warm collection skips the remaining aggregate");
       assert.equal(warm.schemaReads, 2, "count reuse retains both projection schema probes");
       assert.equal(warm.revisionReads, 1, "count reuse verifies the main revision and table sources together");
     }
@@ -976,4 +988,139 @@ function statusError(statusCode) {
     assert.equal(error?.statusCode, statusCode);
     return true;
   };
+}
+
+async function verifyCreateReplay() {
+  const replayPath = path.join(tempRoot, "create-replay.sqlite");
+  const open = () => createShortVideoStore({
+    dbPath: replayPath, coverDbPath: path.join(tempRoot, "create-replay-covers.sqlite"), roots: [], skipStartupMaintenance: true
+  });
+  let replayStore = open();
+  const existing = replayStore.createCollection({ name: "旧版清单" });
+  replayStore.close();
+  const legacy = openFixtureDatabase(replayPath);
+  try { legacy.exec("DROP TABLE IF EXISTS short_video_collection_creation_receipts"); } finally { legacy.close(); }
+  replayStore = open();
+  let physicalWrites = 0, mutations = 0, dropReceipt = true;
+  const server = createServer(createRequestHandler({
+    attachAccessAnalytics() {}, attachAccessLogger() {}, routeAuth() {}, routeMedia() {},
+    requestCorsOrigin: () => "", requestAuthState(req) {
+      const id = req.headers["x-fixture-user"];
+      return { allowed: true, user: id ? { id, role: "admin" } : null };
+    },
+    routeApi(req, res, url) {
+      return routeShortVideoApi(req, res, url, {
+        requireLocalAdmin() {
+          if (req.authenticatedUser) return true;
+          sendJson(res, 403, { error: "fixture admin required" });
+          return false;
+        },
+        shortVideoStore: replayStore,
+        onMutation: () => { mutations++; },
+        readJsonBody(request) { physicalWrites++; return readJsonBody(request); },
+        sendJson(response, status, value) {
+          if (status === 201 && dropReceipt) { dropReceipt = false; response.destroy(); return; }
+          sendJson(response, status, value);
+        }
+      });
+    },
+    sendJson, sendText
+  }));
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = `http://127.0.0.1:${server.address().port}/api/short-videos/collections`;
+    const send = (body, owner = "first", expectedOwner = `account:${owner}`) => fetch(address, {
+      method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json", "Connection": "close",
+        "X-Fixture-User": owner, "X-FanHao-Account-Owner": expectedOwner }
+    });
+    const lookup = (key, { videoId, owner = "first", expectedOwner = owner ? `account:${owner}` : "guest" } = {}) => {
+      const url = new URL(`${address}/creation-receipts/${key}`);
+      if (videoId !== undefined) url.searchParams.set("videoId", videoId);
+      return fetch(url, { headers: { "X-Fixture-User": owner, "X-FanHao-Account-Owner": expectedOwner } });
+    };
+    const request = { name: "断线清单", idempotencyKey: "1".repeat(32) };
+    const noDatabasePath = path.join(tempRoot, "missing-creation-receipts.sqlite");
+    const unopened = replayStore;
+    replayStore = createShortVideoStore({ dbPath: noDatabasePath, roots: [], skipStartupMaintenance: true });
+    try {
+      assert.equal((await lookup(request.idempotencyKey)).status, 404);
+      assert.equal(fs.existsSync(noDatabasePath), false, "receipt lookup must not create a catalog");
+    } finally { replayStore.close(); replayStore = unopened; }
+    assert.equal((await lookup(request.idempotencyKey)).status, 404);
+    const verifyUnmigrated = openFixtureDatabase(replayPath);
+    try {
+      assert.equal(verifyUnmigrated.prepare("SELECT 1 FROM sqlite_schema WHERE name='short_video_collection_creation_receipts'").get(), undefined,
+        "receipt lookup must not migrate the legacy catalog");
+    } finally { verifyUnmigrated.close(); }
+    await assert.rejects(send(request), TypeError, "the first response must be lost after commit");
+    const saved = replayStore.listCollections().collections.find(row => row.name === request.name);
+    assert(saved?.id, "the transport failure must leave a committed collection");
+    const replay = await send(request);
+    assert.equal(replay.status, 201, "replaying the same operation must return its successful receipt");
+    assert.deepEqual(await replay.json(), { collection: saved });
+    assert.equal(physicalWrites, 2);
+    assert.equal(mutations, 1, "an exact replay does not invalidate the collection catalogue again");
+    assert.deepEqual(replayStore.listCollections().collections.map(row => row.id), [existing.collection.id, saved.id]);
+
+    replayStore.close();
+    replayStore = open();
+    const readback = await lookup(request.idempotencyKey);
+    assert.equal(readback.status, 200, "read-only lookup finds the committed create after reopen");
+    assert.deepEqual(await readback.json(), { collection: saved });
+    assert.equal(physicalWrites, 2, "lookup did not accept another mutation body");
+    assert.equal(mutations, 1, "lookup did not invalidate the catalogue");
+    assert.equal((await lookup(request.idempotencyKey, { owner: "second" })).status, 404);
+    assert.equal((await lookup(request.idempotencyKey, { owner: "second", expectedOwner: "account:first" })).status, 409);
+    assert.equal((await lookup(request.idempotencyKey, { owner: "" })).status, 403);
+    assert.equal((await lookup("invalid")).status, 400);
+    assert.equal((await lookup("a".repeat(32))).status, 404);
+    const seed = openFixtureDatabase(replayPath);
+    try { insertFixtureVideo(seed, "receipt-video", "99999111", "回执中的视频"); }
+    finally { seed.close(); }
+    const pendingVideo = { id: "receipt-video", title: "回执中的视频", added: false };
+    assert.deepEqual(await (await lookup(request.idempotencyKey, { videoId: "receipt-video" })).json(), { collection: saved, video: pendingVideo });
+    assert.deepEqual(await (await lookup(request.idempotencyKey, { videoId: "unknown-video" })).json(), { collection: saved, video: null });
+    replayStore.addCollectionVideo(saved.id, "receipt-video");
+    const locker = openFixtureDatabase(replayPath);
+    try {
+      locker.exec("BEGIN IMMEDIATE");
+      const joined = await lookup(request.idempotencyKey, { videoId: "receipt-video" });
+      assert.equal(joined.status, 200, "a committed receipt is readable while another connection holds the writer lock");
+      assert.deepEqual((await joined.json()).video, { ...pendingVideo, added: true });
+    } finally { locker.close(); }
+    const current = replayStore.listCollections().collections.find(row => row.id === saved.id);
+    const recovered = await send({ ...request, name: ` ${request.name} ` });
+    assert.equal(recovered.status, 201);
+    assert.deepEqual(await recovered.json(), { collection: current });
+    assert.equal((await send({ ...request, name: "其他清单" })).status, 409, "one operation key cannot create a different collection");
+    assert.equal((await send({ name: request.name })).status, 409, "old clients retain duplicate-name validation");
+    assert.equal((await send({ ...request, name: "其他清单" }, "second")).status, 201, "one account cannot reserve another account's key");
+    assert.equal((await send(request, "second", "account:first")).status, 409, "the stale account fence precedes receipt lookup");
+    assert.equal((await send({ name: "无效键", idempotencyKey: "bad" })).status, 400);
+
+    const renamed = replayStore.renameCollection(saved.id, { name: "已改名的清单" });
+    assert.deepEqual(await (await send(request)).json(), renamed, "a replay still targets the original collection after a rename");
+    replayStore.deleteCollection(saved.id);
+    assert.equal((await lookup(request.idempotencyKey)).status, 410, "the old receipt reports a retired collection");
+    assert.equal((await send(request)).status, 409, "a replay cannot recreate a deleted collection");
+    assert.equal((await send({ ...request, idempotencyKey: "2".repeat(32) })).status, 201, "a new request can reuse the deleted name");
+    assert.equal((await lookup(request.idempotencyKey)).status, 410, "the same-name replacement is not mistaken for the original receipt");
+    assert.equal((await send(request)).status, 409, "a same-name replacement cannot satisfy the old request");
+    const retry = { name: "回滚后重试", idempotencyKey: "3".repeat(32) };
+    const faultDb = openFixtureDatabase(replayPath);
+    try {
+      faultDb.exec(`CREATE TRIGGER fixture_receipt_rollback BEFORE INSERT ON short_video_collection_creation_receipts
+        BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END`);
+      assert.equal((await send(retry)).status, 500);
+      faultDb.exec("DROP TRIGGER fixture_receipt_rollback");
+    } finally {
+      faultDb.close();
+    }
+    assert.equal((await send(retry)).status, 201, "a rolled-back write cannot reserve the operation key");
+    assert.equal(replayStore.listCollections().collections.filter(row => row.name === retry.name).length, 1);
+    console.log("short-video-collection-create-replay: ok (lost HTTP receipt, read-only membership status, account scope, reopen, delete and rollback)");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    replayStore.close();
+  }
 }

@@ -557,23 +557,39 @@ async function verifyReceiptRetentionAndIncompleteIntent() {
   let currentMs = Date.parse("2026-08-01T00:00:00.000Z");
   const fixture = createFixture({ terminalLimit: 1, now: () => new Date(currentMs).toISOString() });
   try {
-    const selectors = ["receipt-a", "receipt-b"];
+    const selectors = [["receipt-a1", "receipt-a2"], ["receipt-b1", "receipt-b2"]];
     const operations = [operationIdFor(701), operationIdFor(702)];
     for (let index = 0; index < selectors.length; index += 1) {
-      const source = writeMedia(fixture, `receipt/${selectors[index]}.mp4`, selectors[index]);
-      seedVideo(fixture, { id: selectors[index], sourcePath: source });
-      await fixture.store.deleteVideo(selectors[index], { deleteFiles: false, operationId: operations[index] });
+      for (const id of selectors[index]) {
+        const source = writeMedia(fixture, `receipt/${id}.mp4`, id);
+        seedVideo(fixture, { id, sourcePath: source });
+      }
+      await fixture.store.deleteVideos(selectors[index], { deleteFiles: false, operationId: operations[index] });
       currentMs += 1_000;
     }
     const jobs = new Set(jobIds(fixture));
     const evictedIndex = jobs.has(operations[0]) ? 1 : 0;
     const evictedOperation = operations[evictedIndex];
-    const evictedSelector = selectors[evictedIndex];
+    const evictedSelectors = selectors[evictedIndex];
+    const [evictedSelector] = evictedSelectors;
+    const replayBatch = () => fixture.store.deleteVideos(evictedSelectors, {
+      deleteFiles: false,
+      operationId: evictedOperation
+    });
     assert.equal(jobs.has(evictedOperation), false, "the keyed terminal job limit must be allowed to prune the job row");
     assert.equal(operationIds(fixture).includes(evictedOperation), true, "the terminal receipt must outlive job pruning");
-    const replay = await fixture.store.deleteVideo(evictedSelector, { deleteFiles: false, operationId: evictedOperation });
+    const replay = await replayBatch();
     assert.equal(replay.receiptOnly, true);
     assert.equal(replay.status, "completed");
+    assert.deepEqual(replay.ids.slice().sort(), evictedSelectors);
+    const recoveryRequest = () => invokeRoute("/api/short-videos/delete-jobs", fixture.store, {
+      method: "POST",
+      body: { jobId: evictedOperation }
+    });
+    const retainedStatus = fixture.store.deleteJobStatus({ jobId: evictedOperation });
+    const retainedRecovery = await recoveryRequest();
+    assert.equal(retainedRecovery.status, 200, "a delayed recovery request must accept a pruned terminal job");
+    assert.deepEqual(retainedRecovery.payload, retainedStatus, "recovery must return the retained status and result");
     await assert.rejects(
       () => fixture.store.deleteVideoGroup(evictedSelector, { deleteFiles: false, operationId: evictedOperation }),
       (error) => error?.code === "SHORT_VIDEO_DELETE_OPERATION_CONFLICT"
@@ -582,7 +598,7 @@ async function verifyReceiptRetentionAndIncompleteIntent() {
     currentMs += 6 * 24 * 60 * 60 * 1_000;
     fixture.store.close();
     fixture.store = openStore(fixture);
-    const retained = await fixture.store.deleteVideo(evictedSelector, { deleteFiles: false, operationId: evictedOperation });
+    const retained = await replayBatch();
     assert.equal(retained.receiptOnly, true, "a keyed terminal receipt must survive for at least seven days");
     assert.equal(retained.resultExpired, false);
 
@@ -608,7 +624,7 @@ async function verifyReceiptRetentionAndIncompleteIntent() {
     }
 
     const jobCountBeforeReplay = jobCount(fixture);
-    const expired = await fixture.store.deleteVideo(evictedSelector, { deleteFiles: false, operationId: evictedOperation });
+    const expired = await replayBatch();
     assert.equal(expired.replayed, true);
     assert.equal(expired.receiptOnly, true);
     assert.equal(expired.state, "expired");
@@ -619,14 +635,17 @@ async function verifyReceiptRetentionAndIncompleteIntent() {
     assert.equal(jobCount(fixture), jobCountBeforeReplay, "expired exact replay must never create another job");
     assert.equal(videoExists(fixture, evictedSelector), true, "expired exact replay must not delete a reimported row");
     assert.equal(fs.readFileSync(reboundPath, "utf8"), "reimported");
-    const expiredHttp = await invokeRoute(`/api/short-videos/${evictedSelector}`, fixture.store, {
-      body: { deleteFiles: false, operationId: evictedOperation }
+    const expiredHttp = await invokeRoute("/api/short-videos", fixture.store, {
+      body: { ids: evictedSelectors, deleteFiles: false, operationId: evictedOperation }
     });
     assert.equal(expiredHttp.status, 409);
     assert.equal(expiredHttp.payload.state, "expired");
     const knownExpired = fixture.store.deleteJobStatus({ jobId: evictedOperation });
     assert.equal(knownExpired.job.state, "expired");
     assert.equal(knownExpired.job.resultExpired, true);
+    const expiredRecovery = await recoveryRequest();
+    assert.equal(expiredRecovery.status, 200, "recovery must still find the permanent tombstone");
+    assert.deepEqual(expiredRecovery.payload, knownExpired);
     await assert.rejects(
       () => fixture.store.deleteVideoGroup(evictedSelector, { deleteFiles: false, operationId: evictedOperation }),
       (error) => error?.statusCode === 409 && error?.code === "SHORT_VIDEO_DELETE_OPERATION_CONFLICT"
@@ -643,9 +662,20 @@ async function verifyReceiptRetentionAndIncompleteIntent() {
       corrupt.close();
     }
     await assert.rejects(
-      () => fixture.store.deleteVideo(evictedSelector, { deleteFiles: false, operationId: evictedOperation }),
+      replayBatch,
       (error) => error?.statusCode === 409 && error?.code === "SHORT_VIDEO_DELETE_OPERATION_INCOMPLETE"
     );
+    const incompleteRecovery = await recoveryRequest();
+    assert.equal(incompleteRecovery.status, 409);
+    assert.equal(incompleteRecovery.payload.code, "SHORT_VIDEO_DELETE_OPERATION_INCOMPLETE");
+    const absentRecovery = await invokeRoute("/api/short-videos/delete-jobs", fixture.store, {
+      method: "POST",
+      body: { jobId: operationIdFor(799) }
+    });
+    assert.equal(absentRecovery.status, 404);
+    assert.equal(absentRecovery.payload.code, "SHORT_VIDEO_DELETE_JOB_NOT_FOUND");
+    assert.equal(jobCount(fixture), jobCountBeforeReplay, "receipt reads must never recreate a job");
+    assert.equal(videoExists(fixture, evictedSelector), true);
   } finally {
     closeFixture(fixture);
   }

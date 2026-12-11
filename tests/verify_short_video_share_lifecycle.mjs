@@ -241,4 +241,37 @@ for (const action of ["copy", "system-share", "system-share-success", "link-copy
   assert.equal(f.copies.length, 0, "connected but superseded sheets cannot start stale actions");
 }
 
-console.log("short-video-share-lifecycle: passed lazy panel ownership, cross-panel supersession, non-current sharing, clipboard/native-share cancellation and legacy copy compatibility");
+for (const action of ["copy card", "expanded link copy"]) {
+  const f = fixture({ injected: true }), pending = f.actions.shareShortVideo(target("C")); await f.resolveModule(); await pending;
+  const isCard = action === "copy card";
+  const button = isCard ? f.overlay().querySelector(".short-video-share-action")
+    : f.overlay().querySelector(".short-video-share-link").querySelector("button");
+  const label = isCard ? button.querySelector("small") : button;
+  const original = label.textContent;
+
+  async function copy() {
+    const click = button.emit("click");
+    f.copies.at(-1).resolve();
+    await click;
+    await settle();
+  }
+
+  await copy();
+  const firstTimer = [...f.timers].find(([, timer]) => timer.delay === 1800)?.[0];
+  assert(firstTimer, `${action} schedules feedback reset`);
+  await copy();
+  const staleTimer = f.timers.get(firstTimer);
+  f.timers.delete(firstTimer);
+  staleTimer?.callback();
+  assert.equal(label.textContent, "已复制", `${action} keeps the newest result visible when the first one would expire`);
+  if (isCard) assert(button.classList.contains("is-done"));
+
+  const [latestTimer] = [...f.timers].filter(([, timer]) => timer.delay === 1800);
+  assert(latestTimer, `${action} schedules the replacement reset`);
+  f.timers.delete(latestTimer[0]);
+  latestTimer[1].callback();
+  assert.equal(label.textContent, original, `${action} restores its original label after repeated success`);
+  assert.equal(button.classList.contains("is-done"), false);
+}
+
+console.log("short-video-share-lifecycle: passed lazy panel ownership, cross-panel supersession, non-current sharing, clipboard/native-share cancellation, legacy copy compatibility and repeated copy feedback");

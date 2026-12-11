@@ -11,6 +11,18 @@ import { verifyAndroidNavigationRestoration } from "./fixtures/android-navigatio
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const port = Number(process.env.FANHAO_BROWSER_TEST_PORT || 0);
 const suppliedBaseUrl = String(process.env.FANHAO_BROWSER_TEST_BASE_URL || "").trim();
+const androidStartupOption = process.argv.findLast(arg => arg === "--android-startup" || arg.startsWith("--android-startup="));
+const androidStartupChecks = new Map([
+  ["surface", verifyAndroidStartupSurface],
+  ["offline", verifyAndroidOfflineStartup],
+  ["reconnect", verifyAndroidReconnectFlow],
+  ["cold-restart", verifyAndroidColdRestartBootstrapConvergence],
+]);
+const androidStartupCase = androidStartupOption === "--android-startup" ? null : androidStartupOption?.slice("--android-startup=".length);
+if (androidStartupOption) {
+  assert(!suppliedBaseUrl, "Android startup checks require their own private fixture server");
+  assert(androidStartupCase === null || androidStartupChecks.has(androidStartupCase), "Unknown Android startup case");
+}
 const ownedServer = suppliedBaseUrl ? null : await startFixtureServer(port);
 const fixturePort = Number(ownedServer?.address()?.port || 0);
 const baseUrl = suppliedBaseUrl || `http://127.0.0.1:${fixturePort}`;
@@ -33,7 +45,10 @@ try {
   await waitForHealth(baseUrl);
   const browser = await chromium.launch({ executablePath: chromePath(), headless: true });
   try {
-    if (process.argv.includes("--android-manga")) {
+    if (androidStartupOption) {
+      const checks = androidStartupCase === null ? androidStartupChecks.values() : [androidStartupChecks.get(androidStartupCase)];
+      for (const check of checks) await check(browser);
+    } else if (process.argv.includes("--android-manga")) {
       await verifyAndroidMangaAddLifecycle(browser);
       await verifyAndroidMangaTaskNotices(browser);
       await verifyAndroidMangaReadingProgress(browser);
@@ -50,20 +65,16 @@ try {
       await verifyShortVideoFeedWindowNegative(browser);
     } else if (process.argv.includes("--short-video-controls")) {
       assert(!suppliedBaseUrl, "short-video control checks require their own private fixture server");
-      await verifyShortVideoControls(browser);
-      await verifyShortVideoFeedWindow(browser);
-      await verifyShortVideoFeedWindowNegative(browser);
-      await verifyShortVideoSearchHints(browser);
-      await verifyShortVideoSearchOverlap(browser);
-      await verifyShortVideoSearchRetry(browser);
-      await verifyShortVideoControlsNegative(browser);
+      await verifyShortVideoWebControls(browser);
     } else if (process.argv.includes("--short-video-search-hints")) {
       assert(!suppliedBaseUrl, "short-video search checks require their own private fixture server");
       await verifyShortVideoSearchHints(browser);
       await verifyShortVideoSearchOverlap(browser);
+      await verifyShortVideoSuggestionSelection(browser);
     } else if (process.argv.includes("--short-video-collections")) {
       assert(!suppliedBaseUrl, "short-video collection checks require their own private fixture server");
       await verifyShortVideoCollectionPickerBatch(browser);
+      await verifyShortVideoCollectionRecovery(browser);
       await verifyShortVideoCollections(browser);
     } else if (process.argv.includes("--fanhao-rankings-entry")) {
       assert(!suppliedBaseUrl, "rankings entry checks require their own private fixture server");
@@ -78,9 +89,12 @@ try {
       await verifyAndroidNativeActionCardRefresh(browser);
       await verifyAndroidRestartActionConvergence(browser);
     } else if (process.argv.includes("--short-video-search")) {
-      await verifyShortVideoControls(browser);
-      await verifyShortVideoSearchHints(browser);
-      if (!suppliedBaseUrl) await verifyShortVideoSearchRetry(browser);
+      if (suppliedBaseUrl) {
+        await verifyShortVideoControls(browser);
+        await verifyShortVideoSearchHints(browser);
+      } else {
+        await verifyShortVideoWebControls(browser);
+      }
       await verifyAndroidNativeActionCardRefresh(browser);
       await verifyAndroidRestartActionConvergence(browser);
     } else if (process.argv.includes("--fanhao-search-suggestions")) {
@@ -129,7 +143,9 @@ try {
   } finally {
     await browser.close();
   }
-  console.log(process.argv.includes("--short-video-controls")
+  console.log(androidStartupOption
+    ? `Android startup browser behavior passed (${androidStartupCase || "surface, offline, reconnect and cold restart"}).`
+    : process.argv.includes("--short-video-controls")
     ? "Short-video Web controls passed (3 native control profiles, virtual feed scrolling, source lifecycle, search hints and negative controls)."
     : process.argv.includes("--android-manga")
     ? "Android manga browser behavior checks passed (9 add, 9 task-notice, 13 reading-progress profiles)."
@@ -148,6 +164,17 @@ async function verifyWebSurfaceBehavior(browser) {
   await verifyNovelRankingClampHistory(browser);
   await verifyNovelManageExitStopsPolling(browser);
   await verifyMobileGallery(browser);
+}
+
+async function verifyShortVideoWebControls(browser) {
+  await verifyShortVideoControls(browser);
+  await verifyShortVideoFeedWindow(browser);
+  await verifyShortVideoFeedWindowNegative(browser);
+  await verifyShortVideoSearchHints(browser);
+  await verifyShortVideoSearchOverlap(browser);
+  await verifyShortVideoSearchRetry(browser);
+  await verifyShortVideoSuggestionSelection(browser);
+  await verifyShortVideoControlsNegative(browser);
 }
 
 async function verifyShortVideoSearchHints(browser) {
@@ -278,8 +305,8 @@ async function verifyFanhaoRankingsEntry(browser, { appSource } = {}) {
       if (url.pathname !== "/api/rankings") await new Promise(resolve => setTimeout(resolve, 250));
       const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 0);
       const coverTraits = [
-        { ltx: true, ltxLocal: true, embeddedChinese: true, uncensored: true, hasSidecar: true, hasChineseSidecar: true, quality4k: true },
-        { ltx: true, hasSidecar: true, quality1080p: true },
+        { ltx: true, ltxLocal: true, embeddedChinese: true, uncensored: true, localUncensoredMarker: true, hasSidecar: true, hasChineseSidecar: true, quality4k: true },
+        { ltx: true, uncensored: true, uncensoredAi: true, localUncensoredMarker: false, hasSidecar: true, quality1080p: true },
         { hasChineseSidecar: true, quality720p: true }
       ];
       const rows = Array.from({ length: Math.min(limit, 130 - offset) }, (_, index) => ({
@@ -521,7 +548,7 @@ async function assertShortControlRetained(page, selector, { focus = true, raw } 
   if (raw !== undefined) assert.equal(actual.raw, raw, 'accepted results must retain unsubmitted raw search text');
 }
 
-async function shortControlFixture(browser, { bundle } = {}) {
+async function shortControlFixture(browser, { bundle, readLibraryAdmin } = {}) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const reads = [], mutations = [], errors = [], gates = [];
   let responseNumber = 0, bundleLoads = 0;
@@ -554,7 +581,9 @@ async function shortControlFixture(browser, { bundle } = {}) {
       payload = { authors: [{ secUid: `control-author-${number}`, name: `Control author ${number}`, count: number }],
         total: 30 + number, scopeTotal: 40 + number, bannedTotal: 50 + number, unlikedTotal: 60 + number, hasMore: false };
     } else payload = await fixtureApi(url);
-    await route.fulfill({ status: gate?.failure ? 503 : 200, json: payload }).catch(error => {
+    const headers = readLibraryAdmin && url.pathname === '/api/short-videos'
+      ? { 'X-FanHao-Account-Owner': 'guest', 'X-FanHao-Library-Admin': readLibraryAdmin() ? '1' : '0' } : undefined;
+    await route.fulfill({ status: gate?.failure ? 503 : 200, headers, json: payload }).catch(error => {
       if (!/already handled|Target closed|Invalid InterceptionId|cancel/i.test(String(error))) throw error;
     });
     gate?.finish();
@@ -644,13 +673,20 @@ async function verifyShortVideoFeedWindow(browser, { bundle } = {}) {
     return fixture.hold(matches, "", { videos: videos(offset, count), total: lateOffset + pageSize, hasMore, source: "all" });
   };
   const initial = read(0, firstCount, true), append = read(firstCount, pageSize, true), late = read(lateOffset, pageSize, false);
+  const revisedCover = "/fixture-cover.svg?revision=2";
   const replacement = fixture.hold(url => url.pathname === "/api/short-videos" && url.searchParams.get("source") === "liked", "", {
-    videos: [{ ...fixtureVideo("feed-window-hidden"), coverUrl: "" }, fixtureVideo("feed-window-replacement")], total: 2, hasMore: false, source: "liked"
+    videos: [{ ...fixtureVideo("feed-window-hidden"), coverUrl: "" },
+      { ...fixtureVideo("feed-window-0"), coverUrl: revisedCover }, fixtureVideo("feed-window-replacement")],
+    total: 3, hasMore: false, source: "liked"
   });
   try {
+    await page.route(url => url.pathname === "/fixture-cover.svg", route => {
+      const size = new URL(route.request().url()).searchParams.has("revision") ? 24 : 12;
+      return route.fulfill({ contentType: "image/svg+xml", body: `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><rect width="100%" height="100%" fill="teal"/></svg>` });
+    });
     await page.addInitScript(offset => {
       const filter = Array.prototype.filter;
-      const metrics = window.__feedWindow = { counting: false, scans: 0, visited: 0, staleReply: false };
+      const metrics = window.__feedWindow = { counting: false, scans: 0, visited: 0, repeatedCoverWrites: 0, staleReply: false };
       Array.prototype.filter = function (callback, thisArg) {
         if (metrics.counting && this[0]?.id === "feed-window-0") {
           metrics.scans++;
@@ -658,6 +694,12 @@ async function verifyShortVideoFeedWindow(browser, { bundle } = {}) {
         }
         return Reflect.apply(filter, this, [callback, thisArg]);
       };
+      const source = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+      Object.defineProperty(HTMLImageElement.prototype, "src", { ...source, set(value) {
+        if (metrics.counting && this.isConnected && this.dataset.videoId?.startsWith("feed-window-")
+          && this.getAttribute("src") === value) metrics.repeatedCoverWrites++;
+        source.set.call(this, value);
+      } });
       const fetch = window.fetch.bind(window);
       window.fetch = async (input, options = {}) => {
         const url = new URL(typeof input === "string" ? input : input.url || input, location.href);
@@ -675,27 +717,58 @@ async function verifyShortVideoFeedWindow(browser, { bundle } = {}) {
     await shortControlRequest(initial); initial.release(); await initial.done;
     const grid = page.locator(".short-video-virtual-grid"), cards = grid.locator(".short-video-card");
     const card = id => grid.locator(`.short-video-card[data-video-id="${id}"]`);
+    const originalCoverSelector = '.short-video-cover-image[data-video-id="feed-window-0"]';
     await cards.first().waitFor();
+    await page.waitForFunction(selector => document.querySelector(selector)?.naturalWidth === 12, originalCoverSelector);
+    const originalCover = await grid.locator(originalCoverSelector).elementHandle();
     assert.equal(await card("feed-window-4").count(), 0);
     await page.evaluate(() => new Promise(resolve => requestIdleCallback(resolve, { timeout: 250 })));
     const steady = await grid.evaluate(async element => {
       const cardId = () => element.querySelector(".short-video-card")?.dataset.videoId;
       const firstCard = cardId(), height = parseFloat(element.style.height);
       const top = element.getBoundingClientRect().top + scrollY;
+      scrollTo(0, top + height / 5);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return { firstCard, height, top };
+    });
+    await page.waitForFunction(() => [...document.querySelectorAll(".short-video-cover-image.is-loaded")].some(image => image.naturalWidth > 0));
+    const scroll = await grid.evaluate(async (element, { top, height }) => {
+      const imageSelector = ".short-video-cover-image.is-loaded";
+      let retainedLoadedCovers = 0;
       __feedWindow.counting = true;
-      for (let step = 0; step < 30; step++) {
+      for (let step = 1; step <= 30; step++) {
+        const loaded = [...element.querySelectorAll(imageSelector)].filter(image => image.naturalWidth > 0);
         scrollTo(0, top + height / 5 + 160 * step);
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        retainedLoadedCovers += loaded.filter(image => element.contains(image)).length;
       }
       __feedWindow.counting = false;
-      return { firstCard, currentCard: cardId(), mounted: element.querySelectorAll(".short-video-card").length, height,
-        scans: __feedWindow.scans, visited: __feedWindow.visited };
-    });
-    console.log("MEASURE short-video feed scroll", JSON.stringify({ ...steady, accepted: firstCount, reads: reads.length }));
-    assert.notEqual(steady.firstCard, steady.currentCard, "the real scroll must change the mounted window");
-    assert(steady.mounted > 0 && steady.mounted <= 60, "the deep feed must stay virtualized");
+      return { currentCard: element.querySelector(".short-video-card")?.dataset.videoId,
+        mounted: element.querySelectorAll(".short-video-card").length, retainedLoadedCovers,
+        scans: __feedWindow.scans, visited: __feedWindow.visited, repeatedCoverWrites: __feedWindow.repeatedCoverWrites };
+    }, steady);
+    console.log("MEASURE short-video feed scroll", JSON.stringify({ ...steady, ...scroll, accepted: firstCount, reads: reads.length }));
+    assert.notEqual(steady.firstCard, scroll.currentCard, "the real scroll must change the mounted window");
+    assert(scroll.mounted > 0 && scroll.mounted <= 60, "the deep feed must stay virtualized");
     assert.equal(reads.length, 1, "scrolling within accepted results must not start another read");
-    assert.deepEqual([steady.scans, steady.visited], [0, 0], "steady virtual scrolling must reuse the accepted cover projection");
+    assert.deepEqual([scroll.scans, scroll.visited], [0, 0], "steady virtual scrolling must reuse the accepted cover projection");
+    assert(scroll.retainedLoadedCovers > 0, "the moving window must retain decoded covers across scroll steps");
+    assert.equal(scroll.repeatedCoverWrites, 0, "retained covers must not be assigned the same source again during scrolling");
+
+    assert.equal(await originalCover.evaluate(image => image.isConnected), false, "deep scrolling must retire the first cover node");
+    await grid.evaluate((element, selector) => {
+      const observer = new MutationObserver(() => {
+        const image = element.querySelector(selector);
+        if (!image) return;
+        observer.disconnect();
+        __feedWindow.remount = { src: image.getAttribute("src"), loaded: image.classList.contains("is-loaded") };
+      });
+      observer.observe(element, { childList: true, subtree: true });
+      scrollTo(0, 0);
+    }, originalCoverSelector);
+    await page.waitForFunction(() => __feedWindow.remount);
+    assert.deepEqual(await page.evaluate(() => __feedWindow.remount), { src: coverUrl(0), loaded: true },
+      "a cached cover must already have its source when the new node mounts");
 
     const oldGrid = await grid.elementHandle();
     const scrollToEnd = () => grid.evaluate(element => scrollTo(0, scrollY + element.getBoundingClientRect().bottom));
@@ -713,11 +786,15 @@ async function verifyShortVideoFeedWindow(browser, { bundle } = {}) {
     await shortControlRequest(replacement); replacement.release(); await replacement.done;
     await card("feed-window-replacement").waitFor();
     assert.equal(await oldGrid.evaluate(element => element.isConnected), false);
+    await page.waitForFunction(({ selector, source }) => {
+      const image = document.querySelector(selector);
+      return image?.getAttribute("src") === source && image.naturalWidth === 24;
+    }, { selector: originalCoverSelector, source: revisedCover });
     const acceptedRoute = page.url();
     late.release(); await late.done;
     await page.waitForFunction(() => __feedWindow.staleReply);
     await shortControlFrames(page);
-    assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.videoId)), ["feed-window-replacement"]);
+    assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.videoId)), ["feed-window-0", "feed-window-replacement"]);
     assert.equal(page.url(), acceptedRoute, "a parsed late append must not retake the newer source");
     await fixture.clean();
   } finally { await fixture.close(); }
@@ -768,16 +845,96 @@ async function verifyShortVideoSearchRetry(browser) {
   } finally { await fixture.close(); }
 }
 
+async function verifyShortVideoSuggestionSelection(browser) {
+  const fixture = await shortControlFixture(browser), { page } = fixture;
+  const holdSuggestion = (query, label) => fixture.hold(
+    url => url.pathname === '/api/short-videos/suggestions' && url.searchParams.get('q') === query,
+    '', { suggestions: [{ kind: 'title', label, query: label }] }
+  );
+  const submittedQuery = async () => {
+    const search = page.waitForRequest(request => {
+      const url = new URL(request.url());
+      return url.pathname === '/api/short-videos' && url.searchParams.has('q');
+    });
+    await page.locator(shortVideoSearchInput).press('Enter');
+    return new URL((await search).url()).searchParams.get('q');
+  };
+  try {
+    const former = holdSuggestion('first draft', 'Former suggestion');
+    const pending = holdSuggestion('new draft', 'Late suggestion');
+    await page.goto(`${baseUrl}/short-videos`, { waitUntil: 'domcontentloaded' });
+    await page.locator('.short-video-card').first().waitFor();
+    const input = page.locator(shortVideoSearchInput);
+    await input.fill('first draft');
+    await shortControlRequest(former);
+    former.release();
+    const formerOption = page.getByRole('option', { name: /Former suggestion/ });
+    await formerOption.waitFor();
+    await input.press('ArrowDown');
+    assert.equal(await formerOption.getAttribute('aria-selected'), 'true');
+
+    await input.fill('new draft');
+    await shortControlRequest(pending);
+    assert.equal(await submittedQuery(), 'new draft', 'Enter must submit the current draft while its suggestions are pending');
+    assert.equal(await input.getAttribute('aria-expanded'), 'false');
+    assert.equal(await input.getAttribute('aria-activedescendant'), null);
+    pending.release();
+    await pending.done;
+    await page.waitForFunction(() => new URL(location.href).searchParams.get('q') === 'new draft');
+    await shortControlFrames(page);
+    assert.equal(await input.getAttribute('aria-expanded'), 'false', 'a late suggestion reply must keep the submitted search closed');
+
+    const current = holdSuggestion('fresh draft', 'Current suggestion');
+    await input.fill('fresh draft');
+    await shortControlRequest(current);
+    current.release();
+    await page.getByRole('option', { name: /Current suggestion/ }).waitFor();
+    await input.press('ArrowDown');
+    assert.equal(await submittedQuery(), 'Current suggestion', 'Enter must still select a suggestion for the current draft');
+    await fixture.clean();
+    console.log('short-video-search: stale selection and late suggestion replies passed');
+  } finally { await fixture.close(); }
+}
+
 async function verifyShortVideoAuthorControl(browser) {
-  const fixture = await shortControlFixture(browser), { page, reads } = fixture;
+  let libraryAdmin = false;
+  const fixture = await shortControlFixture(browser, { readLibraryAdmin: () => libraryAdmin }), { page, reads } = fixture;
   const selector = 'select[aria-label="作者作品状态筛选"]';
+  const works = page.locator('.short-video-virtual-grid');
+  const firstCard = page.locator('.short-video-card').first();
+  const profile = page.locator('.short-video-author-page-head');
+  const workCount = page.locator('.short-video-author-workspace-tab small');
+  const resolveRequests = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/short-videos/authors/resolve') resolveRequests.push(request.url());
+  });
+  const isDeletedRead = url => url.pathname === '/api/short-videos' && url.searchParams.get('deleted') === '1';
   try {
     await page.goto(`${baseUrl}/short-videos/authors/fixture-author-7?sort=published`, { waitUntil: 'domcontentloaded' });
-    await page.locator(selector).waitFor(); await page.locator('.short-video-card').first().waitFor();
+    await firstCard.waitFor();
+    await page.locator(shortVideoSortControl).focus();
+    const sortControl = await captureShortControl(page, shortVideoSortControl);
+    assert.equal(await page.locator(selector).count(), 0, 'the privileged filter stays absent while library access is unavailable');
+    const grant = fixture.hold(url => url.pathname === '/api/short-videos' && url.searchParams.get('sort') === 'publishedAsc');
+    await sortControl.press('ArrowDown');
+    await shortControlRequest(grant);
+    libraryAdmin = true;
+    grant.release();
+    await page.locator(selector).waitFor();
+    await assertShortControlRetained(page, shortVideoSortControl);
     await page.locator(selector).focus();
     const control = await captureShortControl(page, selector);
-    const failure = fixture.hold(url => url.pathname === '/api/short-videos' && url.searchParams.get('deleted') === '1', 'private status read failed');
+    const initialProfile = await profile.elementHandle();
+    const initialWorks = await works.elementHandle();
+    const initialCard = await firstCard.elementHandle();
+    const initialCount = await workCount.textContent();
+    const initialResolveCount = resolveRequests.length;
+    const failure = fixture.hold(isDeletedRead, 'private status read failed');
     await control.press('ArrowDown'); await shortControlRequest(failure);
+    await shortControlFrames(page);
+    for (const element of [initialProfile, initialWorks, initialCard]) {
+      assert(await element.evaluate(node => node.isConnected), 'a pending status read must not rebuild the profile or accepted works');
+    }
     const input = page.locator(shortVideoSearchInput), raw = '  草稿 V2 尚未提交  ';
     await input.focus(); await input.dispatchEvent('compositionstart');
     await input.fill(raw);
@@ -790,6 +947,8 @@ async function verifyShortVideoAuthorControl(browser) {
     });
     failure.release();
     await page.locator('.short-video-toast').filter({ hasText: 'private status read failed' }).waitFor();
+    assert.equal(await control.evaluate(node => node.value), 'all', 'failure restores the status corresponding to the accepted works');
+    assert(await initialWorks.evaluate(node => node.isConnected), 'failure keeps the accepted works mounted');
     await assertShortControlRetained(page, selector, { focus: false, raw });
     assert.deepEqual(await page.evaluate(() => {
       const probe = globalThis.__shortInputProbe, input = probe.input;
@@ -800,8 +959,8 @@ async function verifyShortVideoAuthorControl(browser) {
     const count = reads.length; await shortControlFrames(page);
     assert.equal(reads.length, count, 'ending composition must not submit the raw draft');
     await control.focus();
-    const retry = fixture.hold(url => url.pathname === '/api/short-videos' && !url.searchParams.has('deleted'));
-    await control.press('ArrowUp'); await shortControlRequest(retry);
+    const retry = fixture.hold(isDeletedRead);
+    await control.press('ArrowDown'); await shortControlRequest(retry);
     await input.focus(); await input.dispatchEvent('compositionstart');
     await input.evaluate(node => { node.setSelectionRange(2, 7, 'backward'); globalThis.__shortInputProbe.blur = 0; });
     retry.release();
@@ -817,8 +976,53 @@ async function verifyShortVideoAuthorControl(browser) {
     await input.dispatchEvent('compositionend');
     const option = await control.evaluate(node => node.options[1].textContent);
     assert.match(option, new RegExp(String(20 + number)), 'deleted count must refresh on the original option node');
+    assert.equal(await workCount.textContent(), initialCount, 'filtering deleted works must preserve the full author work count');
+    assert(await initialProfile.evaluate(node => node.isConnected), 'successful filter ACK must retain the author header');
+    assert.equal(await initialWorks.evaluate(node => node.isConnected), false, 'successful filter ACK replaces the works');
+    assert.equal(new URL(page.url()).searchParams.get('deleted'), '1');
+
+    await control.focus();
+    await control.press('ArrowUp');
+    await page.waitForFunction(() => !new URL(location.href).searchParams.has('deleted'));
+    await shortControlFrames(page);
+    assert(await initialProfile.evaluate(node => node.isConnected), 'switching back to all works also retains the author header');
+    assert.equal(resolveRequests.length, initialResolveCount, 'status changes must not issue another author lookup');
     assert(reads.every(({ url }) => !url.searchParams.has('q')), 'author status reads must use the committed empty query');
     assert.equal(new URL(page.url()).searchParams.has('q'), false);
+    await fixture.clean();
+  } finally { await fixture.close(); }
+}
+
+async function verifyShortVideoAuthorProfileDuringStatusChange(browser) {
+  const fixture = await shortControlFixture(browser, { readLibraryAdmin: () => true }), { page } = fixture;
+  try {
+    const profile = fixture.hold(url => url.pathname === '/api/short-videos/authors/resolve', '', {
+      author: { secUid: 'fixture-author-7', name: 'Fixture author', signature: 'Late author profile', count: 11 }
+    });
+    const deleted = fixture.hold(url => url.pathname === '/api/short-videos' && url.searchParams.get('deleted') === '1');
+    await page.goto(`${baseUrl}/short-videos/authors/fixture-author-7`, { waitUntil: 'domcontentloaded' });
+    await shortControlRequest(profile);
+    const card = page.locator('.short-video-card').first();
+    await card.waitFor();
+    const initialCard = await card.elementHandle();
+    const control = page.getByRole('combobox', { name: '作者作品状态筛选' });
+    await control.selectOption('deleted');
+    await shortControlRequest(deleted);
+    profile.release();
+    await page.getByText('Late author profile', { exact: true }).waitFor();
+    assert(await initialCard.evaluate(node => node.isConnected), 'a late author profile must not replace the accepted works');
+
+    const latest = fixture.hold(url => url.pathname === '/api/short-videos' && !url.searchParams.has('deleted'));
+    await control.selectOption('all');
+    await shortControlRequest(latest);
+    latest.release();
+    await latest.done;
+    await page.locator('.short-video-card[data-video-id="control-3-0"]').waitFor();
+    deleted.release();
+    await deleted.done;
+    await shortControlFrames(page);
+    assert.equal(await card.getAttribute('data-video-id'), 'control-3-0', 'a superseded status read cannot replace the latest works');
+    assert.equal(new URL(page.url()).searchParams.has('deleted'), false);
     await fixture.clean();
   } finally { await fixture.close(); }
 }
@@ -874,6 +1078,7 @@ async function verifyShortVideoControls(browser) {
   assert(!suppliedBaseUrl, 'short-video controls need their own private fixture server');
   await verifyShortVideoFeedControl(browser);
   await verifyShortVideoAuthorControl(browser);
+  await verifyShortVideoAuthorProfileDuringStatusChange(browser);
   await verifyShortVideoAccountControl(browser);
   console.log('short-video-controls: 3 native control profiles, raw drafts, current failure, source ABA and retired handlers passed');
 }
@@ -903,6 +1108,11 @@ async function verifyShortVideoFeedWindowNegative(browser) {
   await assert.rejects(verifyShortVideoFeedWindow(browser, { bundle }),
     { name: "AssertionError", message: /steady virtual scrolling must reuse the accepted cover projection/ });
   console.log("short-video feed window: negative control detected repeated cover projection work");
+  const duplicateCoverBundle = await shortVideoBundleWithReplacement("list-window",
+    'const mountedSource = image?.getAttribute("src");', "const mountedSource = null;");
+  await assert.rejects(verifyShortVideoFeedWindow(browser, { bundle: duplicateCoverBundle }),
+    { name: "AssertionError", message: /retained covers must not be assigned the same source again during scrolling/ });
+  console.log("short-video feed window: negative control detected repeated mounted cover writes");
 }
 
 async function verifyShortVideoControlsNegative(browser) {
@@ -2115,26 +2325,50 @@ async function verifyAndroidUpdateLifecycle(browser) {
 
 async function verifyAndroidStartupSurface(browser) {
   const cases = [
-    { saved: { view: "tools", params: {} }, view: "tools", bottom: "tools", label: "我的", message: "正在准备我的页面", theme: "light" },
-    { saved: { view: "channel", params: { mode: "manga" } }, view: "channel", bottom: "photo", label: "韩漫", message: "正在打开漫画书库", theme: "dark" },
-    { saved: { view: "channel", params: { mode: "photo", photoView: "collections" } }, view: "channel", bottom: "photo", label: "套图", message: "正在打开套图", theme: "light" },
-    { saved: { view: "channel", params: { mode: "manga" } }, hash: "#people?scope=western", view: "people", bottom: "fanhao", label: "欧美", message: "正在打开欧美人物", theme: "dark" },
-    { saved: null, view: "people", bottom: "fanhao", label: "番号", message: "正在打开番号人物", theme: "light" }
+    {
+      saved: { view: "tools", params: {} }, view: "tools", bottom: "tools", label: "我的",
+      message: "正在准备我的页面", theme: "light", pathname: "/api/system/control",
+      payload: { ok: true, actions: [{ id: "sleep" }] }, ready: ".computer-control-section"
+    },
+    {
+      saved: { view: "channel", params: { mode: "manga" } }, view: "channel", bottom: "photo", label: "韩漫",
+      message: "正在打开漫画书库", theme: "dark", pathname: "/api/image-library/items",
+      query: { mode: "manga", offset: "0" }, payload: { mode: "manga", items: [], total: 0 },
+      readyText: "还没有缓存漫画。"
+    },
+    {
+      saved: { view: "channel", params: { mode: "photo", photoView: "collections" } },
+      view: "channel", bottom: "photo", label: "套图", message: "正在打开套图", theme: "light",
+      pathname: "/api/image-library/items",
+      query: { mode: "photo", photoView: "collections", collectionPage: "1", offset: "0" },
+      payload: { mode: "photo", photoView: "collections", collectionPage: true, items: [], total: 0 },
+      readyText: "还没有索引到套图。"
+    },
+    {
+      saved: { view: "channel", params: { mode: "manga" } }, hash: "#people?scope=western",
+      view: "people", bottom: "fanhao", label: "欧美", message: "正在打开欧美人物", theme: "dark",
+      pathname: "/api/library", query: { scope: "western", peopleRevision: null }, readyText: "Western Star"
+    },
+    {
+      saved: null, view: "people", bottom: "fanhao", label: "番号", message: "正在打开番号人物",
+      theme: "light", pathname: "/api/library", query: { scope: null, peopleRevision: "" }, readyText: "测试女优",
+      mainLibrary: true
+    }
   ];
+  const contentPaths = new Set(cases.map(scenario => scenario.pathname));
   for (const scenario of cases) {
     const page = await browser.newPage({ viewport: { width: 412, height: 820 } });
     const errors = [];
+    const contentReads = [];
+    const matchesRead = (url) => url.pathname === scenario.pathname
+      && Object.entries(scenario.query || {}).every(([key, value]) => url.searchParams.get(key) === value);
     page.on("pageerror", (error) => errors.push(error.message));
     let releaseScript;
     let releaseCatalog;
-    let releaseLibrary;
+    let releaseContent;
     const scriptGate = new Promise((resolve) => { releaseScript = resolve; });
     const catalogGate = new Promise((resolve) => { releaseCatalog = resolve; });
-    const libraryGate = new Promise((resolve) => { releaseLibrary = resolve; });
-    let markCatalog;
-    let markLibrary;
-    const catalogRequested = new Promise((resolve) => { markCatalog = resolve; });
-    const libraryRequested = new Promise((resolve) => { markLibrary = resolve; });
+    const contentGate = new Promise((resolve) => { releaseContent = resolve; });
     try {
       await page.addInitScript(({ saved, theme }) => {
         localStorage.clear();
@@ -2148,24 +2382,30 @@ async function verifyAndroidStartupSurface(browser) {
         await route.continue();
       });
       await page.route((url) => url.pathname === "/api/modules", async (route) => {
-        markCatalog();
         await catalogGate;
         await route.continue();
       });
-      await page.route((url) => url.pathname === "/api/library", async (route) => {
-        markLibrary();
-        await libraryGate;
+      await page.route((url) => contentPaths.has(url.pathname), async (route) => {
+        const url = new URL(route.request().url());
+        contentReads.push({ url, method: route.request().method() });
+        if (matchesRead(url)) {
+          await contentGate;
+          return route.fulfill({ json: scenario.payload ?? await fixtureApi(url) });
+        }
         await route.continue();
       });
       await page.goto(`${baseUrl}/android-client/index.html${scenario.hash || ""}`, { waitUntil: "commit" });
       await page.locator("#appStartup").waitFor({ state: "visible", timeout: 5000 });
       assert.equal(await page.locator(".app-shell").isVisible(), false, "static HTML must not expose the old homepage before the application script loads");
       assert.equal(await page.locator(".bottom-nav").isVisible(), false, "the uninitialized default navigation must not be exposed to sighted or keyboard users");
+      const startupRequests = Promise.all([
+        page.waitForRequest((request) => new URL(request.url()).pathname === "/api/modules", { timeout: 10000 }),
+        page.waitForRequest((request) => matchesRead(new URL(request.url())), { timeout: 10000 })
+      ]);
       releaseScript();
-      await Promise.race([catalogRequested, page.waitForTimeout(10000).then(() => { throw new Error("Android startup did not request its catalog"); })]);
+      await startupRequests;
       assert.equal(await page.locator("#appStartupMessage").textContent(), scenario.message, "startup feedback must describe the restored route, with deep links taking precedence");
       assert.equal(await page.locator("html").getAttribute("data-theme"), scenario.theme, "the startup surface must use the selected application theme");
-      await Promise.race([libraryRequested, page.waitForTimeout(10000).then(() => { throw new Error("Android startup did not request its library"); })]);
       await page.locator("#appStartup").waitFor({ state: "hidden", timeout: 5000 });
       assert.equal(await page.locator(".bottom-nav").isVisible(), true, "bundled navigation must be ready before either remote startup dependency resolves");
       const currentNav = page.locator(".bottom-nav > button[aria-current='page']");
@@ -2177,23 +2417,38 @@ async function verifyAndroidStartupSurface(browser) {
       for (const selector of [".library-channel-strip", ".quick-strip", "#statusCard", "#omniSection"]) {
         assert.equal(await page.locator(selector).isVisible(), false, `${selector} must stay hidden after the initial route is revealed`);
       }
-      if (scenario.view === "people" && !scenario.hash) {
+      if (scenario.mainLibrary) {
         assert.equal(await page.locator(".route-loading").isVisible(), true, "uncached main people must show loading, not a false empty library");
       }
       if (scenario.view === "tools") {
         await page.evaluate(() => { window.startupToolsNode = document.querySelector(".tools-profile-header"); });
       }
+      const responses = Promise.all([
+        page.waitForResponse((response) => new URL(response.url()).pathname === "/api/modules", { timeout: 10000 }),
+        page.waitForResponse((response) => matchesRead(new URL(response.url())), { timeout: 10000 })
+      ]);
       releaseCatalog();
-      releaseLibrary();
-      await page.waitForFunction(() => document.querySelector("#statusText")?.textContent === "已连接");
-      if (scenario.view === "tools") {
-        assert.equal(await page.evaluate(() => window.startupToolsNode === document.querySelector(".tools-profile-header")), true, "successful background bootstrap must not replace the active local tools DOM");
+      releaseContent();
+      for (const response of await responses) {
+        assert(response.ok(), `startup ${scenario.label} response ${new URL(response.url()).pathname} returned ${response.status()}`);
+        assert.equal(await response.finished(), null);
       }
+      if (scenario.ready) await page.locator(scenario.ready).waitFor({ state: "visible", timeout: 5000 });
+      if (scenario.readyText) {
+        await page.locator("#viewContent").getByText(scenario.readyText, { exact: true }).first().waitFor({ state: "visible", timeout: 5000 });
+      }
+      if (scenario.mainLibrary) await page.waitForFunction(() => document.querySelector("#statusText")?.textContent === "已连接");
+      if (scenario.view === "tools") {
+        assert.equal(await page.evaluate(() => window.startupToolsNode === document.querySelector(".tools-profile-header")), true, "catalog and capability results must retain the active local tools DOM");
+      }
+      assert.equal(contentReads.length, 1, `startup ${scenario.label} must fetch only its own content: ${contentReads.map(({ url }) => url.pathname + url.search).join(", ")}`);
+      assert.equal(contentReads[0].method, "GET");
+      assert(matchesRead(contentReads[0].url));
       assert.deepEqual(errors, [], `startup ${scenario.label} must not raise page errors`);
     } finally {
       releaseScript();
       releaseCatalog();
-      releaseLibrary();
+      releaseContent();
       await page.close();
     }
   }
@@ -2235,6 +2490,7 @@ async function verifyAndroidOfflineStartup(browser) {
   ]) {
     const page = await browser.newPage({ viewport: { width: 412, height: 820 } });
     const errors = [];
+    const requests = [];
     page.on("pageerror", (error) => errors.push(error.message));
     try {
       await page.addInitScript((saved) => {
@@ -2242,12 +2498,20 @@ async function verifyAndroidOfflineStartup(browser) {
         localStorage.setItem("fanhao.serverUrl", location.origin);
         localStorage.setItem("fanhao.android.lastView", JSON.stringify(saved));
       }, saved);
-      await page.route((url) => url.pathname.startsWith("/api/"), (route) => route.fulfill({
-        status: 503, contentType: "application/json", body: JSON.stringify({ error: "fixture server unavailable" })
-      }));
+      await page.route((url) => url.pathname.startsWith("/api/"), (route) => {
+        requests.push(new URL(route.request().url()).pathname);
+        return route.fulfill({
+          status: 503, contentType: "application/json", body: JSON.stringify({ error: "fixture server unavailable" })
+        });
+      });
+      const offlineCatalog = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/modules", { timeout: 5000 });
       await page.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" });
       await page.locator("#appStartup").waitFor({ state: "hidden", timeout: 5000 });
-      await page.waitForFunction(() => document.querySelector("#statusText")?.textContent.includes("连接失败"));
+      const surface = saved.view === "tools" ? page.locator(".tools-profile-header")
+        : saved.params.mode === "manga" ? page.locator(".manga-connection-failure")
+        : page.locator("#viewContent .loading-row.error");
+      await surface.waitFor({ state: "visible", timeout: 5000 });
+      assert.equal((await offlineCatalog).status(), 503);
       assert.equal(await page.locator("#contentPanel").getAttribute("data-view"), saved.view, "an unavailable uncached library must not redirect the restored route to the legacy home");
       assert.equal(await page.locator("#settingsOverlay").isVisible(), false, "connection failure must not force a settings sheet over the user's route");
       assert.equal(await page.locator(".bottom-nav").isVisible(), true);
@@ -2259,6 +2523,7 @@ async function verifyAndroidOfflineStartup(browser) {
       assert.equal(await page.locator("html").getAttribute("data-theme"), "dark", "local settings must be usable while every API is unavailable");
       await page.locator("#settingsCloseButton").click();
       await page.locator("#settingsOverlay").waitFor({ state: "hidden" });
+      assert.equal(requests.includes("/api/library"), false, "offline local tools and independent content routes must not request the main library");
       assert.deepEqual(errors, [], `offline ${saved.params.mode || saved.view} must not raise unhandled errors`);
     } finally {
       await page.close();
@@ -2275,7 +2540,7 @@ async function verifyAndroidOfflineStartup(browser) {
       localStorage.clear();
       localStorage.setItem("fanhao.serverUrl", location.origin);
     });
-    await retryPage.route((url) => url.pathname === "/api/library" && !url.search, async (route) => {
+    await retryPage.route((url) => url.pathname === "/api/library", async (route) => {
       libraryRequests += 1;
       if (libraryRequests === 1 || offlineCacheMode) return route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"fixture library offline"}' });
       await retryGate;
@@ -2284,15 +2549,16 @@ async function verifyAndroidOfflineStartup(browser) {
     await retryPage.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" });
     const retry = retryPage.getByRole("button", { name: "重新连接", exact: true });
     await retry.waitFor({ state: "visible", timeout: 5000 });
-    fs.mkdirSync(path.join(root, ".codex-artifacts"), { recursive: true });
-    await retryPage.screenshot({ path: path.join(root, ".codex-artifacts", "228-offline-startup-fixture.png") });
     assert.equal(await retryPage.locator("#contentPanel").getAttribute("data-view"), "people");
+    const retryRequest = retryPage.waitForRequest((request) => new URL(request.url()).pathname === "/api/library", { timeout: 5000 });
     await retry.evaluate((button) => { button.click(); button.click(); });
+    await retryRequest;
     await retryPage.locator(".route-loading").waitFor({ state: "visible" });
-    await retryPage.waitForTimeout(80);
+    await retryPage.waitForFunction(() => document.querySelector("#statusText")?.textContent === "正在连接电脑端");
     assert.equal(libraryRequests, 2, "repeated retry taps must share one library request");
     releaseRetry();
     await retryPage.locator(".people-grid .index-person-card").first().waitFor({ state: "visible", timeout: 5000 });
+    assert.equal(libraryRequests, 2, "retry must not restart the main library load after the shared request succeeds");
     assert.equal(await retryPage.locator("#settingsOverlay").isVisible(), false);
     await retryPage.waitForFunction(async () => {
       const { readCachedJson } = await import("/android-client/js/cache.js");
@@ -2313,19 +2579,17 @@ async function verifyAndroidOfflineStartup(browser) {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   let releaseOld;
-  let markOld;
   const oldGate = new Promise((resolve) => { releaseOld = resolve; });
-  const oldRequested = new Promise((resolve) => { markOld = resolve; });
   try {
     await page.addInitScript(() => {
       localStorage.clear();
       localStorage.setItem("fanhao.serverUrl", location.origin);
-      localStorage.setItem("fanhao.android.lastView", JSON.stringify({ view: "tools", params: {} }));
+      localStorage.setItem("fanhao.android.lastView", JSON.stringify({ view: "people", params: {} }));
     });
+    await page.route((url) => url.origin !== baseUrl && !url.pathname.startsWith("/api/"), (route) => route.abort());
     await page.route((url) => url.pathname.startsWith("/api/"), async (route) => {
       const url = new URL(route.request().url());
-      if (url.pathname === "/api/library" && !url.search && url.origin === baseUrl) {
-        markOld();
+      if (url.pathname === "/api/library" && url.origin === baseUrl) {
         await oldGate;
       }
       if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "*" } });
@@ -2336,10 +2600,15 @@ async function verifyAndroidOfflineStartup(browser) {
       }
       await route.fulfill({ contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(payload) });
     });
+    const isOldLibraryRequest = (request) => {
+      const url = new URL(request.url());
+      return url.origin === baseUrl && url.pathname === "/api/library";
+    };
+    const oldRequested = page.waitForRequest(isOldLibraryRequest, { timeout: 5000 });
     await page.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" });
     await oldRequested;
+    await page.locator(".bottom-nav [data-module-id='tools']").click();
     await page.locator(".tools-profile-header").waitFor({ state: "visible", timeout: 5000 });
-    await page.evaluate(() => { window.startupToolsNode = document.querySelector(".tools-profile-header"); });
     await page.locator(".tools-settings-section button").first().click();
     const nextBase = baseUrl.replace("127.0.0.1", "localhost");
     await page.locator("#serverUrl").fill(nextBase);
@@ -2348,8 +2617,10 @@ async function verifyAndroidOfflineStartup(browser) {
     await page.locator("#settingsCloseButton").click();
     await page.locator("#settingsOverlay").waitFor({ state: "hidden" });
     await page.evaluate(() => { window.startupToolsNode = document.querySelector(".tools-profile-header"); });
+    const oldResponse = page.waitForResponse((response) => isOldLibraryRequest(response.request()), { timeout: 5000 });
     releaseOld();
-    await page.waitForTimeout(150);
+    assert.equal(await (await oldResponse).finished(), null);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await page.evaluate(() => window.startupToolsNode === document.querySelector(".tools-profile-header")), true, "late background library completion must not rebuild an active local tool");
     await page.locator(".bottom-nav [data-home-switcher]").click();
     await page.locator(".people-grid").waitFor({ state: "visible", timeout: 5000 });
@@ -2379,6 +2650,7 @@ async function verifyAndroidReconnectFlow(browser) {
       localStorage.setItem("fanhao.serverUrl", location.origin);
       localStorage.setItem("fanhao.android.lastView", JSON.stringify({ view: "channel", params: { mode: "manga" } }));
     });
+    await page.route((url) => url.origin !== baseUrl && !url.pathname.startsWith("/api/"), (route) => route.abort());
     await page.route((url) => url.pathname.startsWith("/api/"), async (route) => {
       const url = new URL(route.request().url());
       const headers = { "access-control-allow-origin": "*", "access-control-allow-headers": "*" };
@@ -2402,7 +2674,7 @@ async function verifyAndroidReconnectFlow(browser) {
     });
     await page.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" });
     await page.locator(".manga-connection-failure").waitFor({ state: "visible", timeout: 5000 });
-    await page.waitForFunction(() => document.querySelector("#statusText")?.textContent.includes("连接失败"));
+    assert.equal(libraryRequests, 0, "a failed cold manga route must not load the main library");
     await page.evaluate(() => document.querySelector("#profileSettingsButton").click());
     const connect = page.locator("#connectServerButton");
     await connect.waitFor({ state: "visible" });
@@ -2410,8 +2682,6 @@ async function verifyAndroidReconnectFlow(browser) {
       { url: "http://192.168.31.86:29998", label: "192.168.31.86" },
       { url: "http://xc213618.ddns.me:29998", label: "xc213618.ddns.me" }
     ], "the content-service section must show exactly the requested LAN and DDNS presets, not the obsolete private addresses");
-    fs.mkdirSync(path.join(root, ".codex-artifacts"), { recursive: true });
-    await page.locator(".settings-connection-group").screenshot({ path: path.join(root, ".codex-artifacts", "android-content-server-defaults.png") });
     const initialLibraryRequests = libraryRequests;
     const initialMangaRequests = mangaRequests;
     mode = "online";
@@ -2422,7 +2692,6 @@ async function verifyAndroidReconnectFlow(browser) {
     assert.equal(await connect.isDisabled(), true, "same-source connection must disable its duplicate action while in flight");
     assert.equal(await page.locator("#connectForm").getAttribute("aria-busy"), "true");
     await page.locator(".channel-card.manga").waitFor({ state: "attached", timeout: 5000 });
-    await page.waitForTimeout(80);
     assert.equal(libraryRequests, initialLibraryRequests + 1, "submitting the unchanged address must actually reconnect exactly once");
     assert.equal(mangaRequests, initialMangaRequests + 1, "same-address reconnect must refresh the failed independent manga route exactly once");
     assert.equal(await page.locator("#serverUrl").inputValue(), baseUrl, "a scheme-less host:port must normalize and connect instead of being blocked by native URL validation");
@@ -4221,12 +4490,11 @@ async function verifyAndroidColdRestartBootstrapConvergence(browser) {
     stats: "0",
     users: "0"
   })}`;
+  const authoritativePath = `${expectedPath}&refresh=1`;
   const transportRequests = [];
   let serverActions = { liked: false, collected: false };
   const staleActions = { liked: false, collected: false };
-  let coldRequestStartedResolve;
   let releaseColdRequestResolve;
-  const coldRequestStarted = new Promise((resolve) => { coldRequestStartedResolve = resolve; });
   const releaseColdRequest = new Promise((resolve) => { releaseColdRequestResolve = resolve; });
   let holdColdRequest = false;
   let refreshMode = "fresh";
@@ -4254,10 +4522,7 @@ async function verifyAndroidColdRestartBootstrapConvergence(browser) {
   await context.route((url) => url.pathname === "/api/short-videos" && url.searchParams.get("q") === query, async (route) => {
     const requestUrl = new URL(route.request().url());
     transportRequests.push(`${requestUrl.pathname}${requestUrl.search}`);
-    if (holdColdRequest) {
-      coldRequestStartedResolve();
-      await releaseColdRequest;
-    }
+    if (holdColdRequest) await releaseColdRequest;
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -4345,8 +4610,14 @@ async function verifyAndroidColdRestartBootstrapConvergence(browser) {
   const coldErrors = [];
   coldPage.on("pageerror", (error) => coldErrors.push(error?.message || String(error)));
   try {
-    await coldPage.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" });
-    await coldRequestStarted;
+    const revalidationStarted = coldPage.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return request.method() === "GET" && `${url.pathname}${url.search}` === authoritativePath;
+    }, { timeout: 10000 });
+    await Promise.all([
+      revalidationStarted,
+      coldPage.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" })
+    ]);
     const coldCard = coldPage.locator(`[data-video-id='${videoId}']`);
     await coldCard.waitFor({ state: "visible", timeout: 10000 }).catch(async () => {
       assert.fail(`cold Android bootstrap did not render persisted data before revalidation: ${coldErrors.join(" | ")} / ${await coldPage.locator("#statusText").textContent()}`);
@@ -4377,7 +4648,6 @@ async function verifyAndroidColdRestartBootstrapConvergence(browser) {
     assert(observed.samples.some((sample) => sample.liked === true), "cold bootstrap observability must capture the authoritative apply");
     assert.equal(observed.transportCacheMissing, true, "cold authoritative data must not be persisted under its refresh=1 transport URL");
     assert.equal(targetedStable, true, "action-only cold convergence must patch the mounted card instead of rebuilding it");
-    const authoritativePath = `${expectedPath}&refresh=1`;
     const authoritativeRequests = transportRequests.filter((requestPath) => requestPath === authoritativePath);
     assert.equal(authoritativeRequests.length, 2, "warm seed plus cold double-render must issue one authoritative exact-list GET per process");
     assert.equal(transportRequests.some((requestPath) => requestPath === expectedPath), false, "Android revalidation transport must bypass stale list cache with refresh=1");
@@ -4398,7 +4668,8 @@ async function verifyAndroidColdRestartBootstrapConvergence(browser) {
         await stalePage.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" });
         const staleCard = stalePage.locator(`[data-video-id='${videoId}']`);
         await staleCard.waitFor({ state: "visible", timeout: 10000 });
-        await stalePage.waitForTimeout(900);
+        const retry = stalePage.locator("button.short-video-mobile-load-more").filter({ hasText: "点击重试" });
+        await retry.waitFor({ state: "visible", timeout: 5000 });
         assert.equal(await stalePage.locator(`[data-video-id='${videoId}'] .short-video-mobile-thumb-metric`).evaluate((node) => node.classList.contains("is-liked")), true,
           `${rejectedMode} authoritative retries must retain the last canonical true state instead of applying their stale false envelope`);
         await stalePage.locator(`[data-video-id='${videoId}'] .short-video-mobile-card`).click();
@@ -4622,23 +4893,13 @@ async function verifyAuthorIndexReturn(browser) {
     const openedAuthorId = await openedCard.getAttribute("data-short-video-author-id");
     await openedCard.click();
     await page.locator(".short-video-author-page-back").waitFor({ state: "visible", timeout: 30000 });
-    await page.locator(".short-video-author-page-back").focus();
-    await page.keyboard.press("Enter");
+    await page.goBack();
     const restored = await waitFor(() => authorWindow(page), (value) => value.authors >= before.authors && value.firstVisible >= before.firstVisible - 1, 30000).catch(async (error) => {
       const current = await authorWindow(page);
       throw new Error(`author return did not restore the loaded window: before=${JSON.stringify(before)} current=${JSON.stringify(current)} requests=${apiRequests.join(" | ")}`, { cause: error });
     });
     assert(Math.abs(restored.firstVisible - before.firstVisible) <= 1, "returning from an author detail must restore the same deep scroll anchor");
-    await waitForAuthorFocus(page, openedAuthorId, "keyboard return must restore focus to its triggering author card");
-
-    const historyCard = authorCards.nth(before.firstVisible + 8);
-    const historyAuthorId = await historyCard.getAttribute("data-short-video-author-id");
-    await historyCard.click();
-    await page.locator(".short-video-author-page-back").waitFor({ state: "visible", timeout: 30000 });
-    await page.goBack();
-    const historyRestored = await waitFor(() => authorWindow(page), (value) => value.authors >= before.authors && value.firstVisible >= before.firstVisible - 1, 30000);
-    assert(Math.abs(historyRestored.firstVisible - before.firstVisible) <= 1, "browser history return must restore the same deep scroll anchor");
-    await waitForAuthorFocus(page, historyAuthorId, "browser history return must restore focus to its triggering author card");
+    await waitForAuthorFocus(page, openedAuthorId, "browser history return must restore focus to its triggering author card");
   } finally {
     await page.close();
   }
@@ -4673,7 +4934,20 @@ async function verifyAuthorReturnDiscardsDelayedDetail(browser) {
 
 async function verifyAuthorReturnDiscardsDelayedError(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  let delayed;
   try {
+    await page.addInitScript(() => {
+      const fetchWithSignal = window.fetch.bind(window);
+      window.fetch = (resource, init) => {
+        const url = new URL(resource instanceof Request ? resource.url : resource, location.href);
+        if (url.pathname !== "/api/short-videos" || url.searchParams.get("author") !== window.__heldAuthorId) {
+          return fetchWithSignal(resource, init);
+        }
+        // Exercise a transport that delivers a late 503 even after the owner cancels.
+        window.__heldAuthorSignal = init?.signal;
+        return fetchWithSignal(resource, { ...init, signal: null });
+      };
+    });
     await page.goto(`${baseUrl}/short-videos?perf=1`, { waitUntil: "domcontentloaded" });
     await page.locator(".short-video-home").waitFor({ state: "visible", timeout: 30000 });
     await page.locator('.short-video-source-tab[data-source="authors"]').click({ force: true });
@@ -4682,22 +4956,28 @@ async function verifyAuthorReturnDiscardsDelayedError(browser) {
     const openedCard = authorCards.nth(40);
     await openedCard.scrollIntoViewIfNeeded();
     const openedAuthorId = await openedCard.getAttribute("data-short-video-author-id");
-    const delayed = deferNextAuthorDetail({ reject: true });
+    await page.evaluate((id) => { window.__heldAuthorId = id; }, openedAuthorId);
+    delayed = deferNextAuthorDetail({ reject: true });
     await openedCard.click();
     await delayed.requested;
     await page.goBack();
     await waitFor(() => authorWindow(page), (value) => value.authors === 96 && new URL(value.href).searchParams.get("source") === "authors", 30000);
     await waitForAuthorFocus(page, openedAuthorId, "immediate history return must restore focus before the delayed detail rejects");
+    assert.equal(await page.evaluate(() => window.__heldAuthorSignal?.aborted), true, "history return must cancel the retired author detail read");
     await page.waitForTimeout(120);
     const beforeReject = await authorIndexFingerprint(page);
     assert(beforeReject.scrollY > 0, "the delayed rejection test must restore a meaningful non-zero scroll position");
-    const rejectedResponse = page.waitForResponse((response) => response.status() === 503 && new URL(response.url()).searchParams.has("author"));
+    const rejectedResponse = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.status() === 503 && url.pathname === "/api/short-videos" && url.searchParams.get("author") === openedAuthorId;
+    }, { timeout: 5000 });
     delayed.release();
-    await rejectedResponse;
+    assert.equal(await (await rejectedResponse).finished(), null);
     await page.waitForTimeout(250);
     const afterReject = await authorIndexFingerprint(page);
     assert.deepEqual(afterReject, beforeReject, "a stale detail rejection must not change author count, URL, scroll, focus, status, or DOM");
   } finally {
+    delayed?.release();
     await page.close();
   }
 }
@@ -4709,13 +4989,15 @@ async function verifyDirectAuthorDeepLink(browser) {
     if (request.url().includes("/api/short-videos/authors?")) authorRequests.push(request.url());
   });
   try {
-    await page.goto(`${baseUrl}/short-videos/authors/fixture-author-7?perf=1`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${baseUrl}/short-videos/authors/fixture-author-7`, { waitUntil: "domcontentloaded" });
     await page.locator(".short-video-author-page-back").waitFor({ state: "visible", timeout: 30000 });
     assert.equal(authorRequests.length, 0, "a direct author deep link must not have an author-index snapshot");
-    await page.locator(".short-video-author-page-back").click();
-    await page.locator(".short-video-author-index-card-main").first().waitFor({ state: "visible", timeout: 30000 });
-    assert.equal(authorRequests.length, 1, "a direct author deep link must load a fresh author index instead of restoring a snapshot");
-    await waitForAuthorFocus(page, "", "direct author return must focus the author-list heading when no triggering card exists");
+    await page.getByRole("button", { name: "返回主页", exact: true }).click();
+    await page.waitForURL(`${baseUrl}/short-videos`);
+    const liked = page.locator('.short-video-source-tab[data-source="liked"]');
+    await liked.waitFor({ state: "visible", timeout: 30000 });
+    assert.equal(await liked.getAttribute("aria-pressed"), "true");
+    assert.equal(authorRequests.length, 0, "the return button loads the default feed without opening the author index");
   } finally {
     await page.close();
   }
@@ -5459,6 +5741,33 @@ async function verifyAndroidFavoriteServerSwitch(browser) {
   }
 }
 
+function shortVideoPlayerRail(page) {
+  return page.locator(".short-video-reel-panel.is-current .short-video-rail");
+}
+
+async function verifyShortVideoPlayerRail(rail) {
+  const buttons = rail.locator("button");
+  await buttons.first().waitFor({ state: "visible" });
+  const controls = await buttons.evaluateAll(nodes => nodes.map(button => {
+    const { top, bottom, left, width } = button.getBoundingClientRect();
+    const center = left + width / 2;
+    const hit = document.elementFromPoint(center, (top + bottom) / 2);
+    return { type: [...button.classList].find(name => name.startsWith("is-")), top, bottom, center,
+      obstruction: button.contains(hit) ? null : hit?.className || hit?.tagName || "outside viewport" };
+  }));
+  assert.deepEqual(controls.map(control => control.type), ["is-author", "is-like", "is-comment", "is-collect", "is-share", "is-listen", "is-more"]);
+  assert(controls.every((control, index) => control.top < control.bottom
+    && Math.abs(control.center - controls[0].center) < 1 && (!index || controls[index - 1].bottom <= control.top)),
+    "the primary rail controls share a centerline and stay in order without overlap");
+  assert.deepEqual(controls.filter(control => control.obstruction), [], "every visible rail action must receive clicks");
+}
+
+async function openShortVideoCollectionPicker(page, more) {
+  await more.click();
+  await page.locator(".short-video-more-action.is-collection").click();
+  await page.getByRole("dialog", { name: "加入清单" }).waitFor({ state: "visible" });
+}
+
 async function verifyShortVideoCollectionPickerBatch(browser) {
   fixtureCollections.clear();
   fixtureCollectionSequence = 0;
@@ -5469,7 +5778,8 @@ async function verifyShortVideoCollectionPickerBatch(browser) {
   addCollection("batch-back-first", "返回检验 1");
   addCollection("batch-back-next", "返回检验 2");
   const writes = [];
-  let createCount = 0;
+  const createBodies = [];
+  let createdReply = null;
   let failRetry = true;
   let failCreated = true;
   let releaseFirst, releaseBack;
@@ -5480,7 +5790,18 @@ async function verifyShortVideoCollectionPickerBatch(browser) {
   try {
     await page.route(url => url.origin === baseUrl && url.pathname.startsWith(collectionsPath), async route => {
       const url = new URL(route.request().url());
-      if (route.request().method() === "POST" && url.pathname === collectionsPath) createCount += 1;
+      if (route.request().method() === "POST" && url.pathname === collectionsPath) {
+        const body = route.request().postDataJSON();
+        createBodies.push(body);
+        if (!createdReply) {
+          createdReply = await (await route.fetch()).json();
+          return route.abort("failed");
+        }
+        if (!body.idempotencyKey || body.idempotencyKey !== createBodies[0].idempotencyKey) {
+          return route.fulfill({ status: 409, json: { error: "合成重名冲突" } });
+        }
+        return route.fulfill({ status: 201, json: createdReply });
+      }
       if (route.request().method() !== "PUT") return route.continue();
       const [, id, videoId] = /\/collections\/([^/]+)\/videos\/([^/]+)$/.exec(url.pathname) || [];
       writes.push({ id, videoId });
@@ -5498,8 +5819,10 @@ async function verifyShortVideoCollectionPickerBatch(browser) {
     await page.goto(`${baseUrl}/short-videos`, { waitUntil: "domcontentloaded" });
     await page.locator(".short-video-card .short-video-thumb-open").first().click();
     await page.setViewportSize({ width: 320, height: 740 });
-    const trigger = page.locator(".short-video-rail-button.is-collection");
-    await trigger.click();
+    const rail = shortVideoPlayerRail(page);
+    const more = rail.locator(".short-video-rail-button.is-more");
+    await verifyShortVideoPlayerRail(rail);
+    await openShortVideoCollectionPicker(page, more);
     const picker = page.getByRole("dialog", { name: "加入清单" });
     const filter = picker.getByRole("searchbox", { name: "搜索清单名称" });
     const visible = picker.locator(".short-video-collection-picker-item:visible");
@@ -5548,18 +5871,23 @@ async function verifyShortVideoCollectionPickerBatch(browser) {
       assert.deepEqual([...fixtureCollections.get(id).videoIds], [writes[0].videoId]);
     }
 
-    await trigger.click();
+    await openShortVideoCollectionPicker(page, more);
     await picker.getByRole("textbox", { name: "新清单名称" }).fill("合成待归档");
     await picker.getByRole("button", { name: "创建并加入" }).click();
+    await picker.getByText("Failed to fetch", { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(fixtureCollectionSequence, 1, "the first create committed before its receipt was lost");
+    assert.match(createBodies[0].idempotencyKey || "", /^[0-9a-f]{32}$/u);
+    await picker.getByRole("textbox", { name: "新清单名称" }).fill(" 合成待归档 ");
+    await picker.getByRole("button", { name: "创建并加入" }).click();
     await picker.getByText("合成写入失败", { exact: true }).waitFor();
-    assert.equal(createCount, 1);
+    assert.deepEqual(createBodies, [createBodies[0], createBodies[0]], "retrying the unchanged name sends the original create body");
     assert.equal(await picker.getByRole("textbox", { name: "新清单名称" }).isDisabled(), true);
     await picker.getByRole("button", { name: "重试加入" }).click();
     await picker.waitFor({ state: "detached" });
-    assert.equal(createCount, 1, "a successful create is never replayed after the add fails");
+    assert.equal(createBodies.length, 2, "a confirmed create is never replayed after the add fails");
     assert.deepEqual(writes.slice(-2).map(write => write.id), ["svc_fixture_1", "svc_fixture_1"]);
 
-    await trigger.click();
+    await openShortVideoCollectionPicker(page, more);
     await filter.fill("不存在的清单");
     await picker.getByText("没有匹配的清单", { exact: true }).waitFor();
     await filter.fill("其他清单 23");
@@ -5567,7 +5895,7 @@ async function verifyShortVideoCollectionPickerBatch(browser) {
     await picker.waitFor({ state: "detached" });
     assert.equal(writes.at(-1).id, "batch-other-23", "one-click add remains available after filtering");
 
-    await trigger.click();
+    await openShortVideoCollectionPicker(page, more);
     await filter.fill("返回检验");
     await multiple.click();
     await visible.first().click();
@@ -5592,6 +5920,114 @@ async function verifyShortVideoCollectionPickerBatch(browser) {
   }
 }
 
+async function verifyShortVideoCollectionRecovery(browser) {
+  fixtureCollections.clear();
+  fixtureCollectionSequence = 0;
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(5000);
+  const collectionsPath = "/api/short-videos/collections";
+  const pendingKey = "fanhao.short-videos.collection-creation-receipts.v1";
+  const accountRevisionKey = "fanhao.web.accountRevision.v1";
+  const writes = [], reads = [];
+  let created, creationKey, retiredReadSettled = false;
+  const staleRead = Promise.withResolvers();
+  const releaseStaleRead = Promise.withResolvers();
+  try {
+    await page.context().addCookies([{ name: "fixtureNovelLibraryAdmin", value: "1", url: baseUrl }]);
+    await page.route(url => url.origin === baseUrl && url.pathname.startsWith(collectionsPath), async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (request.method() === "POST" && url.pathname === collectionsPath) {
+        writes.push(request.method());
+        creationKey = request.postDataJSON().idempotencyKey;
+        created = (await (await route.fetch()).json()).collection;
+        return route.abort("failed");
+      }
+      if (request.method() === "PUT") {
+        writes.push(request.method());
+        await route.fetch();
+        return route.abort("failed");
+      }
+      if (!url.pathname.startsWith(`${collectionsPath}/creation-receipts/`)) return route.continue();
+      const key = url.pathname.split("/").at(-1), videoId = url.searchParams.get("videoId");
+      reads.push({ key, videoId, owner: request.headers()["x-fanhao-account-owner"] });
+      const retiredRead = reads.length === 1;
+      if (retiredRead) {
+        staleRead.resolve();
+        await releaseStaleRead.promise;
+      }
+      assert.equal(key, creationKey);
+      const entry = fixtureCollections.get(created.id);
+      if (!retiredRead && reads.length === 2) return route.fulfill({ status: 404, json: { error: "尚未找到这次清单创建回执" } });
+      try {
+        return await route.fulfill({ json: {
+          collection: { ...created, itemCount: entry.videoIds.size },
+          video: { id: videoId, title: "待加入的原视频", added: entry.videoIds.has(videoId) }
+        } });
+      } finally { if (retiredRead) retiredReadSettled = true; }
+    });
+
+    const feed = `${baseUrl}/short-videos`;
+    await page.goto(feed);
+    await page.locator(".short-video-card .short-video-thumb-open").first().click();
+    const more = shortVideoPlayerRail(page).locator(".short-video-rail-button.is-more");
+    await openShortVideoCollectionPicker(page, more);
+    const picker = page.getByRole("dialog", { name: "加入清单" });
+    await picker.getByRole("textbox", { name: "新清单名称" }).fill("重启后核对");
+    await picker.getByRole("button", { name: "创建并加入" }).click();
+    await picker.getByText("Failed to fetch", { exact: true }).waitFor();
+    const [record] = await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), pendingKey);
+    assert.deepEqual(Object.keys(record).sort(), ["key", "owner", "revision", "videoId"]);
+    assert.equal(record.key, creationKey);
+    assert.equal(record.owner, "guest");
+    assert.deepEqual(writes, ["POST"]);
+
+    await page.goto(feed);
+    await page.reload();
+    const recover = page.getByRole("button", { name: "核对清单回执", exact: true });
+    await recover.click();
+    const recoveryDialog = page.getByRole("dialog", { name: "清单创建回执" });
+    await waitFor(() => reads.length, count => count === 1, 5000);
+    await staleRead.promise;
+    await recoveryDialog.getByRole("button", { name: "关闭" }).click();
+    await page.locator(".short-video-collection-sidebar-heading .short-video-collection-create").click();
+    const newer = page.getByRole("dialog", { name: "新建清单" });
+    await newer.getByRole("textbox", { name: "新清单名称" }).fill("新的输入");
+    releaseStaleRead.resolve();
+    await waitFor(() => retiredReadSettled, Boolean, 5000);
+    assert.equal(await newer.getByRole("textbox", { name: "新清单名称" }).inputValue(), "新的输入");
+    assert.equal(await newer.getByRole("button", { name: "继续加入视频" }).count(), 0);
+    await newer.getByRole("button", { name: "关闭" }).click();
+
+    await recover.click();
+    await recoveryDialog.getByText("暂未查到原清单，可稍后核对。", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key))[0].key, pendingKey), creationKey);
+    await recoveryDialog.getByRole("button", { name: "重新核对" }).click();
+    await recoveryDialog.getByText("重启后核对 · 待加入：待加入的原视频").waitFor();
+    assert.deepEqual(writes, ["POST"], "readback does not add the missing member by itself");
+    assert.deepEqual(reads.at(-1), { key: creationKey, videoId: record.videoId, owner: "guest" });
+    await recoveryDialog.getByRole("button", { name: "继续加入视频" }).click();
+    await recoveryDialog.getByText("Failed to fetch", { exact: true }).waitFor();
+    assert.deepEqual(writes, ["POST", "PUT"]);
+    assert.deepEqual([...fixtureCollections.get(created.id).videoIds], [record.videoId]);
+
+    await page.evaluate(key => localStorage.setItem(key, "different-revision"), accountRevisionKey);
+    await page.reload();
+    await page.locator(".short-video-card .short-video-thumb-open").first().waitFor();
+    assert.equal(await recover.isVisible(), false, "another account revision does not see the saved receipt");
+    await page.evaluate(key => localStorage.removeItem(key), accountRevisionKey);
+    await page.reload();
+    await recover.click();
+    await recoveryDialog.getByText("重启后核对 · 视频已在清单中").waitFor();
+    assert.deepEqual(writes, ["POST", "PUT"], "readback confirms the joined video without resending the write");
+    assert.equal(await page.evaluate(key => sessionStorage.getItem(key), pendingKey), null);
+    console.log("Short-video collection reload recovery passed (create and membership receipt loss, explicit add, account scope, and retired dialog).");
+  } finally {
+    releaseStaleRead.resolve();
+    await page.close();
+  }
+}
+
 async function verifyShortVideoCollections(browser) {
   fixtureCollections.clear();
   fixtureCollectionSequence = 0;
@@ -5603,16 +6039,25 @@ async function verifyShortVideoCollections(browser) {
     const firstCard = page.locator(".short-video-card .short-video-thumb-open").first();
     await firstCard.waitFor({ state: "visible", timeout: 30000 });
     await firstCard.click();
-    const addToCollection = page.locator(".short-video-rail-button.is-collection");
-    await addToCollection.waitFor({ state: "visible", timeout: 30000 });
-    await addToCollection.click();
+    const rail = shortVideoPlayerRail(page);
+    const more = rail.locator(".short-video-rail-button.is-more");
+    await verifyShortVideoPlayerRail(rail);
+    await openShortVideoCollectionPicker(page, more);
     let picker = page.locator(".short-video-collection-picker");
     await picker.waitFor({ state: "visible", timeout: 5000 });
     await page.keyboard.press("Escape");
     await picker.waitFor({ state: "detached", timeout: 5000 });
-    assert.equal(await addToCollection.evaluate((element) => document.activeElement === element), true, "Escape must close the picker and restore its trigger focus");
+    assert.equal(await more.evaluate((element) => document.activeElement === element), true, "Escape must close the picker and restore focus to More");
 
-    await addToCollection.click();
+    const authorButton = rail.locator(".short-video-rail-button.is-author");
+    await authorButton.click();
+    const authorPanel = page.getByRole("dialog", { name: "作者作品" });
+    await authorPanel.locator(".short-video-follow-button").waitFor({ state: "visible" });
+    await authorPanel.getByRole("button", { name: "内容线索", exact: true }).waitFor({ state: "visible" });
+    await authorPanel.getByRole("button", { name: "关闭", exact: true }).click();
+    await authorPanel.waitFor({ state: "detached" });
+
+    await openShortVideoCollectionPicker(page, more);
     picker = page.locator(".short-video-collection-picker");
     await picker.waitFor({ state: "visible", timeout: 5000 });
     const closePicker = picker.locator(".short-video-collection-picker-close");

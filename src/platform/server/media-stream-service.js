@@ -33,7 +33,8 @@ export function createMediaStreamService({
   childCloseTimeoutMs = boundedInteger(childCloseTimeoutMs, 1500, 1, 60000);
   const jobs = new Set();
   const queue = [];
-  let accepting = true;
+  let stopping = false;
+  let recovering = false;
   let generation = 0;
   let pumping = false;
   let stopTask = null;
@@ -44,7 +45,7 @@ export function createMediaStreamService({
 
   function serveTranscodedVideo(req, res, file, url, { resolveMissingSource } = {}) {
     if (req.aborted || res.destroyed || res.writableEnded) return;
-    if (!accepting) {
+    if (!isAccepting()) {
       rejectRequest(res, "视频转码服务正在停止", "TRANSCODE_STOPPED");
       return;
     }
@@ -344,7 +345,11 @@ export function createMediaStreamService({
     job.closeTimer = setTimeout(() => {
       if (job.closed) return;
       job.closeUnconfirmed = true;
-      beginStop();
+      if (isAccepting()) {
+        recovering = true;
+        warn("[ffmpeg:close]", "视频转码进程未及时退出，等待现有任务结束后恢复接收请求。");
+        cancelJobs();
+      }
     }, childCloseTimeoutMs);
     job.closeTimer.unref?.();
   }
@@ -374,6 +379,7 @@ export function createMediaStreamService({
       job.child.off("error", job.onChildError);
       job.child.off("close", job.onChildClose);
     }
+    if (recovering && activeCount() === 0) recovering = false;
     pump();
   }
 
@@ -381,18 +387,26 @@ export function createMediaStreamService({
     return [...jobs].filter((job) => job.started && !job.closed && (headOnly === undefined || job.headOnly === headOnly)).length;
   }
 
+  function isAccepting() {
+    return !stopping && !recovering;
+  }
+
   function pump() {
     if (pumping) return;
     pumping = true;
     try {
-      while (accepting && activeCount(false) < concurrency && queue.length) void launch(queue.shift());
+      while (isAccepting() && activeCount(false) < concurrency && queue.length) void launch(queue.shift());
     } finally { pumping = false; }
+  }
+
+  function cancelJobs() {
+    for (const job of [...jobs]) failJob(job, "视频转码服务正在停止", transcodeError("TRANSCODE_STOPPED"), 503);
   }
 
   function beginStop() {
     generation++;
-    accepting = false;
-    for (const job of [...jobs]) failJob(job, "视频转码服务正在停止", transcodeError("TRANSCODE_STOPPED"), 503);
+    stopping = true;
+    cancelJobs();
   }
 
   function stop() {
@@ -416,7 +430,7 @@ export function createMediaStreamService({
       throw transcodeError("TRANSCODE_CLOSE_UNCONFIRMED");
     }
     stopTask = null;
-    accepting = true;
+    stopping = false;
     pump();
   }
 
@@ -455,7 +469,7 @@ export function createMediaStreamService({
     start,
     beginStop,
     stop,
-    diagnostics: () => ({ accepting, active: activeCount(), queued: queue.length, jobs: jobs.size, closing: [...jobs].filter((job) => job.killRequested && !job.closed).length, unconfirmedClose: [...jobs].some((job) => job.closeUnconfirmed && !job.closed), concurrency, capacity }),
+    diagnostics: () => ({ accepting: isAccepting(), active: activeCount(), queued: queue.length, jobs: jobs.size, closing: [...jobs].filter((job) => job.killRequested && !job.closed).length, unconfirmedClose: [...jobs].some((job) => job.closeUnconfirmed && !job.closed), concurrency, capacity }),
     serveInfo,
     serveTranscodedVideo,
     serveVideo

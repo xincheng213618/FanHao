@@ -139,6 +139,7 @@ export function createWorkSearchCacheFixture({ legacy = false, connectConsumers 
     createCodePrefixService, ...consumerStatus, withWorkInfoReadStatus: base.info.withReadStatus, workInfoReadCacheable: base.info.readCacheable,
     clampInteger, dedupeWorksForDisplay: rows => rows, DEFAULT_WORK_LIMIT: 48, MAX_WORK_LIMIT: 1000,
     missingCodeSearchService: missing, workFilterService,
+    javdbPrefixMetadata: { revision: () => 0, readPrefix: () => [] },
     getCoreDb: () => state.db, library: base.library, studioCatalogStamp: () => state.stamp,
     pagedWorksPayload: pageAdapter, sortWorkList: dependencies.sortWorkList,
     accountUserStateService: { revision: () => "private user" }, workClassificationService: dependencies.workClassificationService,

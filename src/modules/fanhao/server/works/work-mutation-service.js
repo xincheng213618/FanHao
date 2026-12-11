@@ -65,8 +65,8 @@ export function createWorkMutationService({
     return { ok: true, ...workMoveJobService.list(options) };
   }
 
-  function retryMoveJob(jobId) {
-    return publicMoveJobPayload(workMoveJobService.retry(jobId));
+  function retryMoveJob(jobId, options) {
+    return publicMoveJobPayload(workMoveJobService.retry(jobId, options));
   }
 
   // This is the one public boundary for every individual work-move response.

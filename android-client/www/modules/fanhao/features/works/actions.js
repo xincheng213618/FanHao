@@ -1,8 +1,8 @@
-import { postJson } from "../../../../js/api.js?v=assets-c4f42b9a8348";
+import { postJson } from "../../../../js/api.js?v=assets-c54e60da5230";
 import { updateCachedWorkDetail } from "./detail-cache.js";
 import { accountChangedError, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
-import { openFanhaoSheet } from "../../sheet.js?v=assets-c4f42b9a8348";
-import { syncFavoriteButton } from "./favorite-folders.js?v=assets-c4f42b9a8348";
+import { openFanhaoSheet } from "../../sheet.js?v=assets-c54e60da5230";
+import { favoriteToggleBody, syncFavoriteButton } from "./favorite-folders.js?v=assets-c54e60da5230";
 export function createWorkActions(deps) {
   const {
     detailErrorMessage,
@@ -10,19 +10,35 @@ export function createWorkActions(deps) {
     favoriteFolders,
     formatNumber,
     getActiveUrl,
+    invalidateWorkDetail,
     onUserStateChange,
     renderMessage, renderWorkDetail, workMove
   } = deps;
   const currentBaseUrl = () => String(getActiveUrl() || "").replace(/\/+$/u, "");
+  const pendingFavorites = new Map();
+  const pendingMarkers = new Map();
 
   function createActionRow(work) {
     const actions = document.createElement("div");
     actions.className = "detail-action-row";
     const owner = captureLocalAction(actions);
-    const markerButton = actionButton("local-marker-action", "", () => toggleLocalMarker(work, "A", markerButton, owner));
+    const workKey = JSON.stringify([owner.baseUrl, owner.accountScope.owner, owner.accountScope.revision, String(work.id)]);
+    const markerButton = actionButton("local-marker-action", "", () => toggleLocalMarker(markerTarget));
+    const markerTarget = { work, button: markerButton, owner, key: workKey };
     syncMarkerButton(markerButton, work, "A");
-    const favoriteButton = actionButton("favorite-action", "", () => toggleFavorite(work, favoriteButton));
+    const pendingMarker = pendingMarkers.get(workKey);
+    if (pendingMarker) {
+      pendingMarker.target = markerTarget;
+      markMarkerPending(markerButton, pendingMarker.enabled);
+    }
+    const favoriteButton = actionButton("favorite-action", "", () => toggleFavorite(favoriteTarget));
+    const favoriteTarget = { work, button: favoriteButton, owner, key: workKey };
     syncFavoriteButton(favoriteButton, work);
+    const pending = pendingFavorites.get(workKey);
+    if (pending) {
+      pending.target = favoriteTarget;
+      markFavoritePending(favoriteButton, pending.text);
+    }
     const moreButton = actionButton("work-more-action", "更多", () => openMoreActions(work, favoriteButton, moreButton, owner));
     actions.append(markerButton, favoriteButton, moreButton);
     return actions;
@@ -110,29 +126,40 @@ export function createWorkActions(deps) {
     return { baseUrl, accountScope, ownsView };
   }
 
-  async function toggleLocalMarker(work, marker, button, { baseUrl, accountScope, ownsView }) {
-    if (!ownsView()) return;
-    const original = structuredClone(work);
-    const key = String(marker || "A").toUpperCase();
-    const markers = new Set(work.localMarkers || []);
-    const nextEnabled = !markers.has(key);
+  function markMarkerPending(button, enabled) {
     button.disabled = true;
-    button.textContent = nextEnabled ? "标记中" : "移除中";
+    button.textContent = enabled ? "标记中" : "移除中";
+  }
+
+  async function toggleLocalMarker(target) {
+    const { work, button, key, owner: { baseUrl, accountScope, ownsView } } = target;
+    if (!ownsView() || button.disabled || pendingMarkers.has(key)) return;
+    const original = structuredClone(work);
+    const marked = new Set(work.localMarkers || []);
+    const enabled = !marked.has("A");
+    const pending = { target, enabled };
+    pendingMarkers.set(key, pending);
+    markMarkerPending(button, enabled);
     try {
-      const data = await postJson(baseUrl, `/api/works/${encodeURIComponent(original.id)}/local-marker`, { marker: key, enabled: nextEnabled });
-      if (nextEnabled) markers.add(key);
-      else markers.delete(key);
-      const patch = data.work || { localMarkers: [...markers] };
-      void updateCachedWorkDetail({ ...original, ...patch }, baseUrl, accountScope).catch(() => {});
-      if (!ownsView()) return;
-      Object.assign(work, patch);
-      renderMessage(nextEnabled ? `${key} 标记已添加。` : `${key} 标记已移除。`, "quiet", false);
+      const data = await postJson(baseUrl, `/api/works/${encodeURIComponent(original.id)}/local-marker`, { marker: "A", enabled });
+      if (!isAccountOwnerCurrent(accountScope)) return;
+      if (enabled) marked.add("A");
+      else marked.delete("A");
+      const receipt = data.work || { localMarkers: [...marked] };
+      const active = pending.target;
+      const visible = active.owner.ownsView();
+      invalidateWorkDetail?.(baseUrl, original.id);
+      if (visible) applyMarkerReceipt(active.work, receipt);
+      const cached = visible ? structuredClone(active.work) : { ...original, ...receipt };
+      void updateCachedWorkDetail(cached, baseUrl, accountScope).catch(() => {});
+      if (visible) renderMessage(enabled ? "A 标记已添加。" : "A 标记已移除。", "quiet", false);
     } catch (error) {
-      if (ownsView()) renderMessage(detailErrorMessage(error, "更新作品标记失败，请稍后重试"), "error", false);
+      if (pending.target.owner.ownsView()) renderMessage(detailErrorMessage(error, "更新作品标记失败，请稍后重试"), "error", false);
     } finally {
-      if (ownsView()) {
-        button.disabled = false;
-        syncMarkerButton(button, work, key);
+      pendingMarkers.delete(key);
+      for (const active of new Set([target, pending.target])) {
+        active.button.disabled = false;
+        if (active.owner.ownsView()) syncMarkerButton(active.button, active.work);
       }
     }
   }
@@ -162,38 +189,68 @@ export function createWorkActions(deps) {
     }
   }
 
-  async function toggleFavorite(work, button) {
-    const activeBaseUrl = currentBaseUrl();
-    const accountScope = captureAccountOwner(activeBaseUrl);
-    const cacheWork = structuredClone(work);
-    const wasFavorite = Boolean(work.favorite);
+  function markFavoritePending(button, text) {
     button.disabled = true;
     button.classList.add("pending");
-    button.textContent = wasFavorite ? "取消中" : "收藏中";
+    button.textContent = text;
+  }
+
+  async function toggleFavorite(target) {
+    const { work, button, key, owner: { baseUrl, accountScope, ownsView } } = target;
+    if (!ownsView() || button.disabled || pendingFavorites.has(key)) return;
+    const cacheWork = structuredClone(work);
+    const pending = { target, text: work.favorite ? "取消中" : "收藏中" };
+    pendingFavorites.set(key, pending);
+    markFavoritePending(button, pending.text);
     try {
       const data = favoriteFolders
-        ? await favoriteFolders.toggleFavorite(work, () => syncFavoriteButton(button, work))
-        : await postJson(activeBaseUrl, `/api/favorites/${encodeURIComponent(work.id)}`);
+        ? await favoriteFolders.toggleFavorite(work, () => {
+          if (!ownsView()) return;
+          syncFavoriteButton(button, work);
+          markFavoritePending(button, pending.text);
+        })
+        : await postJson(baseUrl, `/api/favorites/${encodeURIComponent(work.id)}`, favoriteToggleBody());
       if (!isAccountOwnerCurrent(accountScope)) throw accountChangedError();
-      if (!favoriteFolders) {
-        work.favorite = Boolean(data.favorite);
-        work.favoriteFolderId = String(data.favoriteFolder?.folderId || "");
-        work.favoriteFolderName = String(data.favoriteFolder?.folderName || "");
+      const patch = { favorite: Boolean(data.favorite), favoriteFolderId: String(data.favoriteFolder?.folderId || ""),
+        favoriteFolderName: String(data.favoriteFolder?.folderName || "") };
+      if (!favoriteFolders) Object.assign(work, patch);
+      if (!favoriteFolders && data.user && currentBaseUrl() === baseUrl) onUserStateChange?.(data.user);
+      const latest = pending.target;
+      const replacement = latest !== target && latest.owner.ownsView() ? latest.work : null;
+      if (replacement) Object.assign(replacement, patch);
+      if (baseUrl) {
+        const cached = replacement ? structuredClone(replacement) : Object.assign(cacheWork, patch);
+        updateCachedWorkDetail(cached, baseUrl, accountScope).catch(() => {});
       }
-      syncFavoriteButton(button, work);
-      if (!favoriteFolders && data.user) onUserStateChange?.(data.user);
-      Object.assign(cacheWork, { favorite: Boolean(data.favorite), favoriteFolderId: String(data.favoriteFolder?.folderId || ""),
-        favoriteFolderName: String(data.favoriteFolder?.folderName || "") });
-      if (activeBaseUrl) updateCachedWorkDetail(cacheWork, activeBaseUrl, accountScope).catch(() => {});
     } catch (error) {
-      syncFavoriteButton(button, work);
-      renderMessage(detailErrorMessage(error, "收藏状态更新失败，请稍后重试"), "error", false);
+      if (pending.target.owner.ownsView()) renderMessage(detailErrorMessage(error, "收藏状态更新失败，请稍后重试"), "error", false);
     } finally {
-      button.disabled = false;
-      button.classList.remove("pending");
-      syncFavoriteButton(button, work);
+      pendingFavorites.delete(key);
+      for (const active of new Set([target, pending.target])) {
+        active.button.disabled = false;
+        active.button.classList.remove("pending");
+        if (active.owner.ownsView()) syncFavoriteButton(active.button, active.work);
+      }
     }
   }
 
   return { createActionRow };
+}
+
+function applyMarkerReceipt(work, receipt) {
+  if (Array.isArray(receipt.localMarkers)) work.localMarkers = [...receipt.localMarkers];
+  for (const field of ["directoryName", "relativePath"]) {
+    if (Object.hasOwn(receipt, field)) work[field] = receipt[field];
+  }
+  for (const field of ["videos", "images", "infos"]) {
+    if (!Array.isArray(work[field]) || !Array.isArray(receipt[field])) continue;
+    const files = new Map(receipt[field].filter(file => file?.id != null).map(file => [String(file.id), file]));
+    for (const file of work[field]) {
+      const confirmed = file?.id == null ? null : files.get(String(file.id));
+      if (!confirmed) continue;
+      for (const name of ["sourcePath", "relativePath"]) {
+        if (Object.hasOwn(confirmed, name)) file[name] = confirmed[name];
+      }
+    }
+  }
 }

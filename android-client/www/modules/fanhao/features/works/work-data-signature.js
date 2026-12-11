@@ -1,4 +1,4 @@
-import { imageUrlForWork } from "../../../../js/image.js?v=assets-c4f42b9a8348";
+import { imageUrlForWork } from "../../../../js/image.js?v=assets-c54e60da5230";
 
 export function workDataSignature(data = {}) {
   const works = Array.isArray(data.works) ? data.works : [];
@@ -11,6 +11,11 @@ export function workDataSignature(data = {}) {
       work.id || "",
       work.title || "",
       work.directoryName || "",
+      work.relativePath || "",
+      work.personId ?? "",
+      work.personDisplayName || "",
+      work.personName || "",
+      work.infoSummary?.actors || null,
       work.modifiedAt || "",
       work.favorite ? 1 : 0,
       work.favoriteFolderId || "",

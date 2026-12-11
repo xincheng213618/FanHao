@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { MUSIC_LIBRARY_SEARCH_DEBOUNCE_MS } from "../public/modules/music/constants.js";
 
 // Actual /music index/standalone host and actual createMusicPage in Chromium.
 // Private loopback synthetic APIs/SVGs; Audio is controlled, never decoded.
@@ -51,6 +52,7 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
     const url = new URL(req.url, "http://fixture"), key = `${url.pathname}${url.search}`;
     const testOwner = req.headers["x-fixture-owner"];
     if (testOwner && url.pathname.startsWith("/api/")) res.setHeader("X-FanHao-Account-Owner", testOwner);
+    if (req.headers["x-fixture-library-admin"] === "1" && url.pathname.startsWith("/api/")) res.setHeader("X-FanHao-Library-Admin", "1");
     requests.set(key, (requests.get(key) || 0) + 1);
     if (req.method === "GET" && url.pathname === "/modules/music/music-page.js") musicModuleRequests++;
     methodRequests.push({ method: req.method, path: url.pathname });
@@ -69,12 +71,16 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
       const playlistOrder = req.method === "PUT" && url.pathname === "/api/music/playlists/new/tracks/order";
       const playlistMutation = playlistEdit || playlistAdd || playlistRemove || playlistBatchRemove || playlistDelete || playlistOrder;
       const historyDelete = req.method === "DELETE" && url.pathname === "/api/music/history";
-      assert(req.method === "GET" || progressWrite || progressClaim || ratingWrite || favoriteWrite || queuePlaylistCreate || selectedPlaylistCreate || (playlistState && playlistMutation) || (historyState && historyDelete), `unexpected synthetic mutation: ${req.method} ${key}`);
+      const rescanStart = req.method === "POST" && url.pathname === "/api/admin/scripts/run"
+        && [...held].some(gate => !gate.used && gate.match(url, req.method));
+      assert(req.method === "GET" || progressWrite || progressClaim || ratingWrite || favoriteWrite || queuePlaylistCreate || selectedPlaylistCreate || (playlistState && playlistMutation) || (historyState && historyDelete) || rescanStart, `unexpected synthetic mutation: ${req.method} ${key}`);
       const body = ["POST", "PUT"].includes(req.method) ? JSON.parse(await readBody(req)) : null;
+      if (rescanStart) assert.equal(body.scriptId, "music-library-rescan");
       if (ratingWrite) ratingSubmissions.push({ id: decodeURIComponent(ratingWrite[1]), rating: body.rating });
       if (favoriteWrite) assert.deepEqual(Object.keys(body), ["favorite"]);
-      if (queuePlaylistCreate) { assert.deepEqual(Object.keys(body).sort(), ["description", "name", "trackIds"]); queuePlaylistSaves.push(body); }
-      if (selectedPlaylistCreate) { assert.deepEqual(Object.keys(body).sort(), ["name", "trackIds"]); selectedPlaylistSaves.push(body); }
+      if (queuePlaylistCreate || selectedPlaylistCreate) assert.match(body.idempotencyKey, /^\d{1,10}(?:-\d{1,10}){3}$/);
+      if (queuePlaylistCreate) { assert.deepEqual(Object.keys(body).sort(), ["description", "idempotencyKey", "name", "trackIds"]); queuePlaylistSaves.push(body); }
+      if (selectedPlaylistCreate) { assert.deepEqual(Object.keys(body).sort(), ["idempotencyKey", "name", "trackIds"]); selectedPlaylistSaves.push(body); }
       if (historyDelete) assert.equal(await readBody(req), "", "history DELETE must not send a body");
       if (playlistMutation) {
         assert(playlistState?.has("new"), "playlist mutation requires its private case state");
@@ -220,6 +226,404 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
     await verifyTrackSelection();
     await verifyPlaybackQueueResume();
     await verifySearchDuplicateSessions();
+    await run("playlist creation receipt recovers after reload without another write", async () => {
+      const owner = "account:playlist-receipt-fixture", otherOwner = "account:other-playlist-fixture";
+      const storageKey = "fanhao.music.playlist-creation-receipts.v1";
+      const playlist = { id: "receipt-playlist", name: "Recovered synthetic playlist", description: "", trackCount: 0 };
+      const page = await newPage({ real: true, accountOwner: owner });
+      const sidebar = page.locator(".music-sidebar.embedded");
+      const check = sidebar.getByRole("button", { name: "核对歌单创建回执", exact: true });
+      const writes = [], lookups = [];
+      let result = 404;
+      const stored = () => page.evaluate(key => sessionStorage.getItem(key), storageKey);
+      const reloadAs = async owner => {
+        await page.setExtraHTTPHeaders({ "X-Fixture-Owner": owner });
+        await page.reload();
+        await ready(page);
+        await page.waitForFunction(owner => window.__fanhaoWebAccountContext?.owner === owner, owner, { timeout: 5000 });
+        await revealSidebarPlaylists(sidebar);
+      };
+      await page.route("**/api/music/playlists", intercepted => {
+        const request = intercepted.request();
+        if (request.method() !== "POST") return intercepted.fallback();
+        writes.push({ body: request.postDataJSON(), owner: request.headers()["x-fanhao-account-owner"] });
+        return intercepted.abort("failed");
+      });
+      await page.route("**/api/music/playlists/creation-receipts/*", intercepted => {
+        const request = intercepted.request();
+        lookups.push({ method: request.method(), key: new URL(request.url()).pathname.split("/").at(-1), owner: request.headers()["x-fanhao-account-owner"] });
+        return intercepted.fulfill({ status: result, json: result === 200 ? { playlist } : { error: "Synthetic missing receipt" }, headers: { "X-FanHao-Account-Owner": owner } });
+      });
+      try {
+        await revealSidebarPlaylists(sidebar);
+        await sidebar.getByRole("button", { name: "新建歌单", exact: true }).click();
+        const form = page.locator(".music-playlist-dialog-form");
+        await form.locator("input").fill(playlist.name);
+        const failed = page.waitForEvent("requestfailed", request => new URL(request.url()).pathname === "/api/music/playlists" && request.method() === "POST");
+        await form.locator("button[type=submit]").click();
+        await failed;
+        assert.equal(writes.length, 1, "one explicit creation reached the fixture");
+        const { body: { idempotencyKey }, owner: writeOwner } = writes[0];
+        assert.match(idempotencyKey, /^\d{1,10}(?:-\d{1,10}){3}$/);
+        assert.equal(writeOwner, owner);
+        const raw = await stored();
+        assert(raw?.includes(idempotencyKey), "the creation key must be stored before the response can be lost");
+        assert.deepEqual(JSON.parse(raw), [{ key: idempotencyKey, owner, revision: await page.evaluate(() => window.__fanhaoWebAccountContext.revision) }],
+          "the pending receipt stores only the key and account scope");
+
+        await reloadAs(otherOwner);
+        assert.equal(await check.isVisible(), false, "another account must not see the prior creation's recovery action");
+        assert.deepEqual(lookups, [], "loading another account never reads the old key");
+        await reloadAs(owner);
+        await check.waitFor({ timeout: 5000 });
+        assert.deepEqual(lookups, [], "the receipt check requires an explicit click");
+        await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+        await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/P") && !__audios[0].paused);
+        await page.evaluate(() => { __audios[0].currentTime = 42; });
+        const before = { path: page.url(), playback: await audioState(page) };
+        const missing = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/creation-receipts/${idempotencyKey}`));
+        await check.click();
+        assert.equal((await missing).status(), 404);
+        await sidebar.getByText("还有 1 份歌单回执待确认，可稍后再核对。", { exact: true }).waitFor();
+        assert((await stored())?.includes(idempotencyKey), "a missing receipt must leave the operation recoverable");
+
+        result = 200;
+        await check.click();
+        await sidebar.getByRole("button", { name: new RegExp(playlist.name) }).waitFor({ timeout: 5000 });
+        await sidebar.getByText(`已查回「${playlist.name}」。`, { exact: true }).waitFor();
+        assert.equal(await check.isVisible(), false, "the authoritative result clears the pending recovery action");
+        assert.equal((await stored())?.includes(idempotencyKey) ?? false, false);
+        assert.deepEqual(lookups, Array.from({ length: 2 }, () => ({ method: "GET", key: idempotencyKey, owner })));
+        assert.equal(writes.length, 1, "readback must not create a second playlist");
+        assert.deepEqual({ path: page.url(), playback: await audioState(page) }, before, "readback must keep the current route and audio position");
+      } finally { await page.close(); }
+    });
+    await run("playlist creation receipt yields to navigation and retires a deleted result", async () => {
+      const owner = "account:playlist-receipt-navigation", firstKey = "1-2-3-4", key = "4-3-2-1";
+      const storageKey = "fanhao.music.playlist-creation-receipts.v1";
+      const receiptPath = `/api/music/playlists/creation-receipts/${key}`;
+      const playlist = { id: "stale-receipt-playlist", name: "Obsolete synthetic receipt", description: "", trackCount: 0 };
+      const page = await newPage({ real: true, accountOwner: owner, ignoreAbort: true });
+      const sidebar = page.locator(".music-sidebar.embedded");
+      const check = sidebar.getByRole("button", { name: "核对歌单创建回执", exact: true });
+      const requestStarted = Promise.withResolvers(), releaseResponse = Promise.withResolvers();
+      const gate = { requested: requestStarted.promise, release: () => releaseResponse.resolve() };
+      const reads = [];
+      await page.route("**/api/music/playlists/creation-receipts/*", async intercepted => {
+        const request = intercepted.request();
+        const requestKey = new URL(request.url()).pathname.split("/").at(-1);
+        reads.push({ method: request.method(), key: requestKey });
+        const headers = { "X-FanHao-Account-Owner": owner };
+        if (reads.length <= 2) {
+          if (requestKey === key) {
+            requestStarted.resolve();
+            await releaseResponse.promise;
+          }
+          return intercepted.fulfill({ json: { playlist }, headers });
+        }
+        return intercepted.fulfill({ status: 410, json: { error: "Synthetic deleted playlist" }, headers });
+      });
+      try {
+        await page.waitForFunction(owner => window.__fanhaoWebAccountContext?.owner === owner, owner, { timeout: 5000 });
+        await page.evaluate(({ storageKey, keys }) => {
+          const { owner, revision } = window.__fanhaoWebAccountContext;
+          sessionStorage.setItem(storageKey, JSON.stringify(keys.map(key => ({ key, owner, revision }))));
+        }, { storageKey, keys: [firstKey, key] });
+        await page.reload();
+        await ready(page);
+        await revealSidebarPlaylists(sidebar);
+        const writesBefore = countMethodRequests("POST", "/api/music/playlists");
+        await check.click({ timeout: 5000 });
+        await requested(gate);
+        await navigateRoute(page, "/music/artists");
+        await page.locator(".music-artist-browser-card").first().waitFor();
+        gate.release();
+        await page.waitForFunction(path => __transport.settled.some(item => item.url === path), receiptPath);
+        await tick(page);
+        assert.equal(new URL(page.url()).pathname, "/music/artists", "a retired receipt cannot navigate back to the earlier music view");
+        assert.equal(await sidebar.getByRole("button", { name: new RegExp(playlist.name) }).count(), 0, "a retired receipt cannot inject an old row into the newer view");
+        assert.deepEqual(await page.evaluate(storageKey => JSON.parse(sessionStorage.getItem(storageKey)).map(entry => entry.key), storageKey),
+          [firstKey, key], "leaving a held check must preserve every key whose result was never shown");
+
+        await revealSidebarPlaylists(sidebar);
+        await check.click();
+        await check.waitFor({ state: "hidden", timeout: 5000 });
+        await sidebar.getByText("有 2 份原歌单已删除。", { exact: true }).waitFor();
+        assert.deepEqual(reads, [firstKey, key, firstKey, key].map(key => ({ method: "GET", key })));
+        assert.equal(await page.evaluate(storageKey => sessionStorage.getItem(storageKey), storageKey), null, "authoritative gone receipts must retire the pending keys");
+        assert.equal(countMethodRequests("POST", "/api/music/playlists"), writesBefore, "neither readback can create a playlist");
+        assert.equal(new URL(page.url()).pathname, "/music/artists");
+      } finally { gate.release(); await page.close(); }
+    });
+    for (const refreshFails of [false, true]) await run(`playlist creation receipt refreshes a held startup catalogue${refreshFails ? " with a failed refresh" : ""}`, async () => {
+      const owner = "account:playlist-receipt-catalogue", key = "1-2-3-4";
+      const storageKey = "fanhao.music.playlist-creation-receipts.v1";
+      const playlist = { id: "catalogue-receipt", name: "Proven synthetic playlist", description: "", trackCount: 1, updatedAt: "2026-12-01T12:00:00Z" };
+      const stale = { ...playlist, name: "Stale synthetic playlist", updatedAt: "2026-12-01T11:00:00Z" };
+      const unrelated = { ...stale, id: "catalogue-unrelated", name: "Unrelated synthetic playlist" };
+      const page = await newPage({ real: true, accountOwner: owner, ignoreAbort: true });
+      const sidebar = page.locator(".music-sidebar.embedded");
+      const row = summary => sidebar.getByRole("button", { name: new RegExp(summary.name) });
+      const match = (url, method) => method === "GET" && url.pathname === "/api/music/playlists";
+      let startup, refresh;
+      await page.route(`**/api/music/playlists/creation-receipts/${key}`, intercepted => intercepted.fulfill({
+        json: { playlist }, headers: { "X-FanHao-Account-Owner": owner }
+      }));
+      try {
+        await page.waitForFunction(owner => window.__fanhaoWebAccountContext?.owner === owner, owner);
+        await page.evaluate(({ storageKey, key }) => {
+          const { owner, revision } = window.__fanhaoWebAccountContext;
+          sessionStorage.setItem(storageKey, JSON.stringify([{ key, owner, revision }]));
+        }, { storageKey, key });
+        startup = hold(match, "", { playlists: [stale] });
+        await page.reload();
+        await ready(page);
+        await requested(startup);
+        await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').first().click();
+        await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/P") && !__audios[0].paused, null, { timeout: 5000 });
+        const playback = await audioState(page), route = page.url();
+        refresh = hold(match, refreshFails ? "Synthetic catalogue refresh failure" : "", { playlists: [unrelated, stale] });
+        await revealSidebarPlaylists(sidebar);
+        await sidebar.getByRole("button", { name: "核对歌单创建回执", exact: true }).click();
+        await row(playlist).waitFor();
+        await requested(refresh, 2500);
+        await settle(page, startup);
+        assert.equal(await row(playlist).count(), 1, "the obsolete startup response cannot overwrite the proven receipt");
+        assert.equal(await row(stale).count(), 0);
+        await settle(page, refresh);
+        if (!refreshFails) await row(unrelated).waitFor();
+        assert.equal(await row(unrelated).count(), refreshFails ? 0 : 1);
+        assert.equal(await row(playlist).count(), 1, "the refresh must retain the proven receipt");
+        assert.equal(await row(stale).count(), 0);
+        assert.equal(page.url(), route);
+        assert.deepEqual(await audioState(page), playback);
+      } finally { startup?.release(); refresh?.release(); await page.close(); }
+    });
+    for (const [kind, source] of [
+      ["path", "X:\\Synthetic music\\fixture import.m3u8"],
+      ["content", "#EXTM3U\n#PLAYLIST:Fixture\nX:\\Synthetic music\\fixture track.flac"]
+    ]) await run(`M3U import receipt retains the original ${kind} operation across retry and reload`, async () => {
+      const owner = "account:m3u-receipt-fixture", storageKey = "fanhao.music.playlist-creation-receipts.v1";
+      const playlist = { id: "recovered-m3u", name: "Recovered synthetic M3U", description: "", trackCount: 2 };
+      const importSummary = { matched: 2, missing: 1, total: 3 };
+      const page = await newPage({ real: true, accountOwner: owner, libraryAdmin: true });
+      const sidebar = page.locator(".music-sidebar.embedded");
+      const check = sidebar.getByRole("button", { name: "核对歌单创建回执", exact: true });
+      const importButton = sidebar.getByRole("button", { name: "导入 M3U", exact: true });
+      const writes = [], lookups = [], journals = [], receipts = new Map();
+      let replayConflict = false;
+      const pending = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), storageKey);
+      const importWithLostResponse = async (input = source) => {
+        await revealSidebarPlaylists(sidebar);
+        page.once("dialog", dialog => dialog.accept(input));
+        await Promise.all([
+          page.waitForEvent("requestfailed", { predicate: request => new URL(request.url()).pathname === "/api/music/playlists/import-m3u" && request.method() === "POST", timeout: 5000 }),
+          importButton.click({ timeout: 5000 })
+        ]);
+        await tick(page);
+      };
+      await page.route("**/api/music/playlists/import-m3u", async intercepted => {
+        const request = intercepted.request();
+        const body = request.postDataJSON();
+        writes.push({ method: request.method(), body, owner: request.headers()["x-fanhao-account-owner"] });
+        journals.push(await pending());
+        if (replayConflict) {
+          replayConflict = false;
+          return intercepted.fulfill({ status: 409, json: { error: "Synthetic replay conflict" },
+            headers: { "X-FanHao-Account-Owner": owner, "X-FanHao-Library-Admin": "1" } });
+        }
+        if (!receipts.has(body.idempotencyKey)) receipts.set(body.idempotencyKey, { ...playlist, id: `${playlist.id}-${receipts.size + 1}` });
+        return intercepted.abort("failed");
+      });
+      await page.route("**/api/music/playlists/creation-receipts/*", intercepted => {
+        const request = intercepted.request();
+        const key = new URL(request.url()).pathname.split("/").at(-1);
+        lookups.push({ method: request.method(), key, owner: request.headers()["x-fanhao-account-owner"] });
+        const saved = receipts.get(key), headers = { "X-FanHao-Account-Owner": owner, "X-FanHao-Library-Admin": "1" };
+        return saved ? intercepted.fulfill({ json: { playlist: saved, importSummary }, headers })
+          : intercepted.fulfill({ status: 404, json: { error: "Synthetic missing import receipt" }, headers });
+      });
+      try {
+        await importWithLostResponse();
+        assert.equal(writes.length, 1);
+        const key = writes[0].body?.idempotencyKey;
+        const records = await pending();
+        assert(records?.[0]?.key, "M3U import stores its operation before the response can be lost");
+        assert.match(key, /^\d{1,10}(?:-\d{1,10}){3}$/);
+        const revision = await page.evaluate(() => window.__fanhaoWebAccountContext.revision);
+        const { m3uFingerprint } = records[0];
+        assert.match(m3uFingerprint, /^\d+:[a-f0-9]{16}$/u);
+        const initial = { key, owner, revision, m3uFingerprint };
+        assert.deepEqual(records, [initial], "recovery stores scope, key and an input fingerprint without the original source");
+        assert.deepEqual(journals[0], records, "the journal must already exist when the import reaches the transport");
+        assert.deepEqual(writes[0], { method: "POST", body: { [kind]: source, idempotencyKey: key }, owner });
+        await check.waitFor({ timeout: 5000 });
+
+        const competing = [];
+        if (kind === "content") {
+          const otherSource = "X:\\Synthetic music\\other fixture.m3u";
+          await importWithLostResponse(otherSource);
+          const otherKey = writes[1].body.idempotencyKey;
+          assert.match(otherKey, /^\d{1,10}(?:-\d{1,10}){3}$/);
+          assert.notEqual(otherKey, key);
+          assert.deepEqual(writes[1], { method: "POST", body: { path: otherSource, idempotencyKey: otherKey }, owner });
+          const otherFingerprint = (await pending()).find(record => record.key === otherKey).m3uFingerprint;
+          assert.match(otherFingerprint, /^\d+:[a-f0-9]{16}$/u);
+          assert.notEqual(otherFingerprint, m3uFingerprint);
+          competing.push({ key: otherKey, owner, revision, m3uFingerprint: otherFingerprint });
+        }
+        await importWithLostResponse();
+        await check.waitFor({ timeout: 5000 });
+        assert.deepEqual(writes.at(-1), writes[0], "retrying the same uncertain input must reuse the import key even after another import");
+        const unresolved = [...competing, initial];
+        assert.deepEqual(await pending(), unresolved);
+        assert.equal(receipts.size, unresolved.length, "distinct import intents have independent persisted playlists");
+
+        let reloadKey = key;
+        const expectedLookups = [];
+        if (kind === "content") {
+          await check.click();
+          await check.waitFor({ state: "hidden", timeout: 5000 });
+          assert.equal(await pending(), null);
+          expectedLookups.push(...unresolved.map(({ key }) => ({ method: "GET", key, owner })));
+          await importWithLostResponse();
+          await check.waitFor({ timeout: 5000 });
+          reloadKey = writes.at(-1).body.idempotencyKey;
+          assert.match(reloadKey, /^\d{1,10}(?:-\d{1,10}){3}$/);
+          assert.notEqual(reloadKey, key, "the same text is a new import after the previous receipt was confirmed");
+          assert.deepEqual(await pending(), [{ ...initial, key: reloadKey }]);
+        }
+        await page.reload();
+        await ready(page);
+        await revealSidebarPlaylists(sidebar);
+        assert.deepEqual(lookups, expectedLookups, "a reload must not check a receipt without the user's request");
+        if (kind === "content") {
+          replayConflict = true;
+          page.once("dialog", dialog => dialog.accept(source));
+          await Promise.all([
+            page.waitForResponse(response => new URL(response.url()).pathname === "/api/music/playlists/import-m3u" && response.status() === 409),
+            importButton.click({ timeout: 5000 })
+          ]);
+          await check.waitFor({ timeout: 5000 });
+          assert.equal(writes.at(-1).body.idempotencyKey, reloadKey);
+          assert.deepEqual(await pending(), [{ ...initial, key: reloadKey }], "a replay conflict preserves the receipt for readback");
+        }
+        await importWithLostResponse();
+        await check.waitFor({ timeout: 5000 });
+        assert.equal(writes.at(-1).body.idempotencyKey, reloadKey, "retrying the import after a reload must reuse the original key");
+        assert.equal(receipts.size, kind === "content" ? 3 : 1, "a reload retry must not create another playlist");
+        const writesBeforeCheck = writes.length;
+        await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+        await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/P") && !__audios[0].paused);
+        await page.evaluate(() => { __audios[0].currentTime = 42; });
+        await revealSidebarPlaylists(sidebar);
+        const before = { path: page.url(), playback: await audioState(page) };
+        await check.click({ timeout: 5000 });
+        await sidebar.getByRole("button", { name: new RegExp(playlist.name) }).waitFor({ timeout: 5000 });
+        await sidebar.locator(`[data-music-sidebar-playlist-id="${receipts.get(reloadKey).id}"]`).waitFor({ timeout: 5000 });
+        const status = sidebar.getByRole("status").filter({ hasText: playlist.name });
+        await status.waitFor({ timeout: 5000 });
+        assert.match(await status.textContent(), /匹配\s*2\s*首.*缺失\s*1\s*项/u);
+        assert.equal(await pending(), null, "confirmed import receipts must be retired");
+        assert.deepEqual(lookups, [...expectedLookups, { method: "GET", key: reloadKey, owner }]);
+        assert.equal(writes.length, writesBeforeCheck, "checking the imported playlist must not replay the import");
+        assert.deepEqual({ path: page.url(), playback: await audioState(page) }, before, "checking an import must preserve playback and navigation");
+      } finally { await page.close(); }
+    });
+    for (const mode of ["library", "artists", "albums"]) await run(`list more live catalogue scan replaces the ${mode} prefix without shifting playback`, async () => {
+      const pageSize = mode === "library" ? 120 : 80;
+      const field = mode === "library" ? "tracks" : mode;
+      const label = mode === "artists" ? "name" : "title";
+      const all = moreKeyboardData(mode, 0, pageSize + 1, false);
+      const oldRows = all[field].map(item => ({ ...item, [label]: item.id }));
+      const newHead = ["new-first", "new-second"].map(id => ({ ...oldRows[0], id, [label]: id }));
+      const accepted = [...newHead, ...oldRows.filter((_, index) => index !== 3)];
+      const oldVersion = mode === "library" ? { catalogueRevision: "publication-A" } : {};
+      const newVersion = mode !== "albums" ? { catalogueRevision: "publication-B" } : {};
+      const oldSummary = { ...all.summary, scannedAt: "2026-12-02T10:00:00Z" };
+      const newSummary = { ...oldSummary, scannedAt: mode === "albums" ? "2026-12-02T10:02:00Z" : oldSummary.scannedAt };
+      const first = { ...all, ...oldVersion, offset: 0, hasMore: true, [field]: oldRows.slice(0, pageSize), summary: oldSummary };
+      const currentPage = offset => ({ ...all, ...newVersion, offset, [field]: accepted.slice(offset, offset + pageSize),
+        hasMore: offset + pageSize < accepted.length, total: accepted.length, summary: newSummary });
+      const { page, endpoint, rows } = await newMoreKeyboardPage(mode, { data: first });
+      const match = offset => url => url.pathname === endpoint && Number(url.searchParams.get("offset") || 0) === offset;
+      const continuation = hold(match(pageSize), "", currentPage(pageSize));
+      const refreshedHead = hold(match(0), "", currentPage(0));
+      const refreshedTail = hold(match(pageSize), "", currentPage(pageSize));
+      const mountedLabels = () => page.locator(rows).evaluateAll(items => items.map(item => [...item.querySelectorAll("strong")].at(-1)?.textContent));
+      const more = page.locator(".music-load-more");
+      try {
+        const playback = await playlistPlaybackState(page), route = page.url();
+        await more.press("Space"); await requested(continuation); await settle(page, continuation);
+        await requested(refreshedHead);
+        assert.deepEqual(await mountedLabels(), oldRows.slice(0, pageSize).map(item => item[label]));
+        await settle(page, refreshedHead); await requested(refreshedTail);
+        assert.deepEqual(await mountedLabels(), oldRows.slice(0, pageSize).map(item => item[label]), "the old prefix must remain visible until the repaired snapshot is complete");
+        assert.equal(await more.evaluate(button => document.activeElement === button && button.getAttribute("aria-busy") === "true"), true);
+        await settle(page, refreshedTail);
+        assert.deepEqual(await mountedLabels(), accepted.map(item => item[label]), "the new prefix must contain inserted rows and retire removed or duplicate rows");
+        assert.equal(await page.evaluate(() => [...document.activeElement.querySelectorAll("strong")].at(-1)?.textContent), oldRows.at(-1).id,
+          "keyboard continuation must advance at the old append boundary instead of focusing an inserted head row");
+        assert.deepEqual(await playlistPlaybackState(page), playback);
+        assert.equal(page.url(), route);
+      } finally { for (const read of [continuation, refreshedHead, refreshedTail]) { read.release(); held.delete(read); } await page.close(); }
+    });
+    await run("list more live catalogue scan keeps a retryable prefix while publications keep changing", async () => {
+      const pageSize = 120;
+      const before = { ...moreKeyboardData("library", 0, pageSize, true), catalogueRevision: "before", offset: 0 };
+      const { page, endpoint, rows } = await newMoreKeyboardPage("library", { data: before });
+      const body = (offset, revision, hasMore = true) => ({ ...moreKeyboardData("library", offset, pageSize, hasMore), catalogueRevision: revision, offset });
+      const makeGate = (offset, response) => hold(url => url.pathname === endpoint && Number(url.searchParams.get("offset") || 0) === offset, "", response);
+      const reads = [makeGate(pageSize, body(pageSize, "current"))];
+      for (let index = 0; index < 3; index++) reads.push(makeGate(0, body(0, `head-${index}`)), makeGate(pageSize, body(pageSize, `tail-${index}`)));
+      const more = page.locator(".music-load-more");
+      try {
+        await page.locator(rows).evaluateAll(items => { window.__catalogueBefore = items; });
+        await more.press("Space");
+        for (const read of reads) { await requested(read); await settle(page, read); }
+        assert.equal(await page.locator(".music-list-append-error").textContent(), "音乐库列表正在变化，请重试");
+        assert.equal(await more.evaluate(button => document.activeElement === button && button.textContent === "重试加载更多"), true);
+        assert.equal(await page.evaluate(() => __catalogueBefore.every(item => item.isConnected)), true);
+        const malformed = makeGate(pageSize, body(pageSize, "current")); reads.push(malformed);
+        const incomplete = { ...body(0, "current"), hasMore: undefined }; reads.push(makeGate(0, incomplete));
+        await more.press("Space");
+        for (const read of reads.slice(-2)) { await requested(read); await settle(page, read); }
+        assert.equal(await page.locator(".music-list-append-error").textContent(), "无法完整刷新音乐库列表，请重试");
+        assert.equal(await page.evaluate(() => __catalogueBefore.every(item => item.isConnected)), true);
+        reads.push(makeGate(pageSize, body(pageSize, "current")), makeGate(0, body(0, "current")), makeGate(pageSize, body(pageSize, "current", false)));
+        await more.press("Space");
+        for (const read of reads.slice(-3)) { await requested(read); await settle(page, read); }
+        assert.equal(await page.locator(rows).count(), pageSize * 2);
+        assert.equal(await page.locator(".music-list-append-error").count(), 0);
+        await assertMoreFocus(page, "library", pageSize);
+      } finally { for (const read of reads) { read.release(); held.delete(read); } await page.close(); }
+    });
+    await run("list more live catalogue scan retires a held prefix after changing the search", async () => {
+      const pageSize = 120;
+      const before = { ...moreKeyboardData("library", 0, pageSize, true), catalogueRevision: "before", offset: 0 };
+      const { page, endpoint, rows } = await newMoreKeyboardPage("library", { data: before });
+      const list = url => url.pathname === endpoint && !url.searchParams.get("q");
+      const continuation = hold(url => list(url) && url.searchParams.get("offset") === String(pageSize), "",
+        { ...moreKeyboardData("library", pageSize, pageSize, true), offset: pageSize, catalogueRevision: "current" });
+      const refreshedHead = hold(url => list(url) && !url.searchParams.has("offset"), "",
+        { ...before, catalogueRevision: "current" });
+      const replacement = hold(url => url.pathname === endpoint && url.searchParams.get("q") === "Replacement", "",
+        { ...before, tracks: [track("Replacement")], total: 1, hasMore: false, catalogueRevision: "current" });
+      const reads = [continuation, refreshedHead, replacement];
+      try {
+        const playback = await playlistPlaybackState(page);
+        await page.locator(".music-load-more").press("Space"); await requested(continuation); await settle(page, continuation);
+        await requested(refreshedHead);
+        await navigateRoute(page, "/music/library?q=Replacement"); await requested(replacement); await settle(page, replacement);
+        const beforeLateReply = countRequests(continuation.match);
+        await settle(page, refreshedHead);
+        assert.deepEqual(await page.locator(rows).evaluateAll(items => items.map(item => item.dataset.musicTrackId)), ["Replacement"]);
+        assert.equal(new URL(page.url()).searchParams.get("q"), "Replacement");
+        assert.equal(countRequests(continuation.match), beforeLateReply, "an obsolete recovery prefix must not issue another page");
+        assert.equal(await page.locator(".music-list-append-error").count(), 0);
+        assert.deepEqual(await playlistPlaybackState(page), playback);
+      } finally { for (const read of reads) { read.release(); held.delete(read); } await page.close(); }
+    });
     await run("list more keyboard idle library keeps a large mounted track prefix", async () => {
       const endpoint = "/api/music/tracks", rows = ".music-track-table .music-track-row:not(.head)";
       const pageSize = 120, previousCount = 960, total = previousCount + pageSize;
@@ -521,6 +925,44 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.deepEqual(await page.evaluate(() => __componentCalls), ["next", "append", "download", "play"]);
         } finally { await page.close(); }
       });
+      for (const failed of [false, true]) await run(`music rescan releases the current library drawer after late ${failed ? "failure" : "success"} ${transport}`, async () => {
+        const page = await newPage({ real: true, ignoreAbort, accountOwner: "account:music-rescan-fixture", libraryAdmin: true });
+        const matchesScan = (url, method) => url.pathname === "/api/admin/scripts/run" && method === "POST";
+        const scan = hold(matchesScan, failed ? "Synthetic rescan launch unavailable" : "", { job: { id: "synthetic-music-rescan" } });
+        let retry;
+        try {
+          await page.setViewportSize({ width: 390, height: 800 });
+          const openDrawer = page.getByRole("button", { name: "打开音乐资料库", exact: true });
+          const button = page.locator(".music-library-layer .music-sidebar-scan");
+          await openDrawer.click({ timeout: 5000 });
+          await button.click({ timeout: 5000 });
+          await requested(scan);
+          await navigateRoute(page, "/music/artists");
+          await page.locator(".music-artist-browser-card").first().waitFor();
+          await openDrawer.click({ timeout: 5000 });
+          await button.evaluate(node => { window.__musicRescanButton = node; });
+          const close = page.locator(".music-library-layer .music-sidebar-close");
+          await close.focus();
+          assert.equal(await button.isDisabled(), true, "another music view must not launch a duplicate rescan while the first request is in flight");
+          assert.equal(await button.textContent(), "刷新中");
+          await settle(page, scan);
+          assert.equal(await button.isEnabled(), true, "the current drawer must release its refresh control when the older launch settles");
+          assert.equal(await button.textContent(), "刷新");
+          assert.equal(await button.evaluate(node => node === __musicRescanButton), true, "settlement must keep the current drawer DOM");
+          assert.equal(await close.evaluate(node => document.activeElement === node), true, "settlement must keep the current drawer focus");
+          assert.equal(new URL(page.url()).pathname, "/music/artists", "a late launch must not open administration over the newer music route");
+          assert.equal(await page.getByText("Synthetic rescan launch unavailable", { exact: true }).count(), 0);
+          retry = hold(matchesScan, "Synthetic retry launch unavailable");
+          await button.click({ timeout: 5000 });
+          await requested(retry);
+          assert.equal(await button.isDisabled(), true, "the enabled control must launch a new scan and reflect its own busy state");
+          await settle(page, retry);
+          assert.equal(await button.isEnabled(), true);
+        } finally {
+          for (const gate of [scan, retry].filter(Boolean)) { gate.release(); held.delete(gate); }
+          await page.close();
+        }
+      });
       if (ignoreAbort) for (const choice of ["artists", "playlist", "album", "all albums"]) await run(`music drawer navigation ${choice} reveals the chosen collection before its response`, async () => {
         const page = await newDrawerPage(choice === "artists" || choice === "album" ? 320 : 390);
         const isPlaylist = choice === "playlist", isAlbum = choice === "album";
@@ -775,6 +1217,49 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
             assert.equal(await page.evaluate(() => __returnedStage === document.querySelector(".music-player-stage")), true);
             assert.deepEqual(await playlistPlaybackState(page), playing);
           } finally { late.release(); held.delete(late); await page.close(); }
+        });
+        for (const outcome of ["restores the saved list position", "yields to a newer page", "yields to newer input"]) await run(`playback context delayed library return ${outcome}`, async () => {
+          const page = await newPage({ real: true, ignoreAbort, route: "/music/library?genre=OldGenre" });
+          const sourceMatches = url => url.pathname === "/api/music/tracks" && url.searchParams.get("genre") === "OldGenre";
+          const panel = page.locator(".music-track-panel");
+          let restore;
+          try {
+            await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+            await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/P") && !__audios[0].paused);
+            await page.evaluate(() => { __audios[0].currentTime = 42; });
+            const playing = await playlistPlaybackState(page);
+            const savedTop = await panel.evaluate(element => { element.scrollTop = 1_320; return element.scrollTop; });
+            assert(savedTop >= 1_000, "the source fixture must have a genuinely deep list position");
+            await page.getByRole("button", { name: "打开当前歌曲播放页", exact: true }).click();
+            assert.equal(await page.evaluate(() => history.state.fanhaoMusicTrackReturn.scroll.tracks), savedTop);
+            await page.getByRole("button", { name: "浏览专辑：Synthetic album", exact: true }).click();
+            await page.waitForURL("**/music/album/album-1");
+            await page.locator('.music-track-table [data-music-track-id="L120"]').waitFor({ state: "attached" });
+            await page.goBack({ waitUntil: "commit" });
+            await page.locator(".music-stage-meta h2").waitFor();
+
+            restore = hold(sourceMatches);
+            await page.getByRole("button", { name: "返回音乐库", exact: true }).click();
+            await requested(restore);
+            await tick(page);
+            assert.equal(await panel.evaluate(element => element.scrollTop), 0, "the source list is still pending");
+            let expectedTop = savedTop;
+            if (outcome === "yields to a newer page") {
+              await navigateRoute(page, "/music/library?q=Latest");
+              await page.getByText("Track Latest-1", { exact: true }).first().waitFor();
+              expectedTop = await panel.evaluate(element => { element.scrollTop = 225; return element.scrollTop; });
+            } else if (outcome === "yields to newer input") {
+              await page.keyboard.press("Tab");
+              expectedTop = 0;
+            }
+            await settle(page, restore);
+            assert.equal(await panel.evaluate(element => element.scrollTop), expectedTop,
+              "only the matching rendered source list can receive the saved position");
+            assert.deepEqual(await playlistPlaybackState(page), playing);
+          } finally {
+            if (restore) { restore.release(); held.delete(restore); }
+            await page.close();
+          }
         });
         await run("playback context foreign history cannot invent a collection origin", async () => {
           const { page } = await newCurrentContextPage(ignoreAbort, {}, true);
@@ -1500,13 +1985,35 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
       await run(`search suggestions native Enter and Escape cancel old choices ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
+          await page.evaluate(delay => {
+            const schedule = window.setTimeout.bind(window), cancel = window.clearTimeout.bind(window);
+            const held = new Map();
+            let marker = -1;
+            window.setTimeout = (callback, delayMs, ...args) => {
+              if (delayMs !== delay) return schedule(callback, delayMs, ...args);
+              const id = marker--;
+              held.set(id, () => callback(...args));
+              return id;
+            };
+            window.clearTimeout = id => { if (!held.delete(id)) cancel(id); };
+            fixture.heldSearchDebounce = {
+              size: () => held.size,
+              release() {
+                for (const callback of held.values()) schedule(callback, 0);
+                held.clear();
+              }
+            };
+          }, MUSIC_LIBRARY_SEARCH_DEBOUNCE_MS);
           for (const key of ["Enter", "Escape"]) {
             const query = `cancel-${key.toLowerCase()}`;
             const before = countRequests(url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === query);
             const old = hold(url => url.pathname === "/api/music/suggest" && url.searchParams.get("q") === query, "", { tracks: [track("A")], artists: [], albums: [] });
             try {
               await page.locator('[data-music-search="library"]').fill(query); await requested(old);
-              await page.locator('[data-music-search="library"]').press(key); await finishOld(page, old, ignoreAbort); await page.waitForTimeout(280);
+              assert.equal(await page.evaluate(() => fixture.heldSearchDebounce.size()), 1, "the list debounce must still be pending before the native key");
+              await page.locator('[data-music-search="library"]').press(key);
+              await page.evaluate(() => fixture.heldSearchDebounce.release());
+              await finishOld(page, old, ignoreAbort); await page.waitForTimeout(280);
               // Native search inputs clear on Escape; Enter submits the query.
               assert.deepEqual(await page.evaluate(() => [fixture.state.music.query, fixture.state.music.current?.id || null, document.querySelectorAll(".music-search-suggest-item").length]), [key === "Escape" ? "" : query, null, 0], `${key} must not allow a canceled suggestion to reappear or play`);
               assert.equal(countRequests(url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === query) - before, key === "Escape" ? 0 : 1, `${key} must consume the old query's debounce without a duplicate`);
@@ -2479,6 +2986,46 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.equal(await append.evaluate(button => document.activeElement === button), true, "queue edits started outside the queue must preserve that external focus");
           assert(Math.abs(await page.locator(".music-queue-list").evaluate(list => list.scrollTop) - before) < 2);
         } finally { await page.close(); }
+      });
+      for (const operation of ["remove", "clear", "unrelated"]) await run(`queue removal with a pending next track ${operation} ${transport}`, async () => {
+        playlistState = new Map([["new", { id: "new", name: "Synthetic queue", trackIds: ["P", "A", "B"] }]]);
+        const page = await newPage({ real: true, ignoreAbort, route: "/music/playlist/new" });
+        const next = hold(url => url.pathname === "/api/music/tracks/A");
+        try {
+          await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+          await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/P") && !__audios[0].paused);
+          const initial = await playlistPlaybackState(page);
+          assert.deepEqual(initial.queue, ["P", "A", "B"]);
+          const nextButton = page.locator(".music-player-controls").getByRole("button", { name: "下一首", exact: true });
+          await nextButton.click();
+          await requested(next);
+          if (operation === "clear") {
+            page.once("dialog", dialog => dialog.accept());
+            await page.locator('[data-music-queue-action="clear"]').click();
+          } else {
+            const removed = operation === "remove" ? "A" : "B";
+            await page.locator(`.music-queue-row[data-music-track-id="${removed}"]`).getByRole("button", { name: "移出队列", exact: true }).click();
+          }
+          if (operation === "unrelated") {
+            await settle(page, next);
+            await page.waitForFunction(() => __audios[0].src.endsWith("/synthetic/audio/A") && !__audios[0].paused);
+            assert.deepEqual((await playlistPlaybackState(page)).queue, ["P", "A"]);
+            assert.equal(await page.evaluate(url => __transport.aborted.includes(url), next.url), false);
+            return;
+          }
+          assert.equal(await page.locator('.music-shell').getAttribute("aria-busy"), null, "removing the pending song must clear its opening state before the response");
+          await finishOld(page, next, ignoreAbort);
+          assert.deepEqual(await playlistPlaybackState(page), { ...initial, queue: operation === "remove" ? ["P", "B"] : ["P"] },
+            "the obsolete response cannot play the removed song or replace the surviving queue");
+          assert(await page.evaluate(url => __transport.aborted.includes(url), next.url), "the obsolete request must be aborted immediately");
+          if (operation === "remove") {
+            await nextButton.click();
+            await page.waitForFunction(() => __audios[0].src.endsWith("/synthetic/audio/B") && !__audios[0].paused);
+          } else {
+            await page.locator('.music-track-table [data-music-track-id="A"] .music-track-title').click();
+            await page.waitForFunction(() => __audios[0].src.endsWith("/synthetic/audio/A") && !__audios[0].paused);
+          }
+        } finally { next.release(); held.delete(next); await page.close(); playlistState = null; }
       });
       for (const firstOutcome of ["success", "failure"]) await run(`queue membership rollback after earlier ${firstOutcome} ${transport}`, async () => {
         playlistState = new Map([
@@ -4126,7 +4673,10 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         await name.press("Enter");
         await requested(second);
         const expected = { name: "Fixture selection", trackIds: ["A", "B", "L121"] };
-        assert.deepEqual(selectedPlaylistSaves.slice(-2), [expected, expected], "only selected songs in list order belong in the new playlist");
+        const [firstSave, retry] = selectedPlaylistSaves.slice(-2);
+        const { idempotencyKey, ...input } = firstSave;
+        assert.deepEqual(input, expected, "only selected songs in list order belong in the new playlist");
+        assert.deepEqual(retry, { ...expected, idempotencyKey }, "retrying this draft reuses its creation key");
         await settle(page, second);
         await page.getByText("已新建「Fixture selection」，保存 3 首", { exact: true }).waitFor();
         assert.equal(await modal.count(), 0);
@@ -4142,12 +4692,13 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         assert.deepEqual(await playbackState(page), before);
       } finally { first.release(); second.release(); await page.close(); playlistState = null; selectedPlaylistSaveEnabled = false; }
     });
-    await run("bulk playlist: an obsolete save completion leaves a newer list in place", async () => {
+    await run("bulk playlist: a late save preserves the new list and refreshes the next playlist browse", async () => {
       const page = await newPage();
       selectedPlaylistSaveEnabled = true; playlistState = new Map();
       const write = hold((url, method) => method === "POST" && url.pathname === "/api/music/playlists");
       try {
         await loadList(page, "");
+        await page.waitForFunction(() => fixture.state.music.playlistsLoadedAt > 0);
         await page.getByRole("button", { name: "多选", exact: true }).press("Enter");
         await page.getByRole("checkbox", { name: "选择 Track A", exact: true }).check();
         await page.locator('[data-music-select-control="playlist"]').press("Enter");
@@ -4159,10 +4710,18 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         await page.getByText("Track Latest-1", { exact: true }).first().waitFor();
         await capturePlaylistDestination(page);
         const before = await playbackState(page);
+        const sidebarReads = countMethodRequests("GET", "/api/music/playlists");
         await settle(page, write);
         await assertPlaylistDestination(page);
         assert.deepEqual(await playbackState(page), before);
         assert.equal(await page.locator(".music-playlist-dialog-backdrop, .music-track-selection-feedback").count(), 0);
+        assert.equal(countMethodRequests("GET", "/api/music/playlists"), sidebarReads);
+        await loadList(page, "Fresh");
+        await tick(page);
+        assert.equal(countMethodRequests("GET", "/api/music/playlists"), sidebarReads + 1,
+          "the next list must reload the sidebar after a committed late save");
+        await page.locator('.music-sidebar [data-music-sidebar-playlist-id="selection-saved"]')
+          .getByText("Old selection", { exact: true }).first().waitFor({ state: "attached" });
       } finally { write.release(); await page.close(); playlistState = null; selectedPlaylistSaveEnabled = false; }
     });
     await run("bulk existing playlist: ordered selection retries once and reports added, existing and unavailable songs", async () => {
@@ -4983,6 +5542,10 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
     } catch (error) { await page.close(); throw error; }
     finally { if (initial) { initial.release(); held.delete(initial); } }
   }
+  async function revealSidebarPlaylists(sidebar) {
+    const summary = sidebar.locator("summary").filter({ hasText: /^歌单/ });
+    if (!await summary.evaluate(summary => summary.parentElement.open)) await summary.click();
+  }
   async function openKeyboardPlaylistDialog(page, keyboard = false) {
     const read = hold((url, method) => method === "GET" && url.pathname === "/api/music/playlists");
     const opening = page.locator(".music-now-panel").getByRole("button", { name: "加入歌单", exact: true });
@@ -5054,8 +5617,9 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
     });
     await tick(page); return page;
   }
-  async function newPage({ real = false, ignoreAbort = true, route = "/music/library", waitReady = true, initialBack = false, saved = "", touch = false, queueSearchShell = false, accountOwner = "" } = {}) {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, hasTouch: touch, ...(accountOwner ? { extraHTTPHeaders: { "X-Fixture-Owner": accountOwner } } : {}) }); page.on("pageerror", error => faults.push(error.message));
+  async function newPage({ real = false, ignoreAbort = true, route = "/music/library", waitReady = true, initialBack = false, saved = "", touch = false, queueSearchShell = false, accountOwner = "", libraryAdmin = false } = {}) {
+    const headers = { ...(accountOwner ? { "X-Fixture-Owner": accountOwner } : {}), ...(libraryAdmin ? { "X-Fixture-Library-Admin": "1" } : {}) };
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, hasTouch: touch, extraHTTPHeaders: headers }); page.on("pageerror", error => faults.push(error.message));
     browserPages++; totalBrowserPages++;
     const moduleRequestsAtStart = musicModuleRequests;
     const startupFailures = [], startupFaults = faults.length;

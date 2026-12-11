@@ -108,8 +108,8 @@ export function readTitleOnlyAlbumSuggestions(db, original, like) {
   }
 }
 
-export function readUpdatedAlbumPage(db, originalSql, order, limit, offset) {
-  const allowWindow = db.isTransaction === false
+export function readUpdatedAlbumPage(db, originalSql, order, limit, offset, ownsSnapshot = db.isTransaction === false) {
+  const allowWindow = ownsSnapshot
     && Number.isSafeInteger(limit) && limit > 0 && limit <= UPDATED_ALBUM_WINDOW_ROWS
     && Number.isSafeInteger(offset) && offset >= 0 && Number.isSafeInteger(offset + limit);
   db.exec("SAVEPOINT music_updated_album_page");

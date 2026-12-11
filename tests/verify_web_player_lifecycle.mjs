@@ -635,6 +635,127 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       } finally { await page.close(); }
     });
 
+    for (const intent of ["untouched directory", "held first page", "unsubmitted draft", "submitted search", "selected page"]) await run(`episode picker during the initial position read preserves ${intent}`, async () => {
+      const fixture = episodeFixture("tv");
+      const positionRead = Promise.withResolvers(), release = Promise.withResolvers();
+      const firstPage = Promise.withResolvers(), releaseFirstPage = Promise.withResolvers();
+      fixture.revisionFor = async ({ limit, offset }) => {
+        if (limit === 240) {
+          positionRead.resolve();
+          await release.promise;
+        }
+        if (intent === "held first page" && limit === 30 && offset === 0) {
+          firstPage.resolve();
+          await releaseFirstPage.promise;
+        }
+        return "revision-one";
+      };
+      const page = await open(true, "&mediaId=episode-87", { waitForSource: false,
+        beforeNavigate: async page => {
+          await installEpisodeCatalog(page, fixture);
+          if (intent === "held first page") await page.addInitScript(() => {
+            const fetchNormally = window.fetch.bind(window);
+            window.fetch = (url, options) => {
+              const address = new URL(String(url), location.href);
+              if (address.pathname !== "/api/image-library/items" || address.searchParams.get("limit") !== "30"
+                  || address.searchParams.get("offset") !== "0") return fetchNormally(url, options);
+              const { signal, ...transport } = options;
+              window.__obsoletePickerRead = signal;
+              return fetchNormally(url, transport);
+            };
+          });
+        } });
+      const dialog = page.getByRole("dialog", { name: "选集", exact: true });
+      const input = dialog.getByRole("searchbox");
+      try {
+        await positionRead.promise;
+        await sourceIs(page, "episode-87");
+        await page.getByRole("button", { name: "选集", exact: true }).click();
+        if (intent === "held first page") await firstPage.promise;
+        else await dialog.getByRole("button", { name: "1. Synthetic episode 1", exact: true }).waitFor();
+        assert.equal(await input.evaluate(node => node === document.activeElement), true);
+        let visible = "第 1–30 / 242 集";
+        if (intent === "unsubmitted draft" || intent === "submitted search") await input.fill("Synthetic episode 204");
+        if (intent === "submitted search") {
+          await input.press("Enter");
+          await dialog.getByRole("button", { name: "Synthetic episode 204", exact: true }).waitFor();
+          visible = "匹配 1 集";
+        }
+        if (intent === "selected page") {
+          await dialog.getByRole("button", { name: "下一页" }).press("Enter");
+          await dialog.getByRole("button", { name: "31. Synthetic episode 31", exact: true }).waitFor();
+          visible = "第 31–60 / 242 集";
+        }
+
+        release.resolve();
+        await page.waitForFunction(() => document.querySelector("[data-episode-status]")?.textContent === "第 87 / 242 集");
+        const offsets = () => fixture.calls.filter(call => call.limit === 30).map(call => [call.offset, call.query]);
+        if (intent === "untouched directory" || intent === "held first page") {
+          const current = dialog.getByRole("button", { name: /episode 87 正在播放/ });
+          await current.waitFor({ timeout: 2500 });
+          assert.deepEqual(offsets(), [[0, ""], [60, ""]]);
+          assert.equal(await input.evaluate(node => node === document.activeElement), true, "centering the current episode does not steal focus");
+          assert(await current.evaluate(button => {
+            const row = button.getBoundingClientRect(), viewport = button.closest("ul").getBoundingClientRect();
+            return row.top >= viewport.top && row.bottom <= viewport.bottom;
+          }));
+          if (intent === "held first page") {
+            assert.equal(await page.evaluate(() => window.__obsoletePickerRead.aborted), true);
+            const late = page.waitForResponse(response => new URL(response.url()).searchParams.get("limit") === "30");
+            releaseFirstPage.resolve();
+            await (await late).finished();
+            await tick(page);
+            assert.equal(await current.count(), 1, "an obsolete first-page response cannot replace the positioned picker");
+          }
+        } else {
+          await tick(page);
+          assert.equal(await dialog.getByRole("status").textContent(), visible);
+          assert.equal(offsets().some(([offset]) => offset === 60), false, "an automatic lookup must not replace a newer picker action");
+          if (intent.includes("draft") || intent.includes("search")) {
+            assert.equal(await input.inputValue(), "Synthetic episode 204");
+            assert.equal(await input.evaluate(node => node === document.activeElement), true);
+          }
+        }
+        assert.equal(new URL(page.url()).searchParams.get("mediaId"), "episode-87", "directory reads alone cannot switch playback");
+      } finally { release.resolve(); releaseFirstPage.resolve(); await page.close(); }
+    });
+
+    await run("episode picker keeps the last page available after a paging failure", async () => {
+      const fixture = episodeFixture("tv");
+      const pickerCalls = () => fixture.calls.filter(call => call.limit === 30);
+      fixture.responseFor = call => call.limit === 30 && [2, 4].includes(pickerCalls().length)
+        ? { status: 503, json: { error: "合成剧集读取失败" } } : null;
+      const page = await open(true, "&mediaId=episode-240&episodePosition=240", { waitForSource: false,
+        beforeNavigate: page => installEpisodeCatalog(page, fixture)
+      });
+      const dialog = page.getByRole("dialog", { name: "选集", exact: true });
+      const retry = dialog.getByRole("button", { name: "重试", exact: true });
+      try {
+        await sourceIs(page, "episode-240");
+        await page.waitForFunction(() => document.querySelector("[data-episode-status]")?.textContent === "第 240 / 242 集");
+        await page.getByRole("button", { name: "选集", exact: true }).click();
+        const oldRow = dialog.getByRole("button", { name: "239. Synthetic episode 239", exact: true });
+        await oldRow.waitFor();
+        const oldHandle = await oldRow.elementHandle();
+        await dialog.getByRole("button", { name: "下一页" }).click();
+        await retry.waitFor();
+        assert.equal(await dialog.getByRole("status").textContent(), "合成剧集读取失败");
+        assert.equal(await oldHandle.evaluate(row => row.isConnected), true, "the last successful rows stay mounted after failure");
+
+        await retry.click();
+        const currentRow = dialog.getByRole("button", { name: "241. Synthetic episode 241", exact: true });
+        await currentRow.waitFor();
+        assert.equal(await oldRow.count(), 0);
+        assert.equal(await retry.count(), 0);
+        await dialog.getByRole("button", { name: "上一页" }).click();
+        await retry.waitFor();
+        await currentRow.click();
+        await page.waitForURL(url => url.searchParams.get("mediaId") === "episode-241");
+        await sourceIs(page, "episode-241");
+        assert.deepEqual(pickerCalls().map(call => call.offset), [210, 240, 240, 210]);
+      } finally { await page.close(); }
+    });
+
     await run("episode picker shares a pending page and applies the latest ordinal intent", async () => {
       const fixture = episodeFixture("tv");
       const requested = Promise.withResolvers(), release = Promise.withResolvers(), releaseDuplicates = Promise.withResolvers();
@@ -813,7 +934,7 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(new URL(page.url()).searchParams.get("returnTo"), returnTo);
         assert.equal(new URL(page.url()).searchParams.get("episodePosition"), "241");
         assert.equal(await page.evaluate(() => history.length), historySize);
-        assert.deepEqual(fixture.calls.map(({ offset, limit }) => [offset, limit]), [[0, 240], [240, 1], [239, 3]]);
+        assert.deepEqual(fixture.calls.map(({ offset, limit }) => [offset, limit]), [[0, 240], [240, 1], [238, 3], [239, 3]]);
         await page.evaluate(() => __emitMedia("loadedmetadata"));
         assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 39);
         await next.click();
@@ -849,6 +970,77 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await page.waitForURL(url => url.pathname === "/media" && url.searchParams.get("kind") === "anime"
           && url.searchParams.get("seriesKey") === "series-fixture");
       } finally { await page.close(); }
+    });
+    await run("series episodes recheck a next episode after the directory inserts a new neighbor", async () => {
+      const fixture = episodeFixture("tv");
+      const page = await open(true, "&mediaId=episode-240&episodePosition=240", { waitForSource: false,
+        beforeNavigate: page => installEpisodeCatalog(page, fixture)
+      });
+      const nav = page.getByRole("group", { name: "剧集切换" });
+      const next = nav.getByRole("button", { name: "下一集" });
+      try {
+        await sourceIs(page, "episode-240");
+        await page.waitForFunction(() => document.querySelector("[data-episode-status]")?.textContent === "第 240 / 242 集");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        await page.waitForFunction(() => !document.querySelector("#playerVideo").paused);
+        assert.match(await next.getAttribute("title"), /episode 241/u);
+        fixture.episodes.splice(240, 0, { ...fixture.episodes[240], id: "episode-999", title: "Synthetic inserted episode", progress: null });
+        fixture.revisionFor = () => "revision-two";
+        await next.press("Enter");
+        await page.waitForFunction(() => new URL(location.href).searchParams.get("mediaId") !== "episode-240"
+          || document.querySelector("[data-episode-step='next']")?.title.includes("Synthetic inserted episode"));
+        assert.equal(new URL(page.url()).searchParams.get("mediaId"), "episode-240", "a stale Next click must stay on the current episode");
+        await sourceIs(page, "episode-240");
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.paused), false);
+        assert.match(await nav.getByRole("status").textContent(), /目录已更新/u);
+        assert.equal(await next.evaluate(button => button === document.activeElement), true);
+        await next.press("Enter");
+        await page.waitForURL(url => url.searchParams.get("mediaId") === "episode-999");
+        await sourceIs(page, "episode-999");
+        assert.equal(new URL(page.url()).searchParams.get("episodePosition"), "241");
+      } finally { await page.close(); }
+    });
+    await run("series episodes recover from a failed adjacent episode check without interrupting playback", async () => {
+      const fixture = episodeFixture("anime");
+      const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+      fixture.responseFor = async () => {
+        if (fixture.calls.length !== 2) return null;
+        arrived.resolve();
+        await release.promise;
+        return { status: 503, json: { error: "合成核对失败" } };
+      };
+      const page = await open(true, "&mediaId=episode-240&episodePosition=240", { waitForSource: false,
+        beforeNavigate: page => installEpisodeCatalog(page, fixture)
+      });
+      const nav = page.getByRole("group", { name: "剧集切换" });
+      const previous = nav.getByRole("button", { name: "上一集" });
+      const retry = nav.getByRole("button", { name: "重试" });
+      const picker = nav.getByRole("button", { name: "选集" });
+      try {
+        await sourceIs(page, "episode-240");
+        await page.waitForFunction(() => document.querySelector("[data-episode-status]")?.textContent === "第 240 / 242 集");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        await page.waitForFunction(() => !document.querySelector("#playerVideo").paused);
+        await previous.press("Enter");
+        await arrived.promise;
+        assert.equal(await nav.getAttribute("aria-busy"), "true");
+        assert(await previous.isDisabled());
+        assert(await nav.getByRole("button", { name: "下一集" }).isDisabled());
+        assert(await picker.isDisabled());
+        release.resolve();
+        await retry.waitFor();
+        assert(!(await picker.isDisabled()));
+        assert.equal(await nav.getByRole("status").textContent(), "合成核对失败");
+        assert.equal(await retry.evaluate(button => button === document.activeElement), true);
+        assert.equal(new URL(page.url()).searchParams.get("mediaId"), "episode-240");
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.paused), false);
+        await retry.press("Enter");
+        await page.waitForFunction(() => document.querySelector("[data-episode-status]")?.textContent === "第 240 / 242 集");
+        await previous.press("Enter");
+        await page.waitForURL(url => url.searchParams.get("mediaId") === "episode-239");
+        await sourceIs(page, "episode-239");
+        assert.equal(new URL(page.url()).searchParams.get("episodePosition"), "239");
+      } finally { release.resolve(); await page.close(); }
     });
     await run("series episodes ignore a directory response retired by pagehide", async () => {
       const fixture = episodeFixture("tv");
@@ -1561,6 +1753,369 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       } finally { releaseMove.resolve(); await page?.close(); }
     });
 
+    for (const phase of ["playing", "preparing"]) await run(`player retires a ${phase} file removed by a late move refresh`, async () => {
+      const moveRequested = Promise.withResolvers();
+      const releaseMove = Promise.withResolvers();
+      const playInfo = phase === "preparing" ? hold("C", info("C")) : null;
+      let reads = 0;
+      let page;
+      try {
+        page = await open(true, "", { waitForShell: false, waitForSource: false, beforeNavigate: async page => {
+          await page.route("**/api/works/fixture-work", route => {
+            if (++reads === 1) return route.fallback();
+            return route.fulfill({ json: { work: { ...work, videos: work.videos.filter(item => item.id !== "C") } } });
+          });
+          await page.route("**/api/works/fixture-work/move-job", async route => {
+            moveRequested.resolve(); await releaseMove.promise;
+            await route.fulfill({ json: { job: { id: "fixture-completed-move", workId: work.id, status: "completed" } } });
+          });
+        } });
+        await moveRequested.promise;
+        await choose(page, "C");
+        if (playInfo) await playInfo.requested;
+        else {
+          await sourceIs(page, "C");
+          await page.evaluate(() => {
+            __emitMedia("loadedmetadata");
+            document.querySelector("#playerVideo").currentTime = 187.25;
+          });
+        }
+        releaseMove.resolve();
+        await page.waitForFunction(() => typeof window.__stopPlayerForFixture === "function");
+        playInfo?.release(); await tick(page);
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        const writes = await page.evaluate(() => __progressSends.map(write => [write.path, write.body.position]));
+        assert.deepEqual(writes, playInfo ? [] : [["/api/progress/C", 187.25]],
+          "the active stream must retire without writing its position to a remaining file");
+        assert.equal(await page.locator(".player-file-button[aria-current='true']").count(), 0);
+        assert.equal(await page.locator("#playerVideo").isVisible(), false);
+        await choose(page, "A"); await sourceIs(page, "A");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 31);
+      } finally { playInfo?.release(); releaseMove.resolve(); await page?.close(); }
+    });
+    await run("player recovers a remembered move receipt after its startup lookup fails", async () => {
+      const requestKey = "fixture-unconfirmed-move-request";
+      const lookups = [], mutations = [];
+      const page = await open(true, "", { beforeNavigate: async page => {
+        await page.addInitScript(key => localStorage.setItem("fanhao.work-move-request.fixture-work", key), requestKey);
+        await page.route(url => url.pathname === "/api/works/fixture-work/move-job", route => {
+          lookups.push(new URL(route.request().url()).searchParams.get("idempotencyKey"));
+          if (lookups.length === 1) return route.fulfill({ status: 503, json: { error: "Synthetic lookup unavailable" } });
+          return route.fulfill({ json: { ok: true, job: { id: "fixture-recovered-move", workId: work.id, status: "completed" } } });
+        });
+        page.on("request", request => {
+          if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/move-to-person")) mutations.push(request.url());
+        });
+      } });
+      try {
+        const button = page.locator("#moveToPersonButton");
+        assert.equal(await button.textContent(), "核对迁移", "a retained submission key must offer receipt lookup after a failed startup read");
+        await button.click();
+        await page.waitForFunction(() => document.querySelector("#moveToPersonButton")?.textContent === "迁移演员");
+        assert.deepEqual(lookups, [requestKey, requestKey]);
+        assert.deepEqual(mutations, [], "recovering the remembered submission must only read its receipt");
+        assert.equal(await page.evaluate(() => localStorage.getItem("fanhao.work-move-request.fixture-work")), null);
+      } finally { await page.close(); }
+    });
+
+    await run("player recovers a remembered move job ID even after a failed startup read", async () => {
+      const jobId = "fixture-known-move";
+      const requests = [];
+      let workReads = 0;
+      const page = await open(true, "", { beforeNavigate: async page => {
+        await page.addInitScript(id => localStorage.setItem("fanhao.work-move.fixture-work", id), jobId);
+        await page.route("**/api/works/fixture-work", route => {
+          if (++workReads === 2) return route.fulfill({ status: 503, json: { error: "Synthetic work refresh unavailable" } });
+          return route.fallback();
+        });
+        await page.route(`**/api/work-move-jobs/${jobId}`, route => {
+          requests.push(route.request().method());
+          if (requests.length === 1) return route.fulfill({ status: 503, json: { error: "Synthetic move unavailable" } });
+          return route.fulfill({ json: { ok: true, job: { id: jobId, workId: work.id, status: "completed" } } });
+        });
+      } });
+      try {
+        const button = page.locator("#moveToPersonButton");
+        assert.equal(await button.textContent(), "恢复迁移");
+        await button.click();
+        await page.waitForFunction(() => {
+          const button = document.querySelector("#moveToPersonButton");
+          return button.textContent === "刷新作品资料" && !button.disabled;
+        });
+        assert.equal(await page.evaluate(() => localStorage.getItem("fanhao.work-move.fixture-work")), jobId,
+          "a completed move must stay available when only its details refresh fails");
+        await button.click();
+        await page.waitForFunction(() => document.querySelector("#moveToPersonButton")?.textContent === "迁移演员");
+        assert.deepEqual(requests, ["GET", "GET"]);
+        assert.equal(workReads, 3, "refreshing the completed move must only reload its work details");
+        assert.equal(await page.evaluate(() => localStorage.getItem("fanhao.work-move.fixture-work")), null);
+      } finally { await page.close(); }
+    });
+
+    for (const receipt of ["completed", "cleanup_pending", "different job"]) await run(`player cleanup retry handles ${receipt} receipts`, async () => {
+      const jobId = "fixture-final-cleanup";
+      const storageKey = "fanhao.work-move.fixture-work";
+      const job = { id: jobId, workId: work.id, status: "cleanup_pending", phase: "cleanup" };
+      const completed = { ...job, status: "completed" };
+      const calls = [];
+      let workReads = 0;
+      const page = await open(true, "", { beforeNavigate: async page => {
+        await page.addInitScript(({ key, value }) => localStorage.setItem(key, value), { key: storageKey, value: jobId });
+        await page.route("**/api/works/fixture-work", route => {
+          if (++workReads === 1) return route.fallback();
+          return route.fulfill({ json: { work: { ...work, title: "Synthetic player after cleanup" } } });
+        });
+        await page.route(/\/api\/work-move-jobs\//, route => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          calls.push([request.method(), path]);
+          if (path.endsWith("/retry")) {
+            const retried = receipt === "completed" ? completed : receipt === "cleanup_pending" ? job : { ...completed, id: "another-move" };
+            return route.fulfill({ status: 202, json: { job: retried } });
+          }
+          if (calls.length === 1) return route.fulfill({ json: { job: { ...job, retryRequired: true } } });
+          if (receipt === "cleanup_pending" && path.endsWith(`/${jobId}`)) return route.fulfill({ json: { job: completed } });
+          return route.fulfill({ status: 500, json: { error: "Synthetic status read unavailable" } });
+        });
+      } });
+      try {
+        const expectedPath = `/api/work-move-jobs/${jobId}`;
+        const expected = [["GET", expectedPath], ["POST", `${expectedPath}/retry`]];
+        if (receipt === "cleanup_pending") expected.push(["GET", expectedPath]);
+        assert.deepEqual(calls, expected, "the cleanup receipt must be applied without polling a settled or different job");
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), storageKey), receipt === "different job" ? jobId : null);
+        assert.equal(workReads, receipt === "different job" ? 1 : 2, "only a completed receipt for the owned job can refresh work details");
+        assert.equal(await page.locator("#moveToPersonButton").textContent(), receipt === "different job" ? "恢复迁移" : "迁移演员");
+      } finally { await page.close(); }
+    });
+
+    for (const heldStage of ["retry", "poll"]) await run(`player cleanup retry ignores a late ${heldStage} receipt after pagehide`, async () => {
+      const jobId = "fixture-hidden-move";
+      const storageKey = "fanhao.work-move.fixture-work";
+      const jobPath = `/api/work-move-jobs/${jobId}`;
+      const heldPath = heldStage === "retry" ? `${jobPath}/retry` : jobPath;
+      const cachedJob = { id: jobId, workId: work.id, status: "cleanup_pending", phase: "cleanup" };
+      const release = Promise.withResolvers();
+      let workReads = 0, jobReads = 0, page;
+      try {
+        page = await open(true, "", { waitForSource: false, beforeNavigate: async page => {
+          await page.addInitScript(({ storageKey, jobId, heldPath, heldStage }) => {
+            localStorage.setItem(storageKey, jobId);
+            const fetch = window.fetch.bind(window);
+            let reads = 0;
+            window.fetch = (url, init = {}) => {
+              // Startup and progress reads share the job ID URL.
+              if (url !== heldPath || !init.signal || ++reads !== (heldStage === "poll" ? 2 : 1)) return fetch(url, init);
+              window.__moveReceiptSignal = init.signal;
+              return fetch(url, { ...init, signal: undefined });
+            };
+          }, { storageKey, jobId, heldPath, heldStage });
+          await page.route("**/api/works/fixture-work", route => { workReads++; return route.fallback(); });
+          await page.route(`**${jobPath}`, async route => {
+            if (++jobReads === 1) return route.fulfill({ json: { job: { ...cachedJob, retryRequired: true } } });
+            await release.promise;
+            return route.fulfill({ json: { job: { ...cachedJob, status: "completed" } } });
+          });
+          await page.route(`**${jobPath}/retry`, async route => {
+            if (heldStage !== "retry") return route.fulfill({ status: 202, json: { job: cachedJob } });
+            await release.promise;
+            return route.fulfill({ status: 202, json: { job: { ...cachedJob, status: "completed" } } });
+          });
+        } });
+        await page.waitForFunction(() => window.__moveReceiptSignal instanceof AbortSignal);
+        await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+        assert.equal(await page.evaluate(() => __moveReceiptSignal.aborted), true);
+        const button = page.locator("#moveToPersonButton");
+        const retiredLabel = await button.textContent();
+        release.resolve();
+        await page.waitForFunction(() => typeof window.__stopPlayerForFixture === "function");
+        assert.equal(workReads, 1, "a retired migration receipt must not reload player metadata");
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), storageKey), jobId);
+        assert.equal(await button.textContent(), retiredLabel, "a retired migration receipt must not replace the remembered status");
+        await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+        await page.waitForFunction(() => document.querySelector("#moveToPersonButton")?.textContent === "迁移演员");
+        assert.equal(workReads, 2, "restoring the page must verify and refresh the remembered work once");
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), storageKey), null);
+      } finally { release.resolve(); await page?.close(); }
+    });
+
+    for (const lookup of ["remembered job", "current work"]) await run(`player move recovery retires a late ${lookup} lookup on page return`, async () => {
+      const jobId = "fixture-move-after-return";
+      const storageKey = "fanhao.work-move.fixture-work";
+      const jobPath = `/api/work-move-jobs/${jobId}`;
+      const lookupPath = lookup === "remembered job" ? jobPath : "/api/works/fixture-work/move-job";
+      const oldJob = { id: jobId, workId: work.id, status: "cleanup_pending", retryRequired: true };
+      const completed = { ...oldJob, status: "completed", retryRequired: false };
+      const release = Promise.withResolvers(), releaseDetails = Promise.withResolvers();
+      let lookupReads = 0, workReads = 0, retryPosts = 0, page;
+      try {
+        page = await open(true, "&videoId=B&t=125.75", { waitForSource: false, beforeNavigate: async page => {
+          await page.addInitScript(({ jobId, storageKey, jobPath, lookupPath }) => {
+            if (lookupPath === jobPath) localStorage.setItem(storageKey, jobId);
+            const fetch = window.fetch.bind(window);
+            let captured = false;
+            window.fetch = (url, init = {}) => {
+              if (url !== lookupPath || captured) return fetch(url, init);
+              captured = true;
+              window.__startupMoveSignal = init.signal;
+              return fetch(url, { ...init, signal: undefined });
+            };
+          }, { jobId, storageKey, jobPath, lookupPath });
+          await page.route("**/api/works/fixture-work", async route => {
+            if (++workReads === 1) return route.fallback();
+            await releaseDetails.promise;
+            const videos = work.videos.map(video => ({ ...video, name: `${video.name} refreshed` }));
+            return route.fulfill({ json: { work: { ...work, videos, title: "Synthetic player after return" } } });
+          });
+          await page.route(`**${lookupPath}`, async route => {
+            if (++lookupReads !== 1) return route.fulfill({ json: { job: completed } });
+            await release.promise;
+            return route.fulfill({ json: { job: oldJob } });
+          });
+          await page.route(`**${jobPath}/retry`, route => {
+            retryPosts++;
+            return route.fulfill({ status: 202, json: { job: completed } });
+          });
+        } });
+        await page.waitForFunction(() => Object.hasOwn(window, "__startupMoveSignal"));
+        await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+        assert.equal(await page.evaluate(() => __startupMoveSignal?.aborted), true);
+        const refreshedWork = page.waitForRequest(request => new URL(request.url()).pathname === "/api/works/fixture-work");
+        await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+        await refreshedWork;
+        assert.equal(await page.evaluate(() => __readSignals.length), 0,
+          "return during the initial move recovery must wait for refreshed work details before play-info");
+        releaseDetails.resolve();
+        await page.waitForFunction(() => document.querySelector("#playerTitle")?.textContent === "Synthetic player after return"
+          && document.querySelector("#moveToPersonButton")?.disabled === false);
+        release.resolve();
+        await page.waitForFunction(() => typeof window.__stopPlayerForFixture === "function");
+        assert.equal(lookupReads, 2, "page return must read the status in its own recovery");
+        assert.equal(retryPosts, 0, "a retired lookup must not retry after a newer recovery completes");
+        assert.equal(workReads, 2, "only the current recovery may refresh work metadata");
+        await sourceIs(page, "B");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 125.75,
+          "return during the initial move recovery must keep the unconsumed time link");
+        assert.equal(await page.locator(".player-file-button[aria-current='true'] strong").textContent(), "Video B refreshed");
+        assert.equal(await page.evaluate(() => __readSignals.length), 1, "only the returning startup may prepare the linked file");
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.equal(await page.evaluate(() => __progressSends.length), 0, "loading the linked frame alone must not write playback progress");
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), storageKey), null);
+      } finally { release.resolve(); releaseDetails.resolve(); await page?.close(); }
+    });
+
+    await run("player move recovery retires a late completed work refresh on page return", async () => {
+      const releaseOld = Promise.withResolvers(), releaseStatus = Promise.withResolvers();
+      const job = { id: "fixture-held-completed", workId: work.id, status: "completed" };
+      const detailPath = "/api/works/fixture-work", statusPath = `/api/work-move-jobs/${job.id}`;
+      let workReads = 0, page;
+      try {
+        page = await open(true, "&videoId=B&t=125.75", { waitForSource: false, beforeNavigate: async page => {
+          await page.addInitScript(path => {
+            const fetchNormally = window.fetch.bind(window);
+            let reads = 0;
+            window.fetch = (url, options = {}) => {
+              if (new URL(String(url), location.href).pathname !== path || ++reads !== 2) return fetchNormally(url, options);
+              const { signal, ...transport } = options;
+              window.__retiredMoveDetailsSignal = signal;
+              return fetchNormally(url, transport);
+            };
+          }, detailPath);
+          await page.route(`**${detailPath}`, async route => {
+            if (++workReads === 1) return route.fallback();
+            await releaseOld.promise;
+            const stale = { ...work, title: "Retired move refresh", videos: work.videos.filter(video => video.id !== "B") };
+            return route.fulfill({ json: { work: stale } });
+          });
+          await page.route(`**${detailPath}/move-job`, route => route.fulfill({ json: { job } }));
+          await page.route(`**${statusPath}`, async route => {
+            await releaseStatus.promise;
+            return route.fulfill({ status: 503, json: { error: "Synthetic move status unavailable" } });
+          });
+        } });
+        await page.waitForFunction(() => Object.hasOwn(window, "__retiredMoveDetailsSignal"));
+        await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+        const returningStatus = page.waitForRequest(request => new URL(request.url()).pathname === statusPath);
+        await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+        await returningStatus;
+        const obsolete = page.waitForResponse(response => new URL(response.url()).pathname === detailPath);
+        releaseOld.resolve();
+        await (await obsolete).finished();
+        await tick(page);
+        assert.equal(await page.locator("#playerTitle").textContent(), work.title,
+          "a retired completed work refresh must not replace the resumed player details");
+        assert.equal(await page.evaluate(() => __retiredMoveDetailsSignal?.aborted), true);
+        assert.equal(await page.evaluate(() => localStorage.getItem("fanhao.work-move.fixture-work")), job.id);
+        assert.equal(await page.evaluate(() => __readSignals.length), 0);
+        releaseStatus.resolve();
+        await sourceIs(page, "B");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 125.75);
+        assert.equal(workReads, 2);
+      } finally { releaseOld.resolve(); releaseStatus.resolve(); await page?.close(); }
+    });
+
+    await run("player retries an unconfirmed move only with its original command after reload", async () => {
+      const target = { id: "fixture-target-person", name: "Synthetic destination", relativePath: "E:/fixture/destination" };
+      const commands = [], keyedReads = [], confirms = [];
+      const page = await open(true, "", { beforeNavigate: async page => {
+        await page.route("**/api/library", route => route.fulfill({ json: { people: [target] } }));
+        await page.route("**/api/library/roots", route => route.fulfill({ json: { roots: ["E:/fixture"] } }));
+        await page.route(url => url.pathname === "/api/works/fixture-work/move-job", route => {
+          const key = new URL(route.request().url()).searchParams.get("idempotencyKey");
+          if (!key) return route.fulfill({ json: { ok: true, job: null } });
+          keyedReads.push(key);
+          if (keyedReads.length === 1) return route.fulfill({ status: 503, json: { error: "Synthetic receipt lookup unavailable" } });
+          if (keyedReads.length === 3) return route.fulfill({ contentType: "text/html", body: "<p>Not a receipt</p>" });
+          return route.fulfill({ json: { ok: true, job: null } });
+        });
+        await page.route("**/api/works/fixture-work/move-to-person", route => {
+          assert.equal(route.request().method(), "POST");
+          commands.push(route.request().postDataJSON());
+          if (commands.length === 1) return route.abort();
+          return route.fulfill({ json: { ok: true, job: { id: "fixture-reissued-move", workId: work.id, status: "completed" } } });
+        });
+        page.on("dialog", dialog => {
+          confirms.push(dialog.message());
+          if (confirms.length === 2) return dialog.dismiss();
+          return dialog.accept();
+        });
+      } });
+      try {
+        const button = page.locator("#moveToPersonButton");
+        const readyToCheck = () => page.waitForFunction(() => {
+          const button = document.querySelector("#moveToPersonButton");
+          return button && !button.disabled && button.textContent === "核对迁移";
+        });
+        await button.click();
+        const dialog = page.getByRole("dialog", { name: "迁移演员" });
+        await dialog.getByRole("combobox", { name: "搜索人物" }).fill(target.name);
+        await dialog.getByRole("button", { name: "迁移", exact: true }).click();
+        await readyToCheck();
+        assert.equal(commands.length, 1);
+        assert.equal(commands[0].personId, target.id);
+        await page.reload();
+        await readyToCheck();
+
+        // A malformed success response provides no authority to offer or send a retry.
+        await button.click(); await readyToCheck();
+        assert.equal(confirms.length, 1);
+        assert.equal(commands.length, 1);
+        await button.click(); await readyToCheck();
+        assert.equal(confirms.length, 2);
+        assert.match(confirms[1], /使用原目标和原提交编号重试/);
+        assert.equal(commands.length, 1, "dismissing recovery must not send the command again");
+
+        await button.click();
+        await page.waitForFunction(() => document.querySelector("#moveToPersonButton")?.textContent === "迁移演员");
+        assert.deepEqual(commands, [commands[0], commands[0]], "the approved retry must reuse the exact target and idempotency key");
+        assert.deepEqual(keyedReads, Array(5).fill(commands[0].idempotencyKey));
+        assert.equal(confirms.length, 3);
+      } finally { await page.close(); }
+    });
+
     await run("player startup shows a primary work detail error", async () => {
       const page = await open(true, "", { waitForSource: false, beforeNavigate: page =>
         page.route("**/api/works/fixture-work", route => route.fulfill({ status: 503, json: { error: "Synthetic work detail unavailable" } }))
@@ -1570,6 +2125,95 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await notice.waitFor();
         assert.equal(await page.evaluate(() => __readSignals.length), 0);
       } finally { await page.close(); }
+    });
+
+    for (const [source, endpoint, location] of [
+      ["work", "/api/works/fixture-work", ""],
+      ["gallery", "/api/gallery-media/media-fixture", "&mediaId=media-fixture"],
+      ["disk", "/api/disk-usage/item", "&diskDrive=Q&diskPath=fixture%2FB.mp4"]
+    ]) await run(`player startup retries the original ${source} after a source read failure`, async () => {
+      const reads = [];
+      const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+      const query = `&videoId=B&t=101.25${location}`;
+      const page = await open(true, query, { waitForSource: false, beforeNavigate: page => page.route(url => url.pathname === endpoint, async route => {
+        reads.push(new URL(route.request().url()).pathname + new URL(route.request().url()).search);
+        if (reads.length === 1) return route.fulfill({ status: 503, json: { error: "Synthetic source unavailable" } });
+        if (reads.length === 2) {
+          arrived.resolve();
+          await release.promise;
+        }
+        return route.continue();
+      }) });
+      try {
+        const notice = page.locator("#playerNotice");
+        await notice.getByText("Synthetic source unavailable", { exact: true }).waitFor();
+        const retry = notice.getByRole("button", { name: "重试读取", exact: true });
+        assert.equal(await retry.isVisible(), true, "a cold source failure must offer an in-place retry");
+        assert.equal(await page.evaluate(() => __readSignals.length), 0);
+        const originalUrl = page.url();
+        const originalHistory = await page.evaluate(() => history.length);
+        await retry.press("Enter");
+        await arrived.promise;
+        await retry.evaluate(button => { button.click(); button.click(); });
+        assert.equal(await retry.getAttribute("aria-disabled"), "true");
+        assert.equal(await retry.evaluate(button => button === document.activeElement), true, "a held retry must keep native keyboard focus");
+        assert.deepEqual(reads, [reads[0], reads[0]], "repeat activation cannot duplicate the original retry");
+        release.resolve();
+        await sourceIs(page, "B");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 101.25);
+        assert.equal(await notice.isVisible(), false);
+        assert.equal(page.url(), originalUrl);
+        assert.equal(await page.evaluate(() => history.length), originalHistory);
+      } finally { release.resolve(); await page.close(); }
+    });
+
+    await run("player startup retires a held source retry on page return", async () => {
+      let reads = 0;
+      const old = Promise.withResolvers(), release = Promise.withResolvers();
+      const endpoint = "/api/works/fixture-work";
+      const page = await open(true, "&videoId=B&t=101.25", { waitForSource: false, beforeNavigate: async page => {
+        await page.addInitScript(path => {
+          const fetchNormally = window.fetch.bind(window);
+          window.__startupSourceSignals = [];
+          window.fetch = (url, options) => {
+            if (new URL(String(url), location.href).pathname !== path) return fetchNormally(url, options);
+            const { signal, ...transport } = options;
+            __startupSourceSignals.push(signal);
+            return fetchNormally(url, transport);
+          };
+        }, endpoint);
+        await page.route(url => url.pathname === endpoint, async route => {
+          reads += 1;
+          if (reads === 1) return route.fulfill({ status: 503, json: { error: "Synthetic first source failure" } });
+          if (reads === 2) {
+            old.resolve();
+            await release.promise;
+            return route.fulfill({ status: 503, json: { error: "Synthetic obsolete retry failure" } });
+          }
+          return route.continue();
+        });
+      } });
+      try {
+        const retry = page.getByRole("button", { name: "重试读取", exact: true });
+        await retry.click();
+        await old.promise;
+        await page.evaluate(() => {
+          window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+          window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        });
+        await sourceIs(page, "B");
+        assert.equal(reads, 3, "page return restarts only the interrupted source read");
+        assert.equal(await page.evaluate(() => __startupSourceSignals[1].aborted), true);
+        const late = page.waitForResponse(response => new URL(response.url()).pathname === endpoint && response.status() === 503);
+        release.resolve();
+        await (await late).finished();
+        await tick(page);
+        assert.equal(await page.locator("#playerNotice").isVisible(), false);
+        assert.equal(await page.locator("#playerVideo").isVisible(), true);
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 101.25);
+      } finally { release.resolve(); await page.close(); }
     });
 
     await run("player management uses the server role on public and localhost origins", async () => {
@@ -1889,6 +2533,57 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await dialog.locator("li").count(), 0, "matching video IDs from different sources must keep separate bookmarks");
       } finally { await page.close(); }
     });
+    for (const delayEvent of [false, true]) await run(`playback bookmarks ${delayEvent ? "reject a removed mark before storage delivery" : "follow writes from another tab without replacing the draft"}`, async () => {
+      const context = await browser.newContext();
+      try {
+        const main = await open(true, "", { context, beforeNavigate: page => page.addInitScript(() => {
+          window.__bookmarkStorageEvents = 0;
+          window.addEventListener("storage", event => {
+            if (!event.key?.startsWith("fanhao.player.bookmarks.v1:")) return;
+            window.__bookmarkStorageEvents++;
+            if (window.__holdBookmarkStorage) event.stopImmediatePropagation();
+          }, { capture: true });
+        }) });
+        const peer = await open(true, "", { context });
+        const openBookmarks = async (page, at) => {
+          await page.locator("#playerVideo").evaluate((video, position) => {
+            __emitMedia("loadedmetadata"); video.pause(); video.currentTime = position;
+          }, at);
+          await page.locator("#playerBookmarksButton").click();
+          return page.getByRole("dialog", { name: "播放书签", exact: true });
+        };
+        const dialog = await openBookmarks(main, 42.25);
+        const note = dialog.getByRole("textbox", { name: "备注（可选）" });
+        await note.fill("原书签");
+        await dialog.getByRole("button", { name: "保存书签", exact: true }).click();
+        const peerDialog = await openBookmarks(peer, 10);
+        if (!delayEvent) {
+          await note.fill("未提交的书签备注");
+          await note.evaluate(input => { input.focus(); input.setSelectionRange(2, 5); });
+          await peerDialog.getByRole("textbox", { name: "备注（可选）" }).fill("另一个标签页");
+          await peerDialog.getByRole("button", { name: "保存书签", exact: true }).click();
+          const newer = dialog.getByRole("button", { name: "跳到 0:10 · 另一个标签页", exact: true });
+          await newer.waitFor({ timeout: 2500 });
+          assert.deepEqual(await note.evaluate(input => [input.value, input.selectionStart, input.selectionEnd, document.activeElement === input]),
+            ["未提交的书签备注", 2, 5, true], "cross-tab changes preserve draft, selection and focus");
+          assert.equal(await dialog.locator("[data-bookmark-position]").textContent(), "取点 0:42.25");
+          await dialog.getByRole("button", { name: "删除 0:42.25 · 原书签 书签", exact: true }).focus();
+          await peerDialog.getByRole("button", { name: "删除 0:42.25 · 原书签 书签", exact: true }).click();
+          await dialog.getByRole("button", { name: "跳到 0:42.25 · 原书签", exact: true }).waitFor({ state: "detached", timeout: 2500 });
+          assert.equal(await dialog.getByRole("button", { name: "删除 0:10 · 另一个标签页 书签", exact: true })
+            .evaluate(button => button === document.activeElement), true, "removing the focused mark moves focus to the surviving remove action");
+        } else {
+          await main.evaluate(() => { window.__holdBookmarkStorage = true; });
+          await peerDialog.getByRole("button", { name: "删除 0:42.25 · 原书签 书签", exact: true }).click();
+          await main.waitForFunction(() => __bookmarkStorageEvents === 1);
+          const seeks = await main.evaluate(() => __media.seeks.length);
+          await dialog.getByRole("button", { name: "跳到 0:42.25 · 原书签", exact: true }).click();
+          assert.equal(await main.evaluate(() => __media.seeks.length), seeks, "a removed bookmark must not seek before its storage event is delivered");
+          assert.equal(await dialog.isVisible(), true);
+          assert.equal(await dialog.locator("li").count(), 0);
+        }
+      } finally { await context.close(); }
+    });
     await run("playback bookmarks seek the fractional position of a paused compatibility stream", async () => {
       const remux = hold("B", info("B", { mode: "remux" }));
       const page = await open();
@@ -2021,6 +2716,34 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await sourceIs(page, "A");
         assert.equal(await launch.isVisible(), false, "gallery videos do not expose FanHao tag correction");
       } finally { finishRename(); await page.close(); }
+    });
+    await run("tag correction resumes the remaining file at its own position", async () => {
+      const page = await open(true, "&videoId=B", { beforeNavigate: async page => {
+        await page.route("**/api/works/fixture-work/video-markers?*", route => route.fulfill({
+          json: { videoId: "B", name: "Video B", tags: {} }
+        }));
+        await page.route("**/api/works/fixture-work/local-marker", route => route.fulfill({
+          json: { ok: true, work: { ...work, localMarkers: ["A"], videos: work.videos.filter(item => item.id !== "B") } }
+        }));
+      } });
+      const video = page.locator("#playerVideo");
+      const dialog = page.locator("#playerTagsDialog");
+      try {
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        await video.evaluate(node => { node.currentTime = 187.25; node.pause(); });
+        await page.locator("#correctTagsButton").click();
+        await dialog.locator('input[value="A"]').check();
+        await dialog.getByRole("button", { name: "保存", exact: true }).click();
+        await dialog.waitFor({ state: "hidden" });
+        await sourceIs(page, "A"); await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.deepEqual(await video.evaluate(node => [node.currentTime, node.paused]), [31, true],
+          "a remaining video must resume its own checkpoint while retaining the user's paused intent");
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.deepEqual(await page.evaluate(() => {
+          const latest = __progressSends.at(-1);
+          return [latest.path, latest.body.position];
+        }), ["/api/progress/A", 31], "flushing the replacement must save its own checkpoint under its own ID");
+      } finally { await page.close(); }
     });
     await run("playback progress updates only changed timeline controls", async () => {
       const page = await open(), remux = hold("B", info("B", { mode: "remux", label: "Synthetic remux" }));
@@ -2538,6 +3261,130 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.ok(seek.body.progressOrder.sequence > loaded.body.progressOrder.sequence);
       } finally { await page.close(); }
     });
+    await run("final progress carries a deliberate zero after its seek report fails", async () => {
+      let persisted = 150;
+      const checkpointWrites = [];
+      const page = await open(true, "", { beforeNavigate: page => page.route("**/api/progress/A", route => {
+        const body = route.request().postDataJSON();
+        checkpointWrites.push(body);
+        if (checkpointWrites.length === 1) return route.fulfill({ status: 503, json: { error: "Synthetic write unavailable" } });
+        if (body.position > 0 || body.resetAtStart) persisted = body.position;
+        return route.fulfill({ json: { ok: true, progress: { workId: work.id, videoId: "A", position: persisted, duration: body.duration } } });
+      }) });
+      try {
+        const received = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/progress/A");
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata");
+          document.querySelector("#playerVideo").currentTime = 5;
+        });
+        const failed = received();
+        await page.keyboard.press("ArrowLeft");
+        assert.equal((await failed).status(), 503);
+        assert.equal(checkpointWrites[0].position, 0);
+        assert.equal(checkpointWrites[0].resetAtStart, true);
+
+        const flush = received();
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        await (await flush).finished(); await tick(page);
+        assert.equal(persisted, 0, "a rejected explicit zero must survive the final report's handoff to the server");
+        assert.equal(checkpointWrites[1].resetAtStart, true);
+        assert.equal(checkpointWrites[1].progressOrder.sessionId, checkpointWrites[0].progressOrder.sessionId);
+        assert.ok(checkpointWrites[1].progressOrder.sequence > checkpointWrites[0].progressOrder.sequence);
+
+        const afterReceipt = received();
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        await (await afterReceipt).finished();
+        assert.equal(checkpointWrites[2].resetAtStart, undefined, "an acknowledged reset must retire the explicit intent");
+      } finally { await page.close(); }
+    });
+    for (const mode of ["direct", "remux"]) await run(`final progress retries a failed explicit seek while ${mode} is unready`, async () => {
+      let received = 0;
+      const page = await open(true, "", { waitForSource: mode === "direct", beforeNavigate: async page => {
+        if (mode === "remux") await page.route("**/api/playinfo/A", route => route.fulfill({ json: info("A", { mode }) }));
+        await page.route("**/api/progress/A", route => {
+          const body = route.request().postDataJSON();
+          received++;
+          if (received === 1 || mode === "remux") return route.fulfill({ status: 503, json: { error: "Synthetic seek checkpoint unavailable" } });
+          return route.fulfill({ json: { ok: true, progress: { workId: work.id, videoId: "A", position: body.position, duration: body.duration } } });
+        });
+      } });
+      try {
+        if (mode === "remux") {
+          await page.waitForFunction(() => document.querySelector("#playerVideo").src.endsWith("/synthetic/A?t=31"));
+          await page.evaluate(() => __emitMedia("loadedmetadata"));
+        }
+        const failed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/progress/A");
+        await page.keyboard.press("ArrowRight");
+        assert.equal((await failed).status(), 503);
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.readyState), 0);
+
+        const retried = page.waitForResponse(response => new URL(response.url()).pathname === "/api/progress/A");
+        retried.catch(() => {});
+        if (mode === "direct") await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        else { await choose(page, "B"); await sourceIs(page, "B"); }
+        const sends = await page.evaluate(() => __progressSends);
+        assert.equal(sends.length, 2, "the final report must retry the explicitly chosen position before metadata");
+        assert.deepEqual(sends.map(send => [send.path, send.body.position, send.body.duration, send.keepalive]), [
+          ["/api/progress/A", 41, 600, false], ["/api/progress/A", 41, 600, mode === "direct"]
+        ]);
+        assert.equal(sends[1].body.progressOrder.sessionId, sends[0].body.progressOrder.sessionId);
+        assert.ok(sends[1].body.progressOrder.sequence > sends[0].body.progressOrder.sequence);
+        const retryResponse = await retried;
+        assert.equal(retryResponse.status(), mode === "direct" ? 200 : 503);
+        await retryResponse.finished(); await tick(page);
+        if (mode === "direct") {
+          await choose(page, "B"); await sourceIs(page, "B");
+          assert.equal(await page.evaluate(() => __progressSends.length), 2, "an acknowledged seek must stop retrying");
+        } else {
+          await choose(page, "A");
+          await page.waitForFunction(() => document.querySelector("#playerVideo").src.endsWith("/synthetic/A?t=41"));
+          await choose(page, "B"); await sourceIs(page, "B");
+          assert.equal(await page.evaluate(() => __progressSends.length), 2, "a reselected file must start a fresh playback scope");
+        }
+      } finally { await page.close(); }
+    });
+    await run("final progress ignores an older explicit seek receipt at the same position", async () => {
+      const firstRequest = Promise.withResolvers();
+      const releaseReceipt = Promise.withResolvers();
+      let received = 0;
+      let persisted = 31;
+      const page = await open(true, "", { beforeNavigate: page => page.route("**/api/progress/A", async route => {
+        const { position, duration } = route.request().postDataJSON();
+        received++;
+        if (received === 3) return route.fulfill({ status: 503, json: { error: "Synthetic checkpoint unavailable" } });
+        persisted = position;
+        if (received === 1) {
+          firstRequest.resolve();
+          await releaseReceipt.promise;
+        }
+        return route.fulfill({ json: { ok: true, progress: { workId: work.id, videoId: "A", position, duration } } });
+      }) });
+      try {
+        const receipt = (position, status) => page.waitForResponse(response => new URL(response.url()).pathname === "/api/progress/A"
+          && response.request().postDataJSON()?.position === position && response.status() === status);
+        const first = receipt(41, 200);
+        first.catch(() => {});
+        await page.keyboard.press("ArrowRight");
+        await firstRequest.promise;
+        const second = receipt(51, 200);
+        await page.keyboard.press("ArrowRight");
+        await (await second).finished();
+        const rejected = receipt(41, 503);
+        await page.keyboard.press("ArrowLeft");
+        await (await rejected).finished();
+        releaseReceipt.resolve();
+        await (await first).finished(); await tick(page);
+        assert.equal(persisted, 51);
+
+        const accepted = receipt(41, 200);
+        accepted.catch(() => {});
+        await choose(page, "B"); await sourceIs(page, "B");
+        const positions = await page.evaluate(() => __progressSends.map(send => send.body.position));
+        assert.deepEqual(positions, [41, 51, 41, 41], "the older acknowledgement must not retire the latest seek");
+        await (await accepted).finished();
+        assert.equal(persisted, 41);
+      } finally { releaseReceipt.resolve(); await page.close(); }
+    });
     await run("final progress actual navigation delivers the latest current snapshot", async () => {
       const page = await open();
       try {
@@ -2631,6 +3478,22 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await video.evaluate(node => new URL(node.src).searchParams.has("t")), false, "auto-next must start at zero even when the next file has a session checkpoint");
       } finally { await page.close(); }
     });
+    await run("file switching restores a precise checkpoint near the start", async () => {
+      const page = await open();
+      const video = page.locator("#playerVideo");
+      try {
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        await page.locator("#playerTimeJumpButton").click();
+        const position = page.getByRole("dialog", { name: "跳到时间", exact: true }).getByLabel("播放位置", { exact: true });
+        await position.fill("3.25"); await position.press("Enter");
+        assert.equal(await video.evaluate(node => node.currentTime), 3.25);
+        await choose(page, "B"); await sourceIs(page, "B");
+        await choose(page, "A"); await sourceIs(page, "A");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await video.evaluate(node => node.currentTime), 3.25,
+          "an exact checkpoint recorded in this player must retain its position near the start");
+      } finally { await page.close(); }
+    });
     await run("persisted return preserves a pending direct resume position", async () => {
       const page = await open();
       try {
@@ -2718,6 +3581,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     for (const negative of [
       { name: "player startup respects manual selection", marker: 'document.documentElement.classList.remove("app-module-loading");', replacement: "", failure: /player shell must be usable while the secondary move lookup is held/ },
       { name: "player startup respects manual selection", marker: "if (!initialSelection.isCurrent()) return;", replacement: "", failure: /late move recovery must not start a second file after a manual selection/ },
+      { name: "player cleanup retry handles completed receipts", marker: "        rememberMoveJob(job);\n        continue;", replacement: "        rememberMoveJob(job);", failure: /the cleanup receipt must be applied without polling/ },
+      { name: "player cleanup retry ignores a late poll receipt", marker: "      controller.signal.throwIfAborted();\n      job = requireMoveJob", replacement: "      job = requireMoveJob", failure: /a retired migration receipt must not replace the remembered status/ },
+      { name: "player move recovery retires a late remembered job lookup", marker: "  startupWorkInterrupted ||= Boolean(initialWorkSelection?.isCurrent());\n", replacement: "", failure: /must wait for refreshed work details before play-info/ },
+      { name: "player move recovery retires a late completed work refresh", marker: "await applyCompletedMoveJob(job, request.signal);", replacement: "await applyCompletedMoveJob(job);", failure: /a retired completed work refresh must not replace/ },
       { name: "latest play-info ignores abort old success", marker: "if (!request.isCurrent()) return;", replacement: "", failure: /late play-info must not replace/ },
       { name: "metadata belongs to latest file", marker: "const sourceEvents = { once: true, signal: controller.signal };", replacement: "const sourceEvents = { once: true };", failure: /replaced source must not apply/ },
       { name: "old success cannot clear latest play error", marker: " && attemptId === playbackAttempt", replacement: "", failure: /earlier success must not clear/ },

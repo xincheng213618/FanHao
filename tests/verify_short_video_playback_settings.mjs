@@ -58,7 +58,7 @@ class Element extends EventTarget {
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
 }
 
-function fixture({ rate = 1.5, gallery = false, speedOnlyDeps = false, requestShare } = {}) {
+function fixture({ rate = 1.5, gallery = false, speedOnlyDeps = false, requestShare, requestCollection } = {}) {
   globalThis.document = {
     activeElement: null,
     createElement: (tag) => new Element(tag),
@@ -107,6 +107,7 @@ function fixture({ rate = 1.5, gallery = false, speedOnlyDeps = false, requestSh
     runShortVideoLocalAction: () => { throw new Error("unexpected local-file action"); },
     openAdjacent: async () => { throw new Error("unexpected navigation"); },
     openDouyinLink: () => { throw new Error("unexpected external navigation"); },
+    openPlayerCollectionPicker: requestCollection || (() => { throw new Error("unexpected collection picker"); }),
     shareShortVideo: requestShare || (() => { throw new Error("unexpected sharing"); }),
     toggleShortVideoDislike: async () => { throw new Error("unexpected dislike"); },
     loadVideos: async () => { throw new Error("unexpected loading"); },
@@ -212,6 +213,22 @@ try {
   }
 
   for (const gallery of [false, true]) {
+    const f = fixture({ gallery, requestCollection: (video, options) => {
+      assert.equal(video, f.video);
+      assert.deepEqual(options, { trigger: f.trigger, playerBrowser: f.browser });
+      assert.equal(f.overlay(), overlay, "the picker takes ownership before More releases playback");
+      return true;
+    } });
+    f.show(f.video, { trigger: f.trigger });
+    const overlay = f.overlay();
+    const collection = overlay.querySelector(".is-collection");
+    assert.equal(collection.querySelector("b").textContent, "加入清单");
+    collection.click();
+    assert.equal(f.overlay(), null);
+    assert.equal(f.calls.closed[0].options.restoreFocus, false);
+  }
+
+  for (const gallery of [false, true]) {
     const f = fixture({ gallery });
     f.show(f.video, { trigger: f.trigger });
     const overlay = f.overlay();
@@ -243,4 +260,4 @@ try {
   else globalThis.window = previousWindow;
 }
 
-console.log("short-video-playback-settings: compact speed selection, focus, dismissal, replacement and full/gallery menus passed");
+console.log("short-video-playback-settings: compact speed selection, focus, dismissal, replacement, collection handoff and full/gallery menus passed");

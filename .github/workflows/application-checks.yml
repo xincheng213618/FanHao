@@ -80,6 +80,8 @@ jobs:
         run: npm run verify:music-summary-cache
       - name: Studio catalogue cache dependencies fixture
         run: npm run verify:studio-cache
+      - name: LTX catalog refresh safety fixture
+        run: npm run verify:ltx-catalog-sync
       - name: Android music incremental list rendering fixture
         run: npm run verify:android-music-rendering
       - name: Music play promise ownership fixture

@@ -92,12 +92,12 @@
     padding: 14px 0;
   }
 
-  .person-detail-view .toolbar {
+  :is(.person-detail-view, .code-prefix-detail-view) .toolbar {
     display: grid;
   }
 
   body.people-index-view .toolbar,
-  .person-detail-view .toolbar,
+  :is(.person-detail-view, .code-prefix-detail-view) .toolbar,
   .ranking-view .toolbar {
     grid-template-columns: minmax(0, 1fr);
     justify-content: stretch;
@@ -110,7 +110,7 @@
     width: 100%;
   }
 
-  .person-detail-view .work-search {
+  :is(.person-detail-view, .code-prefix-detail-view) .work-search {
     width: 100%;
     max-width: none;
   }

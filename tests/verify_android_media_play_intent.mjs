@@ -34,7 +34,7 @@ function harness(input = source, { mode = "movie", cached = true } = {}) {
   proto.remove = function () { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(node => node !== this); this.parentNode = null; };
   const els = Object.fromEntries(["viewContent", "viewTitle", "viewMeta", "viewKicker", "contentPanel"].map(name => [name, document.createElement("div")]));
   document.body.append(...Object.values(els));
-  const calls = { fetch: [], bridge: [], cacheWrites: [], errors: [], actions: new Set() }, queues = { detail: [], info: [] }, timers = new Map();
+  const calls = { fetch: [], bridge: [], cacheWrites: [], errors: [], actions: new Set(), rerenders: [], navigation: [] }, queues = { detail: [], info: [] }, timers = new Map();
   let sourceUrl = A, cacheValue = cached ? { updatedAt: "synthetic", payload: { item: item(mode) } } : null, clock = 0, timerId = 0;
   const originalCreate = document.createElement;
   document.createElement = tag => {
@@ -77,14 +77,18 @@ function harness(input = source, { mode = "movie", cached = true } = {}) {
   vm.runInContext(strip(input), c, { filename: "actual-channel-views.js" });
   const host = { els, normalizeChannelMode: c.normalizeChannelMode, getActiveUrl: () => sourceUrl,
     limits: { getChannel: () => 36 }, recent: { record() {} }, favorites: { onChannelFavoriteChange() {} },
-    navigation: { currentView: () => c.currentView, currentParams: () => c.currentViewParams, returnToStackView: () => false, showView() {}, goBack() {}, openInLibrary() {} },
-    ui: { setActiveBottom() {}, scrollToTop() {}, renderCurrentView() {}, renderCurrentViewPreservingScroll() {}, refreshChrome() {}, openSearch() {} },
+    navigation: { currentView: () => c.currentView, currentParams: () => c.currentViewParams, returnToStackView: () => false, showView(...args) { calls.navigation.push(plain(args)); }, goBack() {}, openInLibrary() {} },
+    ui: { setActiveBottom() {}, scrollToTop() {}, renderCurrentView() {
+      calls.rerenders.push(plain({ view: c.currentView, params: c.currentViewParams }));
+      return renderRoute();
+    }, renderCurrentViewPreservingScroll() {}, refreshChrome() {}, openSearch() {} },
     contentIndex: { updateChannelQuery() {}, updateChannelParams() {}, updateSearch() {} } };
   const adapter = input === legacy.sources.channel.source ? legacy.sources.media.source : mediaSource;
   const factory = vm.runInContext(`(function(){${strip(adapter)};return createAndroidModule;})()`, c), module = factory({ host });
+  const renderRoute = () => module.routes.find(route => route.view === c.currentView).render(c.currentViewParams, c.beginViewRender(c.currentView, c.currentViewParams));
   const h = { c, module, els, document, calls, plugin,
     queue(kind, value) { queues[kind].push(value); }, setSource(value) { sourceUrl = value; }, clearCache() { cacheValue = null; }, setCache(value) { cacheValue = value; },
-    startRender(id = ID) { c.currentView = "mediaDetail"; c.currentViewParams = { id, mode }; const guard = c.beginViewRender(c.currentView, c.currentViewParams); return module.routes.find(route => route.view === "mediaDetail").render(c.currentViewParams, guard); },
+    startRender(id = ID, extra = {}) { c.currentView = "mediaDetail"; c.currentViewParams = { id, mode, ...extra }; return renderRoute(); },
     leave() { c.invalidateViewRender(); c.currentView = "channel"; c.currentViewParams = { mode }; els.viewContent.textContent = "UNRELATED PAGE"; },
     abort() { c.activeViewController.abort(); },
     button: () => els.viewContent.querySelector(".media-native-play-surface"),
@@ -129,6 +133,49 @@ test("without explicit click background failure keeps cached button and visible 
   const h = harness(input), background = deferred(); h.queue("detail", background); const task = h.startRender(); await h.settle(); const cached = h.button();
   background.reject(Error("Synthetic background offline")); await task; await h.settle(); assert.equal(h.button(), cached);
   assert.match(h.els.viewContent.textContent, /本地缓存媒体信息/); assert.equal(h.calls.bridge.length, 0);
+});
+test("cold detail error retries the same selected episode without replacing its return route", async input => {
+  const h = harness(input, { mode: "anime", cached: false }), pending = deferred();
+  const mediaTrail = JSON.stringify([{ mode: "anime", query: "synthetic" }, { mode: "anime", seriesKey: "synthetic series", tvView: "episodes" }]);
+  h.queue("detail", Error("Synthetic initial detail failure"));
+  await h.startRender(ID, { mediaTrail });
+  assert.match(h.els.viewContent.textContent, /Synthetic initial detail failure/);
+  const retry = h.els.viewContent.querySelector(".media-detail-retry");
+  assert(retry, "initial detail failure must provide an inline retry");
+  const dispatch = retry.listeners.get("click")[0];
+  h.queue("detail", pending);
+  retry.click(); dispatch({ type: "click" });
+  await h.settle();
+  assert.equal(h.calls.fetch.length, 2, "only one retry dispatches while the next read is still pending");
+  assert.deepEqual(h.calls.rerenders, [{ view: "mediaDetail", params: { id: ID, mode: "anime", mediaTrail } }]);
+  assert.deepEqual(h.calls.navigation, [], "retry does not replace the route or push another history entry");
+  assert(h.calls.fetch.every(call => call.base === A && call.path === `/api/gallery-media/${encodeURIComponent(ID)}`));
+  pending.reject(Error("Synthetic second detail failure"));
+  await h.settle();
+  const replacement = h.els.viewContent.querySelector(".media-detail-retry");
+  assert(replacement?.isConnected && replacement !== retry, "a second failure offers a new retry");
+  replacement.click();
+  await h.settle();
+  assert(h.button());
+  assert.equal(h.calls.fetch.length, 3);
+  assert.equal(h.calls.bridge.length, 0, "a read-only retry does not replay an episode");
+});
+for (const change of ["source", "account", "route"]) test(`the retained cold detail retry is retired after ${change} changes`, async input => {
+  const h = harness(input, { cached: false });
+  h.queue("detail", Error("Synthetic offline detail")); await h.startRender();
+  const retry = h.els.viewContent.querySelector(".media-detail-retry");
+  assert(retry, "initial detail failure must provide an inline retry");
+  try {
+    if (change === "source") h.setSource(B);
+    else if (change === "account") setAccountOwner(A, "account:replacement_media_fixture", { force: true });
+    else h.leave();
+    retry.listeners.get("click")[0]({ type: "click" });
+    await h.settle();
+    assert.equal(h.calls.fetch.length, 1);
+    assert.deepEqual(h.calls.rerenders, []);
+  } finally {
+    if (change === "account") setAccountOwner(A, "guest", { force: true });
+  }
 });
 test("accepted click suppresses unrelated background error while native still launches", async input => {
   const { h, background, rendering, detail, info, button } = await accepted(input);

@@ -288,6 +288,7 @@ function setText(node, value) {
 
 async function loadLibrary() {
   const data = await api("/api/library");
+  const firstLibraryLoad = state.library === null;
   state.library = data;
   state.people = data.people || [];
   if (!state.selectedPersonId || !state.people.some((person) => person.id === state.selectedPersonId)) {
@@ -295,7 +296,7 @@ async function loadLibrary() {
   }
   renderPeopleSelect();
   renderSystemSummary();
-  renderScriptPanel();
+  syncScriptPersonFields(firstLibraryLoad);
   loadedResources.add("library");
 }
 
@@ -585,6 +586,36 @@ function renderSelectedScriptMeta(script) {
   }
 }
 
+function updateScriptPersonOptions(control, field, selectedId) {
+  const unavailable = Boolean(selectedId) && !state.people.some(person => person.id === selectedId);
+  const choices = [{ value: "", label: field.placeholder || "不限定人物" }];
+  for (const person of state.people) {
+    choices.push({ value: person.id, label: `${displayPersonName(person)} · ${formatNumber(person.workCount)} 部` });
+  }
+  if (unavailable) choices.push({ value: selectedId, label: "所选人物已不可用", disabled: true });
+  if (control.options.length !== choices.length || choices.some(({ value, label, disabled }, index) => {
+    const option = control.options[index];
+    return option.value !== value || option.textContent !== label || option.disabled !== Boolean(disabled);
+  })) {
+    control.replaceChildren(...choices.map(({ value, label, disabled }) => {
+      const option = new Option(label, value);
+      option.disabled = Boolean(disabled);
+      return option;
+    }));
+  }
+  if (control.value !== selectedId) control.value = selectedId;
+  control.setCustomValidity(unavailable ? "所选人物已不可用，请重新选择" : "");
+}
+
+function syncScriptPersonFields(firstLibraryLoad) {
+  for (const field of currentScript()?.fields || []) {
+    if (field.type !== "person") continue;
+    const control = els.scriptFields?.querySelector(`[data-field-name="${CSS.escape(field.name)}"] select`);
+    if (control) updateScriptPersonOptions(control, field, firstLibraryLoad ? state.selectedPersonId : control.value);
+  }
+  renderCommandPreview();
+}
+
 function createScriptField(field) {
   const label = document.createElement("label");
   label.className = `admin-field admin-script-field ${field.type === "checkbox" ? "checkbox" : ""}`;
@@ -620,17 +651,8 @@ function createScriptField(field) {
     control.placeholder = field.placeholder || "";
   } else if (field.type === "person") {
     control = document.createElement("select");
-    const empty = document.createElement("option");
-    empty.value = "";
-    empty.textContent = field.placeholder || "不限定人物";
-    control.append(empty);
-    for (const person of state.people) {
-      const option = document.createElement("option");
-      option.value = person.id;
-      option.textContent = `${displayPersonName(person)} · ${formatNumber(person.workCount)} 部`;
-      control.append(option);
-    }
-    control.value = state.selectedPersonId || "";
+    updateScriptPersonOptions(control, field, state.selectedPersonId);
+    control.addEventListener("change", () => control.setCustomValidity(""));
   } else {
     control = document.createElement("input");
     control.type = field.type === "number" ? "number" : "text";

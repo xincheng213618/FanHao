@@ -69,7 +69,7 @@ try {
       if (currentPhase === "warm") await allowFresh.promise;
       if (currentPhase === "retry-after-error") await allowRetryConfirmation.promise;
       if (currentPhase === "changed") await allowChanged.promise;
-      if (currentPhase === "offline" || currentPhase === "cache-blocked-offline") {
+      if (["cold-offline", "offline", "cache-blocked-offline"].includes(currentPhase)) {
         return route.fulfill({ status: 503, json: { error: "合成离线" } });
       }
       if (currentPhase === "cache-blocked-foreign") {
@@ -156,7 +156,22 @@ try {
       await page.goto(url.href);
       const card = page.locator(".media-episode-card");
       const readyNav = page.locator(".media-episode-nav[data-state=ready]");
+      if (!previous) phase = "cold-offline";
       await card.tap();
+      if (!previous) {
+        const retry = page.getByRole("button", { name: "重新读取详情", exact: true });
+        await retry.waitFor();
+        assert.match(await page.getByRole("alert").textContent(), /合成离线/);
+        const failedUrl = page.url();
+        const historyLength = await page.evaluate(() => history.length);
+        phase = "cold";
+        await retry.tap();
+        await readyNav.waitFor();
+        assert.equal(page.url(), failedUrl);
+        assert.equal(await page.evaluate(() => history.length), historyLength);
+        assert.deepEqual(details.slice(0, 2), ["cold-offline", "cold"]);
+        console.log("Android Chromium cold detail retries the selected episode in place without adding a history entry");
+      }
       await readyNav.waitFor();
       assert.match(await readyNav.textContent(), /第 250 \/ 480 集/);
       const cacheModule = await page.evaluate(() => performance.getEntriesByType("resource")

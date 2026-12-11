@@ -127,6 +127,48 @@ test("a higher sequence may intentionally read back and may move across chapters
   assert.equal(reading(fixture.dbPath, fixture.detail.book.id).scroll_ratio, 0);
 });
 
+test("reading recency follows accepted writes through equal and backwards wall-clock times", async () => {
+  const fixture = fresh();
+  const bookA = fixture.detail.book.id;
+  const other = fixture.store.uploadBook({ fileName: "other synthetic book.txt", text });
+  const bookB = other.book.id;
+  await withClock(Date.now() + 10_000, async clock => {
+    const token = session(clock.now);
+    const first = save(fixture, token, 1, .25);
+    const sameMillisecond = fixture.store.saveProgress(bookB, body(other, token, 1, .37));
+    assert(Date.parse(sameMillisecond.updatedAt) > Date.parse(first.updatedAt), "separate saves in the same wall-clock millisecond must be ordered");
+    const sessionClock = floor(fixture.dbPath);
+
+    clock.now -= 5_000;
+    const afterRollback = save(fixture, token, 2, .81);
+    assert(Date.parse(afterRollback.updatedAt) > Date.parse(sameMillisecond.updatedAt), "a wall-clock correction must not backdate accepted progress");
+    assert.deepEqual(fixture.store.summary().recent.map(book => book.id), [bookA, bookB], "我的阅读 must show the recently read book first");
+    assert.equal(fixture.store.chapterDetail(bookA, 1).book.progress.updatedAt, afterRollback.updatedAt);
+    assert.equal(floor(fixture.dbPath), sessionClock, "ordering cursor writes must not advance the progress session clock");
+
+    const stale = save(fixture, token, 1, .1);
+    assert.equal(stale.applied, false);
+    assert.equal(stale.updatedAt, afterRollback.updatedAt);
+    const legacy = fixture.store.saveProgress(bookB, { chapterIndex: 1, scrollRatio: .49 });
+    assert(Date.parse(legacy.updatedAt) > Date.parse(afterRollback.updatedAt));
+    assert.deepEqual(fixture.store.summary().recent.map(book => book.id), [bookB, bookA]);
+  });
+});
+
+test("the first ordered save respects reading timestamps from an existing database", async () => {
+  const fixture = fresh();
+  const { dbPath, detail, store } = fixture;
+  const other = store.uploadBook({ fileName: "other synthetic book.txt", text });
+  const existing = new Date(Date.now() + 10_000).toISOString();
+  sql(dbPath, db => db.prepare(`INSERT INTO novel_reading_state
+    (book_id, chapter_id, chapter_index, scroll_ratio, updated_at, catalog_revision, status)
+    VALUES (?, ?, 1, .41, ?, ?, 'resolved')`).run(detail.book.id, detail.chapters[0].id, existing, detail.catalogRevision));
+  assert.equal(store.bookMeta(detail.book.id).book.progress.updatedAt, existing);
+  const after = store.saveProgress(other.book.id, { chapterIndex: 1, scrollRatio: .67 });
+  assert(Date.parse(after.updatedAt) > Date.parse(existing));
+  assert.deepEqual(store.summary().recent.map(book => book.id), [other.book.id, detail.book.id]);
+});
+
 test("separate device sessions retain independent high-water marks and arrival policy", () => {
   const fixture = fresh();
   const a = session(Date.now());
@@ -144,7 +186,7 @@ test("separate device sessions retain independent high-water marks and arrival p
   assert.equal(fixture.store.saveProgress(other.book.id, body(other, a, 1, 0.8)).applied, true, "a book has its own sequence domain");
 });
 
-test("a session start is immutable and future or expired packets leave all state intact", async () => {
+test("a session start is immutable and future or unknown expired packets leave all state intact", async () => {
   const fixture = fresh();
   await withClock(Date.now() + 10_000, async clock => {
     const a = session(clock.now);
@@ -179,6 +221,30 @@ test("only expired sessions are pruned and wall-clock rollback cannot resurrect 
     assert.equal(save(fixture, b, 2, 0.5).applied, true);
     assert.equal(floor(fixture.dbPath), committedFloor);
     assert.equal(sessions(fixture.dbPath).length, 1);
+  });
+});
+
+test("an observed expiry cannot be reversed even without another successful save", async () => {
+  const fixture = fresh();
+  await withClock(Date.now() + 10_000, async clock => {
+    const start = clock.now;
+    const a = session(start);
+    save(fixture, a, 4, 0.7);
+    const before = state(fixture);
+    const late = body(fixture.detail, a, 5, 0.2);
+    clock.now = start + TTL;
+    const expired = await route(fixture.store, fixture.detail.book.id, "POST", late);
+    assert.equal(expired.status, 409);
+    assert.equal(expired.data.code, "NOVEL_PROGRESS_SESSION_EXPIRED");
+    clock.now = start + TTL - 1;
+    const restarted = factory({ dbPath: fixture.dbPath });
+    stores.add(restarted);
+    const rejected = await route(restarted, fixture.detail.book.id, "POST", late);
+    assert.equal(rejected.status, 409, "a wall-clock rollback must not resurrect a session the server already reported expired");
+    assert.equal(rejected.data.code, "NOVEL_PROGRESS_SESSION_EXPIRED");
+    assert.deepEqual(reading(fixture.dbPath, fixture.detail.book.id), before.reading);
+    assert.deepEqual(sessions(fixture.dbPath), before.sessions);
+    assert.equal(floor(fixture.dbPath), start + TTL);
   });
 });
 
@@ -229,6 +295,33 @@ test("deleted books and obsolete catalog revisions can release capacity safely",
   fixture.store.saveProgress(next.book.id, body(next, session(Date.now()), 1, 0.3));
   assert.equal(sessions(fixture.dbPath).length, 1);
   assert.equal(sessions(fixture.dbPath)[0].book_id, next.book.id);
+});
+
+test("a delayed ordinal-only progress request cannot write into a re-added collected book", async () => {
+  const fixture = fresh();
+  const { store, dbPath } = fixture;
+  const sourceUrl = "https://synthetic.invalid/collected-progress-lifetime";
+  const chapters = [{ title: "Original chapter", content: "原始合成正文。" }, { title: "Another chapter", content: "第二篇合成正文。" }];
+  const original = store.importCollectedBook({ sourceUrl, title: "Synthetic collected book", chapters });
+  const bookId = original.book.id;
+  assert.equal(store.saveProgress(bookId, { chapterIndex: 1, scrollRatio: .2 }).scrollRatio, .2,
+    "a first-time catalogue still accepts existing ordinal-only clients");
+  const held = deferred(), entered = deferred();
+  const delayed = route(store, bookId, "POST", { chapterIndex: 2, scrollRatio: .85 }, async () => { entered.resolve(); await held.promise; });
+  await entered.promise;
+  let restored;
+  try {
+    assert.equal(store.deleteBook(bookId, { sourceRealm: original.sourceRealm }).id, bookId);
+    restored = store.importCollectedBook({ sourceUrl, title: "Synthetic collected book", chapters: chapters.toReversed() });
+    assert.equal(restored.book.id, bookId, "re-collection keeps the existing source's public book ID");
+    assert.notEqual(restored.catalogRevision, original.catalogRevision);
+    assert.equal(reading(dbPath, bookId), undefined);
+  } finally { held.resolve(); }
+  assert.equal((await delayed).status, 409, "ordinal-only writes from a deleted catalogue must be rejected after re-collection");
+  assert.equal(reading(dbPath, bookId), undefined);
+  const accepted = store.saveProgress(bookId, body(restored, session(Date.now()), 1, .42, 2));
+  assert.equal(accepted.chapterId, restored.chapters[1].id);
+  assert.equal(accepted.scrollRatio, .42);
 });
 
 test("actual route delayed body cannot overwrite an already accepted keepalive", async () => {
@@ -284,6 +377,40 @@ test("real Worker restart and exact operation receipts preserve the sequence fen
   assert.equal(sessions(fixture.dbPath).length, 2);
 });
 
+test("a real Worker reports a durable expiry without retaining a failed-operation receipt", async () => {
+  const fixture = fresh();
+  const startedAt = Date.now();
+  const a = session(startedAt);
+  save(fixture, a, 4, 0.7);
+  const before = state(fixture);
+  const createWriter = clock => {
+    const writer = createNovelWriteWorkerClient({ dbPath: fixture.dbPath,
+      workerFactory: (url, options) => new Worker(`
+        const { workerData } = require('node:worker_threads');
+        Date.now = () => workerData.fixtureClock;
+        import(workerData.fixtureEntry);
+      `, { ...options, eval: true, execArgv: [], workerData: { ...options.workerData, fixtureClock: clock, fixtureEntry: url.href } }) });
+    writers.add(writer);
+    return writer;
+  };
+  const late = body(fixture.detail, a, 5, 0.2);
+  let writer = createWriter(startedAt + TTL);
+  await writer.start();
+  const expired = await route(writer, fixture.detail.book.id, "POST", late);
+  assert.equal(expired.status, 409);
+  assert.equal(expired.data.code, "NOVEL_PROGRESS_SESSION_EXPIRED");
+  await writer.stop(); writers.delete(writer);
+  writer = createWriter(startedAt + TTL - 1);
+  await writer.start();
+  const rejected = await route(writer, fixture.detail.book.id, "POST", late);
+  assert.equal(rejected.status, 409, "the post-expiry fence must survive replacement of the write Worker");
+  assert.deepEqual(reading(fixture.dbPath, fixture.detail.book.id), before.reading);
+  assert.deepEqual(sessions(fixture.dbPath), before.sessions);
+  assert.equal(floor(fixture.dbPath), startedAt + TTL);
+  assert.equal(sql(fixture.dbPath, db => db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='novel_write_receipts'").get().n), 0);
+  await writer.stop(); writers.delete(writer);
+});
+
 try {
   for (const item of legacy ? tests.slice(0, 1) : tests) {
     await item.run(); passed += 1; console.log(`PASS ${item.name}`);
@@ -310,10 +437,13 @@ try {
 function owned(name) { const result = path.resolve(temporary, name); assert.equal(path.dirname(result), temporary); return result; }
 function state(fixture) { return { reading: reading(fixture.dbPath, fixture.detail.book.id), sessions: sessions(fixture.dbPath), floor: floor(fixture.dbPath) }; }
 async function withClock(now, run) {
-  const actualNow = Date.now;
+  const NativeDate = Date;
   const clock = { now };
-  Date.now = () => clock.now;
-  try { return await run(clock); } finally { Date.now = actualNow; }
+  globalThis.Date = class extends NativeDate {
+    constructor(...args) { super(...(args.length ? args : [clock.now])); }
+    static now() { return clock.now; }
+  };
+  try { return await run(clock); } finally { globalThis.Date = NativeDate; }
 }
 async function route(store, bookId, method, payload, beforeBody = async () => {}) {
   const response = {};

@@ -456,7 +456,7 @@ assert.match(resumeMoveSource, /const completed = await waitForWorkMoveJob\(job\
 assert.match(playerSource, /createCompletedWorkMoveReloader/);
 assert.match(playerSource, /await applyCompletedMoveJob\(completedJob\)/);
 assert.match(playerSource, /if \(await applyCompletedMoveJob\(completed\)\) showNotice\("迁移任务已完成"\)/);
-assert.match(playerSource, /showReloadFailure: \(\) => showMoveRecoveryNotice\("迁移已完成，但刷新作品资料失败。请手动刷新页面后重试。"\)/);
+assert.match(playerSource, /showReloadFailure: \(\) => showMoveRecoveryNotice\("迁移已完成，但刷新作品资料失败。可重试刷新。"\)/);
 assert.doesNotMatch(playerSource, /completedJob\.result|result\.work/);
 assert.doesNotMatch(panelSource, /plan_json|request_json|result_json|oldDir|newDir/);
 
@@ -473,7 +473,7 @@ const panelPage = `<!doctype html><main data-admin-view="tasks" class="active">$
     async function api(path, options) {
       const response = await fetch(path, options);
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw Object.assign(new Error(payload.error), { statusCode: response.status });
+      if (!response.ok) throw Object.assign(new Error(payload.error), { statusCode: response.status, code: payload.code, job: payload.job });
       return payload;
     }
     window.movePanel = createWorkMoveOpsController({ api, formatBytes: String, formatDateTime: String,
@@ -483,7 +483,7 @@ const failed = { id: "fixture-retry", workId: "1", status: "failed", phase: "cop
 const other = { ...failed, id: "fixture-other", workId: "2" };
 const accepted = { ...failed, status: "queued", phase: "queued", attempts: 2 };
 const failedAgain = { ...failed, attempts: 2 };
-let retryState = failed, retryResult, postGate, exactUnavailable, exactReads = 0, retryPosts = 0;
+let retryState = failed, retryResult, postGate, exactUnavailable, checkAttempt, exactReads = 0, retryPosts = 0;
 const retryServer = createServer(async (request, response) => {
   const url = new URL(request.url, "http://fixture");
   if (url.pathname === "/panel.js") {
@@ -498,8 +498,15 @@ const retryServer = createServer(async (request, response) => {
   if (url.pathname === `/api/work-move-jobs/${failed.id}/retry` && request.method === "POST") {
     retryPosts += 1;
     const gate = postGate;
+    gate.expectedAttempts = url.searchParams.get("expectedAttempts");
     gate.arrived.resolve();
     await gate.release.promise;
+    if (checkAttempt && gate.expectedAttempts !== null && Number(gate.expectedAttempts) !== retryState.attempts) {
+      response.writeHead(409, { "Content-Type": "application/json" }).end(JSON.stringify({
+        error: "迁移任务状态已变化，请刷新后重试", code: "WORK_MOVE_RETRY_CONFLICT", job: retryState
+      }));
+      return;
+    }
     retryState = retryResult;
     response.writeHead(202, { "Content-Type": "application/json" }).end('{"incompleteReceipt":');
     return;
@@ -523,6 +530,7 @@ let retryBrowser;
 try {
   await new Promise((resolve) => retryServer.listen(0, "127.0.0.1", resolve));
   retryBrowser = await chromium.launch({ executablePath: retryChrome, headless: true });
+  await verifyAdminScriptDraftDuringTaskPoll(retryBrowser);
   for (const scenario of ["accepted", "switched", "failed-again", "unchanged", "read-error"]) {
     const switchJob = scenario === "switched", failedRead = scenario === "read-error", unchanged = scenario === "unchanged";
     retryState = failed;
@@ -577,6 +585,80 @@ try {
       await page.close();
     }
   }
+
+  retryState = failed;
+  retryResult = { ...failedAgain, error: "重试后仍失败，请核对迁移目录" };
+  postGate = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  const slowListPage = await retryBrowser.newPage();
+  slowListPage.setDefaultTimeout(5000);
+  const listArrived = Promise.withResolvers(), releaseList = Promise.withResolvers();
+  try {
+    await slowListPage.goto(`http://127.0.0.1:${retryServer.address().port}`);
+    await slowListPage.locator("[data-work-move-status]").selectOption("failed,rolled_back");
+    const retry = slowListPage.locator('[data-work-move-action="retry"]');
+    await retry.waitFor();
+    await slowListPage.route(url => url.pathname === "/api/work-move-jobs", async route => {
+      listArrived.resolve();
+      await releaseList.promise;
+      await route.fulfill({ status: 503, json: { error: "任务列表暂不可读" } });
+    });
+    const before = { retryPosts, exactReads };
+    await retry.click();
+    await postGate.arrived.promise;
+    postGate.release.resolve();
+    await listArrived.promise;
+    await slowListPage.locator("[data-work-move-detail]").getByText(retryResult.error, { exact: true }).waitFor();
+    const notice = await slowListPage.locator("[data-work-move-notice]").textContent();
+    assert.match(notice, /^任务 fixture-retry.*失败/, "the exact receipt must be visible while the list is still pending");
+    assert.equal(await retry.isEnabled(), true, "a completed retry must unlock without waiting for the list");
+    assert.deepEqual({ retryPosts, exactReads }, { retryPosts: before.retryPosts + 1, exactReads: before.exactReads + 1 });
+    releaseList.resolve();
+    await slowListPage.waitForFunction(() => !window.movePanel.state.loading);
+    assert.equal(await slowListPage.locator("[data-work-move-notice]").textContent(), notice, "a failed background refresh cannot replace the exact result");
+    await slowListPage.locator("[data-work-move-refresh]").click();
+    await slowListPage.locator("[data-work-move-notice]").getByText("任务列表暂不可读", { exact: true }).waitFor();
+  } finally {
+    postGate.release.resolve();
+    releaseList.resolve();
+    await slowListPage.close();
+  }
+
+  checkAttempt = true;
+  retryState = failed;
+  retryResult = { ...accepted, attempts: 3 };
+  const stalePage = await retryBrowser.newPage();
+  stalePage.setDefaultTimeout(5000);
+  postGate = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  try {
+    await stalePage.goto(`http://127.0.0.1:${retryServer.address().port}`);
+    await stalePage.locator("[data-work-move-status]").selectOption("failed,rolled_back");
+    const control = stalePage.locator('[data-work-move-action="retry"]');
+    await control.waitFor();
+    retryState = { ...failedAgain, error: "第二次迁移失败，等待用户核对", errorCode: "SECOND_FAILURE" };
+    const receipt = stalePage.waitForResponse(response => response.url().includes(`/api/work-move-jobs/${failed.id}/retry`));
+    await control.click();
+    await postGate.arrived.promise;
+    postGate.release.resolve();
+    assert.equal((await receipt).status(), 409, "the actual management button must fence the displayed attempt");
+    await stalePage.locator("[data-work-move-detail]").getByText("第二次迁移失败，等待用户核对", { exact: true }).waitFor();
+    await stalePage.locator("[data-work-move-notice]").getByText(/任务状态已变化/).waitFor();
+    assert.equal(postGate.expectedAttempts, "1");
+    assert.equal(retryState.attempts, 2);
+    assert.equal(await control.isEnabled(), true, "the latest failure can be explicitly retried after it has been shown");
+
+    postGate = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+    const currentReceipt = stalePage.waitForResponse(response => response.url().includes(`/api/work-move-jobs/${failed.id}/retry`));
+    await control.click();
+    await postGate.arrived.promise;
+    assert.equal(postGate.expectedAttempts, "2", "the rebuilt control must submit the newly displayed attempt");
+    postGate.release.resolve();
+    assert.equal((await currentReceipt).status(), 202);
+    await stalePage.waitForFunction(() => !document.querySelector('[data-work-move-action="card"][data-work-move-job-id="fixture-retry"]'));
+    assert.equal(retryState.attempts, 3);
+  } finally {
+    postGate.release.resolve();
+    await stalePage.close();
+  }
 } finally {
   await retryBrowser?.close();
   retryServer.closeAllConnections();
@@ -584,3 +666,97 @@ try {
 }
 
 console.log("work-move-ops-ui: ok (sanitized retry UX, single-flight polling, focus restoration, finite player backoff)");
+
+async function verifyAdminScriptDraftDuringTaskPoll(browser) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const script = { id: "fixture", title: "隔离作业", runtime: "node", category: "检查", risk: "careful", script: "fixture.mjs", fields: [
+    { name: "person", type: "person", flag: "--person", label: "人物" },
+    { name: "input", type: "text", flag: "--input", label: "参数", default: "默认" }
+  ] };
+  const people = [{ id: "a", name: "A" }, { id: "b", name: "B" }];
+  let completed = 0;
+  const tasks = [1, 2, 3].map(id => ({ id: String(id), label: `合成任务 ${id}`, status: "running", refreshHints: ["library"] }));
+  const submitted = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const posts = [];
+  await page.addInitScript(() => {
+    const schedule = window.setInterval.bind(window);
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay !== 2500) return schedule(callback, delay, ...args);
+      window.pollAdminTasks = () => callback(...args);
+      return schedule(() => {}, 60000);
+    };
+  });
+  await page.route("http://admin.fixture/**", async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/admin") return route.fulfill({ contentType: "text/html", body: adminHtml });
+    if (pathname === "/api/library") return route.fulfill({ json: { people } });
+    if (pathname === "/api/admin/scripts") return route.fulfill({ json: { scripts: [script], categories: [script.category] } });
+    if (pathname === "/api/admin/tasks") {
+      return route.fulfill({ json: { tasks: tasks.map((task, index) => index < completed ? { ...task, status: "done" } : task) } });
+    }
+    if (pathname === "/api/admin/scripts/run") {
+      posts.push(route.request().postDataJSON());
+      submitted.resolve();
+      await release.promise;
+      return route.fulfill({ status: 409, json: { error: "合成作业未接单" } });
+    }
+    const contentType = { ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" }[path.extname(pathname)];
+    if (contentType && fs.existsSync(path.join(root, "public", pathname))) {
+      return route.fulfill({ contentType, body: read(`public${pathname}`) });
+    }
+    return route.fulfill({ status: 404, body: "fixture has no matching source" });
+  });
+  try {
+    await page.goto("http://admin.fixture/admin#scripts");
+    const person = page.locator('#adminScriptFields select[name="person"]');
+    await person.locator('option[value="b"]').waitFor({ state: "attached" });
+    assert.equal(await person.inputValue(), "a", "initial loading still selects the default person");
+    await person.selectOption("b");
+    const input = page.locator('#adminScriptFields input[name="input"]');
+    const confirm = page.locator("#adminDangerConfirm");
+    await input.fill("保留这段参数");
+    await confirm.check();
+    await input.evaluate(control => {
+      window.originalScriptInput = control;
+      control.focus();
+      control.setSelectionRange(1, 4);
+    });
+    const finishTask = async (newPerson) => {
+      people.push({ id: newPerson.toLowerCase(), name: newPerson });
+      completed++;
+      await page.evaluate(() => window.pollAdminTasks());
+      await person.locator(`option[value="${newPerson.toLowerCase()}"]`).waitFor({ state: "attached" });
+    };
+    await finishTask("C");
+    assert.equal(await input.inputValue(), "保留这段参数", "task completion refresh must preserve a script draft");
+    assert.equal(await person.inputValue(), "b", "a roster update must preserve the selected person");
+    assert.equal(await confirm.isChecked(), true, "a roster update must preserve explicit risk confirmation");
+    assert.deepEqual(await input.evaluate(control => [control === window.originalScriptInput, document.activeElement === control, control.selectionStart, control.selectionEnd]),
+      [true, true, 1, 4], "task completion must keep the same focused editor and text selection");
+
+    const run = page.locator("#adminRunScript");
+    await run.click();
+    await submitted.promise;
+    await finishTask("D");
+    assert.equal(await run.isDisabled(), true, "a library refresh must not unlock a pending submission");
+    assert.deepEqual(posts, [{ scriptId: "fixture", options: { person: "b", input: "保留这段参数" } }]);
+    release.resolve();
+    await page.locator("#adminScriptStatus").getByText("合成作业未接单", { exact: true }).waitFor();
+    assert.equal(await run.isEnabled(), true, "the submission result unlocks the script form");
+
+    people.splice(1, 1);
+    await finishTask("E");
+    assert.equal(await person.inputValue(), "b", "a disappeared person must not change the scope of the draft");
+    assert.equal(await person.evaluate(control => control.validity.customError), true);
+    await run.click();
+    assert.equal(posts.length, 1, "the unavailable person must block submission");
+    await person.selectOption("c");
+    assert.equal(await person.evaluate(control => control.validity.customError), false);
+    console.log("admin task poll browser: script parameters, focus, risk confirmation and pending submit retained");
+  } finally {
+    release.resolve();
+    await page.close();
+  }
+}

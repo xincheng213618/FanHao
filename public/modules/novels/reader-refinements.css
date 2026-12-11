@@ -322,7 +322,7 @@ body.novel-reader-active:has(.novel-reader-page.night) {
 
 .novel-reader-page :is(.novel-theme-buttons button, .novel-font-buttons button, .novel-stepper button,
   .novel-reader-drawer-head button, .novel-settings-panel > button, .novel-auto-scroll-speed, .novel-reader-drawer-panel input,
-  .novel-reader-drawer-panel .novel-catalog-order, .novel-catalog-pagination button) {
+  .novel-reader-drawer-panel :is(.novel-catalog-order, .novel-secondary-button), .novel-catalog-pagination button) {
   color: var(--reader-panel-ink);
   background: var(--reader-control-bg);
   border-color: var(--reader-control-line);

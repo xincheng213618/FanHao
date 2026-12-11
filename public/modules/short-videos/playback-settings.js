@@ -16,6 +16,7 @@ export function createShortVideoPlaybackSettings(deps) {
     normalizePlaybackRate,
     openAdjacent,
     openDouyinLink,
+    openPlayerCollectionPicker,
     originalDouyinUrl,
     playbackRates,
     runShortVideoLocalAction,
@@ -192,6 +193,14 @@ export function createShortVideoPlaybackSettings(deps) {
     const copyLink = playbackSettingsAction("分享作品", "复制链接或打开系统分享", "link", () => {
       shareShortVideo(video, { trigger: overlay._shortVideoReturnFocus });
     });
+    const addToCollection = playbackSettingsAction("加入清单", "选择要保存作品的清单", "plusBadge", () => {
+      if (!overlay.isConnected || getBrowser() !== browser || !isCurrentShortVideo(video)) return;
+      if (openPlayerCollectionPicker(video, { trigger: overlay._shortVideoReturnFocus, playerBrowser: browser })) {
+        closePlaybackSettings(overlay, { restoreFocus: false });
+      }
+    });
+    addToCollection.classList.add("is-collection");
+    addToCollection.disabled = !video?.id;
     const originalUrl = originalDouyinUrl(video);
     const original = playbackSettingsAction("抖音原视频", originalUrl ? "在新窗口打开" : "当前作品没有原始链接", "external", () => {
       closePlaybackSettings(overlay, { restoreFocus: false });
@@ -267,7 +276,7 @@ export function createShortVideoPlaybackSettings(deps) {
     manageTitle.textContent = "内容管理";
     const manageActions = document.createElement("div");
     manageActions.className = "short-video-more-actions is-manage-actions";
-    manageActions.append(dislike, deleteCurrent, deleteGroup);
+    manageActions.append(addToCollection, dislike, deleteCurrent, deleteGroup);
     manageSection.append(manageTitle, manageActions);
 
     const shortcuts = document.createElement("details");

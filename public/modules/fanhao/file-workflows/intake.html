@@ -6,7 +6,7 @@
   <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/modules/fanhao/file-workflows/styles.css">
   <link id="libraryCardStyles" rel="stylesheet" href="/modules/fanhao/work-cards.css" media="not all">
-  <link rel="stylesheet" href="/modules/fanhao/file-workflows/intake.css?v=25">
+  <link rel="stylesheet" href="/modules/fanhao/file-workflows/intake.css?v=27">
 </head>
 <body>
   <main id="bench" class="bench" data-view="drop">
@@ -16,8 +16,12 @@
         <div class="drop-controls">
           <div id="dropQueueDraftSlot">
             <section id="queueDraft" class="queue-draft" aria-label="恢复洗版待核对清单" hidden>
+              <div id="queueDraftPersistence" hidden>
+                <p id="queueDraftPersistenceMessage" role="alert"></p>
+                <button id="retryQueueDraftPersistence" type="button">重试保存草稿</button>
+              </div>
               <p id="queueDraftStatus" role="status"></p>
-              <div class="queue-draft-actions">
+              <div id="queueDraftActions" class="queue-draft-actions">
                 <button id="restoreQueueDraft" type="button">恢复待核对清单</button>
                 <button id="clearQueueDraft" type="button">清除恢复清单</button>
               </div>
@@ -103,7 +107,22 @@
   </main>
 
   <div id="unmatched" class="unmatched" hidden></div>
-  <p id="notice" class="toast" role="status" aria-live="polite" hidden></p>
+  <div class="toast-stack">
+    <div id="prepareRecovery" class="toast submission-recovery" hidden>
+      <span id="prepareRecoveryStatus" role="status"></span>
+      <button id="checkPrepareReceipts" type="button">核对预览回执</button>
+    </div>
+    <div id="submissionRecovery" class="toast error submission-recovery" hidden>
+      <span id="submissionRecoveryStatus" role="status"></span>
+      <button id="retrySubmissionReceipts" type="button">重新核对接单状态</button>
+    </div>
+    <div id="personRelinkNotice" class="toast relink-notice" hidden>
+      <span id="personRelinkNoticeText" role="status"></span>
+      <a id="personRelinkNoticeLink" target="_blank" rel="noopener">打开人物页</a>
+      <button id="dismissPersonRelinkNotice" type="button">关闭提示</button>
+    </div>
+    <p id="notice" class="toast" role="status" aria-live="polite" hidden></p>
+  </div>
 
   <dialog id="sourceSubtitles" class="history-dialog" aria-labelledby="sourceSubtitlesTitle">
     <div class="history-head"><h2 id="sourceSubtitlesTitle">源视频字幕</h2><form method="dialog"><button id="closeSourceSubtitles">关闭</button></form></div>
@@ -201,6 +220,6 @@
       </div>
     </div>
   </section>
-  <script type="module" src="/modules/fanhao/file-workflows/intake.js?v=95"></script>
+  <script type="module" src="/modules/fanhao/file-workflows/intake.js?v=125"></script>
 </body>
 </html>

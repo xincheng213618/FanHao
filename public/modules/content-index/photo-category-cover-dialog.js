@@ -103,6 +103,10 @@ export function openPhotoCategoryCoverDialog({ api, category, name, onSaved }) {
   dialog.append(header, content, footer);
 
   const endpoint = `${ENDPOINT}?${new URLSearchParams({ category })}`;
+  const openedRoute = window.location.pathname + window.location.search;
+  const closeOnNavigation = () => {
+    if (window.location.pathname + window.location.search !== openedRoute) dialog.close();
+  };
   let current = null, draft = null, reader = null, saving = false;
   let previewUrl;
   let query = "", offset = 0, nextOffset = null, history = [], retryChoices = null;
@@ -211,6 +215,7 @@ export function openPhotoCategoryCoverDialog({ api, category, name, onSaved }) {
       if (source === "upload") body.data = await readBase64(file);
       ({ settings } = await api(endpoint, { method: "PUT", body }));
     } catch (failure) {
+      if (!dialog.open) return;
       saving = false;
       showError(failure.message || "保存封面失败。");
       updateControls();
@@ -237,10 +242,12 @@ export function openPhotoCategoryCoverDialog({ api, category, name, onSaved }) {
   });
   dialog.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
   dialog.addEventListener("close", () => {
+    window.removeEventListener("popstate", closeOnNavigation);
     reader?.abort();
     clearDraft();
     dialog.remove();
   }, { once: true });
+  window.addEventListener("popstate", closeOnNavigation);
   document.body.append(dialog);
   dialog.showModal();
   updatePreview();

@@ -34,6 +34,7 @@ sources:
 | 改图库或封面索引 | `src/modules/content-index/server/`、`src/modules/photos/server/` | `npm run verify:image-library`、`npm run verify:photo-reader` |
 | 改短视频观看写入 | `src/modules/short-videos/server/watch-write-service.js` | `npm run verify:short-video-watch-write` |
 | 改短视频删除恢复 | `src/modules/short-videos/server/delete-job-service.js` | `npm run verify:short-video-delete-jobs` |
+| 改 Web 短视频 | `public/modules/short-videos/`、`public/short-video-app.js` | `npm run verify:short-video-web-structure`、`npm run verify:short-video-web-controls` |
 | 改跨目录文件移动 | `src/modules/fanhao/server/works/work-move-job-service.js` | `npm run verify:work-move-jobs` |
 | 改人物目录整理或封面资料重写 | `src/modules/fanhao/server/people/person-organization-service.js`、`tools/organize_person_library.mjs`、`public/modules/fanhao/person-organization.js` | `npm run verify:person-organization` |
 | 改音乐扫描与分页 | `src/modules/music/server/` | `npm run verify:music-rescan-worker`、`npm run verify:music-scale` |
@@ -43,6 +44,8 @@ sources:
 | 改文档、导航或 AI 导出 | `docs/site/`、`docs/.vitepress/` | `npm --prefix docs test`、`npm --prefix docs run build` |
 
 不要把表中的入口目录当成允许全量重构的范围。先跟随当前调用链，缩小到实际拥有行为的实现。
+
+仅修改 `public/modules/short-videos/` 时，定向计划会保留短视频服务端检查和 Web 验证。短视频服务端、Android 或混合端改动仍选跨端客户端检查，计划会列出 Android 缓存同步步骤。
 
 ## 跨端变更的阅读包
 

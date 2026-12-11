@@ -174,6 +174,7 @@ function fixture({ status = !legacy } = {}) {
     withWorkSearchReadStatus: undefined, workSearchReadCacheable: undefined,
     clampInteger, dedupeWorksForDisplay: rows => rows, DEFAULT_WORK_LIMIT: 48, MAX_WORK_LIMIT: 1000,
     missingCodeSearchService: { search: () => [], hydrate: () => {} },
+    javdbPrefixMetadata: { revision: () => 0, readPrefix: () => [] },
     workFilterService: { filter: owner.dependencies.filterWorkList },
     getCoreDb: () => ({ prepare(sql) { owner.prefixCounts.catalog++; return owner.state.db.prepare(sql); } }),
     library: owner.library, studioCatalogStamp: () => owner.state.stamp, pagedWorksPayload: adapter,

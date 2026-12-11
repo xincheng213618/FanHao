@@ -521,7 +521,7 @@ body.gallery-view .stats-row {
   width: min(360px, 42vw);
 }
 
-.person-detail-view .toolbar {
+:is(.person-detail-view, .code-prefix-detail-view) .toolbar {
   gap: 12px;
   position: static;
   margin: 0 -28px;
@@ -529,7 +529,7 @@ body.gallery-view .stats-row {
   padding-bottom: 14px;
 }
 
-.person-detail-view .main {
+:is(.person-detail-view, .code-prefix-detail-view) .main {
   padding-top: 0;
 }
 
@@ -564,7 +564,7 @@ body.people-index-view .stats-row {
   display: none;
 }
 
-.person-detail-view .work-search {
+:is(.person-detail-view, .code-prefix-detail-view) .work-search {
   flex: 1 1 420px;
   width: auto;
   max-width: 520px;

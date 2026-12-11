@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseInfoMetadataImageUrl } from "../../../../../lib/info-metadata.js";
 import { canonicalPersonId, createCanonicalPersonReader, hasIdentityTable, personLocations, personPathKey } from "../people/person-identity.js";
+import { LOCAL_WORK_PATH_IS_NOT_WEB_URL } from "./library-paths.js";
 import { recalculateLibraryTotals } from "./local-library-index-service.js";
 
 const personNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -125,6 +126,7 @@ export function createCoreLibraryService({
                 SELECT 1
                 FROM local_works lw
                 WHERE lw.work_id = w.id
+                  AND ${LOCAL_WORK_PATH_IS_NOT_WEB_URL}
               )
           `)
           .all(...batch)) {
@@ -299,6 +301,7 @@ export function createCoreLibraryService({
         FROM local_works lw
         WHERE lw.local_path IS NOT NULL
           AND lw.local_path <> ''
+          AND ${LOCAL_WORK_PATH_IS_NOT_WEB_URL}
           AND NOT EXISTS (
             SELECT 1
             FROM work_people wp
@@ -466,6 +469,7 @@ export function createCoreLibraryService({
           )
         WHERE lw.local_path IS NOT NULL
           AND lw.local_path <> ''
+          AND ${LOCAL_WORK_PATH_IS_NOT_WEB_URL}
         ORDER BY lw.local_path
         `
       )
@@ -650,6 +654,7 @@ export function createCoreLibraryService({
               SELECT 1
               FROM local_works lw
               WHERE lw.work_id = w.id
+                AND ${LOCAL_WORK_PATH_IS_NOT_WEB_URL}
             )
           ORDER BY COALESCE(w.release_date, '') DESC, w.id DESC
           `

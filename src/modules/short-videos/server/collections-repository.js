@@ -8,45 +8,64 @@ const COLLECTION_PAGE_DEFAULT_LIMIT = 48;
 const COLLECTION_PAGE_MAX_LIMIT = 120;
 const COLLECTION_OFFSET_FALLBACK_MAX = 1_000_000;
 const COLLECTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:_-]{0,79}$/;
+const COLLECTION_CREATION_KEY_PATTERN = /^[a-f0-9]{32}$/u;
 const COLLECTION_RESERVED_IDS = new Set(["collections"]);
 const COLLECTION_BUSY_TIMEOUT_MS = 25;
 const COLLECTION_BUSY_RETRY_ATTEMPTS = 1;
+const COLLECTION_READ_CACHE_MAX = 8;
+const COLLECTION_OVERVIEW_CACHE_MAX = 256;
 
 export function createShortVideoCollectionsRepository({
   database,
+  readCreationDatabase = work => work(database()),
   publicVideo,
   resolveVideo,
   runBusyRetry = (work) => work()
 }) {
-  let lastCollectionRead;
+  let collectionReadSnapshot;
+  let lastCollectionOverview;
 
   function listCollections() {
     return withDatabaseAccess((db) => {
-      const rows = db.prepare(`
-        SELECT
-          collection.id,
-          collection.name,
-          collection.sort_order,
-          collection.created_at,
-          collection.updated_at,
-          COUNT(video.id) AS item_count,
-          COALESCE(MAX(CASE WHEN video.id IS NOT NULL THEN item.added_at ELSE '' END), '') AS latest_added_at
-        FROM short_video_collections collection
-        LEFT JOIN short_video_collection_items item ON item.collection_id = collection.id
-        LEFT JOIN short_videos video ON video.id = item.video_id
-        WHERE collection.local_user_id = ?
-        GROUP BY collection.id
-        ORDER BY collection.sort_order ASC, collection.created_at ASC, collection.id ASC
-      `).all(LOCAL_SHORT_VIDEO_USER_ID);
+      let rows;
+      if (db.isTransaction) {
+        rows = readCollectionOverview(db);
+      } else {
+        const snapshot = readTransaction(db, () => {
+          const revision = collectionReadRevision(db);
+          const cached = lastCollectionOverview;
+          if (revision !== null && cached?.db === db && cached.revision === revision) return cached;
+          return { db, revision, rows: readCollectionOverview(db) };
+        });
+        rows = snapshot.rows;
+        lastCollectionOverview = snapshot.revision !== null && rows.length <= COLLECTION_OVERVIEW_CACHE_MAX ? snapshot : null;
+      }
       const collections = rows.map(publicCollection);
       return { collections, total: collections.length };
     });
   }
 
-  function createCollection(input = {}) {
+  function createCollection(input = {}, { accountId } = {}) {
     const name = normalizeCollectionName(input.name);
     const normalizedName = normalizedCollectionNameKey(name);
+    const key = input.idempotencyKey;
+    if (key !== undefined && (typeof key !== "string" || !COLLECTION_CREATION_KEY_PATTERN.test(key))) {
+      throw httpError(400, "清单创建请求标识无效");
+    }
+    const owner = accountId ? `account:${accountId}` : "guest";
     return withDatabaseAccess((db) => writeTransaction(db, () => {
+      if (key) {
+        const receipt = db.prepare(`
+          SELECT requested_name, collection_id FROM short_video_collection_creation_receipts
+          WHERE owner = ? AND idempotency_key = ?
+        `).get(owner, key);
+        if (receipt) {
+          if (receipt.requested_name !== name) throw httpError(409, "清单创建请求已用于其他名称");
+          const row = findCollection(db, receipt.collection_id);
+          if (!row) throw httpError(409, "此请求创建的清单已删除，请重新创建");
+          return { collection: publicCollection(row), replayed: true };
+        }
+      }
       const id = `svc_${crypto.randomUUID().replaceAll("-", "")}`;
       const now = new Date().toISOString();
       const sortOrder = Number(db.prepare(`
@@ -59,8 +78,40 @@ export function createShortVideoCollectionsRepository({
           id, local_user_id, name, normalized_name, sort_order, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(id, LOCAL_SHORT_VIDEO_USER_ID, name, normalizedName, sortOrder, now, now);
+      if (key) {
+        db.prepare(`
+          INSERT INTO short_video_collection_creation_receipts (owner, idempotency_key, requested_name, collection_id)
+          VALUES (?, ?, ?, ?)
+        `).run(owner, key, name, id);
+      }
       return { collection: collectionById(db, id) };
     }));
+  }
+
+  function readCollectionCreationReceipt(key, { accountId, videoId } = {}) {
+    if (typeof key !== "string" || !COLLECTION_CREATION_KEY_PATTERN.test(key)) throw httpError(400, "清单创建请求标识无效");
+    const owner = accountId ? `account:${accountId}` : "guest";
+    const lookup = videoId == null ? null : normalizeVideoId(videoId);
+    const missing = () => httpError(404, "尚未找到这次清单创建回执");
+    return readCreationDatabase(db => {
+      if (!db) throw missing();
+      return withDatabaseAccess(() => readTransaction(db, () => {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'short_video_collection_creation_receipts'").get()) throw missing();
+        const receipt = db.prepare(`
+          SELECT collection_id FROM short_video_collection_creation_receipts WHERE owner = ? AND idempotency_key = ?
+        `).get(owner, key);
+        if (!receipt) throw missing();
+        const row = findCollection(db, receipt.collection_id);
+        if (!row) throw httpError(410, "此次请求创建的清单已删除");
+        const collection = publicCollection(row);
+        if (lookup === null) return { collection };
+        const video = resolveVideo(db, lookup, "id, title");
+        if (!video) return { collection, video: null };
+        const added = Boolean(db.prepare("SELECT 1 FROM short_video_collection_items WHERE collection_id = ? AND video_id = ?")
+          .get(collection.id, video.id));
+        return { collection, video: { id: video.id, title: String(video.title || ""), added } };
+      }), db);
+    });
   }
 
   function renameCollection(collectionId, input = {}) {
@@ -233,8 +284,7 @@ export function createShortVideoCollectionsRepository({
     }));
   }
 
-  function withDatabaseAccess(work) {
-    const db = database();
+  function withDatabaseAccess(work, db = database()) {
     const previousTimeout = Math.max(0, Number(db.prepare("PRAGMA busy_timeout").get()?.timeout || 0));
     db.exec(`PRAGMA busy_timeout = ${COLLECTION_BUSY_TIMEOUT_MS}`);
     try {
@@ -248,17 +298,22 @@ export function createShortVideoCollectionsRepository({
 
   function withCollectionRead(id, work) {
     return withDatabaseAccess((db) => {
-      let nextCollectionRead;
-      const result = readTransaction(db, () => {
+      const { result, snapshot, collection } = readTransaction(db, () => {
         const revision = collectionReadRevision(db);
-        const cached = lastCollectionRead;
-        const collection = revision !== null && cached?.db === db && cached.id === id && cached.revision === revision
-          ? cached.collection
-          : requireCollection(db, id);
-        if (revision !== null) nextCollectionRead = { db, id, revision, collection };
-        return work(db, collection);
+        const cached = collectionReadSnapshot;
+        const matchingSnapshot = revision !== null && cached?.db === db && cached.revision === revision ? cached : null;
+        const collection = matchingSnapshot?.rows.get(id) ?? requireCollection(db, id);
+        const snapshot = revision === null ? null : matchingSnapshot ?? { db, revision, rows: new Map() };
+        return { result: work(db, collection), snapshot, collection };
       });
-      lastCollectionRead = nextCollectionRead;
+      // Publish recency and summaries only after the read transaction succeeds.
+      if (snapshot) {
+        const { rows } = snapshot;
+        rows.delete(id);
+        rows.set(id, collection);
+        if (rows.size > COLLECTION_READ_CACHE_MAX) rows.delete(rows.keys().next().value);
+      }
+      collectionReadSnapshot = snapshot;
       return result;
     });
   }
@@ -283,6 +338,7 @@ export function createShortVideoCollectionsRepository({
     deleteCollection,
     listCollections,
     listCollectionVideos,
+    readCollectionCreationReceipt,
     removeCollectionVideo,
     renameCollection
   });
@@ -347,6 +403,25 @@ function collectionById(db, id) {
   return publicCollection(requireCollection(db, id));
 }
 
+function readCollectionOverview(db) {
+  return db.prepare(`
+    SELECT
+      collection.id,
+      collection.name,
+      collection.sort_order,
+      collection.created_at,
+      collection.updated_at,
+      COUNT(video.id) AS item_count,
+      COALESCE(MAX(CASE WHEN video.id IS NOT NULL THEN item.added_at ELSE '' END), '') AS latest_added_at
+    FROM short_video_collections collection
+    LEFT JOIN short_video_collection_items item ON item.collection_id = collection.id
+    LEFT JOIN short_videos video ON video.id = item.video_id
+    WHERE collection.local_user_id = ?
+    GROUP BY collection.id
+    ORDER BY collection.sort_order ASC, collection.created_at ASC, collection.id ASC
+  `).all(LOCAL_SHORT_VIDEO_USER_ID);
+}
+
 function collectionReadRevision(db) {
   try {
     // Only ordinary main tables share this revision. An unqualified source
@@ -386,7 +461,13 @@ function requireCollectionForMembership(db, id) {
 }
 
 function requireCollection(db, id) {
-  const row = db.prepare(`
+  const row = findCollection(db, id);
+  if (row) return row;
+  throw httpError(404, "没有找到这个清单");
+}
+
+function findCollection(db, id) {
+  return db.prepare(`
     SELECT
       collection.id,
       collection.name,
@@ -401,8 +482,6 @@ function requireCollection(db, id) {
     WHERE collection.id = ? AND collection.local_user_id = ?
     GROUP BY collection.id
   `).get(id, LOCAL_SHORT_VIDEO_USER_ID);
-  if (row) return row;
-  throw httpError(404, "没有找到这个清单");
 }
 
 function collectionVideoRow(db, collectionId, videoId, projection) {

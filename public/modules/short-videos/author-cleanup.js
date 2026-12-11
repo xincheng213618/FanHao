@@ -4,6 +4,7 @@ import {
   shortVideoDeleteRecoveryMessage
 } from "./delete-contract.js?v=20260825-author-cleanup-01";
 import { showShortVideoDeleteConfirm } from "./delete-actions.js?v=20260825-author-cleanup-01";
+import { beginShortVideoDeleteAction } from "./delete-recovery.js";
 
 export function createShortVideoAuthorCleanup(options = {}) {
   const { api, recovery, showToast } = options;
@@ -15,13 +16,14 @@ export function createShortVideoAuthorCleanup(options = {}) {
   async function run(item = {}, trigger = null) {
     const secUid = String(item.secUid || item.authorSecUid || "").trim();
     if (!secUid) return null;
-    if (active || recovery.hasPending()) {
+    const release = beginShortVideoDeleteAction(recovery);
+    if (!release) {
       showToast?.("请先等待上一项删除恢复完成");
       return null;
     }
     active = true;
-    setTriggerBusy(trigger, "正在预览…");
     try {
+      setTriggerBusy(trigger, "正在预览…");
       const path = `/api/short-videos/authors/${encodeURIComponent(secUid)}/cleanup`;
       const proposal = await api(path);
       if (proposal?.manager?.available !== true) {
@@ -63,6 +65,7 @@ export function createShortVideoAuthorCleanup(options = {}) {
       return null;
     } finally {
       active = false;
+      release();
       clearTriggerBusy(trigger);
     }
   }
@@ -70,13 +73,14 @@ export function createShortVideoAuthorCleanup(options = {}) {
   async function runDeleteAll(item = {}, trigger = null) {
     const secUid = String(item.secUid || item.authorSecUid || "").trim();
     if (!secUid) return null;
-    if (active || recovery.hasPending()) {
+    const release = beginShortVideoDeleteAction(recovery);
+    if (!release) {
       showToast?.("请先等待上一项删除恢复完成");
       return null;
     }
     active = true;
-    setTriggerBusy(trigger, "正在预览…");
     try {
+      setTriggerBusy(trigger, "正在预览…");
       const path = `/api/short-videos/authors/${encodeURIComponent(secUid)}/delete`;
       const proposal = await api(path);
       if (proposal?.manager?.available !== true) {
@@ -121,6 +125,7 @@ export function createShortVideoAuthorCleanup(options = {}) {
       return null;
     } finally {
       active = false;
+      release();
       clearTriggerBusy(trigger);
     }
   }

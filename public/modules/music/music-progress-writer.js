@@ -364,12 +364,21 @@ export function createMusicProgressWriter({
   return { reportPlayed, save, flushKeepalive, resume, diagnostics };
 }
 
+function recordKeyParts(record) {
+  // Positions and played receipts can share a queue only within one captured account.
+  return [
+    record.activeUrl || "", record.trackId,
+    record.webAccountOwner, record.webAccountRevision,
+    record.accountOrigin, record.accountOwner, record.accountRevision
+  ];
+}
+
 function recordKey(record) {
-  return JSON.stringify([record.activeUrl || "", record.trackId]);
+  return JSON.stringify(recordKeyParts(record));
 }
 
 function playedKey(record) {
-  return JSON.stringify([record.activeUrl || "", record.trackId, record.playedReportId || record.reportKey]);
+  return JSON.stringify([...recordKeyParts(record), record.playedReportId || record.reportKey]);
 }
 
 function playedRecord(latest, token) {

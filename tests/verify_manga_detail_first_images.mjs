@@ -31,12 +31,13 @@ async function serviceFactory(source, readerUrl = new URL("./manga-database.js",
 }
 const oldReaderFactory = (await import(dataUrl(frozen["manga-database.js"]))).createMangaDatabaseReader;
 const oldFactory = await serviceFactory(frozen["manga-service.js"], dataUrl(frozen["manga-database.js"]));
-const bulkCall = "      const covers = database.detailFirstImages(databaseKey(cacheDir), chapters.map(chapter => chapter.index));";
+const bulkCall = currentSource.split("\n").find(line => line.startsWith("      const covers = database.detailFirstImages("));
+assert(bulkCall);
 assert.equal(currentSource.split(bulkCall).length, 2);
 const disabledSource = currentSource.replace(bulkCall, "      const covers = null;");
 assert.equal(disabledSource.replace("      const covers = null;", bulkCall), currentSource);
 const disabledFactory = await serviceFactory(disabledSource);
-assert(process.argv.slice(2).every(value => value === "--legacy-detail-first-images"));
+assert(process.argv.slice(2).every(value => ["--legacy-detail-first-images", "--detail-cover-benchmark"].includes(value)));
 const testedFactory = process.argv.includes("--legacy-detail-first-images") ? disabledFactory : createMangaService;
 const collector = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const schema = /    schema = """([\s\S]*?)    """/u.exec(collector)?.[1];
@@ -80,6 +81,12 @@ for (const method of ["get", "all"]) StatementSync.prototype[method] = function 
   if (counted) {
     const rows = method === "all" ? result : result ? [result] : [];
     measuring.rows += rows.length;
+    if (owner.kind === "bulk") for (const row of rows) {
+      for (const value of Object.values(row)) {
+        if (typeof value === "string") measuring.bulkVariableBytes += Buffer.byteLength(value);
+        else if (ArrayBuffer.isView(value)) measuring.bulkVariableBytes += value.byteLength;
+      }
+    }
   }
   if (afterRead?.kind === owner.kind) { const action = afterRead; afterRead = null; action.run(owner, result); }
   return result;
@@ -91,8 +98,18 @@ fs.statSync = function (file, ...args) {
 const observed = { prepare: DatabaseSync.prototype.prepare, get: StatementSync.prototype.get, all: StatementSync.prototype.all, stat: fs.statSync };
 function uninstrumented(run) {
   DatabaseSync.prototype.prepare = native.prepare; StatementSync.prototype.get = native.get; StatementSync.prototype.all = native.all; fs.statSync = native.stat;
-  try { return run(); }
-  finally { DatabaseSync.prototype.prepare = observed.prepare; StatementSync.prototype.get = observed.get; StatementSync.prototype.all = observed.all; fs.statSync = observed.stat; }
+  const restore = () => {
+    DatabaseSync.prototype.prepare = observed.prepare; StatementSync.prototype.get = observed.get; StatementSync.prototype.all = observed.all; fs.statSync = observed.stat;
+  };
+  try {
+    const result = run();
+    if (result instanceof Promise) return result.finally(restore);
+    restore();
+    return result;
+  } catch (error) {
+    restore();
+    throw error;
+  }
 }
 function mkdir(directory) { fs.mkdirSync(directory); directories.add(directory); return directory; }
 function write(file, value) { fs.writeFileSync(file, value); files.add(file); }
@@ -133,7 +150,7 @@ function reader(f, create = createMangaDatabaseReader) {
   assert(owner.db); return owner;
 }
 function sample(run) {
-  measuring = { prepares: 0, reads: 0, bulk: 0, point: 0, chapters: 0, other: 0, rows: 0, stats: 0 };
+  measuring = { prepares: 0, reads: 0, bulk: 0, point: 0, chapters: 0, other: 0, rows: 0, stats: 0, bulkVariableBytes: 0 };
   try { const value = run(); return { value, counts: { ...measuring } }; } finally { measuring = null; }
 }
 
@@ -145,6 +162,7 @@ try {
   verifyTempShadowAndTransactions();
   verifyPublicationAndIdentity();
   await verifyChapterNavigationProjection();
+  if (process.argv.includes("--detail-cover-benchmark")) await measureDetailCoverProjection();
   scale = verifyScale();
   console.log(JSON.stringify({ ok: true, comparisons, scale,
     scope: "complete frozen owners; actual native SQLite/collector schema; synthetic metadata only; timings exclude instrumentation" }, null, 2));
@@ -154,6 +172,7 @@ try {
   assert.equal(scale.current.stats, 6);
   assert.equal(scale.current.rows, scale.previous.rows, "batching preserves returned chapter/first-image row count");
   assert.equal(scale.current.bulk, 1, "one native bulk read for the complete directory");
+  assert.equal(scale.current.bulkVariableBytes, 0, "public detail does not copy unused text or BLOB from selected covers");
 } finally {
   measuring = opening = fault = afterRead = null;
   DatabaseSync.prototype.prepare = native.prepare; StatementSync.prototype.get = native.get; StatementSync.prototype.all = native.all; fs.statSync = native.stat;
@@ -200,6 +219,59 @@ function verifyHealthyAndInputs() {
   addChapter(typed, "not-a-number");
   compare(typed, "non-finite converted chapter index retains per-chapter fallback");
   assert.equal(sample(() => detail(typedOwner, typed)).counts.bulk, 0);
+}
+
+async function measureDetailCoverProjection() {
+  const fullRowCall = bulkCall.replace(", { indexOnly: true }", "");
+  assert.notEqual(fullRowCall, bulkCall);
+  const baselineFactory = await serviceFactory(currentSource.replace(bulkCall, fullRowCall));
+  for (const urlLength of [100, 2048]) {
+    const f = fixture(`cover-projection-${urlLength}`);
+    const chapters = 400;
+    f.db.exec("BEGIN");
+    for (let index = 1; index <= chapters; index++) addChapter(f, index, 10);
+    const prefix = "https://fixture.invalid/cover?opaque=";
+    const signed = prefix + "x".repeat(urlLength - prefix.length);
+    f.db.prepare("UPDATE manga_images SET source_url=?,downloaded_url=?,final_url=? WHERE image_index=2")
+      .run(signed, signed, signed);
+    f.db.exec("COMMIT");
+    const before = service(f, baselineFactory), after = service(f);
+    const id = after.api.publicSummary(f.cacheDir).id;
+    const target = new URL(`/api/manga/${encodeURIComponent(id)}`, "http://fixture");
+    async function request(owner) {
+      const req = Object.assign(new EventEmitter(), { method: "GET" });
+      let body;
+      assert.equal(await routePhotosApi(req, new EventEmitter(), target, { mangaService: owner.api,
+        notFound() { assert.fail("fixture manga has a route"); },
+        imageReaderCacheStatus: async () => null,
+        sendJson(_res, status, value) { assert.equal(status, 200); body = JSON.stringify(value); }
+      }), true);
+      return body;
+    }
+    try {
+      const expected = await request(before);
+      assert.equal(await request(after), expected);
+      const reads = [before, after].map(owner => sample(() => detail(owner, f)).counts.bulkVariableBytes);
+      const times = { before: [], after: [] };
+      await uninstrumented(async () => {
+        for (let turn = 0; turn < 13; turn++) {
+          const order = turn % 2 ? [["after", after], ["before", before]] : [["before", before], ["after", after]];
+          for (const [key, owner] of order) {
+            const started = performance.now();
+            const body = await request(owner);
+            times[key].push(performance.now() - started);
+            assert.equal(body, expected);
+          }
+        }
+      });
+      console.log(JSON.stringify({ check: "manga-detail-cover-projection", chapters, urlLength: signed.length,
+        beforeBytes: reads[0], afterBytes: reads[1], samples: 13,
+        beforeMedianMs: times.before.toSorted((a, b) => a - b)[6], afterMedianMs: times.after.toSorted((a, b) => a - b)[6] }));
+      assert(reads[0] > 0 && reads[1] === 0);
+    } finally {
+      await Promise.all([before, after].map(owner => owner.api.stopChapterReads()));
+    }
+  }
 }
 
 function verifyNativeFailuresAndFallback() {

@@ -5,6 +5,7 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { createMusicControlFocus } from "../android-client/www/modules/music/music-control-focus.js";
 import { createMusicTrackPreferences } from "../android-client/www/modules/music/music-track-preferences.js";
+import { createMusicResumePositions } from "../android-client/www/modules/music/progress-transport.js";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../android-client/www/js/account-owner.js";
 
 // Actual Android page function bodies with controlled transport, Audio and RAF.
@@ -52,7 +53,8 @@ function actualFunctions(source) {
     ["  function cancelCrossfade(", "  function setVolume("],
     ["  function nextQueueCandidate(", "  function maybePromoteGaplessPreload("],
     ["  function tryPromoteGaplessPreload(", "  function playVisibleCollection("],
-    ["  async function restoreLastTrack(", "  function rememberLastTrack("]
+    ["  async function restoreLastTrack(", "  function rememberLastTrack("],
+    ["  function captureQueueEdit(", "  function appendBatchTracks("]
   ].map(([start, end]) => body(source, start, end)).join("\n");
 }
 
@@ -91,6 +93,7 @@ function fixture(source, { restore = false } = {}) {
   let context;
   const bindings = {
     state, outgoing, incoming, console, URLSearchParams, encodeURIComponent, trackPreferences,
+    resumePositions: createMusicResumePositions(),
     accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner,
     DEFAULT_SORT: "updated", document: { body: { dataset: {} } },
     window: { performance: { now: () => 10 }, requestAnimationFrame: callback => { frames.push(callback); return frames.length; } },
@@ -98,10 +101,11 @@ function fixture(source, { restore = false } = {}) {
     getActiveUrl: () => url,
     ensureAudio() { context.installAudioEvents(context.inspect().audio); },
     cancelMusicPagination() {}, applyRouteParams() {}, setActiveBottom() {},
+    playlistReceipts: { cancel() {} },
     // These fixtures exercise unfiltered startup and playback transitions. The
     // full factory fixture drives scoped searches and batch selections.
     cancelCollectionSearch() {}, retireBatchList() {}, ownsBatchPlaybackQueue: () => false,
-    batchListKey: () => "library", replacePreviewQueue(tracks) { state.queue = tracks; },
+    batchListKey: () => "library",
     renderShell() { rendered.push({ kind: "shell", loading: state.loading, status: state.status, current: state.current?.id }); },
     renderMusicUiPreservingSearch() { rendered.push({ kind: "refresh", loading: state.loading, status: state.status, current: state.current?.id }); },
     emptySearchOverview: () => ({}), emptyLyricSearch: () => ({}), musicListPath: () => "/api/music/tracks",
@@ -145,6 +149,7 @@ function fixture(source, { restore = false } = {}) {
     let moduleActive=false, musicRenderGeneration=0, openTrackGeneration=0, pendingTrackSelection=0, routeControlFocus=null;
     let trackAudioPreparation=null, mountedSearchController=null, musicRenderGuard=null;
     let batchListOwner=null, collectionDataOwner=null, collectionSearchError="";
+    let queueEditOwner=null, previewQueue=null;
     let playReportSession=0, currentPlaybackUrl="http://synthetic.invalid";
     let gaplessPreloadAudio=incoming, gaplessPreloadTrackId="A", gaplessPreloadActiveUrl=currentPlaybackUrl;
     let gaplessPreloadAccount=captureAccountOwner(currentPlaybackUrl);
@@ -155,6 +160,7 @@ function fixture(source, { restore = false } = {}) {
     let audioPlayback=createAudioPlayback(audio,"P",currentPlaybackUrl,captureAccountOwner(currentPlaybackUrl));
     audioPlayback.source=audio.src;audioPlayback.metadataReady=true;
     function inspect() { return { audio, openTrackGeneration, pendingTrackSelection, playReportSession, gaplessHandoffPending }; }
+    function setEditedQueue(queue) { state.queue = queue; queueEditOwner = captureQueueEdit(); }
   `, context, { filename: fileURLToPath(sourcePath) });
   context.installAudioEvents(outgoing);
   const trackBody = (id, overrides = {}) => ({ track: { id, streamUrl: `/${id}`, positionMs: 52000, ...overrides }, lyrics: { lines: [], raw: "" }, serverClockMs: 123 });
@@ -189,6 +195,18 @@ add("restore:normal-saved-queue-keeps-position-and-no-autoplay", async source =>
   await f.finishTrack(1, "A"); await page;
   assert.equal(f.state.current.id, "A"); assert.equal(f.state.current.positionMs, 52000);
   assert.equal(f.plays.length, 0); assert.deepEqual(f.remembered, ["A"]);
+});
+
+add("restore:held-catalogue-and-saved-queue-yield-to-a-manual-queue", async source => {
+  const f = fixture(source, { restore: true }), page = f.context.renderMusicList({});
+  const queue = [{ id: "manual" }];
+  f.context.setEditedQueue(queue);
+  f.api[0].resolve({ tracks: [{ id: "L" }] });
+  await page;
+  assert.equal(f.api.length, 1, "a later catalogue must not trigger a saved-queue detail read");
+  assert.equal(f.state.data.tracks[0].id, "L");
+  assert.strictEqual(f.state.queue, queue);
+  assert.equal(f.state.current, null);
 });
 
 add("restore:pending-saved-track-yields-to-user-without-last-track-fallback", async source => {

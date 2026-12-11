@@ -1,15 +1,35 @@
 const TASK_FILTERS = [
   ["all", "全部"], ["running", "运行中"], ["failed", "失败"], ["complete", "已完成"]
 ];
+const TASK_LIST_LIMIT = 50;
 const POLL_INTERVAL_MS = 2000;
+const RETRY_POLL_INTERVAL_MS = 4000;
 
 export function mangaJobNeedsLibraryRefresh(job) {
-  return job?.status === "complete" || (job?.status === "failed" && job.comicAvailable && job.failedChapters > 0);
+  return job?.status === "complete" || (job?.status === "failed" && job.comicAvailable
+    && (job.failedChapters > 0 || job.completedChapters > 0));
+}
+
+export function mangaJobReadRetryDelay(error) {
+  const status = Number(error.status || error.statusCode || 0);
+  return !status || status === 408 || status === 429 || status >= 500 ? RETRY_POLL_INTERVAL_MS : 0;
 }
 
 export function createMangaTaskPanel({ api, formatDateTime, formatNumber, openComic, findTrigger, onLibraryChanged }) {
   let active = null;
   const retrying = new Set();
+  const observedRunning = new Set();
+
+  function observeJobs(jobs, { fromRetry = false } = {}) {
+    const changed = [];
+    for (const job of jobs) {
+      const wasRunning = observedRunning.delete(job.id);
+      if (job.status === "running") observedRunning.add(job.id);
+      else if ((wasRunning || fromRetry) && mangaJobNeedsLibraryRefresh(job)) changed.push(job);
+    }
+    while (observedRunning.size > TASK_LIST_LIMIT) observedRunning.delete(observedRunning.values().next().value);
+    if (changed.length) onLibraryChanged(changed);
+  }
 
   function close({ restoreFocus = true } = {}) {
     const view = active;
@@ -64,23 +84,25 @@ export function createMangaTaskPanel({ api, formatDateTime, formatNumber, openCo
     view.request = request;
     view.refresh.setAttribute("aria-disabled", "true");
     if (!view.jobs.length) view.status.textContent = "正在读取漫画任务…";
+    let pollDelay = POLL_INTERVAL_MS;
     try {
-      const result = await api("/api/manga/jobs?limit=50", { signal: request.signal });
+      const result = await api(`/api/manga/jobs?limit=${TASK_LIST_LIMIT}`, { signal: request.signal });
       if (active !== view || view.request !== request) return;
       if (!Array.isArray(result?.jobs)) throw new Error("任务列表响应不完整，请重试");
-      const running = new Set(view.jobs.filter(job => job.status === "running").map(job => job.id));
       view.jobs = result.jobs.filter(isTask);
       view.status.textContent = view.jobs.length ? "" : "暂无漫画任务";
       render(view);
-      const changed = view.jobs.filter(job => running.has(job.id) && mangaJobNeedsLibraryRefresh(job));
-      if (changed.length) onLibraryChanged(changed);
-      if (view.jobs.some(job => job.status === "running")) view.timer = window.setTimeout(() => void load(view), POLL_INTERVAL_MS);
+      observeJobs(view.jobs);
     } catch (error) {
+      pollDelay = mangaJobReadRetryDelay(error);
       if (active === view && view.request === request) view.status.textContent = error.message || "漫画任务读取失败，请重试";
     } finally {
       if (view.request === request) {
         view.request = null;
         view.refresh.removeAttribute("aria-disabled");
+        if (active === view && pollDelay && view.jobs.some(job => job.status === "running")) {
+          view.timer = window.setTimeout(() => void load(view), pollDelay);
+        }
       }
     }
   }
@@ -121,7 +143,7 @@ export function createMangaTaskPanel({ api, formatDateTime, formatNumber, openCo
       setText(row.message, [job.currentChapterTitle, job.message].filter(Boolean).join(" · "));
       setText(row.error, view.errors.get(job.id) || "");
       row.open.hidden = !job.comicAvailable || !job.comicId;
-      row.retry.hidden = job.status !== "failed" || (job.comicId && newest.get(job.comicId)?.id !== job.id);
+      row.retry.hidden = job.status !== "failed" || Boolean(job.retryJobId) || (job.comicId && newest.get(job.comicId)?.id !== job.id);
       row.retry.setAttribute("aria-disabled", String(retrying.has(job.id) || running.has(job.comicId)));
       setText(row.retry, retrying.has(job.id) ? "正在重试…" : "重试");
       wanted.push(row.node);
@@ -166,14 +188,15 @@ export function createMangaTaskPanel({ api, formatDateTime, formatNumber, openCo
     try {
       const result = await api(`/api/manga/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
       if (!isTask(result?.job)) throw new Error("未收到重试结果，请刷新查看任务");
+      observeJobs([result.job], { fromRetry: true });
       if (active !== view) {
         if (active) restartLoad(active);
         return;
       }
       // A list already in flight may have been read before the retry receipt.
-      view.jobs = [result.job, ...view.jobs.filter(job => job.id !== result.job.id)];
-      view.status.textContent = "已提交重试";
-      if (mangaJobNeedsLibraryRefresh(result.job)) onLibraryChanged([result.job]);
+      view.jobs = [result.job, ...view.jobs.filter(job => job.id !== result.job.id)
+        .map(job => job.id === id ? { ...job, retryJobId: result.job.id } : job)];
+      view.status.textContent = result.started === false ? "已确认重试" : "已提交重试";
       restartLoad(view);
     } catch (error) {
       if (active === view) view.errors.set(id, error.message || "漫画任务重试失败");

@@ -1,11 +1,16 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-c4f42b9a8348";
-import { clearCachedJsonByPrefixes } from "../../../../js/cache.js?v=assets-c4f42b9a8348";
+import { fetchJson } from "../../../../js/api.js?v=assets-c54e60da5230";
+import { clearCachedJsonByPrefixes } from "../../../../js/cache.js?v=assets-c54e60da5230";
 import { accountChangedError, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
 
 export const FAVORITE_FOLDER_RETRY_DELAYS_MS = Object.freeze([180]);
 // An old operation may restore its own object after navigation, but must not
 // restore that object once another account or operation has reused it.
 const optimisticWorkOwners = new WeakMap();
+
+export function favoriteToggleBody() {
+  const operationId = Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join("");
+  return { operationId };
+}
 
 export function syncFavoriteButton(button, work) {
   const favorite = Boolean(work?.favorite);
@@ -244,13 +249,14 @@ export function createFavoriteFolderFeature(context = {}) {
       if (!work.favorite) applyFavoriteFolder(work, null);
       notifyWorkChange(mutation, work, onOptimisticChange);
       try {
-        const data = await request(`/api/favorites/${encodeURIComponent(work.id)}`, { method: "POST", body: {}, accountScope: mutation.accountScope });
+        const data = await request(`/api/favorites/${encodeURIComponent(work.id)}`, { method: "POST", body: favoriteToggleBody(), accountScope: mutation.accountScope });
         assertMutationCurrent(mutation);
         applyFavoritePayload(work, data);
         syncLibraryWork(mutation, work);
         rememberFolders(data?.folders, { merge: true });
         await invalidateWork(work, mutation);
         assertWorkResultCurrent(mutation, work);
+        syncTrackedWork(mutation, work);
         return data;
       } catch (error) {
         if (optimisticWorkOwners.get(work) === mutation) restoreFavoriteSnapshot(work, snapshot);
@@ -284,6 +290,7 @@ export function createFavoriteFolderFeature(context = {}) {
         rememberFolders(data?.folders, { merge: true });
         await invalidateWork(work, mutation);
         assertWorkResultCurrent(mutation, work);
+        syncTrackedWork(mutation, work);
         return data;
       } catch (error) {
         if (optimisticWorkOwners.get(work) === mutation) restoreFavoriteSnapshot(work, snapshot);
@@ -308,10 +315,8 @@ export function createFavoriteFolderFeature(context = {}) {
         throw new Error("未收到完整的收藏结果，请重试");
       }
       await invalidateFolderViews(mutation);
-      for (const item of trackedWorks) {
-        if (String(item.id) === mutation.workId) applyFavoritePayload(item, data);
-      }
       applyFavoritePayload(work, data);
+      syncTrackedWork(mutation, work);
       syncLibraryWork(mutation, work);
       rememberFolders(data.folders, { merge: true });
       notifyWorkChange(mutation, work, onSaved);
@@ -755,6 +760,14 @@ export function createFavoriteFolderFeature(context = {}) {
 
   function notifyWorkChange(mutation, work, onOptimisticChange) {
     if (isMutationInActiveScope(mutation)) onOptimisticChange(work);
+  }
+
+  function syncTrackedWork(mutation, work) {
+    if (!isMutationInActiveScope(mutation)) return;
+    const snapshot = favoriteSnapshot(work);
+    for (const item of trackedWorks) {
+      if (item !== work && String(item.id) === mutation.workId) Object.assign(item, snapshot);
+    }
   }
 
   function syncLibraryWork(mutation, work) {

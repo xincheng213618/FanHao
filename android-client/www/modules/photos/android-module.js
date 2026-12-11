@@ -1,9 +1,9 @@
-import { createChannelViews } from "../../platform/content-index/channel-views.js?v=assets-c4f42b9a8348";
+import { createChannelViews } from "../../platform/content-index/channel-views.js?v=assets-c54e60da5230";
 import { PHOTO_ALBUM_SORT_OPTIONS, PHOTO_COLLECTION_SORT_OPTIONS } from "../../platform/content-index/photo-catalog.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
 import { discardPhotoPosition, readPhotoPositions, savePhotoPosition } from "./reading-positions.js";
-import { openPhotoResumeHistory } from "./resume-history.js?v=assets-c4f42b9a8348";
-import { openMangaCatalogSearch } from "./manga-catalog-search.js?v=assets-c4f42b9a8348";
+import { openPhotoResumeHistory } from "./resume-history.js?v=assets-c54e60da5230";
+import { openMangaCatalogSearch } from "./manga-catalog-search.js?v=assets-c54e60da5230";
 
 const DEFAULT_CATEGORY = "我喜欢的";
 const CATEGORY_PRIORITY = [DEFAULT_CATEGORY, "all", "[XIUREN] 秀人网", "[COS]", "内购私拍", "日本写真集", "韩国写真集", "国模"];
@@ -69,11 +69,13 @@ function createChannelContext(host, updateChrome, showPhotoCatalog) {
     showPhotoCatalog,
     showMangaDetail: (id) => host.navigation.showView("mangaDetail", { id }, { push: true }),
     showMangaLibrary: () => host.navigation.showView("channel", { mode: "manga" }, { resetStack: true }),
-    showMangaCatalog: (id) => host.navigation.showView("mangaDetail", { id }, {
-      skipHistory: true,
-      replaceHistory: true,
-      resetStack: true
-    }),
+    showMangaCatalog: (id) => {
+      const { navigation } = host;
+      if (navigation.currentView() !== "mangaChapter" || navigation.currentParams().id !== id) return;
+      const matches = (view, params) => view === "mangaDetail" && params?.id === id;
+      if (navigation.returnToStackView({ matches })) return;
+      navigation.showView("mangaDetail", { id }, { skipHistory: true, replaceHistory: true });
+    },
     showMangaChapter: (id, chapterIndex, options = {}) => host.navigation.showView(
       "mangaChapter",
       { id, chapterIndex },

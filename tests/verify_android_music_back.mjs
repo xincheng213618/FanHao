@@ -1590,10 +1590,10 @@ try {
   await runCase("negative control: deferred library focus without active-module guard steals focus", async () => {
     // The new implementation has three retirement defences. Restore the old
     // missing-retirement behaviour across cancellation and both active guards.
-    const detach = "function deactivate() {\n    controlFocus.cancel();";
+    const detach = "    controlFocus.cancel();\n    cancelLyricHighlight();\n    closeQueuePosition(false);";
     const binding = "controlFocus.bind(intent, () => moduleActive && generation === musicRenderGeneration);";
     assert.equal(viewSource.split(detach).length, 2); assert.equal(viewSource.split(binding).length, 2);
-    const source = viewSource.replace(detach, "function deactivate() {").replace(binding, binding.replace("moduleActive && ", ""));
+    const source = viewSource.replace(detach, detach.replace("    controlFocus.cancel();\n", "")).replace(binding, binding.replace("moduleActive && ", ""));
     const helper = controlFocusSource.replace("&& !intent.cancelled && isActive()", "&& !intent.cancelled");
     assert.notEqual(helper, controlFocusSource);
     const mutant = await importFactory(source, null, helper);

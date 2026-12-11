@@ -7,8 +7,10 @@ import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
+import { createShortVideosRuntime } from "../src/modules/short-videos/server/runtime.js";
 import { createDownloadManagerSyncService } from "../src/modules/short-videos/server/download-manager-sync-service.js";
 import { DOWNLOAD_MANAGER_CHANGE_CURSOR } from "../src/modules/short-videos/server/download-manager-change-journal.js";
+import { createAuthorCollectorPoll } from "../public/modules/short-videos/author-collector-poll.js";
 import { installFixtureSyncJournal } from "./fixtures/short-video-sync-journal.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-incremental-sync-"));
@@ -136,6 +138,62 @@ async function verifyUnacknowledgedSync() {
   finally { await missing.stop(); }
 }
 
+async function verifyCollectorImportRecovery() {
+  const managerPath = path.join(root, "collector-manager.sqlite");
+  const catalogPath = path.join(root, "collector-catalog.sqlite");
+  const managerUrl = "https://example.invalid";
+  const statusPath = "/api/short-videos/authors/author/collector?jobId=41";
+  const jobs = [{ id: 41, status: "complete" }, { id: 42, status: "complete" }, { id: 43, status: "failed", message: "fixture collection failure" }];
+  const runtime = createShortVideosRuntime({ dbPath: catalogPath, roots: [root], downloadManagerDbPath: managerPath,
+    downloadManagerUrl: managerUrl, sendJson(res, status, body) { Object.assign(res, { status, body }); } });
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    assert.equal(url, `${managerUrl}/api/state`);
+    return Response.json({ jobs });
+  };
+  async function read(requestPath = statusPath) {
+    const response = {};
+    const url = new URL(requestPath, managerUrl);
+    assert.equal(await runtime.routeApi({ method: "GET" }, response, url), true);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.job.status, jobs.find(job => job.id === Number(url.searchParams.get("jobId"))).status);
+    return response.body;
+  }
+  try {
+    const missing = await read();
+    assert.equal(missing.sync, null);
+    source.prepare("VACUUM INTO ?").run(managerPath);
+    const concurrent = await Promise.all([read(), read()]);
+    assert.equal(concurrent[0].sync?.ok, true, "a completed job must retry import when the manager database becomes available");
+    assert.deepEqual(concurrent[1].sync, concurrent[0].sync, "concurrent terminal reads must await the same import attempt");
+    assert.equal(missing.syncPending, true);
+    assert.equal(concurrent[0].sync.hasMore, true);
+    assert.ok(concurrent.every(result => result.syncPending));
+
+    const poller = createAuthorCollectorPoll({ api: read, isCurrentAuthorPage: id => id === "author", delayMs: 10 });
+    const completed = await poller.wait({ authorId: "author", jobId: 41 });
+    assert.equal(completed.syncPending, false, "the Web poll must wait for the catalogue backlog to drain");
+    const published = new DatabaseSync(catalogPath, { readOnly: true });
+    try {
+      assert.ok(published.prepare("SELECT 1 FROM short_videos WHERE id=?").get("100000000000000001"),
+        "the imported work is visible when polling completes");
+    } finally { published.close(); }
+    const acknowledged = await read();
+    assert.equal(acknowledged.syncPending, false);
+    assert.equal(acknowledged.sync, undefined, "verified completion must not start another sync");
+
+    const manager = new DatabaseSync(managerPath);
+    try { manager.exec("ALTER TABLE library_sync_state RENAME TO unavailable_library_sync_state"); }
+    finally { manager.close(); }
+    await assert.rejects(poller.wait({ authorId: "author", jobId: 42 }), /升级并重启下载管理器/u);
+    assert.equal((await poller.wait({ authorId: "author", jobId: 43 })).job.message, "fixture collection failure",
+      "a failed manager job must keep its own failure details");
+  } finally {
+    globalThis.fetch = previousFetch;
+    await runtime.stop();
+  }
+}
+
 try {
   source = new DatabaseSync(sourcePath);
   source.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
@@ -164,6 +222,7 @@ try {
   sync(); // old format baseline before installing the downloader migration
   const legacy = measured("legacy idle sync / 2002 works", () => sync());
   installFixtureSyncJournal(sourcePath);
+  await verifyCollectorImportRecovery();
   target = new DatabaseSync(targetPath);
   // A stale membership absent before the journal was installed must be removed.
   target.prepare(`INSERT INTO short_video_source_memberships(aweme_id,source_type,source_profile_id,first_seen_at,last_seen_at,updated_at)

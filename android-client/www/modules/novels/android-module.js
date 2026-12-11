@@ -1,5 +1,5 @@
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
-import { createNovelViews } from "./novel-views.js?v=assets-c4f42b9a8348";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-c54e60da5230";
+import { createNovelViews } from "./novel-views.js?v=assets-c54e60da5230";
 
 export function createAndroidModule({ host }) {
   const novelViews = createNovelViews({
@@ -39,6 +39,7 @@ export function createAndroidModule({ host }) {
       if (novelViews.closeBookTextSearch?.({ restoreFocus: true })) return true;
       if (view !== "novelReader") return false;
       if (novelViews.closeReaderSearch?.({ restoreFocus: true })) return true;
+      if (novelViews.closeReaderPanel()) return true;
       if (host.navigation.hasBackStack()) return false;
       host.navigation.showView("novels", {}, { skipHistory: true, replaceHistory: true });
       return true;

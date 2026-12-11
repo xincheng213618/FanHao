@@ -51,8 +51,12 @@ const seed = db.prepare(`INSERT INTO local_files (work_id,local_work_id,file_id,
 
 try {
   await verifySnapshotReplacement();
+  await verifySnapshotReceiptReadFailure();
+  await verifyPublishedSnapshotLinks();
   await verifyIntakeMetadataSnapshot();
+  await verifyCatalogActorFallback();
   await verifyLibraryAvailability();
+  await verifyAMarkerProjection();
   await verifyDownloadCatalogRead();
   fs.writeFileSync(original, "fixture source");
   seed.run("original", original, path.basename(original), fs.statSync(original).size);
@@ -226,6 +230,7 @@ async function verifySnapshotReplacement() {
       await fsp.writeFile(replacement, externalContents);
       await rename(replacement, file);
     }
+    if (mode === "external" && attempts > 1) return rename(source, target);
     if (mode === "stop") setTimeout(() => service.beginStop(), 1);
     throw Object.assign(new Error("fixture snapshot sharing violation"), { code: "EBUSY" });
   };
@@ -253,6 +258,18 @@ async function verifySnapshotReplacement() {
     assert.equal(await fsp.readFile(file, "utf8"), externalContents);
     assertNoTemp();
 
+    const externalId = "a".repeat(32);
+    externalContents = JSON.stringify({ schema_version: 1, fetched_at: "2026-01-03T00:00:00.000Z",
+      items: [item("SYNC-706")], sync_receipts: [{ id: externalId, added: 1 }] });
+    mode = "external";
+    attempts = 0;
+    await assert.rejects(service.sync(proposal, { operationId: "b".repeat(32) }),
+      { statusCode: 409, publicCode: "ltx-snapshot-changed" }, "a full sync without a client version must not replace an intervening snapshot when it retries");
+    assert.equal(attempts, 1);
+    assert.equal(await fsp.readFile(file, "utf8"), externalContents);
+    assert.deepEqual(await service.findCommittedSyncReceipt(externalId), { state: "succeeded", added: 1 });
+    assertNoTemp();
+
     mode = "stop";
     attempts = 0;
     await assert.rejects(service.sync(proposal), /正在停止/);
@@ -263,6 +280,64 @@ async function verifySnapshotReplacement() {
     fsp.rename = rename;
     await service.stop();
   }
+}
+
+async function verifySnapshotReceiptReadFailure() {
+  const file = path.join(root, "unreadable-receipts.json");
+  const previousId = "1".repeat(32);
+  const nextId = "2".repeat(32);
+  const prior = JSON.stringify({ schema_version: 1, fetched_at: "2026-01-01T00:00:00.000Z",
+    items: [{ code: "SYNC-707", links: ["magnet:?xt=prior"] }], sync_receipts: [{ id: previousId, added: 1 }] });
+  await fsp.writeFile(file, prior);
+  const service = createLtxCatalogService({ snapshotPath: file });
+  const replacement = { items: [{ code: "SYNC-708", links: ["magnet:?xt=next"] }] };
+  const { open } = fsp;
+  let unreadable = true;
+  fsp.open = async (target, ...options) => {
+    if (target === file && unreadable) throw Object.assign(new Error("fixture snapshot I/O failure"), { code: "EIO" });
+    return open(target, ...options);
+  };
+  try {
+    await assert.rejects(service.sync(replacement), { statusCode: 503 },
+      "a full sync cannot overwrite a valid snapshot whose receipt history could not be read");
+    assert.equal(await fsp.readFile(file, "utf8"), prior);
+    unreadable = false;
+    assert.deepEqual(await service.sync(replacement, { operationId: nextId }), { ok: true });
+    assert.deepEqual(await service.findCommittedSyncReceipt(previousId), { state: "succeeded", added: 1 });
+    assert.equal((await service.findCommittedSyncReceipt(nextId)).state, "succeeded");
+  } finally {
+    fsp.open = open;
+    await service.stop();
+  }
+}
+
+async function verifyPublishedSnapshotLinks() {
+  const file = path.join(root, "published-links.json");
+  const fixtureHash = "00112233445566778899aabbccddeeff";
+  const unusable = [
+    "ed2k://|file|truncated.mp4",
+    `ed2k://|file|empty.mp4|0|${fixtureHash}|/`,
+    `ed2k://|file|oversized.mp4|9007199254740992|${fixtureHash}|/`
+  ];
+  const pending = "magnet:?xt=fixture-pending";
+  const valid = `ed2k://|file|SYNC-711-LTX.mp4|1024|${fixtureHash}|/`;
+  const baseline = JSON.stringify({ schema_version: 1, items: [{ code: "SYNC-710", links: [valid] }] });
+  await fsp.writeFile(file, baseline);
+  const service = createLtxCatalogService({ ...catalogOptions, snapshotPath: file });
+
+  await assert.rejects(service.sync({ items: [{ code: "SYNC-711", links: [...unusable, pending], pending_links: [pending] }] }),
+    { statusCode: 422 }, "full sync must not replace a browsable snapshot with links that would all be hidden");
+  assert.equal(await fsp.readFile(file, "utf8"), baseline);
+
+  await service.sync({ items: [{ code: "SYNC-711", links: [...unusable, valid, pending], pending_links: [pending] }] });
+  const stored = JSON.parse(await fsp.readFile(file, "utf8"));
+  assert.deepEqual(stored.items[0].links, [valid], "valid published eD2k links are retained alongside malformed and pending candidates");
+  assert.deepEqual((await service.read()).items[0].links.map(({ url, size }) => [url, size]), [[valid, 1024]]);
+  assert.equal((await service.findIntakeMetadata("SYNC-711", { name: "SYNC-711-LTX.mp4", size: 1024 })).matchesFile, true);
+
+  const recent = { baseFetchedAt: stored.fetched_at, catalog: { items: [{ code: "SYNC-712", links: unusable }] } };
+  assert.deepEqual(await service.sync(recent, { recent: true }), { ok: true, added: 1 }, "recent sync can still add an entry without any published resource");
+  assert.deepEqual(JSON.parse(await fsp.readFile(file, "utf8")).items[1].links, []);
 }
 
 async function verifyIntakeMetadataSnapshot() {
@@ -353,6 +428,69 @@ async function verifyIntakeMetadataSnapshot() {
   }
 }
 
+async function verifyCatalogActorFallback() {
+  const snapshot = path.join(root, "catalog-actor-fallback.json");
+  const link = "magnet:?xt=fixture";
+  const items = [
+    { code: "META_901", links: [link], waiting: true },
+    { code: "META-902", links: [link], actors: ["", "   ", null], waiting: true },
+    { code: "META-903", links: [link], actors: ["Catalog Actor", "Restricted Actor"] },
+    { code: "META-904", links: [link], waiting: true },
+    { code: "META-905", links: [link], waiting: true }
+  ];
+  await fsp.writeFile(snapshot, JSON.stringify({ schema_version: 1, items }));
+  const fixtureDb = new DatabaseSync(":memory:");
+  try {
+    fixtureDb.exec(`
+      CREATE TABLE works (id INTEGER PRIMARY KEY, code_search TEXT);
+      INSERT INTO works VALUES (1, 'meta901'), (2, 'meta902'), (3, 'meta903'),
+        (4, 'meta904'), (5, 'meta904'), (6, 'meta9050');
+      CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, display_name TEXT);
+      INSERT INTO people VALUES (1, 'First Actor', 'First Display Name'), (2, 'Second Actor', ' '),
+        (3, 'Restricted Actor', 'First Display Name'), (4, 'Fixture Director', NULL), (5, 'Former Alias', NULL);
+      CREATE TABLE person_aliases (person_id INTEGER, alias TEXT);
+      INSERT INTO person_aliases VALUES (2, 'Catalog Actor'), (5, 'catalog  actor');
+      CREATE TABLE person_redirects (source_id INTEGER PRIMARY KEY, target_id INTEGER);
+      INSERT INTO person_redirects VALUES (5, 2);
+      CREATE TABLE work_people (work_id INTEGER, person_id INTEGER, role TEXT, sort_order INTEGER);
+      INSERT INTO work_people VALUES (1, 2, 'actor', 2), (1, 1, 'actor', 1),
+        (1, 3, 'actor', 3), (1, 4, 'director', 0), (2, 2, 'actor', 0), (3, 1, 'actor', 0),
+        (4, 1, 'actor', 0), (6, 2, 'actor', 0);
+      CREATE TABLE local_works (id INTEGER PRIMARY KEY, local_path TEXT);
+      CREATE TABLE local_files (file_path TEXT, file_id TEXT, size INTEGER, modified_at TEXT,
+        work_id INTEGER, local_work_id INTEGER, file_type TEXT, ext TEXT);
+    `);
+    let metadataRevision = 0;
+    const linkChecks = [];
+    const service = createLtxCatalogService({ ...catalogOptions, snapshotPath: snapshot, getDb: () => fixtureDb,
+      getLibraryStamp: () => metadataRevision, hasLibraryWork: (id) => ["1", "3", "4"].includes(id),
+      normalizePersonName: (value) => String(value || "").toLowerCase().replace(/\s+/g, ""),
+      createPersonLinkCheck: () => (id) => {
+        linkChecks.push(id);
+        return id !== "3";
+      } });
+    const result = await service.read();
+    assert.deepEqual(result.items.map(({ actors }) => actors), [
+      ["First Display Name", "Second Actor"], ["Second Actor"], ["Catalog Actor", "Restricted Actor"], [], []
+    ], "catalog actor fallback matches one normalized code, preserves upstream actors and keeps local actor order");
+    assert.deepEqual(result.items.map(({ libraryWorkId }) => libraryWorkId), ["1", undefined, "3", undefined, undefined],
+      "a work link requires an unambiguous exact code whose detail page exists in the library");
+    assert.deepEqual(result.actorPersonIds, { "Second Actor": "2", "Catalog Actor": "2" },
+      "redirected aliases share the canonical profile, while ambiguous or out-of-scope people are left unresolved");
+    assert.deepEqual(linkChecks, ["2", "3"], "scope is checked once per unambiguous canonical match");
+    assert.equal(result.items[0].waiting, true);
+    assert.equal(result.items[0].links[0].url, link);
+    assert.equal(await service.read(), result);
+    fixtureDb.exec("UPDATE people SET display_name = 'Second Display Name' WHERE id = 2");
+    metadataRevision++;
+    assert.deepEqual((await service.read()).items[1].actors, ["Second Display Name"],
+      "local people changes refresh the cached catalog without reimporting the snapshot");
+    assert.deepEqual(JSON.parse(await fsp.readFile(snapshot, "utf8")).items, items);
+  } finally {
+    fixtureDb.close();
+  }
+}
+
 async function verifyLibraryAvailability() {
   const library = path.join(root, "catalog-library");
   const nested = path.join(library, "configured-root");
@@ -373,6 +511,7 @@ async function verifyLibraryAvailability() {
   try {
     fixtureDb.exec(`CREATE TABLE works (id INTEGER PRIMARY KEY, code_search TEXT);
       INSERT INTO works VALUES (1, 'ab123'), (2, 'ab456');
+      CREATE TABLE local_works (id INTEGER PRIMARY KEY, local_path TEXT);
       CREATE TABLE local_files (file_path TEXT, file_id TEXT, size INTEGER, modified_at TEXT,
         work_id INTEGER, local_work_id INTEGER, file_type TEXT, ext TEXT);`);
     const insert = fixtureDb.prepare("INSERT INTO local_files VALUES (?,?,?,NULL,?,?,'video','.mp4')");
@@ -426,28 +565,96 @@ async function verifyLibraryAvailability() {
     }
     assert.deepEqual(summary(await service.read()), summary(online), "the remount during a scan cannot cache missing copies");
 
-    const started = Promise.withResolvers();
-    const release = Promise.withResolvers();
-    let held = false;
-    fsp.stat = async (file, ...options) => {
-      const result = await stat(file, ...options);
-      if (file === nested && !held) {
-        held = true;
-        started.resolve();
-        await release.promise;
+    async function readDuringCatalogChange(change) {
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      let held = false;
+      fsp.stat = async (file, ...options) => {
+        const result = await stat(file, ...options);
+        if (file === nested && !held) {
+          held = true;
+          started.resolve();
+          await release.promise;
+        }
+        return result;
+      };
+      const pending = service.read();
+      try {
+        await Promise.race([started.promise, pending.then(() => assert.fail("expected a cached root recheck"))]);
+        await change();
+      } finally {
+        fsp.stat = stat;
+        release.resolve();
+        await pending;
       }
-      return result;
-    };
-    const pending = service.read();
-    try {
-      await Promise.race([started.promise, pending.then(() => assert.fail("expected a cached root recheck"))]);
-      await service.sync({ items: items.map((item) => ({ ...item, title: "New snapshot" })) });
-    } finally {
-      fsp.stat = stat;
-      release.resolve();
-      await pending;
+      return pending;
     }
-    assert.equal((await pending).items[0].title, "New snapshot", "a root recheck cannot return a catalog invalidated during sync");
+    const internallyUpdated = await readDuringCatalogChange(() => service.sync({
+      items: items.map((item) => ({ ...item, title: "New snapshot" }))
+    }));
+    assert.equal(internallyUpdated.items[0].title, "New snapshot", "a root recheck cannot return a catalog invalidated during sync");
+
+    const externallyUpdated = await readDuringCatalogChange(async () => {
+      const replacement = path.join(root, "catalog-availability-replacement.json");
+      await fsp.writeFile(replacement, JSON.stringify({ schema_version: 1,
+        items: [{ ...items[0], title: "Externally replaced snapshot" }] }));
+      await fsp.rename(replacement, snapshot);
+    });
+    assert.equal(externallyUpdated.items[0].title, "Externally replaced snapshot",
+      "a cached root recheck must return the replacement written outside the service");
+    assert.notEqual(externallyUpdated.snapshotVersion, internallyUpdated.snapshotVersion);
+    assert.equal(await service.read(), externallyUpdated, "the next read can reuse the confirmed replacement");
+  } finally {
+    fixtureDb.close();
+  }
+}
+
+async function verifyAMarkerProjection() {
+  const library = path.join(root, "marker-library");
+  const inbox = path.join(root, "marker-inbox");
+  const markedWork = path.join(library, "[a.].AB-123");
+  const markedDownload = path.join(inbox, "[A].AB-123", "AB-123.mp4");
+  const libraryCopy = path.join(markedWork, "video", "AB-123.mp4");
+  const unmarkedDownload = path.join(inbox, "[A].AB-124.mp4");
+  const renamedWork = path.join(library, "AB-123");
+  const renamedCopy = path.join(renamedWork, "video", "AB-123.mp4");
+  for (const file of [markedDownload, libraryCopy, unmarkedDownload]) {
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    await fsp.writeFile(file, "marker fixture");
+  }
+  const markerSnapshot = path.join(root, "marker-catalog.json");
+  await fsp.writeFile(markerSnapshot, JSON.stringify({ schema_version: 1, items: ["AB-123", "AB-124"].map((code) => ({
+    code, links: ["magnet:?xt=fixture"]
+  })) }));
+  const fixtureDb = new DatabaseSync(":memory:");
+  try {
+    fixtureDb.exec(`CREATE TABLE works (id INTEGER PRIMARY KEY, code_search TEXT);
+      INSERT INTO works VALUES (1, 'ab123');
+      CREATE TABLE local_works (id INTEGER PRIMARY KEY, local_path TEXT);
+      CREATE TABLE local_files (file_path TEXT, file_id TEXT, size INTEGER, modified_at TEXT,
+        work_id INTEGER, local_work_id INTEGER, file_type TEXT, ext TEXT);`);
+    fixtureDb.prepare("INSERT INTO local_works VALUES (1, ?)").run(markedWork);
+    fixtureDb.prepare("INSERT INTO local_files VALUES (?, 'fixture', 14, NULL, 1, 1, 'video', '.mp4')").run(libraryCopy);
+    let revision = 0;
+    const service = createLtxCatalogService({ snapshotPath: markerSnapshot, getDb: () => fixtureDb,
+      getLibraryStamp: () => revision, incomingRoots: [inbox], libraryRoots: [library], coverUrl: () => "",
+      videoProbeService: { probeCachedAsync: async () => null } });
+    const first = await service.read();
+    const [marked, unmarked] = first.items.map(({ local }) => local);
+    assert.equal(marked.markedA, 2, "A belongs to the work folder and follows its nested library videos");
+    assert.deepEqual(marked.copies.map(({ markedA }) => markedA), [true, true]);
+    assert.equal(unmarked.downloads, 1);
+    assert.equal(unmarked.markedA, 0, "a download filename prefix does not mark its work folder");
+    assert.equal(unmarked.copies[0].markedA, false);
+    assert.equal(await service.read(), first, "an unchanged index can reuse the catalog projection");
+
+    await fsp.rename(markedWork, renamedWork);
+    fixtureDb.prepare("UPDATE local_works SET local_path = ?").run(renamedWork);
+    fixtureDb.prepare("UPDATE local_files SET file_path = ?").run(renamedCopy);
+    revision++;
+    assert.equal((await service.read()).items[0].local.markedA, 1, "an index revision refreshes the cached A membership");
+    const { copies } = await service.readLocalMedia("AB-123");
+    assert.deepEqual(copies.map(({ source, markedA }) => [source, markedA]), [["library", false], ["download", true]]);
   } finally {
     fixtureDb.close();
   }

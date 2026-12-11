@@ -1213,7 +1213,7 @@
   margin-top: 0;
 }
 
-.person-detail-view .stats-row {
+:is(.person-detail-view, .code-prefix-detail-view) .stats-row {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
@@ -1221,7 +1221,7 @@
   padding: 10px 0 12px;
 }
 
-.person-detail-view .stats-row .stat {
+:is(.person-detail-view, .code-prefix-detail-view) .stats-row .stat {
   display: inline-flex;
   min-height: 34px;
   align-items: baseline;
@@ -1230,22 +1230,22 @@
   white-space: nowrap;
 }
 
-.person-detail-view .stats-row .stat strong {
+:is(.person-detail-view, .code-prefix-detail-view) .stats-row .stat strong {
   display: inline;
   font-size: 18px;
 }
 
-.person-detail-view .stats-row .stat span {
+:is(.person-detail-view, .code-prefix-detail-view) .stats-row .stat span {
   display: inline;
   margin-top: 0;
 }
 
-.person-detail-view .stats-row .stat-quick-filters {
+:is(.person-detail-view, .code-prefix-detail-view) .stats-row .stat-quick-filters {
   flex: 1 0 100%;
   margin-top: 2px;
 }
 
-.person-detail-view .stats-row > .stat-quick-filters:only-child {
+:is(.person-detail-view, .code-prefix-detail-view) .stats-row > .stat-quick-filters:only-child {
   margin-top: 0;
 }
 

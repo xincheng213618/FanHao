@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { workCodeKey } from "../../../../../lib/code-parser.js";
 import { isSubtitleFile } from "../../../../../lib/subtitles.js";
-import { intakeNameCode, intakeVideoPart } from "./intake-catalog.js";
+import { bareIntakeVideoPart, intakeNameCode, intakeVideoPart } from "./intake-catalog.js";
 import { PARTIAL, SUBTITLE, VIDEO, checkedPath, identity, intakeError, lstat, pathKey, regular, same, signature, subtitleFiles } from "./intake-files.js";
 
 function packageFingerprint({ folderId, entries }) {
@@ -65,16 +65,20 @@ export async function inspectIntakePackage(folder, roots, classifyAds, isActiveS
 }
 
 function loosePartName(name) {
+  if (!VIDEO.test(name)) return null;
   const { name: stem, ext } = path.parse(name);
   const match = /^(.+?)([. _-](?:part|disc|cd)[. _-]*)(\d{1,2})([. _-].*)?$/i.exec(stem);
-  if (!match || !VIDEO.test(name)) return null;
-  const [, base, marker, number, suffix = ""] = match;
-  return { base, key: `${base}${marker}#${suffix}${ext}`.toLowerCase(), part: Number(number) };
+  if (match) {
+    const [, base, marker, number, suffix = ""] = match;
+    return { code: intakeNameCode(base), key: `${base}${marker}#${suffix}${ext}`.toLowerCase(), part: Number(number) };
+  }
+  const bare = bareIntakeVideoPart(stem);
+  return bare && { ...bare, key: bare.key + ext.toLowerCase() };
 }
 
 export function inspectLooseIntakeParts(source, checkVideo) {
   const selected = loosePartName(path.basename(source));
-  const code = selected && intakeNameCode(selected.base);
+  const code = selected?.code;
   if (!code) return null;
   const folder = path.dirname(source);
   const parts = fs.readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {

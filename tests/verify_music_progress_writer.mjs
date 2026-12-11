@@ -115,6 +115,9 @@ for (const [name, createWriter] of platforms) {
   // The pinned pre-change negative control ends at actual unbounded concurrency
   // evidence, rather than failing subsequent tests on newly added methods.
   if (legacy) continue;
+  const accountScope = (owner, revision) => name === "Web"
+    ? { webAccountOwner: owner, webAccountRevision: revision }
+    : { accountOrigin: "http://fixture-a", accountOwner: owner, accountRevision: revision };
 
   test(name + ": 10,000 same-key captures keep one active and one latest cursor", async () => {
     const f = fixture(createWriter);
@@ -177,6 +180,52 @@ for (const [name, createWriter] of platforms) {
     assert.equal(f.successful.length, 4);
   });
 
+  test(name + ": the same track keeps pending progress separate across account revisions", async () => {
+    const f = fixture(createWriter);
+    const captures = [
+      record(1, accountScope("account:a", 7)),
+      record(2, accountScope("account:b", 7)),
+      record(3, accountScope("account:b", 8))
+    ];
+    for (const capture of captures) {
+      assert.equal(f.writer.save(capture, { immediate: true }), true);
+      await f.runTimers();
+    }
+    assert.deepEqual(f.normal.map(entry => entry.record), captures,
+      "an open write from another account or session must not hold or replace current progress");
+    for (const index of [1, 0, 2]) await acknowledge(f, index);
+    assert.equal(f.writer.diagnostics().pendingKeys, 0);
+  });
+
+  test(name + ": delayed played receipts only use progress from their own account", async () => {
+    const f = fixture(createWriter);
+    const nextAccount = accountScope("account:b", 8);
+    const priorPlay = played(1, accountScope("account:a", 7));
+    f.writer.reportPlayed(priorPlay);
+    const current = record(20, { ...nextAccount, progressSessionId: UUID(20) });
+    f.writer.save(current, { immediate: true });
+    assert.equal(f.writer.flushKeepalive(current), true);
+    const leaveReceipt = f.keepalive.find(entry => entry.played);
+    assert.equal(leaveReceipt.record.progressSessionId, priorPlay.progressSessionId);
+    assert.equal(leaveReceipt.record.positionMs, priorPlay.positionMs);
+    assert.deepEqual(f.keepalive[0].record, current);
+
+    f.writer.resume();
+    await f.runTimers();
+    const normalReceipt = f.normal.find(entry => entry.played);
+    assert.equal(normalReceipt.record.progressSessionId, priorPlay.progressSessionId);
+    assert.equal(normalReceipt.record.positionMs, priorPlay.positionMs);
+    assert.deepEqual(f.normal.find(entry => !entry.played).record, current);
+    for (let index = 0; index < f.keepalive.length; index += 1) await acceptLeave(f, index);
+    for (let index = 0; index < f.normal.length; index += 1) await acknowledge(f, index);
+
+    assert.equal(f.writer.reportPlayed({ ...priorPlay, ...nextAccount }), true,
+      "the same receipt identifier must deduplicate only within its captured scope");
+    assert.equal(f.writer.reportPlayed({ ...priorPlay, ...nextAccount }), false);
+    await f.runTimers();
+    await acknowledge(f, f.normal.length - 1);
+  });
+
   test(name + ": 128 played tokens include active; rejected tokens may be retried after capacity frees", async () => {
     const f = fixture(createWriter);
     assert.equal(f.writer.reportPlayed(played(1)), true); await f.runTimers();
@@ -203,11 +252,12 @@ for (const [name, createWriter] of platforms) {
 
   test(name + ": busy rollback retries fairly and merges only same-key latest cursor into stable played tokens", async () => {
     const f = fixture(createWriter, { maxConcurrent: 1 });
-    const first = played(1, { webAccountOwner: "old-owner", webAccountRevision: 1 });
+    const scope = { webAccountOwner: "account:current", webAccountRevision: 1 };
+    const first = played(1, scope);
     f.writer.reportPlayed(first); await f.runNext(0);
     f.normal[0].reject(busy()); await tick();
     assert.equal(f.timers.size, 1);
-    f.writer.save(record(30, { webAccountOwner: "new-owner", webAccountRevision: 2 }), { delayMs: 800 });
+    f.writer.save(record(30, scope), { delayMs: 800 });
     f.writer.save(record(90, { trackId: "other" }), { immediate: true });
     await f.runNext(0);
     assert.equal(f.normal[1].record.trackId, "other", "one busy key cannot block other keys");
@@ -220,7 +270,7 @@ for (const [name, createWriter] of platforms) {
     assert.equal(retry.reportKey, first.reportKey); assert.equal(retry.session, first.session);
     assert.equal(retry.playedReportId, first.playedReportId);
     assert.equal(retry.playedReportStartedAt, first.playedReportStartedAt);
-    assert.equal(retry.webAccountOwner, "old-owner"); assert.equal(retry.webAccountRevision, 1);
+    assert.equal(retry.webAccountOwner, scope.webAccountOwner); assert.equal(retry.webAccountRevision, scope.webAccountRevision);
     await acknowledge(f, 3);
     assert.equal(f.errors.length, 0); assert.equal(f.timers.size, 0);
   });
@@ -475,7 +525,7 @@ for (const [name, createWriter] of platforms) {
     const old = f.keepalive[0];
     f.writer.flushKeepalive(record(20, { trackId: "emergency-B" }));
     assert.equal(f.writer.diagnostics().emergencyPending, true);
-    assert.equal(f.writer.diagnostics().emergencyKey, JSON.stringify(["http://fixture-a", "emergency-B"]));
+    assert.deepEqual(JSON.parse(f.writer.diagnostics().emergencyKey).slice(0, 2), ["http://fixture-a", "emergency-B"]);
     f.writer.flushKeepalive(record(30, { trackId: "emergency-A" }));
     const current = f.keepalive.at(-1);
     assert.equal(current.record.trackId, "emergency-A");

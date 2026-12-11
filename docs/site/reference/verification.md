@@ -81,6 +81,8 @@ sources:
   - tests/verify_android_module_loading.mjs
   - tests/verify_fanhao_startup.mjs
   - tests/verify_fanhao_startup.ps1
+  - tests/verify_ltx_catalog_sync.mjs
+  - tests/verify_ltx_catalog_sync.ps1
   - tests/verify_browser_behavior.mjs
   - tests/verify_gallery_search_focus.mjs
   - tests/verify_gallery_search_input.mjs
@@ -383,13 +385,13 @@ npm run verify:changed -- --plan
 npm run verify:changed
 ```
 
-也可以传入明确路径，便于 CI 或复核某批文件；`--files` 后可跟多个路径：
+也可以通过 `--files` 指定文件范围。路径可以是相对仓库根目录的路径，也可以是仓库内的绝对路径。重复使用 `--files` 会合并并去重，仓库外的路径会报错。
 
 ```powershell
 npm run verify:changed -- --files src/modules/novels/server/store.js public/modules/novels/novel-page.js --plan
 ```
 
-计划会列出变更文件、模块入口和去重后的命令数量。选择规则按具体模块优先匹配，Android 小说、音乐、媒体、图片和短视频各自运行安全核心与相关行为。共享壳、桥接、Gradle 或发布工具变更运行完整 Android 检查。计划包含 Android Web 或客户端检查时，会标出执行前的 `sync:cache` 生成文件写入。无法归类的源码会提示原因，并运行完整门禁。
+计划会列出变更文件、模块入口和去重后的命令数量。选择规则按具体模块优先匹配，Android 小说、音乐、媒体、图片和短视频各自运行安全核心与相关行为。共享壳、桥接、Gradle 或发布工具变更运行完整 Android 检查。只有选中带同步前置步骤的检查时，计划才会标出 `sync:cache` 生成文件写入。无法归类的源码会提示原因，并运行完整门禁。
 
 独立下载管理器的源码与验证工具选择 `verify:douyin-manager` 和导入检查，不连带执行主服务短视频与 Android 门禁。共享媒体响应、文件服务和媒体 Worker 的改动会额外选择图库、视频播放、音乐和封面行为检查。
 
@@ -427,11 +429,13 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:browser-behavior` | 浏览器中的页面行为、导航与异步状态。 | 默认本机临时 HTTP fixture，并启动无头 Chrome/Edge。 |
 | `npm run verify:accounts`、`npm run verify:account-state-revision` | 账号权限、设备会话、邀请码、密码重置及跨账号资料隔离；个人状态专项核对完整旧状态/错误、跨连接版本变化、正文传输预算和旧宽读取负控；客户端另查登录、注册、改密时逐字段显示/隐藏密码，鼠标和键盘不误提交、校验与提交值保留、新表单默认隐藏，以及管理重置和窄屏布局。 | 临时账号服务、原生 SQLite、合成账号和私有 Chromium；Web 与 Android 共用的账号组件保持一致，含 320px 密码控件实际操作，不访问真实账号或证明 Android 真机交互。 |
 | `npm run verify:startup` | 启动器健康、超时、占用与失败边界。 | 临时启动器/假服务与动态端口，要求 PowerShell 运行时。 |
+| `npm run verify:ltx-catalog-sync` | LTX 命令行刷新拒绝不完整分页、重复番号和多行链接，核对并发替换、回执保留与损坏快照恢复。 | 使用模拟请求和临时 JSON。Windows 需 `powershell.exe` 和 `pwsh.exe`，其他平台需 `pwsh`。 |
+| `npm run verify:clm-catalog` | CLM 采集任务、目录历史与本地作品关联，以及 LTX/CLM 共享系列卡片。 | 使用临时 SQLite、模拟采集响应、随机环回端口和无头浏览器。 |
 | `npm run verify:fanhao-requests` | 人物与番号导航竞态、翻页取消、片商完整筛选、预取在途上限与释放；输入法合成期间暂停预取并保留候选确认/取消键。 | 调用当前请求模块及壳函数，HTTP/DOM 使用可控 doubles，含合成输入与计时器负控，不访问正式服务。 |
 | `npm run verify:work-sorting`、`npm run verify:works-performance` | 公共排序的缺失值、并列规则、输入不变性和延后标题比较；冷路径另核对人物详情分页的完整旧响应、分类/排序复用、来源/账号/配置失效、单项筛选容量与原引用预算，以及观看历史和 HTTP 行为。 | 合成内存数据、实际详情/查询/呈现服务、私有 SQLite 与动态 HTTP；旧人物来源负控应超过分类预算，计时不代表真实 API 延迟。 |
 | `npm run verify:work-facets` | 评分计数一致性、等价筛选复用、列表与搜索筛选/排序缓存容量。 | 合成内存数据，覆盖空值与数值零，以及多组筛选、排序后的淘汰和复用。 |
 | `npm run verify:work-cache-budget`、`npm run verify:collection-query-cache`、`npm run verify:collection-history-window`、`npm run verify:work-detail-facets`、`npm run verify:work-facet-tags` | 全局权重和条目淘汰、大页不缓存、普通分页复用、账号失效与弱引用释放；人物筛选及 GC；番号前缀记录、桶数与键长上限；收藏/历史整页引用预算及完整旧响应；历史过期边界、回拨和空来源；[作品详情标签](../architecture/list-queries.md#作品详情标签)另核对完整旧响应、目标行读取与故障隔离、旧结构回退、版本和容量释放及旧全库负控；标签专项保留原文本解析并跳过无用推断，核对完整旧行、特殊输入及巨大父字符串释放。 | 合成目录、当前查询与呈现工厂、原生临时 SQLite 和真实 GC；查询、时间窗口及详情专项纳入预算入口，逐页对照响应并计数访问；不访问实际资料库，超限结果完整返回，计时仅诊断。 |
-| `npm run verify:code-prefixes` | 前缀分页、状态失效和账号隔离；片商可见性与筛选在分页之前生效；前缀来源/结果共享预算、强引用、LRU、大结果回退和释放。 | 合成目录数据、真实 GC 与有效筛选组合，验证容量、淘汰、重建和跨页复用；堆内存和计时仅为诊断。 |
+| `npm run verify:code-prefixes` | 前缀分页、状态失效和账号隔离；片商可见性与筛选在分页之前生效；前缀来源/结果共享预算、强引用、LRU、大结果回退和释放；前缀刷新、封面与演员资料补全。 | 合成目录数据、真实 GC 与有效筛选组合，验证容量、淘汰、重建和跨页复用；用临时 SQLite 和模拟 JavDB 页面验证刷新。堆内存和计时仅为诊断。 |
 | `npm run verify:studio-cache` | 片商与前缀依赖表更新、同时间戳提交、旧表、显式失效和主线程/Worker 交接。 | 实际 API 路由、私有 SQLite 与持久 Worker；不访问正式资料库，外部提交由既有数据戳刷新发现。 |
 | `npm run verify:file-streams` | 异步打开及属性读取、同句柄和读取长度、完整传输等待、GET/HEAD、条件缓存与前置条件、范围和下载头、断连、短读、实际关闭及停机/重启。 | 临时合成文件、动态 loopback HTTP/Host、受控文件句柄和慢速读流；不读取真实媒体。 |
 | `npm run verify:static-files` | 静态资源同句柄、HEAD/空文件、错误/断连、压缩与缓存；打开/查询/传输取消、实际关闭、准入停止和重启，以及公共请求错误和账号上下文。 | 受控文件句柄与读流、实际 Node 文件句柄和动态 HTTP/Host；只读验证器自身，不操作真实媒体、数据或服务。 |
@@ -446,7 +450,7 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:video-probe-cache` | 视频来源更新、缓存容量、缓存锁回退、统一调度、前台优先、慢文件查询预算、实际进程关闭和停止/重启竞态。 | 合成来源、受控进程和私有 SQLite；响应和停机验证使用实际 Node 子进程与动态 HTTP，不运行 FFprobe 或读取真实媒体。 |
 | `npm run verify:media-images` | 共享图片 Worker 的任务/参数容量、串行派发、冷读取合并、逐请求头像撤销、实际退出及启停竞态；远程图片的流式大小限制、统一预热准入、完成缓存权重与条目上限、长 URL 边界。 | 受控 Worker/网络、私有 SQLite 与实际图片 Worker、动态 loopback 分块响应；不读取真实图片或连接外部图片源。 |
 | `npm run verify:media-streams` | 转码任务容量、首字节和排队超时、背压、输出后失败、断连、管道错误及实际进程关闭。 | 受控管道、私有 Node 子进程及动态 HTTP/Host 停机 fixture；不运行 FFmpeg 或读取真实视频。 |
-| `npm run verify:photo-reader-browser` | 相册/章节/媒体乱序、返回/取消、分页去重、DOM/observer保留、迟到全目录的阅读位置、深链接及模块切换；图片弹层焦点与关闭恢复。`verify:gallery-reader-progress` 另查实时几何二分定位、相等边界、图片高度/宽度变化及追加，进度不变省去重复写，外部重置和新工具栏仍同步。 | 真实入口与完整旧/当前阅读器、CSS、动态HTTP及私有Chrome/Edge，基础101场景与进度专项；合成SVG由实际队列加载/解码，核对几何读取和DOM变更预算，恢复线性扫描或重复写的负控应失败；不访问正式图库，受控帧耗时不代表真机。 |
+| `npm run verify:photo-reader-browser` | 相册、章节和媒体乱序，返回与取消，分页去重，DOM 和观察器保留，迟到全目录的阅读位置，深链接与模块切换，以及图片弹层焦点恢复。`verify:gallery-reader-progress` 对照实时图片边界，验证同页快速确认、跳页二分、相等边界、图片解码、调宽及追加。退出时取消待执行的进度帧，新建或重置的工具栏仍同步。 | 实际入口和旧版对照、完整 CSS、私有 Chromium 与合成图片。200、1,000 和 3,000 张图集对照同页每次更新最多两次图片边界读取，另查跳页读数上限、工具栏零重复写和真实滚轮存档。恢复线性扫描、取消页码提示或恢复重复写的负向对照应超过预算。 |
 | `npm run verify:gallery-rendering`、`npm run verify:android-channel-rendering`、`npm run verify:android-channel-paging-mount` | 两端普通卡片、Web 电视剧和西方人物书架追加、原始 offset、版本补齐、封面缓存无关写入、限量分段、重复尾页、账号聚合冷启动缓存/失败/取消、搜索焦点与封面保留；Web 延后布局、Android 瀑布流和分组/变宽回退。实际 Android 宿主另验同归属续页保留、旧控件退休及原请求序列。详见[图库列表](../architecture/gallery-lists.md)。 | 当前客户端与完整 CSS、私有 Chromium、实际查询服务及私有 SQLite、合成 API/图片；含关闭复用的行为负例。Android 同步生成缓存引用；不证明真实资料库或真机性能。 |
 | `npm run verify:android-cache` | 服务统计与旧完整结果对照、索引巡检/历史回退、预算及淘汰集合、升级与事务回滚、跨页面并发；图片清空后的迟到写入、跨服务与账号、访问更新、取消。 | 当前缓存与图片模块、合成 IndexedDB 及私有 Chromium 的实际 IndexedDB/DOM；动态 loopback 与合成图片，不读取真实缓存。同步生成缓存引用，已纳入全 Android 门禁。 |
 | `npm run verify:manga-reader-browser`、`npm run verify:manga-cold-entry` | 独立漫画馆的深链接、无旧界面时省去临时目录及当前失败恢复、历史导航、作品/章节乱序、进度归属、后台目录/作业刷新，以及删除结果与新导航交错。 | 独立宿主与漫画阅读页、私有 Chromium、合成 API 和图片；冷入口另对照完整旧模块、创建预算及旧渲染负控，计时仅诊断；更新与删除仅由 fixture 模拟，不操作正式资料。 |

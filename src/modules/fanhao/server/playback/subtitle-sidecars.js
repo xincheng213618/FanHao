@@ -192,7 +192,9 @@ async function sameContent(filePath, bytes, ctx, signal) {
   } finally { await handle.close(); }
 }
 
-export async function writeSubtitleBesideVideo(video, input, { language = "zh-CN", name = "", roots, signal, onTemporaryFile } = {}) {
+export async function writeSubtitleBesideVideo(video, input, {
+  language = "zh-CN", name = "", roots, signal, onTemporaryFile, expectedVideoStat, beforePublish
+} = {}) {
   abort(signal);
   if (!(input instanceof Uint8Array)) throw failure("字幕内容必须是字节数据", 400, "SUBTITLE_INVALID");
   if (input.byteLength > MAX_BYTES) throw failure("字幕文件超过 2 MiB", 413, "SUBTITLE_TOO_LARGE");
@@ -201,6 +203,7 @@ export async function writeSubtitleBesideVideo(video, input, { language = "zh-CN
   const extension = name ? path.extname(String(name)).toLowerCase() : ".srt";
   if (!EXTENSIONS.has(extension)) throw failure("字幕格式不受支持", 415, "SUBTITLE_FORMAT");
   const ctx = await authority(video, roots, signal);
+  if (expectedVideoStat && !sameVideo(expectedVideoStat, ctx.stat)) throw videoChanged();
   const targetName = sidecarName(ctx.videoPath, canonicalLanguage(language), extension);
   const target = path.join(ctx.directory, targetName);
   const result = created => ({ path: target, name: targetName, created });
@@ -228,6 +231,7 @@ export async function writeSubtitleBesideVideo(video, input, { language = "zh-CN
     recheck(ctx);
     const currentTemp = fs.lstatSync(temporary, { bigint: true });
     if (!currentTemp.isFile() || currentTemp.isSymbolicLink() || !sameVideo(completed, currentTemp)) throw failure("字幕临时文件已发生变化", 409);
+    beforePublish?.(target);
     // link is an atomic exclusive publication: EEXIST can never replace a file.
     try { fs.linkSync(temporary, target); }
     catch (error) {

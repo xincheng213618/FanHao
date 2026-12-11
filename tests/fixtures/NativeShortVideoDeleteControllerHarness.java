@@ -25,6 +25,7 @@ public final class NativeShortVideoDeleteControllerHarness {
     verifyExactCodeOn500KeepsRetrying();
     verifyInvalidRestoreDoesNotRequest();
     verifyManualInterventionStopsPolling();
+    verifyOwnerFenceKeepsPolling();
     verifyInitialManualRollbackPersistsWithoutPolling();
     verifyPollingCancellation();
     verifyDestroyedCallbackCannotReachHostUi();
@@ -45,6 +46,20 @@ public final class NativeShortVideoDeleteControllerHarness {
     cleanup.runner.runNextSchedule();
     contains(cleanup.host.persistentMessage, "已安全清理完成", "completed cleanup must become understandable terminal state");
     equal(cleanup.host.actionLabel, "知道了", "terminal cleanup must be dismissible");
+  }
+
+  private static void verifyOwnerFenceKeepsPolling() {
+    Fixture fixture = new Fixture(DeleteResult.fromHttp(500, rollbackPending(), "video-1"));
+    fixture.transport.statuses.add(jobWithFlags("job-rollback", true, false, false, false));
+    fixture.transport.statuses.add(job("job-rollback", "rolled_back", "rollback", false, false));
+    fixture.confirm();
+    fixture.runner.runNextSchedule();
+    contains(fixture.host.persistentMessage, "正在等待状态更新", "the native banner must wait for the owner");
+    equal(fixture.host.actionLabel, "", "an owner fence must not offer recovery");
+    equal(fixture.runner.pendingSchedules(), 1, "an owner fence must allow later status reads");
+    fixture.runner.runNextSchedule();
+    contains(fixture.host.persistentMessage, "文件已安全恢复", "the native banner must receive the terminal receipt");
+    equal(fixture.runner.pendingSchedules(), 0, "a terminal receipt ends polling");
   }
 
   private static void verifyRollbackRecoveryFailureAndSuccess() {
@@ -230,7 +245,7 @@ public final class NativeShortVideoDeleteControllerHarness {
 
   private static void verifyManualInterventionStopsPolling() {
     Fixture fixture = new Fixture(DeleteResult.fromHttp(500, rollbackPending(), "video-1"));
-    fixture.transport.statuses.add(jobWithFlags("job-rollback", true, false, false, false));
+    fixture.transport.statuses.add(jobWithFlags("job-rollback", true, false, true, false));
     fixture.confirm();
     fixture.runner.runNextSchedule();
     contains(fixture.host.persistentMessage, "需要人工处理", "manual intervention must remain understandable");

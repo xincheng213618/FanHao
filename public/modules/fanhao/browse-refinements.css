@@ -49,10 +49,12 @@
 body.people-index-view .toolbar { padding: 20px 0 18px; }
 .person-detail-view .toolbar-title { display: block; }
 .person-detail-view .toolbar-title .eyebrow,
-.person-detail-view .toolbar-title h2 { display: none; }
-.person-detail-view .toolbar { align-items: center; flex-wrap: wrap; }
-.person-detail-view .toolbar-back { margin: 0; min-height: 38px; }
-.person-detail-view .work-search { flex-basis: 280px; max-width: 420px; }
+.person-detail-view .toolbar-title h2,
+.code-prefix-detail-view .main:has(> #personProfile:not([hidden])) .toolbar-title :is(.eyebrow, h2) { display: none; }
+:is(.person-detail-view, .code-prefix-detail-view) .toolbar { align-items: center; flex-wrap: wrap; }
+:is(.person-detail-view, .code-prefix-detail-view) .toolbar-back { margin: 0; min-height: 38px; }
+:is(.person-detail-view, .code-prefix-detail-view) .work-search { flex-basis: 280px; max-width: 420px; }
+.code-prefix-detail-view .work-search { margin-inline: auto; }
 .person-detail-view .toolbar-controls { flex-wrap: wrap; }
 .person-profile { grid-template-columns: 160px minmax(0, 1fr); gap: 22px; align-items: stretch; padding-block: 22px; }
 .person-profile .person-avatar { position: relative; width: 100%; height: auto; min-height: 160px; }
@@ -101,15 +103,54 @@ body.people-index-view .toolbar { padding: 20px 0 18px; }
   text-align: end;
 }
 .person-work-search-status:empty { margin-top: 0; }
-.person-detail-view .stats-row { gap: 10px; padding-block: 8px 18px; }
+:is(.person-detail-view, .code-prefix-detail-view) .stats-row { gap: 10px; padding-block: 8px 18px; }
 .browse-result-summary { width: 100%; color: var(--muted); font-size: 13px; }
 .stat-quick-filters { gap: 12px 18px; align-items: start; padding: 14px; }
-.browse-filter-controls.stat-filter-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1 1 540px; min-width: 0; }
-.browse-filter-scopes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.browse-filter-controls .stat-filter-chip { min-height: 34px; padding: 6px 11px; font-weight: 500; background: var(--panel); border-color: var(--line); color: var(--muted); }
-.browse-filter-controls .stat-filter-chip.active { background: var(--panel-soft); color: var(--accent-strong); border-color: var(--accent); }
+.browse-filter-controls.stat-filter-list { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 540px; min-width: 0; }
+.browse-filter-scopes, .browse-filter-extras {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px; max-width: 100%;
+  border-radius: 18px; padding-inline: 3px;
+}
+.browse-filter-scopes { background: var(--panel-soft); }
+.browse-filter-extras { box-shadow: inset 0 0 0 1px var(--line); }
+.browse-filter-controls .stat-filter-chip {
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
+  min-height: 34px; padding: 5px 8px; overflow: visible; border: 0; border-radius: 999px;
+  background: transparent; color: var(--muted); font-weight: 600;
+}
+.browse-filter-controls .stat-filter-chip:hover { background: var(--panel-soft); color: var(--accent-strong); }
+.browse-filter-scopes .stat-filter-chip:hover { background: var(--panel); }
+.browse-filter-controls .stat-filter-chip.active { background: var(--panel-soft); color: var(--accent-strong); }
 .browse-filter-scopes .stat-filter-chip.active { background: var(--accent); color: white; }
-.browse-filter-reset { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; padding: 8px; cursor: pointer; }
+.browse-filter-extras .stat-filter-chip[data-tip] { min-width: 31px; padding-inline: 5px; }
+.browse-filter-icon {
+  position: relative; display: inline-grid; place-items: center;
+  min-width: 17px; min-height: 17px;
+}
+.browse-filter-icon svg {
+  width: 17px; height: 17px; fill: none; stroke: currentColor;
+  stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
+}
+.browse-filter-icon[data-glyph]::before { content: attr(data-glyph) / ""; font-size: 11px; font-weight: 750; }
+.browse-filter-caption {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.browse-filter-extras .stat-filter-chip.excluded .browse-filter-icon::after {
+  content: ""; position: absolute; width: 23px; height: 1.5px; background: currentColor;
+  box-shadow: 0 1px #fff0ed; transform: rotate(-45deg);
+}
+.browse-filter-extras .stat-filter-chip[data-tip]::after {
+  content: attr(data-tip) / ""; position: absolute; z-index: 3; top: calc(100% + 6px); left: 50%;
+  visibility: hidden; transform: translateX(-50%); pointer-events: none;
+  padding: 4px 8px; border: 1px solid var(--line); border-radius: 7px;
+  color: var(--ink); background: var(--panel); font-size: 12px; font-weight: 500; box-shadow: var(--shadow);
+}
+.browse-filter-extras .stat-filter-chip[data-tip]:is(:hover, :focus-visible)::after { visibility: visible; }
+.browse-filter-reset {
+  flex: none; min-height: 34px; border: 0; border-radius: 999px; padding: 5px 9px;
+  background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer;
+}
+.browse-filter-reset:hover { background: var(--panel-soft); color: var(--accent-strong); }
 .stat-quick-filters .stat-sort-group { padding-top: 1px; margin-left: auto; }
 .classification-browse-controls { align-items: center; }
 .classification-browse-controls > .stat-sort-group { padding-top: 0; }
@@ -147,6 +188,7 @@ body.people-index-view .toolbar { padding: 20px 0 18px; }
 }
 .browse-advanced-filters[hidden] { display: none; }
 .browse-advanced-filters > .browse-traits { border: 0; padding: 0; }
+.browse-advanced-filters > .toolbar-controls { justify-content: flex-start; }
 .person-work-sort {
   display: inline-flex;
   align-items: center;
@@ -193,9 +235,9 @@ body.people-index-view .toolbar { padding: 20px 0 18px; }
   padding: 0;
   cursor: pointer;
 }
-.person-detail-view .work-browse-controls > .stat-sort-group { padding-top: 0; }
-.person-detail-view .person-work-sort { padding-block: 2px; }
-.person-detail-view .person-work-sort > :is(.person-sort-option, .person-sort-more) { min-height: 28px; }
+:is(.person-detail-view, .code-prefix-detail-view) .work-browse-controls > .stat-sort-group { padding-top: 0; }
+:is(.person-detail-view, .code-prefix-detail-view) .person-work-sort { padding-block: 2px; }
+:is(.person-detail-view, .code-prefix-detail-view) .person-work-sort > :is(.person-sort-option, .person-sort-more) { min-height: 28px; }
 .stat-quick-filters .bulk-delete-controls { flex-basis: 100%; }
 .browse-traits { flex: 1 0 100%; min-width: 0; display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
 .browse-traits-note { color: var(--muted); font-size: 11px; line-height: 1.5; }
@@ -234,17 +276,17 @@ body.studio-index-view .work-grid { grid-template-columns: repeat(auto-fill, min
 .fanhao-navigation-button:focus-visible,
 .fanhao-navigation-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 1250px) {
-  .person-detail-view .work-browse-controls > .browse-filter-controls { flex-basis: 100%; }
-  .person-detail-view .work-browse-controls > .browse-advanced-toggle { margin-inline-start: auto; }
-  .person-detail-view .work-browse-controls > .browse-advanced-toggle + .stat-sort-group { margin-inline-start: 0; }
+  :is(.person-detail-view, .code-prefix-detail-view) .work-browse-controls > .browse-filter-controls { flex-basis: 100%; }
+  :is(.person-detail-view, .code-prefix-detail-view) .work-browse-controls > .browse-advanced-toggle { margin-inline-start: auto; }
+  :is(.person-detail-view, .code-prefix-detail-view) .work-browse-controls > .browse-advanced-toggle + .stat-sort-group { margin-inline-start: 0; }
 }
 @media (max-width: 900px) {
   .fanhao-sidebar { padding: 8px 14px; overflow: visible; }
   .fanhao-navigation-button { display: inline-flex; align-items: center; align-self: start; }
   .fanhao-sidebar > .fanhao-subnav { display: none; }
-  .person-detail-view .toolbar { grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  .person-detail-view .work-search { max-width: none; }
-  .person-detail-view .toolbar-back { min-height: 32px; }
+  :is(.person-detail-view, .code-prefix-detail-view) .toolbar { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  :is(.person-detail-view, .code-prefix-detail-view) .work-search { max-width: none; }
+  :is(.person-detail-view, .code-prefix-detail-view) .toolbar-back { min-height: 32px; }
   .person-detail-view .toolbar-controls .toggle-control { flex: 1 1 auto; font-size: 12px; }
   .person-detail-view .toolbar-controls .filter-rule-button { flex: 0 1 auto; }
   .person-profile { grid-template-columns: 96px minmax(0, 1fr); gap: 14px; padding-block: 16px; }
@@ -259,10 +301,11 @@ body.studio-index-view .work-grid { grid-template-columns: repeat(auto-fill, min
   .stat-quick-filters .stat-sort-group { margin-left: 0; }
   .browse-filter-controls.stat-filter-list { flex-basis: 100%; }
   .browse-filter-controls .stat-filter-chip { min-height: 40px; }
-  .person-detail-view .work-browse-controls > .browse-advanced-toggle { margin-inline-start: 0; }
-  .person-detail-view .work-browse-controls > :is(.browse-advanced-toggle, .browse-select-works) { min-height: 40px; }
-  .person-detail-view .person-work-sort { padding-block: 3px; }
-  .person-detail-view .person-work-sort > :is(.person-sort-option, .person-sort-more) { min-height: 32px; }
+  .browse-filter-extras .stat-filter-chip[data-tip] { min-width: 38px; }
+  :is(.person-detail-view, .code-prefix-detail-view) .work-browse-controls > .browse-advanced-toggle { margin-inline-start: 0; }
+  :is(.person-detail-view, .code-prefix-detail-view) .work-browse-controls > :is(.browse-advanced-toggle, .browse-select-works) { min-height: 40px; }
+  :is(.person-detail-view, .code-prefix-detail-view) .person-work-sort { padding-block: 3px; }
+  :is(.person-detail-view, .code-prefix-detail-view) .person-work-sort > :is(.person-sort-option, .person-sort-more) { min-height: 32px; }
   .browse-trait-row { grid-template-columns: 65px minmax(0, 1fr); gap: 6px; }
   .browse-trait-heading { padding-top: 16px; font-size: 11px; }
   .browse-trait-chip { min-height: 40px; }

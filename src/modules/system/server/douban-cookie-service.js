@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -59,7 +60,23 @@ export function createDoubanCookieService({
       throw error;
     }
     fs.mkdirSync(path.dirname(cookiePath), { recursive: true });
-    fs.writeFileSync(cookiePath, cookie, "utf8");
+    const stagedPath = `${cookiePath}.${randomUUID()}.tmp`;
+    const fd = fs.openSync(stagedPath, "wx", 0o600);
+    try {
+      try {
+        fs.writeFileSync(fd, cookie, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(stagedPath, cookiePath);
+    } catch (error) {
+      try { fs.unlinkSync(stagedPath); }
+      catch (cleanupError) {
+        if (cleanupError.code !== "ENOENT") console.warn("[douban-cookie] 无法清理保存临时文件", cleanupError.code);
+      }
+      throw error;
+    }
     return status({ saved: true });
   }
 

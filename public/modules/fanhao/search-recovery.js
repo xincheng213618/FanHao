@@ -22,6 +22,7 @@ export function createReadRecoveryPanel({ message, isCurrent, retry, clear, getF
   const button = document.createElement("button");
   button.type = "button";
   button.className = `folder-button ${retryClass}`;
+  button.setAttribute("data-read-recovery-retry", "");
   button.textContent = retryLabel;
   let busy = false;
   button.addEventListener("click", async () => {

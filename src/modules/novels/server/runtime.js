@@ -5,8 +5,7 @@ import { createNovelCollectionWorkerClient } from "./collection-worker-client.js
 import { createNovelCredentialService } from "./credential-service.js";
 import { createNovelReimportService } from "./reimport-service.js";
 import { createNovelSettingsProvider } from "./settings.js";
-import { createNovelStore } from "./store.js";
-import { NOVEL_WRITE_METHODS } from "./store.js";
+import { collectedBookWriteArgs, createNovelStore, NOVEL_WRITE_METHODS } from "./store.js";
 import { createNovelWriteWorkerClient } from "./write-worker-client.js";
 import { createNovelTextSearch } from "./text-search-service.js";
 import { routeNovelApi } from "./routes.js";
@@ -34,11 +33,14 @@ export function createNovelsRuntime({
     credentialRoot: path.join(path.dirname(dbPath), "novel-credentials"),
     pythonPath
   });
-  const importCollectedBook = (book, options) => writeService.write("importCollectedBook", [book], options);
+  const importCollectedBook = (book, { expectedBook, ...options } = {}) => writeService.write(
+    "importCollectedBook", collectedBookWriteArgs(book, expectedBook), options
+  );
   const collectionService = collectionServiceFactory({
     ...collectionServiceOptions,
     credentialService,
     dbPath: path.join(path.dirname(dbPath), "novel-collection.sqlite"),
+    novelDbPath: dbPath,
     credentialRoot: path.join(path.dirname(dbPath), "novel-credentials"),
     importCollectedBook,
     novelStore: { ...store, importCollectedBook },

@@ -1,5 +1,12 @@
 import path from "node:path";
 
+// Some legacy metadata rows stored a web URL in local_path, with either slash style.
+const normalizedLocalWorkPathSql = "lower(replace(ltrim(coalesce(lw.local_path, '')), char(92), '/'))";
+export const LOCAL_WORK_PATH_IS_NOT_WEB_URL = `
+  ${normalizedLocalWorkPathSql} NOT LIKE 'http:/%'
+  AND ${normalizedLocalWorkPathSql} NOT LIKE 'https:/%'
+`;
+
 export function createLibraryPathServices({ libraryRoots, extraOpenRoots = [], getAvailableRoots = () => [] }) {
   let previousRoots = [];
   let orderedRoots = [];

@@ -4,6 +4,7 @@ import { createIntake } from "./intake.js";
 const api = createApiClient();
 const endpoint = "/api/photo-catalog";
 const filters = document.querySelector("#catalog-filter");
+const search = filters.elements.q;
 const results = document.querySelector("#catalog-results");
 const more = document.querySelector("#catalog-more");
 const status = document.querySelector("#catalog-status");
@@ -21,6 +22,8 @@ let filterKey;
 let nextOffset = null;
 let visibleLocal = 0;
 let visibleSource = 0;
+let composing = false;
+let candidateSubmit = false;
 
 function filterParams(values) {
   const params = new URLSearchParams();
@@ -319,12 +322,20 @@ function sourceUrl(value) {
   return null;
 }
 
+search.addEventListener("compositionstart", () => { composing = true; });
+search.addEventListener("compositionend", () => { composing = false; });
+search.addEventListener("keydown", (event) => {
+  // Some engines report the IME's trailing Enter after compositionend.
+  candidateSubmit = event.keyCode === 229 || (event.key === "Enter" && (composing || event.isComposing));
+});
+search.addEventListener("keyup", () => { candidateSubmit = false; });
+search.addEventListener("blur", () => { candidateSubmit = false; });
 filters.addEventListener("submit", (event) => {
   event.preventDefault();
-  useFilters();
+  if (!composing && !candidateSubmit) useFilters();
 });
 filters.addEventListener("change", (event) => {
-  if (event.target.tagName === "SELECT" || (event.target.name === "q" && !event.target.value)) useFilters();
+  if (event.target.tagName === "SELECT" || (event.target === search && !search.value && !composing && !candidateSubmit)) useFilters();
 });
 more.addEventListener("click", () => {
   if (nextOffset !== null) void loadDirectory(nextOffset);

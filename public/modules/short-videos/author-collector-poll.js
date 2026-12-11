@@ -47,12 +47,17 @@ export function createAuthorCollectorPoll(options = {}) {
         if (!isActive(poll)) return null;
         const job = data?.job;
         if (job) {
-          if (["complete", "failed", "stopped"].includes(job.status)) return data;
-          onProgress?.({
-            processed: Math.max(0, Number(job.processed || 0)),
-            total: Math.max(0, Number(job.total || 0)),
-            status: job.status
-          });
+          if (["complete", "failed", "stopped"].includes(job.status)) {
+            if (job.status !== "complete" || job.failed > 0) return data;
+            if (data.sync?.requiresJournalUpgrade) throw new Error(data.sync.message || "同步前请升级并重启下载管理器");
+            if (!data.syncPending) return data;
+          } else {
+            onProgress?.({
+              processed: Math.max(0, Number(job.processed || 0)),
+              total: Math.max(0, Number(job.total || 0)),
+              status: job.status
+            });
+          }
         }
         if (!await abortableDelay(poll.controller.signal)) return null;
       }

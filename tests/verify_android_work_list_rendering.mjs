@@ -20,7 +20,7 @@ const owners = {
   "/modules/fanhao/android-module.js": "818ad6278af708a04de8e655896c2db6b760298913b6c9071c053529812c0c79",
   "/js/auto-load.js": "06cc19e44fdb59d9fdd559ff9690f7969a07ae0898a61f6cb9ea309a4375c6f4"
 };
-assert.ok(process.argv.slice(2).every(value => ["--legacy-dom-reuse", "--work-title-sort-only"].includes(value)));
+assert.ok(process.argv.slice(2).every(value => ["--legacy-dom-reuse", "--work-title-sort-only", "--work-list-recovery-only"].includes(value)));
 const negative = process.argv.includes("--legacy-dom-reuse");
 const titleSortOnly = process.argv.includes("--work-title-sort-only");
 const frozen = {}, candidate = {};
@@ -326,6 +326,92 @@ async function verifyRetries(surface) {
     assert.deepEqual(f.requests.filter(record => record.path === "/api/works").map(record => record.query.limit), ["48", "96", "96"], "retry sends the failed target limit rather than skipping a prefix");
   } finally { for (const item of f.holds) item.release(); await f.context.close(); }
 }
+
+async function verifyListReadRecovery(surface) {
+  const first = await surface.open(144);
+  try {
+    const query = url => url.pathname === "/api/works" && url.searchParams.get("filter") === "playable";
+    const failed = hold(first, query, "Synthetic first-page failure");
+    await first.page.getByRole("button", { name: /^可播，/ }).click();
+    await failed.request;
+    failed.release();
+    await first.page.getByText("Synthetic first-page failure", { exact: true }).waitFor();
+    const retry = first.page.getByRole("button", { name: "重试读取作品", exact: true });
+    assert.equal(await retry.count(), 1, "a failed filter read must expose a visible retry in the current route");
+    const recovered = hold(first, query);
+    await retry.click();
+    await recovered.request;
+    recovered.release();
+    await ready(first.page, 48);
+    assert.equal(await retry.count(), 0, "a successful retry clears the prior error");
+    const requests = first.requests.filter(record => record.path === "/api/works" && record.query.filter === "playable");
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1].query, requests[0].query, "retry preserves the failed filter and range");
+    assert.equal((await snapshot(first.page)).cards.every(card => card.work.playableCount > 0), true);
+
+    const failedSort = hold(first, url => query(url) && url.searchParams.get("sort") === "title", "Synthetic sorted read failure");
+    await first.page.evaluate(() => __worksAudit.api.setSortMode("works", "title"));
+    await failedSort.request;
+    failedSort.release();
+    await retry.waitFor();
+    await retry.evaluate(button => { __worksAudit.retiredRetry = button; });
+    await navigate(first, "history");
+    const requestsBefore = first.requests.filter(record => record.path === "/api/works").length;
+    await first.page.evaluate(() => {
+      const button = __worksAudit.retiredRetry;
+      button.hidden = true;
+      document.querySelector("#viewContent").append(button);
+      button.click();
+      button.remove();
+    });
+    await first.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(first.requests.filter(record => record.path === "/api/works").length, requestsBefore, "a connected retry from a retired filter mount cannot issue a GET");
+  } finally { for (const item of first.holds) item.release(); await first.context.close(); }
+
+  const cachedEof = await surface.open(144);
+  try {
+    const query = url => url.pathname === "/api/works" && url.searchParams.get("limit") === "96";
+    const cached = structuredClone(cachedEof.requests.find(record => record.path === "/api/works").payload);
+    cached.works = structuredClone(cachedEof.works.slice(0, 96));
+    cached.count = cached.limit = cached.total = 96;
+    cached.hasMore = false;
+    await cachedEof.page.evaluate(async data => {
+      const { writeCachedJson } = await import("/js/cache.js");
+      await writeCachedJson(location.origin, "/api/works?limit=96&offset=0&sort=updated&filter=all", data);
+    }, cached);
+    const failed = hold(cachedEof, query, "Synthetic cached range refresh failure");
+    await cachedEof.page.locator("#viewContent .load-more button").click();
+    await failed.request;
+    await ready(cachedEof.page, 96);
+    assert.equal(await cachedEof.page.locator("#viewContent .load-more button").count(), 0, "cached EOF has already retired its More control");
+    await cachedEof.page.evaluate(() => { __worksAudit.cachedFirst = document.querySelector("#viewContent .work-card"); });
+    failed.release();
+    await cachedEof.page.getByText("电脑端暂时连不上，当前显示的是本地缓存作品。", { exact: true }).waitFor();
+    const retry = cachedEof.page.getByRole("button", { name: "重试读取作品", exact: true });
+    assert.equal(await retry.count(), 1, "cached EOF must retain a way to retry its failed network read");
+    const failedAgain = hold(cachedEof, query, "Synthetic repeated refresh failure");
+    await retry.focus();
+    await retry.press("Enter");
+    await failedAgain.request;
+    await cachedEof.page.evaluate(() => document.activeElement.click());
+    assert.equal(cachedEof.requests.filter(record => record.path === "/api/works" && record.query.limit === "96").length, 2, "the pending retry does not start a duplicate GET");
+    failedAgain.release();
+    await retry.waitFor();
+    assert.equal(await cachedEof.page.getByText("电脑端暂时连不上，当前显示的是本地缓存作品。", { exact: true }).count(), 1);
+    assert.equal(await cachedEof.page.evaluate(() => __worksAudit.cachedFirst.isConnected), true);
+    const recovered = hold(cachedEof, query);
+    await retry.press("Enter");
+    await recovered.request;
+    recovered.release();
+    await cachedEof.page.locator("#viewContent .load-more button").waitFor();
+    await ready(cachedEof.page, 96);
+    assert.equal(await retry.count(), 0, "fresh data clears the recovery control and restores pagination");
+    assert.equal(await cachedEof.page.evaluate(() => document.activeElement === document.querySelector("#viewContent .load-more button")), true, "keyboard retry transfers focus to the restored More control");
+    assert.deepEqual(cachedEof.requests.filter(record => record.path === "/api/works").map(record => record.query.limit), ["48", "96", "96", "96"]);
+    await more(cachedEof, 144);
+  } finally { for (const item of cachedEof.holds) item.release(); await cachedEof.context.close(); }
+  console.log("PASS work-list read recovery: failed filtered first page and cached EOF retry the same range");
+}
 async function verifyCachedFresh(surface) {
   const f = await surface.open(144);
   try {
@@ -358,7 +444,7 @@ async function verifyCoverDetails(surface) {
       coverId: "",
       localMarkers: ["A"],
       ranking: { rankNo: 1 },
-      traits: { flags: { quality4k: true, ltx: true, ltxLocal: true, embeddedChinese: true, uncensored: true, hasSidecar: true, hasChineseSidecar: true } },
+      traits: { flags: { quality4k: true, ltx: true, ltxLocal: true, embeddedChinese: true, uncensored: true, localUncensoredMarker: true, hasSidecar: true, hasChineseSidecar: true } },
       progress: { percent: 25 }
     });
     local.infoSummary.imageUrl = "/media/image/from-metadata";
@@ -368,6 +454,7 @@ async function verifyCoverDetails(surface) {
       availability: { hasMagnet: true, hasSubtitles: true },
       traits: { flags: { quality4k: true, uncensored: true } }
     });
+    unrated.traits = { flags: { uncensored: true, uncensoredAi: true, localUncensoredMarker: false } };
     Object.assign(unrated.infoSummary, { rating: 0, ratingCount: 0 });
     Object.assign(ratedZero.infoSummary, { rating: 0, ratingCount: 2 });
   });
@@ -386,6 +473,7 @@ async function verifyCoverDetails(surface) {
     assert.equal(await missing.locator(".work-cover-top").count(), 0, "missing local works do not claim a local video trait");
     const unrated = f.page.locator('[data-work-detail-id="work-00002"]');
     assert.equal(await unrated.locator(".work-cover-indicator.rating").count(), 0);
+    assert.equal(await unrated.locator(".work-cover-indicator.marker").filter({ hasText: /^U$/ }).count(), 0);
     assert.match(await unrated.locator(".work-card-grid-meta").textContent(), /120分/);
     assert.equal(await f.page.locator('[data-work-detail-id="work-00003"] .work-cover-indicator.rating').getAttribute("aria-label"), "0.0分，2人评价");
 
@@ -816,6 +904,7 @@ async function verifyWorkLists() {
     await commonFallbacks(before, current);
     await commonFilters(before, current);
     await verifyRetries(current);
+    await verifyListReadRecovery(current);
     await verifyCachedFresh(current);
     await verifyRetirement(current);
     await verifyCachedEof(current);
@@ -840,6 +929,7 @@ async function verifyWorkLists() {
 try {
   browser = await chromium.launch({ executablePath, headless: true });
   if (titleSortOnly) await verifyWorkTitleSort(await surface(candidate));
+  else if (process.argv.includes("--work-list-recovery-only")) await verifyListReadRecovery(await surface(candidate));
   else await verifyWorkLists();
 } finally {
   await browser?.close();

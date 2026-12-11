@@ -550,10 +550,21 @@ export function createWorkMoveJobService({
     return response;
   }
 
-  function retry(jobId) {
+  function retryConflict(job) {
+    return Object.assign(new Error("迁移任务状态已变化，请刷新后重试"), {
+      statusCode: 409, code: "WORK_MOVE_RETRY_CONFLICT", job: publicJob(job)
+    });
+  }
+
+  function retry(jobId, { expectedAttempts } = {}) {
+    const expected = Number(expectedAttempts);
+    if (expectedAttempts !== undefined && (!/^\d+$/.test(String(expectedAttempts)) || !Number.isSafeInteger(expected))) {
+      throw Object.assign(new Error("迁移任务尝试次数无效"), { statusCode: 400, code: "WORK_MOVE_ATTEMPTS_INVALID" });
+    }
     try {
       const job = row(jobId);
       if (!job) return get(jobId);
+      if (expectedAttempts !== undefined && Number(job.attempts) !== expected) throw retryConflict(job);
       if (job.status === "blocked") {
         const error = new Error(job.error || "迁移任务需要人工处理，不能自动重试");
         error.statusCode = 409;
@@ -573,15 +584,11 @@ export function createWorkMoveJobService({
             phase = CASE WHEN status = 'cleanup_pending' THEN phase WHEN phase IN ('cleanup', 'rollback') THEN phase ELSE 'queued' END,
             error = '', error_code = '', finished_at = '', attempts = attempts + 1,
             updated_at = ?, version = version + 1
-        WHERE id = ? AND status = ? AND version = ?
+        WHERE id = ? AND status = ? AND version = ? AND attempts = ?
           AND (status <> 'cleanup_pending' OR error_code <> '')
-      `).run(now(), job.id, job.status, Number(job.version || 0));
+      `).run(now(), job.id, job.status, Number(job.version || 0), job.attempts);
       if (Number(result.changes || 0) !== 1) {
-        const error = new Error("迁移任务状态已变化，请刷新后重试");
-        error.statusCode = 409;
-        error.code = "WORK_MOVE_RETRY_CONFLICT";
-        error.job = publicJob(row(job.id));
-        throw error;
+        throw retryConflict(row(job.id));
       }
       const queued = row(job.id);
       emitLifecycle("retry_queued", queued);

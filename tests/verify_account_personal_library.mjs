@@ -352,11 +352,13 @@ async function verifyGuestInterruptedWrite(folderId) {
   const committedText = fs.readFileSync(statePath, "utf8");
   const committed = JSON.parse(committedText);
   const revision = fixture.legacy.revision();
+  const checkpoint = { workId: "102", position: 33, duration: 120 };
   const reload = () => createUserStateService({ statePath, ensureDataDir() {} }).load();
   const writeFile = fs.writeFileSync;
   let failures = 0;
+  let failWrites = true;
   fs.writeFileSync = function (file, data, ...args) {
-    if (file === statePath || typeof file === "string" && file.startsWith(`${statePath}.`) && file.endsWith(".tmp")) {
+    if (failWrites && (file === statePath || typeof file === "string" && file.startsWith(`${statePath}.`) && file.endsWith(".tmp"))) {
       failures += 1;
       writeFile.call(this, file, String(data).slice(0, 25), ...args);
       throw Object.assign(new Error("fixture storage filled during state write"), { code: "ENOSPC" });
@@ -364,9 +366,11 @@ async function verifyGuestInterruptedWrite(folderId) {
     return writeFile.call(this, file, data, ...args);
   };
   try {
-    const progress = await good("/api/progress/v102", { body: { workId: "102", position: 33, duration: 120 } });
-    assert.equal(progress.body.progress.position, 33, "guest progress remains best effort during storage failure");
-    assert.equal(fixture.legacy.revision(), revision + 1);
+    const progress = await api("/api/progress/v102", { body: checkpoint });
+    assert.equal(progress.status, 503, "guest progress must ask the client to retry a partial write");
+    assert.deepEqual(progress.body, { error: "播放进度保存失败，请重试" });
+    assert.deepEqual(fixture.legacy.state.progress, committed.progress, "failed playback progress must restore the previous checkpoint");
+    assert.equal(fixture.legacy.revision(), revision);
     assert.equal(fs.readFileSync(statePath, "utf8"), committedText, "partial writes must preserve the previously committed guest file");
 
     const rename = await api(`/api/favorite-folders/${encodeURIComponent(folderId)}`, { method: "PATCH", body: { name: "Must not rename" } });
@@ -382,17 +386,67 @@ async function verifyGuestInterruptedWrite(folderId) {
     assert.equal(direct.status, 500);
     assert.deepEqual(fixture.legacy.state.favorites, committed.favorites, "failed direct save must restore the original favorite folder");
     assert.equal(fs.readFileSync(statePath, "utf8"), committedText);
-    assert.equal(fixture.legacy.revision(), revision + 1, "a rejected strict write must not publish a revision");
+    assert.equal(fixture.legacy.revision(), revision, "a rejected strict write must not publish a revision");
+
+    const toggleRoute = "/api/favorites/101";
+    const recoveredName = "Guest retry folder";
+    const keyedToggle = { body: { folderId, operationId: "2".repeat(32) } };
+    const writes = [
+      ["/api/favorite-folders", { body: { name: recoveredName } }, "创建收藏夹失败，请重试", (body, snapshot) => {
+        assert.equal(body.folder.name, recoveredName);
+        assert.equal(snapshot.favoriteFolders[body.folder.id].name, recoveredName);
+      }],
+      ["/api/favorites/102/folder", { method: "PUT", body: { folderId: "default" } }, "移动收藏夹失败，请重试", (body, snapshot) => {
+        assert.equal(body.favorite.folderId, "default");
+        assert.deepEqual(snapshot.favorites["102"], { ...committed.favorites["102"], folderId: "default" });
+      }],
+      [toggleRoute, { body: { folderId } }, "收藏保存失败，请重试", (body, snapshot) => {
+        assert.equal(body.favorite, false);
+        assert.equal(Object.hasOwn(snapshot.favorites, "101"), false);
+      }],
+      [toggleRoute, { body: { folderId } }, "收藏保存失败，请重试", (body, snapshot) => {
+        assert.equal(body.favorite, true);
+        assert.equal(snapshot.favorites["101"].folderId, folderId);
+      }],
+      [toggleRoute, keyedToggle, "收藏保存失败，请重试", (body, snapshot) => {
+        assert.equal(body.favorite, false);
+        assert.equal(Object.hasOwn(snapshot.favorites, "101"), false);
+        assert.equal(snapshot.favoriteToggleReceipts.at(-1)[0], keyedToggle.body.operationId);
+      }]
+    ];
+    for (const [route, request, error, verify] of writes) {
+      const before = fs.readFileSync(statePath, "utf8");
+      const beforeState = structuredClone(fixture.legacy.state);
+      const beforeRevision = fixture.legacy.revision();
+      failWrites = true;
+      const response = await api(route, request);
+      assert.deepEqual({ status: response.status, body: response.body }, { status: 503, body: { error } });
+      assert.deepEqual(fixture.legacy.state, beforeState, "a failed write must leave every other field and receipt intact");
+      assert.equal(fixture.legacy.revision(), beforeRevision);
+      assert.equal(fs.readFileSync(statePath, "utf8"), before);
+      failWrites = false;
+      const recovered = await good(route, request);
+      verify(recovered.body, reload());
+    }
+    const recoveredRevision = fixture.legacy.revision();
+    const recoveredBytes = fs.readFileSync(statePath, "utf8");
+    assert.equal((await good(toggleRoute, keyedToggle)).body.favorite, false, "an acknowledged key must never toggle a second time");
+    const duplicate = (await good("/api/favorite-folders", { body: { name: recoveredName } })).body;
+    assert.equal(duplicate.folders.filter(folder => folder.name === recoveredName).length, 1);
+    assert.equal(fixture.legacy.revision(), recoveredRevision, "idempotent receipts and duplicate names must not write again");
+    assert.equal(fs.readFileSync(statePath, "utf8"), recoveredBytes);
   } finally { fs.writeFileSync = writeFile; }
 
-  assert.equal(failures, 5);
-  assert.deepEqual(reload(), committed, "restart retains guest favorites, history and manual covers");
+  assert.equal(failures, 10);
+  const afterFavoriteWrites = reload();
+  assert.deepEqual(afterFavoriteWrites.progress, committed.progress, "restart retains guest playback history");
+  assert.deepEqual(afterFavoriteWrites.manualCovers, committed.manualCovers, "restart retains manual covers");
   assert.equal(fs.readdirSync(fixture.root).some((name) => name.startsWith("user-state.json.") && name.endsWith(".tmp")), false);
-  await good("/api/progress/v102", { body: { workId: "102", position: 34, duration: 120 } });
+  await good("/api/progress/v102", { body: checkpoint });
   const recovered = reload();
-  assert.equal(recovered.progress.v102.position, 34);
+  assert.equal(recovered.progress.v102.position, checkpoint.position);
   assert.deepEqual(recovered.progress.v101, committed.progress.v101);
-  assert.deepEqual(recovered.favorites, committed.favorites);
+  assert.deepEqual(recovered.favorites, afterFavoriteWrites.favorites);
   assert.deepEqual(recovered.manualCovers, committed.manualCovers);
 }
 

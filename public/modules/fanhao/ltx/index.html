@@ -9,29 +9,30 @@
   <script>
     {
       const filters = new URLSearchParams(location.search);
-      const recent = filters.get("sort") === "recent"
+      const clm = filters.get("source") === "clm";
+      const recent = !clm && filters.get("sort") === "recent"
         && !["q", "actor", "status", "local", "subtitle", "order"].some((key) => filters.has(key));
       const catalog = document.createElement("link");
       catalog.id = "catalogPreload";
       catalog.rel = "preload";
       catalog.as = "fetch";
       catalog.crossOrigin = "";
-      catalog.href = recent ? "/api/fanhao/ltx?preview=recent" : "/api/fanhao/ltx";
+      catalog.href = clm ? "/api/fanhao/clm" : recent ? "/api/fanhao/ltx?preview=recent" : "/api/fanhao/ltx";
       document.head.append(catalog);
     }
   </script>
   <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/modules/fanhao/ltx/source-ui.css">
-  <link rel="stylesheet" href="/modules/fanhao/ltx/styles.css?v=20261201-ltx-card-links">
+  <link rel="stylesheet" href="/modules/fanhao/ltx/styles.css?v=20261210-local-status">
   <link rel="stylesheet" href="/modules/fanhao/ltx/growth-chart.css?v=20261127-ltx-growth-time">
-  <link rel="modulepreload" href="/modules/fanhao/ltx/filter-views.js?v=20261113-ltx-filter-views-01">
-  <script type="module" src="/modules/fanhao/ltx/page.js?v=20261201-ltx-card-links"></script>
+  <link rel="modulepreload" href="/modules/fanhao/ltx/filter-views.js?v=20261210-local-status">
+  <script type="module" src="/modules/fanhao/ltx/page.js?v=20261210-local-status"></script>
 </head>
 <body>
   <div id="app" class="ready">
     <a class="skip" data-v-ff5b15bf href="#catalog">跳到作品</a>
     <header class="header" data-v-db15c80d data-v-ff5b15bf>
-      <button id="openActors" class="menu-btn" data-v-db15c80d type="button" aria-controls="actor-panel" aria-expanded="false" aria-label="筛选人物"></button>
+      <button id="openActors" class="menu-btn" data-v-db15c80d type="button" aria-controls="actor-panel" aria-expanded="false" aria-label="浏览人物和番号系列"></button>
       <h1 class="brand" data-v-db15c80d>
         <a class="home" data-v-db15c80d href="/fanhao/ltx" aria-label="LTX 资源库首页">
           <span class="mark" data-v-db15c80d>Jasna-LTX</span><span class="name" data-v-db15c80d>资源库</span>
@@ -44,40 +45,50 @@
           <kbd class="kbd" data-v-db15c80d>/</kbd>
         </div>
         <div id="sort" class="sort" data-v-276abc24 data-v-db15c80d role="group" aria-label="排序"></div>
-        <label class="fanhao-pill fanhao-local-filter">
-          <span>本地状态</span>
-          <select id="filter" aria-label="本地状态">
-            <option value="all">全部</option>
-            <option value="present">本地有视频</option>
-            <option value="marked">文件已标 LTX</option>
-            <option value="ltx-local">LTX 本地</option>
-            <option value="unmarked" hidden>本地有视频，文件未标 LTX</option>
-            <option value="unmarked-non4k">本地有视频 · 非 4K · 文件未标 LTX</option>
-            <option value="unmarked-4k">本地有视频 · 4K 及以上 · 文件未标 LTX</option>
-            <option value="remote-larger">远端 LTX 体积大于本地</option>
-            <option value="missing">当前未发现视频</option>
-          </select>
-        </label>
+        <div id="localFilters" class="fanhao-local-filters" role="group" aria-label="本地状态">
+          <button type="button" data-local-filter="all" aria-label="全部"><span data-icon="grid" aria-hidden="true"></span></button>
+          <button type="button" data-local-filter="video" aria-label="本地有视频"><span data-icon="drive" aria-hidden="true"></span></button>
+          <button type="button" data-local-filter="uhd" aria-label="4K 及以上"><span aria-hidden="true">4K</span></button>
+          <button type="button" data-local-filter="marked" aria-label="文件已标 LTX"><span aria-hidden="true">LTX</span></button>
+          <button type="button" data-local-filter="a" aria-label="A 标记"><span aria-hidden="true">A</span></button>
+          <button type="button" data-local-filter="ltx-local" aria-label="LTX 本地"><span data-icon="localLtx" aria-hidden="true"></span></button>
+          <button type="button" data-local-filter="remote-larger" aria-label="远端 LTX 体积大于本地"><span data-icon="remoteLarger" aria-hidden="true"></span></button>
+        </div>
       </div>
       <nav class="fanhao-header-links" aria-label="FanHao 工具">
         <a class="fanhao-pill" href="/fanhao">番号库</a>
         <a class="fanhao-pill" href="/fanhao/file-workflows/intake">洗版工作站</a>
       </nav>
+      <button id="openClmCapture" class="fanhao-pill fanhao-clm-open" type="button" aria-haspopup="dialog"
+        aria-controls="clm-capture-dialog" aria-label="磁力抓取" hidden>磁力抓取</button>
       <button id="syncCatalog" class="fanhao-pill" type="button" title="从 Jasna-LTX 同步最新目录">更新目录</button>
     </header>
 
     <div class="layout" data-v-ff5b15bf>
       <div id="actorScrim" class="scrim" data-v-e8550fad hidden></div>
-      <aside id="actor-panel" class="side" data-v-e8550fad aria-label="人物筛选">
+      <aside id="actor-panel" class="side" data-v-e8550fad aria-label="目录浏览">
         <div class="sheet-head" data-v-e8550fad>
-          <b data-v-e8550fad>筛选人物</b>
-          <button id="closeActors" class="close" data-v-e8550fad type="button" aria-label="关闭人物筛选">×</button>
+          <b data-v-e8550fad>目录浏览</b>
+          <button id="closeActors" class="close" data-v-e8550fad type="button" aria-label="关闭目录浏览">×</button>
         </div>
-        <div class="head" data-v-e8550fad>
-          <input id="actorSearch" class="filter" data-v-e8550fad type="search" placeholder="筛选人物" aria-label="筛选人物" autocomplete="off">
+        <div id="catalogSideTabs" class="fanhao-side-tabs" role="tablist" aria-label="目录分类">
+          <button id="actorSideTab" type="button" role="tab" aria-controls="actorSidePanel" aria-selected="true">人物</button>
+          <button id="seriesSideTab" type="button" role="tab" aria-controls="seriesSidePanel" aria-selected="false" tabindex="-1">番号系列</button>
         </div>
-        <span id="actorCount" class="fanhao-actor-count" role="status"></span>
-        <nav id="actors" class="actors" data-v-e8550fad aria-label="人物列表"></nav>
+        <section id="actorSidePanel" class="fanhao-sidebar-panel" role="tabpanel" aria-labelledby="actorSideTab">
+          <div class="head" data-v-e8550fad>
+            <input id="actorSearch" class="filter" data-v-e8550fad type="search" placeholder="筛选人物" aria-label="筛选人物" autocomplete="off">
+          </div>
+          <span id="actorCount" class="fanhao-actor-count" role="status"></span>
+          <nav id="actors" class="actors" data-v-e8550fad aria-label="人物列表"></nav>
+        </section>
+        <section id="seriesSidePanel" class="fanhao-sidebar-panel" role="tabpanel" aria-labelledby="seriesSideTab" hidden>
+          <div class="head" data-v-e8550fad>
+            <input id="seriesSearch" class="filter" data-v-e8550fad type="search" placeholder="筛选番号系列" aria-label="筛选番号系列" autocomplete="off">
+          </div>
+          <span id="seriesCount" class="fanhao-actor-count" role="status"></span>
+          <nav id="seriesList" class="actors" data-v-e8550fad aria-label="番号系列卡片"></nav>
+        </section>
       </aside>
       <main id="catalog" class="main" data-v-ff5b15bf tabindex="-1">
         <h2 class="sr-only">LTX 作品目录</h2>
@@ -85,6 +96,7 @@
           <div id="status" class="status" data-v-ff5b15bf role="group" aria-label="资源确认状态"></div>
           <span id="localVolume" class="fanhao-local-volume" role="status" hidden></span>
           <button id="actorChip" class="chip" data-v-ff5b15bf type="button" hidden></button>
+          <a id="actorLibraryLink" class="chip fanhao-actor-library-link" data-v-ff5b15bf hidden>查看馆藏人物</a>
           <label class="tool fanhao-subtitle-filter" data-v-ff5b15bf>
             <select id="subtitleFilter" aria-label="字幕筛选">
               <option value="all">全部字幕状态</option>
@@ -93,6 +105,8 @@
             </select>
           </label>
           <div class="bar-end" data-v-ff5b15bf>
+            <a id="catalogSourceSwitch" class="fanhao-pill" href="/fanhao/ltx?source=clm">种子库</a>
+            <a id="clmQualitySwitch" class="fanhao-pill" href="/fanhao/ltx?source=clm&amp;quality=all" hidden>查看全部种子</a>
             <button id="batchLinks" class="tool primary" data-v-ff5b15bf type="button" disabled>批量操作 <b id="batchCount" data-v-ff5b15bf>0</b></button>
             <span id="results" class="result" data-v-ff5b15bf role="status"></span>
             <span id="snapshot" class="updated" data-v-ff5b15bf>正在读取本地快照…</span>
@@ -111,6 +125,28 @@
     </div>
   </div>
 
+  <dialog id="clm-capture-dialog" class="dialog fanhao-dialog fanhao-clm-dialog" data-v-942e16ed aria-labelledby="clm-capture-title">
+    <div class="inner" data-v-942e16ed>
+      <div class="top" data-v-942e16ed>
+        <h2 id="clm-capture-title" data-v-942e16ed>磁力抓取</h2>
+        <form method="dialog"><button class="close" data-v-942e16ed aria-label="关闭磁力抓取">×</button></form>
+      </div>
+      <form id="clm-capture-form" action="/api/fanhao/clm/capture" method="post">
+        <label class="fanhao-clm-query-label" for="clm-capture-query">磁力猫关键词或搜索链接</label>
+        <div class="fanhao-clm-controls">
+          <input id="clm-capture-query" class="fanhao-view-input" name="query" maxlength="2048" autocomplete="off" spellcheck="false" required autofocus>
+          <button id="clm-capture-submit" class="btn primary" data-v-942e16ed type="submit" disabled>抓取全部页</button>
+        </div>
+        <label class="fanhao-clm-browser"><input id="clm-capture-browser" type="checkbox">显示抓取浏览器</label>
+        <p id="clm-capture-status" role="status"></p>
+      </form>
+      <section class="fanhao-clm-history" aria-labelledby="clm-capture-history-title">
+        <h3 id="clm-capture-history-title">抓取历史</h3>
+        <p id="clm-capture-history-status" role="status"></p>
+        <ul id="clm-capture-history"></ul>
+      </section>
+    </div>
+  </dialog>
   <dialog id="growthDialog" class="dialog fanhao-dialog ltx-growth-dialog" data-v-942e16ed aria-labelledby="growthTitle">
     <div class="inner" data-v-942e16ed>
       <div class="top" data-v-942e16ed>
@@ -130,9 +166,10 @@
       <p class="note" data-v-942e16ed>只拉新增用于追新。要同步已有条目的修改和下架，请用完整同步。按官网提示完成验证，并保持小窗打开。</p>
       <div class="fanhao-import-actions">
         <button id="openRecentSync" class="btn primary" data-v-942e16ed type="button">只拉新增</button>
+        <button id="finishCatalogSyncCheck" class="btn" data-v-942e16ed type="button" hidden>结束核对</button>
         <button id="openCatalogSync" class="btn" data-v-942e16ed type="button">完整同步</button>
         <button id="catalogImportClipboard" class="btn" data-v-942e16ed type="button">从剪贴板导入目录</button>
-        <a class="btn" data-v-942e16ed href="/modules/fanhao/ltx/fanhao-ltx-sync-v2.user.js?v=2.3.5" target="_blank" rel="noopener">安装或更新同步脚本</a>
+        <a class="btn" data-v-942e16ed href="/modules/fanhao/ltx/fanhao-ltx-sync-v2.user.js?v=2.3.7" target="_blank" rel="noopener">安装或更新同步脚本</a>
       </div>
       <details id="catalogImportManual">
         <summary>手动导入 JSON</summary>
@@ -217,6 +254,11 @@
         <form method="dialog"><button class="close" data-v-942e16ed aria-label="关闭资源链接">×</button></form>
       </div>
       <ul id="resourceLinksList" class="fanhao-resource-links"></ul>
+      <div id="clm-resource-copy" class="fanhao-dialog-actions" hidden>
+        <button id="clm-resource-copy-selected" type="button" class="fanhao-pill" disabled>复制所选磁力</button>
+        <span id="clm-resource-copy-status" role="status"></span>
+        <textarea id="clm-resource-copy-fallback" class="fanhao-view-input" aria-label="所选磁力链接" rows="3" readonly hidden></textarea>
+      </div>
     </div>
   </dialog>
   <dialog id="coverDialog" class="dialog fanhao-dialog fanhao-cover-dialog" data-v-942e16ed aria-labelledby="coverTitle">

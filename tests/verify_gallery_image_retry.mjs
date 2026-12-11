@@ -6,7 +6,7 @@ import { runGalleryReaderFixture } from "./verify_web_gallery_requests.mjs";
 // retry/metadata responses. No real albums, caches or service are accessed.
 const source = fs.readFileSync(new URL("../public/modules/content-index/gallery-renderer.js", import.meta.url), "utf8");
 const current = await runGalleryReaderFixture({ casePattern: "pager image retry" });
-assert.equal(current.checks, 6);
+assert.equal(current.checks, 12);
 for (const control of [
   {
     name: "current image ownership",
@@ -17,8 +17,8 @@ for (const control of [
   },
   {
     name: "preserved retry zoom",
-    marker: "applyZoom(zoomLevel, { preserveScroll: preserveImageScroll });",
-    replacement: "applyZoom(1, { preserveScroll: preserveImageScroll });",
+    marker: "applyZoom(zoomLevel, { preserveScroll: preserveImageScroll, revealControls: !slideshowPlaying });",
+    replacement: "applyZoom(1, { preserveScroll: preserveImageScroll, revealControls: !slideshowPlaying });",
     pattern: "pager image retry success",
     failure: /current image recovery must preserve the mounted viewer/
   }
@@ -30,4 +30,4 @@ for (const control of [
   }), { name: "AssertionError", message: control.failure });
   console.log(`PASS negative control detects missing ${control.name}`);
 }
-console.log("Gallery image retry passed (6 browser cases and 2 behavior negative controls)");
+console.log(`Gallery image retry passed (${current.checks} browser cases and 2 behavior negative controls)`);

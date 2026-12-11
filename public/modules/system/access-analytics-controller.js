@@ -49,7 +49,8 @@ function setText(node, value) {
 export function createAccessAnalyticsController({ api, root }) {
   const state = {
     payload: null,
-    loading: false,
+    request: null,
+    displayedQuery: "",
     offset: 0,
     limit: 50,
     searchTimer: null
@@ -74,11 +75,11 @@ export function createAccessAnalyticsController({ api, root }) {
     pageLabel: root?.querySelector("#accessPageLabel")
   };
 
-  function queryString() {
+  function queryString(offset) {
     const params = new URLSearchParams({
       days: els.days?.value || "30",
       limit: String(state.limit),
-      offset: String(state.offset)
+      offset: String(offset)
     });
     params.set("access", els.network?.value || "remote");
     if (els.auth?.value) params.set("auth", els.auth.value);
@@ -87,36 +88,58 @@ export function createAccessAnalyticsController({ api, root }) {
     return params.toString();
   }
 
-  async function load(options = {}) {
-    if (!root || state.loading) return state.payload;
-    state.loading = true;
+  function updateControls() {
+    const loading = Boolean(state.request);
     if (els.refresh) {
-      els.refresh.disabled = true;
-      els.refresh.textContent = "刷新中";
+      els.refresh.disabled = loading;
+      els.refresh.textContent = loading ? "刷新中" : "刷新统计";
     }
-    if (!options.quiet) setText(els.status, "正在汇总访问记录…");
+    const { offset = 0, total = 0 } = state.payload?.pagination || {};
+    const canPage = !loading && state.displayedQuery === queryString(offset);
+    if (els.previous) els.previous.disabled = !canPage || offset <= 0;
+    if (els.next) els.next.disabled = !canPage || offset + state.limit >= total;
+  }
+
+  async function load({ quiet = false, offset = state.offset } = {}) {
+    if (!root) return state.payload;
+    const query = queryString(offset);
+    if (state.request?.query === query) return state.request.promise;
+    const previous = state.request;
+    const request = { query, controller: new AbortController() };
+    state.request = request;
+    state.offset = offset;
+    previous?.controller.abort();
+    updateControls();
+    if (!quiet) setText(els.status, "正在汇总访问记录…");
+    request.promise = readStats(request);
+    return request.promise;
+  }
+
+  async function readStats(request) {
     try {
-      state.payload = await api(`/api/admin/access-stats?${queryString()}`);
+      const payload = await api(`/api/admin/access-stats?${request.query}`, { signal: request.controller.signal });
+      if (state.request !== request) return state.payload;
+      state.payload = payload;
+      state.displayedQuery = request.query;
       render();
       setText(els.status, state.payload.summary?.lastSeen
         ? `统计已更新 · 最近访问 ${formatDateTime(state.payload.summary.lastSeen)}`
         : "当前范围内还没有访问记录");
       return state.payload;
     } catch (error) {
+      if (state.request !== request) return state.payload;
       setText(els.status, error.message || "读取访问统计失败");
       throw error;
     } finally {
-      state.loading = false;
-      if (els.refresh) {
-        els.refresh.disabled = false;
-        els.refresh.textContent = "刷新统计";
+      if (state.request === request) {
+        state.request = null;
+        updateControls();
       }
     }
   }
 
   function resetAndLoad() {
-    state.offset = 0;
-    load().catch(() => {});
+    load({ offset: 0 }).catch(() => {});
   }
 
   function render() {
@@ -223,12 +246,10 @@ export function createAccessAnalyticsController({ api, root }) {
     const visitors = state.payload?.visitors || [];
     const pagination = state.payload?.pagination || {};
     const total = Number(pagination.total || 0);
-    const page = Math.floor(state.offset / state.limit) + 1;
+    const page = Math.floor(Number(pagination.offset || 0) / state.limit) + 1;
     const pages = Math.max(1, Math.ceil(total / state.limit));
     setText(els.tableSummary, `${formatNumber(total)} 条 IP / 访问方式组合`);
     setText(els.pageLabel, `${page} / ${pages}`);
-    if (els.previous) els.previous.disabled = state.offset <= 0 || state.loading;
-    if (els.next) els.next.disabled = state.offset + state.limit >= total || state.loading;
 
     els.rows.innerHTML = visitors.length ? visitors.map((visitor) => `
       <tr>
@@ -269,16 +290,16 @@ export function createAccessAnalyticsController({ api, root }) {
       window.clearTimeout(state.searchTimer);
       state.searchTimer = window.setTimeout(resetAndLoad, 320);
     });
-    els.previous?.addEventListener("click", () => {
-      state.offset = Math.max(0, state.offset - state.limit);
-      load().catch(() => {});
-    });
-    els.next?.addEventListener("click", () => {
-      state.offset += state.limit;
-      load().catch(() => {});
-    });
+    for (const [button, direction] of [[els.previous, -1], [els.next, 1]]) {
+      button?.addEventListener("click", () => {
+        if (button.disabled) return;
+        const offset = Number(state.payload?.pagination?.offset || 0);
+        load({ offset: Math.max(0, offset + direction * state.limit) }).catch(() => {});
+      });
+    }
   }
 
   bind();
+  updateControls();
   return { load };
 }

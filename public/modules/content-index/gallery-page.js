@@ -116,6 +116,7 @@ export function createGalleryPage(deps) {
     state.gallery.status = message || "";
     const node = els.workGrid.querySelector(".gallery-status");
     if (node) node.textContent = state.gallery.status;
+    syncPhotoOpenRecovery();
   }
 
   function setLibraryStatus(message) {
@@ -548,20 +549,28 @@ export function createGalleryPage(deps) {
   }
 
   function galleryListReturnPath() {
-    if (state.gallery.query && galleryListRoute) return galleryListRoute();
+    if (galleryListRoute) return galleryListRoute();
     if (state.gallery.mode === "movie") return "/movies";
     if (state.gallery.mode === "tv") return "/tv";
     if (state.gallery.mode === "media") return "/media";
     return "/media";
   }
 
-  async function openPhotoSet(albumId, options = {}) {
+  function openPhotoSet(albumId, options = {}) {
     const replacePending = readerRequestCurrent(readerOwner) && readerOwner.pendingPhotoRoute;
     const owner = beginReaderRequest("photo", albumId);
     if (options.listReturn) owner.listReturn = { ...options.listReturn, key: imageLibraryListKey() };
+    owner.photoOpen = { options, pending: false, error: "" };
+    return readPhotoSet(owner, replacePending);
+  }
+
+  async function readPhotoSet(owner, replacePending = false) {
+    const { id: albumId, photoOpen } = owner;
+    const { options } = photoOpen;
+    photoOpen.pending = true;
     setReaderRequestStatus(owner, owner, "正在读取套图");
     try {
-      if (options.listReturn && !options.skipRoute) {
+      if (options.listReturn && !options.skipRoute && !owner.pendingPhotoRoute) {
         // Browser Back must be able to cancel the open before the archive responds.
         owner.pendingPhotoRoute = true;
         syncRouteAfterNavigation({ ...options, replaceRoute: options.replaceRoute || replacePending,
@@ -570,14 +579,51 @@ export function createGalleryPage(deps) {
       const data = await api(photoSetPath(albumId, { imageLimit: photoReaderInitialLimit() }), { signal: owner.controller.signal });
       if (!readerRequestCurrent(owner)) return null;
       const album = photoReaderAlbum(data, albumId);
+      const moveFocus = els.workGrid.querySelector(".gallery-photo-open-retry") === document.activeElement;
+      owner.photoOpen = null;
       clearReaderRequestStatus(owner, owner);
       const routeOptions = owner.pendingPhotoRoute ? { skipRoute: true } : options;
       owner.pendingPhotoRoute = false;
-      return showPhotoSet(album, data.cache, routeOptions);
+      const opened = showPhotoSet(album, data.cache, routeOptions);
+      if (moveFocus) els.workGrid.querySelector(".gallery-reader-back")?.focus({ preventScroll: true });
+      return opened;
     } catch (error) {
-      if (readerRequestCurrent(owner)) setReaderRequestStatus(owner, owner, error.message || "套图读取失败");
+      if (readerRequestCurrent(owner)) {
+        photoOpen.pending = false;
+        photoOpen.error = error.message || "套图读取失败";
+        setReaderRequestStatus(owner, owner, photoOpen.error);
+      }
       return null;
     }
+  }
+
+  function syncPhotoOpenRecovery() {
+    const shell = els.workGrid.querySelector(".gallery-shell");
+    if (!shell) return;
+    const owner = readerOwner;
+    const failure = readerRequestCurrent(owner) && owner.photoOpen;
+    let panel = shell.querySelector(":scope > .gallery-photo-open-recovery");
+    if (!failure?.error) { panel?.remove(); return; }
+    if (!panel) {
+      panel = document.createElement("div");
+      panel.className = "empty-state gallery-list-state gallery-summary-recovery gallery-photo-open-recovery";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "text-button gallery-photo-open-retry";
+      retry.textContent = "重试读取套图";
+      retry.addEventListener("click", () => {
+        if (retry.isConnected && readerRequestCurrent(owner) && owner.photoOpen === failure && !failure.pending) void readPhotoSet(owner);
+      });
+      panel.append(document.createElement("span"), retry);
+      shell.insertBefore(panel, shell.querySelector(":scope > .gallery-content"));
+      if (!failure.pending && owner.listReturn?.restoreFocus && document.activeElement?.dataset.galleryAlbumId === String(owner.id)) {
+        retry.focus({ preventScroll: true });
+      }
+    }
+    panel.setAttribute("role", failure.pending ? "status" : "alert");
+    panel.firstElementChild.textContent = failure.pending ? "正在重新读取套图" : failure.error;
+    panel.lastElementChild.setAttribute("aria-disabled", String(failure.pending));
+    panel.lastElementChild.setAttribute("aria-busy", String(failure.pending));
   }
 
   function showPhotoSet(album, cache, routeOptions) {
@@ -705,35 +751,44 @@ export function createGalleryPage(deps) {
     }) };
   }
 
-  function replacePhotoReaderArchive(owner, album, cache) {
+  function replacePhotoReaderArchive(owner, album, cache, renderOptions) {
     const replacement = beginReaderRequest("photo", album.id);
     replacement.listReturn = owner.listReturn;
     state.gallery.album = album;
     state.gallery.cache = cache || state.gallery.cache;
     setStatus("");
     renderGalleryStats();
-    renderGalleryView();
+    renderGalleryView(renderOptions);
     window.scrollTo({ top: 0, behavior: "instant" });
     return album;
   }
 
   async function refreshPhotoReaderArchive(albumId, revision, isCurrent, beforeReplace) {
     const owner = readerOwner;
-    const ownsRefresh = () => readerRequestCurrent(owner, albumId)
-      && photoImageRevision(state.gallery.album) === revision && isCurrent();
-    if (!revision || !ownsRefresh()) return null;
+    const ownsArchive = () => readerRequestCurrent(owner, albumId) && photoImageRevision(state.gallery.album) === revision;
+    if (!revision || !ownsArchive() || !isCurrent()) return null;
     // Share the read, while each retry keeps ownership of its own UI intent.
-    owner.photoArchiveRefresh ||= api(photoSetPath(albumId, { imageLimit: photoReaderInitialLimit() }), {
-      signal: owner.controller.signal, cache: "no-store"
-    }).finally(() => { owner.photoArchiveRefresh = null; });
-    const data = await owner.photoArchiveRefresh;
-    if (!ownsRefresh()) return null;
-    const album = photoReaderAlbum(data, albumId);
-    const nextRevision = photoImageRevision(album);
-    if (!nextRevision || nextRevision === revision) return null;
-    if (Number(album.imageOffset || 0) !== 0) throw new Error("套图首页响应无效");
+    owner.photoArchiveRefresh ||= (async () => {
+      let limit = Math.max(photoReaderInitialLimit(), state.gallery.album.images.length);
+      const options = { signal: owner.controller.signal, cache: "no-store" };
+      for (;;) {
+        const data = await api(photoSetPath(albumId, { imageLimit: limit }), options);
+        if (!ownsArchive()) return null;
+        const album = photoReaderAlbum(data, albumId);
+        const nextRevision = photoImageRevision(album);
+        if (!nextRevision || nextRevision === revision) return null;
+        if (Number(album.imageOffset || 0) !== 0) throw new Error("套图首页响应无效");
+        const mounted = state.gallery.album.images.length;
+        const total = Number(album.imageCount ?? album.images.length);
+        // The old reader can finish appending while the refresh is in flight.
+        if (mounted <= limit || album.images.length >= Math.min(mounted, total)) return { album, cache: data.cache };
+        limit = mounted;
+      }
+    })().finally(() => { owner.photoArchiveRefresh = null; });
+    const replacement = await owner.photoArchiveRefresh;
+    if (!replacement || !ownsArchive() || !isCurrent()) return null;
     beforeReplace?.();
-    return replacePhotoReaderArchive(owner, album, data.cache);
+    return replacePhotoReaderArchive(owner, replacement.album, replacement.cache);
   }
 
   function mergePhotoReaderImages(existing = [], incoming = []) {
@@ -843,7 +898,7 @@ export function createGalleryPage(deps) {
         if (!samePhotoArchive(currentAlbum, nextAlbum) || count !== total) {
           const firstPage = fullImages.slice(0, photoReaderInitialLimit());
           replacePhotoReaderArchive(owner, { ...nextAlbum, images: firstPage, fullImages, fullImagesRevision, imageOffset: 0,
-            imageLimit: firstPage.length, imagesTruncated: firstPage.length < count }, data.cache);
+            imageLimit: firstPage.length, imagesTruncated: firstPage.length < count }, data.cache, { reopenPhotoPager: true });
           return [];
         }
         state.gallery.album.fullImages = fullImages;
@@ -945,6 +1000,7 @@ export function createGalleryPage(deps) {
     openMangaChapter,
     openMangaComic,
     openPhotoSet,
+    syncPhotoOpenRecovery,
     photoReaderNeighbors,
     openAdjacentPhotoSet,
     closePhotoSet,

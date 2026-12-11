@@ -14,6 +14,16 @@ const ADJACENT_ORDER_INDEXES = new Map([
   ["artist", "idx_music_tracks_artist_sort"],
   ["duration", "idx_music_tracks_duration_sort"]
 ]);
+const PLAYLIST_ADJACENT_SQL = `
+  SELECT t.id FROM music_playlist_items i
+  JOIN music_tracks t ON t.id = i.track_id
+  WHERE i.playlist_id = ? AND t.status = 'ok'
+  ORDER BY i.sort_order ASC, i.added_at ASC
+  LIMIT 2000
+`;
+const PLAYLIST_FIRST_ADJACENT_SQL = PLAYLIST_ADJACENT_SQL
+  .replace("JOIN music_tracks", "CROSS JOIN music_tracks")
+  .replace("i.added_at ASC", "i.added_at ASC, t.duration_ms DESC, t.title COLLATE NOCASE ASC, t.id COLLATE BINARY ASC");
 
 export function trackRow(db, trackId) {
   return (
@@ -50,19 +60,7 @@ export function adjacentTracks(db, trackId, urlOrOptions = {}) {
   const params = urlOrOptions?.searchParams || new URLSearchParams();
   const playlistId = String(params.get("playlist") || params.get("playlistId") || "").trim();
   if (playlistId) {
-    const rows = db
-      .prepare(
-        `
-        SELECT t.id
-        FROM music_playlist_items i
-        JOIN music_tracks t ON t.id = i.track_id
-        WHERE i.playlist_id = ? AND t.status = 'ok'
-        ORDER BY i.sort_order ASC, i.added_at ASC
-        LIMIT 2000
-      `
-      )
-      .all(playlistId);
-    return adjacentFromRows(rows, trackId);
+    return adjacentFromRows(readPlaylistAdjacentRows(db, playlistId), trackId);
   }
   const filter = catalogFilter(params);
   const smartMix = findSmartMix(params.get("smart") || params.get("smartId"));
@@ -94,6 +92,45 @@ export function adjacentTracks(db, trackId, urlOrOptions = {}) {
   }
   const rows = readSparseFavoriteAlbumRows(db, filter, order, sql, args) ?? (statement ?? db.prepare(sql)).all(...args);
   return adjacentFromRows(rows, trackId);
+}
+
+function readPlaylistAdjacentRows(db, playlistId) {
+  const original = db.prepare(PLAYLIST_ADJACENT_SQL);
+  if (db.isTransaction !== false) return original.all(playlistId);
+  let ownsSnapshot = false;
+  try {
+    if (db.prepare(`SELECT 1 FROM main.music_tracks INDEXED BY idx_music_tracks_duration_sort
+      WHERE status = 'ok' LIMIT 1 OFFSET 4095`).get()) {
+      db.exec("SAVEPOINT music_playlist_adjacent");
+      ownsSnapshot = true;
+    }
+  } catch { /* Keep the native query when the admission probe is unavailable. */ }
+  if (!ownsSnapshot) return original.all(playlistId);
+  try {
+    return (preparePlaylistFirstAdjacent(db, original, playlistId) ?? original).all(playlistId);
+  } finally {
+    if (db.isTransaction) db.exec("RELEASE music_playlist_adjacent");
+  }
+}
+
+function preparePlaylistFirstAdjacent(db, original, playlistId) {
+  try {
+    const [column] = original.columns();
+    if (column?.database !== "main" || column.table !== "music_tracks" || column.column !== "id" || column.type !== "TEXT") return null;
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${PLAYLIST_ADJACENT_SQL}`).all(playlistId);
+    if (plan.length !== 3 || plan[0].detail !== "SEARCH t USING COVERING INDEX idx_music_tracks_duration_sort (status=?)"
+      || plan[1].detail !== "SEARCH i USING INDEX sqlite_autoindex_music_playlist_items_1 (playlist_id=? AND track_id=?)"
+      || plan[2].detail !== "USE TEMP B-TREE FOR ORDER BY") return null;
+    const schema = db.prepare(`SELECT sql FROM main.sqlite_schema WHERE name = 'idx_music_tracks_duration_sort'
+      AND (SELECT reverse_unordered_selects FROM pragma_reverse_unordered_selects) = 0
+      AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN ('music_tracks', 'music_playlist_items'))`).get();
+    if (schema?.sql !== "CREATE INDEX idx_music_tracks_duration_sort ON music_tracks(status, duration_ms DESC, title COLLATE NOCASE ASC, id COLLATE BINARY ASC)") return null;
+    // SQLite's sort kept equal membership keys in the original track scan
+    // order. Restate that index order while looking up only playlist members.
+    return db.prepare(PLAYLIST_FIRST_ADJACENT_SQL);
+  } catch {
+    return null;
+  }
 }
 
 function canReadAdjacentHead(db, statement, sql, args, indexName) {

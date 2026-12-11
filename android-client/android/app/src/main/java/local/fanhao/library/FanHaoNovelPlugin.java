@@ -46,7 +46,7 @@ public class FanHaoNovelPlugin extends Plugin {
     DocumentsContract.Document.COLUMN_LAST_MODIFIED,
     DocumentsContract.Document.COLUMN_FLAGS
   };
-  private static final PendingTextImportQueue<Intent> pendingTextIntents = new PendingTextImportQueue<>();
+  private static final PendingTextImportQueue<Intent, JSObject> pendingTextIntents = new PendingTextImportQueue<>();
   private Window readerWindow;
   private int readerPreviousSystemUi;
   private int readerPreviousCutoutMode;
@@ -441,7 +441,7 @@ public class FanHaoNovelPlugin extends Plugin {
     if (call == null || call.isReleased()) return;
     Activity activity = getActivity();
     capturePendingTextIntent(getContext(), activity == null ? null : activity.getIntent());
-    PendingTextImportQueue.Claim<Intent> claim = pendingTextIntents.claim();
+    PendingTextImportQueue.Claim<Intent, JSObject> claim = pendingTextIntents.claim();
     if (claim == null) {
       JSObject result = unavailableResult("");
       result.put("busy", pendingTextIntents.isBusy());
@@ -450,27 +450,39 @@ public class FanHaoNovelPlugin extends Plugin {
       return;
     }
 
-    JSObject result;
+    JSObject deferredResult = null;
     try {
-      if (!looksLikeTextIntent(getContext(), claim.snapshot)) {
-        String message = unsupportedTextIntentMessage(claim.snapshot);
-        result = unavailableResult(message);
-        if (!message.isEmpty()) showToast(message);
-      } else {
-        result = readIntentText(claim.snapshot);
+      JSObject result = claim.result;
+      if (result == null) result = readPendingTextResult(claim.snapshot);
+      if (call.isReleased() || (activity != null && (activity.isDestroyed() || activity.isFinishing()))) {
+        // A replacement bridge can take the decoded result without reopening the provider.
+        deferredResult = result;
+        return;
       }
+      result.put("hasPending", pendingTextIntents.hasPending());
+      call.resolve(result);
+    } finally {
+      if (deferredResult != null) pendingTextIntents.defer(claim, deferredResult);
+      else {
+        pendingTextIntents.complete(claim);
+        clearPendingIntent(claim.source);
+      }
+    }
+  }
+
+  private JSObject readPendingTextResult(Intent snapshot) {
+    try {
+      if (looksLikeTextIntent(getContext(), snapshot)) return readIntentText(snapshot);
+      String message = unsupportedTextIntentMessage(snapshot);
+      if (!message.isEmpty()) showToast(message);
+      return unavailableResult(message);
     } catch (Exception error) {
       // A failed provider read consumes this delivery once, but must not hide B/C.
       String message = error.getMessage();
-      result = unavailableResult(message == null || message.trim().isEmpty() ? "读取本地文本失败" : message);
+      return unavailableResult(message == null || message.trim().isEmpty() ? "读取本地文本失败" : message);
     } catch (OutOfMemoryError error) {
-      result = unavailableResult("内存不足，无法读取这本文本，请尝试较小的文件");
-    } finally {
-      pendingTextIntents.complete(claim);
-      clearPendingIntent(claim.source);
+      return unavailableResult("内存不足，无法读取这本文本，请尝试较小的文件");
     }
-    result.put("hasPending", pendingTextIntents.hasPending());
-    if (!call.isReleased()) call.resolve(result);
   }
 
   static boolean looksLikeTextIntent(Intent intent) {

@@ -29,7 +29,7 @@ try {
   await directRangeRoute();
   await detailRouteWhileStatPending();
   await publishedMediaDetailLookup();
-  await realRoutes(); await queueLifecycle(); await identities(); await failures();
+  await realRoutes(); await retryBeforeCancelledChildCloses(); await queueLifecycle(); await identities(); await failures();
   await immediate(); assert.deepEqual(unhandled, []);
   console.log("gallery-cover-async: ok (route/health, async probe/frame, seek/scale/q, coalescing, bounds, warm/error cache, source/cache/DB identity, disconnect, timeout/overflow/JPEG, held-close stop and stale start)");
 } finally { process.off("unhandledRejection", onUnhandled); }
@@ -438,6 +438,64 @@ async function queueLifecycle() {
     await env.runtime.start(); const restarted = route(env, "1"); await waitFor(() => owned.records.length === 3);
     owned.records[2].close(); assert.equal((await restarted).status, 200);
   } finally { owned.closeAll(); await Promise.allSettled(pending); await env.close(); }
+}
+async function retryBeforeCancelledChildCloses() {
+  const owned = children({ held: true });
+  const env = environment({ spawnFn: owned.spawnFn, probeDuration: async () => 100, generationConcurrency: 2, generationCapacity: 2 });
+  const requests = [];
+  function start(id) {
+    const res = response();
+    const pending = route(env, id, res);
+    requests.push(pending);
+    return { res, pending };
+  }
+  try {
+    const abandoned = start("1");
+    await waitFor(() => owned.records.length === 1);
+    const old = owned.records[0];
+    abandoned.res.destroy();
+    assert.equal(old.killed, true);
+
+    const discardedRetry = start("1");
+    await immediate();
+    assert.equal(discardedRetry.res.status, undefined, "a retry can wait for an abandoned extraction to close");
+    assert.equal(env.service.diagnostics().queued, 1);
+    const independent = start("2");
+    await waitFor(() => owned.records.length === 2);
+    assert.ok(owned.records[1].args.includes(path.join(env.items[1].sourceRoot, env.items[1].relativePath)),
+      "an independent cover can use the free slot behind a blocked retry");
+    discardedRetry.res.destroy();
+    await discardedRetry.pending;
+    assert.equal(env.service.diagnostics().tasks, 2, "the abandoned child retains its reservation until close");
+
+    const repeat = start("1");
+    const shared = start("1");
+    await immediate();
+    assert.equal(env.service.diagnostics().queued, 1, "same-cover retries coalesce in the existing reservation at capacity");
+    owned.records[1].close();
+    assert.equal((await independent.pending).status, 200);
+    await immediate();
+    assert.equal(owned.records.length, 2, "freeing a slot cannot overlap the prior extraction of the same cover");
+    assert.equal(old.closed, false);
+    assert.equal(env.database.writes, 1);
+
+    old.close();
+    await abandoned.pending;
+    await waitFor(() => owned.records.length === 3);
+    owned.records[2].close();
+    for (const request of [repeat, shared]) {
+      const res = await request.pending;
+      assert.equal(res.status, 200);
+      assert.ok(res.body.equals(jpeg));
+    }
+    assert.equal(env.database.writes, 2, "only the successful retry and independent extraction commit");
+  } finally {
+    const stopping = env.runtime.stop();
+    owned.closeAll();
+    await Promise.allSettled(requests);
+    await stopping;
+    await env.close();
+  }
 }
 async function identities() {
   for (const kind of ["disk", "disk-error", "path", "index", "cache", "cache-blob", "database", "last-stat-index"]) {

@@ -242,6 +242,62 @@ async function cacheAndRetry(surface) {
     await more(fresh, 840); assert.equal(details(fresh).length, 3, "a pure failure retries the same reveal target and still performs its original GET");
   } finally { for (const gate of fresh.holds) gate.release(); await fresh.context.close(); }
 }
+async function networkBeforeCache(surface) {
+  for (const offline of [false, true]) {
+    const f = await surface.open(200);
+    const path = "/api/manga/comic-a", cachedTitle = f.comic.title;
+    try {
+      await f.page.waitForFunction(async ({ path, cachedTitle }) => {
+        const resource = performance.getEntriesByType("resource").find(entry => new URL(entry.name).pathname === "/js/cache.js");
+        const { readCachedJson } = await import(resource.name);
+        return (await readCachedJson(location.origin, path))?.payload?.comic?.title === cachedTitle;
+      }, { path, cachedTitle });
+      f.comic.title = "电脑端当前漫画标题";
+      f.offline = offline;
+      await f.page.evaluate(path => {
+        const get = IDBObjectStore.prototype.get;
+        const gate = new Promise(resolve => { __mangaAudit.releaseCacheRead = resolve; });
+        IDBObjectStore.prototype.get = function (key) {
+          const request = get.call(this, key);
+          if (this.transaction.db.name !== "fanhao-android-cache" || !String(key).endsWith(` ${path}`)) return request;
+          IDBObjectStore.prototype.get = get;
+          const held = {};
+          request.addEventListener("success", async () => {
+            held.result = request.result;
+            __mangaAudit.cacheReadHeld = Boolean(held.result);
+            await gate;
+            held.onsuccess?.();
+          });
+          return held;
+        };
+      }, path);
+      await navigate(f, "history");
+      const network = f.page.waitForResponse(response => new URL(response.url()).pathname === path, { timeout: 5000 });
+      await f.page.evaluate(() => { __mangaAudit.host.navigation.showView("mangaDetail", { id: "comic-a" }); });
+      const response = await network.catch(error => { throw new Error("manga detail must request the server before its cached read is released", { cause: error }); });
+      await f.page.waitForFunction(() => __mangaAudit.cacheReadHeld);
+      const title = f.page.locator(".manga-detail-body > strong");
+      if (offline) {
+        assert.equal(response.status(), 503);
+        await f.page.evaluate(() => __mangaAudit.releaseCacheRead());
+        await ready(f.page, 120, true);
+        assert.equal(await title.textContent(), cachedTitle);
+        assert.match(await f.page.locator(".manga-cache-notice").textContent(), /当前书籍资料和目录来自手机缓存/);
+      } else {
+        assert.equal(response.status(), 200);
+        await ready(f.page, 120);
+        assert.equal(await title.textContent(), f.comic.title);
+        await f.page.evaluate(() => __mangaAudit.releaseCacheRead());
+        await frames(f.page);
+        assert.equal(await title.textContent(), f.comic.title, "late cache must not replace a published manga detail");
+      }
+      assert.equal(details(f).length, 2, "each manga detail opening makes one GET");
+    } finally {
+      await f.page.evaluate(() => __mangaAudit.releaseCacheRead?.());
+      await f.context.close();
+    }
+  }
+}
 async function fullResetIntent(surface) {
   const f = await surface.open();
   try {
@@ -362,7 +418,8 @@ try {
     groups++;
   }
   for (const [name, run] of [["snapshots", () => changedSnapshots(oldLan, nextLan)], ["native", () => nativeSurface(nextLan)],
-    ["cache", () => cacheAndRetry(nextLan)], ["intent", () => fullResetIntent(nextLan)], ["retirement", () => retirement(nextLan)],
+    ["cache", () => cacheAndRetry(nextLan)], ["network-before-cache", () => networkBeforeCache(nextLan)],
+    ["intent", () => fullResetIntent(nextLan)], ["retirement", () => retirement(nextLan)],
     ["auto", () => automaticRecovery(nextLan)], ["account", () => accountChange(nextLan)]]) {
     if (!pattern || name === pattern) { await run(); groups++; console.log(`PASS ${name}`); }
   }

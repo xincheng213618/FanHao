@@ -1662,7 +1662,7 @@ function verifySourceStructure() {
   assert.match(clientSource, /pageshow/);
   assert.match(clientSource, /ACTIVE_MOVE_STORAGE_KEY/);
   assert.match(clientSource, /ACTIVE_MOVE_REQUEST_STORAGE_KEY/);
-  assert.match(clientSource, /findMoveJobForWork\(idempotencyKey\)/);
+  assert.match(clientSource, /findMoveJobForWork\(request\.key\)/);
   assert.match(clientSource, /job\.status === "blocked"/);
   assert.match(clientSource, /恢复迁移/);
 }
@@ -1744,6 +1744,81 @@ async function verifyRollbackOnDatabaseFailure() {
   assert.equal(lifecycle.some((line) => line.includes(fixture.source)), false, "rolled-back lifecycle logs must not expose absolute paths");
   await service.close();
   db.close();
+}
+
+async function verifyRollbackResumesPartialTargetRemoval() {
+  const fixture = await createFixture("rollback-partial-removal", 3);
+  const interruptedWorker = path.join(fixture.root, "interrupt-removal.mjs");
+  const workerUrl = new URL("../src/modules/fanhao/server/works/work-move-worker.js", import.meta.url);
+  await fs.promises.writeFile(interruptedWorker, `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { workerData } from "node:worker_threads";
+    const remove = fs.promises.rm.bind(fs.promises);
+    fs.promises.rm = async (file, options) => {
+      const firstFile = path.join(file, "part-0", "fixture-0.bin");
+      if (workerData.operation === "rollback" && options?.recursive && fs.existsSync(firstFile)) {
+        await fs.promises.unlink(firstFile);
+        throw new Error("fixture removal interrupted after one file");
+      }
+      return remove(file, options);
+    };
+    await import(${JSON.stringify(workerUrl.href)});
+  `);
+  const db = createDatabase(fixture.root, fixture.source);
+  const admin = createAdminFixture(db, fixture, { failCommit: true });
+  const first = createWorkMoveJobService({
+    adminCoreMutationService: admin,
+    getCoreDb: () => db,
+    workerDataPatch: { forceCopy: true },
+    workerUrl: pathToFileURL(interruptedWorker)
+  });
+  const started = first.start("1", { personId: "target", idempotencyKey: "rollback-partial-removal" });
+  let recovered;
+  try {
+    const failed = await waitForJob(first, started.id, ["failed"]);
+    assert.equal(failed.phase, "rollback");
+    assert.match(failed.error, /removal interrupted after one file/);
+    await first.close();
+    recovered = createWorkMoveJobService({ adminCoreMutationService: admin, getCoreDb: () => db });
+    const retried = recovered.retry(started.id, { expectedAttempts: failed.attempts });
+    assert.equal(retried.status, "rollback_pending");
+    const result = await waitForJob(recovered, started.id, ["rolled_back", "failed"]);
+    assert.equal(result.status, "rolled_back", result.error);
+    assert.deepEqual(await fs.promises.readdir(fixture.targetPerson), []);
+    for (let index = 0; index < 3; index += 1) {
+      const sourceFile = path.join(fixture.source, `part-${index}`, `fixture-${index}.bin`);
+      assert.deepEqual(await fs.promises.readFile(sourceFile), Buffer.alloc(4096 + index, index));
+    }
+    assert.equal(db.prepare("SELECT local_path FROM move_records WHERE work_id = '1'").get().local_path, fixture.source);
+    assert.equal(admin.reservation?.released, true);
+  } finally {
+    await first.close();
+    await recovered?.close();
+    db.close();
+  }
+}
+
+async function verifyRollbackPreservesUnverifiedPartials() {
+  const fixture = await createFixture("rollback-unverified-partial", 3);
+  const paths = {
+    jobId: "rollback-unverified-partial", operation: "rollback", allowedRoots: [fixture.root],
+    sourcePath: fixture.source, targetPath: fixture.target, stagingPath: `${fixture.target}.staging`
+  };
+  const quarantine = path.join(fixture.targetPerson, `.${path.basename(fixture.target)}.fanhao-rollback-quarantine-${paths.jobId}`);
+  const removed = path.join("part-0", "fixture-0.bin");
+  const retained = path.join("part-1", "fixture-1.bin");
+  await fs.promises.cp(fixture.source, fixture.target, { recursive: true });
+  await fs.promises.unlink(path.join(fixture.target, removed));
+  await assert.rejects(runMoveWorker(paths), /目标副本与源目录不一致/);
+  assert.deepEqual(await fs.promises.readFile(path.join(fixture.target, retained)), Buffer.alloc(4097, 1));
+  assert.equal(fs.existsSync(quarantine), false);
+
+  await fs.promises.rename(fixture.target, quarantine);
+  await fs.promises.writeFile(path.join(quarantine, retained), Buffer.alloc(4097, 5));
+  await assert.rejects(runMoveWorker(paths), /回滚隔离副本与源目录不一致/);
+  assert.deepEqual(await fs.promises.readFile(path.join(quarantine, retained)), Buffer.alloc(4097, 5));
+  assert.deepEqual(await fs.promises.readFile(path.join(fixture.source, retained)), Buffer.alloc(4097, 1));
 }
 
 async function verifyAndroidMoveCompletesAcrossPostCommitWorkers({ forceCopy }) {
@@ -2851,7 +2926,8 @@ async function verifyMoveJobListApiAndRedaction() {
     getCoreDb: () => db,
     log: () => {},
     now: () => "2026-08-11T12:00:00.000Z",
-    schedule: () => {}
+    schedule: () => {},
+    runInBackground: () => {}
   });
   const insert = db.prepare(`
     INSERT INTO work_move_jobs (
@@ -2946,6 +3022,28 @@ async function verifyMoveJobListApiAndRedaction() {
   assert.equal(response?.payload?.job?.retryRequired, false, "accepted cleanup retry must consume the public retry signal");
   assert.equal(response?.payload?.job?.errorCode, "");
   assert.equal(JSON.stringify(response.payload).includes(absoluteSecret), false, "cleanup retry success must retain the sanitized route contract");
+
+  const failedRetryUrl = new URL("http://fixture/api/work-move-jobs/ops-failed/retry?expectedAttempts=1");
+  await routeWorksApi({ method: "POST" }, {}, failedRetryUrl, deps);
+  assert.equal(response?.status, 202);
+  assert.equal(response?.payload?.job?.attempts, 2);
+  db.prepare(`UPDATE work_move_jobs SET status = 'failed', phase = 'validation', error = ?, error_code = 'SECOND_FAILURE', version = version + 1
+    WHERE id = 'ops-failed'`).run(`second failure at ${absoluteSecret}`);
+  await routeWorksApi({ method: "POST" }, {}, failedRetryUrl, deps);
+  assert.equal(response?.status, 409, "an old management tab must not retry a failure from an attempt it has never seen");
+  assert.equal(response?.payload?.code, "WORK_MOVE_RETRY_CONFLICT");
+  assert.equal(response?.payload?.job?.attempts, 2);
+  assert.equal(response?.payload?.job?.errorCode, "SECOND_FAILURE");
+  assert.equal(JSON.stringify(response.payload).includes(absoluteSecret), false);
+  assert.equal(service.get("ops-failed").attempts, 2);
+  failedRetryUrl.searchParams.set("expectedAttempts", "1.5");
+  await routeWorksApi({ method: "POST" }, {}, failedRetryUrl, deps);
+  assert.equal(response?.status, 400, "an invalid attempt precondition must fail closed");
+  assert.equal(service.get("ops-failed").attempts, 2);
+  failedRetryUrl.searchParams.set("expectedAttempts", "2");
+  await routeWorksApi({ method: "POST" }, {}, failedRetryUrl, deps);
+  assert.equal(response?.status, 202, "an explicit retry of the current failure must still work");
+  assert.equal(response?.payload?.job?.attempts, 3);
 
   db.prepare(`
     UPDATE work_move_jobs
@@ -3280,7 +3378,7 @@ async function verifyClosePreservesCleanupCheckpoint() {
   db.close();
 }
 
-async function verifyJunctionEscapeIsRejected() {
+async function verifyWorkerTrustedPathBoundaries() {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "fanhao-move-junction-root-"));
   const outside = await fs.promises.mkdtemp(path.join(os.tmpdir(), "fanhao-move-junction-outside-"));
   temporaryRoots.push(root, outside);
@@ -3288,8 +3386,13 @@ async function verifyJunctionEscapeIsRejected() {
   await fs.promises.symlink(outside, junction, process.platform === "win32" ? "junction" : "dir");
   assert.throws(
     () => ensureRealPathWithinRoots(path.join(junction, "new-person"), [root], "目标人物文件夹"),
-    (error) => error?.statusCode === 400 && /链接|根目录/.test(error.message),
+    (error) => error?.statusCode === 400 && /经过链接后逃出资料库根目录/.test(error.message),
     "an existing junction ancestor must not project a write outside the library root"
+  );
+  assert.equal(ensureRealPathWithinRoots(root, [root]), path.resolve(root));
+  assert.throws(
+    () => ensureRealPathWithinRoots(path.dirname(root), [root]),
+    (error) => error?.statusCode === 400 && /不在资料库根目录内/.test(error.message)
   );
   assert.equal(ensureRealPathWithinRoots(path.join(root, "normal-person"), [root]), path.resolve(root, "normal-person"));
   const source = path.join(root, "source", "WORK-001");
@@ -3306,6 +3409,19 @@ async function verifyJunctionEscapeIsRejected() {
   }), /链接|根目录/);
   assert.equal(fs.existsSync(source), true, "junction rejection must happen before moving the source");
   assert.equal(fs.existsSync(path.join(outside, "WORK-001")), false, "junction rejection must not create an outside target");
+
+  const inRootTarget = path.join(root, "..valid-person", "WORK-001");
+  await fs.promises.mkdir(path.dirname(inRootTarget));
+  const moved = await runMoveWorker({
+    jobId: "in-root-dot-prefix-worker",
+    operation: "stage",
+    allowedRoots: [root],
+    sourcePath: source,
+    targetPath: inRootTarget,
+    stagingPath: `${inRootTarget}.staging`
+  });
+  assert.equal(moved.sourceRemoved, true);
+  assert.equal(await fs.promises.readFile(path.join(inRootTarget, "fixture.bin"), "utf8"), "fixture");
 }
 
 async function verifyConflictPayloadAndClientJobPropagation() {
@@ -3419,6 +3535,8 @@ try {
   await verifyCrashRecoveryFromPreparedCopy();
   await verifyPartialCleanupRecovery();
   await verifyRollbackOnDatabaseFailure();
+  await verifyRollbackResumesPartialTargetRemoval();
+  await verifyRollbackPreservesUnverifiedPartials();
   await verifyAndroidMoveCompletesAcrossPostCommitWorkers({ forceCopy: true });
   await verifyAndroidMoveCompletesAcrossPostCommitWorkers({ forceCopy: false });
   await verifyWorkerStartFenceBoundary("takeover");
@@ -3451,7 +3569,7 @@ try {
   await verifyMoveJobListApiAndRedaction();
   await verifyClosePreservesRollbackCheckpoint();
   await verifyClosePreservesCleanupCheckpoint();
-  await verifyJunctionEscapeIsRejected();
+  await verifyWorkerTrustedPathBoundaries();
   await verifyTargetParentJunctionSwapBlocksPublish();
   await verifyConflictPayloadAndClientJobPropagation();
   await verifyHttpResponsivenessDuringCopy();

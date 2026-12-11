@@ -31,7 +31,11 @@ try {
   await verifyPythonParity();
   await verifyWorkerGuards();
   await verifyDirectKernelGuard();
+  verifyDirectReimportMetadata();
   await verifyRealService();
+  await verifyQueuedTextSnapshot();
+  await verifyRuntimeDotPrefixedSource();
+  await verifyEmbeddedNulChapterIdentity();
   await verifyChildLifecycle();
   await verifyRuntimeDrain();
   await delay(5); assert.deepEqual(unhandled, []);
@@ -110,6 +114,39 @@ async function verifyDirectKernelGuard() {
     } else assert.equal(item.reader.bookMeta(item.id).catalogRevision, descriptor.catalogRevision);
     checks += 1;
   }
+}
+
+function verifyDirectReimportMetadata() {
+  const item = library();
+  const previous = { title: "旧书名", author: "旧作者", category: "旧分类", summary: "旧简介" };
+  const correction = { title: "新书名", author: "", category: "新分类", summary: "" };
+  const supplied = { title: "上传书名", author: "上传作者", category: "上传分类", summary: "上传简介" };
+  const correctedFields = (book) => Object.fromEntries(Object.keys(correction).map((key) => [key, book[key]]));
+  item.reader.updateBookMetadata(item.id, previous);
+  const originalRevision = item.reader.bookMeta(item.id).catalogRevision;
+  const editor = createNovelStore({ dbPath: item.dbPath });
+  const exec = DatabaseSync.prototype.exec;
+  let applied, armed = true;
+  DatabaseSync.prototype.exec = function (statement, ...args) {
+    if (armed && statement === "BEGIN IMMEDIATE") {
+      armed = false;
+      applied = editor.updateBookMetadata(item.id, correction);
+    }
+    return exec.call(this, statement, ...args);
+  };
+  let imported;
+  try { imported = item.reader.reimportBook(item.id, { text: nextText, ...supplied }); }
+  finally { DatabaseSync.prototype.exec = exec; editor.invalidate(); }
+  assert.equal(applied?.catalogRevision, originalRevision, "the real independent correction did not change the chapter revision");
+  assert.deepEqual(correctedFields(item.reader.bookMeta(item.id).book), correction, "the text commit must preserve the latest human correction");
+  assert.deepEqual(correctedFields(imported.book), correction);
+  assert.equal(imported.chapters.length, 3);
+  checks += 1;
+
+  const uncorrected = item.reader.uploadBook({ fileName: "intentionally-supplied.txt", text: originalText }).book;
+  const explicit = item.reader.reimportBook(uncorrected.id, { text: nextText, ...supplied });
+  assert.deepEqual(correctedFields(explicit.book), supplied, "explicit metadata still applies to an uncorrected book");
+  checks += 1;
 }
 
 async function verifyWorkerGuards() {
@@ -198,6 +235,186 @@ async function verifyRealService() {
   } catch (error) { try { lock.exec("ROLLBACK"); lock.close(); } catch {} throw error; }
   checks += 1;
   await writer.stop();
+}
+
+async function verifyQueuedTextSnapshot() {
+  const item = library();
+  const book = item.reader.uploadBook({ fileName: "queued-reimport.txt", text: originalText }).book;
+  const writer = writerFor(item);
+  await writer.start();
+  let admitted = 0;
+  const service = serviceFor(item, { novelStore: {
+    ...item.reader,
+    reimportBook(...args) { admitted += 1; return writer.reimportBook(...args); }
+  } });
+  const submit = (response, identity = {}) => {
+    const url = new URL(`http://fixture/api/novels/${book.id}/reimport`);
+    for (const [field, value] of Object.entries(identity)) url.searchParams.set(field, value);
+    return routeNovelApi({ method: "POST" }, response, url, {
+      novelStore: item.reader, reimportService: service, collectionService: {}, requireLocalAdmin: () => true,
+      readJsonBody: async () => ({ text: originalText }),
+      notFound: () => assert.fail("the original book is still available"),
+      sendJson: (target, status, data) => Object.assign(target, { status, data })
+    });
+  };
+  const assertAdmissionConflict = async (identity) => {
+    const before = admitted;
+    const response = {};
+    await submit(response, identity);
+    assert.equal(response.status, 409);
+    assert.equal(response.data.code, "NOVEL_REIMPORT_BOOK_CHANGED");
+    assert.equal(admitted, before, "a stale client identity must be rejected before scheduling a writer");
+    checks += 1;
+  };
+  const lock = new DatabaseSync(item.dbPath);
+  lock.exec("BEGIN IMMEDIATE");
+  let anotherImport, queuedRoute, realmRoute, locked = true;
+  try {
+    anotherImport = writer.reimportBook(book.id, { text: nextText });
+    await waitFor(() => writer.diagnostics().dispatched);
+    const response = {};
+    queuedRoute = submit(response);
+    await waitFor(() => writer.diagnostics().pending === 1);
+    lock.exec("ROLLBACK");
+    locked = false;
+    const committed = await anotherImport;
+    await queuedRoute;
+    assert.equal(response.status, 409, "a waiting text request must not overwrite another writer's new catalog");
+    assert.equal(response.data.code, "NOVEL_REIMPORT_BOOK_CHANGED");
+    const detail = item.reader.bookDetail(book.id);
+    assert.equal(detail.catalogRevision, committed.catalogRevision);
+    assert.equal(detail.chapters.length, 3);
+    assert.match(item.reader.chapterDetail(book.id, 3).chapter.content, /新增合成正文/);
+    checks += 1;
+    await assertAdmissionConflict({ catalogRevision: book.catalogRevision });
+
+    lock.exec("BEGIN IMMEDIATE");
+    locked = true;
+    const realmResponse = {};
+    realmRoute = submit(realmResponse);
+    await waitFor(() => writer.diagnostics().dispatched);
+    lock.prepare("UPDATE novel_meta SET value=? WHERE key='library_id'").run(crypto.randomUUID());
+    lock.exec("COMMIT");
+    locked = false;
+    await realmRoute;
+    assert.equal(realmResponse.status, 409, "the same catalog revision in another library cannot adopt an older reimport");
+    assert.equal(realmResponse.data.code, "NOVEL_REIMPORT_BOOK_CHANGED");
+    assert.match(realmResponse.data.error, /小说库来源已变化/);
+    const current = item.reader.bookMeta(book.id);
+    assert.equal(current.catalogRevision, detail.catalogRevision);
+    assert.notEqual(current.sourceRealm, detail.sourceRealm);
+    await assertAdmissionConflict({ sourceRealm: detail.sourceRealm });
+
+    const freshResponse = {};
+    await submit(freshResponse, { sourceRealm: current.sourceRealm, catalogRevision: current.catalogRevision });
+    assert.equal(freshResponse.status, 200, "a fresh request still reimports against the current library and revision");
+    assert.equal(item.reader.bookDetail(book.id).chapters.length, 2);
+    const legacyResponse = {};
+    await submit(legacyResponse);
+    assert.equal(legacyResponse.status, 200, "legacy requests can still omit the identity preconditions");
+    checks += 1;
+  } finally {
+    if (locked) lock.exec("ROLLBACK");
+    lock.close();
+    await Promise.allSettled([anotherImport, queuedRoute, realmRoute]);
+    await service.stop();
+    await writer.stop();
+  }
+}
+
+async function verifyRuntimeDotPrefixedSource() {
+  for (const relativeFile of ["..序章.txt", path.join("..附录", "正文.txt")]) {
+    const item = library({ relativeFile });
+    encodeFile(item.file, nextText, "utf-8");
+    const artifactRoot = newArtifactRoot();
+    const runtime = createNovelsRuntime({
+      dbPath: item.dbPath, projectRoot, readJsonBody: async () => ({}),
+      notFound: () => assert.fail("the actual scan registered this book"),
+      sendJson: (response, status, data) => Object.assign(response, { status, data }),
+      collectionServiceFactory: () => ({ start: async () => {}, stop: async () => {} }),
+      reimportServiceOptions: { artifactRoot }
+    });
+    const route = async (method, suffix) => {
+      const response = {};
+      assert.equal(await runtime.routeApi({ method }, response, new URL(`http://fixture/api/novels/${item.id}${suffix}`)), true);
+      return response;
+    };
+    try {
+      await runtime.start();
+      const imported = await route("POST", "/reimport");
+      assert.equal(imported.status, 200, `${relativeFile} is a descendant that Python already scanned`);
+      assert.equal(imported.data.book.chapterCount, 3);
+      const chapter = await route("GET", "/chapters/3");
+      assert.equal(chapter.status, 200);
+      assert.match(chapter.data.chapter.content, /新增合成正文😀/u);
+      assert.equal(fs.existsSync(artifactRoot), false);
+
+      const outsideRoot = path.join(path.dirname(item.sourceRoot), "..邻近目录");
+      fs.mkdirSync(outsideRoot);
+      const outside = path.join(outsideRoot, "正文.txt");
+      encodeFile(outside, originalText, "utf-8");
+      sql(item.dbPath, db => db.prepare("UPDATE novel_books SET source_path=? WHERE id=?").run(outside, item.id));
+      const rejected = await route("POST", "/reimport");
+      assert.equal(rejected.status, 400, "a sibling TXT remains outside the registered source root");
+      assert.equal(runtime.store.bookMeta(item.id).catalogRevision, chapter.data.catalogRevision);
+      assert.equal(runtime.store.bookMeta(item.id).book.chapterCount, 3);
+      checks += 1;
+    } finally { await runtime.stop(); }
+  }
+}
+
+async function verifyEmbeddedNulChapterIdentity() {
+  const storedText = originalText.replace("合成正文乙。", "合成正文乙。\0附加尾段𠀀。");
+  const results = [];
+  for (const removeTail of [false, true]) {
+    const item = library({ sourceText: storedText });
+    const openRuntime = () => createNovelsRuntime({
+      dbPath: item.dbPath, projectRoot, readJsonBody: async ({ body }) => body ?? {},
+      notFound: () => assert.fail("the actual scan registered this book"),
+      sendJson: (response, status, data) => Object.assign(response, { status, data }),
+      collectionServiceFactory: () => ({ start: async () => {}, stop: async () => {} }),
+      reimportServiceOptions: { artifactRoot: newArtifactRoot() }
+    });
+    const route = async (runtime, method, suffix, body) => {
+      const response = {};
+      assert.equal(await runtime.routeApi({ method, body }, response, new URL(`http://fixture/api/novels/${item.id}${suffix}`)), true);
+      assert.equal(response.status, 200, `${method} ${suffix}: ${JSON.stringify(response.data)}`);
+      return response.data;
+    };
+    const runtime = openRuntime();
+    let before, bookAfterWrite;
+    try {
+      await runtime.start();
+      before = await route(runtime, "GET", "");
+      assert.equal((await route(runtime, "GET", "/chapters/2")).chapter.content, "合成正文乙。\0附加尾段𠀀。");
+      await route(runtime, "POST", "/progress", modern(before, 2, 0.42));
+      if (removeTail) fs.writeFileSync(item.file, originalText, "utf8");
+      bookAfterWrite = (await route(runtime, "POST", "/reimport")).book;
+      assert.notEqual(bookAfterWrite.catalogRevision, before.catalogRevision);
+    } finally { await runtime.stop(); }
+
+    const reopened = openRuntime();
+    try {
+      await reopened.start();
+      const after = await route(reopened, "GET", "");
+      const chapter = (await route(reopened, "GET", "/chapters/2")).chapter;
+      assert.equal(chapter.content, removeTail ? "合成正文乙。" : "合成正文乙。\0附加尾段𠀀。");
+      assert.equal(after.chapters[0].id, before.chapters[0].id, "the ordinary chapter stays linked");
+      assert.equal(after.catalogRevision, bookAfterWrite.catalogRevision);
+      assert.deepEqual(after.book.progress, bookAfterWrite.progress);
+      assert.deepEqual(after.book.progressRecovery, bookAfterWrite.progressRecovery);
+      results.push({
+        retained: chapter.id === before.chapters[1].id,
+        ratio: after.book.progress?.scrollRatio ?? null,
+        review: after.book.progressRecovery?.reason ?? null
+      });
+    } finally { await reopened.stop(); }
+    checks += 1;
+  }
+  assert.deepEqual(results, [
+    { retained: true, ratio: 0.42, review: null },
+    { retained: false, ratio: null, review: "content_changed" }
+  ], "unchanged full bodies retain progress, but deleting the text after a NUL requires review");
 }
 
 async function verifyChildLifecycle() {
@@ -329,11 +546,13 @@ async function verifyRuntimeDrain() {
   } finally { await runtime.stop(); }
 }
 
-function library({ encoding = "utf-8", folderAuthor = false, second = false } = {}) {
+function library({ encoding = "utf-8", folderAuthor = false, second = false, relativeFile = "《合成书籍》精校.txt", sourceText = originalText } = {}) {
   const base = path.join(temporary, `library-${++sequence}`); fs.mkdirSync(base);
   const sourceRoot = path.join(base, folderAuthor ? "小说" : "合成目录"); fs.mkdirSync(sourceRoot);
   const folder = folderAuthor ? path.join(sourceRoot, "文件夹作者") : sourceRoot; if (folderAuthor) fs.mkdirSync(folder);
-  const file = path.join(folder, "《合成书籍》精校.txt"); encodeFile(file, encodingText(originalText, encoding), encoding);
+  const file = path.join(folder, relativeFile);
+  if (path.dirname(file) !== folder) fs.mkdirSync(path.dirname(file), { recursive: true });
+  encodeFile(file, encodingText(sourceText, encoding), encoding);
   if (second) {
     encodeFile(path.join(folder, "另一合成书籍.txt"), originalText, encoding);
     encodeFile(path.join(folder, "第三合成书籍.txt"), originalText, encoding);

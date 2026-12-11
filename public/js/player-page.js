@@ -6,13 +6,13 @@ import { createPlaybackTimeJumpControl } from "./player-time-jump.js";
 import { createPlayerBookmarks } from "./player-bookmarks.js?v=20261113-player-bookmarks-01";
 import { canManageWebLibrary, captureWebAccount } from "../platform/accounts/session-context.js";
 import { publishWatchHistoryChange } from "./watch-history-change.js";
-import { createPlayerEpisodeNavigation } from "./player-episode-navigation.js?v=20261113-episode-picker-01";
+import { createPlayerEpisodeNavigation } from "./player-episode-navigation.js?v=20261202-episode-position-01";
 import {
   createWorkMoveCleanupRetryGuard,
   fetchWorkMoveJobWithBackoff,
   workMoveCleanupRetryRequired
 } from "../modules/fanhao/work-move-polling.js?v=20260811-work-move-ops-02";
-import { createCompletedWorkMoveReloader } from "../modules/fanhao/work-move-completion.js?v=20260811-work-move-ops-01";
+import { createCompletedWorkMoveReloader } from "../modules/fanhao/work-move-completion.js?v=20261202-move-detail-owner-01";
 import { createSubtitleControls } from "../modules/fanhao/subtitle-controls.js?v=20261114-player-subtitles-01";
 import { matchWorkCodePrefix } from "../modules/fanhao/work-code-prefix.js";
 import {
@@ -25,6 +25,7 @@ import {
 
 const api = createApiClient();
 const playInfoRequests = createLatestRequestGate();
+const moveRecoveryRequests = createLatestRequestGate();
 const params = new URLSearchParams(window.location.search);
 const workId = params.get("workId") || "";
 const mediaId = params.get("mediaId") || "";
@@ -40,6 +41,8 @@ let episodeReturnPath = "";
 const els = {
   title: document.querySelector("#playerTitle"),
   notice: document.querySelector("#playerNotice"),
+  noticeMessage: document.querySelector("#playerNoticeMessage"),
+  retrySource: document.querySelector("#playerRetrySource"),
   stage: document.querySelector(".player-stage"),
   video: document.querySelector("#playerVideo"),
   seekControl: document.querySelector("#playerSeekControl"),
@@ -95,6 +98,10 @@ const episodeNavigation = createPlayerEpisodeNavigation({
 });
 
 let currentWork = null;
+let startupSourceRead = null;
+let startupSourceInterrupted = false;
+let initialWorkSelection = null;
+let startupWorkInterrupted = false;
 let renderedFilesWork = null;
 let renderedFileVideos = null;
 let renderedFileRows = [];
@@ -110,7 +117,9 @@ let playbackPreparationFailed = false;
 let progressTimer = null;
 let lastProgressReport = 0;
 let lastKeepaliveProgress = null;
+let pendingSeekProgress = null;
 const sessionResumePositions = new Map();
+const pendingProgressResets = new Map();
 const progressSessionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 let progressSequence = 0;
 let playbackOffset = 0;
@@ -125,9 +134,10 @@ let pointerMoveFrame = null;
 let sidebarCollapsed = false;
 let streamNeedsActivation = false;
 let pendingMoveJob = null;
-let pendingMoveRequestKey = "";
+let pendingMoveRequest = null;
+let moveActionPending = false;
 let movePollController = null;
-let startupMoveRecoveryPending = false;
+let moveRecoveryPending = false;
 let moveRecoveryNotice = "";
 let playbackSourceController = null;
 let replayedSource = null;
@@ -163,7 +173,7 @@ const completedMoveReloader = createCompletedWorkMoveReloader({
   api,
   getCurrentWork: () => currentWork,
   applyWork: applyCurrentWorkDetails,
-  showReloadFailure: () => showMoveRecoveryNotice("迁移已完成，但刷新作品资料失败。请手动刷新页面后重试。")
+  showReloadFailure: () => showMoveRecoveryNotice("迁移已完成，但刷新作品资料失败。可重试刷新。")
 });
 
 const PLYR_DIRECT_CONTROLS = ["play-large", "play", "mute", "volume", "current-time", "duration", "progress", "fullscreen"];
@@ -220,10 +230,7 @@ els.correctActor?.addEventListener("click", () => {
   correctCurrentActorFromFolder();
 });
 
-els.moveToPerson?.addEventListener("click", () => {
-  if (pendingMoveJob?.id) resumePendingMoveJob();
-  else moveCurrentWorkToPerson();
-});
+els.moveToPerson?.addEventListener("click", handleMoveAction);
 
 els.toggleSidebar?.addEventListener("click", () => {
   setSidebarCollapsed(!sidebarCollapsed, { persist: true });
@@ -286,16 +293,27 @@ els.playbackRate?.addEventListener("change", () => {
 });
 
 window.addEventListener("beforeunload", flushPlaybackProgress);
+els.retrySource.addEventListener("click", () => {
+  if (!els.retrySource.hidden) void load();
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") flushPlaybackProgress();
 });
 window.addEventListener("pagehide", () => {
   flushPlaybackProgress();
+  if (startupSourceRead) {
+    const request = startupSourceRead;
+    startupSourceRead = null;
+    startupSourceInterrupted = true;
+    request.abort();
+  }
   episodeNavigation.suspend();
   timeLinkControl.invalidate();
   timeJumpControl.invalidate();
   bookmarks.setAvailable(false);
-  pagePlaybackSnapshot = tagCorrection?.released ? tagCorrection.playback : capturePlaybackSnapshot();
+  startupWorkInterrupted ||= Boolean(initialWorkSelection?.isCurrent());
+  pagePlaybackSnapshot = startupWorkInterrupted ? null
+    : tagCorrection?.released ? tagCorrection.playback : capturePlaybackSnapshot();
   if (tagCorrection) {
     tagCorrection.read.abort();
     tagCorrection = null;
@@ -304,12 +322,26 @@ window.addEventListener("pagehide", () => {
   playInfoRequests.cancel();
   resetPlaybackSource();
   stopProgressTimer();
+  moveRecoveryRequests.cancel();
+  moveRecoveryPending = false;
   movePollController?.abort();
   subtitleControls.reset();
 });
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) {
+    if (!currentWork) {
+      if (startupSourceInterrupted) {
+        startupSourceInterrupted = false;
+        void load();
+      }
+      return;
+    }
     void episodeNavigation.refresh();
+    if (startupWorkInterrupted) {
+      startupWorkInterrupted = false;
+      void playInitialWorkVideo(false).catch(error => showNotice(error.message || "读取作品失败"));
+      return;
+    }
     restoreMoveJobEntry();
     const snapshot = pagePlaybackSnapshot;
     pagePlaybackSnapshot = null;
@@ -534,51 +566,67 @@ function playbackBookmarkContext() {
 }
 
 async function load() {
-  if (!workId && !mediaId && !(diskDrive && diskPath)) {
+  if (startupSourceRead || currentWork) return;
+  const disk = Boolean(diskDrive && diskPath);
+  const gallery = !disk && Boolean(mediaId);
+  if (!disk && !gallery && !workId) {
     showNotice("缺少 workId、mediaId 或磁盘视频路径");
     return;
   }
+  const sourcePath = disk ? `/api/disk-usage/item?${new URLSearchParams({ drive: diskDrive, path: diskPath })}`
+    : gallery ? `/api/gallery-media/${encodeURIComponent(mediaId)}` : `/api/works/${encodeURIComponent(workId)}`;
+  const request = new AbortController();
+  startupSourceRead = request;
+  showNotice("正在读取作品", { retry: !els.retrySource.hidden });
+  els.retrySource.setAttribute("aria-disabled", "true");
+  let details;
   try {
-    if (diskDrive && diskPath) {
-      await loadDiskUsageMedia();
+    const data = await api(sourcePath, { signal: request.signal, cache: "no-store" });
+    if (startupSourceRead !== request) return;
+    details = gallery ? data?.item : data?.work;
+    if (!details || typeof details !== "object" || Array.isArray(details)) throw new Error("媒体资料响应不完整");
+  } catch (error) {
+    if (startupSourceRead === request && error?.code !== "ACCOUNT_CHANGED") {
+      showNotice(error?.message || "读取媒体资料失败", { retry: true });
+    }
+    return;
+  } finally {
+    if (startupSourceRead === request) {
+      startupSourceRead = null;
+      els.retrySource.removeAttribute("aria-disabled");
+    }
+  }
+
+  els.retrySource.hidden = true;
+  try {
+    if (gallery) {
+      await openGalleryMedia(details);
       return;
     }
-    if (mediaId) {
-      await loadGalleryMedia();
-      return;
-    }
-    const data = await api(`/api/works/${encodeURIComponent(workId)}`);
-    startupMoveRecoveryPending = true;
-    applyCurrentWorkDetails(data.work);
+    applyCurrentWorkDetails(details);
+    await playInitialWorkVideo(disk);
+  } catch (error) {
+    showNotice(error.message || "读取作品失败");
+  }
+}
+
+async function playInitialWorkVideo(disk) {
+  if (!disk) {
     const initialSelection = playInfoRequests.begin();
+    initialWorkSelection = initialSelection;
     showNotice("正在准备播放");
     document.documentElement.classList.remove("app-module-loading");
     try {
       await restoreMoveJobEntry();
       if (!initialSelection.isCurrent()) return;
     } finally {
+      if (initialWorkSelection === initialSelection) initialWorkSelection = null;
       initialSelection.finish();
-      startupMoveRecoveryPending = false;
-      updateMoveToPersonButton();
     }
-    const video = selectInitialVideo(currentWork);
-    if (!video) {
-      showNotice("这个作品没有可播放的视频");
-      return;
-    }
-    await playVideo(video);
-  } catch (error) {
-    showNotice(error.message || "读取作品失败");
   }
-}
-
-async function loadDiskUsageMedia() {
-  const query = new URLSearchParams({ drive: diskDrive, path: diskPath });
-  const data = await api(`/api/disk-usage/item?${query}`);
-  applyCurrentWorkDetails(data.work);
   const video = selectInitialVideo(currentWork);
   if (!video) {
-    showNotice("这个磁盘文件不可播放");
+    showNotice(disk ? "这个磁盘文件不可播放" : "这个作品没有可播放的视频");
     return;
   }
   await playVideo(video);
@@ -599,10 +647,9 @@ function setStreamPending(pending) {
   if (els.streamStart) els.streamStart.hidden = !active;
 }
 
-async function loadGalleryMedia() {
-  const data = await api(`/api/gallery-media/${encodeURIComponent(mediaId)}`);
-  episodeReturnPath = episodeNavigation.open(data.item, { mediaId, returnTo, position: params.get("episodePosition") });
-  currentWork = galleryMediaAsWork(data.item);
+async function openGalleryMedia(media) {
+  episodeReturnPath = episodeNavigation.open(media, { mediaId, returnTo, position: params.get("episodePosition") });
+  currentWork = galleryMediaAsWork(media);
   document.title = `${currentWork.title} - FanHao`;
   els.title.textContent = currentWork.title;
   renderFiles(currentWork);
@@ -682,8 +729,15 @@ function selectInitialVideo(work) {
 }
 
 function applyCurrentWorkDetails(work) {
+  const selectedVideo = work.videos?.find((video) => video.id === currentVideo?.id);
+  const activeFileRemoved = currentVideo && !selectedVideo
+    && (playbackSourceController !== null || pendingSourcePosition !== null);
+  if (activeFileRemoved) {
+    reportProgress(null, { force: true });
+    stopCurrentPlayback();
+  }
   currentWork = work;
-  currentVideo = (currentWork.videos || []).find((video) => video.id === currentVideo?.id) || selectInitialVideo(currentWork);
+  currentVideo = activeFileRemoved ? null : selectedVideo || selectInitialVideo(currentWork);
   document.title = `${currentWork.title} - FanHao`;
   els.title.textContent = currentWork.title;
   renderFiles(currentWork);
@@ -693,6 +747,7 @@ function applyCurrentWorkDetails(work) {
   updateCorrectActorButton();
   updateMoveToPersonButton();
   updateOpenFileButton();
+  if (activeFileRemoved) showNotice(work.videos?.length ? "当前文件已移除，请选择其他文件" : "这个作品没有可播放的视频");
 }
 
 function renderFiles(work) {
@@ -875,6 +930,7 @@ function handlePlayerEnded() {
 
 async function playVideo(video, options = {}) {
   reportProgress(null, { force: true });
+  if (currentVideo?.id !== video.id) pendingSeekProgress = null;
   timeLinkControl.invalidate();
   timeJumpControl.invalidate();
   bookmarks.setAvailable(false);
@@ -905,12 +961,12 @@ async function playVideo(video, options = {}) {
   playbackOffset = 0;
   isSeeking = false;
   const savedProgress = video.progress || (currentWork.progress?.videoId === video.id ? currentWork.progress : null);
-  const savedPosition = sessionResumePositions.get(video.id) ?? Number(savedProgress?.position);
+  const savedPosition = Number(savedProgress?.position);
   const requestedResumePosition = Number(options.resumePosition !== undefined ? options.resumePosition
     : (linkPosition ?? undefined));
   const resumePosition = Number.isFinite(requestedResumePosition)
     ? Math.max(0, requestedResumePosition)
-    : (savedPosition > 5 ? savedPosition : 0);
+    : sessionResumePositions.get(video.id) ?? (savedPosition > 5 ? savedPosition : 0);
   pendingSourcePosition = resumePosition;
   pendingSourceAutoPlay = options.autoPlay !== false;
   setPlyrLayoutMode(false);
@@ -1273,7 +1329,7 @@ function seekTo(position) {
   if (!currentVideo || !currentPlayInfo || !els.video) return;
   progressDeferredUntilPlayback = false;
   const target = clampSeekTime(position);
-  const progressOptions = { force: true, resetAtStart: target === 0 };
+  const progressOptions = { force: true, explicitSeek: true, resetAtStart: target === 0 };
   if (pendingLinkStart !== null && pendingLinkVideoId === currentVideo.id) pendingLinkStart = target;
   const wasPaused = els.video.paused;
   isSeeking = false;
@@ -1843,14 +1899,14 @@ function capturePlaybackSnapshot() {
 
 async function restorePlaybackSnapshot(snapshot) {
   if (!snapshot?.videoId || !currentWork) return;
-  const video = (currentWork.videos || []).find((item) => item.id === snapshot.videoId) || selectInitialVideo(currentWork);
+  const originalVideo = (currentWork.videos || []).find((item) => item.id === snapshot.videoId);
+  const video = originalVideo || selectInitialVideo(currentWork);
   if (!video) return;
   if (Number.isFinite(snapshot.volume)) els.video.volume = snapshot.volume;
   els.video.muted = snapshot.muted;
   await playVideo(video, {
-    resumePosition: snapshot.position,
     autoPlay: snapshot.autoPlay,
-    deferProgress: snapshot.deferProgress && video.id === snapshot.videoId
+    ...(originalVideo ? { resumePosition: snapshot.position, deferProgress: snapshot.deferProgress } : {})
   });
 }
 
@@ -1920,12 +1976,14 @@ function updateMoveToPersonButton() {
   if (!els.moveToPerson) return;
   const available = canManageWebLibrary() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
   els.moveToPerson.hidden = !available;
-  els.moveToPerson.disabled = !available || startupMoveRecoveryPending;
-  els.moveToPerson.textContent = pendingMoveJob?.status === "blocked" ? "迁移需处理" : pendingMoveJob?.id ? "恢复迁移" : "迁移演员";
+  els.moveToPerson.disabled = !available || moveRecoveryPending || moveActionPending;
+  els.moveToPerson.textContent = pendingMoveJob?.status === "blocked" ? "迁移需处理"
+    : pendingMoveJob?.status === "completed" ? "刷新作品资料" : pendingMoveJob?.id ? "恢复迁移"
+    : pendingMoveRequest ? "核对迁移" : "迁移演员";
   els.moveToPerson.title = available
     ? moveRecoveryNotice || (pendingMoveJob?.id
       ? pendingMoveJob.status === "blocked" ? `任务 ${pendingMoveJob.id} 已阻断，需要人工检查` : `继续任务 ${pendingMoveJob.id}`
-      : "移动作品文件夹，并把作品分配给指定人物")
+      : pendingMoveRequest ? "按原提交编号核对迁移结果" : "移动作品文件夹，并把作品分配给指定人物")
     : "";
 }
 
@@ -2351,8 +2409,26 @@ function createMoveField(labelText, control) {
   return label;
 }
 
+async function handleMoveAction() {
+  if (moveActionPending || moveRecoveryPending || !canManageWebLibrary()) return;
+  moveActionPending = true;
+  els.moveToPerson.disabled = true;
+  moveRecoveryNotice = "";
+  try {
+    if (pendingMoveJob?.id) await resumePendingMoveJob();
+    else if (pendingMoveRequest) await recoverPendingMoveRequest();
+    else await moveCurrentWorkToPerson();
+  } catch (error) {
+    if (error?.name !== "AbortError") showMoveRecoveryNotice(error.message || "迁移作品失败");
+  } finally {
+    moveActionPending = false;
+    updateMoveToPersonButton();
+  }
+}
+
 async function moveCurrentWorkToPerson() {
   if (!els.moveToPerson || !currentWork?.id || currentWork.missingLocal || !canManageWebLibrary()) return;
+  const account = captureWebAccount();
   let target = null;
   try {
     target = await openMovePersonDialog();
@@ -2378,49 +2454,63 @@ async function moveCurrentWorkToPerson() {
   ].filter((line) => line !== "").join("\n");
   if (!window.confirm(message)) return;
 
-  const originalText = els.moveToPerson.textContent;
-  els.moveToPerson.disabled = true;
   els.moveToPerson.textContent = "释放播放";
   stopCurrentPlayback();
   await delay(1800);
+  const currentAccount = captureWebAccount();
+  if (currentAccount.owner !== account.owner || currentAccount.revision !== account.revision) {
+    throw new Error("账号已切换，请在当前账号中重新选择迁移目标。");
+  }
   els.moveToPerson.textContent = "迁移中";
+  const idempotencyKey = globalThis.crypto?.randomUUID?.() || `move-${workId}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const body = target.mode === "create"
+    ? { createPerson: target.createPerson, idempotencyKey }
+    : { personId: target.personId, targetDirectory: target.targetDirectory || "", idempotencyKey };
+  const request = { key: idempotencyKey, body, owner: account.owner };
+  rememberMoveRequest(request);
+  const data = await submitMoveRequest(request);
+  const completedJob = await waitForWorkMoveJob(data.job);
+  if (await applyCompletedMoveJob(completedJob)) {
+    showNotice(`已迁移到：${targetPerson?.name || target.personId || target.createPerson?.name}`);
+  }
+}
+
+async function submitMoveRequest(request) {
+  if (captureWebAccount().owner !== request.owner) throw new Error("账号已切换，请返回原账号核对迁移。");
   try {
-    const idempotencyKey = globalThis.crypto?.randomUUID?.() || `move-${currentWork.id}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    rememberMoveRequestKey(idempotencyKey);
-    let data;
-    try {
-      data = await api(`/api/works/${encodeURIComponent(currentWork.id)}/move-to-person`, {
-        method: "POST",
-        body: target.mode === "create"
-          ? { createPerson: target.createPerson, idempotencyKey }
-          : { personId: target.personId, targetDirectory: target.targetDirectory || "", idempotencyKey }
-      });
-    } catch (error) {
-      if (error.job?.id) data = { job: error.job };
-      else {
-        const recoveredJob = await findMoveJobForWork(idempotencyKey);
-        if (!recoveredJob) {
-          clearRememberedMoveRequest();
-          throw error;
-        }
-        data = { job: recoveredJob };
-      }
-    }
-    rememberMoveJob(data.job);
-    const completedJob = await waitForWorkMoveJob(data.job);
-    if (await applyCompletedMoveJob(completedJob)) {
-      showNotice(`已迁移到：${targetPerson?.name || target.personId || target.createPerson?.name}`);
-    }
+    const data = await api(`/api/works/${encodeURIComponent(workId)}/move-to-person`, { method: "POST", body: request.body });
+    if (!validMoveJob(data?.job)) throw new Error("服务没有返回文件移动任务");
+    return data;
   } catch (error) {
-    if (error?.name === "AbortError") return;
-    els.moveToPerson.textContent = "迁移失败";
-    els.moveToPerson.title = error.message || "迁移失败";
-    showNotice(error.message || "迁移作品失败");
-    window.setTimeout(() => {
-      els.moveToPerson.textContent = originalText;
-      els.moveToPerson.disabled = false;
-      updateMoveToPersonButton();
-    }, 2200);
+    if (validMoveJob(error.job)) return { job: error.job };
+    const status = error.statusCode ?? error.status;
+    if (error.code === "ACCOUNT_CHANGED") throw error;
+    if (status >= 400 && status < 500 && status !== 408) {
+      clearRememberedMoveRequest();
+      throw error;
+    }
+    const job = await findMoveJobForWork(request.key);
+    if (job) return { job };
+    throw new Error("迁移提交结果尚未确认，请核对原请求。");
+  }
+}
+
+async function recoverPendingMoveRequest() {
+  const request = pendingMoveRequest;
+  if (request.body && captureWebAccount().owner !== request.owner) throw new Error("账号已切换，请返回原账号核对迁移。");
+  let job = await findMoveJobForWork(request.key);
+  if (!job) {
+    if (!request.body) {
+      clearRememberedMoveRequest();
+      showMoveRecoveryNotice("暂未查到原迁移任务，请重新选择目标后提交。");
+      return;
+    }
+    if (!window.confirm("暂未查到迁移回执。使用原目标和原提交编号重试？")) return;
+    job = (await submitMoveRequest(request)).job;
+  }
+  rememberMoveJob(job);
+  if (job.status === "completed") {
+    if (await applyCompletedMoveJob(job)) showMoveRecoveryNotice("迁移任务已完成");
   }
 }
 
@@ -2442,7 +2532,9 @@ async function waitForWorkMoveJob(initialJob) {
       }
       if (workMoveCleanupRetryRequired(job)) {
         job = await retryCleanupIfRequired(job);
+        controller.signal.throwIfAborted();
         rememberMoveJob(job);
+        continue;
       }
       const percent = Math.max(0, Math.min(100, Math.round(Number(job.progress || 0) * 100)));
       els.moveToPerson.textContent = job.phase === "cleanup" ? "清理源目录" : percent > 0 ? `迁移中 ${percent}%` : "迁移中";
@@ -2453,10 +2545,10 @@ async function waitForWorkMoveJob(initialJob) {
         signal: controller.signal,
         wait: abortableDelay
       });
-      job = payload.job;
+      controller.signal.throwIfAborted();
+      job = requireMoveJob(payload?.job, job.id);
       rememberMoveJob(job);
     }
-    clearRememberedMoveJob();
     return job;
   } finally {
     if (movePollController === controller) movePollController = null;
@@ -2490,21 +2582,36 @@ function rememberMoveJob(job) {
   updateMoveToPersonButton();
 }
 
-function rememberMoveRequestKey(idempotencyKey) {
-  const value = String(idempotencyKey || "").trim();
-  if (!value || !ACTIVE_MOVE_REQUEST_STORAGE_KEY) return;
-  pendingMoveRequestKey = value;
+function moveRequestStorageKey(owner) {
+  return `${ACTIVE_MOVE_REQUEST_STORAGE_KEY}.${encodeURIComponent(owner || "guest")}`;
+}
+
+function rememberMoveRequest(request) {
+  pendingMoveRequest = request;
   try {
-    window.localStorage.setItem(ACTIVE_MOVE_REQUEST_STORAGE_KEY, value);
+    window.localStorage.setItem(moveRequestStorageKey(request.owner), JSON.stringify(request.body));
   } catch {}
 }
 
 function clearRememberedMoveRequest() {
-  pendingMoveRequestKey = "";
-  if (!ACTIVE_MOVE_REQUEST_STORAGE_KEY) return;
+  const request = pendingMoveRequest;
+  pendingMoveRequest = null;
+  if (!request) return;
   try {
-    window.localStorage.removeItem(ACTIVE_MOVE_REQUEST_STORAGE_KEY);
+    window.localStorage.removeItem(request.body ? moveRequestStorageKey(request.owner) : ACTIVE_MOVE_REQUEST_STORAGE_KEY);
   } catch {}
+}
+
+function readRememberedMoveRequest() {
+  try {
+    const owner = captureWebAccount().owner;
+    const body = JSON.parse(window.localStorage.getItem(moveRequestStorageKey(owner)) || "null");
+    if (typeof body?.idempotencyKey === "string" && body.idempotencyKey && (body.personId || body.createPerson)) {
+      return { key: body.idempotencyKey, body, owner };
+    }
+    const key = window.localStorage.getItem(ACTIVE_MOVE_REQUEST_STORAGE_KEY);
+    return key ? { key } : null;
+  } catch { return null; }
 }
 
 function clearRememberedMoveJob() {
@@ -2521,49 +2628,80 @@ function clearRememberedMoveJob() {
 async function findMoveJobForWork(idempotencyKey = "", signal = undefined) {
   const suffix = idempotencyKey ? `?idempotencyKey=${encodeURIComponent(idempotencyKey)}` : "";
   const payload = await api(`/api/works/${encodeURIComponent(workId)}/move-job${suffix}`, { signal });
-  return payload.job || null;
+  if (payload?.job === null) return null;
+  if (!validMoveJob(payload?.job)) throw new Error("未收到有效的迁移任务回执");
+  return payload.job;
+}
+
+function validMoveJob(job) {
+  return typeof job?.id === "string" && Boolean(job.id.trim()) && typeof job.status === "string" && Boolean(job.status)
+    && (!job.workId || String(job.workId) === workId);
+}
+
+function requireMoveJob(job, jobId) {
+  if (!validMoveJob(job) || job.id !== jobId) throw new Error("未收到有效的迁移任务回执");
+  return job;
 }
 
 async function restoreMoveJobEntry() {
-  if (!ACTIVE_MOVE_STORAGE_KEY || !canManageWebLibrary()) return;
+  if (!ACTIVE_MOVE_STORAGE_KEY || !canManageWebLibrary() || moveActionPending) return;
+  const request = moveRecoveryRequests.begin();
+  movePollController?.abort();
+  moveRecoveryPending = true;
   moveRecoveryNotice = "";
+  updateMoveToPersonButton();
   let jobId = "";
   try {
     jobId = window.localStorage.getItem(ACTIVE_MOVE_STORAGE_KEY) || "";
-    pendingMoveRequestKey = window.localStorage.getItem(ACTIVE_MOVE_REQUEST_STORAGE_KEY) || "";
   } catch {}
+  pendingMoveRequest ||= readRememberedMoveRequest();
   try {
     let job = null;
     if (jobId) {
       try {
-        const payload = await api(`/api/work-move-jobs/${encodeURIComponent(jobId)}`);
-        job = payload.job || null;
+        const payload = await api(`/api/work-move-jobs/${encodeURIComponent(jobId)}`, { signal: request.signal });
+        if (!request.isCurrent()) return;
+        job = requireMoveJob(payload?.job, jobId);
       } catch (error) {
-        if (error?.statusCode !== 404) throw error;
+        if (!request.isCurrent()) return;
+        if (error?.statusCode !== 404) {
+          pendingMoveJob ||= { id: jobId, workId, status: "unknown" };
+          throw error;
+        }
       }
     }
-    if (!job && pendingMoveRequestKey) job = await findMoveJobForWork(pendingMoveRequestKey);
-    if (!job) job = await findMoveJobForWork();
+    if (!job && pendingMoveRequest) {
+      job = await findMoveJobForWork(pendingMoveRequest.key, request.signal);
+      // A successful early lookup can precede the original POST's commit.
+      if (!request.isCurrent() || !job) return;
+    }
+    if (!job) job = await findMoveJobForWork("", request.signal);
+    if (!request.isCurrent()) return;
     if (!job) {
       clearRememberedMoveJob();
       return;
     }
+    rememberMoveJob(job);
     if (job.status === "completed") {
-      await applyCompletedMoveJob(job);
-      clearRememberedMoveJob();
+      await applyCompletedMoveJob(job, request.signal);
       return;
     }
     if (workMoveCleanupRetryRequired(job)) {
-      rememberMoveJob(job);
       const completed = await waitForWorkMoveJob(job);
-      if (await applyCompletedMoveJob(completed)) showMoveRecoveryNotice("迁移任务已恢复并完成");
-      return;
+      if (request.isCurrent() && await applyCompletedMoveJob(completed, request.signal) && request.isCurrent()) {
+        showMoveRecoveryNotice("迁移任务已恢复并完成");
+      }
     }
-    rememberMoveJob(job);
   } catch (error) {
-    if (error?.statusCode === 404) clearRememberedMoveJob();
+    if (!request.isCurrent() || error?.name === "AbortError") return;
+    if (error?.statusCode === 404 && !pendingMoveRequest) clearRememberedMoveJob();
     else {
       showMoveRecoveryNotice(error.message || "恢复迁移任务失败");
+    }
+  } finally {
+    if (request.isCurrent()) {
+      request.finish();
+      moveRecoveryPending = false;
       updateMoveToPersonButton();
     }
   }
@@ -2576,7 +2714,7 @@ async function resumePendingMoveJob() {
     let job = pendingMoveJob;
     if (job.status === "blocked") {
       const payload = await api(`/api/work-move-jobs/${encodeURIComponent(job.id)}`);
-      job = payload.job;
+      job = requireMoveJob(payload?.job, job.id);
       rememberMoveJob(job);
       if (job.status === "blocked") throw new Error(job.error || `迁移任务 ${job.id} 已阻断，需要人工检查`);
     }
@@ -2596,12 +2734,15 @@ async function resumePendingMoveJob() {
 async function retryWorkMoveJob(jobId, signal = undefined) {
   const path = `/api/work-move-jobs/${encodeURIComponent(jobId)}`;
   const payload = await api(`${path}/retry`, { method: "POST", signal });
-  if (payload?.job) return payload.job;
-  return (await api(path, { signal })).job;
+  signal?.throwIfAborted();
+  const job = payload?.job || (await api(path, { signal }))?.job;
+  return requireMoveJob(job, jobId);
 }
 
-async function applyCompletedMoveJob(job) {
-  return completedMoveReloader.reload(job);
+async function applyCompletedMoveJob(job, signal) {
+  if (!(await completedMoveReloader.reload(job, signal)) || signal?.aborted) return false;
+  if (pendingMoveJob?.id === job.id) clearRememberedMoveJob();
+  return true;
 }
 
 async function correctCurrentActorFromFolder() {
@@ -2701,6 +2842,7 @@ function stopCurrentPlayback() {
   timeJumpControl.invalidate();
   bookmarks.setAvailable(false);
   pendingLinkStart = null;
+  pendingSeekProgress = null;
   playInfoRequests.cancel();
   resetPlaybackSource();
   subtitleControls.reset();
@@ -2732,8 +2874,9 @@ function isLocalFileOpenAvailable() {
   return canManageWebLibrary() && isTrustedNetworkFeatureAvailable();
 }
 
-function showNotice(message) {
-  els.notice.textContent = message;
+function showNotice(message, { retry = false } = {}) {
+  els.noticeMessage.textContent = message;
+  els.retrySource.hidden = !retry;
   els.notice.hidden = false;
   els.video.hidden = true;
   bookmarks.setAvailable(false);
@@ -2755,33 +2898,51 @@ function reportProgress(positionOverride = null, options = {}) {
   if (subtitlePreview || progressDeferredUntilPlayback) return;
   const duration = mediaDuration();
   if (!currentVideo || !currentPlayInfo || !playbackSourceController || !els.video || !duration || currentWork?.diskUsage) return;
-  if (positionOverride == null && els.video.readyState < 1) return;
+  const flushingUnreadySeek = positionOverride == null && els.video.readyState < 1;
+  if (flushingUnreadySeek) {
+    if (!options.force || !pendingSeekProgress || pendingSourcePosition !== pendingSeekProgress.position) return;
+    positionOverride = pendingSeekProgress.position;
+  }
   if (els.video.readyState < 1 && (currentPlayInfo.mode || "direct") === "direct" && positionOverride > duration) return;
   const now = performance.now();
   if (!options.force && now - lastProgressReport < 1000) return;
+  let account;
+  try { account = captureWebAccount(); } catch { return; }
+  const videoId = currentVideo.id;
   const body = {
     workId: currentWork?.id || "",
     position: positionOverride == null ? mediaPosition() : clampSeekTime(positionOverride),
     duration
   };
-  if (body.position === 0 && (options.resetAtStart || replayedSource === playbackSourceController)) body.resetAtStart = true;
-  const key = JSON.stringify([currentVideo.id, body]);
+  const progressScope = JSON.stringify([account.owner, account.revision, body.workId, videoId]);
+  if (flushingUnreadySeek && pendingSeekProgress.scope !== progressScope) return;
+  if (options.explicitSeek) pendingSeekProgress = { scope: progressScope, position: body.position };
+  const pendingSeek = pendingSeekProgress?.scope === progressScope ? pendingSeekProgress : null;
+  const replaying = replayedSource === playbackSourceController;
+  if (replaying) replayedSource = null;
+  // A deliberate zero must keep its reset flag until it is acknowledged or playback moves on.
+  if (body.position === 0 && (options.resetAtStart || replaying)) pendingProgressResets.set(progressScope, {});
+  if (body.position > 0) pendingProgressResets.delete(progressScope);
+  const reset = body.position === 0 ? pendingProgressResets.get(progressScope) : null;
+  if (reset) body.resetAtStart = true;
+  const key = JSON.stringify([videoId, body]);
   if (options.keepalive && lastKeepaliveProgress?.source === playbackSourceController
       && lastKeepaliveProgress.key === key && now - lastKeepaliveProgress.at < 1000) return;
   lastProgressReport = now;
   const attempt = options.keepalive ? { source: playbackSourceController, key, at: now } : null;
   if (attempt) lastKeepaliveProgress = attempt;
   // Use the same eligible checkpoint on an immediate return to this file.
-  if (body.position > 0 || body.resetAtStart) sessionResumePositions.set(currentVideo.id, body.position);
+  if (body.position > 0 || body.resetAtStart) sessionResumePositions.set(videoId, body.position);
   body.progressOrder = { sessionId: progressSessionId, sequence: ++progressSequence };
-  const videoId = currentVideo.id;
   api(`/api/progress/${encodeURIComponent(videoId)}`, {
     method: "POST",
     ...(options.keepalive ? { keepalive: true } : {}),
     body
   }).then(({ ok, progress }) => {
-    if (workId && !mediaId && body.workId === workId && ok === true && progress?.workId === workId && progress.videoId === videoId
-        && progress.position === body.position && progress.duration === body.duration) {
+    if (ok !== true || progress?.videoId !== videoId || progress.position !== body.position || progress.duration !== body.duration) return;
+    if (pendingSeek && pendingSeekProgress === pendingSeek) pendingSeekProgress = null;
+    if (reset && pendingProgressResets.get(progressScope) === reset) pendingProgressResets.delete(progressScope);
+    if (workId && !mediaId && body.workId === workId && progress.workId === workId) {
       publishWatchHistoryChange(captureWebAccount());
     }
   }).catch(() => {

@@ -1,20 +1,20 @@
 import { routeCatalogApi } from "./routes.js";
 import { createLtxCatalogService } from "./ltx-catalog-service.js";
-import { MAX_CATALOG_BYTES } from "./ltx-snapshot-import.js";
+import { createClmRuntime } from "./clm-runtime.js";
+import { createCodePrefixRefreshRuntime } from "./prefix-refresh.js";
+import { createJavdbPrefixMetadata } from "./javdb-prefix-metadata.js";
+import { LTX_SYNC_ID, MAX_CATALOG_BYTES, MAX_LTX_SYNC_RECEIPTS } from "./ltx-snapshot-import.js";
 import { createCachedJsonSender } from "../../../../platform/server/responses.js";
 
 const LTX_PREVIEW_SIZE = 20;
+const LTX_SNAPSHOT_VERSION = /^(?:[a-f0-9]{64}|missing)$/;
 const ltxCollator = new Intl.Collator("zh-CN", { numeric: true });
 
 function recentFirst(left, right) {
-  // The browser sees non-finite catalog dates as null after JSON encoding.
-  const a = Number.isFinite(left.addedAt) ? left.addedAt : null;
-  const b = Number.isFinite(right.addedAt) ? right.addedAt : null;
-  const byDate = a === null ? -ltxCollator.compare(a, b) : b - a;
-  return byDate || ltxCollator.compare(left.code, right.code);
+  return right.addedAt - left.addedAt || ltxCollator.compare(left.code, right.code);
 }
 
-function createLtxRecentPreview({ fetchedAt, libraryChecked, downloadsChecked, items, avatars }) {
+function createLtxRecentPreview({ fetchedAt, snapshotVersion, libraryChecked, downloadsChecked, items, avatars }) {
   const counts = { total: items.length, local: 0, marked: 0, pending: 0 };
   const actorCounts = new Map();
   for (const { local, pending, waiting, missing, links, libraryOnly, actors } of items) {
@@ -24,7 +24,7 @@ function createLtxRecentPreview({ fetchedAt, libraryChecked, downloadsChecked, i
     for (const actor of new Set(actors)) actorCounts.set(actor, (actorCounts.get(actor) || 0) + 1);
   }
   return {
-    preview: "recent", fetchedAt, libraryChecked, downloadsChecked, counts, avatars,
+    preview: "recent", fetchedAt, snapshotVersion, libraryChecked, downloadsChecked, counts, avatars,
     items: items.toSorted(recentFirst).slice(0, LTX_PREVIEW_SIZE),
     actors: [...actorCounts].sort(([left, leftCount], [right, rightCount]) =>
       rightCount - leftCount || ltxCollator.compare(left, right))
@@ -32,26 +32,84 @@ function createLtxRecentPreview({ fetchedAt, libraryChecked, downloadsChecked, i
 }
 
 export function createCatalogRuntime(deps) {
-  const ltxService = deps.ltx ? createLtxCatalogService(deps.ltx) : null;
+  const metadata = deps.prefixRefresh?.metadata ?? (deps.prefixRefresh?.databaseFile
+    ? createJavdbPrefixMetadata({ databaseFile: deps.prefixRefresh.databaseFile }) : null);
+  const ltx = deps.ltx ? { ...deps.ltx, remoteMetadata: metadata } : null;
+  const ltxService = ltx ? createLtxCatalogService(ltx) : null;
+  const clm = deps.clm && ltx ? createClmRuntime({ ...deps.clm, ltx,
+    readStoredActors: ltxService.readStoredActors, readJsonBody: deps.readJsonBody, sendJson: deps.sendJson }) : null;
+  const prefixRefresh = metadata ? createCodePrefixRefreshRuntime({ ...deps.prefixRefresh, metadata,
+    missingActorKeys: clm?.missingActorKeys, readJsonBody: deps.readJsonBody, sendJson: deps.sendJson }) : null;
   const sendLtxCatalog = ltxService && createCachedJsonSender();
   const ltxPreviews = new WeakMap();
+  const ltxSyncReceipts = new Map();
 
   async function routeApi(req, res, url) {
+    if (clm && await clm.routeApi(req, res, url)) return true;
+    if (prefixRefresh && await prefixRefresh.routeApi(req, res, url)) return true;
     const recent = url.pathname === "/api/fanhao/ltx/sync/recent";
-    if (ltxService && (recent || url.pathname === "/api/fanhao/ltx/sync") && req.method === "POST") {
+    const sync = (recent || url.pathname === "/api/fanhao/ltx/sync") && req.method === "POST";
+    const syncStatus = url.pathname === "/api/fanhao/ltx/sync-status" && req.method === "GET";
+    if (ltxService && (sync || syncStatus)) {
       if (!deps.ltx.requireLocalAdmin(req, res)) return true;
       if (deps.ltx.requestAccess(req).mode !== "local") {
         deps.sendJson(res, 403, { error: "请在 FanHao 服务电脑上用 localhost 打开资源库，再更新目录。" });
         return true;
       }
+      if (syncStatus) {
+        const id = url.searchParams.get("id");
+        if (!LTX_SYNC_ID.test(id ?? "")) deps.sendJson(res, 400, { error: "无效的 LTX 同步标识。" });
+        else {
+          const receipt = ltxSyncReceipts.get(id) ?? await ltxService.findCommittedSyncReceipt(id);
+          deps.sendJson(res, 200, receipt ?? { state: "unknown" });
+        }
+        return true;
+      }
+      const id = req.headers?.["x-fanhao-ltx-sync-id"];
+      const baseVersion = req.headers?.["x-fanhao-ltx-base-version"];
+      if (baseVersion !== undefined && (typeof baseVersion !== "string" || !LTX_SNAPSHOT_VERSION.test(baseVersion))) {
+        deps.sendJson(res, 400, { error: "无效的 LTX 本地快照版本。" });
+        return true;
+      }
+      if (id !== undefined) {
+        if (typeof id !== "string" || !LTX_SYNC_ID.test(id)) {
+          deps.sendJson(res, 400, { error: "无效的 LTX 同步标识。" });
+          return true;
+        }
+        if (ltxSyncReceipts.has(id)) {
+          deps.sendJson(res, 409, { error: "该同步请求已登记，请核对原回执。" });
+          return true;
+        }
+        if (ltxSyncReceipts.size >= MAX_LTX_SYNC_RECEIPTS) {
+          const expired = [...ltxSyncReceipts].find(([, receipt]) => receipt.state !== "pending");
+          if (!expired) {
+            deps.sendJson(res, 503, { error: "等待中的同步请求过多，请稍后重试。" });
+            return true;
+          }
+          ltxSyncReceipts.delete(expired[0]);
+        }
+        ltxSyncReceipts.set(id, { state: "pending" });
+        const committed = await ltxService.findCommittedSyncReceipt(id);
+        if (committed) {
+          ltxSyncReceipts.set(id, committed);
+          deps.sendJson(res, 409, { error: "该同步请求已登记，请核对原回执。" });
+          return true;
+        }
+      }
+      let status = 200, result;
       try {
         const catalog = await deps.readJsonBody(req, MAX_CATALOG_BYTES);
-        deps.sendJson(res, 200, await ltxService.sync(catalog, { recent }));
+        result = await ltxService.sync(catalog, { recent, baseVersion, operationId: id });
       } catch (error) {
-        deps.sendJson(res, error.statusCode || 503, {
-          error: error.publicMessage || (error.expose ? error.message : "同步 LTX 目录失败，原有快照仍可使用。")
-        });
+        status = error.statusCode || 503;
+        result = { error: error.publicMessage || (error.expose ? error.message : "同步 LTX 目录失败，原有快照仍可使用。") };
+        if (error.publicCode) result.code = error.publicCode;
       }
+      if (id) {
+        const receipt = status === 200 ? { state: "succeeded", added: result.added } : { state: "failed", error: result.error, code: result.code };
+        ltxSyncReceipts.set(id, receipt);
+      }
+      deps.sendJson(res, status, result);
       return true;
     }
     if (ltxService && url.pathname === "/api/fanhao/ltx/local-media" && req.method === "GET") {
@@ -81,7 +139,10 @@ export function createCatalogRuntime(deps) {
           sendLtxCatalog(res, 200, payload);
         }
       } catch (error) {
-        deps.sendJson(res, 503, { error: error.publicMessage || "读取 LTX 本地目录或文件索引失败，请重试。" });
+        const result = { error: error.publicMessage || "读取 LTX 本地目录或文件索引失败，请重试。" };
+        const snapshotVersion = error.snapshotVersion ?? (error.cause?.code === "ENOENT" ? "missing" : undefined);
+        if (snapshotVersion) result.snapshotVersion = snapshotVersion;
+        deps.sendJson(res, 503, result);
       }
       return true;
     }
@@ -95,10 +156,10 @@ export function createCatalogRuntime(deps) {
   }
 
   return {
-    beginStop: () => ltxService?.beginStop(),
+    beginStop() { ltxService?.beginStop(); clm?.beginStop(); prefixRefresh?.beginStop(); },
     findIntakeMetadata: ltxService?.findIntakeMetadata,
     routeApi,
     start,
-    stop: () => ltxService?.stop()
+    async stop() { await Promise.all([ltxService?.stop(), clm?.stop(), prefixRefresh?.stop()]); }
   };
 }

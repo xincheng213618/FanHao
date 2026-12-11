@@ -21,6 +21,8 @@ export function createMangaChapterPicker({ container, trigger, currentChapter, c
   const next = dialog.querySelector("[data-next]");
   const count = dialog.querySelector("[role=status]");
   let source = null, matches = [], query = "", page = 0, composing = false;
+  let searchLabels = null;
+  let chapterRows = new Map();
 
   function close({ restoreFocus = true } = {}) {
     if (!dialog.open) return;
@@ -28,43 +30,80 @@ export function createMangaChapterPicker({ container, trigger, currentChapter, c
     if (restoreFocus && current()) trigger.focus({ preventScroll: true });
   }
 
+  function createChapterRow(index, active) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.chapterIndex = index;
+    if (active) button.setAttribute("aria-current", "true");
+    const ordinal = document.createElement("span");
+    ordinal.textContent = `第 ${index} 话`;
+    const title = document.createElement("strong");
+    const status = document.createElement("small");
+    button.append(ordinal, title, status);
+    return { button, title, status };
+  }
+
   function renderRows() {
+    const focused = document.activeElement;
+    const focusedInsideList = list.contains(focused);
     const pages = Math.max(1, Math.ceil(matches.length / CHAPTERS_PER_PAGE));
     page = Math.min(Math.max(0, page), pages - 1);
-    previous.disabled = page === 0;
-    next.disabled = page === pages - 1;
-    count.textContent = matches.length ? `${formatNumber(matches.length)} 话 · ${page + 1} / ${pages} 页` : "没有匹配的章节";
-    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.chapterIndex : null;
-    const rows = document.createDocumentFragment();
+    if (previous.disabled !== (page === 0)) previous.disabled = page === 0;
+    if (next.disabled !== (page === pages - 1)) next.disabled = page === pages - 1;
+    const message = matches.length ? `${formatNumber(matches.length)} 话 · ${page + 1} / ${pages} 页` : "没有匹配的章节";
+    if (count.textContent !== message) count.textContent = message;
+
+    // Legacy manifests can return multiple rows with the same chapter number.
+    const occurrences = new Map();
+    const visibleRows = new Map();
+    const buttons = [];
     for (const chapter of matches.slice(page * CHAPTERS_PER_PAGE, (page + 1) * CHAPTERS_PER_PAGE)) {
+      const index = String(chapter.index);
+      const occurrence = occurrences.get(index) ?? 0;
+      occurrences.set(index, occurrence + 1);
+      const key = `${index}:${occurrence}`;
       const active = Number(chapter.index) === Number(currentChapter);
-      const title = chapter.title || `第 ${chapter.index} 话`;
-      const button = document.createElement("button");
-      button.type = "button";
-      button.dataset.chapterIndex = String(chapter.index);
-      button.disabled = !active && !available(chapter);
-      if (active) button.setAttribute("aria-current", "true");
-      const index = document.createElement("span"), name = document.createElement("strong"), status = document.createElement("small");
-      index.textContent = `第 ${chapter.index} 话`;
-      name.textContent = title;
-      status.textContent = active ? "当前" : button.disabled ? (chapter.status === "failed" ? "下载失败" : "待下载") : "";
-      button.append(index, name, status);
-      rows.append(button);
+      const row = chapterRows.get(key) ?? createChapterRow(index, active);
+      const disabled = !active && !available(chapter);
+      const title = chapter.title || `第 ${index} 话`;
+      const status = active ? "当前" : disabled ? (chapter.status === "failed" ? "下载失败" : "待下载") : "";
+      if (row.button.disabled !== disabled) row.button.disabled = disabled;
+      if (row.title.textContent !== title) row.title.textContent = title;
+      if (row.status.textContent !== status) row.status.textContent = status;
+      visibleRows.set(key, row);
+      buttons.push(row.button);
     }
-    list.replaceChildren(rows);
-    if (focused) {
-      const target = [...list.children].find(button => button.dataset.chapterIndex === focused && !button.disabled);
-      (target || input).focus({ preventScroll: true });
+    for (const [key, row] of chapterRows) {
+      if (!visibleRows.has(key)) row.button.remove();
     }
+    chapterRows = visibleRows;
+
+    // Reorder siblings around a focused row to keep the browser's focus on it.
+    const retainFocus = focusedInsideList && !focused.disabled && buttons.includes(focused);
+    let cursor = list.firstElementChild;
+    for (const button of buttons) {
+      if (button !== cursor && !(retainFocus && button === focused)) list.insertBefore(button, cursor);
+      cursor = button.nextElementSibling;
+    }
+    if (focusedInsideList && !retainFocus) input.focus({ preventScroll: true });
+    if (focused === previous && previous.disabled) (next.disabled ? input : next).focus({ preventScroll: true });
+    if (focused === next && next.disabled) (previous.disabled ? input : previous).focus({ preventScroll: true });
   }
 
   function updateMatches({ locate = false } = {}) {
-    source = chapters();
+    const currentSource = chapters();
+    if (source !== currentSource) {
+      source = currentSource;
+      searchLabels = null;
+    }
     const ordinal = query.match(/^(?:第\s*)?(\d+)(?:\s*(?:[话話回]|章[节節]?))?$/u);
     const exact = ordinal && source.find(chapter => Number(chapter.index) === Number(ordinal[1]));
-    matches = exact ? [exact] : query
-      ? source.filter(chapter => normalizeChapterQuery(`${chapter.index} ${chapter.title || ""}`).includes(query))
-      : source;
+    if (exact) matches = [exact];
+    else if (!query) matches = source;
+    else {
+      searchLabels ??= source.map(chapter => normalizeChapterQuery(`${chapter.index} ${chapter.title || ""}`));
+      matches = source.filter((_chapter, index) => searchLabels[index].includes(query));
+    }
     if (locate) {
       const position = !query ? matches.findIndex(chapter => Number(chapter.index) === Number(currentChapter)) : 0;
       page = Math.floor(Math.max(position, 0) / CHAPTERS_PER_PAGE);
@@ -120,12 +159,13 @@ export function createMangaChapterPicker({ container, trigger, currentChapter, c
   dialog.addEventListener("cancel", event => { event.preventDefault(); if (!composing) close(); });
   container.append(dialog);
   return {
-    open() {
+    open({ focusSearch = false } = {}) {
       if (!current() || dialog.open) return;
       input.value = query = "";
       composing = false;
       dialog.showModal();
       updateMatches({ locate: true });
+      if (focusSearch) input.focus({ preventScroll: true });
     },
     refresh() {
       if (dialog.open && current() && source !== chapters()) updateMatches();

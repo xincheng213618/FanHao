@@ -297,11 +297,7 @@ export function createShortVideoActionsController(dependencies) {
     button.setAttribute("aria-pressed", String(active));
     button.setAttribute("aria-label", `${active ? "取消关注" : "关注"} ${authorName}`);
     button.title = active ? `取消关注 ${authorName}` : `关注 ${authorName}`;
-    if (variant === "rail") {
-      button.replaceChildren(createIcon(active ? "check" : "plusBadge"));
-      return;
-    }
-    button.textContent = active ? "已关注" : variant === "page" ? "已取关" : "+ 关注";
+    button.textContent = active ? "已关注" : variant === "page" ? "已取关" : "关注";
   }
 
   async function toggleAuthorFollow(video, author = video?.author || {}, button) {

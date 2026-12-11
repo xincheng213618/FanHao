@@ -269,17 +269,24 @@ class CollectorContext:
         for saved in chapters:
             if not isinstance(saved, dict):
                 continue
+            url = saved.get("url")
+            content = saved.get("content")
+            if not isinstance(url, str) or not isinstance(content, str) or not content.strip():
+                continue
             try:
-                key = normalize_http_url(saved.get("url"))
-            except CollectionError:
+                key = normalize_http_url(url)
+            except (CollectionError, ValueError):
                 continue
-            if not str(saved.get("content") or "").strip():
-                continue
+            fallback_order = len(self._checkpoint_chapters) + 1
+            try:
+                order = int(saved.get("order") or fallback_order)
+            except (TypeError, ValueError, OverflowError):
+                order = fallback_order
             self._checkpoint_chapters[key] = {
                 "title": str(saved.get("title") or ""),
                 "url": key,
-                "content": str(saved.get("content") or ""),
-                "order": int(saved.get("order") or len(self._checkpoint_chapters) + 1),
+                "content": content,
+                "order": order,
                 "metadata": dict(saved.get("metadata")) if isinstance(saved.get("metadata"), dict) else {},
             }
 

@@ -189,6 +189,24 @@
   opacity: 0.45;
 }
 
+.music-mobile-playlist-receipts:not([hidden]) {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--quiet);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.music-mobile-playlist-receipts button[aria-disabled="true"] {
+  opacity: 0.55;
+}
+
 .music-mobile-smart-scroll {
   display: flex;
   min-width: 0;
@@ -1695,7 +1713,8 @@
   font-weight: 700;
 }
 
-.music-mobile-load-more:disabled {
+.music-mobile-load-more:disabled,
+.music-mobile-load-more[aria-disabled="true"] {
   opacity: 0.62;
 }
 
@@ -2477,8 +2496,41 @@
   scrollbar-width: none;
 }
 
+.music-mobile-full-lyrics.has-pages {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.music-mobile-full-lyrics.has-pages .music-mobile-full-lyric-lines {
+  position: relative;
+  min-height: 0;
+}
+
+.music-mobile-lyric-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.music-mobile-lyric-pages button {
+  min-height: 44px;
+}
+
+.music-mobile-lyric-pages button[aria-disabled="true"] {
+  opacity: 0.45;
+}
+
 .music-mobile-full-lyric-lines::-webkit-scrollbar {
   display: none;
+}
+
+.music-mobile-full-lyric-lines:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: -2px;
 }
 
 .music-mobile-full-lyric-lines p {

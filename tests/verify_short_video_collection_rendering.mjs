@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
 const args = process.argv.slice(2);
-assert(args.every(value => ["--legacy-page-render", "--without-cover-activation"].includes(value)), "known arguments");
+const linkedRetryOnly = args.find(value => value.startsWith("--linked-video-retry="))?.split("=")[1];
+assert(args.every(value => ["--legacy-page-render", "--without-cover-activation", "--linked-video-retry=list", "--linked-video-retry=detail"].includes(value)), "known arguments");
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(project, "public");
 const ownerPath = "public/modules/short-videos/collections-controller.js";
@@ -31,6 +32,8 @@ assert(executablePath, "private Chromium fixture requires Chrome or Edge");
 const unexpected = [];
 let browser, base, checks = 0, oracles = 0;
 const fullEntryRequests = [];
+const linkedRetryVideoId = "v55";
+const linkedRetryWatchPath = `/api/short-videos/${linkedRetryVideoId}/watch`;
 function entryVideo(index) {
   return { id: `v${index}`, title: `Synthetic ${index}`, author: { name: "Synthetic", secUid: "author" },
     coverUrl: `/synthetic/full-cover-${index}.svg`, streamUrl: `/synthetic/video-${index}.mp4`, durationMs: 10000,
@@ -53,8 +56,18 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://fixture");
     const send = (body, type) => { res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); };
+    if (req.method === "PUT" && url.pathname === linkedRetryWatchPath) {
+      assert.equal(url.search, "");
+      assert.equal(req.headers["content-type"], "application/json");
+      let body = "";
+      for await (const chunk of req.setEncoding("utf8")) body += chunk;
+      const watch = JSON.parse(body);
+      assert.deepEqual(watch, { progressMs: 0, completed: true }, "linked gallery checkpoints only its synthetic completion");
+      return send(JSON.stringify({ ok: true, videoId: linkedRetryVideoId,
+        watch: { ...watch, completedCount: 1, lastWatchedAt: "2026-01-02T00:00:00.000Z" } }), "application/json");
+    }
     if (url.pathname.startsWith("/api/")) {
-      assert.equal(req.method, "GET", "actual-entry smoke is read-only against synthetic API");
+      assert.equal(req.method, "GET", "unmodeled mutations may not reach the actual-entry synthetic API");
       fullEntryRequests.push(url.pathname + url.search);
       return send(JSON.stringify(entryApi(url)), "application/json");
     }
@@ -79,6 +92,14 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 base = `http://127.0.0.1:${server.address().port}`;
 try {
   browser = await chromium.launch({ executablePath, headless: true });
+  const linkedVideoRetry = {};
+  for (const stage of linkedRetryOnly ? [linkedRetryOnly] : ["list", "detail"]) linkedVideoRetry[stage] = await verifyActualLinkedVideoRetry(stage);
+  assert.deepEqual(unexpected, []);
+  if (linkedRetryOnly) console.log(JSON.stringify({ fixture: "short-video-linked-retry", linkedVideoRetry }));
+  else await verifyCollectionRendering(linkedVideoRetry);
+} finally { await browser?.close(); await new Promise(resolve => server.close(resolve)); }
+
+async function verifyCollectionRendering(linkedVideoRetry) {
   const before = await newPage("before"), current = await newPage("current");
   try {
     await contract(before, current, "success/failure/retry and duplicate EOF", pageFlow);
@@ -86,6 +107,11 @@ try {
     await contract(before, current, "stale page, navigation and acknowledged delete", ownershipFlow);
     await contract(before, current, "initial loading/error Back keeps feed navigation available", initialBackFlow);
     await verifyRetainedControls(current);
+    await verifyRenameAfterPaging(current);
+    await verifyRenameAcknowledgementInCurrentShell(current);
+    await verifyOutOfOrderRenameReceipts(current);
+    await verifyDeletionAfterReopen(current);
+    await verifyMembershipRemovalAfterReopen(current);
     const scale = await verifyScale(before, current);
     await verifyCovers(current);
     const entry = await verifyActualEntry();
@@ -97,9 +123,9 @@ try {
     }).every(image => image.complete && image.naturalWidth > 0 && image.classList.contains("is-loaded") && getComputedStyle(image).opacity === "1"));
     await current.screenshot({ path: screenshotPath });
     assert.deepEqual(unexpected, []);
-    console.log(JSON.stringify({ fixture: "short-video-collection-rendering", checks, oracles, scale, entry, screenshotPath }, null, 2));
+    console.log(JSON.stringify({ fixture: "short-video-collection-rendering", checks, oracles, scale, entry, linkedVideoRetry, screenshotPath }, null, 2));
   } finally { await before.close(); await current.close(); }
-} finally { await browser?.close(); await new Promise(resolve => server.close(resolve)); }
+}
 
 async function newPage(version, { coverMode = "native" } = {}) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -116,6 +142,150 @@ async function contract(before, current, label, scenario) {
   const expected = await scenario(before), actual = await scenario(current);
   assert.deepEqual(actual, expected, label);
   oracles += actual.length; checks++;
+}
+
+async function verifyRenameAfterPaging(page) {
+  await reset(page, { count: 60 });
+  await page.evaluate(() => fixture.hold("PATCH", "/collections/A", "rename"));
+  page.once("dialog", dialog => dialog.accept("Renamed collection"));
+  await page.getByRole("button", { name: "重命名" }).click();
+  await page.locator(".short-video-collection-load-more").click();
+  await settle(page);
+  assert.equal((await snapshot(page)).cardIds.length, 60);
+  await page.evaluate(() => fixture.resolve("rename", { collection: { id: "A", name: "Renamed collection", itemCount: 48 } }));
+  await settle(page);
+  const after = await snapshot(page);
+  assert.equal(after.header, "Renamed collection");
+  assert.equal(after.cardIds.length, 60);
+  assert.equal(after.state.shortVideo.collections.find(collection => collection.id === "A").itemCount, 60);
+  checks++;
+}
+
+async function verifyRenameAcknowledgementInCurrentShell(page) {
+  for (const destination of ["reopened", "another collection", "same collection"]) {
+    await reset(page, { count: 60 });
+    await page.evaluate(() => fixture.hold("PATCH", "/collections/A", "rename-delayed"));
+    page.once("dialog", dialog => dialog.accept("Renamed A"));
+    await page.getByRole("button", { name: "重命名" }).click();
+    if (destination !== "same collection") {
+      await page.evaluate(() => fixture.navigate("B")); await settle(page);
+      if (destination === "reopened") {
+        await page.evaluate(() => fixture.navigate("A")); await settle(page);
+      }
+    }
+    const focused = page.locator(".short-video-thumb-open").last();
+    await focused.focus();
+    await page.evaluate(() => { fixture.rememberNodes(); fixture.captureUserPosition(); });
+    const before = await snapshot(page);
+    assert.equal(before.header, destination === "another collection" ? "Collection B" : "Collection A");
+    await page.evaluate(() => fixture.resolve("rename-delayed", { collection: { id: "A", name: "Renamed A", itemCount: 60 } }));
+    await settle(page);
+    const after = await snapshot(page);
+    assert.equal(after.header, destination === "another collection" ? "Collection B" : "Renamed A", `${destination}: update only the visible collection's title`);
+    assert.equal(await page.locator('.short-video-collection-sidebar-item[data-collection-id="A"] span').textContent(), "Renamed A");
+    assert.deepEqual(after.cardIds, before.cardIds);
+    assert.deepEqual(after.routes, before.routes);
+    assert.deepEqual(after.toasts, destination === "same collection" ? [...before.toasts, "清单已重命名"] : before.toasts);
+    assert(await page.evaluate(() => {
+      const retained = fixture.retained();
+      return retained.cards && retained.header && retained.sidebar && retained.more && fixture.userPositionRetained();
+    }), `${destination}: a rename receipt cannot redraw or move the active collection`);
+    checks++;
+  }
+}
+
+async function verifyOutOfOrderRenameReceipts(page) {
+  const early = "2026-01-02T00:00:00.000Z", later = "2026-01-03T00:00:00.000Z";
+  for (const [firstUpdatedAt, secondUpdatedAt, latest] of [
+    [early, later, "Second edit"], [later, early, "First edit"], [later, later, "First edit"], ["", "", "First edit"]
+  ]) {
+    await reset(page, { count: 3 });
+    const rename = page.getByRole("button", { name: "重命名" });
+    const startRename = async (gate, name) => {
+      await page.evaluate(label => fixture.hold("PATCH", "/collections/A", label), gate);
+      page.once("dialog", dialog => dialog.accept(name));
+      await rename.click();
+    };
+    const finishRename = async (gate, name, updatedAt) => {
+      await page.evaluate(({ gate, name, updatedAt }) => fixture.resolve(gate, { collection: { id: "A", name, itemCount: 3, updatedAt } }),
+        { gate, name, updatedAt });
+      await settle(page);
+    };
+    await startRename("first", "First edit");
+    await startRename("second", "Second edit");
+    await finishRename("second", "Second edit", secondUpdatedAt);
+    assert.equal((await snapshot(page)).header, "Second edit");
+    if (firstUpdatedAt === secondUpdatedAt) await page.evaluate(() => fixture.hold("GET", "/collections", "reconcile"));
+    await finishRename("first", "First edit", firstUpdatedAt);
+    if (firstUpdatedAt === secondUpdatedAt) {
+      assert.equal((await snapshot(page)).header, "Second edit", "an ambiguous receipt must wait for the server summary");
+      await page.evaluate(({ name, updatedAt }) => fixture.resolve("reconcile", { collections: [{ id: "A", name, itemCount: 3, updatedAt }] }),
+        { name: latest, updatedAt: later });
+      await settle(page);
+    }
+    const after = await snapshot(page);
+    assert.equal(after.header, latest, "the collection heading must follow commit order, even when PATCH responses arrive out of order");
+    assert.equal(after.state.shortVideo.collections.find(collection => collection.id === "A").name, latest);
+    assert.equal(after.state.shortVideo.collectionData.collection.updatedAt, later);
+    assert.deepEqual(after.cardIds, ["v0", "v1", "v2"]);
+    checks++;
+  }
+}
+
+async function verifyDeletionAfterReopen(page) {
+  await reset(page, { count: 3 });
+  await page.evaluate(() => fixture.hold("DELETE", "/collections/A", "delete-reopened"));
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "删除清单" }).click();
+  await page.evaluate(() => fixture.navigate("B")); await settle(page);
+  await page.evaluate(() => fixture.navigate("A")); await settle(page);
+  assert.equal((await snapshot(page)).header, "Collection A");
+  await page.evaluate(() => fixture.resolve("delete-reopened")); await settle(page);
+  const after = await snapshot(page);
+  assert.equal(after.state.shortVideo.mode, "feed");
+  assert.equal(after.state.shortVideo.collectionId, "");
+  assert.equal(after.routes.at(-1).shortVideoMode, "feed");
+  assert.equal(after.state.shortVideo.collections.some(collection => collection.id === "A"), false);
+  checks++;
+}
+
+async function verifyMembershipRemovalAfterReopen(page) {
+  for (const reopenPending of [false, true]) {
+    await reset(page, { count: 3 });
+    const stale = (await snapshot(page)).state.shortVideo.collectionData;
+    await page.evaluate(() => fixture.hold("DELETE", "/collections/A/videos/v0", "remove-reopened"));
+    await page.locator('.short-video-collection-remove[data-video-id="v0"]').click();
+    await page.evaluate(() => fixture.navigate("B")); await settle(page);
+    await page.evaluate((pending) => {
+      if (pending) fixture.hold("GET", "/collections/A/videos?", "reopened-read");
+      fixture.navigate("A");
+    }, reopenPending);
+    await settle(page);
+    if (!reopenPending) {
+      assert.deepEqual((await snapshot(page)).cardIds, ["v0", "v1", "v2"]);
+      await page.locator('[data-collection-video-id="v1"] .short-video-thumb-open').focus();
+      await page.evaluate(() => fixture.rememberNodes());
+    }
+    await page.evaluate(() => fixture.resolve("remove-reopened")); await settle(page);
+    if (reopenPending) {
+      await page.evaluate((data) => fixture.resolve("reopened-read", data), stale); await settle(page);
+    }
+    const after = await snapshot(page);
+    assert.equal(after.state.shortVideo.collectionId, "A");
+    assert.deepEqual(after.cardIds, ["v1", "v2"], reopenPending
+      ? "a membership acknowledgement must let the reopened collection finish its invalidated first read"
+      : "a membership acknowledgement must remove its card from the reopened collection");
+    assert.deepEqual(after.state.shortVideo.collectionData.videos.map(row => row.id), after.cardIds);
+    assert.match(after.meta, /^2 条/u);
+    if (reopenPending) {
+      assert.equal(after.requests.filter(request => request.method === "GET" && request.path.includes("/collections/A/videos?")).length, 2);
+    } else {
+      const retained = await page.evaluate(() => fixture.retained("v0"));
+      assert(retained.cards && retained.header && retained.sidebar, "the reopened collection must retain its other cards and controls");
+      assert.equal(await page.evaluate(() => document.activeElement.closest("[data-collection-video-id]")?.dataset.collectionVideoId), "v1");
+    }
+    checks++;
+  }
 }
 
 async function pageFlow(page) {
@@ -199,13 +369,6 @@ async function ownershipFlow(page) {
   await page.evaluate(() => fixture.resolve("old-delete")); await settle(page);
   results.push(await snapshot(page));
   assert.equal(results.at(-1).state.shortVideo.collectionId, "B");
-  await reset(page, { count: 100 });
-  await page.evaluate(() => fixture.hold("DELETE", "/videos/", "reopen-delete"));
-  await page.locator('.short-video-collection-remove[data-video-id="v0"]').click();
-  await page.evaluate(() => fixture.navigate("A")); await settle(page);
-  await page.evaluate(() => fixture.resolve("reopen-delete")); await settle(page);
-  results.push(await snapshot(page));
-  assert(!results.at(-1).state.shortVideo.collectionData.videos.some(row => row.id === "v0"), "old same-page delete acknowledgement still prunes latest source data");
   await reset(page, { count: 100 });
   await page.evaluate(() => fixture.hold("GET", "videos?", "left-page"));
   await page.locator(".short-video-collection-load-more").click();
@@ -411,6 +574,67 @@ async function verifyCovers(page) {
   checks++;
 }
 
+async function verifyActualLinkedVideoRetry(stage) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.on("pageerror", error => unexpected.push(`linked video ${stage}: ${error.message}`));
+  const collectionPath = "/short-videos/collections/A";
+  const videoId = linkedRetryVideoId;
+  const linkedPath = `${collectionPath}/videos/${videoId}`;
+  const message = stage === "list" ? "合成清单暂不可读" : "合成作品暂不可读";
+  let listReads = 0, detailReads = 0;
+  const detailRetry = Promise.withResolvers(), releaseDetail = Promise.withResolvers();
+  await page.route("**/*", route => route.request().url().startsWith(base) ? route.continue() : route.abort());
+  await page.route(url => url.pathname === `/api${collectionPath}/videos`, async route => {
+    listReads++;
+    if (stage === "list" && listReads === 1) return route.fulfill({ status: 502, json: { error: message } });
+    return route.continue();
+  });
+  await page.route(url => url.pathname === `/api${linkedPath}`, async route => {
+    detailReads++;
+    if (stage === "detail" && detailReads === 1) return route.fulfill({ status: 502, json: { error: message } });
+    if (stage === "detail" && detailReads === 2) {
+      detailRetry.resolve();
+      await releaseDetail.promise;
+    }
+    const poster = entryVideo(55).coverUrl;
+    const video = { ...entryVideo(55), mediaType: "gallery", galleryItems: [{ type: "image", url: poster }] };
+    return route.fulfill({ json: { collection: { id: "A" }, video, prevId: "", nextId: "" } });
+  });
+  await page.addInitScript(() => Object.defineProperty(navigator, "connection", { value: { saveData: true } }));
+  try {
+    await page.goto(`${base}${linkedPath}`, { waitUntil: "domcontentloaded" });
+    await page.getByText(message, { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(new URL(page.url()).pathname, linkedPath, "cold error keeps the original collection video URL");
+    const retry = page.getByRole("button", { name: stage === "list" ? "重新加载" : "重试打开作品", exact: true });
+    assert.equal(await retry.count(), 1, `${stage} failure must offer retrying the linked video`);
+    if (stage === "detail") {
+      assert.equal(await page.locator('.short-video-collection-grid [data-collection-video-id="v55"]').count(), 0, "linked video is past the first page");
+      await page.locator(".short-video-collection-grid .short-video-card").first().evaluate(card => { window.__linkedRetryCard = card; });
+    }
+    const historyLength = await page.evaluate(() => history.length);
+    const watchResponse = page.waitForResponse(response => new URL(response.url()).pathname === linkedRetryWatchPath
+      && response.request().method() === "PUT");
+    void watchResponse.catch(() => {});
+    await retry.click();
+    if (stage === "detail") {
+      await detailRetry.promise;
+      assert.equal(await retry.getAttribute("aria-disabled"), "true");
+      assert(await retry.evaluate(button => button === document.activeElement), "retry waiting keeps keyboard focus");
+      assert(await page.evaluate(() => window.__linkedRetryCard === document.querySelector(".short-video-collection-grid .short-video-card")), "retry waiting retains the loaded collection");
+      await retry.evaluate(button => button.click());
+      releaseDetail.resolve();
+    }
+    await page.locator('.short-video-reel-panel.is-current[data-video-id="v55"]').waitFor({ timeout: 5000 });
+    assert.equal(new URL(page.url()).pathname, linkedPath);
+    assert.equal(await page.evaluate(() => history.length), historyLength, "retry stays in the original history entry");
+    assert.deepEqual([listReads, detailReads], stage === "list" ? [2, 1] : [1, 2], "retry starts at the failed read and opens the same video");
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+    assert.equal((await watchResponse).status(), 200, "the linked gallery receives a synthetic watch receipt");
+    checks++;
+    return { listReads, detailReads, path: linkedPath };
+  } finally { releaseDetail.resolve(); await page.close(); }
+}
+
 async function verifyActualEntry() {
   // Unmodified index and its current built bundle: unlike the owner harness,
   // no callback is supplied here by the fixture. This catches missing page
@@ -422,9 +646,28 @@ async function verifyActualEntry() {
   await page.route("**/*", route => route.request().url().startsWith(base) ? route.continue() : route.abort());
   let releaseSidebar;
   const sidebarPending = new Promise(resolve => { releaseSidebar = resolve; });
+  let releaseRemoval, removalStarted;
+  const removalPending = new Promise(resolve => { releaseRemoval = resolve; });
+  const removalRequest = new Promise(resolve => { removalStarted = resolve; });
+  let releaseRename, renameStarted;
+  const renamePending = new Promise(resolve => { releaseRename = resolve; });
+  const renameRequest = new Promise(resolve => { renameStarted = resolve; });
   await page.route(url => url.pathname === "/api/short-videos/collections", async route => {
     await sidebarPending;
     await route.continue();
+  });
+  await page.route(url => url.pathname === "/api/short-videos/collections/A/videos/v0", async route => {
+    assert.equal(route.request().method(), "DELETE");
+    removalStarted();
+    await removalPending;
+    await route.fulfill({ json: { ok: true, removed: true, collectionId: "A", videoId: "v0" } });
+  });
+  await page.route(url => url.pathname === "/api/short-videos/collections/A", async route => {
+    assert.equal(route.request().method(), "PATCH");
+    assert.deepEqual(route.request().postDataJSON(), { name: "Renamed synthetic collection" });
+    renameStarted();
+    await renamePending;
+    await route.fulfill({ json: { collection: { id: "A", name: "Renamed synthetic collection", itemCount: 95 } } });
   });
   await page.addInitScript(() => Object.defineProperty(navigator, "connection", { value: { saveData: true } }));
   try {
@@ -472,11 +715,39 @@ async function verifyActualEntry() {
     assert(requests.some(value => value === "/synthetic/full-cover-0.svg"));
     assert(requests.some(value => value === "/synthetic/full-cover-95.svg"));
     assert(fullEntryRequests.some(value => value.startsWith("/api/short-videos/collections/A/videos?")));
-    checks++;
+
+    const removed = page.locator('.short-video-collection-grid [data-collection-video-id="v0"]');
+    await removed.locator(".short-video-collection-remove").click();
+    await removalRequest;
+    await page.locator(".short-video-collection-back").click();
+    await page.waitForURL(url => url.pathname === "/short-videos");
+    await sidebar.locator('[data-collection-id="A"]').click();
+    await page.waitForURL(url => url.pathname === "/short-videos/collections/A");
+    await removed.waitFor();
+    releaseRemoval();
+    await removed.waitFor({ state: "detached", timeout: 5000 });
+    const reopenedAfterRemoval = await page.locator(".short-video-collection-grid .short-video-card").count();
+    assert.equal(reopenedAfterRemoval, 47, "actual bundle removes the acknowledged card on the currently reopened collection");
+    assert.equal(await activeCollection.locator("small").textContent(), "95");
+    page.once("dialog", dialog => dialog.accept("Renamed synthetic collection"));
+    await page.getByRole("button", { name: "重命名" }).click();
+    await renameRequest;
+    await page.locator(".short-video-collection-back").click();
+    await page.waitForURL(url => url.pathname === "/short-videos");
+    await sidebar.locator('[data-collection-id="A"]').click();
+    await page.waitForURL(url => url.pathname === "/short-videos/collections/A");
+    const selectedCard = page.locator('.short-video-collection-grid [data-collection-video-id="v1"] .short-video-thumb-open');
+    await selectedCard.focus();
+    await page.evaluate(() => { window.__entryRenameFocus = document.activeElement; });
+    releaseRename();
+    await page.getByRole("heading", { name: "Renamed synthetic collection", exact: true }).waitFor();
+    assert.equal(await activeCollection.locator("span").textContent(), "Renamed synthetic collection");
+    assert(await page.evaluate(() => window.__entryRenameFocus === document.activeElement), "actual bundle patches the reopened title without remounting the focused card");
+    checks += 3;
     return { sidebarUpdate, initial: { cards: initial.length, decoded: initial.filter(image => image.loaded && image.width > 0).length },
       appended: { cards: after.length, newDecoded: after.slice(48).filter(image => image.loaded && image.width > 0).length },
-      syntheticSvgRequests: requests.length };
-  } finally { releaseSidebar(); await page.close(); }
+      reopenedAfterRemoval, syntheticSvgRequests: requests.length };
+  } finally { releaseSidebar(); releaseRemoval(); releaseRename(); await page.close(); }
 }
 
 async function browserHarness({ version, coverMode }) {
@@ -509,7 +780,9 @@ async function browserHarness({ version, coverMode }) {
     records.push({ path: requestPath, method, body: options.body || null });
     const complete = override => {
       const url = new URL(requestPath, location.origin), match = /^\/api\/short-videos\/collections\/([^/]+)\/videos(?:\/([^/]+))?$/.exec(url.pathname);
-      if (url.pathname === "/api/short-videos/collections") return { collections: Object.keys(serverVideos).map(collection) };
+      if (url.pathname === "/api/short-videos/collections") return override ?? { collections: Object.keys(serverVideos).map(collection) };
+      if (method === "PATCH" && url.pathname === "/api/short-videos/collections/A" && override?.collection) return override;
+      if (method === "DELETE" && url.pathname === "/api/short-videos/collections/A") { delete serverVideos.A; return { ok: true, id: "A" }; }
       if (!match) throw new Error(`Unexpected fixture API: ${requestPath}`);
       const id = decodeURIComponent(match[1]), videoId = match[2] && decodeURIComponent(match[2]);
       if (method === "DELETE") { serverVideos[id] = (serverVideos[id] || []).filter(row => row.id !== videoId); return { ok: true, removed: true, collectionId: id, videoId }; }

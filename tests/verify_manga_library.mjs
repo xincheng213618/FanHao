@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
 import { PassThrough, Writable } from "node:stream";
 import { createMangaService, mangaWholeDownloadReady as serverMangaWholeDownloadReady } from "../src/modules/photos/server/manga-service.js";
 import { routePhotosApi } from "../src/modules/photos/server/routes.js";
@@ -133,7 +134,7 @@ assert.match(androidAppSource, /trapAppConfirmationFocus/);
 assert.match(androidAppSource, /showView\("mangaDetail", \{ id: currentViewParams\.id \}/);
 assert.match(androidAppSource, /previous\?\.view === "mangaDetail"/);
 assert.match(androidAppSource, /previous\?\.view === "channel" && normalizeChannelMode\(previous\.params\?\.mode\) === "manga"/);
-assert.match(androidPhotoModuleSource, /showMangaCatalog:[\s\S]*?resetStack: true/);
+assert.match(androidPhotoModuleSource, /showMangaCatalog:[\s\S]*?returnToStackView\(\{ matches \}\)[\s\S]*?replaceHistory: true/);
 assert.match(androidMangaCssSource, /\.manga-library-actions/);
 assert.match(androidMangaCssSource, /\.manga-task-manager/);
 assert.match(androidMangaCssSource, /\.manga-task-manager-actions/);
@@ -531,6 +532,7 @@ try {
     }
   }
   const children = [];
+  let historyUnavailable = false;
   const createPersistentService = () => createMangaService({
     root: persistenceRoot,
     databasePath: path.join(persistenceRoot, "manga.sqlite"),
@@ -545,6 +547,7 @@ try {
     normalizeExt: (value) => path.extname(String(value || "")).toLowerCase(),
     notFound() {},
     safeStat(filePath) {
+      if (historyUnavailable && filePath === persistenceRoot) return null;
       try { return fs.statSync(filePath); } catch { return null; }
     },
     async serveArchiveMemberImage() {}
@@ -707,6 +710,50 @@ try {
   retryPartial.stdout.write('MANGA_PROGRESS {"event":"complete","totalChapters":3,"failedChapters":0}\n');
   retryPartial.emit("close", 0);
   assert.equal(upgraded.jobStatus(retriedPartial.job.id).status, "complete");
+  const coldReplay = upgraded.retryJob(partialStart.job.id);
+  assert.equal(coldReplay.started, false, "replaying the failed task after its retry completes must not launch another collector");
+  assert.equal(coldReplay.job.id, retriedPartial.job.id);
+
+  const lost = upgraded.startAdd("https://jmd9.com/manga/70007");
+  children.at(-1).emit("close", 2);
+  let served = upgraded, dropReceipt = true;
+  const server = createServer(async (req, res) => {
+    await routePhotosApi(req, res, new URL(req.url, "http://fixture.invalid"), {
+      get mangaService() { return served; }, requireLocalAdmin: () => true,
+      sendJson(response, status, body) {
+        if (status === 202 && dropReceipt) { dropReceipt = false; response.destroy(); return; }
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(body));
+      }
+    });
+  });
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const retryUrl = `http://127.0.0.1:${server.address().port}/api/manga/jobs/${lost.job.id}/retry`;
+    const post = () => fetch(retryUrl, { method: "POST", headers: { Connection: "close" } });
+    await assert.rejects(post(), TypeError, "the accepted retry must lose its HTTP response");
+    const recovery = upgraded.listJobs().find(job => job.comicId === lost.job.comicId && job.id !== lost.job.id);
+    assert.equal(recovery.status, "running");
+    children.at(-1).emit("close", 2);
+    served = createPersistentService();
+    const starts = children.length;
+    const restored = await post();
+    assert.equal(restored.status, 200);
+    assert.deepEqual(await restored.json(), { started: false, job: served.jobStatus(recovery.id) });
+    assert.equal(children.length, starts, "one original retry maps to one collector across disconnect and restart");
+
+    historyUnavailable = true;
+    try {
+      assert.throws(() => served.retryJob(recovery.id), { statusCode: 503 });
+      assert.equal(children.length, starts, "a retry with no durable receipt cannot launch a collector");
+      assert.equal(served.listJobs().filter(job => job.comicId === lost.job.comicId).length, 2, "failed persistence does not publish a new job");
+    } finally { historyUnavailable = false; }
+    const next = served.retryJob(recovery.id);
+    assert.equal(next.started, true, "the failed replacement has its own explicit retry");
+    assert.notEqual(next.job.id, recovery.id);
+    assert.equal(served.retryJob(lost.job.id).job.id, recovery.id, "replaying an older retry must not jump to the newest run");
+    children.at(-1).emit("close", 0);
+  } finally { await new Promise(resolve => server.close(resolve)); }
 } finally {
   cleanupPersistenceFixture();
 }

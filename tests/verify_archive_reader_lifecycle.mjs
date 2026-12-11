@@ -8,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createArchiveTaskPool, runArchiveChild } from "../src/platform/server/archive-task-pool.js";
-import { createArchiveImageService, archiveDiskSignature } from "../src/platform/server/archive-image-service.js";
+import { createArchiveImageService, archiveDiskSignature, archiveImageRevision } from "../src/platform/server/archive-image-service.js";
 import { createImageReaderCacheService } from "../src/platform/server/image-reader-cache-service.js";
 import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
 import { createPhotoSetService } from "../src/modules/photos/server/photo-set-service.js";
@@ -1099,8 +1099,24 @@ async function verifyManualPhotoCover() {
   const automatic = response();
   await reopened.serveCover(automatic, album.id);
   assert.equal(automatic.body.toString(), images[0].path, "an override must be bound to the selected archive version");
+  const update = { imageIndex: 3, memberPath: images[2].path };
+  const stale = response();
+  await routePhotosApi({ method: "PUT" }, stale, url, {
+    requireLocalAdmin: () => true,
+    readJsonBody: async () => ({ ...update, imageRevision: archiveImageRevision("original") }),
+    photoSetService: reopened, sendJson: (target, status, body) => { target.writeHead(status); target.end(body); }
+  });
+  assert.equal(stale.statusCode, 409, "the same member path in a replacement archive must reject the old reader's write");
+  const unchanged = response();
+  await reopened.serveCover(unchanged, album.id);
+  assert.equal(unchanged.body.toString(), images[0].path);
+  await assert.rejects(reopened.setCover(album.id, { ...update, imageRevision: "unknown" }), { statusCode: 400 });
+  const currentRequest = { ...update, imageRevision: archiveImageRevision(album.archiveIdentity) };
+  const current = await reopened.setCover(album.id, currentRequest);
+  assert.equal(current.coverImageIndex, 3);
+  assert.deepEqual(await reopened.setCover(album.id, currentRequest), current);
   await reopened.stop();
-  scenarios++;
+  scenarios += 3;
 }
 
 async function verifyPhotoAuthorityBytes() {

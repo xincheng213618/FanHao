@@ -158,6 +158,17 @@ function verifyPersistentDiskIdentity() {
     const reloaded = createVideoProbeCacheService({ getDb: () => db });
     assert.equal(reloaded.get(source, disk).value.duration, 5, "disk identity must survive memory-index reconstruction");
     assert.equal(reloaded.get(source, { ...disk, dev: 2 }).hit, false);
+    const cold = fixture({ persistentCache: reloaded });
+    assert.equal(cold.service.peekCached(source, { verifiedStat: disk }).duration, 5);
+    assert.equal(cold.service.peekCached(source, { verifiedStat: { ...disk, ino: 2 } }), null);
+    const indexed = { ...source, modifiedAt: new Date(disk.mtimeMs).toISOString() };
+    assert.equal(cold.service.peekCached(indexed, { verifiedStat: disk }).duration, 5,
+      "an indexed file can reuse a persistent disk probe recorded before indexing");
+    assert.equal(cache.set(indexed, { size: disk.size, cacheMtime: `library:${indexed.modifiedAt}` }, { width: 1920, height: 1080 }), true);
+    assert.equal(cold.service.peekCached(indexed, { verifiedStat: disk }).height, 1080);
+    assert.equal(cold.service.peekCached(indexed, { verifiedStat: { ...disk, mtimeMs: 2 } }), null,
+      "a stale index cannot validate a changed on-disk source");
+    assert.equal(cold.stats() + cold.calls.length, 0, "cache-only reads cannot schedule source work");
     db.prepare("UPDATE video_probe_cache SET source_mtime = ?").run("1");
     assert.equal(createVideoProbeCacheService({ getDb: () => db }).get(source, disk).hit, false, "legacy disk-only rows are regenerated without a schema migration");
     assert.equal(cache.set(source, { size: 1, cacheMtime: "library:version-1" }, { duration: 7 }), true);

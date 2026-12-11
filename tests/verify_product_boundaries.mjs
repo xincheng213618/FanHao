@@ -90,7 +90,7 @@ try {
     const userHeaders = { Authorization: `Bearer ${(await signup.json()).token}` };
     const adminFetch = (route) => fetch(`${base}${route}`, { headers: adminHeaders });
     const maintenanceRoutes = product === "short-videos" ? ["/api/accounts/admin/settings"]
-      : ["/admin", "/api/fanhao/ltx", "/api/fanhao/duplicates?limit=2", "/api/fanhao/file-workflows/intake/config",
+      : ["/admin", "/api/fanhao/ltx", "/api/fanhao/clm", "/api/fanhao/clm/status", "/api/fanhao/duplicates?limit=2", "/api/fanhao/file-workflows/intake/config",
         ...(product === "suite" ? ["/api/manga/jobs", "/api/novels/collection", "/api/photo-cover-warm"] : [])];
     for (const route of maintenanceRoutes) {
       const accountManagement = route.startsWith("/api/accounts/");
@@ -109,6 +109,28 @@ try {
         }).on("error", reject);
       });
       assert.equal(proxyStatus, 200, `${product} remote administrator: ${route}`);
+    }
+    if (product !== "short-videos") {
+      const headers = { ...adminHeaders, "Content-Type": "application/json", Origin: base };
+      const captureUrl = `${base}/api/fanhao/clm/capture`;
+      const rejectProxy = await fetch(captureUrl, { method: "POST", headers: { ...headers, "X-Forwarded-For": "192.168.1.50" },
+        body: JSON.stringify({ query: "test" }) });
+      assert.equal(rejectProxy.status, 403);
+      const rejectBadUrl = await fetch(captureUrl, { method: "POST", headers,
+        body: JSON.stringify({ query: "https://example.invalid/search?word=test" }) });
+      assert.equal(rejectBadUrl.status, 400);
+      assert.deepEqual(await (await adminFetch("/api/fanhao/clm/status")).json(), { job: null });
+      const refreshPath = "/api/code-prefixes/SONE/refresh-remote";
+      assert.deepEqual(await (await adminFetch(refreshPath)).json(), { job: null });
+      assert.equal((await fetch(`${base}${refreshPath}`, { headers: userHeaders })).status, 403);
+      const rejectProxyRefresh = await fetch(`${base}${refreshPath}`, {
+        method: "POST", headers: { ...headers, "X-Forwarded-For": "192.168.1.50" }, body: JSON.stringify({ showBrowser: false })
+      });
+      assert.equal(rejectProxyRefresh.status, 403);
+      const rejectBadBrowserOption = await fetch(`${base}${refreshPath}`, {
+        method: "POST", headers, body: JSON.stringify({ showBrowser: "invalid" })
+      });
+      assert.equal(rejectBadBrowserOption.status, 400);
     }
     const catalog = await (await fetch(`${base}/api/modules`)).json();
     assert.equal(catalog.product.id, product);

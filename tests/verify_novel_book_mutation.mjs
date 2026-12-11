@@ -6,7 +6,7 @@ import { runNovelReaderFixture } from "./verify_novel_reader_requests.mjs";
 // receipts only. No production library, file or database is read or mutated.
 const source = fs.readFileSync(new URL("../public/modules/novels/novel-page.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const result = await runNovelReaderFixture({ casePattern: "book correction " });
-assert.equal(result.checks, 20);
+assert.equal(result.checks, 26);
 for (const control of [
   {
     name: "save response ownership",
@@ -17,8 +17,8 @@ for (const control of [
   },
   {
     name: "delete response ownership",
-    marker: 'await api(`/api/novels/${encodeURIComponent(book.id)}`, { method: "DELETE" });\n        invalidateLibraryReturnData();\n        if (!isCurrentCorrection()) return;',
-    replacement: 'await api(`/api/novels/${encodeURIComponent(book.id)}`, { method: "DELETE" });\n        invalidateLibraryReturnData();',
+    marker: 'await api(mutationUrl, { method: "DELETE" });\n        invalidateLibraryReturnData(book);\n        if (!isCurrentCorrection()) return;',
+    replacement: 'await api(mutationUrl, { method: "DELETE" });\n        invalidateLibraryReturnData(book);',
     pattern: "book correction DELETE success yields to another reader",
     failure: /DELETE late success must not rebuild another book's current reader/
   },
@@ -58,4 +58,4 @@ for (const control of [
   }), { name: "AssertionError", message: control.failure });
   console.log(`PASS negative control detects missing ${control.name}`);
 }
-console.log("Novel book mutation passed (20 private Chromium cases and 6 behavior negative controls; synthetic PATCH/DELETE receipts only)");
+console.log(`Novel book mutation passed (${result.checks} private Chromium cases and 6 behavior negative controls; synthetic PATCH/DELETE receipts only)`);

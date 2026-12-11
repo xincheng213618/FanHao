@@ -1,3 +1,5 @@
+import { FAVORITE_TOGGLE_OPERATION_ID, FAVORITE_TOGGLE_RECEIPT_LIMIT } from "./user-state-service.js";
+
 export function createFavoriteStateService({
   createId,
   defaultFavoriteFolderId,
@@ -102,13 +104,12 @@ export function createFavoriteStateService({
       suffix += 1;
     }
 
-    folders[id] = {
+    const folder = {
       name: cleanName,
       createdAt: new Date().toISOString()
     };
-    userState.favoriteFolders = folders;
-    userStateService.save();
-    return { id, ...folders[id] };
+    saveFolderChanges(userState, { ...folders, [id]: folder });
+    return { id, ...folder };
   }
 
   function customFavoriteFolder(folderId, state) {
@@ -132,8 +133,8 @@ export function createFavoriteStateService({
       // folder changes in memory. Account persistence already rolls back.
       userStateService.save({ strict: true });
     } catch (error) {
-      state.favoriteFolders = previousFolders;
-      state.favorites = previousFavorites;
+      if (state.favoriteFolders === folders) state.favoriteFolders = previousFolders;
+      if (state.favorites === favorites) state.favorites = previousFavorites;
       throw error;
     }
   }
@@ -196,8 +197,8 @@ export function createFavoriteStateService({
       error.statusCode = 400;
       throw error;
     }
-    favorite.folderId = userStateService.normalizeFavoriteFolderId(folderId);
-    userStateService.save();
+    const moved = { ...favorite, folderId: userStateService.normalizeFavoriteFolderId(folderId) };
+    saveFolderChanges(userState, userState.favoriteFolders, { ...userState.favorites, [workId]: moved });
     return publicFavoriteForWork(workId);
   }
 
@@ -242,20 +243,76 @@ export function createFavoriteStateService({
   }
 
   function toggleFavorite(workId, body = {}) {
-    const userState = getUserState();
-    if (userState.favorites[workId]) {
-      delete userState.favorites[workId];
-    } else {
-      userState.favorites[workId] = {
-        createdAt: new Date().toISOString(),
-        folderId: userStateService.normalizeFavoriteFolderId(body.folderId)
-      };
+    const state = getUserState();
+    const operationId = body?.operationId;
+    const previousReceipts = state.favoriteToggleReceipts;
+    let receipt;
+    if (operationId !== undefined) {
+      const requestedFolder = typeof body.folderId === "string" ? body.folderId.trim() : "";
+      if (typeof operationId !== "string" || !FAVORITE_TOGGLE_OPERATION_ID.test(operationId)) {
+        throw folderError(400, "收藏操作标识无效");
+      }
+      if (requestedFolder.length > 96 || (body.folderId !== undefined && typeof body.folderId !== "string")) {
+        throw folderError(400, "收藏夹标识无效");
+      }
+      receipt = [operationId, workId, requestedFolder];
+      if (isFavoriteToggleReplay(previousReceipts, receipt)) return favoriteToggleResult(workId);
     }
 
-    userStateService.save();
+    const previousFavorites = state.favorites;
+    const hadFavorite = Object.hasOwn(previousFavorites, workId);
+    const previousFavorite = previousFavorites[workId];
+    // Keep the original row order if removing a favorite fails to commit.
+    const favorites = previousFavorite ? { ...previousFavorites } : previousFavorites;
+    const updatedFavorite = previousFavorite ? null : {
+      createdAt: new Date().toISOString(),
+      folderId: userStateService.normalizeFavoriteFolderId(body?.folderId)
+    };
+    if (updatedFavorite) favorites[workId] = updatedFavorite;
+    else delete favorites[workId];
+    state.favorites = favorites;
+
+    let updatedReceipts;
+    if (receipt) {
+      // The receipt and favorite change share the same account revision or guest snapshot.
+      updatedReceipts = [...(previousReceipts || []).slice(1 - FAVORITE_TOGGLE_RECEIPT_LIMIT), receipt];
+      state.favoriteToggleReceipts = updatedReceipts;
+    }
+    try {
+      userStateService.save({ strict: true });
+    } catch (error) {
+      // The account store may already have replaced these values during rollback.
+      if (state.favorites === favorites) {
+        if (favorites !== previousFavorites) state.favorites = previousFavorites;
+        else if (favorites[workId] === updatedFavorite) {
+          if (hadFavorite) favorites[workId] = previousFavorite;
+          else delete favorites[workId];
+        }
+      }
+      if (updatedReceipts && state.favoriteToggleReceipts === updatedReceipts) {
+        if (previousReceipts) state.favoriteToggleReceipts = previousReceipts;
+        else delete state.favoriteToggleReceipts;
+      }
+      if (receipt && error.statusCode === 409 && isFavoriteToggleReplay(getUserState().favoriteToggleReceipts, receipt)) {
+        return favoriteToggleResult(workId);
+      }
+      throw error;
+    }
+
+    return favoriteToggleResult(workId);
+  }
+
+  function isFavoriteToggleReplay(receipts, [operationId, workId, folderId]) {
+    const previous = receipts?.find(([id]) => id === operationId);
+    if (!previous) return false;
+    if (previous[1] !== workId || previous[2] !== folderId) throw folderError(409, "收藏操作标识已用于其他请求");
+    return true;
+  }
+
+  function favoriteToggleResult(workId) {
     return {
       workId,
-      favorite: Boolean(userState.favorites[workId]),
+      favorite: isFavoriteWork(workId),
       favoriteFolder: publicFavoriteForWork(workId),
       folders: publicFavoriteFolders()
     };

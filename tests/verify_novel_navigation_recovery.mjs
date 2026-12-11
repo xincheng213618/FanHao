@@ -4,11 +4,11 @@ import { runNovelReaderFixture } from "./verify_novel_reader_requests.mjs";
 
 const source = fs.readFileSync(new URL("../public/modules/novels/novel-page.js", import.meta.url), "utf8");
 const current = await runNovelReaderFixture({ casePattern: "chapter retry" });
-assert.equal(current.checks, 12);
+assert.equal(current.checks, 14);
 for (const control of [
   {
     name: "failed chapter action ownership",
-    marker: "if (!isCurrentChapterFailure(failure)) return;",
+    marker: "if (!retry.isConnected || !isCurrentChapterFailure(failure)) return;",
     replacement: "",
     pattern: "chapter retry yields to a new book",
     failure: /old retry controls cannot navigate away from a new book/
@@ -35,4 +35,4 @@ for (const control of [
   }), { name: "AssertionError", message: control.failure });
   console.log(`PASS negative control detects missing ${control.name}`);
 }
-console.log("Novel navigation recovery passed (12 private Chromium cases and 3 behavior negative controls; synthetic API/text only)");
+console.log("Novel navigation recovery passed (14 private Chromium cases and 3 behavior negative controls; synthetic API/text only)");

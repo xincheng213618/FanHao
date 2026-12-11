@@ -126,6 +126,9 @@ try {
   await run("book text search: phone-only books keep chapter search offline", verifyBookTextSearchLocal);
   await run("reader bookmarks: phone-only books keep and reopen exact positions across chapters", verifyLocalBookmarks);
   await run("reader bookmarks: remote jumps validate chapter identity, account and version", verifyRemoteBookmarks);
+  await run("reader overlays: native Back closes panels before leaving the chapter", verifyReaderOverlayBack);
+  await run("reader continuation: reopening ignores older metadata while chapter progress is saving", verifyPendingReaderContinuation);
+  await run("reader continuation: older chapter cache cannot overwrite newer detail progress", verifyCachedReaderContinuation);
   await run("read later: real Android shelf saves, searches, reopens and removes on 320px", verifyReadLater);
   await run("read later: device records stay separate and saved remote opens reject another source", verifyReadLaterSources);
   assert(checks > 0); assert.deepEqual(faults, []);
@@ -866,6 +869,66 @@ async function expectBookmarkRatio(page, ratio) {
   }, ratio);
 }
 
+async function verifyReaderOverlayBack() {
+  const prefix = `/api/novels/${textSearchBookId}`, catalogPath = `${prefix}/catalog`;
+  const catalogGate = Promise.withResolvers();
+  let book, holdCatalog = false;
+  const body = "用于核对目录和设置关闭后的合成正文。\n\n".repeat(100);
+  const page = await launchBookTextSearch(async page => {
+    await page.route(url => url.pathname === `${prefix}/chapters/1`, route => route.fulfill({ json: {
+      book, sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision,
+      chapter: { id: `${book.id}-chapter-1`, bookId: book.id, index: 1, title: "合成阅读面板章节", content: body, charCount: body.length }
+    } }));
+    await page.route(url => url.pathname === catalogPath, async route => {
+      if (holdCatalog) await catalogGate.promise;
+      await route.continue().catch(() => {});
+    });
+    await page.route(url => url.pathname === `${prefix}/progress`, route => route.fulfill({ json: {} }));
+  });
+  try {
+    book = initialData.get(page).books.find(item => item.id === textSearchBookId);
+    await page.getByRole("button", { name: `查看《${book.title}》详情`, exact: true }).click();
+    await page.locator("#novelDetailCatalog .novel-mobile-chapter").first().waitFor();
+    await page.locator(".novel-mobile-detail-actions .primary").click();
+    const screen = page.locator(".novel-reader-screen");
+    await screen.locator("p").first().waitFor();
+    await frames(page);
+    await scrollBookmarkRatio(page, .43);
+    await screen.evaluate(node => { if (!node.classList.contains("menu-open")) node.click(); });
+    const originalScreen = await screen.elementHandle(), readerUrl = page.url();
+    const back = () => page.evaluate(() => window.fanhaoHandleNativeBack());
+    const catalog = page.getByRole("button", { name: "目录", exact: true });
+    holdCatalog = true;
+    const request = page.waitForRequest(request => new URL(request.url()).pathname === catalogPath);
+    await catalog.click();
+    await request;
+    const drawer = page.locator(".novel-reader-catalog-drawer");
+    await drawer.getByText("正在读取章节目录…", { exact: true }).waitFor();
+    assert.equal(await back(), true);
+    assert.equal(page.url(), readerUrl, "Back while a drawer is loading must stay in the chapter");
+    assert.equal(await drawer.count(), 0);
+    assert.equal(await catalog.evaluate(node => node === document.activeElement), true);
+    const response = page.waitForResponse(response => new URL(response.url()).pathname === catalogPath);
+    catalogGate.resolve();
+    await response;
+    await frames(page);
+    assert.equal(await drawer.count(), 0, "a late catalog response must not reopen the drawer");
+    assert.equal(await originalScreen.evaluate(node => node.isConnected), true);
+    await expectBookmarkRatio(page, .43);
+
+    const settings = page.getByRole("button", { name: "设置", exact: true });
+    await settings.click();
+    await page.getByRole("region", { name: "阅读设置", exact: true }).waitFor();
+    assert.equal(await back(), true);
+    assert.equal(page.url(), readerUrl, "Back closes reader settings before navigating");
+    assert.equal(await page.getByRole("region", { name: "阅读设置", exact: true }).count(), 0);
+    assert.equal(await settings.evaluate(node => node === document.activeElement), true);
+    await expectBookmarkRatio(page, .43);
+    assert.equal(await back(), true);
+    await page.locator(".novel-mobile-detail-hero").waitFor();
+  } finally { catalogGate.resolve(); await page.close(); }
+}
+
 async function verifyLocalBookmarks() {
   const page = await launchBookTextSearch();
   try {
@@ -907,6 +970,119 @@ async function verifyLocalBookmarks() {
     assert.equal(await panel.locator(".novel-bookmark-open").count(), 1);
     assert.equal(await apiReads.get(page).length, reads, "phone-only marks do not require a server read");
   } finally { await page.close(); }
+}
+
+async function verifyPendingReaderContinuation() {
+  const prefix = `/api/novels/${textSearchBookId}`;
+  const progressGate = Promise.withResolvers();
+  const body = "用于核对快速续读位置的合成正文。\n\n".repeat(100);
+  let book;
+  const identity = () => ({ sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision });
+  const chapterId = index => `${textSearchBookId}-chapter-${index}`;
+  const page = await launchBookTextSearch(async page => {
+    await page.route(url => url.pathname === prefix && url.searchParams.get("catalog") === "0",
+      route => route.fulfill({ json: { ...identity(), book } }));
+    await page.route(url => url.pathname.startsWith(`${prefix}/chapters/`), route => {
+      const index = Number(new URL(route.request().url()).pathname.split("/").at(-1));
+      return route.fulfill({ json: { ...identity(), book,
+        chapter: { id: chapterId(index), bookId: book.id, index, title: `合成续读第 ${index} 章`, content: body, charCount: body.length },
+        next: index === 1 ? { index: 2, id: chapterId(2) } : null } });
+    });
+    await page.route(url => url.pathname === `${prefix}/progress`, async route => {
+      const progress = route.request().postDataJSON();
+      if (Number(progress.chapterIndex) === 2 && progress.scrollRatio > .6) await progressGate.promise;
+      await route.fulfill({ json: { progress } }).catch(() => {});
+    });
+  });
+  try {
+    const sourceBook = initialData.get(page).books.find(item => item.id === textSearchBookId);
+    book = { ...sourceBook, progress: { chapterId: chapterId(1), chapterIndex: 1,
+      catalogRevision: sourceBook.catalogRevision, scrollRatio: .17 } };
+    const detail = page.getByRole("button", { name: `查看《${book.title}》详情`, exact: true });
+    const continueReading = page.getByRole("button", { name: "继续阅读", exact: true });
+    const title = index => page.getByRole("heading", { name: `合成续读第 ${index} 章`, exact: true });
+    const openTools = () => page.locator(".novel-reader-screen").evaluate(node => {
+      if (!node.classList.contains("menu-open")) node.click();
+    });
+    await detail.click();
+    await continueReading.click();
+    await title(1).waitFor();
+    await openTools();
+    await page.getByRole("button", { name: "下一章", exact: true }).click();
+    await title(2).waitFor();
+    await frames(page);
+    await scrollBookmarkRatio(page, .64);
+    const saving = page.waitForRequest(request => new URL(request.url()).pathname === `${prefix}/progress`
+      && Number(request.postDataJSON()?.chapterIndex) === 2 && request.postDataJSON().scrollRatio > .6);
+    await openTools();
+    await page.getByRole("button", { name: "书库", exact: true }).click();
+    await saving;
+    await detail.click();
+    await page.locator("#novelDetailCatalog .novel-mobile-chapter").first().waitFor();
+    const progressLabel = page.locator(".novel-mobile-chapter-shortcut").filter({ hasText: "上次读到" }).locator("strong");
+    assert.match(await progressLabel.textContent(), /^2 · /, "detail's resume label uses the same chapter as its action");
+    await continueReading.click();
+    const params = new URLSearchParams(new URL(page.url()).hash.split("?")[1]);
+    assert.equal(params.get("chapterIndex"), "2", "a quick reopen must use the chapter with the pending progress write");
+    assert.equal(params.get("chapterId"), chapterId(2));
+    await title(2).waitFor();
+    await expectBookmarkRatio(page, .64);
+  } finally { progressGate.resolve(); await page.close(); }
+}
+
+async function verifyCachedReaderContinuation() {
+  const prefix = `/api/novels/${textSearchBookId}`, chapterPath = `${prefix}/chapters/1`;
+  const chapterGate = Promise.withResolvers();
+  const id = `${textSearchBookId}-chapter-1`, savedRatio = .76;
+  const content = "用于核对续读进度新旧顺序的合成正文。\n\n".repeat(100);
+  const chapter = { id, bookId: textSearchBookId, index: 1, title: "已保存阅读位置", content, charCount: content.length };
+  let book;
+  const payload = () => ({ book, chapter, sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision });
+  const writes = [];
+  const page = await launchBookTextSearch(async page => {
+    await page.route(url => url.pathname === prefix && url.searchParams.get("catalog") === "0",
+      route => route.fulfill({ json: { book, sourceRealm: book.sourceRealm, catalogRevision: book.catalogRevision } }));
+    await page.route(url => url.pathname === chapterPath, async route => {
+      await chapterGate.promise;
+      await route.fulfill({ json: payload() }).catch(() => {});
+    });
+    await page.route(url => url.pathname === `${prefix}/progress`, route => {
+      const progress = route.request().postDataJSON();
+      writes.push(progress);
+      return route.fulfill({ json: { progress } });
+    });
+  });
+  try {
+    const sourceBook = initialData.get(page).books.find(item => item.id === textSearchBookId);
+    book = { ...sourceBook, progress: { chapterId: id, chapterIndex: 1, catalogRevision: sourceBook.catalogRevision,
+      scrollRatio: savedRatio, updatedAt: "2026-11-30T00:00:00.000Z" } };
+    const query = new URLSearchParams({ catalogRevision: book.catalogRevision, chapterId: id, sourceRealm: book.sourceRealm });
+    const older = { ...payload(), book: { ...book, progress: { ...book.progress,
+      scrollRatio: .24, updatedAt: "2026-11-28T00:00:00.000Z" } } };
+    await page.evaluate(async ({ path, data }) => {
+      const { writeCachedJson } = await import(new URL("./js/cache.js", location.href).href);
+      await writeCachedJson(location.origin, path, data);
+    }, { path: `${chapterPath}?${query}`, data: older });
+    await page.getByRole("button", { name: `查看《${book.title}》详情`, exact: true }).click();
+    const firstWrite = page.waitForRequest(request => new URL(request.url()).pathname === `${prefix}/progress`);
+    await page.getByRole("button", { name: "继续阅读", exact: true }).click();
+    await page.getByRole("heading", { name: chapter.title, exact: true }).waitFor();
+    assert.match(await page.locator("#viewMeta").textContent(), /缓存/);
+    const early = (await firstWrite).postDataJSON();
+    assert.ok(Math.abs(early.scrollRatio - savedRatio) < .01,
+      `opening the cached chapter must not write back its older progress (${early.scrollRatio})`);
+    await expectBookmarkRatio(page, savedRatio);
+    const response = page.waitForResponse(response => new URL(response.url()).pathname === chapterPath);
+    chapterGate.resolve();
+    await response;
+    await page.waitForFunction(() => {
+      const meta = document.getElementById("viewMeta")?.textContent;
+      return meta && !meta.includes("缓存");
+    });
+    await frames(page);
+    await expectBookmarkRatio(page, savedRatio);
+    assert(writes.every(progress => progress.chapterId === id && Math.abs(progress.scrollRatio - savedRatio) < .01));
+  } finally { chapterGate.resolve(); await page.close(); }
 }
 
 async function verifyRemoteBookmarks() {
@@ -963,6 +1139,30 @@ async function verifyRemoteBookmarks() {
     await page.locator(".novel-reader-screen").evaluate(node => { if (!node.classList.contains("menu-open")) node.click(); });
     await page.getByRole("button", { name: "下一章", exact: true }).click();
     await page.getByRole("heading", { name: "远程书签第 2 章", exact: true }).waitFor();
+    await page.evaluate(async prefix => {
+      const { clearCachedJsonByPrefix } = await import(new URL("./js/cache.js", location.href).href);
+      await clearCachedJsonByPrefix(location.origin, `${prefix}/chapters/1`);
+    }, prefix);
+    offline = true;
+    panel = await readerBookmarkPanel(page);
+    await panel.locator(".novel-bookmark-open").click();
+    await page.getByText("电脑暂时离线", { exact: true }).waitFor();
+    const retry = page.getByRole("button", { name: "重新读取章节", exact: true });
+    assert.equal(await retry.count(), 1, "an uncached bookmark read failure must offer retry on the same route");
+    const retiredRetry = await retry.elementHandle();
+    const failedRequest = requests.at(-1);
+    offline = false;
+    await retry.click();
+    await page.getByRole("heading", { name: "远程书签第 1 章", exact: true }).waitFor();
+    await expectBookmarkRatio(page, .41);
+    assert.deepEqual(requests.filter(request => request.index === 1).at(-1), failedRequest, "retry preserves the bookmark's exact chapter anchor");
+    await page.locator(".novel-reader-screen").evaluate(node => { if (!node.classList.contains("menu-open")) node.click(); });
+    await page.getByRole("button", { name: "下一章", exact: true }).click();
+    await page.getByRole("heading", { name: "远程书签第 2 章", exact: true }).waitFor();
+    const reads = requests.length;
+    await retiredRetry.evaluate(node => node.click());
+    await frames(page);
+    assert.equal(requests.length, reads, "a retired retry cannot reread or replace the current chapter");
     panel = await readerBookmarkPanel(page);
     const oldSave = await panel.getByRole("button", { name: "保存当前位置", exact: true }).elementHandle();
     updated = true;

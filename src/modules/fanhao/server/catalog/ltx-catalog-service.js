@@ -1,17 +1,20 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { workCodeKey } from "../../../../../lib/code-parser.js";
+import { hasLocalWorkMarkerPrefix } from "../../../../../lib/local-work-marker.js";
 import { deriveWorkTraits } from "../../../../../lib/work-traits.js";
+import { LTX_MAGNET_LINK, parseLtxEd2kLink } from "../../../../../public/modules/fanhao/ltx/catalog-validation.js";
 import { intakeCode } from "../workflows/intake-catalog.js";
 import { inside, PARTIAL, pathKey, VIDEO } from "../workflows/intake-files.js";
-import { ltxSyncError, importLtxSnapshot, mergeLtxNewItems } from "./ltx-snapshot-import.js";
+import { resolveLtxActorPersonIds, resolveLtxLibraryWorkIds } from "./ltx-library-links.js";
+import { ltxSyncError, importLtxSnapshot, mergeLtxNewItems, readCommittedLtxSyncReceipts } from "./ltx-snapshot-import.js";
 
-const ED2K = /^ed2k:\/\/\|file\|([^|]+)\|(\d+)\|[a-f0-9]{32}\|/i;
-const MAGNET = /^magnet:\?/i;
 const SIDECAR_SUFFIX = /\.(?:(zh(?:-(?:cn|tw|hans|hant))?|en|ja|und)\.)?(?:srt|ass|ssa|vtt)$/i;
 const SKIP_DIRECTORY = /^(?:[.$]|CVTest$|Organized$|Recovery$|System Volume Information$)/i;
 const HIDDEN_GENRES = new Set(["c7=28", "c7=348", "c7=83", "c7=390"]);
 const LOCAL_STAT_BATCH_SIZE = 24;
+const MIN_LTX_ADDED_AT = 1_000_000_000_000;
 
 function catalogLink(value, type) {
   if (typeof value !== "string" || value.length > 1500) return "";
@@ -24,7 +27,7 @@ function catalogLink(value, type) {
       if (hostname === "subtitlecat.com" && !url.search && !url.hash &&
         /^\/subs\/\d{1,8}\/[^/\\\x00-\x1f\x7f]+\.(?:srt|ass|ssa|vtt)$/i.test(pathname)) return url.href;
     } else if (/^javdb(?:\d+)?\.com$/.test(hostname) && /^\/v\/[a-z0-9]+\/?$/i.test(url.pathname) ||
-      hostname === "javbus.com" && /^\/[a-z0-9]+(?:-[a-z0-9]+)+\/?$/i.test(url.pathname)) {
+      (type === "detail" && hostname === "javbus.com" && /^\/[a-z0-9]+(?:-[a-z0-9]+)+\/?$/i.test(url.pathname))) {
       url.search = "";
       url.hash = "";
       return url.href;
@@ -43,21 +46,21 @@ function ed2kFilename(encoded) {
   catch { return encoded; }
 }
 
-function projectItem(raw, genres) {
+function projectItem(raw, genres, latestAddedAt = Date.now()) {
   if (typeof raw?.code !== "string" || !Array.isArray(raw.links)) return null;
   const code = raw.code.trim();
   if (!code) return null;
   const pendingLinks = new Set(Array.isArray(raw.pending_links) ? raw.pending_links : []);
+  const magnetDetails = raw.magnetDetails instanceof Map ? raw.magnetDetails : null;
   const links = [];
   for (const url of new Set(raw.links)) {
     if (typeof url !== "string" || /[\r\n]/.test(url) || pendingLinks.has(url)) continue;
-    const ed2k = ED2K.exec(url);
-    const size = Number(ed2k?.[2]);
-    if (ed2k && Number.isSafeInteger(size) && size > 0) {
-      const name = ed2kFilename(ed2k[1]);
-      links.push({ type: "ed2k", url, size, subtitledLtx: isSubtitledLtx(name) });
+    const ed2k = parseLtxEd2kLink(url);
+    if (ed2k) {
+      const name = ed2kFilename(ed2k.encodedName);
+      links.push({ type: "ed2k", url, size: ed2k.size, subtitledLtx: isSubtitledLtx(name) });
     }
-    else if (MAGNET.test(url)) links.push({ type: "magnet", url });
+    else if (LTX_MAGNET_LINK.test(url)) links.push({ ...magnetDetails?.get(url), type: "magnet", url });
   }
   const genreNames = [];
   for (const id of Array.isArray(raw.genres) ? raw.genres : []) {
@@ -67,20 +70,22 @@ function projectItem(raw, genres) {
       genreNames.push(translations[0]);
     }
   }
+  const addedAt = typeof raw.added_at === "number" || typeof raw.added_at === "string" ? Number(raw.added_at) : NaN;
   return {
     code,
-    key: workCodeKey(code) || code.replace(/[^a-z0-9]/gi, "").toLowerCase(),
+    key: raw.unresolved ? "" : workCodeKey(code) || code.replace(/[^a-z0-9]/gi, "").toLowerCase(),
+    ...(raw.unresolved ? { unresolved: true } : {}),
     title: raw.title_zh || raw.title || "",
     originalTitle: raw.title || "",
-    actors: Array.isArray(raw.actors) ? raw.actors.filter((actor) => typeof actor === "string") : [],
+    actors: Array.isArray(raw.actors) ? raw.actors.filter((actor) => typeof actor === "string" && actor.trim()) : [],
     maker: raw.maker || "",
     cover: raw.cover || "",
     detailUrl: catalogLink(raw.url, "detail"),
     subtitleUrl: catalogLink(raw.subtitle, "subtitle"),
-    addedAt: Number(raw.added_at) || 0,
+    addedAt: Number.isSafeInteger(addedAt) && addedAt >= MIN_LTX_ADDED_AT && addedAt <= latestAddedAt ? addedAt : 0,
     date: typeof raw.date === "string" ? raw.date : "",
     rawScore: Number.isFinite(raw.score) ? raw.score : null,
-    votes: Number.isSafeInteger(raw.votes) && raw.votes > 0 ? raw.votes : 0,
+    votes: ratingVotes(raw.votes),
     genres: [...new Set(genreNames)],
     pending: raw.pending === true,
     waiting: raw.waiting === true,
@@ -107,6 +112,33 @@ function catalogDetails(db, keys) {
   return details;
 }
 
+function catalogActors(db, keys) {
+  const actors = new Map();
+  if (!db || !keys.size || db.prepare(`SELECT count(*) AS count FROM sqlite_schema
+    WHERE type = 'table' AND name IN ('work_people', 'people')`).get()?.count !== 2) return actors;
+  const rows = db.prepare(`
+    WITH matched_works AS (
+      SELECT wanted.value AS key, MIN(w.id) AS id
+      FROM json_each(?) wanted
+      CROSS JOIN works w ON w.code_search = wanted.value
+      GROUP BY wanted.value
+      HAVING COUNT(*) = 1
+    )
+    SELECT w.key, p.display_name AS displayName, p.name
+    FROM matched_works w
+    JOIN work_people wp ON wp.work_id = w.id AND wp.role = 'actor'
+    JOIN people p ON p.id = wp.person_id
+    ORDER BY w.key, wp.sort_order, p.id
+  `).all(JSON.stringify([...keys]));
+  for (const { key, displayName, name } of rows) {
+    const label = displayName?.trim() || name?.trim();
+    if (!label) continue;
+    if (!actors.has(key)) actors.set(key, new Set());
+    actors.get(key).add(label);
+  }
+  return actors;
+}
+
 function catalogCovers(db, keys, resolveCovers) {
   if (!db || !resolveCovers || !keys.size) return new Map();
   const rows = db.prepare(`
@@ -122,6 +154,25 @@ function catalogCovers(db, keys, resolveCovers) {
     byCode.get(key).push(...(covers.get(String(id)) || []));
   }
   return byCode;
+}
+
+function catalogWorkMetadata(db, keys) {
+  if (!db || !keys.size) return new Map();
+  const rows = db.prepare(`
+    SELECT wanted.value AS key, MIN(w.title) AS title, MIN(w.release_date) AS date,
+      MIN(w.rating) AS rawScore, MIN(w.rating_count) AS votes
+    FROM json_each(?) wanted CROSS JOIN works w ON w.code_search = wanted.value
+    GROUP BY wanted.value HAVING COUNT(*) = 1
+  `).all(JSON.stringify([...keys]));
+  return new Map(rows.map(({ key, ...metadata }) => [key, metadata]));
+}
+
+function hasClmRating(value) {
+  return Number.isFinite(value) && value > 0 && value <= 5;
+}
+
+function ratingVotes(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
 function ratingPrior(items) {
@@ -143,15 +194,21 @@ async function getLocalFile(file) {
   }
 }
 
-function addLocal(files, { key, file, size, source, indexedFile, indexedSidecars, subtitleFlags }) {
+function addLocal(files, { key, file, stat, source, workPath, indexedFile, indexedSidecars, subtitleFlags }) {
   if (!files.has(key)) files.set(key, new Map());
   const group = files.get(key);
   const id = pathKey(file);
   if (group.has(id)) return;
   const name = path.basename(file);
+  const folder = path.dirname(file);
   const { ltx: marked, ltxLocal } = deriveWorkTraits({ videos: [{ name }] }).flags;
-  const folderMarked = !marked && deriveWorkTraits({ directoryName: path.basename(path.dirname(file)) }).flags.ltx;
-  group.set(id, { file, indexedFile, size, source, marked, ltxLocal, folderMarked, indexedSidecars, ...subtitleFlags });
+  const folderMarked = !marked && deriveWorkTraits({ directoryName: path.basename(folder) }).flags.ltx;
+  const markedA = hasLocalWorkMarkerPrefix(path.basename(workPath || folder));
+  group.set(id, { file, indexedFile, stat, size: stat.size, source, marked, ltxLocal, markedA, folderMarked, indexedSidecars, ...subtitleFlags });
+}
+
+function videoProbeFile({ indexedFile, file }, persistDownloads) {
+  return indexedFile ?? { path: file, ...(persistDownloads ? { id: "clm-download" } : {}) };
 }
 
 function localStemKey(row, suffix) {
@@ -184,10 +241,11 @@ async function collectLibrary(files, keys, db, libraryRoots) {
   if (!db) return { complete: false, rootAvailability: new Map() };
   const rows = db.prepare(`
     SELECT wanted.value AS key, f.file_path AS file, f.file_id AS id, f.size, f.modified_at AS modifiedAt,
-      f.work_id AS workId, f.local_work_id AS localWorkId, f.file_type AS fileType
+      f.work_id AS workId, f.local_work_id AS localWorkId, f.file_type AS fileType, lw.local_path AS workPath
     FROM json_each(?) wanted
     JOIN works w ON w.code_search = wanted.value
     JOIN local_files f ON f.work_id = w.id
+    LEFT JOIN local_works lw ON lw.id = f.local_work_id
     WHERE f.file_type = 'video' OR (f.file_type = 'info' AND lower(f.ext) IN ('.srt','.ass','.ssa','.vtt'))
   `).all(JSON.stringify([...keys])).filter(({ file }) => typeof file === "string" && path.isAbsolute(file));
   const videos = [];
@@ -218,7 +276,7 @@ async function collectLibrary(files, keys, db, libraryRoots) {
         if (!stat) return;
         const indexedSidecars = videoStems.get(row.stem) === 1 ? sidecars.get(row.stem) : undefined;
         addLocal(files, {
-          ...row, size: stat.size, source: "library",
+          ...row, stat, source: "library",
           indexedSidecars, subtitleFlags: await availableSidecars(indexedSidecars),
           indexedFile: { id: row.id, path: row.file, size: row.size, modifiedAt: row.modifiedAt }
         });
@@ -263,7 +321,7 @@ async function collectDownloads(files, keys, incomingRoots, libraryRoots) {
       const checked = await Promise.all(candidates.map(async ({ key, file, name }) => {
         try {
           const stat = await getLocalFile(file);
-          if (stat && !PARTIAL.test(name)) return { key, file, name, size: stat.size, directoryCheck };
+          if (stat && !PARTIAL.test(name)) return { key, file, name, stat, directoryCheck };
         } catch { complete = false; }
         return null;
       }));
@@ -297,41 +355,51 @@ async function collectDownloads(files, keys, incomingRoots, libraryRoots) {
   for (const root of incomingRoots) {
     if (!libraryRoots.some((libraryRoot) => inside(root, libraryRoot))) await collect(root, true);
   }
-  for (const { key, file, name, size, directoryCheck } of checkedFiles) {
+  for (const { key, file, name, stat, directoryCheck } of checkedFiles) {
     if (directoryCheck.markerOwners && !directoryCheck.markerOwners.has(name)) {
-      addLocal(files, { key, file, size, source: "download" });
+      addLocal(files, { key, file, stat, source: "download" });
     }
   }
   return complete;
 }
 
 export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, incomingRoots, libraryRoots = [], coverUrl, resolveCovers,
-  videoProbeService }) {
+  videoProbeService, loadCatalogSnapshot, remoteMetadata, hasLibraryWork, normalizePersonName, createPersonLinkCheck, readStoredActors }) {
   const libraryRootsBySpecificity = libraryRoots.map((root) => path.resolve(root)).sort((a, b) => b.length - a.length);
   let cached;
   let loading;
   let syncing;
   let intakeSnapshotIndex;
+  let syncReceiptCache;
   const activeDownloadMarkerReads = new Map();
   const shutdown = new AbortController();
 
-  async function syncSnapshot(response, recent) {
+  async function syncSnapshot(response, recent, baseVersion, operationId) {
+    const baseChanged = () => Object.assign(ltxSyncError(recent
+      ? "本地目录已变化，请刷新页面后重新拉取新增。" : "本地目录已变化，请重新进行完整同步。", 409),
+    { publicCode: "ltx-snapshot-changed" });
     let added;
     if (recent) {
-      const baseChanged = () => ltxSyncError("本地目录已变化，请刷新页面后重新拉取新增。", 409);
       const version = await currentSnapshotVersion();
+      if (baseVersion !== undefined && snapshotToken(version) !== baseVersion) throw baseChanged();
       const snapshot = await loadSnapshotVersion(version);
       if (!snapshot || !Number.isFinite(Date.parse(snapshot.fetched_at)) || response?.baseFetchedAt !== snapshot.fetched_at) throw baseChanged();
       async function validateBase() {
         if ((await currentSnapshotVersion().catch(() => null)) !== version) throw baseChanged();
       }
-      added = await mergeLtxNewItems(snapshotPath, snapshot, response.catalog, { signal: shutdown.signal, validateBase });
+      added = await mergeLtxNewItems(snapshotPath, snapshot, response.catalog, { signal: shutdown.signal, validateBase, operationId });
       if (added === 0) {
         await validateBase();
         return { ok: true, added };
       }
     } else {
-      await importLtxSnapshot(snapshotPath, response, { signal: shutdown.signal });
+      const expectedVersion = baseVersion ?? await readSnapshotToken();
+      const validateBase = async () => {
+        if ((await readSnapshotToken()) !== expectedVersion) throw baseChanged();
+      };
+      if (baseVersion !== undefined) await validateBase();
+      const receipts = await readCommittedSyncReceipts({ preserveHistory: true });
+      await importLtxSnapshot(snapshotPath, response, { signal: shutdown.signal, validateBase, operationId, receipts });
     }
     // An earlier read may still be scanning local files against the old snapshot.
     cached = null;
@@ -345,12 +413,12 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     return Object.assign(new Error(message, { cause: error }), { publicMessage: message });
   }
 
-  async function loadSnapshot(readContents = () => fs.readFile(snapshotPath, "utf8")) {
+  async function loadSnapshot(readContents) {
     let snapshot;
     try {
       const contents = await readContents();
       if (contents === null) return null;
-      snapshot = JSON.parse(contents);
+      snapshot = typeof contents === "string" ? JSON.parse(contents) : contents;
     } catch (error) { throw snapshotReadError(error); }
     if (snapshot?.schema_version !== 1 || !Array.isArray(snapshot.items)) {
       const message = "LTX 本地快照的格式不受支持，请重新同步。";
@@ -363,13 +431,30 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
   }
 
+  function snapshotToken(version) {
+    return createHash("sha256").update(version).digest("hex");
+  }
+
   async function currentSnapshotVersion() {
     try { return snapshotVersion(await fs.stat(snapshotPath, { bigint: true })); }
     catch (error) { throw snapshotReadError(error); }
   }
 
-  function loadSnapshotVersion(version) {
-    return loadSnapshot(async () => {
+  async function readSnapshotToken() {
+    try { return snapshotToken(await currentSnapshotVersion()); }
+    catch (error) {
+      if (error.cause?.code === "ENOENT") return "missing";
+      throw error;
+    }
+  }
+
+  async function loadSnapshotVersion(version) {
+    const snapshot = await loadSnapshot(async () => {
+      if (loadCatalogSnapshot) {
+        if (await currentSnapshotVersion() !== version) return null;
+        const loaded = await loadCatalogSnapshot();
+        return await currentSnapshotVersion() === version ? loaded : null;
+      }
       // Bind the JSON to the file we opened, even if another process replaces the path.
       const handle = await fs.open(snapshotPath, "r");
       try {
@@ -378,6 +463,26 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
         return snapshotVersion(await handle.stat({ bigint: true })) === version ? contents : null;
       } finally { await handle.close(); }
     });
+    if (snapshot) syncReceiptCache = { version, receipts: readCommittedLtxSyncReceipts(snapshot) };
+    return snapshot;
+  }
+
+  async function readCommittedSyncReceipts({ preserveHistory = false } = {}) {
+    const readFailed = () => ltxSyncError("暂时无法读取原目录的同步回执，请稍后重试。");
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const version = await currentSnapshotVersion();
+        if (syncReceiptCache?.version === version) return syncReceiptCache.receipts;
+        const snapshot = await loadSnapshotVersion(version);
+        if (snapshot) return syncReceiptCache?.version === version ? syncReceiptCache.receipts : readCommittedLtxSyncReceipts(snapshot);
+      }
+    } catch (error) {
+      // Missing and malformed snapshots can still be replaced. An I/O failure may hide valid receipts.
+      if (!preserveHistory || !error.cause?.code || error.cause.code === "ENOENT") return [];
+      throw readFailed();
+    }
+    if (preserveHistory) throw readFailed();
+    return [];
   }
 
   async function buildIntakeIndex(version) {
@@ -410,39 +515,89 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     throw snapshotReadError();
   }
 
-  async function readSnapshot() {
-    const snapshot = await loadSnapshot();
-    const items = snapshot.items.map((item) => projectItem(item, snapshot.genres)).filter(Boolean);
-    const prior = ratingPrior(items);
-    const actors = new Set(items.flatMap((item) => item.actors));
+  async function readSnapshot(version) {
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0 || version == null) version = await currentSnapshotVersion();
+        const snapshot = await loadSnapshotVersion(version);
+        if (snapshot) return await projectSnapshotCatalog(snapshot, version);
+      }
+      throw snapshotReadError();
+    } catch (error) {
+      if (version) error.snapshotVersion = snapshotToken(version);
+      throw error;
+    }
+  }
+
+  async function projectSnapshotCatalog(snapshot, version) {
+    const snapshotTime = typeof snapshot.fetched_at === "string" ? Date.parse(snapshot.fetched_at) : NaN;
+    const now = Date.now();
+    const latestAddedAt = snapshotTime >= MIN_LTX_ADDED_AT ? Math.min(snapshotTime, now) : now;
+    const items = snapshot.items.map((item) => projectItem(item, snapshot.genres, latestAddedAt)).filter(Boolean);
+    const db = getDb();
+    const keys = new Set(items.map((item) => item.key).filter(Boolean));
+    const workMetadata = snapshot.clm ? catalogWorkMetadata(db, keys) : null;
+    const prior = snapshot.clm ? null : ratingPrior(items);
+    const remote = remoteMetadata?.read(keys);
+    const missingActorKeys = new Set(items.filter(({ key, actors }) => key && !actors.length).map(({ key }) => key));
+    const localActors = catalogActors(db, missingActorKeys);
+    const unresolvedActorKeys = new Set([...missingActorKeys].filter((key) => !localActors.get(key)?.size && !remote?.get(key)?.actors?.length));
+    const storedActors = unresolvedActorKeys.size ? await readStoredActors?.(unresolvedActorKeys) : null;
+    const actors = new Set();
+    for (const item of items) {
+      const remoteActors = remote?.get(item.key)?.actors;
+      const fallback = localActors.get(item.key) || (remoteActors?.length ? remoteActors : storedActors?.get(item.key));
+      if (!item.actors.length && fallback) item.actors = [...fallback];
+      for (const actor of item.actors) actors.add(actor);
+    }
+    const actorPersonIds = resolveLtxActorPersonIds(db, actors, normalizePersonName, createPersonLinkCheck);
+    const libraryWorkIds = resolveLtxLibraryWorkIds(db, keys, hasLibraryWork);
     const avatars = Object.fromEntries([...actors].flatMap((actor) => {
       const value = snapshot.avatars?.[actor];
       const url = typeof value === "string" ? coverUrl(value) : "";
       return url ? [[actor, url]] : [];
     }));
-    const keys = new Set(items.map((item) => item.key).filter(Boolean));
     const files = new Map();
-    const db = getDb();
     const details = catalogDetails(db, keys);
     const covers = catalogCovers(db, keys, resolveCovers);
     const { complete: libraryChecked, rootAvailability } = await collectLibrary(files, keys, db, libraryRootsBySpecificity);
     const downloadsChecked = await collectDownloads(files, keys, incomingRoots, libraryRoots);
     const payload = {
       fetchedAt: snapshot.fetched_at,
+      ...(snapshot.clm ? { clm: snapshot.clm } : {}),
+      snapshotVersion: snapshotToken(version),
       libraryChecked,
       downloadsChecked,
       avatars,
+      actorPersonIds,
       items: items.map(({ key, links, cover, ...item }) => {
         const copies = [...(files.get(key)?.values() || [])];
         const sizes = new Set(copies.map((file) => file.size));
+        const metadata = workMetadata?.get(key);
+        const rawScore = snapshot.clm ? (hasClmRating(metadata?.rawScore) ? metadata.rawScore : null) : item.rawScore;
+        const votes = snapshot.clm ? (rawScore !== null ? ratingVotes(metadata.votes) : 0) : item.votes;
+        const remoteWork = remote?.get(key);
+        const coreDetail = details.get(key);
+        const detailUrl = item.detailUrl || coreDetail || remoteWork?.detailUrl || "";
+        const javdbDetailUrl = catalogLink(detailUrl, "javdb") ? "" :
+          (catalogLink(coreDetail, "javdb") || catalogLink(remoteWork?.detailUrl, "javdb"));
         const libraryCovers = covers.get(key) || [];
         const embedded = libraryCovers.filter((url) => !url.startsWith("/media/remote-image?"));
         const originals = libraryCovers.filter((url) => url.startsWith("/media/remote-image?"));
-        const [primaryCover = "", ...coverFallbacks] = [...new Set([...embedded, coverUrl(cover), ...originals].filter(Boolean))];
+        const remoteCover = remoteWork?.coverUrl ? coverUrl(remoteWork.coverUrl) : "";
+        const [primaryCover = "", ...coverFallbacks] = [...new Set([...embedded, coverUrl(cover), ...originals, remoteCover].filter(Boolean))];
+        const libraryWorkId = libraryWorkIds.get(key);
         return {
           ...item,
-          detailUrl: item.detailUrl || details.get(key) || "",
-          score: item.rawScore === null ? null : (item.votes * item.rawScore + prior.votes * prior.score) / (item.votes + prior.votes),
+          ...(libraryWorkId ? { libraryWorkId } : {}),
+          title: metadata?.title || (snapshot.clm ? remoteWork?.title : item.title) || item.title || remoteWork?.title || "",
+          date: metadata?.date || item.date || remoteWork?.date || "",
+          detailUrl,
+          ...(javdbDetailUrl ? { javdbDetailUrl } : {}),
+          rawScore,
+          votes,
+          score: !prior || rawScore === null ? rawScore :
+            (votes * rawScore + prior.votes * prior.score) / (votes + prior.votes),
           coverUrl: primaryCover,
           ...(coverFallbacks.length ? { coverFallbacks } : {}),
           local: {
@@ -450,9 +605,14 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
             downloads: copies.filter((file) => file.source === "download").length,
             marked: copies.filter((file) => file.marked).length,
             ltxLocal: copies.filter((file) => file.ltxLocal).length,
+            markedA: copies.filter((file) => file.markedA).length,
             folderMarked: copies.filter((file) => file.folderMarked).length,
-            copies: copies.map(({ source, size, marked, ltxLocal, hasSidecar = false, hasChineseSidecar = false }) =>
-              ({ source, size, marked, ltxLocal, hasSidecar, hasChineseSidecar }))
+            copies: copies.map((copy) => {
+              const { source, size, marked, ltxLocal, markedA, hasSidecar = false, hasChineseSidecar = false } = copy;
+              const probe = snapshot.clm && videoProbeService?.peekCached?.(videoProbeFile(copy, true), { verifiedStat: copy.stat });
+              return { source, size, marked, ltxLocal, markedA, hasSidecar, hasChineseSidecar,
+                ...(probe?.width > 0 && probe?.height > 0 ? { width: probe.width, height: probe.height } : {}) };
+            })
           },
           links: links.map((link) => ({ ...link, sizeMatch: sizes.has(link.size) }))
         };
@@ -463,22 +623,27 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
 
   async function readCatalog({ refresh = false, checkLibraryAvailability = false } = {}) {
     // The on-disk snapshot can also be replaced by the sync script.
-    const stat = await fs.stat(snapshotPath).catch(() => null);
-    const libraryStamp = stat && getLibraryStamp?.();
-    const version = stat && JSON.stringify([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, libraryStamp]);
+    const fileVersion = await currentSnapshotVersion().catch(() => null);
+    const libraryStamp = fileVersion && getLibraryStamp?.();
+    const remoteRevision = remoteMetadata?.revision();
+    const version = fileVersion && JSON.stringify([fileVersion, libraryStamp, remoteRevision]);
     if (loading?.version === version) return loading.request;
     if (!refresh && version && cached?.version === version) {
       const previous = cached;
       const { catalog } = previous;
       if (checkLibraryAvailability && catalog.rootAvailability.size) {
         const current = await readLibraryRootAvailability(catalog.rootAvailability.keys());
-        if (cached !== previous || loading || getLibraryStamp?.() !== libraryStamp) return readCatalog({ checkLibraryAvailability });
+        const currentFileVersion = await currentSnapshotVersion().catch(() => null);
+        if (currentFileVersion !== fileVersion || cached !== previous || loading || getLibraryStamp?.() !== libraryStamp
+          || remoteMetadata?.revision() !== remoteRevision) {
+          return readCatalog({ checkLibraryAvailability });
+        }
         if (!sameLibraryRootAvailability(catalog.rootAvailability, current)) return readCatalog({ refresh: true });
       }
       return catalog;
     }
 
-    const request = readSnapshot().then((catalog) => {
+    const request = readSnapshot(fileVersion).then((catalog) => {
       if (loading?.request === request) cached = catalog.rootAvailability ? { version, catalog } : null;
       return catalog;
     }).finally(() => { if (loading?.request === request) loading = null; });
@@ -500,7 +665,8 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     if (!key) return { copies: [] };
     const catalog = await readCatalog();
     const copies = [];
-    for (const { file, indexedFile, source, marked, ltxLocal, indexedSidecars } of catalog.files.get(key)?.values() ?? []) {
+    for (const copy of catalog.files.get(key)?.values() ?? []) {
+      const { file, source, marked, ltxLocal, markedA, indexedSidecars } = copy;
       let stat;
       try {
         stat = await getLocalFile(file);
@@ -514,14 +680,14 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       }
       let probe, probeBusy = false;
       try {
-        probe = await videoProbeService.probeCachedAsync(indexedFile ?? { path: file }, {
+        probe = await videoProbeService.probeCachedAsync(videoProbeFile(copy, Boolean(catalog.payload.clm)), {
           verifiedStat: stat, background: true
         });
       } catch (error) {
         if (!allowPartial || error.code !== "PROBE_BUSY") throw error;
         probeBusy = true;
       }
-      copies.push({ source, size: stat.size, marked, ltxLocal, width: probe?.width ?? null, height: probe?.height ?? null,
+      copies.push({ source, size: stat.size, marked, ltxLocal, markedA, width: probe?.width ?? null, height: probe?.height ?? null,
         ...(probeBusy ? { probeBusy: true } : {}),
         ...await availableSidecars(indexedSidecars) });
     }
@@ -529,6 +695,20 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
   }
 
   return {
+    async readStoredActors(keys) {
+      const matches = new Map();
+      if (!keys.size) return matches;
+      let index;
+      try { index = await readIntakeIndex(); }
+      catch { return matches; }
+      for (const key of keys) {
+        const actors = index.byCode.get(key)?.actors;
+        if (!Array.isArray(actors)) continue;
+        const names = [...new Set(actors.filter((name) => typeof name === "string").map((name) => name.trim()).filter(Boolean))];
+        if (names.length) matches.set(key, names);
+      }
+      return matches;
+    },
     async findIntakeMetadata(code, localFile) {
       const key = workCodeKey(code);
       if (!key) return null;
@@ -537,16 +717,21 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       if (!item) return null;
       const matchesFile = localFile ? item.links.some((link) => {
         if (link.type !== "ed2k" || link.size !== localFile.size) return false;
-        const [, encoded] = ED2K.exec(link.url);
-        return ed2kFilename(encoded).toLowerCase() === localFile.name.toLowerCase();
+        const { encodedName } = parseLtxEd2kLink(link.url);
+        return ed2kFilename(encodedName).toLowerCase() === localFile.name.toLowerCase();
       }) : false;
       return { code: item.code, title: item.originalTitle || item.title, actors: item.actors, date: item.date,
         maker: item.maker, rating: item.rawScore, imageUrl: item.cover, subtitleUrl: item.subtitleUrl, matchesFile };
     },
-    sync(catalog, { recent = false } = {}) {
+    async findCommittedSyncReceipt(id) {
+      const receipt = (await readCommittedSyncReceipts()).find((entry) => entry.id === id);
+      return receipt ? { state: "succeeded", added: receipt.added } : null;
+    },
+    sync(catalog, { recent = false, baseVersion, operationId } = {}) {
       shutdown.signal.throwIfAborted();
+      if (loadCatalogSnapshot) throw ltxSyncError("此资源来源使用自己的抓取入口。", 405);
       if (syncing) throw ltxSyncError("正在导入另一份目录，请稍后重试。", 409);
-      syncing = syncSnapshot(catalog, recent).finally(() => { syncing = null; });
+      syncing = syncSnapshot(catalog, recent, baseVersion, operationId).finally(() => { syncing = null; });
       return syncing;
     },
     beginStop() { shutdown.abort(ltxSyncError("FanHao 正在停止，目录同步已取消。")); },

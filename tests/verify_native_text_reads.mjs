@@ -11,7 +11,7 @@ const root = path.resolve(import.meta.dirname, "..");
 const nativeRoot = path.join(root, "android-client/android/app/src/main/java/local/fanhao/library");
 const readNative = (name) => fs.readFileSync(path.join(nativeRoot, name), "utf8").replace(/\r\n/g, "\n");
 const source = readNative("FanHaoNovelPlugin.java");
-const names = ["capturePendingTextIntent", "consumePendingTextFile", "readIntentText", "readScannedTextFile", "readPickedTextFile",
+const names = ["capturePendingTextIntent", "consumePendingTextFile", "readPendingTextResult", "readIntentText", "readScannedTextFile", "readPickedTextFile",
   "textDocumentPickerResult", "readAllBytes", "decodeText", "textResult", "unavailableResult", "clearPendingIntent", "sanitizeFileName",
   "resolvePluginCall", "rejectPluginCall", "isContentUri", "isContentUriString", "isTextFileName", "isTextUri",
   "queryDocumentMetadata", "queryOptionalDocumentMetadata", "cursorLong", "cursorNull", "displayName", "queryDisplayName",
@@ -83,7 +83,10 @@ try {
   // against those same compiled historical methods to fail (not compile errors).
   const frozen = JSON.parse(fs.readFileSync(path.join(root, "tests/fixtures/native-text-reads-before-fix.json"), "utf8"));
   const legacyCheck = fs.readFileSync(path.join(root, "tests/fixtures/NativeTextReadLegacyAssertions.java"), "utf8");
+  // Adapt only the erased queue type arguments in the historical Java source.
   const legacyHarness = frozen.fixture.replace("  /* PRODUCTION_METHODS */", frozen.methods)
+    .replaceAll("PendingTextImportQueue<Intent>", "PendingTextImportQueue<Intent, JSObject>")
+    .replaceAll("PendingTextImportQueue.Claim<Intent>", "PendingTextImportQueue.Claim<Intent, JSObject>")
     .replace("  public static void main(String[] args) throws Exception {",
       legacyCheck + "\n  public static void main(String[] args) throws Exception {\n    if (args.length > 0) { legacySafetyCheck(args[0]); return; }");
   const legacyDirectory = compile({ harness: legacyHarness, reader: frozen.boundedReader, queue: actual.queue });
@@ -112,7 +115,7 @@ try {
     add(name + "-content-guard-missing", methodReplace(name, "if (!isContentUriString(rawUri))", "if (false && !isContentUriString(rawUri))"), "metadata", /invalid read API rejected before any provider access/);
     add(name + "-OOM-catch-missing", omitOOM(name), "oom", /worker escaped without settling/);
   }
-  add("consume-OOM-catch-missing", omitOOM("consumePendingTextFile"), "oom", /consume failure never escapes/);
+  add("consume-OOM-catch-missing", omitOOM("readPendingTextResult"), "oom", /consume failure never escapes/);
   add("picker-OOM-catch-missing", omitOOM("textDocumentPickerResult"), "picker", /picker worker escaped without settling/);
   add("picked-required-metadata", methodReplace("readPickedTextFile", "queryOptionalDocumentMetadata(resolver, uri)", "queryDocumentMetadata(resolver, uri)"), "metadata", /optional metadata variant/);
   add("fallback-size-discarded", methodReplace("queryOptionalDocumentMetadata", "new DocumentMetadata(sizeKnown ? cursorLong(cursor, OpenableColumns.SIZE) : -1L, sizeKnown, false)", "new DocumentMetadata(-1L, false, false)"), "metadata", /SIZE-only fallback preserves known-size rejection/);
@@ -126,8 +129,8 @@ try {
   add("stream-owner-close-removed", methodReplace("readAllBytes",
     "try (InputStream input = resolver.openInputStream(uri)) {\n      return BoundedTextReader.read(input, MAX_TEXT_BYTES);\n    }",
     "InputStream input = resolver.openInputStream(uri);\n    return BoundedTextReader.read(input, MAX_TEXT_BYTES);"), "inline", /try-resources failure/);
-  add("failed-claim-not-completed", methodReplace("consumePendingTextFile", "      pendingTextIntents.complete(claim);", "      // missing completion"), "oom", /failure releases claim/);
-  add("consume-error-message-hidden", methodReplace("consumePendingTextFile", 'unavailableResult(message == null || message.trim().isEmpty() ? "读取本地文本失败" : message)', 'unavailableResult("")'), "oom", /consume failure message/);
+  add("failed-claim-not-completed", methodReplace("consumePendingTextFile", "        pendingTextIntents.complete(claim);", "        // missing completion"), "oom", /failure releases claim/);
+  add("consume-error-message-hidden", methodReplace("readPendingTextResult", 'unavailableResult(message == null || message.trim().isEmpty() ? "读取本地文本失败" : message)', 'unavailableResult("")'), "oom", /consume failure message/);
   add("stale-A-clears-B", methodReplace("clearPendingIntent", "      if (activity.getIntent() != consumedIntent) return;", "      // missing identity guard"), "oom", /A cleanup preserves newer Activity fallback B/);
   for (const mutant of mutants) {
     const changedDirectory = compile(mutant.bundle);

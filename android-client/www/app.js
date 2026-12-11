@@ -1,24 +1,24 @@
-import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-c4f42b9a8348";
-import { fetchJson } from "./js/api.js?v=assets-c4f42b9a8348";
+import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-c54e60da5230";
+import { fetchJson } from "./js/api.js?v=assets-c54e60da5230";
 import { installServerAuthentication, loginToServer, registerServerAuthentication } from "./js/server-auth.js";
 import { createAccountSettings } from "./js/account-settings.js";
 import { accountLoginMessage, isServerAuthenticationError, requiresUserAccount } from "./js/account-access.js";
-import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-c4f42b9a8348";
-import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-c4f42b9a8348";
-import { getElements } from "./js/dom.js?v=assets-c4f42b9a8348";
-import { installBottomLayout } from "./js/bottom-layout.js?v=assets-c4f42b9a8348";
-import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-c4f42b9a8348";
+import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-c54e60da5230";
+import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-c54e60da5230";
+import { getElements } from "./js/dom.js?v=assets-c54e60da5230";
+import { installBottomLayout } from "./js/bottom-layout.js?v=assets-c54e60da5230";
+import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-c54e60da5230";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "./js/account-owner.js";
 import { formatBytes, formatCompact, formatNumber, normalizeUrl } from "./js/format.js";
-import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-c4f42b9a8348";
-import { createMediaViewer } from "./js/media-viewer.js?v=assets-c4f42b9a8348";
-import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-c4f42b9a8348";
-import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-c4f42b9a8348";
+import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-c54e60da5230";
+import { createMediaViewer } from "./js/media-viewer.js?v=assets-c54e60da5230";
+import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-c54e60da5230";
+import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-c54e60da5230";
 import { createSearchHistory } from "./js/search-history.js";
-import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-c4f42b9a8348";
-import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-c4f42b9a8348";
-import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-c4f42b9a8348";
-import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-c4f42b9a8348";
+import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-c54e60da5230";
+import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-c54e60da5230";
+import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-c54e60da5230";
+import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-c54e60da5230";
 
 const els = getElements();
 const bottomLayout = installBottomLayout({ nav: els.bottomNavBar });
@@ -139,6 +139,7 @@ let photoImageLimit = defaultPhotoImageLimitForView(initialViewState.view);
 let mangaImageLimit = defaultMangaImageLimitForView(initialViewState.view);
 let viewStack = [];
 const channelHistoryState = createChannelHistoryState();
+const workListHistoryState = createChannelHistoryState();
 let detailViews = null;
 let peopleViews = null;
 let workViews = null;
@@ -519,6 +520,16 @@ function captureChannelRange(view = currentView, params = currentViewParams) {
 function restoreChannelRange(token, view = currentView, params = currentViewParams) {
   if (view !== "channel") return;
   channelLimit = channelHistoryState.restore(token, activeUrl, viewRouteHash(view, params), channelLimit);
+}
+
+function workListHistorySource() {
+  const { owner, revision } = captureAccountOwner(activeUrl);
+  return JSON.stringify([activeUrl, owner, revision]);
+}
+
+function captureWorkListRange(params = currentViewParams) {
+  if (currentView !== "works" || !sameViewParams(sanitizeViewParams("works", params), currentViewParams)) return "";
+  return workListHistoryState.capture(workListHistorySource(), viewRouteHash("works", params), worksLimit);
 }
 
 function defaultPeopleLimit() {
@@ -2134,7 +2145,9 @@ function showView(view, params = {}, navigation = {}) {
   if (navigation.resetStack) viewStack = [];
   if (navigation.push && currentView) {
     const channelRange = captureChannelRange();
-    viewStack.push({ view: currentView, params: currentViewParams, scrollY: currentScrollY(), ...(channelRange ? { channelRange } : {}) });
+    const worksRange = currentView === "works" ? captureWorkListRange() : "";
+    viewStack.push({ view: currentView, params: currentViewParams, scrollY: currentScrollY(),
+      ...(channelRange ? { channelRange } : {}), ...(worksRange ? { worksRange } : {}) });
   }
   currentView = view;
   currentViewParams = nextParams;
@@ -2147,6 +2160,9 @@ function showView(view, params = {}, navigation = {}) {
   searchSurfaceExpanded = view === "search" || (view === "channel" && Boolean(currentViewParams.query));
   resetViewLimitsForView(view);
   restoreChannelRange(navigation.channelRange, view, currentViewParams);
+  if (view === "works" && navigation.worksRange) {
+    worksLimit = workListHistoryState.restore(navigation.worksRange, workListHistorySource(), viewRouteHash(view, currentViewParams), worksLimit);
+  }
   rememberViewState(currentView, currentViewParams);
   if (shouldWriteHistory) pushViewHistory(view, currentViewParams, navigation.restoreScrollY ?? 0);
   else if (navigation.replaceHistory) replaceCurrentHistory();
@@ -2243,13 +2259,15 @@ function goBack() {
 }
 
 function returnToStackView(options = {}) {
-  const previous = viewStack.pop();
-  if (!previous) return false;
+  const previous = viewStack.at(-1);
+  if (!previous || (options.matches && !options.matches(previous.view, previous.params))) return false;
+  viewStack.pop();
   if (previous.view === "home") {
     showView(DEFAULT_VIEW, {}, { skipHistory: true, replaceHistory: true, restoreScrollY: previous.scrollY ?? 0 });
     return true;
   }
-  showView(previous.view, previous.params, { skipHistory: true, replaceHistory: true, restoreScrollY: previous.scrollY ?? 0, channelRange: previous.channelRange });
+  showView(previous.view, previous.params, { skipHistory: true, replaceHistory: true, restoreScrollY: previous.scrollY ?? 0, channelRange: previous.channelRange,
+    worksRange: previous.worksRange });
   return true;
 }
 
@@ -2260,12 +2278,14 @@ function applyBackState() {
 
 function routeHistoryState(view, params = {}, scrollY = currentScrollY()) {
   const channelRange = captureChannelRange(view, params);
+  const worksRange = view === "works" ? captureWorkListRange(params) : "";
   return {
     marker: HISTORY_MARKER,
     view,
     params: sanitizeViewParams(view, params || {}),
     scrollY: Math.max(0, Math.round(Number(scrollY) || 0)),
-    ...(channelRange ? { channelRange } : {})
+    ...(channelRange ? { channelRange } : {}),
+    ...(worksRange ? { worksRange } : {})
   };
 }
 
@@ -2280,6 +2300,9 @@ function rememberCurrentScrollInHistory() {
   const channelRange = captureChannelRange(view, params);
   delete state.channelRange;
   if (channelRange) state.channelRange = channelRange;
+  const worksRange = view === "works" ? captureWorkListRange(params) : "";
+  delete state.worksRange;
+  if (worksRange) state.worksRange = worksRange;
   window.history.replaceState({ ...state, view, params }, "", viewRouteHash(view, params));
 }
 
@@ -2301,7 +2324,8 @@ function restoreFromHistoryState(historyState) {
       : (RESTORABLE_VIEWS.has(historyState?.view) ? historyState.view : "tools");
     const settingsBaseParams = legacySettingsRoute ? {} : sanitizeViewParams(settingsBaseView, historyState?.params || {});
     if (currentView !== settingsBaseView || !sameViewParams(currentViewParams, settingsBaseParams)) {
-      showView(settingsBaseView, settingsBaseParams, { skipHistory: true, channelRange: historyState?.channelRange });
+      showView(settingsBaseView, settingsBaseParams, { skipHistory: true,
+        channelRange: historyState?.channelRange, worksRange: historyState?.worksRange });
     }
     showSettings({ skipHistory: true });
     return;
@@ -2328,7 +2352,8 @@ function restoreFromHistoryState(historyState) {
     showView(DEFAULT_VIEW, {}, { skipHistory: true, restoreScrollY });
     return;
   }
-  showView(view, params, { skipHistory: true, restoreScrollY, channelRange: hashState ? "" : historyState.channelRange });
+  showView(view, params, { skipHistory: true, restoreScrollY, channelRange: hashState ? "" : historyState.channelRange,
+    worksRange: hashState ? "" : historyState.worksRange });
 }
 
 function renderCurrentView(options = {}) {
@@ -3418,6 +3443,11 @@ window.fanhaoHandleNativeBack = () => {
   }
   if (currentView === "home" || isRootNavigationView()) return false;
   if (returnToStackView()) return true;
+  if (currentView === "mangaDetail" || (currentView === "mangaChapter" && currentViewParams.id)) {
+    // A restored route or deep link still has a parent inside the manga library.
+    goBack();
+    return true;
+  }
   if (window.history.state?.marker === HISTORY_MARKER && window.history.length > 1) {
     window.history.back();
     return true;

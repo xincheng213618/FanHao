@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS } from "./work-category.js";
 import { createPersonWorkMatcher, isVrWork as isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../../../../../public/modules/fanhao/file-workflows/intake-work-matches.js";
 import { baseWorkFilter } from "../../../../../public/modules/fanhao/work-filter-condition.js";
@@ -63,7 +64,7 @@ export function createWorkQueryService({
   publicPerson,
   publicWork,
   publicWorkAvailability = () => ({}),
-  publicWorkPeopleCountRecord,
+  createWorkPeopleCountPresenter,
   rankingMissingSearchResult = null,
   rankingMissingSearchWorks,
   recordPerformanceSpan = null,
@@ -96,6 +97,7 @@ export function createWorkQueryService({
   let searchSourceCacheStamp = "";
   let searchPageCache = new Map();
   let searchPageCacheStamp = "";
+  const searchRevisionRealm = randomUUID();
   const cacheableFilters = new Set([
     "all",
     "favorite",
@@ -543,13 +545,13 @@ export function createWorkQueryService({
     const end = Math.min(offset + limit, works.length);
     const personQuery = (url.searchParams.get("personQuery") || "").trim();
     const matchPerson = createPersonWorkMatcher(personQuery);
-    const options = { lightweightInfo, includeMatchFields: Boolean(personQuery) };
+    const presentWork = createWorkPeopleCountPresenter({ lightweightInfo, includeMatchFields: Boolean(personQuery) });
     const stamp = currentStamp();
     const rows = [];
     for (let index = offset; index < end; index++) {
       const work = works[index];
       if (work.missingLocal || !(work.videoCount > 0)) continue;
-      const record = publicWorkPeopleCountRecord(work, options);
+      const record = presentWork(work);
       const traits = traitsForWork(work, stamp);
       const flags = (traits.flags.embeddedChinese ? peopleCountEmbeddedChinese : 0)
         | (traits.flags.hasChineseSidecar ? peopleCountChineseSidecar : 0)
@@ -806,7 +808,12 @@ export function createWorkQueryService({
   }
 
   function searchPayload(url) {
-    return withWorkSearchReadStatus(() => withWorkInfoReadStatus(() => loadSearchPayload(url)).value).value;
+    const search = withWorkSearchReadStatus(() => withWorkInfoReadStatus(() => loadSearchPayload(url)));
+    const { value, cacheable } = search.value;
+    if (url.searchParams.get("indexRevision") !== "1" || url.searchParams.get("q") !== "class:ltx-local") return value;
+    const indexRevision = search.cacheable && cacheable
+      ? createHash("sha256").update(searchRevisionRealm).update(listResponseStamp()).digest("hex") : null;
+    return { ...value, indexRevision };
   }
 
   function loadSearchPayload(url) {

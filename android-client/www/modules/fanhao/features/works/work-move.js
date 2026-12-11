@@ -1,6 +1,6 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-c4f42b9a8348";
+import { fetchJson } from "../../../../js/api.js?v=assets-c54e60da5230";
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
-import { clearCachedJsonByPrefix } from "../../../../js/cache.js?v=assets-c4f42b9a8348";
+import { clearCachedJsonByPrefix } from "../../../../js/cache.js?v=assets-c54e60da5230";
 
 const ACTIVE_STATUSES = new Set(["queued", "running", "cleanup_pending", "rollback_pending"]);
 

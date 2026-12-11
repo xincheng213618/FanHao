@@ -43,13 +43,17 @@ function pausedMotionPosition(entries, { index, paused, motionTime }) {
 
 export function createShortVideoGalleryCheckpointStore({ getStorage = () => globalThis.sessionStorage } = {}) {
   const checkpoints = new Map();
-  let loaded = false;
+  let storageValue;
 
-  function load() {
-    if (loaded) return;
-    loaded = true;
+  function refresh() {
     try {
-      const saved = JSON.parse(getStorage()?.getItem(STORAGE_KEY) || "[]");
+      const storage = getStorage();
+      if (!storage) return;
+      const value = storage.getItem(STORAGE_KEY);
+      if (value === storageValue) return;
+      checkpoints.clear();
+      storageValue = value;
+      const saved = JSON.parse(value || "[]");
       if (!Array.isArray(saved)) return;
       for (const row of saved.slice(-MAX_CHECKPOINTS)) {
         if (Array.isArray(row) && typeof row[0] === "string" && isCheckpoint(row[1])) {
@@ -64,7 +68,7 @@ export function createShortVideoGalleryCheckpointStore({ getStorage = () => glob
   function read(videoId, entries, account) {
     const key = checkpointKey(videoId, account);
     if (key === null) return null;
-    load();
+    refresh();
     const saved = checkpoints.get(key);
     if (!saved) return null;
     const identity = describeAlbum(entries, saved.index);
@@ -77,14 +81,19 @@ export function createShortVideoGalleryCheckpointStore({ getStorage = () => glob
     if (key === null || typeof checkpoint?.paused !== "boolean") return false;
     const identity = describeAlbum(entries, checkpoint.index);
     if (!identity) return false;
-    load();
+    refresh();
     checkpoints.delete(key);
     checkpoints.set(key, {
       ...identity, index: checkpoint.index, paused: checkpoint.paused, ...pausedMotionPosition(entries, checkpoint)
     });
     if (checkpoints.size > MAX_CHECKPOINTS) checkpoints.delete(checkpoints.keys().next().value);
     try {
-      getStorage()?.setItem(STORAGE_KEY, JSON.stringify([...checkpoints]));
+      const storage = getStorage();
+      if (storage) {
+        const value = JSON.stringify([...checkpoints]);
+        storage.setItem(STORAGE_KEY, value);
+        storageValue = value;
+      }
     } catch {
       // The in-memory checkpoint remains valid for this loaded tab.
     }

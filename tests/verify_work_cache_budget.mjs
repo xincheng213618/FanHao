@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "../src/modules/fanhao/server/works/work-cache-budget.js";
@@ -469,10 +470,10 @@ function personContextQuery() {
   const source = readFileSync(new URL("../src/modules/fanhao/server/works/work-query-service.js", import.meta.url), "utf8")
     .replace(/^import .*;\r?\n/gm, "").replace("export function createWorkQueryService", "function createWorkQueryService");
   let sharedBudget;
-  const factory = new Function("classifyWorkCategory", "normalizeWorkCategory", "summarizeWorkCategories", "WORK_CATEGORY_OPTIONS",
+  const factory = new Function("createHash", "randomUUID", "classifyWorkCategory", "normalizeWorkCategory", "summarizeWorkCategories", "WORK_CATEGORY_OPTIONS",
     "createWorkSorter", "createWeightedCacheBudget", "normalizeWorkSortMode",
     "deriveWorkTraits", "isTraitFilter", "matchesWorkTraitFilter", "mediaClassificationSearch", "summarizeWorkTraits", source + "\nreturn createWorkQueryService;")(
-    classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS, createWorkSorter,
+    createHash, randomUUID, classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS, createWorkSorter,
     (...args) => {
       const value = createWeightedCacheBudget(...args);
       if (args[0] === 4_000_000) sharedBudget = value;

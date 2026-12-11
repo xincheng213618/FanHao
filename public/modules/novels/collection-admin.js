@@ -1,6 +1,43 @@
+import { captureWebAccount } from "../../platform/accounts/session-context.js";
+
 const ACTIVE_STATUSES = new Set(["queued", "running", "cancelling"]);
+const TERMINAL_STATUSES = ["failed", "succeeded", "cancelled"];
 const TASK_HISTORY_PAGE_SIZE = 8;
-const TASK_HISTORY_FILTERS = new Set(["all", "failed", "succeeded", "cancelled"]);
+const TASK_HISTORY_FILTERS = new Set(["all", ...TERMINAL_STATUSES]);
+const CREATION_RECEIPTS_STORAGE_KEY = "fanhao.novels.collection-creation-receipts.v1";
+
+function storedCreationReceipts() {
+  try {
+    const records = JSON.parse(sessionStorage.getItem(CREATION_RECEIPTS_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(records)) return [];
+    return records.filter(item => typeof item?.key === "string" && /^[a-f0-9]{32}$/u.test(item.key)
+      && typeof item.owner === "string" && item.owner && typeof item.revision === "string")
+      .map(({ key, owner, revision }) => ({ key, owner, revision }));
+  } catch { return []; }
+}
+
+function writeCreationReceipts(records) {
+  try {
+    if (records.length) sessionStorage.setItem(CREATION_RECEIPTS_STORAGE_KEY, JSON.stringify(records));
+    else sessionStorage.removeItem(CREATION_RECEIPTS_STORAGE_KEY);
+  } catch { /* Keep same-page retries available if storage is inaccessible. */ }
+}
+
+function sameCreationAccount(first, second) {
+  return first.owner === second.owner && first.revision === second.revision;
+}
+
+function rememberCreationReceipt(key, account) {
+  if (!account.owner) return;
+  const current = storedCreationReceipts();
+  if (!current.some(record => record.key === key && sameCreationAccount(record, account))) {
+    writeCreationReceipts([...current, { key, owner: account.owner, revision: account.revision }]);
+  }
+}
+
+function forgetCreationReceipt(key, account) {
+  writeCreationReceipts(storedCreationReceipts().filter(record => record.key !== key || !sameCreationAccount(record, account)));
+}
 
 export function paginateNovelCollectionHistory(tasks = [], options = {}) {
   const filter = TASK_HISTORY_FILTERS.has(options.filter) ? options.filter : "all";
@@ -37,7 +74,15 @@ export function createNovelCollectionAdmin({
   let pollTimer = null;
   let loadPromise = null;
   let refreshRequested = false;
+  let refreshOnReturn = false;
   let renderRequested = false;
+  let clearActionErrorRequested = false;
+  let pendingTaskSubmission = null;
+  let readingCreationReceipts = false;
+  let taskSubmissionRevision = 0;
+  const pendingTaskActions = new Set();
+  const pendingAdapterDeletes = new Set();
+  const adapterCardSnapshots = new WeakMap();
 
   function ensureState() {
     if (!state.novel) state.novel = {};
@@ -45,6 +90,7 @@ export function createNovelCollectionAdmin({
       state.novel.collection = {
         loaded: false,
         loading: false,
+        readError: "",
         error: "",
         notice: "",
         adapters: [],
@@ -72,6 +118,7 @@ export function createNovelCollectionAdmin({
     collection.taskPage = Math.max(0, Number(collection.taskPage || 0));
     collection.taskQuery = String(collection.taskQuery || "");
     collection.taskSearchDraft = String(collection.taskSearchDraft ?? collection.taskQuery);
+    collection.draftAdapterId = String(collection.draftAdapterId || "auto");
     collection.adaptersOpen = Boolean(collection.adaptersOpen);
     collection.selectedTaskId = String(collection.selectedTaskId || "");
     if (!(collection.expandedTaskIds instanceof Set)) {
@@ -86,8 +133,9 @@ export function createNovelCollectionAdmin({
 
   function load(options = {}) {
     const collection = ensureState();
+    clearActionErrorRequested ||= !options.poll;
     if (loadPromise) {
-      if (options.refresh) refreshRequested = true;
+      if (options.refresh || refreshOnReturn) refreshRequested = true;
       if (!options.silent) renderRequested = true;
       return loadPromise;
     }
@@ -100,6 +148,7 @@ export function createNovelCollectionAdmin({
       try {
         do {
           refreshRequested = false;
+          refreshOnReturn = false;
           try {
             const previous = new Map(collection.tasks.map((task) => [task.id, task]));
             const data = await api("/api/novels/collection");
@@ -118,12 +167,13 @@ export function createNovelCollectionAdmin({
               if (!currentTaskIds.has(taskId)) collection.taskLogViews.delete(taskId);
             }
             collection.loaded = true;
-            collection.error = "";
-            if (isActive() && collection.tasks.some((task) => task.bookId && previous.get(task.id)?.status !== "succeeded" && task.status === "succeeded")) {
+            collection.readError = "";
+            if (clearActionErrorRequested) collection.error = "";
+            if (isActive() && collection.tasks.some(task => hasNewCollectionImport(task, previous.get(task.id)))) {
               await onLibraryChanged?.();
             }
           } catch (error) {
-            if (!refreshRequested) collection.error = error.message || "采集后台读取失败";
+            if (!refreshRequested) collection.readError = error.message || "采集后台读取失败";
           }
         } while (refreshRequested);
         return collection;
@@ -132,6 +182,7 @@ export function createNovelCollectionAdmin({
         loadPromise = null;
         const shouldRender = renderRequested;
         renderRequested = false;
+        clearActionErrorRequested = false;
         if (shouldRender && isActive()) rerender();
         schedulePoll();
       }
@@ -144,12 +195,18 @@ export function createNovelCollectionAdmin({
     const sectionName = options.section === "config" ? "config" : "collect";
     const root = document.createElement("div");
     root.className = `novel-collection-admin section-${sectionName}`;
-    if (!collection.loaded && !collection.loading) {
-      queueMicrotask(() => load().catch(() => {}));
+    if (!collection.loaded && !collection.loading && !collection.readError) {
+      queueMicrotask(() => {
+        if (root.isConnected && isActive() && !collection.loaded && !collection.loading && !collection.readError) {
+          load().catch(() => {});
+        }
+      });
     }
+    if (collection.readError) root.append(renderReadError(collection, sectionName === "config" && !collection.loaded));
     if (collection.error) {
       const error = document.createElement("div");
       error.className = "novel-collection-alert error";
+      error.setAttribute("role", "status");
       error.textContent = collection.error;
       root.append(error);
     }
@@ -171,6 +228,20 @@ export function createNovelCollectionAdmin({
     return root;
   }
 
+  function renderReadError(collection, offerRetry = false) {
+    const error = document.createElement("div");
+    error.className = "novel-collection-alert error";
+    error.setAttribute("role", "status");
+    error.setAttribute("data-collection-read-error", "");
+    error.textContent = collection.readError;
+    if (offerRetry) {
+      const retry = actionButton(collection.loading ? "正在读取" : "重试读取", "secondary", () => load());
+      retry.disabled = collection.loading;
+      error.append(" ", retry);
+    }
+    return error;
+  }
+
   function renderCollectorHeading(collection, options = {}) {
     const configSection = options.section === "config";
     const head = document.createElement("div");
@@ -188,21 +259,14 @@ export function createNovelCollectionAdmin({
     copy.append(eyebrow, title, description);
     const controls = document.createElement("div");
     controls.className = "novel-collection-heading-actions";
-    const aliceswCredential = collection.credentials?.alicesw || {};
-    const credentialButton = actionButton(
-      aliceswCredential.configured ? "爱丽丝登录 · 已配置" : "配置爱丽丝登录",
-      aliceswCredential.configured ? "secondary" : "primary",
-      () => openAliceswCredentialEditor()
-    );
-    credentialButton.title = aliceswCredential.configured
-      ? "Cookie 已保存在本机；点击可覆盖、检测或清除"
-      : "配置已登录并通过访问验证的爱丽丝书屋 Cookie";
+    if (configSection) {
+      const credentialButton = actionButton("", "primary", () => openAliceswCredentialEditor());
+      credentialButton.dataset.collectionCredential = "";
+      updateCredentialButton(credentialButton, collection.credentials?.alicesw);
+      controls.append(credentialButton);
+    }
     const runtime = document.createElement("div");
-    runtime.className = `novel-collector-runtime ${collection.runtime?.ready ? "ready" : "unavailable"}`;
-    runtime.textContent = collection.runtime?.ready
-      ? "采集器可用"
-      : `采集器不可用${collection.runtime?.error ? `：${collection.runtime.error}` : ""}`;
-    if (configSection) controls.append(credentialButton);
+    updateCollectorRuntime(runtime, collection.runtime);
     controls.append(runtime);
     head.append(copy, controls);
     return head;
@@ -250,41 +314,50 @@ export function createNovelCollectionAdmin({
     const adapterText = document.createElement("span");
     adapterText.textContent = "站点适配器";
     const adapterSelect = document.createElement("select");
-    const autoOption = document.createElement("option");
-    autoOption.value = "auto";
-    autoOption.textContent = "自动识别（推荐）";
-    adapterSelect.append(autoOption);
-    for (const adapter of collection.adapters) {
-      const option = document.createElement("option");
-      option.value = adapter.id;
-      option.textContent = `${adapter.name}${adapter.system ? " · 内置" : " · 自定义"}`;
-      adapterSelect.append(option);
-    }
-    adapterSelect.value = collection.draftAdapterId || "auto";
-    adapterSelect.addEventListener("change", () => {
-      collection.draftAdapterId = adapterSelect.value;
-    });
+    adapterSelect.className = "novel-collection-task-adapter";
+    updateTaskAdapterOptions(adapterSelect, collection);
     adapterLabel.append(adapterText, adapterSelect);
     const actions = document.createElement("div");
     actions.className = "novel-collection-form-actions";
-    const test = actionButton("测试适配", "secondary", () => submitTask("test"));
-    const collect = actionButton("开始采集", "primary", () => submitTask("collect"));
-    test.disabled = collection.submitting || !collection.runtime?.ready;
-    collect.disabled = collection.submitting || !collection.runtime?.ready;
-    actions.append(test, collect);
+    actions.append(
+      actionButton("测试适配", "secondary", () => submitTask("test")),
+      actionButton("开始采集", "primary", () => submitTask("collect"))
+    );
     form.append(urlField.label, nameField.label, adapterLabel, actions);
+    updateTaskSubmitButtons(actions, collection);
+    adapterSelect.addEventListener("change", () => {
+      collection.draftAdapterId = adapterSelect.value || "auto";
+      updateTaskAdapterOptions(adapterSelect, collection);
+      updateTaskSubmitButtons(actions, collection);
+    });
     form.addEventListener("submit", (event) => event.preventDefault());
     section.append(head, form);
+    if (!collection.submitting) {
+      const pending = pendingCreationReceipts();
+      if (pending.length) {
+        const recovery = document.createElement("div");
+        recovery.className = "novel-collection-alert";
+        const message = document.createElement("span");
+        message.textContent = `${formatNumber(pending.length)} 项采集提交待核对。`;
+        const lookup = actionButton("核对提交回执", "secondary", recoverTaskCreations);
+        lookup.disabled = readingCreationReceipts;
+        recovery.append(message, lookup);
+        section.append(recovery);
+      }
+    }
     return section;
   }
 
   function renderTasks(collection) {
     const section = document.createElement("section");
     section.className = "novel-collection-task-page";
+    section.append(renderQuickTask(collection), renderTaskListPanel(collection));
+    return section;
+  }
+
+  function renderTaskListPanel(collection) {
     const activeTasks = collection.tasks.filter((task) => ACTIVE_STATUSES.has(task.status));
     const historyTasks = collection.tasks.filter((task) => !ACTIVE_STATUSES.has(task.status));
-    section.append(renderQuickTask(collection));
-
     const listPanel = document.createElement("section");
     listPanel.className = "novel-collection-panel novel-collection-task-list-panel";
     const listHead = document.createElement("div");
@@ -292,6 +365,7 @@ export function createNovelCollectionAdmin({
     const listCopy = document.createElement("div");
     const listTitle = document.createElement("h3");
     listTitle.textContent = "任务列表";
+    listTitle.tabIndex = -1;
     const listDescription = document.createElement("p");
     listDescription.textContent = `共 ${formatNumber(collection.tasks.length)} 条任务记录，运行中任务置顶，历史记录按页显示。`;
     listCopy.append(listTitle, listDescription);
@@ -308,6 +382,7 @@ export function createNovelCollectionAdmin({
       listStats.append(stat);
     }
     const refresh = actionButton(collection.loading ? "刷新中" : "刷新", "ghost", () => load());
+    refresh.setAttribute("data-collection-task-refresh", "");
     refresh.disabled = collection.loading;
     listStats.append(refresh);
     listHead.append(listCopy, listStats);
@@ -358,8 +433,31 @@ export function createNovelCollectionAdmin({
     const pagination = renderTaskPagination(collection, historyPage.pageCount);
     if (pagination) history.append(pagination);
     listPanel.append(history);
-    section.append(listPanel);
-    return section;
+    return listPanel;
+  }
+
+  function patchTaskListPanel(panel, collection) {
+    const focused = panel.contains(document.activeElement) ? document.activeElement : null;
+    const replacement = renderTaskListPanel(collection);
+    const history = panel.querySelector(".novel-collection-history");
+    const newHistory = replacement.querySelector(".novel-collection-history");
+    const controls = history.querySelector(".novel-collection-task-controls");
+    const newControls = newHistory.querySelector(".novel-collection-task-controls");
+    const filters = controls.querySelectorAll(".novel-collection-task-filters button");
+    const newFilters = newControls.querySelectorAll(".novel-collection-task-filters button");
+    for (const [index, button] of filters.entries()) {
+      if (button.textContent !== newFilters[index].textContent) button.textContent = newFilters[index].textContent;
+    }
+    // Keep the history controls connected while updating rows and pagination.
+    while (controls.nextElementSibling) controls.nextElementSibling.remove();
+    while (newControls.nextElementSibling) history.append(newControls.nextElementSibling);
+
+    panel.firstElementChild.replaceWith(replacement.firstElementChild);
+    panel.querySelector(".novel-collection-task-list-section.active")?.remove();
+    const active = replacement.querySelector(".novel-collection-task-list-section.active");
+    if (active) panel.insertBefore(active, history);
+
+    if (focused && !focused.isConnected) panel.querySelector("h3").focus({ preventScroll: true });
   }
 
   function renderTaskFilters(collection, tasks) {
@@ -428,6 +526,7 @@ export function createNovelCollectionAdmin({
     const row = document.createElement("article");
     row.className = `novel-collection-task-list-item status-${task.status}`;
     row.dataset.collectionTaskId = taskId;
+    row.dataset.collectionRunId = String(task.runId || "");
     const main = document.createElement("div");
     main.className = "novel-collection-task-list-item-main";
     const copy = document.createElement("div");
@@ -447,46 +546,34 @@ export function createNovelCollectionAdmin({
     const message = document.createElement("p");
     message.dataset.taskField = "message";
     message.className = task.error ? "novel-collection-task-list-item-message error" : "novel-collection-task-list-item-message";
-    message.textContent = task.error || task.message || "等待执行";
+    message.textContent = taskMessage(task);
     copy.append(titleRow, meta, message);
 
     const actions = document.createElement("div");
     actions.className = "novel-collection-task-list-item-actions";
-    const verificationUrl = aliceswVerificationUrl(task);
     if (task.bookId) actions.append(actionButton("打开小说", "primary", () => openBook(task.bookId)));
     if (ACTIVE_STATUSES.has(task.status)) {
-      const cancel = actionButton(task.status === "cancelling" ? "正在取消" : "取消", "danger", () => mutateTask(task.id, "cancel"));
-      cancel.disabled = task.status === "cancelling";
-      actions.append(cancel);
-    } else if (verificationUrl) {
-      const openVerification = actionButton("打开验证页", "secondary", () => {
-        window.open(verificationUrl, "_blank", "noopener,noreferrer");
-      });
-      openVerification.title = "在爱丽丝书屋完成访问验证码";
-      const configureAndRetry = actionButton("配置并继续", "primary", () => {
-        openAliceswCredentialEditor({
-          targetUrl: verificationUrl,
-          retryTaskId: task.id
-        });
-      });
-      configureAndRetry.title = task.checkpointCount
-        ? `检测 Cookie 通过后从已保存的 ${formatNumber(task.checkpointCount)} 章继续`
-        : "检测 Cookie 通过后重新执行任务";
-      actions.append(
-        openVerification,
-        configureAndRetry,
-        actionButton("删除", "ghost", () => deleteTask(task))
-      );
+      actions.append(renderTaskActionButton(task, "cancel", "取消", "danger"));
     } else {
-      const retryLabel = task.status === "succeeded"
-        ? "重新采集"
-        : task.checkpointCount
-          ? "从断点继续"
-          : "重试";
-      actions.append(
-        actionButton(retryLabel, "secondary", () => mutateTask(task.id, "run")),
-        actionButton("删除", "ghost", () => deleteTask(task))
-      );
+      const needsVerification = importNeedsVerification(task);
+      const verificationUrl = needsVerification ? "" : aliceswVerificationUrl(task);
+      if (verificationUrl) {
+        const openVerification = actionButton("打开验证页", "secondary", () => {
+          window.open(verificationUrl, "_blank", "noopener,noreferrer");
+        });
+        openVerification.title = "在爱丽丝书屋完成访问验证码";
+        const configureAndRetry = actionButton("配置并继续", "primary", () => {
+          openAliceswCredentialEditor({ targetUrl: verificationUrl, retryTaskId: task.id, retryRunId: task.runId });
+        });
+        configureAndRetry.title = task.checkpointCount
+          ? `检测 Cookie 通过后从已保存的 ${formatNumber(task.checkpointCount)} 章继续`
+          : "检测 Cookie 通过后重新执行任务";
+        actions.append(openVerification, configureAndRetry);
+      } else if (!needsVerification) {
+        const retryLabel = task.status === "succeeded" ? "重新采集" : task.checkpointCount ? "从断点继续" : "重试";
+        actions.append(renderTaskActionButton(task, "run", retryLabel, "secondary"));
+      }
+      actions.append(renderTaskActionButton(task, "delete", "删除", "ghost"));
     }
     main.append(copy, actions);
     row.append(main);
@@ -598,16 +685,52 @@ export function createNovelCollectionAdmin({
       const wasActive = ACTIVE_STATUSES.has(before.status);
       const isActive = ACTIVE_STATUSES.has(task.status);
       if (wasActive !== isActive) return false;
-      return isActive || before.status === task.status;
+      return isActive || (before.status === task.status && before.runId === task.runId
+        && importNeedsVerification(before) === importNeedsVerification(task));
     });
   }
 
-  function patchPolledTaskRows(collection) {
+  function patchPolledTaskRows(collection, { rebuildTaskList } = {}) {
+    const root = document.querySelector(".novel-collection-admin");
+    if (!root) return;
+    const runtime = root.querySelector(".novel-collector-runtime");
+    if (runtime) updateCollectorRuntime(runtime, collection.runtime);
+    const adapterSelect = root.querySelector(".novel-collection-task-adapter");
+    if (adapterSelect) updateTaskAdapterOptions(adapterSelect, collection);
+    const actions = root.querySelector(".novel-collection-form-actions");
+    if (actions) updateTaskSubmitButtons(actions, collection);
+    const credential = root.querySelector("[data-collection-credential]");
+    if (credential) updateCredentialButton(credential, collection.credentials?.alicesw);
+    const refresh = root.querySelector("[data-collection-task-refresh]");
+    if (refresh) {
+      refresh.disabled = collection.loading;
+      refresh.textContent = collection.loading ? "刷新中" : "刷新";
+    }
+    const adapterWorkspace = root.querySelector(".novel-adapter-workspace");
+    if (adapterWorkspace) patchAdapterWorkspace(adapterWorkspace, collection);
+    const error = root.querySelector("[data-collection-read-error]");
+    if (!collection.readError) error?.remove();
+    else if (!error) root.prepend(renderReadError(collection));
+    else if (error.textContent !== collection.readError) error.textContent = collection.readError;
+
+    if (rebuildTaskList) {
+      const panel = root.querySelector(".novel-collection-task-list-panel");
+      if (panel) patchTaskListPanel(panel, collection);
+      return;
+    }
+
     const tasks = new Map(collection.tasks.map((task) => [String(task.id || ""), task]));
-    for (const row of document.querySelectorAll(".novel-collection-task-list-item[data-collection-task-id]")) {
+    for (const row of root.querySelectorAll(".novel-collection-task-list-item[data-collection-task-id]")) {
       const taskId = String(row.dataset.collectionTaskId || "");
       const task = tasks.get(taskId);
       if (!task) continue;
+      if (row.dataset.collectionRunId !== String(task.runId || "")) {
+        const hadFocus = row.contains(document.activeElement);
+        const nextRow = renderTaskListItem(task);
+        row.replaceWith(nextRow);
+        if (hadFocus) nextRow.querySelector("details summary")?.focus({ preventScroll: true });
+        continue;
+      }
       row.className = `novel-collection-task-list-item status-${task.status}`;
 
       const badge = row.querySelector('[data-task-field="status"]');
@@ -620,12 +743,13 @@ export function createNovelCollectionAdmin({
       const message = row.querySelector('[data-task-field="message"]');
       if (message) {
         message.className = task.error ? "novel-collection-task-list-item-message error" : "novel-collection-task-list-item-message";
-        message.textContent = task.error || task.message || "等待执行";
+        message.textContent = taskMessage(task);
       }
       const cancel = row.querySelector(".novel-collection-task-list-item-actions .danger");
       if (cancel && ACTIVE_STATUSES.has(task.status)) {
-        cancel.textContent = task.status === "cancelling" ? "正在取消" : "取消";
-        cancel.disabled = task.status === "cancelling";
+        const hadFocus = document.activeElement === cancel;
+        updateCancelButton(cancel, task, pendingTaskActions.has(taskActionPath(task.id, "cancel")));
+        if (hadFocus && cancel.disabled) row.querySelector("details summary")?.focus({ preventScroll: true });
       }
 
       const total = Math.max(0, Number(task.progressTotal || 0));
@@ -810,16 +934,15 @@ export function createNovelCollectionAdmin({
       actions.append(actionButton("打开小说", "primary", () => openBook(task.bookId)));
     }
     if (ACTIVE_STATUSES.has(task.status)) {
-      actions.append(actionButton(task.status === "cancelling" ? "正在取消" : "取消", "danger", () => mutateTask(task.id, "cancel")));
-      actions.lastElementChild.disabled = task.status === "cancelling";
+      actions.append(renderTaskActionButton(task, "cancel", "取消", "danger"));
     } else {
       const retryLabel = task.status === "succeeded"
         ? "重新采集"
         : task.checkpointCount
           ? "从断点继续"
           : "重试";
-      actions.append(actionButton(retryLabel, "secondary", () => mutateTask(task.id, "run")));
-      actions.append(actionButton("删除记录", "ghost", () => deleteTask(task)));
+      actions.append(renderTaskActionButton(task, "run", retryLabel, "secondary"));
+      actions.append(renderTaskActionButton(task, "delete", "删除记录", "ghost"));
     }
 
     card.append(top, url, progress, message);
@@ -861,6 +984,7 @@ export function createNovelCollectionAdmin({
       const copy = document.createElement("div");
       const title = document.createElement("h3");
       title.textContent = "站点适配器";
+      title.tabIndex = -1;
       const description = document.createElement("p");
       description.textContent = "维护内置站点与自定义 CSS 选择器配置。";
       copy.append(title, description);
@@ -907,98 +1031,266 @@ export function createNovelCollectionAdmin({
     }
     const list = document.createElement("div");
     list.className = "novel-adapter-list";
-    for (const adapter of collection.adapters) {
-      const card = document.createElement("article");
-      card.className = "novel-adapter-card";
-      const top = document.createElement("div");
-      const name = document.createElement("h4");
-      name.textContent = adapter.name;
-      const type = document.createElement("span");
-      type.className = `novel-adapter-type ${adapter.system ? "system" : "custom"}`;
-      type.textContent = adapter.system ? "内置" : "自定义";
-      top.append(name, type);
-      const description = document.createElement("p");
-      description.textContent = adapter.description || "未填写说明";
-      const hosts = document.createElement("code");
-      hosts.textContent = (adapter.matchHosts || []).join(" · ");
-      card.append(top, description, hosts);
-      if (!adapter.system) {
-        const actions = document.createElement("div");
-        actions.className = "novel-adapter-actions";
-        actions.append(
-          actionButton("编辑", "secondary", () => openAdapterEditor(adapter)),
-          actionButton("删除", "danger", () => deleteAdapter(adapter))
-        );
-        card.append(actions);
-      }
-      list.append(card);
-    }
-    if (!collection.adapters.length) list.append(emptyCard(collection.loading ? "正在读取适配器…" : "暂无适配器。"));
+    for (const adapter of collection.adapters) list.append(renderAdapterCard(adapter));
+    if (!collection.adapters.length) list.append(emptyCard(adapterEmptyMessage(collection)));
     body.append(list);
     section.append(body);
     return section;
   }
 
+  function renderAdapterCard(adapter, snapshot = JSON.stringify(adapter)) {
+    const card = document.createElement("article");
+    card.className = "novel-adapter-card";
+    card.dataset.collectionAdapterId = adapter.id;
+    adapterCardSnapshots.set(card, snapshot);
+    const top = document.createElement("div");
+    const name = document.createElement("h4");
+    name.textContent = adapter.name;
+    const type = document.createElement("span");
+    type.className = `novel-adapter-type ${adapter.system ? "system" : "custom"}`;
+    type.textContent = adapter.system ? "内置" : "自定义";
+    top.append(name, type);
+    const description = document.createElement("p");
+    description.textContent = adapter.description || "未填写说明";
+    const hosts = document.createElement("code");
+    hosts.textContent = (adapter.matchHosts || []).join(" · ");
+    card.append(top, description, hosts);
+    if (!adapter.system) {
+      const actions = document.createElement("div");
+      actions.className = "novel-adapter-actions";
+      const remove = actionButton("删除", "danger", event => deleteAdapter(adapter, event.currentTarget));
+      remove.disabled = pendingAdapterDeletes.has(adapter.id);
+      actions.append(actionButton("编辑", "secondary", () => openAdapterEditor(adapter)), remove);
+      card.append(actions);
+    }
+    return card;
+  }
+
+  function patchAdapterWorkspace(workspace, collection) {
+    const count = workspace.querySelector(".novel-adapter-panel-count");
+    const countText = `${formatNumber(collection.adapters.length)} 个`;
+    if (count.textContent !== countText) count.textContent = countText;
+    const list = workspace.querySelector(".novel-adapter-list");
+    const previous = [...list.children];
+    const byId = new Map(previous.map(card => [card.dataset.collectionAdapterId, card]));
+    const cards = collection.adapters.map(adapter => {
+      const snapshot = JSON.stringify(adapter);
+      const card = byId.get(adapter.id);
+      return adapterCardSnapshots.get(card) === snapshot ? card : renderAdapterCard(adapter, snapshot);
+    });
+    if (!cards.length) {
+      const message = adapterEmptyMessage(collection);
+      const empty = byId.get(undefined);
+      cards.push(empty?.textContent === message ? empty : emptyCard(message));
+    }
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    const retained = new Set(cards);
+    for (const card of previous) if (!retained.has(card)) card.remove();
+    for (const [index, card] of cards.entries()) {
+      if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
+    }
+    if (focused && focused !== document.activeElement) {
+      const target = focused.isConnected ? focused : workspace.querySelector("h3");
+      target?.focus({ preventScroll: true });
+    }
+  }
+
   async function submitTask(mode) {
     const collection = ensureState();
     const url = collection.draftUrl.trim();
-    if (!url || collection.submitting) return;
+    if (!url || !canSubmitTask(collection)) return;
+    taskSubmissionRevision++;
+    const previousTasks = collection.tasks;
     collection.submitting = true;
     collection.error = "";
     collection.notice = "";
     rerender();
+    let account, key;
     try {
+      const draft = { url, name: collection.draftName.trim(), adapterId: collection.draftAdapterId, mode };
+      account = captureWebAccount();
+      const signature = JSON.stringify([account, draft]);
+      if (pendingTaskSubmission?.signature !== signature) {
+        const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+        pendingTaskSubmission = { signature, key };
+      }
+      key = pendingTaskSubmission.key;
+      rememberCreationReceipt(key, account);
       const result = await api("/api/novels/collection/tasks", {
         method: "POST",
-        body: {
-          url,
-          name: collection.draftName.trim(),
-          adapterId: collection.draftAdapterId || "auto",
-          mode
-        }
+        body: { ...draft, idempotencyKey: key }
       });
+      if (!sameCreationAccount(captureWebAccount(), account)) return;
+      const taskId = result?.task?.id || result?.id;
+      const retired = isRetiredTaskReceipt(result);
+      if (!taskId && !retired) throw new TypeError("采集任务回执缺少任务标识");
+      pendingTaskSubmission = null;
+      forgetCreationReceipt(key, account);
       collection.notice = mutationNotice(result);
       collection.draftName = "";
-      collection.selectedTaskId = String(result?.task?.id || result?.id || collection.selectedTaskId || "");
+      collection.selectedTaskId = retired ? "" : String(taskId);
       collection.workspaceView = "tasks";
-      await load({ silent: true, refresh: true });
+      await refreshAfterTaskWrite(collection, result, previousTasks);
     } catch (error) {
-      collection.error = error.message || "采集任务创建失败";
+      if (key && error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)
+          && error.code !== "ACCOUNT_CHANGED" && error.payload?.outcome !== "unknown") {
+        pendingTaskSubmission = null;
+        forgetCreationReceipt(key, account);
+      }
+      collection.error = error instanceof TypeError || error.payload?.outcome === "unknown"
+        ? "采集任务提交结果尚未确认，可按原内容重试。"
+        : error.message || "采集任务创建失败";
     } finally {
       collection.submitting = false;
       rerender();
     }
   }
 
-  async function mutateTask(taskId, action) {
-    const collection = ensureState();
-    collection.error = "";
-    collection.notice = "";
+  function pendingCreationReceipts() {
     try {
-      const result = await api(`/api/novels/collection/tasks/${encodeURIComponent(taskId)}/${action}`, { method: "POST" });
-      collection.notice = mutationNotice(result);
-      await load({ silent: true, refresh: true });
-    } catch (error) {
-      collection.error = error.message || "任务操作失败";
-    }
-    rerender();
+      const account = captureWebAccount();
+      return storedCreationReceipts().filter(record => sameCreationAccount(record, account));
+    } catch { return []; }
   }
 
-  async function deleteTask(task) {
-    if (!window.confirm(`删除任务记录“${task.name || "采集任务"}”？已导入的小说不会删除。`)) return;
+  async function recoverTaskCreations() {
+    if (readingCreationReceipts || !isActive()) return;
     const collection = ensureState();
+    const pending = pendingCreationReceipts();
+    if (!pending.length || collection.submitting) return;
+    const account = pending[0];
+    const revision = taskSubmissionRevision;
+    const previousSelection = collection.selectedTaskId;
+    const ownsRead = () => {
+      if (!isActive() || revision !== taskSubmissionRevision) return false;
+      try { return sameCreationAccount(captureWebAccount(), account); }
+      catch { return false; }
+    };
+    let confirmed = 0;
+    let lastResult;
+    readingCreationReceipts = true;
+    collection.error = "";
+    collection.notice = "";
+    rerender();
+    try {
+      for (const { key } of pending) {
+        if (!ownsRead()) return;
+        const previousTasks = collection.tasks;
+        let result;
+        try {
+          result = await api(`/api/novels/collection/creation-receipts/${encodeURIComponent(key)}`, { cache: "no-store" });
+        } catch { continue; }
+        if (!ownsRead()) return;
+        if (!isTaskCreationReceipt(result)) continue;
+        forgetCreationReceipt(key, account);
+        if (pendingTaskSubmission?.key === key) pendingTaskSubmission = null;
+        applyTaskReceipt(collection, result, previousTasks);
+        confirmed++;
+        lastResult = result;
+      }
+      if (!ownsRead()) return;
+      if (confirmed) {
+        collection.notice = confirmed === 1 ? mutationNotice(lastResult) : `已确认 ${formatNumber(confirmed)} 项采集提交。`;
+        const task = lastResult.task;
+        if (task && collection.selectedTaskId === previousSelection
+            && collection.tasks.some(item => item.id === task.id && item.runId === task.runId)) {
+          collection.selectedTaskId = task.id;
+        }
+        void load({ poll: true, refresh: true });
+      }
+      if (confirmed < pending.length) collection.error = `仍有 ${formatNumber(pending.length - confirmed)} 项采集提交尚未确认，可稍后再核对。`;
+    } finally {
+      readingCreationReceipts = false;
+      if (isActive()) rerender();
+    }
+  }
+
+  function applyTaskReceipt(collection, result, previousTasks, { taskId, deleting } = {}) {
+    if (isRetiredTaskReceipt(result)) return true;
+    const task = result?.task;
+    if (result?.ok !== true || !task?.id || !task.runId || !task.status || (taskId && task.id !== taskId)) return false;
+    const index = collection.tasks.findIndex(item => item.id === task.id);
+    const current = collection.tasks[index];
+    if (deleting) {
+      if (current?.runId === task.runId) {
+        collection.tasks = collection.tasks.filter(item => item.id !== task.id);
+        collection.expandedTaskIds.delete(String(task.id));
+        collection.taskLogViews.delete(String(task.id));
+        if (collection.selectedTaskId === task.id) collection.selectedTaskId = "";
+      }
+      return true;
+    }
+    // A poll may have observed a later run or a later phase while the write response was in flight.
+    const previous = previousTasks.find(item => item.id === task.id);
+    if (current !== previous && (!current || (current.runId !== previous?.runId && current.runId !== task.runId)
+        || !(Date.parse(task.updatedAt) > Date.parse(current.updatedAt)))) return true;
+    if (current) {
+      collection.tasks = collection.tasks.map((item, offset) => offset === index ? task : item);
+    } else {
+      collection.tasks = [task, ...collection.tasks];
+    }
+    if (isActive() && hasNewCollectionImport(task, current)) void onLibraryChanged?.();
+    return true;
+  }
+
+  function refreshAfterTaskWrite(collection, result, previousTasks, options) {
+    const hasReceipt = applyTaskReceipt(collection, result, previousTasks, options);
+    const tasks = collection.tasks;
+    const refresh = load({ silent: true, refresh: true });
+    if (!hasReceipt) return refresh;
+    // The confirmed operation is finished independently of the list refresh.
+    void refresh.then(() => {
+      if (isActive()) patchPolledTaskRows(collection, { rebuildTaskList: !canPatchPolledTasks(tasks, collection.tasks) });
+    });
+  }
+
+  function renderTaskActionButton(task, action, label, variant) {
+    const pending = pendingTaskActions.has(taskActionPath(task.id, action));
+    const confirmation = action === "delete" ? `删除任务记录“${task.name || "采集任务"}”？已导入的小说不会删除。` : "";
+    const button = actionButton(label, variant, event => mutateTask(task.id, action, {
+      button: event.currentTarget, confirmation, runId: task.runId
+    }));
+    if (action === "cancel") updateCancelButton(button, task, pending);
+    else button.disabled = pending;
+    return button;
+  }
+
+  async function mutateTask(taskId, action, { button, confirmation = "", runId } = {}) {
+    const path = taskActionPath(taskId, action);
+    if (pendingTaskActions.has(path) || (confirmation && !window.confirm(confirmation))) return;
+    const collection = ensureState();
+    const previousTasks = collection.tasks;
+    const deleting = action === "delete";
+    const endpoint = typeof runId === "string" ? `${path}?expectedRunId=${encodeURIComponent(runId)}` : path;
+    pendingTaskActions.add(path);
+    if (button) button.disabled = true;
+    if (!deleting) collection.error = "";
     collection.notice = "";
     try {
-      await api(`/api/novels/collection/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" });
-      await load({ silent: true, refresh: true });
+      const result = await api(endpoint, { method: deleting ? "DELETE" : "POST" });
+      if (!deleting) collection.notice = mutationNotice(result);
+      await refreshAfterTaskWrite(collection, result, previousTasks, { taskId, deleting });
     } catch (error) {
-      collection.error = error.message || "任务记录删除失败";
+      const uncertainImport = action === "run" && error.status === 409 && error.payload?.outcome === "unknown";
+      if (uncertainImport && typeof runId === "string") {
+        // Keep this run unavailable even if its status refresh fails.
+        const task = collection.tasks.find(item => item.id === taskId && item.runId === runId);
+        if (task && !ACTIVE_STATUSES.has(task.status)) {
+          task.result = { ...task.result, outcome: "unknown", operationId: error.payload.operationId };
+        }
+      }
+      if (uncertainImport || error.code === "NOVEL_COLLECTION_RUN_CHANGED"
+          || (action === "cancel" && error.status === 409 && error.code !== "ACCOUNT_CHANGED")) {
+        await load({ silent: true, refresh: true });
+      }
+      collection.error = error.message || (deleting ? "任务记录删除失败" : "任务操作失败");
+    } finally {
+      pendingTaskActions.delete(path);
+      rerender();
     }
-    rerender();
   }
 
   function openAdapterEditor(adapter = null) {
-    const collection = ensureState();
     const config = adapter?.config || {};
     const dialog = document.createElement("dialog");
     dialog.className = "novel-adapter-dialog";
@@ -1060,10 +1352,15 @@ export function createNovelCollectionAdmin({
     );
     const actions = document.createElement("div");
     actions.className = "novel-adapter-dialog-actions";
+    const status = document.createElement("p");
+    status.className = "novel-collection-alert error";
+    status.setAttribute("role", "status");
+    status.hidden = true;
     const cancel = actionButton("取消", "ghost", () => dialog.close());
     const save = actionButton(adapter ? "保存适配器" : "创建适配器", "primary", async () => {
-      if (!form.reportValidity()) return;
+      if (save.disabled || !form.reportValidity()) return;
       save.disabled = true;
+      status.hidden = true;
       try {
         const payload = {
           name: name.input.value.trim(),
@@ -1085,6 +1382,7 @@ export function createNovelCollectionAdmin({
             timeoutMs: Number(timeout.input.value || 30000)
           }
         };
+        if (typeof adapter?.updatedAt === "string") payload.expectedUpdatedAt = adapter.updatedAt;
         const endpoint = adapter
           ? `/api/novels/collection/adapters/${encodeURIComponent(adapter.id)}`
           : "/api/novels/collection/adapters";
@@ -1092,13 +1390,18 @@ export function createNovelCollectionAdmin({
         dialog.close();
         await load({ refresh: true });
       } catch (error) {
-        collection.error = error.message || "适配器保存失败";
+        status.textContent = error.message || "适配器保存失败";
+        status.hidden = false;
+        if (error.code === "NOVEL_COLLECTION_ADAPTER_CHANGED") {
+          await load({ silent: true, refresh: true });
+          if (isActive()) rerender();
+          return;
+        }
         save.disabled = false;
-        rerender();
       }
     });
     actions.append(cancel, save);
-    form.append(head, help, basic, actions);
+    form.append(head, help, basic, status, actions);
     form.addEventListener("submit", (event) => event.preventDefault());
     dialog.append(form);
     dialog.addEventListener("close", () => dialog.remove(), { once: true });
@@ -1218,7 +1521,7 @@ export function createNovelCollectionAdmin({
         await load({ silent: true, refresh: true });
         dialog.close();
         if (retryTaskId) {
-          await mutateTask(retryTaskId, "run");
+          await mutateTask(retryTaskId, "run", { runId: options.retryRunId });
           return;
         }
         rerender();
@@ -1238,37 +1541,47 @@ export function createNovelCollectionAdmin({
     cookie.input.focus();
   }
 
-  async function deleteAdapter(adapter) {
+  async function deleteAdapter(adapter, button) {
+    if (pendingAdapterDeletes.has(adapter.id)) return;
     if (!window.confirm(`删除自定义适配器“${adapter.name}”？历史任务仍会保留当时的适配配置。`)) return;
     const collection = ensureState();
+    const endpoint = `/api/novels/collection/adapters/${encodeURIComponent(adapter.id)}`;
+    const path = typeof adapter.updatedAt === "string" ? `${endpoint}?expectedUpdatedAt=${encodeURIComponent(adapter.updatedAt)}` : endpoint;
+    pendingAdapterDeletes.add(adapter.id);
+    button.disabled = true;
     try {
-      await api(`/api/novels/collection/adapters/${encodeURIComponent(adapter.id)}`, { method: "DELETE" });
+      await api(path, { method: "DELETE" });
       await load({ silent: true, refresh: true });
     } catch (error) {
+      if (error.code === "NOVEL_COLLECTION_ADAPTER_CHANGED") await load({ silent: true, refresh: true });
       collection.error = error.message || "适配器删除失败";
+    } finally {
+      pendingAdapterDeletes.delete(adapter.id);
+      if (isActive()) rerender();
     }
-    rerender();
   }
 
   function schedulePoll() {
-    stopPolling();
+    clearPollTimer();
     const collection = ensureState();
     if (!isActive() || !collection.tasks.some((task) => ACTIVE_STATUSES.has(task.status))) return;
     pollTimer = window.setTimeout(async () => {
       pollTimer = null;
       if (!isActive()) return;
       const previousTasks = collection.tasks;
-      await load({ silent: true });
-      if (!isActive()) { stopPolling(); return; }
-      if (canPatchPolledTasks(previousTasks, collection.tasks)) {
-        patchPolledTaskRows(collection);
-      } else {
-        rerender();
-      }
+      await load({ silent: true, poll: true });
+      if (!isActive()) { clearPollTimer(); return; }
+      patchPolledTaskRows(collection, { rebuildTaskList: !canPatchPolledTasks(previousTasks, collection.tasks) });
     }, 1600);
   }
 
   function stopPolling() {
+    clearPollTimer();
+    // A view that returns while this read is pending needs a fresh snapshot.
+    if (loadPromise) refreshOnReturn = true;
+  }
+
+  function clearPollTimer() {
     if (pollTimer) window.clearTimeout(pollTimer);
     pollTimer = null;
   }
@@ -1279,6 +1592,78 @@ export function createNovelCollectionAdmin({
     render,
     stopPolling
   };
+}
+
+function updateCollectorRuntime(badge, runtime) {
+  const ready = Boolean(runtime?.ready);
+  const className = `novel-collector-runtime ${ready ? "ready" : "unavailable"}`;
+  const message = ready ? "采集器可用" : `采集器不可用${runtime?.error ? `：${runtime.error}` : ""}`;
+  if (badge.className !== className) badge.className = className;
+  if (badge.textContent !== message) badge.textContent = message;
+}
+
+function updateCredentialButton(button, credential) {
+  const configured = Boolean(credential?.configured);
+  const label = configured ? "爱丽丝登录 · 已配置" : "配置爱丽丝登录";
+  const className = `novel-collection-button ${configured ? "secondary" : "primary"}`;
+  const title = configured ? "Cookie 已保存在本机；点击可覆盖、检测或清除" : "配置已登录并通过访问验证的爱丽丝书屋 Cookie";
+  if (button.textContent !== label) button.textContent = label;
+  if (button.className !== className) button.className = className;
+  if (button.title !== title) button.title = title;
+}
+
+function adapterEmptyMessage(collection) {
+  return collection.loading ? "正在读取适配器…" : "暂无适配器。";
+}
+
+function taskAdapterAvailable(collection) {
+  return collection.draftAdapterId === "auto" || collection.adapters.some(adapter => adapter.id === collection.draftAdapterId);
+}
+
+function updateTaskAdapterOptions(select, collection) {
+  const choices = [{ value: "auto", label: "自动识别（推荐）", disabled: false }];
+  for (const adapter of collection.adapters) {
+    choices.push({ value: adapter.id, label: `${adapter.name}${adapter.system ? " · 内置" : " · 自定义"}`, disabled: false });
+  }
+  if (!taskAdapterAvailable(collection)) {
+    choices.push({ value: collection.draftAdapterId, label: "原适配器已移除，请重新选择", disabled: true });
+  }
+  if (choices.length !== select.children.length || choices.some(({ value, label, disabled }, index) => {
+    const option = select.children[index];
+    return option.value !== value || option.textContent !== label || option.disabled !== disabled;
+  })) {
+    select.replaceChildren(...choices.map(({ value, label, disabled }) => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      option.disabled = disabled;
+      return option;
+    }));
+  }
+  if (select.value !== collection.draftAdapterId) select.value = collection.draftAdapterId;
+}
+
+function canSubmitTask(collection) {
+  return !collection.submitting && Boolean(collection.runtime?.ready) && taskAdapterAvailable(collection);
+}
+
+function updateTaskSubmitButtons(actions, collection) {
+  const disabled = !canSubmitTask(collection);
+  for (const button of actions.children) {
+    if (button.disabled !== disabled) button.disabled = disabled;
+  }
+}
+
+function taskActionPath(taskId, action) {
+  const path = `/api/novels/collection/tasks/${encodeURIComponent(taskId)}`;
+  return action === "delete" ? path : `${path}/${action}`;
+}
+
+function updateCancelButton(button, task, pending) {
+  const cancelling = task.status === "cancelling";
+  const importing = task.canCancel === false;
+  button.textContent = cancelling ? "正在取消" : importing ? "正在导入" : "取消";
+  button.disabled = pending || cancelling || importing;
 }
 
 function panelHeading(titleText, descriptionText) {
@@ -1358,6 +1743,16 @@ function fact(label, value) {
   return item;
 }
 
+function importNeedsVerification(task) {
+  return !ACTIVE_STATUSES.has(task.status) && task.result?.outcome === "unknown";
+}
+
+function taskMessage(task) {
+  return importNeedsVerification(task)
+    ? "导入结果无法确认。请先核对书库，确认后删除旧任务再创建。"
+    : task.error || task.message || "等待执行";
+}
+
 function statusLabel(status) {
   return {
     queued: "排队中",
@@ -1374,7 +1769,27 @@ function taskTime(task) {
   return value ? formatDateTimeSafe(value) : "刚刚";
 }
 
+function hasNewCollectionImport(task, previous) {
+  return Boolean(task.bookId) && task.status === "succeeded"
+    && (previous?.status !== "succeeded" || task.runId !== previous.runId);
+}
+
+function isRetiredTaskReceipt(result) {
+  return result?.ok === true && result.replayed === true && result.retired === true
+    && Boolean(result.receipt?.taskId && result.receipt?.runId);
+}
+
+function isTaskCreationReceipt(result) {
+  const { taskId, runId } = result?.receipt || {};
+  if (result?.ok !== true || result.replayed !== true || typeof taskId !== "string" || !taskId || typeof runId !== "string" || !runId) return false;
+  if (result.retired === true) return !result.task;
+  const task = result.task;
+  return task?.id === taskId && task.runId === runId && (ACTIVE_STATUSES.has(task.status) || TERMINAL_STATUSES.includes(task.status));
+}
+
 function mutationNotice(result = {}) {
+  if (isRetiredTaskReceipt(result)) return "原采集任务已提交，当前记录已变更。";
+  if (result.replayed) return "已确认原采集任务。";
   if (result.alreadyActive) return "该网址已有任务正在执行，已定位到原任务记录。";
   if (result.resumed) {
     const count = Math.max(0, Number(result.task?.checkpointCount || 0));

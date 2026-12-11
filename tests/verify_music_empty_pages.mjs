@@ -80,7 +80,7 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
 
 try {
   const scale = pair(100000);
-  await verifyCatalogueCountReuse(scale.current);
+  await verifyCatalogueCountReuse(scale);
   for (const query of ["favorite=1", "favorite=1&sort=played", "minRating=4", "smart=recent"]) {
     const work = compare(scale, query + "&limit=80");
     assert.equal(work.current.result.total, 0);
@@ -329,9 +329,12 @@ function budget(query, work) {
     executedPages: pages.length, executedHelpers: work.current.executions.filter(entry => entry.kind === "helper").length };
 }
 
-async function verifyCatalogueCountReuse(current) {
+async function verifyCatalogueCountReuse({ current, previous: legacyPage }) {
   const previous = open(withoutTotalCacheFactory);
   seed(previous, 100000);
+  for (const { db } of [current, previous, legacyPage]) {
+    db.exec("UPDATE music_tracks SET codec='flac' WHERE CAST(SUBSTR(id,2) AS INTEGER)%2=0");
+  }
   refresh({ current, previous });
   const countQueries = execution => execution.kind === "count";
   const cold = measure(current, "limit=80", false);
@@ -339,10 +342,14 @@ async function verifyCatalogueCountReuse(current) {
   const warm = measure(current, "limit=80&offset=80", false);
   assert.equal(warm.executions.filter(countQueries).length, 0);
   assert.equal(warm.executions.filter(item => item.kind === "totalStamp").length, 1);
-  for (const query of ["artist=a&limit=80", "genre=Pop&limit=80"]) {
-    const filtered = measure(current, query, false);
-    assert.equal(filtered.executions.filter(countQueries).length, 1);
-    assert.equal(filtered.executions.filter(item => item.kind === "totalStamp").length, 0);
+  const metadataQueries = ["artist=a&limit=80", "genre=Pop&limit=80", "language=中文&limit=80", "quality=lossless&limit=80"];
+  for (const query of metadataQueries) {
+    assert.equal(measure(current, query, false).executions.filter(countQueries).length, 1);
+  }
+  for (const query of metadataQueries) {
+    const continuation = measure(current, `${query}&offset=80`, false);
+    assert.equal(continuation.executions.filter(countQueries).length, 0, `${query}: continuation reuses the exact filter count`);
+    assert.equal(continuation.executions.filter(item => item.kind === "totalStamp").length, 1);
   }
   async function route(owner, query) {
     const response = {};
@@ -352,30 +359,56 @@ async function verifyCatalogueCountReuse(current) {
     }));
     return response;
   }
-  for (const query of ["limit=80", "limit=80&offset=80", "limit=80&offset=100000", "limit=80&sort=duration", "limit=80&artist=all&album=all"]) {
+  for (const query of ["limit=80", "limit=80&offset=80", "limit=80&offset=100000", "limit=80&sort=duration", "limit=80&artist=all&album=all",
+    ...metadataQueries, ...metadataQueries.map(query => `${query}&offset=80&sort=title`),
+    "language=中文&genre=Pop&quality=lossless", "genre=no-match", "lyrics=true", "artist=alias&quality=lossless"]) {
     assert.equal(JSON.stringify(await route(current, query)), JSON.stringify(await route(previous, query)), "complete catalogue route equals uncached count");
   }
-  const beforeTimes = [], afterTimes = [];
-  async function sample(owner, offset, expectedCounts, times) {
+  async function sample(owner, filter, offset, expectedTotal, expectedCounts, times) {
     const start = performance.now();
     measurement = { db: owner.db, visits: 0, executions: [], probe: false };
     try {
-      const response = await route(owner, `limit=80&offset=${offset}`);
+      const response = await route(owner, `${filter}&limit=80&offset=${offset}`);
       times.push(performance.now() - start);
       assert.equal(response.status, 200);
-      assert.equal(response.data.total, 100000);
+      assert.equal(response.data.total, expectedTotal);
       assert.equal(measurement.executions.filter(countQueries).length, expectedCounts);
+      return JSON.stringify(response);
     } finally { measurement = null; }
   }
-  for (let round = 0; round < 11; round++) {
-    const offset = round * 80;
-    if (round % 2) await sample(current, offset, 0, afterTimes);
-    await sample(previous, offset, 1, beforeTimes);
-    if (!(round % 2)) await sample(current, offset, 0, afterTimes);
-  }
   const median = values => +values.sort((a, b) => a - b)[5].toFixed(3);
-  console.log(JSON.stringify({ check: "music-catalogue-count-reuse", tracks: 100000, pageSize: 80, requests: 11,
-    beforeCountExecutions: 11, afterCountExecutions: 0, beforeMedianMs: median(beforeTimes), afterMedianMs: median(afterTimes), fullRouteOracle: true }));
+  async function compareSamples(filter, total, { cold }) {
+    const beforeTimes = [], afterTimes = [];
+    for (let round = 0; round < 11; round++) {
+      const offset = cold ? 0 : (round + 1) * 80;
+      if (cold) {
+        for (const { db } of [current, previous]) db.exec("UPDATE music_tracks SET status=status WHERE id='t000001'");
+      }
+      const baseline = () => sample(previous, filter, offset, total, 1, beforeTimes);
+      const optimized = () => sample(current, filter, offset, total, cold ? 1 : 0, afterTimes);
+      const first = await (round % 2 ? optimized() : baseline());
+      const second = await (round % 2 ? baseline() : optimized());
+      assert.equal(first, second, "each timed request returns the same full response");
+    }
+    console.log(JSON.stringify({ check: "music-catalogue-count-reuse", filter, cold, tracks: 100000, pageSize: 80, requests: 11,
+      beforeCountExecutions: 11, afterCountExecutions: cold ? 11 : 0,
+      beforeMedianMs: median(beforeTimes), afterMedianMs: median(afterTimes), fullRouteOracle: true }));
+  }
+  for (const [filter, total] of [["", 100000], ["genre=Pop", 100000], ["quality=lossless", 50000]]) {
+    await compareSamples(filter, total, { cold: false });
+  }
+  const countRuns = query => measure(current, query, false).executions.filter(countQueries).length;
+  assert.equal(countRuns("genre=no-match&offset=80"), 0, "an exact zero is reusable");
+  for (const filter of ["favorite=1", "minRating=4", "smart=newest", "q=Title", `artist=${"x".repeat(4097)}`]) {
+    measure(current, filter, false);
+    assert.equal(measure(current, `${filter}&offset=80`, false).executions.filter(item => item.kind === "totalStamp").length, 0, filter.slice(0, 15));
+  }
+  for (let index = 0; index < 32; index++) countRuns(`artist=missing-${index}&limit=1`);
+  assert.equal(countRuns("genre=Pop&offset=80"), 1, "the filter count cache evicts old keys at its entry budget");
+  assert.equal(countRuns("genre=Pop&offset=160"), 0);
+  for (const [filter, total] of [["genre=Pop", 100000], ["quality=lossless", 50000]]) {
+    await compareSamples(filter, total, { cold: true });
+  }
 }
 
 function verifyLegacyJoinMultiplication() {
@@ -565,6 +598,36 @@ async function verifyWalRaces() {
     current.db.exec("UPDATE music_tracks SET status='ok'");
     assert.equal(read(current, query).total, 3, "same-connection writes invalidate the exact total");
     races.push({ catalogueCountHitPinsSnapshot: true, externalCommit: true, localCommit: true, nestedRollback: true, tempShadow: true });
+
+    const filtered = `genre=Pop&${query}`;
+    const initial = read(current, filtered);
+    assert.equal(initial.total, 3);
+    interleave = { db: current.db, kind: "totalStamp", method: "get", run() {
+      writer.prepare("UPDATE music_tracks SET genre='Jazz' WHERE id=?").run(initial.tracks[0].id);
+    } };
+    assert.deepEqual(read(current, filtered), initial, "a warm filter count and its rows use the same WAL snapshot");
+    assert.equal(interleave, null);
+    assert.equal(read(current, filtered).total, 2);
+    assert.equal(read(current, "genre=Jazz").total, 1, "different filter bindings do not share counts");
+
+    current.db.exec("BEGIN; UPDATE music_tracks SET genre='Jazz';");
+    try { assert.equal(read(current, filtered).total, 0); }
+    finally { current.db.exec("ROLLBACK"); }
+    assert.equal(read(current, filtered).total, 2);
+    current.db.exec("CREATE TEMP VIEW music_tracks AS SELECT * FROM main.music_tracks WHERE genre='Jazz';");
+    try { assert.equal(read(current, filtered).total, 0, "a shadow table cannot use a warm main filter count"); }
+    finally { current.db.exec("DROP VIEW temp.music_tracks"); }
+    current.db.exec("UPDATE music_tracks SET genre='Jazz' WHERE id IN (SELECT id FROM music_tracks WHERE genre='Pop' LIMIT 1)");
+    assert.equal(read(current, filtered).total, 1, "local metadata writes invalidate the warm filter count");
+
+    const quality = "quality=lossless&limit=1";
+    assert.equal(read(current, quality).total, 0);
+    current.db.function("lower", (_value) => "flac");
+    const custom = measure(current, quality, false);
+    assert.equal(custom.result.total, 3, "a replacement scalar function bypasses the warm quality filter count");
+    assert.equal(custom.executions.filter(({ kind }) => kind === "count").length, 1);
+    races.push({ metadataFilterCountPinsSnapshot: true, externalCommit: true, localCommit: true, nestedRollback: true,
+      tempShadow: true, replacementScalarFunction: true });
   } finally {
     interleave = null;
     for (const owner of [current, previous, unpinned]) await owner.store.stop();

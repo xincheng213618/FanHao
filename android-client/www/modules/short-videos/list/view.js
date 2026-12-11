@@ -1,9 +1,9 @@
-import { absoluteUrl, loadPreviewImage } from "../../../js/image.js?v=assets-c4f42b9a8348";
+import { absoluteUrl, loadPreviewImage } from "../../../js/image.js?v=assets-c54e60da5230";
 import { formatCompact } from "../../../js/format.js";
-import { DEFAULT_SORT, initials } from "../shared.js?v=assets-c4f42b9a8348";
-import { appendAuthorAccountStatus, renderAuthorAccountStatusTools } from "./account-status-view.js?v=assets-c4f42b9a8348";
-import { renderFollowingAuthorTools } from "./following-view.js?v=assets-c4f42b9a8348";
-import { refreshRenderedVideoCards, syncRenderedVideoCardMetric } from "./card-action-metric.js?v=assets-c4f42b9a8348";
+import { DEFAULT_SORT, initials } from "../shared.js?v=assets-c54e60da5230";
+import { appendAuthorAccountStatus, renderAuthorAccountStatusTools } from "./account-status-view.js?v=assets-c54e60da5230";
+import { renderFollowingAuthorTools } from "./following-view.js?v=assets-c54e60da5230";
+import { refreshRenderedVideoCards, syncRenderedVideoCardMetric } from "./card-action-metric.js?v=assets-c54e60da5230";
 export function createShortVideoListView(context = {}) {
   const { els, getActiveUrl, goBack, listState, openSettings, showView } = context;
   const appendVisibleAuthors = (...args) => context.appendVisibleAuthors(...args);

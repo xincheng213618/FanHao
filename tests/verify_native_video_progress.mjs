@@ -39,17 +39,36 @@ const doubles = {
     public interface Player {
       int STATE_IDLE = 1, STATE_BUFFERING = 2, STATE_READY = 3, STATE_ENDED = 4;
     }`,
+  "android/net/Uri.java": `package android.net;
+    public class Uri {
+      public static Uri parse(String value) { return new Uri(); }
+    }`,
+  "androidx/media3/common/MediaItem.java": `package androidx.media3.common;
+    import android.net.Uri;
+    import java.util.List;
+    public class MediaItem {
+      public static class Builder {
+        public Builder setUri(Uri uri) { return this; }
+        public Builder setSubtitleConfigurations(List<Object> tracks) { return this; }
+        public MediaItem build() { return new MediaItem(); }
+      }
+    }`,
   "androidx/media3/exoplayer/ExoPlayer.java": `package androidx.media3.exoplayer;
+    import androidx.media3.common.MediaItem;
     import androidx.media3.common.Player;
     public class ExoPlayer {
       public long position = 12500, duration = 120000;
       public int playbackState = Player.STATE_READY;
       public boolean released, paused;
-      public int reads, pauses, releases;
+      public int reads, pauses, releases, preparations;
       private void touch() { if (released) throw new IllegalStateException("released player"); }
       public long getCurrentPosition() { touch(); reads++; return position; }
       public int getPlaybackState() { touch(); reads++; return playbackState; }
       public long getDuration() { touch(); reads++; return duration; }
+      public void setMediaItem(MediaItem item) { touch(); }
+      public void prepare() { touch(); preparations++; }
+      public void seekTo(long value) { touch(); position = value; }
+      public void setPlayWhenReady(boolean ready) { touch(); paused = !ready; }
       public void pause() { touch(); pauses++; paused = true; }
       public void release() { touch(); releases++; released = true; }
     }`,
@@ -107,6 +126,8 @@ try {
   const onCreate = activity.match(/  protected void onCreate\([^\n]+\) \{[\s\S]*?\n  \}/)?.[0];
   assert(onCreate, "missing production Activity creation method");
   assert(!onCreate.includes("post(progressTicker)"), "onResume alone must own ticker startup");
+  assert.match(onCreate, /player\.setPlayWhenReady\(true\);\s*playUrl\(url, secondsToMs\(positionSeconds\)\);/,
+    "initial playback still starts automatically");
   const verifyReceiptWiring = source => {
     const create = source.match(/  protected void onCreate\([^\n]+\) \{[\s\S]*?\n  \}/)?.[0];
     assert(create, "Activity creation method missing");
@@ -129,9 +150,18 @@ try {
   Object.assign(doubles, commitDoubles);
   doubles["local/fanhao/library/NativeVideoProgressHost.java"] = `package local.fanhao.library;
     import android.app.Activity;
+    import android.net.Uri;
     import android.os.ResultReceiver;
+    import android.util.Log;
+    import androidx.media3.common.MediaItem;
     import androidx.media3.common.Player;
+    import java.util.List;
     final class NativeVideoProgressHost extends NativeVideoProgressHostBase {
+      static final String TAG = "fixture";
+      final Subtitles subtitles = new Subtitles();
+      static final class Subtitles {
+        List<Object> configurations(long offset) { return List.of(); }
+      }
       final NativePlaybackProgress progress;
       NativeVideoProgressHost(NativePlaybackProgress progress) { this.progress = progress; }
       @Override Runnable ticker() { return progressTicker; }
@@ -140,6 +170,7 @@ try {
       ${member("onPause")}
       ${member("onResume")}
       ${member("onDestroy")}
+      ${member("playUrl")}
       ${member("secondsToMs")}
       ${member("hasText")}
       ${createProgress.replace("private static", "static")}

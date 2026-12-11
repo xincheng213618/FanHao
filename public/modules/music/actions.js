@@ -11,12 +11,16 @@
 //   showError 错误展示回调
 
 import { ensureMusicState } from "./state.js";
+import { newPlaylistCreationKey } from "./api.js";
 import { isLocalTrackSearch } from "./list-search.js";
 import { collapseDuplicateTracks, createDuplicateTrackAccumulator, compactTrack, normalizePlaybackSpeed, nextRepeat } from "./format.js";
 import {
   writeLastTrackPreference,
   readLastTrackPreference,
   readMusicQueuePreference,
+  readPendingPlaylistCreations,
+  updatePendingPlaylistCreation,
+  fingerprintM3uSource,
   writeMusicQueuePreference,
   writeVolumePreference,
   writePlaybackSpeedPreference,
@@ -30,10 +34,18 @@ import {
   MUSIC_PLAYLIST_TRACK_LIMIT
 } from "./constants.js";
 import { createMusicProgressWriter } from "./music-progress-writer.js?v=20261004-music-progress-01";
-import { createMusicProgressSession, createMusicPlayedReport, musicProgressBody } from "./progress-session.js?v=20261004-music-progress-01";
+import { createMusicProgressSession, createMusicPlayedReport, createMusicResumePositions, musicProgressBody } from "./progress-session.js?v=20261202-music-progress-resume-01";
 import { captureWebAccount } from "../../platform/accounts/session-context.js";
 
 const PLAYLIST_BATCH_TIMEOUT_MS = 25000;
+
+function sameCatalogueVersion(previous, current) {
+  const before = previous?.catalogueRevision, after = current?.catalogueRevision;
+  if ((typeof before === "string" && before) || (typeof after === "string" && after)) return before === after;
+  const previousScan = previous?.summary?.scannedAt, currentScan = current?.summary?.scannedAt;
+  if (typeof previousScan === "string" && previousScan && typeof currentScan === "string" && currentScan) return previousScan === currentScan;
+  return null;
+}
 
 export function createMusicActions({ state, api, player, view, router, showError }) {
   let musicLoadGeneration = 0;
@@ -44,9 +56,11 @@ export function createMusicActions({ state, api, player, view, router, showError
   let searchDuplicateSession = null;
   let idleQueueAccount = null;
   let queuePlaylistId = null;
+  let queueEditRevision = 0;
   let trackOpenGeneration = 0;
   let trackOpenController = null;
   let trackOpenRestoreOwner = null;
+  let trackOpenQueueSelection = null;
   let navigationGeneration = 0;
   let foregroundGeneration = 0;
   let requestStatusOwner = null;
@@ -60,6 +74,11 @@ export function createMusicActions({ state, api, player, view, router, showError
   let progressClockRequest = null;
   let progressHidden = false;
   let playlistDialogReturnFocus = null;
+  const creatingPlaylists = new Set();
+  let playlistReceiptRead = null;
+  let playlistReceiptNotice = null;
+  let playlistMutationRevision = 0;
+  const pendingM3uImports = new Map();
   const playlistOrderWrites = new Map();
   const playlistOrderCapacity = 8;
   const ratingWrites = new Map();
@@ -71,21 +90,25 @@ export function createMusicActions({ state, api, player, view, router, showError
   let favoriteFailure = null;
 
   const music = () => state.music;
+  const resumePositions = createMusicResumePositions();
   const progressWriter = createMusicProgressWriter({
     async send(record, played) {
       checkProgressAccount(record);
       const result = await api.setProgress(record.trackId, musicProgressBody(record, played));
+      resumePositions.confirm(record, result);
       lastProgressSavedAt = Date.now();
       return result;
     },
-    sendKeepalive(record, played) {
+    async sendKeepalive(record, played) {
       checkProgressAccount(record);
-      return api.setProgressKeepalive?.(record.trackId, musicProgressBody(record, played));
+      const result = await api.setProgressKeepalive?.(record.trackId, musicProgressBody(record, played));
+      resumePositions.confirm(record, result);
+      return result;
     },
     onError(error, record) {
-      if (error?.code === "MUSIC_PROGRESS_SESSION_EXPIRED" && record?.trackId === music().current?.id
-          && record.progressSessionId === progressSession?.id) {
-        void refreshProgressClock();
+      if (error?.code === "MUSIC_PROGRESS_SESSION_EXPIRED" && record) {
+        resumePositions.expire(record);
+        if (record.trackId === music().current?.id && record.progressSessionId === progressSession?.id) void refreshProgressClock();
       } else if (["MUSIC_PROGRESS_QUEUE_FULL", "MUSIC_PLAYED_QUEUE_FULL", "MUSIC_PROGRESS_KEEPALIVE_FULL", "MUSIC_PROGRESS_CAPACITY"].includes(error?.code)) {
         showError(error);
       }
@@ -100,6 +123,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   // Navigation owns pending reads only. Playback and progress writes keep their
   // existing lifetime when the user leaves a reader or changes the route.
   function cancelPendingRequests() {
+    cancelPlaylistCreationReceiptRead();
     view.cancelNavigationTimers?.();
     view.cancelTrackSelection?.();
     musicListFailure = null;
@@ -122,9 +146,8 @@ export function createMusicActions({ state, api, player, view, router, showError
     musicLoadController = null;
     musicLoadRequest = null;
     lastAcceptedListRead = null;
-    trackOpenController = null;
     if (trackOpenRestoreOwner) restoreAttemptKey = "";
-    trackOpenRestoreOwner = null;
+    releaseTrackOpen();
     if (state.music) {
       if (music().playlistDialogBatch) clearPlaylistDialogState();
       if (hadList) {
@@ -216,13 +239,18 @@ export function createMusicActions({ state, api, player, view, router, showError
     return request.navigation === navigationGeneration && request.foreground === foregroundGeneration;
   }
 
+  function releaseTrackOpen() {
+    trackOpenController = null;
+    trackOpenRestoreOwner = null;
+    trackOpenQueueSelection = null;
+  }
+
   function cancelTrackRequest() {
     trackOpenGeneration += 1;
     if (trackOpenRestoreOwner) restoreAttemptKey = "";
-    trackOpenRestoreOwner = null;
     if (!trackOpenController) return;
     trackOpenController.abort();
-    trackOpenController = null;
+    releaseTrackOpen();
     music().openingTrackId = "";
     view.setTrackOpeningState("");
     if (requestStatusOwner?.kind === "track") settleRequestStatus(requestStatusOwner, "");
@@ -300,6 +328,54 @@ export function createMusicActions({ state, api, player, view, router, showError
     return request.promise;
   }
 
+  function musicCataloguePages(request) {
+    if (!request.artistMode && !request.albumMode && music().mode !== "library") return null;
+    const { artistMode, albumMode, controller } = request;
+    const field = artistMode ? "artists" : albumMode ? "albums" : "tracks";
+    const method = artistMode ? "getArtists" : albumMode ? "getAlbums" : "getTracks";
+    const pageSize = artistMode ? MUSIC_ARTIST_PAGE_LIMIT : albumMode ? MUSIC_ALBUM_PAGE_LIMIT : MUSIC_PAGE_LIMIT;
+    const params = field === "tracks" ? musicListParams() : new URLSearchParams();
+    if (field !== "tracks") {
+      params.set("sort", artistMode ? music().artistSort : music().albumSort);
+      if (music().query) params.set("q", music().query);
+      if (music().language && music().language !== "all") params.set("language", music().language);
+      if (music().letter) params.set("letter", music().letter);
+    }
+    return { field, pageSize, read(offset, limit = pageSize) {
+      const query = new URLSearchParams(params);
+      query.set("limit", String(limit));
+      if (offset !== null) query.set("offset", String(offset));
+      return api[method](query, controller.signal);
+    } };
+  }
+
+  async function reloadMusicCataloguePrefix(request, catalogue) {
+    const targetOffset = request.offset + catalogue.pageSize;
+    // Never publish a partial prefix or join pages from two scan publications.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const rows = [];
+      let first = null;
+      for (let offset = 0; offset < targetOffset;) {
+        if (!isMusicLoadCurrent(request)) return null;
+        const limit = Math.min(catalogue.pageSize, targetOffset - offset);
+        const page = await catalogue.read(offset || null, limit);
+        if (!isMusicLoadCurrent(request)) return null;
+        const sameVersion = sameCatalogueVersion(first || page, page);
+        if (sameVersion === false) break;
+        const items = page?.[catalogue.field];
+        if (sameVersion !== true || !Array.isArray(items) || items.length > limit || typeof page.hasMore !== "boolean"
+          || (page.offset != null && page.offset !== offset) || (!items.length && page.hasMore)) {
+          throw new Error("无法完整刷新音乐库列表，请重试");
+        }
+        first ||= page;
+        rows.push(...items);
+        offset += items.length;
+        if (!page.hasMore || offset >= targetOffset) return { ...page, offset: 0, [catalogue.field]: rows };
+      }
+    }
+    throw new Error("音乐库列表正在变化，请重试");
+  }
+
   async function performMusicLoad(request, options, appendScrollTop) {
     const { controller, append, artistMode, albumMode, background } = request;
     const signal = controller.signal;
@@ -323,31 +399,16 @@ export function createMusicActions({ state, api, player, view, router, showError
       sideListCacheFresh(music().playlistsLoadedAt) ? Promise.resolve() : loadPlaylists(signal, request),
       sideListCacheFresh(music().smartPlaylistsLoadedAt) ? Promise.resolve() : loadSmartPlaylists(signal, request)
     ]);
-    const params = musicListParams();
-    params.set("limit", String(artistMode ? MUSIC_ARTIST_PAGE_LIMIT : albumMode ? MUSIC_ALBUM_PAGE_LIMIT : MUSIC_PAGE_LIMIT));
-    if (append) {
-      params.set("offset", String(request.offset));
-    }
-    let data;
+    let data, rebased = false;
     try {
-      if (artistMode) {
-        const artistParams = new URLSearchParams();
-        artistParams.set("limit", String(MUSIC_ARTIST_PAGE_LIMIT));
-        artistParams.set("sort", music().artistSort);
-        if (append) artistParams.set("offset", params.get("offset") || "0");
-        if (music().query) artistParams.set("q", music().query);
-        if (music().language && music().language !== "all") artistParams.set("language", music().language);
-        if (music().letter) artistParams.set("letter", music().letter);
-        data = await api.getArtists(artistParams, signal);
-      } else if (albumMode) {
-        const albumParams = new URLSearchParams();
-        albumParams.set("limit", String(MUSIC_ALBUM_PAGE_LIMIT));
-        albumParams.set("sort", music().albumSort);
-        if (append) albumParams.set("offset", params.get("offset") || "0");
-        if (music().query) albumParams.set("q", music().query);
-        if (music().language && music().language !== "all") albumParams.set("language", music().language);
-        if (music().letter) albumParams.set("letter", music().letter);
-        data = await api.getAlbums(albumParams, signal);
+      const catalogue = musicCataloguePages(request);
+      if (catalogue) {
+        data = await catalogue.read(append ? request.offset : null);
+        if (append && isMusicLoadCurrent(request) && sameCatalogueVersion(music().data, data) === false) {
+          data = await reloadMusicCataloguePrefix(request, catalogue);
+          if (!data) { finishMusicLoad(request); return; }
+          rebased = true;
+        }
       } else if (music().mode === "history") {
         data = await api.getHistory(MUSIC_PAGE_LIMIT, signal);
       } else if (music().mode === "playlist" && music().activePlaylistId) {
@@ -356,7 +417,7 @@ export function createMusicActions({ state, api, player, view, router, showError
         const smartId = music().activeSmartPlaylistId;
         const smartParams = new URLSearchParams();
         smartParams.set("limit", String(MUSIC_PAGE_LIMIT));
-        if (append) smartParams.set("offset", params.get("offset"));
+        if (append) smartParams.set("offset", String(request.offset));
         if (music().query) {
           smartParams.set("smart", smartId);
           smartParams.set("q", music().query);
@@ -368,6 +429,9 @@ export function createMusicActions({ state, api, player, view, router, showError
       } else if (music().mode === "home") {
         data = await api.getHome(signal);
       } else {
+        const params = musicListParams();
+        params.set("limit", String(MUSIC_PAGE_LIMIT));
+        if (append) params.set("offset", String(request.offset));
         music().mode = "library";
         data = await api.getTracks(params, signal);
       }
@@ -415,18 +479,20 @@ export function createMusicActions({ state, api, player, view, router, showError
     }
     const incomingTracks = data.tracks || [];
     const followsListQueue = music().queue === music().data?.tracks;
-    const previousRawTracks = append ? music().data?.rawTracks || music().data?.tracks || [] : [];
-    const mergedRawTracks = append ? [...previousRawTracks, ...incomingTracks] : incomingTracks;
+    const repairFocus = rebased ? { appendStart: music().data?.[artistMode ? "artists" : albumMode ? "albums" : "tracks"]?.length || 0 } : undefined;
+    const extend = append && !rebased;
+    const previousRawTracks = extend ? music().data?.rawTracks || music().data?.tracks || [] : [];
+    const mergedRawTracks = extend ? [...previousRawTracks, ...incomingTracks] : incomingTracks;
     const searching = music().mode === "library" && Boolean(music().query);
-    const previousSearchCount = searching && append ? music().data?.tracks?.length || 0 : 0;
+    const previousSearchCount = searching && extend ? music().data?.tracks?.length || 0 : 0;
     if (!searching) searchDuplicateSession = null;
     const mergedTracks = searching
       ? collapseSearchPage(request, previousRawTracks, incomingTracks, mergedRawTracks)
       : mergedRawTracks;
-    const previousArtists = append && artistMode ? music().data?.artists || [] : [];
-    const mergedArtists = artistMode ? (append ? [...previousArtists, ...(data.artists || [])] : data.artists || []) : data.artists;
-    const previousAlbums = append && albumMode ? music().data?.albums || [] : [];
-    const mergedAlbums = albumMode ? (append ? [...previousAlbums, ...(data.albums || [])] : data.albums || []) : data.albums;
+    const previousArtists = extend && artistMode ? music().data?.artists || [] : [];
+    const mergedArtists = artistMode ? (extend ? [...previousArtists, ...(data.artists || [])] : data.artists || []) : data.artists;
+    const previousAlbums = extend && albumMode ? music().data?.albums || [] : [];
+    const mergedAlbums = albumMode ? (extend ? [...previousAlbums, ...(data.albums || [])] : data.albums || []) : data.albums;
     music().data = artistMode
       ? { ...data, artists: mergedArtists, tracks: [] }
       : albumMode
@@ -459,7 +525,7 @@ export function createMusicActions({ state, api, player, view, router, showError
         ? (data.total ? "" : "没有匹配的专辑")
         : emptyMusicMessage(data.total || music().queue.length));
     const idleLibrary = music().mode === "library" && !searching && !music().current && music().queue === mergedTracks;
-    const appendedInPlace = !background && append && (
+    const appendedInPlace = !background && extend && (
       artistMode
         ? view.appendArtistPage(data.artists || [], previousArtists.length)
         : albumMode
@@ -485,12 +551,12 @@ export function createMusicActions({ state, api, player, view, router, showError
       // Picking a song changes playback ownership, but this request still owns
       // the selected list. Update only a mounted library panel, never its route
       // or player page. Appends retain their previous scroll position.
-      const refreshedInPlace = !appendedInPlace && view.refreshMusicLibraryContent();
+      const refreshedInPlace = !appendedInPlace && view.refreshMusicLibraryContent(repairFocus);
       if (append && refreshedInPlace) view.restoreMusicPanelScroll(appendScrollTop);
       return;
     }
     view.renderStats();
-    if (!appendedInPlace && !view.refreshMusicLibraryContent()) view.refresh();
+    if (!appendedInPlace && !view.refreshMusicLibraryContent(repairFocus)) view.refresh();
     if (append && !appendedInPlace) view.restoreMusicPanelScroll(appendScrollTop);
     if (!options.skipRoute) {
       const writer = options.replaceRoute ? router.replace : router.push;
@@ -530,7 +596,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     } catch { return false; }
   }
 
-  async function loadSideList(kind, loadedAt, method, signal, owner, { account, rejectErrors = false } = {}) {
+  async function loadSideList(kind, loadedAt, method, signal, owner, { account, rejectErrors = false, receiptSummaries } = {}) {
     ensureMusicState(state);
     sideListRequests[kind]?.controller.abort();
     const controller = new AbortController();
@@ -541,13 +607,16 @@ export function createMusicActions({ state, api, player, view, router, showError
     else signal?.addEventListener("abort", abort, { once: true });
     const isCurrent = () => !controller.signal.aborted && request.navigation === navigationGeneration
       && request.generation === sideListGenerations[kind] && sideListRequests[kind] === request
+      && (!receiptSummaries || state.activeView === "music")
       && isSideListOwnerCurrent(owner) && (!account || isPlaylistAccountCurrent(account));
     try {
       const data = await api[method](controller.signal);
       if (!isCurrent()) return false;
-      music()[kind] = data[kind] || [];
+      const list = data?.[kind];
+      if (receiptSummaries && !Array.isArray(list)) return false;
+      music()[kind] = receiptSummaries ? mergeRecoveredPlaylists(list, receiptSummaries) : list || [];
       music()[loadedAt] = Date.now();
-      if (owner?.keepSideLists) view.refreshSidebarPlaylists(kind);
+      if (owner?.keepSideLists || receiptSummaries) view.refreshSidebarPlaylists(kind);
       return true;
     } catch (error) {
       if (!isCurrent()) return false;
@@ -582,7 +651,8 @@ export function createMusicActions({ state, api, player, view, router, showError
     const request = { kind: "track", navigation: navigationGeneration, foreground: foregroundGeneration };
     const previousTrackId = music().current?.id || "";
     if (music().current?.id === trackId && player.getAudio().src && !options.forceReload) {
-      if (options.queueChanged) {
+      if (options.queueSelection) {
+        acceptTrackQueueSelection(options.queueSelection, music().current);
         rememberLastTrack(music().current);
         view.refreshQueueSurface();
       }
@@ -603,6 +673,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     const controller = new AbortController();
     trackOpenController = controller;
     trackOpenRestoreOwner = restoring ? restoreOwner || request : null;
+    trackOpenQueueSelection = options.queueSelection || null;
     const isCurrent = () => {
       if (controller.signal.aborted || generation !== trackOpenGeneration) return false;
       return isForegroundCurrent(request) && restoreIsCurrent();
@@ -610,8 +681,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     const discardStaleRequest = () => {
       if (trackOpenController !== controller || generation !== trackOpenGeneration) return;
       if (trackOpenRestoreOwner) restoreAttemptKey = "";
-      trackOpenController = null;
-      trackOpenRestoreOwner = null;
+      releaseTrackOpen();
       music().openingTrackId = "";
       settleRequestStatus(request, "");
       view.setTrackOpeningState("");
@@ -621,7 +691,12 @@ export function createMusicActions({ state, api, player, view, router, showError
     view.setTrackOpeningState(trackId);
     let data;
     try {
+      const resumeRead = resumePositions.atRead(trackId, captureWebAccount());
       data = await api.getTrack(trackId, musicListParams(), controller.signal);
+      if (isCurrent() && data?.track?.id) {
+        const resumeMs = resumePositions.positionFor(resumeRead, data.track.id, captureWebAccount());
+        if (resumeMs !== null) data = { ...data, track: { ...data.track, positionMs: resumeMs } };
+      }
     } catch (error) {
       if (!isCurrent()) {
         discardStaleRequest();
@@ -629,8 +704,7 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       music().openingTrackId = "";
       settleRequestStatus(request, error?.message || "歌曲打开失败");
-      trackOpenController = null;
-      trackOpenRestoreOwner = null;
+      releaseTrackOpen();
       view.setTrackOpeningState("");
       if (!restoring && [404, 410].includes(error?.status) && playbackAccount()?.owner) removeTrackFromQueue(trackId);
       if (state.activeView === "music") view.refresh();
@@ -643,8 +717,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     if (!data?.track?.id) {
       music().openingTrackId = "";
       settleRequestStatus(request, "歌曲资料不完整");
-      trackOpenController = null;
-      trackOpenRestoreOwner = null;
+      releaseTrackOpen();
       view.setTrackOpeningState("");
       if (state.activeView === "music") view.refresh();
       throw new Error(music().status);
@@ -666,6 +739,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     music().trackPageOpen = shouldOpenPage;
     music().playerStageOpen = false;
     currentLyricIndexReset();
+    if (options.queueSelection) acceptTrackQueueSelection(options.queueSelection, data.track);
     let resumedSavedQueue = false;
     if (!previousTrackId) {
       const account = playbackAccount();
@@ -683,8 +757,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     }
     if (!resumedSavedQueue) rememberLastTrack(data.track);
     player.load(data.track, options.autoplay !== false);
-    trackOpenController = null;
-    trackOpenRestoreOwner = null;
+    releaseTrackOpen();
     view.setTrackOpeningState("");
     if (state.activeView === "music") {
       if (shouldOpenPage || !view.refreshCurrentTrackSurfaces(previousTrackId)) view.refresh();
@@ -704,11 +777,24 @@ export function createMusicActions({ state, api, player, view, router, showError
     const item = normalizeQueueTrack(track);
     if (!item) return Promise.resolve(null);
     const source = uniqueQueueTracks(tracks);
+    const queueSelection = {
+      tracks: source.some((candidate) => candidate.id === item.id) ? source : [item],
+      playlistId: tracks === music().data?.tracks ? music().activePlaylist?.id || "" : "",
+      editRevision: queueEditRevision
+    };
+    return openTrack(item.id, { ...options, queueSelection });
+  }
+
+  function acceptTrackQueueSelection(selection, track) {
+    if (selection.editRevision !== queueEditRevision) {
+      // Explicit edits to the active queue take precedence over the pending list selection.
+      if (!music().queue.some(item => item.id === track.id)) music().queue = [track, ...music().queue];
+      return;
+    }
     idleQueueAccount = null;
-    queuePlaylistId = tracks === music().data?.tracks ? music().activePlaylist?.id || "" : "";
-    music().queue = source.some((candidate) => candidate.id === item.id) ? source : [item];
+    queuePlaylistId = selection.playlistId;
+    music().queue = selection.tracks;
     music().queueVisibleLimit = 120;
-    return openTrack(item.id, { ...options, queueChanged: true });
   }
 
   function uniqueQueueTracks(tracks = []) {
@@ -824,6 +910,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     const queue = music().queue || [];
     const removed = queue.find((track) => track.id === trackId);
     if (!removed) return;
+    if (music().openingTrackId === trackId) cancelTrackRequest();
     music().queue = queue.filter((track) => track.id !== trackId);
     savePlaybackQueueEdit();
     music().status = `已移出队列「${removed.title || "歌曲"}」`;
@@ -838,6 +925,11 @@ export function createMusicActions({ state, api, player, view, router, showError
       ? `清空队列中的其他 ${formatNumberSafe(removable)} 首歌曲？`
       : `清空播放队列中的 ${formatNumberSafe(removable)} 首歌曲？`);
     if (!ok) return;
+    const openingTrackId = music().openingTrackId;
+    if (openingTrackId && openingTrackId !== current?.id
+        && (trackOpenQueueSelection || music().queue.some((track) => track.id === openingTrackId))) {
+      cancelTrackRequest();
+    }
     if (!current) {
       music().queue = [];
     } else {
@@ -1017,13 +1109,15 @@ export function createMusicActions({ state, api, player, view, router, showError
   // ---------- 收藏 / 评分 ----------
   function applyTrackUpdate(updated) {
     searchDuplicateSession = null;
-    if (music().current?.id === updated.id) music().current = { ...music().current, ...updated };
-    music().queue = (music().queue || []).map((track) => (track.id === updated.id ? { ...track, ...updated } : track));
+    const patchTrack = track => track?.id === updated.id ? { ...track, ...updated } : track;
+    music().current = patchTrack(music().current);
+    music().queue = (music().queue || []).map(patchTrack);
+    if (trackOpenQueueSelection) trackOpenQueueSelection.tracks = trackOpenQueueSelection.tracks.map(patchTrack);
     if (music().data?.tracks) {
-      music().data.tracks = music().data.tracks.map((track) => (track.id === updated.id ? { ...track, ...updated } : track));
+      music().data.tracks = music().data.tracks.map(patchTrack);
     }
     if (Array.isArray(music().data?.rawTracks)) {
-      music().data.rawTracks = music().data.rawTracks.map((track) => (track?.id === updated.id ? { ...track, ...updated } : track));
+      music().data.rawTracks = music().data.rawTracks.map(patchTrack);
     }
   }
 
@@ -1487,11 +1581,151 @@ export function createMusicActions({ state, api, player, view, router, showError
   }
 
   // ---------- 歌单 ----------
+  function mergeRecoveredPlaylists(playlists, receipts) {
+    const merged = new Map(playlists.map(playlist => [playlist.id, playlist]));
+    for (const [id, playlist] of receipts) {
+      const current = merged.get(id);
+      if (!current || String(playlist.updatedAt || "") > String(current.updatedAt || "")) merged.set(id, playlist);
+    }
+    return [...merged.values()].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+      || String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  }
+
   function invalidatePlaylistCache() {
+    playlistMutationRevision += 1;
     music().playlistsLoadedAt = 0;
     sideListGenerations.playlists += 1;
     sideListRequests.playlists?.controller.abort();
     sideListRequests.playlists = null;
+  }
+
+  function cancelPlaylistCreationReceiptRead() {
+    const read = playlistReceiptRead;
+    playlistReceiptRead = null;
+    read?.controller.abort();
+    playlistReceiptNotice = null;
+  }
+
+  function pendingPlaylistCreationReceipts(account) {
+    return readPendingPlaylistCreations(account).filter(({ key }) => !creatingPlaylists.has(key));
+  }
+
+  function getPlaylistCreationRecovery() {
+    try {
+      const account = captureWebAccount();
+      return {
+        count: pendingPlaylistCreationReceipts(account).length,
+        reading: Boolean(playlistReceiptRead && isPlaylistAccountCurrent(playlistReceiptRead.account)),
+        notice: playlistReceiptNotice && isPlaylistAccountCurrent(playlistReceiptNotice.account) ? playlistReceiptNotice.text : ""
+      };
+    } catch { return { count: 0, reading: false, notice: "" }; }
+  }
+
+  function playlistCreationRejected(error) {
+    const status = error?.statusCode ?? error?.status;
+    return status >= 400 && status < 500 && ![401, 403, 408].includes(status) && error?.code !== "ACCOUNT_CHANGED";
+  }
+
+  async function submitPlaylistCreation(body, { account = captureWebAccount(), method = "createPlaylist", m3uFingerprint } = {}) {
+    const key = body.idempotencyKey || newPlaylistCreationKey();
+    const request = { navigation: navigationGeneration, foreground: foregroundGeneration };
+    const pendingImport = m3uFingerprint && readPendingPlaylistCreations(account).some(record => record.key === key);
+    cancelPlaylistCreationReceiptRead();
+    creatingPlaylists.add(key);
+    updatePendingPlaylistCreation(account, key, true, m3uFingerprint);
+    view.refreshPlaylistCreationRecovery?.();
+    try {
+      const data = await api[method]({ ...body, idempotencyKey: key });
+      if (typeof data?.playlist?.id !== "string" || !data.playlist.id) throw new TypeError("未收到有效的歌单创建回执。");
+      updatePendingPlaylistCreation(account, key, false);
+      return data;
+    } catch (error) {
+      const status = error?.statusCode ?? error?.status;
+      if (pendingImport && status === 409 && error?.code !== "ACCOUNT_CHANGED") {
+        throw new Error(`${error.message}。可先核对歌单创建回执。`, { cause: error });
+      }
+      if (playlistCreationRejected(error)) updatePendingPlaylistCreation(account, key, false);
+      if (error instanceof TypeError) throw new Error("歌单创建回执尚未确认，可在资料库核对。", { cause: error });
+      throw error;
+    } finally {
+      creatingPlaylists.delete(key);
+      if (state.activeView === "music" && isForegroundCurrent(request) && isPlaylistAccountCurrent(account)) {
+        view.refreshPlaylistCreationRecovery?.();
+      }
+    }
+  }
+
+  async function recoverPlaylistCreations() {
+    if (state.activeView !== "music" || playlistReceiptRead) return;
+    const account = captureWebAccount();
+    const pending = pendingPlaylistCreationReceipts(account);
+    if (!pending.length) return;
+    const read = { navigation: navigationGeneration, foreground: foregroundGeneration, account,
+      mutation: playlistMutationRevision, controller: new AbortController() };
+    const ownsRead = () => playlistReceiptRead === read && state.activeView === "music" && isForegroundCurrent(read)
+      && read.mutation === playlistMutationRevision && isPlaylistAccountCurrent(account);
+    playlistReceiptRead = read;
+    playlistReceiptNotice = null;
+    view.refreshPlaylistCreationRecovery?.();
+    const receipts = new Map();
+    const importSummaries = new Map();
+    const confirmedKeys = new Set();
+    let removed = 0;
+    try {
+      for (const { key } of pending) {
+        let data;
+        try {
+          const signal = AbortSignal.any([read.controller.signal, AbortSignal.timeout(5000)]);
+          data = await api.getPlaylistCreationReceipt(key, signal);
+        } catch (error) {
+          if (!ownsRead()) return;
+          if ((error?.statusCode ?? error?.status) === 410) {
+            confirmedKeys.add(key);
+            removed += 1;
+          }
+          continue;
+        }
+        if (!ownsRead()) return;
+        const playlist = data?.playlist;
+        if (typeof playlist?.id !== "string" || !playlist.id || typeof playlist.name !== "string" || !playlist.name) continue;
+        confirmedKeys.add(key);
+        receipts.set(playlist.id, playlist);
+        const summary = data.importSummary;
+        if (Number.isSafeInteger(summary?.matched) && summary.matched >= 0 && Number.isSafeInteger(summary?.missing) && summary.missing >= 0) {
+          importSummaries.set(playlist.id, summary);
+        }
+      }
+      if (!ownsRead()) return;
+      for (const key of confirmedKeys) updatePendingPlaylistCreation(account, key, false);
+      for (const [signature, intent] of pendingM3uImports) {
+        if (confirmedKeys.has(intent.key)) pendingM3uImports.delete(signature);
+      }
+      if (receipts.size) {
+        const merged = mergeRecoveredPlaylists(music().playlists || [], receipts);
+        for (const playlist of merged) {
+          if (receipts.has(playlist.id)) receipts.set(playlist.id, playlist);
+        }
+        music().playlists = merged;
+        music().playlistsLoadedAt = 0;
+        view.refreshSidebarPlaylists("playlists");
+        void loadPlaylists(AbortSignal.timeout(5000), undefined, { account, receiptSummaries: receipts });
+      }
+      const remaining = pendingPlaylistCreationReceipts(account).length;
+      const only = receipts.size === 1 ? receipts.values().next().value : null;
+      const summary = only && importSummaries.get(only.id);
+      const confirmed = only ? `已查回「${only.name}」。${summary ? `匹配 ${formatNumberSafe(summary.matched)} 首，缺失 ${formatNumberSafe(summary.missing)} 项。` : ""}`
+        : receipts.size ? `已查回 ${receipts.size} 份歌单。` : "";
+      const gone = removed ? `有 ${removed} 份原歌单已删除。` : "";
+      const unconfirmed = remaining ? `还有 ${remaining} 份歌单回执待确认，可稍后再核对。` : "";
+      playlistReceiptNotice = { account, text: confirmed + gone + unconfirmed };
+    } finally {
+      if (playlistReceiptRead === read) {
+        playlistReceiptRead = null;
+        if (state.activeView === "music" && isForegroundCurrent(read) && isPlaylistAccountCurrent(account)) {
+          view.refreshPlaylistCreationRecovery?.();
+        }
+      }
+    }
   }
 
   async function createPlaylistFromDialog() {
@@ -1505,7 +1739,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     music().status = "正在创建歌单";
     let data;
     try {
-      data = await api.createPlaylist({ name, ...(trackId ? { trackIds: [trackId] } : {}) });
+      data = await submitPlaylistCreation({ name, ...(trackId ? { trackIds: [trackId] } : {}) });
     } catch (error) {
       if (isForegroundCurrent(request)) throw error;
       return null;
@@ -1581,14 +1815,11 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       return;
     }
-    if (!ownsSelectedTracksPlaylistDialog(batch)) {
-      if (isPlaylistAccountCurrent(batch.account)) music().playlistsLoadedAt = 0;
-      return;
-    }
+    if (isPlaylistAccountCurrent(batch.account)) invalidatePlaylistCache();
+    if (!ownsSelectedTracksPlaylistDialog(batch)) return;
     batch.pending = false;
     closePlaylistDialog();
     view.trackSelectionPlaylistAdded(playlist, receipt);
-    invalidatePlaylistCache();
     const loaded = await loadPlaylists(undefined, undefined, { account: batch.account });
     if (!loaded || !isNavigationCurrent(batch.navigation) || !isPlaylistAccountCurrent(batch.account)) return;
     view.refreshSidebarPlaylists("playlists");
@@ -1604,7 +1835,8 @@ export function createMusicActions({ state, api, player, view, router, showError
     view.refreshPlaylistDialog();
     let playlist;
     try {
-      ({ playlist } = await api.createPlaylist({ name, trackIds: batch.trackIds }));
+      if (batch.creation?.name !== name) batch.creation = { name, idempotencyKey: newPlaylistCreationKey() };
+      ({ playlist } = await submitPlaylistCreation({ ...batch.creation, trackIds: batch.trackIds }, { account: batch.account }));
       if (!playlist?.id) throw new Error("未收到歌单保存结果");
     } catch (error) {
       if (ownsSelectedTracksPlaylistDialog(batch)) {
@@ -1614,8 +1846,8 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       return null;
     }
+    if (isPlaylistAccountCurrent(batch.account)) invalidatePlaylistCache();
     if (!ownsSelectedTracksPlaylistDialog(batch)) return playlist;
-    invalidatePlaylistCache();
     music().playlists = [playlist, ...(music().playlists || []).filter(item => item.id !== playlist.id)];
     view.refreshSidebarPlaylists("playlists");
     batch.pending = false;
@@ -1639,7 +1871,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     view.refresh();
     let data;
     try {
-      data = await api.createPlaylist({
+      data = await submitPlaylistCreation({
         name: clean,
         description: "从播放队列保存",
         trackIds
@@ -1672,6 +1904,17 @@ export function createMusicActions({ state, api, player, view, router, showError
     const value = window.prompt("输入 .m3u/.m3u8 文件路径，或粘贴 #EXTM3U 内容", "");
     const source = String(value || "").trim();
     if (!source) return null;
+    const account = captureWebAccount();
+    const signature = JSON.stringify([account.owner, account.revision, source]);
+    const m3uFingerprint = fingerprintM3uSource(source);
+    let intent = pendingM3uImports.get(signature);
+    if (!intent) {
+      const saved = readPendingPlaylistCreations(account).find(record => record.m3uFingerprint === m3uFingerprint);
+      intent = { key: saved?.key || newPlaylistCreationKey(), running: false };
+    }
+    if (intent.running || creatingPlaylists.has(intent.key)) return null;
+    pendingM3uImports.set(signature, intent);
+    intent.running = true;
     const request = { navigation: navigationGeneration, foreground: foregroundGeneration };
     music().status = "正在导入 M3U 歌单";
     view.refresh();
@@ -1680,15 +1923,17 @@ export function createMusicActions({ state, api, player, view, router, showError
       : { path: source };
     let data;
     try {
-      data = await api.importM3u(body);
+      data = await submitPlaylistCreation({ ...body, idempotencyKey: intent.key }, { account, method: "importM3u", m3uFingerprint });
+      pendingM3uImports.delete(signature);
     } catch (error) {
-      if (isForegroundCurrent(request)) throw error;
+      if (playlistCreationRejected(error)) pendingM3uImports.delete(signature);
+      if (isForegroundCurrent(request) && isPlaylistAccountCurrent(account)) throw error;
       return null;
-    }
+    } finally { intent.running = false; }
     invalidatePlaylistCache();
-    if (!isForegroundCurrent(request)) return data.playlist || null;
-    const loadedCurrent = await loadPlaylists();
-    if (!loadedCurrent || !isForegroundCurrent(request)) return data.playlist || null;
+    if (!isForegroundCurrent(request) || !isPlaylistAccountCurrent(account)) return data.playlist || null;
+    const loadedCurrent = await loadPlaylists(undefined, undefined, { account });
+    if (!loadedCurrent || !isForegroundCurrent(request) || !isPlaylistAccountCurrent(account)) return data.playlist || null;
     if (data.playlist?.id) {
       const summary = data.importSummary || {};
       music().status = `已导入歌单：匹配 ${formatNumberSafe(summary.matched || 0)} 首，缺失 ${formatNumberSafe(summary.missing || 0)} 项`;
@@ -1797,11 +2042,8 @@ export function createMusicActions({ state, api, player, view, router, showError
       if (ownsList()) throw error;
       return;
     }
-    if (!ownsList()) {
-      if (isPlaylistAccountCurrent(account)) music().playlistsLoadedAt = 0;
-      return;
-    }
-    invalidatePlaylistCache();
+    if (isPlaylistAccountCurrent(account)) invalidatePlaylistCache();
+    if (!ownsList()) return;
     onSaved(receipt);
     await loadMusic({ replaceRoute: true, keepCurrent: true });
   }
@@ -1841,27 +2083,33 @@ export function createMusicActions({ state, api, player, view, router, showError
 
   async function startMusicRescan() {
     ensureMusicState(state);
+    if (state.activeView !== "music" || music().rescanning) return;
     const request = { navigation: navigationGeneration, foreground: foregroundGeneration };
+    const ownsForeground = () => state.activeView === "music" && isForegroundCurrent(request);
     const rootText = (music().summary?.roots || music().data?.summary?.roots || [])
       .map((root) => root.path)
       .filter(Boolean)
       .join("\n") || "D:\\Music";
     music().rescanning = true;
-    music().status = "正在启动音乐库刷新";
+    setRequestStatus(request, "正在启动音乐库刷新");
     view.refresh();
     try {
       await api.runScript({
         scriptId: "music-library-rescan",
         options: { roots: rootText, limit: 0, dryRun: false }
       });
-      if (!isForegroundCurrent(request)) return;
-      music().status = "音乐库刷新已启动，后台作业完成后会自动更新。";
+      if (!ownsForeground()) return;
+      settleRequestStatus(request, "音乐库刷新已启动，后台作业完成后会自动更新。");
       router.openAdminScript("music-library-rescan");
     } catch (error) {
-      if (isForegroundCurrent(request)) music().status = error?.message || "音乐库刷新启动失败";
+      if (ownsForeground()) settleRequestStatus(request, error?.message || "音乐库刷新启动失败");
     } finally {
       music().rescanning = false;
-      if (isForegroundCurrent(request)) view.refresh();
+      if (ownsForeground()) view.refresh();
+      else {
+        settleRequestStatus(request, "");
+        if (state.activeView === "music") view.syncMusicRescanControls?.();
+      }
     }
   }
 
@@ -1893,7 +2141,9 @@ export function createMusicActions({ state, api, player, view, router, showError
         : Number(positionOverride || 0),
       durationMs: Math.round((Number.isFinite(audio.duration) ? audio.duration : 0) * 1000) || track.durationMs || 0
     };
-    return progressSession?.trackId === track.id ? progressSession.capture(record) : record;
+    const captured = progressSession?.trackId === track.id ? progressSession.capture(record) : record;
+    resumePositions.remember(captured);
+    return captured;
   }
 
   function cancelProgressClock() {
@@ -1964,6 +2214,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   }
 
   function savePlaybackQueueEdit() {
+    queueEditRevision += 1;
     const account = playbackAccount();
     if (!account) return;
     if (!music().current) idleQueueAccount = account.owner || music().queue.length ? account : null;
@@ -2204,6 +2455,9 @@ export function createMusicActions({ state, api, player, view, router, showError
     loadSelectedTracksPlaylists,
     closePlaylistDialog,
     createPlaylistFromDialog,
+    getPlaylistCreationRecovery,
+    recoverPlaylistCreations,
+    cancelPlaylistCreationReceiptRead,
     saveQueueAsPlaylist,
     importPlaylistM3uFromPrompt,
     editActivePlaylist,

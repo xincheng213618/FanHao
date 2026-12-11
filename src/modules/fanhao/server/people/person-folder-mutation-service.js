@@ -5,6 +5,7 @@ import { ensureRealPathWithinRoots } from "../../../../platform/server/library-p
 import { canonicalPersonId, hasIdentityTable, personLocations, personPathKey } from "./person-identity.js";
 
 const ACTIVE_OPERATION_STATUSES = ["prepared", "filesystem_moved", "applying", "blocked"];
+const UNVERIFIED_PATH_ERRORS = new Set(["ENOENT", "ENOTDIR", "EACCES", "EPERM"]);
 
 function serviceError(message, statusCode = 400, code = "PERSON_FOLDER_INVALID") {
   const error = new Error(message);
@@ -103,7 +104,8 @@ export function createPersonFolderMutationService({
         error TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        completed_at TEXT NOT NULL DEFAULT ''
+        completed_at TEXT NOT NULL DEFAULT '',
+        allow_missing_videos INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_person_folder_operations_person
         ON person_folder_operations(person_id, created_at DESC);
@@ -111,6 +113,9 @@ export function createPersonFolderMutationService({
         ON person_folder_operations(person_id)
         WHERE status IN ('prepared', 'filesystem_moved', 'applying', 'blocked');
     `);
+    if (!db.prepare("PRAGMA table_info(person_folder_operations)").all().some(({ name }) => name === "allow_missing_videos")) {
+      db.exec("ALTER TABLE person_folder_operations ADD COLUMN allow_missing_videos INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   function normalizeSourcePath(value, label) {
@@ -223,7 +228,32 @@ export function createPersonFolderMutationService({
       .filter(Boolean);
   }
 
-  function assertRelinkContents(db, localWorks, sourcePath, targetPath) {
+  function isVerifiedMissingVideo(file, targetPath) {
+    const directory = path.dirname(file);
+    if (!pathUsesPrefix(directory, targetPath)) return false;
+    try {
+      for (let parent = directory; ; parent = path.dirname(parent)) {
+        const state = directoryState(parent);
+        if (!state.directory || state.symbolicLink) return false;
+        if (samePath(parent, targetPath)) break;
+      }
+      ensureRealPathWithinRoots(directory, [targetPath], "重新关联目标视频目录");
+      return !fileSystem.readdirSync(directory).some((name) => samePath(path.join(directory, name), file));
+    } catch (error) {
+      if (error?.statusCode !== 400 && !UNVERIFIED_PATH_ERRORS.has(error?.code)) throw error;
+      return false;
+    }
+  }
+
+  function assertRelinkDirectories(sourcePath, targetPath) {
+    if (directoryState(sourcePath).exists) {
+      throw serviceError("源文件夹仍然存在，请使用“重命名文件夹”", 409, "PERSON_FOLDER_SOURCE_STILL_EXISTS");
+    }
+    requireRegularDirectory(targetPath, "重新关联目标文件夹");
+    if (samePath(sourcePath, targetPath)) throw serviceError("新旧文件夹路径相同");
+  }
+
+  function assertRelinkContents(db, localWorks, sourcePath, targetPath, allowMissingVideos) {
     const expected = expectedRelinkPaths(localWorks, sourcePath, targetPath);
     const missing = expected.filter((item) => !directoryState(item.expected).directory);
     if (expected.length && missing.length) {
@@ -236,8 +266,10 @@ export function createPersonFolderMutationService({
     const videoPaths = pathsUnderSource(["file_path"], sourcePath);
     const videos = db.prepare(`SELECT DISTINCT file_path, size FROM local_files WHERE file_type = 'video' AND (${videoPaths.sql})`);
     videos.setReadBigInts(true);
-    let missingVideos = 0;
+    const missingVideos = new Set();
+    let unverifiedVideos = 0;
     let differentSizes = 0;
+    let hasMatchingVideo = false;
     for (const { file_path: file, size } of videos.iterate(...videoPaths.args)) {
       if (!pathUsesPrefix(file, sourcePath)) continue;
       const expectedFile = rewrittenPath(file, sourcePath, targetPath);
@@ -245,31 +277,40 @@ export function createPersonFolderMutationService({
         const stat = fileSystem.lstatSync(expectedFile, { bigint: true });
         if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0n) {
           ensureRealPathWithinRoots(expectedFile, [targetPath], "重新关联目标视频");
-          if (typeof size === "bigint" && size > 0n && stat.size !== size) differentSizes++;
+          if (typeof size === "bigint" && size > 0n) {
+            if (stat.size === size) hasMatchingVideo = true;
+            else differentSizes++;
+          }
           continue;
         }
       } catch (error) {
-        if (error?.statusCode !== 400 && !["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(error?.code)) throw error;
+        if (error?.statusCode !== 400 && !UNVERIFIED_PATH_ERRORS.has(error?.code)) throw error;
+        if (allowMissingVideos && error?.code === "ENOENT" && isVerifiedMissingVideo(expectedFile, targetPath)) {
+          missingVideos.add(path.relative(targetPath, expectedFile).replaceAll(path.sep, "/"));
+          continue;
+        }
       }
-      missingVideos++;
+      unverifiedVideos++;
     }
     const problems = [];
-    if (missingVideos) problems.push(`缺少或无法验证 ${missingVideos} 个已登记视频`);
+    if (unverifiedVideos) problems.push(`缺少或无法验证 ${unverifiedVideos} 个已登记视频`);
+    if (missingVideos.size && !hasMatchingVideo) problems.push("找不到可确认属于原目录的已登记视频");
     if (differentSizes) problems.push(`有 ${differentSizes} 个已登记视频的文件大小与索引记录不符`);
     if (problems.length) throw serviceError(
       `目标文件夹${problems.join("，")}，已拒绝重新关联`, 409, "PERSON_FOLDER_RELINK_INCOMPLETE"
     );
+    return [...missingVideos].sort();
   }
 
-  function createOperation(db, { mode, personId, sourcePath, targetPath }) {
+  function createOperation(db, { mode, personId, sourcePath, targetPath, allowMissingVideos }) {
     const id = operationId();
     const timestamp = now();
     try {
       db.prepare(`
         INSERT INTO person_folder_operations(
-          operation_id, person_id, mode, source_path, target_path, status, error, created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, 'prepared', '', ?, ?, '')
-      `).run(id, String(personId), mode, sourcePath, targetPath, timestamp, timestamp);
+          operation_id, person_id, mode, source_path, target_path, status, created_at, updated_at, allow_missing_videos
+        ) VALUES (?, ?, ?, ?, ?, 'prepared', ?, ?, ?)
+      `).run(id, String(personId), mode, sourcePath, targetPath, timestamp, timestamp, Number(allowMissingVideos));
     } catch (error) {
       if (/UNIQUE constraint failed/i.test(String(error?.message || ""))) {
         throw serviceError("这个人物已有未完成的目录操作，请先重试或恢复", 409, "PERSON_FOLDER_OPERATION_ACTIVE");
@@ -397,20 +438,24 @@ export function createPersonFolderMutationService({
     try {
       updateOperation(db, operation.operation_id, "applying");
       assertNoActiveWorkMove(db, operation.source_path, operation.target_path);
+      let missingVideos = [];
       if (operation.mode === "relink") {
-        assertRelinkContents(db, personLocalWorkRows(db, operation.person_id), operation.source_path, operation.target_path);
+        ensureLibraryDirectoryPath(operation.target_path, "重新关联目标文件夹");
+        assertRelinkDirectories(operation.source_path, operation.target_path);
+        missingVideos = assertRelinkContents(db, personLocalWorkRows(db, operation.person_id),
+          operation.source_path, operation.target_path, operation.allow_missing_videos === 1);
       }
       const counts = rewriteMetadata(db, operation);
       updateOperation(db, operation.operation_id, "completed", "", true);
       db.exec("COMMIT");
-      return counts;
+      return { counts, missingVideos };
     } catch (error) {
       try { db.exec("ROLLBACK"); } catch {}
       throw error;
     }
   }
 
-  function refreshResult(operation, counts, { recovered = false } = {}) {
+  function refreshResult(operation, { counts, missingVideos }, { recovered = false } = {}) {
     let refreshError = "";
     try {
       refreshLibrary?.();
@@ -425,6 +470,7 @@ export function createPersonFolderMutationService({
       oldPath: relativeFromRoot(operation.source_path),
       newPath: relativeFromRoot(operation.target_path),
       counts,
+      ...(operation.mode === "relink" ? { missingVideos } : {}),
       recovered,
       refreshError
     };
@@ -452,8 +498,8 @@ export function createPersonFolderMutationService({
     }
 
     try {
-      const counts = applyMetadataOperation(db, operation);
-      return refreshResult(operation, counts, { recovered: true });
+      const changes = applyMetadataOperation(db, operation);
+      return refreshResult(operation, changes, { recovered: true });
     } catch (error) {
       updateOperation(db, operation.operation_id, "blocked", error?.message || String(error));
       return null;
@@ -485,6 +531,7 @@ export function createPersonFolderMutationService({
 
     const sourcePath = normalizeSourcePath(payload?.sourcePath, "源人物文件夹");
     const localWorks = assertPersonSource(db, personId, sourcePath);
+    const allowMissingVideos = mode === "relink" && payload?.allowMissingVideos === true;
     let targetPath = "";
     if (mode === "rename") {
       requireRegularDirectory(sourcePath, "源人物文件夹");
@@ -497,16 +544,12 @@ export function createPersonFolderMutationService({
       if (directoryState(targetPath).exists) throw serviceError("目标文件夹已经存在", 409, "PERSON_FOLDER_TARGET_EXISTS");
     } else {
       targetPath = normalizeSourcePath(payload?.targetPath, "重新关联目标文件夹");
-      if (directoryState(sourcePath).exists) {
-        throw serviceError("源文件夹仍然存在，请使用“重命名文件夹”", 409, "PERSON_FOLDER_SOURCE_STILL_EXISTS");
-      }
-      requireRegularDirectory(targetPath, "重新关联目标文件夹");
-      if (samePath(sourcePath, targetPath)) throw serviceError("新旧文件夹路径相同");
-      assertRelinkContents(db, localWorks, sourcePath, targetPath);
+      assertRelinkDirectories(sourcePath, targetPath);
+      assertRelinkContents(db, localWorks, sourcePath, targetPath, allowMissingVideos);
     }
     assertTargetUnowned(db, personId, targetPath);
     assertNoActiveWorkMove(db, sourcePath, targetPath);
-    const id = createOperation(db, { mode, personId, sourcePath, targetPath });
+    const id = createOperation(db, { mode, personId, sourcePath, targetPath, allowMissingVideos });
     return db.prepare("SELECT * FROM person_folder_operations WHERE operation_id = ?").get(id);
   }
 
@@ -516,8 +559,8 @@ export function createPersonFolderMutationService({
     try {
       fileSystem.renameSync(operation.source_path, operation.target_path);
       updateOperation(db, operation.operation_id, "filesystem_moved");
-      const counts = applyMetadataOperation(db, operation);
-      return refreshResult(operation, counts);
+      const changes = applyMetadataOperation(db, operation);
+      return refreshResult(operation, changes);
     } catch (error) {
       const source = directoryState(operation.source_path);
       const target = directoryState(operation.target_path);
@@ -545,8 +588,8 @@ export function createPersonFolderMutationService({
     const db = requireDatabase();
     const operation = prepareOperation(payload, "relink");
     try {
-      const counts = applyMetadataOperation(db, operation);
-      return refreshResult(operation, counts);
+      const changes = applyMetadataOperation(db, operation);
+      return refreshResult(operation, changes);
     } catch (error) {
       updateOperation(db, operation.operation_id, "failed", error?.message || String(error));
       error.operationId = operation.operation_id;

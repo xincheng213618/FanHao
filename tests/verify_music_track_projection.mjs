@@ -28,7 +28,7 @@ const absolute = (source, path) => source.replace(/from "(\.\/[^"]+)"/gu, (_, va
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 // The projection oracle keeps the hash-pinned former wide-row owner. Adapt
 // only its independent listTracks snapshot/empty-page kernel to today's page
-// lifetime, restoring t.* and the native prepare there. Also keep the
+// lifetime, restoring t.*, native prepare and the pinned owner's cache entry points. Also keep the
 // independent indexed lyric count's join order identical on both sides.
 // Empty-page compatibility and snapshot races have their own dedicated fixture.
 const currentSource = readFileSync(storePath, "utf8").replaceAll("\r\n", "\n");
@@ -44,19 +44,27 @@ const kernelFunctions = text => [...text.matchAll(/^  function (\w+)\(/gmu)].map
 assert.deepEqual(kernelFunctions(currentKernel), ["listTracks", "trackCountBoundsPageRows"], "the adapter admits only the page owner and its eligibility proof");
 assert.deepEqual(kernelFunctions(historicalKernel), ["listTracks"], "the pinned historical replacement contains only the page owner");
 assert.match(currentKernel, /function trackCountBoundsPageRows\(database\)/, "include the current nonzero-page eligibility proof with its page owner");
+const publicationSql = /scanPublicationStatement \|\|= database\.prepare\(`([\s\S]*?)`\);/u.exec(currentSource)?.[1];
+assert(publicationSql, "adapt the current publication read to the historical owner's lack of a cached statement");
+const historicalPublication = `(() => {
+        const { revision, scanned_at } = database.prepare(${JSON.stringify(publicationSql)}).get();
+        return JSON.stringify([revision ?? "", scanned_at ?? ""]);
+      })()`;
 const wideChanges = [
+  ["pageCatalogueRevision(database, reusableCount)", historicalPublication],
+  ["readSummary(database)", "summary()"],
   ["rows = prepareTrackList(database, pageSql)", "rows = database.prepare(pageSql)"],
   ["order, pageSql, pageArgs, prepareTrackList)", "order, pageSql, pageArgs)"],
   ["SELECT ${TRACK_LIST_COLUMNS}, a.name AS artist_name", "SELECT t.*, a.name AS artist_name"]
 ];
 let wideKernel = currentKernel;
 for (const [projected, wide] of wideChanges) {
-  assert.equal(wideKernel.split(projected).length, 2, "adapt only one track-page projection/prepare slot");
+  assert.equal(wideKernel.split(projected).length, 2, "adapt only one track-page slot");
   wideKernel = wideKernel.replace(projected, wide);
 }
 let restoredKernel = wideKernel;
 for (const [projected, wide] of wideChanges.toReversed()) restoredKernel = restoredKernel.replace(wide, projected);
-assert.equal(restoredKernel, currentKernel, "page adapter preserves every current SQL predicate, binding and snapshot byte outside the wide projection");
+assert.equal(restoredKernel, currentKernel, "page adapter preserves every current SQL predicate, binding and snapshot byte outside the adapted slots");
 const historicalStore = snapshots[0].replace(historicalKernel, wideKernel);
 assert.equal(historicalStore.replace(wideKernel, historicalKernel), snapshots[0], "the adapted owner round-trips to the complete pinned historical snapshot");
 const historicalCount = `SELECT COUNT(*) AS count FROM music_search
@@ -177,6 +185,7 @@ function seed(owner, count = 48, order = "forward", pathWidth = 1) {
   const arrange = rows => order === "reverse" ? rows.reverse() : order === "shuffled" ? rows.sort((a, b) => Number((a.id || a.trackId).match(/\d+/u)[0]) * 17 % (rows.length + 1)
     - Number((b.id || b.trackId).match(/\d+/u)[0]) * 17 % (rows.length + 1)) : rows;
   writeScanRecords(owner.db, { artists, albums, tracks: arrange(tracks), lyrics: arrange(lyrics) }, [], "fixture-scan");
+  owner.db.exec("UPDATE music_meta SET value='fixture-scan-publication' WHERE key='scan_publication'");
   const state = owner.db.prepare("INSERT OR REPLACE INTO music_track_state VALUES(?,?,?,?,?,?,?,?)");
   for (let i = 0; i < count; i++) if (i % 5) state.run(`t${i}`, i % 2, i % 6, i, 3456, i % 7, i % 3 ? "2026-10-01" : "", "fixture-state");
   owner.db.exec("INSERT OR REPLACE INTO music_playlists(id,name,description,created_at,updated_at) VALUES('fixture','Playlist','Synthetic','fixture','fixture'); DELETE FROM music_playlist_items WHERE playlist_id='fixture'");

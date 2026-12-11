@@ -131,12 +131,47 @@ for (const operation of ["control", "cleanup"]) {
   f.tick(); assert.equal(f.requests.length, 2);
   f.current().querySelector(operation === "control" ? ".short-video-transcode-run-control" : ".short-video-transcode-cache-clear").click();
   assert.equal(f.requests.length, 3); f.tick(); assert.equal(f.requests.length, 3, "polling waits while the current mutation is pending");
-  f.requests[2].resolve({ status: status("after-mutation", true, false), removed: { removedCount: 1 } }); await settle();
+  f.requests[2].resolve({ ok: true, status: status("after-mutation", true, false), removed: { removedCount: 1, removedBytes: 0 } }); await settle();
   assert(f.current().textContent.includes("后台转码已手动停止"));
   f.requests[1].resolve(status("before-mutation", false, false)); await settle();
   assert(f.current().textContent.includes("后台转码已手动停止"), "a GET issued before POST cannot overwrite the accepted mutation status");
   assert(!f.current().textContent.includes("before-mutation"));
   f.tick(); assert.equal(f.requests.length, 4); f.close(); groups++;
+}
+for (const outcome of ["conflict", "no-receipt", "network"]) {
+  const f = fixture(); f.mount(); f.requests[0].resolve(status("initial", false, false)); await settle();
+  const cleanup = () => f.current().querySelector(".short-video-transcode-cache-clear");
+  const error = () => f.current().querySelector(".short-video-transcode-cleanup-error");
+  cleanup().click();
+  const failure = "请先停止转码并等待任务退出，再清除转码缓存";
+  if (outcome === "conflict") f.requests[1].reject(Object.assign(new Error(failure), { statusCode: 409 }));
+  else if (outcome === "no-receipt") f.requests[1].resolve({});
+  else f.requests[1].reject(new TypeError("synthetic network failure"));
+  await settle();
+  const notice = error();
+  assert(notice, `${outcome}: cleanup must expose a persistent failure or unconfirmed receipt`);
+  assert.match(notice.textContent, outcome === "conflict" ? /请先停止转码/ : /清除结果未确认/);
+  assert.equal(notice.getAttribute("role"), "alert");
+  assert.deepEqual(f.alerts, [], "an unconfirmed cleanup must never claim a file count");
+  assert.equal(cleanup().disabled, false);
+
+  f.tick();
+  assert.equal(f.requests[2].path, "/api/short-videos/playback-cache-status");
+  f.requests[2].reject(new Error("状态读取失败")); await settle();
+  assert.equal(error(), notice, "a failed poll must preserve the original cleanup feedback");
+  f.current().querySelector(".short-video-transcode-refresh").click();
+  assert.equal(f.requests[3].path, "/api/short-videos/playback-cache-status");
+  f.requests[3].resolve(status("fresh", true, false)); await settle();
+  assert.equal(error(), notice, "a successful status read must not pretend to confirm cleanup");
+  assert(f.current().textContent.includes("后台转码已手动停止"));
+  assert.equal(f.requests.filter(request => request.options?.method === "POST").length, 1, "refreshing must never replay cleanup");
+
+  cleanup().click();
+  f.requests[4].resolve({ ok: true, removed: { removedCount: 0, removedBytes: 0 }, status: status("after-cleanup", true, false) });
+  await settle();
+  assert.equal(error(), null, "a new confirmed cleanup clears the earlier failure");
+  assert.deepEqual(f.alerts, ["已清除 0 个转码缓存，释放 0。"], "a verified zero count is a valid receipt");
+  f.close(); groups++;
 }
 {
   const f = fixture(); f.mount(); f.requests[0].resolve(status("initial", false, false)); await settle();

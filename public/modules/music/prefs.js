@@ -4,6 +4,44 @@ import { normalizePlaybackSpeed } from "./format.js";
 const MUSIC_LAST_TRACK_KEY = "fanhao.music.lastTrack";
 const MUSIC_QUEUE_KEY = "fanhao.music.queue.v1:";
 const MUSIC_PLAYBACK_SPEED_KEY = "fanhao.music.playbackSpeed";
+const PLAYLIST_CREATION_RECEIPTS_KEY = "fanhao.music.playlist-creation-receipts.v1";
+const M3U_SOURCE_FINGERPRINT = /^\d{1,10}:[a-f0-9]{16}$/u;
+
+export function fingerprintM3uSource(source) {
+  // An HTTP-compatible lookup hint. The server verifies the complete import intent on replay.
+  let first = 2166136261;
+  let second = 0;
+  for (let index = 0; index < source.length; index += 1) {
+    const code = source.charCodeAt(index);
+    first = Math.imul(first ^ code, 16777619);
+    second = (Math.imul(second, 31) + code) | 0;
+  }
+  const hex = value => (value >>> 0).toString(16).padStart(8, "0");
+  return `${source.length}:${hex(first)}${hex(second)}`;
+}
+
+function storedPlaylistCreations() {
+  try {
+    const records = JSON.parse(window.sessionStorage?.getItem(PLAYLIST_CREATION_RECEIPTS_KEY) || "[]");
+    return Array.isArray(records) ? records.filter(record => typeof record?.owner === "string" && record.owner
+      && typeof record.revision === "string" && typeof record.key === "string" && /^[a-zA-Z0-9_-]{1,80}$/u.test(record.key)) : [];
+  } catch { return []; }
+}
+
+export function readPendingPlaylistCreations(account) {
+  return storedPlaylistCreations().filter(record => record.owner === account.owner && record.revision === account.revision);
+}
+
+export function updatePendingPlaylistCreation(account, key, pending, m3uFingerprint) {
+  if (!account.owner) return;
+  try {
+    const records = storedPlaylistCreations().filter(record => record.owner !== account.owner || record.revision !== account.revision || record.key !== key);
+    if (pending) records.push({ key, owner: account.owner, revision: account.revision,
+      ...(M3U_SOURCE_FINGERPRINT.test(m3uFingerprint) ? { m3uFingerprint } : {}) });
+    if (records.length) window.sessionStorage?.setItem(PLAYLIST_CREATION_RECEIPTS_KEY, JSON.stringify(records));
+    else window.sessionStorage?.removeItem(PLAYLIST_CREATION_RECEIPTS_KEY);
+  } catch { /* The current creation can still continue without tab storage. */ }
+}
 
 export function readMusicQueuePreference(owner) {
   if (!owner) return null;

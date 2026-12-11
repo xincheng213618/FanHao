@@ -362,12 +362,12 @@ async function verifySmartListCounts() {
   const currentBlock = source.slice(start, end).trimEnd();
   const previousBlock = [
     "  function listSmartPlaylists() {",
-    "    const database = dbOrOpen();",
+    "    const database = catalogueDatabase();",
     "    const smartPlaylists = SMART_MIXES.map((mix) => publicSmartPlaylist(mix, smartMixCount(database, mix)));",
     "    return {",
     "      smartPlaylists,",
     "      total: smartPlaylists.length,",
-    "      summary: summary()",
+    "      summary: readSummary(database)",
     "    };",
     "  }"
   ].join("\n");
@@ -478,10 +478,13 @@ async function verifySmartListCounts() {
         assert.deepEqual(probePlan, rawPlan, "native identity probe retains the actual indexed plan");
         assert.deepEqual(rawPlan, ["SCAN s", "SEARCH t USING INDEX sqlite_autoindex_music_tracks_1 (id=?)"]);
       }
-      budgets.push({ kind, current: { visits: a.visits, sql: a.executions.length,
-        dynamic: a.executions.filter(query => query.dynamicCount).length, artist: a.executions.filter(query => query.artistTotal).length },
-        previous: { visits: b.visits, sql: b.executions.length,
-          dynamic: b.executions.filter(query => query.dynamicCount).length, artist: b.executions.filter(query => query.artistTotal).length },
+      const budget = work => {
+        const versionChecks = work.executions.filter(query => query.sql === "PRAGMA main.data_version").length;
+        return { visits: work.visits, sql: work.executions.length - versionChecks, versionChecks,
+          dynamic: work.executions.filter(query => query.dynamicCount).length,
+          artist: work.executions.filter(query => query.artistTotal).length };
+      };
+      budgets.push({ kind, current: budget(a), previous: budget(b),
         instrumentedDiagnosticMs: { current: a.ms, previous: b.ms } });
     }
     reset();
@@ -604,6 +607,7 @@ async function verifySmartListCounts() {
       assert.equal(work.current.dynamic, 2, work.kind + ": one shared scan plus the original rediscover scan");
       assert.equal(work.current.artist, 1); assert.equal(work.previous.artist, 2);
       assert.equal(work.current.sql, 7); assert.equal(work.previous.sql, 13);
+      assert.equal(work.current.versionChecks, 1); assert.equal(work.previous.versionChecks, 1);
       if (work.kind === "empty" || work.kind === "zero") assert.equal(work.current.visits, 0, "inert state avoids track lookups");
       assert.ok(work.current.visits <= work.previous.visits);
     }

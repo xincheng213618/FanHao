@@ -26,7 +26,7 @@ DatabaseSync.prototype.prepare = function (sql) {
     "SELECT (SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = 'novel_books' COLLATE NOCASE) AS books_sql, EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN ('novel_books', 'novel_reading_state')) AS shadowed",
     "SELECT COUNT(*) AS count, COUNT(DISTINCT updated_at) AS timestamps FROM (SELECT updated_at FROM novel_reading_state LIMIT 1025)"
   ].includes(sql.replace(/\s+/g, " ").trim());
-  const aggregate = /COUNT\(DISTINCT NULLIF|GROUP BY COALESCE\(category|GROUP BY source_root/.test(sql);
+  const aggregate = /COUNT\(DISTINCT NULLIF|GROUP BY [^\r\n]*\bcategory\b|GROUP BY source_root/.test(sql);
   if (aggregate) aggregates += 1;
   const count = /SELECT COUNT\(\*\) AS count FROM (?:novel_books b|novel_reading_state rs CROSS JOIN novel_books b)/u.test(sql);
   const authorCount = /SELECT COUNT\(DISTINCT TRIM\(author\)\) AS count FROM novel_books /u.test(sql)
@@ -284,7 +284,7 @@ async function verifyBookListSummaryCount() {
   const sourceUrl = new URL("../src/modules/novels/server/store.js", import.meta.url);
   const source = fs.readFileSync(sourceUrl, "utf8");
   const baselineSource = source.replace(
-    'if (!query && !author && !readingOnly && !readingCondition && category === "all" && summaryStaticCache && readSummaryCacheStable)',
+    "if (!query && !author && !readingOnly && !readingCondition && summaryStaticCache && readSummaryCacheStable)",
     "if (false)"
   );
   assert.notEqual(baselineSource, source);
@@ -314,6 +314,7 @@ async function verifyBookListSummaryCount() {
       if (sql.includes("COUNT(DISTINCT NULLIF")) probe.counts.staticReads++;
       const operation = sql.startsWith("SELECT COUNT(*) AS count FROM novel_books b ") ? "count"
         : /FROM novel_books b\s+LEFT JOIN novel_reading_state s/u.test(sql) ? "page"
+        : sql === "SELECT hex(?) AS key" ? "category-key"
         : sql === "PRAGMA data_version" ? "probe" : null;
       if (operation === "count") probe.counts.scans++;
       if (operation && operation === probe.failAt) {
@@ -327,6 +328,7 @@ async function verifyBookListSummaryCount() {
     const before = await read(baseline, query);
     const after = await read(actual, query);
     assert.deepEqual(after.response, before.response);
+    assert.equal(JSON.stringify(after.response), JSON.stringify(before.response));
     assert.equal(after.response.status, 200);
     assert.equal(before.counts.scans, 1);
     assert.deepEqual(after.counts, { scans, staticReads });
@@ -353,7 +355,15 @@ async function verifyBookListSummaryCount() {
     assert.deepEqual(outOfRange.body.books, []);
     await match({ ...first, q: "Book 20" }, 1);
     await match({ ...first, author: "Author 1" }, 1);
-    await match({ ...first, category: "Sparse" }, 1);
+    const sparse = { ...first, category: "Sparse" };
+    const sparsePage = await match(sparse, 0);
+    assert.ok(sparsePage.body.total < cold.body.total && sparsePage.body.total > first.limit);
+    await match({ ...sparse, offset: sparsePage.body.total }, 0);
+    await match({ ...sparse, category: "Absent" }, 0);
+    await match({ ...sparse, q: "Book 100" }, 1);
+    const categoryKeyFault = await read(actual, sparse, "category-key");
+    assert.deepEqual(categoryKeyFault.response, sparsePage);
+    assert.deepEqual(categoryKeyFault.counts, { scans: 1, staticReads: 0 });
     const pageFault = await read(actual, first, "page");
     assert.deepEqual(pageFault.response, (await read(baseline, first, "page")).response);
     assert.deepEqual(pageFault.response, { status: 500, body: { error: "synthetic book list read failed" } });
@@ -378,7 +388,8 @@ async function verifyBookListSummaryCount() {
     await match(first, 1, 1);
     await match(first, 0);
 
-    for (const [name, query] of [["first", first], ["deep", { ...first, offset: 2400 }]]) {
+    for (const [name, query] of [["first", first], ["deep", { ...first, offset: 2400 }],
+      ["category-first", { ...first, category: "Main" }], ["category-deep", { ...first, category: "Main", offset: 2400 }]]) {
       const owners = [baseline, actual];
       const samples = [[], []];
       for (let pair = 0; pair < 5; pair++) {
@@ -404,6 +415,29 @@ async function verifyBookListSummaryCount() {
     const updated = await match(first, 1, 1);
     assert.equal(updated.body.total, cold.body.total - 1);
     assert.ok(updated.body.books.every(item => item.id !== "id-50000"));
+
+    const beforeCategoryMove = await match(sparse, 0);
+    beforeBookPage = () => writer.exec("UPDATE novel_books SET category = 'Sparse' WHERE id = 'id-49999'");
+    const concurrentCategory = await read(actual, sparse);
+    assert.equal(beforeBookPage, null);
+    assert.deepEqual(concurrentCategory.counts, { scans: 0, staticReads: 0 });
+    assert.deepEqual({ ...concurrentCategory.response.body, listRevision: beforeCategoryMove.body.listRevision }, beforeCategoryMove.body);
+    assert.notEqual(concurrentCategory.response.body.listRevision, beforeCategoryMove.body.listRevision);
+    const movedCategory = await match(sparse, 1, 1);
+    assert.equal(movedCategory.body.total, sparsePage.body.total + 1);
+    assert.equal(movedCategory.body.books[0].id, "id-49999");
+
+    const setCategory = writer.prepare("UPDATE novel_books SET category = ? WHERE id = ?");
+    writer.exec("BEGIN");
+    for (const [index, category] of ["Duplicate", "Duplicate\0Tail", null, "", "全部", "\uFFFD", new Uint8Array([0xEF, 0xBF, 0xBD])].entries()) {
+      setCategory.run(category, `id-${index + 1}`);
+    }
+    writer.exec("UPDATE novel_books SET category = CAST(X'FF' AS TEXT) WHERE id = 'id-8'; COMMIT");
+    await match(sparse, 1, 1);
+    for (const [category, total] of [["Duplicate", 1], ["Duplicate\0Tail", 1], ["全部", 3], ["\uFFFD", 1]]) {
+      const response = await match({ ...first, category }, 0);
+      assert.equal(response.body.total, total, "the count must use the raw SQLite category, not its display label");
+    }
 
     // Simulate an older, additive-compatible producer without the optional author index.
     writer.exec(`DROP INDEX idx_novel_books_author_updated;
@@ -461,7 +495,7 @@ async function verifyCatalogSearchPage() {
     let operation = "";
     if (sql.startsWith("WITH matched AS MATERIALIZED")) operation = "combined";
     else if (sql.startsWith("WITH prefix AS MATERIALIZED")) operation = "prefix";
-    else if (sql.startsWith("SELECT COUNT(*) AS count FROM novel_chapters WHERE")) operation = "count";
+    else if (sql.startsWith("SELECT COUNT(*) AS count") && sql.includes("FROM novel_chapters WHERE")) operation = "count";
     else if (/SELECT id, book_id, chapter_index, title, '' AS content/u.test(sql)) operation = "page";
     const statement = inheritedPrepare.call(this, sql, ...args);
     if (!probe || !operation) return statement;

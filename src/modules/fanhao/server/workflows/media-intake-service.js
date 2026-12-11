@@ -39,16 +39,30 @@ const DISCARD_REASONS = {
 };
 const DISCARD_PAGE_SIZE = 30;
 const CANCEL_RECEIPT_LIMIT = 256;
+const STOP_RECEIPT_WAIT_MS = 1000;
+const STOP_RECEIPT_RETRY_MS = 50;
+const SUBTITLE_INDEX_RETRY_MS = 1000;
+const SUBTITLE_SIBLING_LIMIT = 20_000;
 const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PREPARE_KEY = /^[0-9a-f]{32}$/;
+const EXISTING_LIBRARY_VIDEO = /\.(?:iso|vob)$/i;
+const EXISTING_LIBRARY_IMAGE = /\.(?:jpe?g|png|webp|bmp|gif)$/i;
+const EXISTING_LIBRARY_INFO = /\.(?:nfo|txt|json|xml|html?|csv|md)$/i;
 const stamp = () => new Date().toISOString();
 const exactDirectoryIdentity = (stat) => stat?.isDirectory() && stat.ino > 0n ? identity(stat).map(String) : null;
+function plannedActorShare(plan) {
+  const key = plan.actorShareKey ?? plan.disk?.key;
+  return key?.startsWith("smb:") ? key : "";
+}
 const filenameFlags = (file) => deriveWorkTraits({ videos: [{ name: path.basename(file) }] }).flags;
+const subtitleFolderNameKey = (name) => name.replace(/^(?:\[(?:[AT]\.?|4K)\][.\s_-]*)+/i, "").normalize("NFC").toLowerCase();
 function sourceIsLtx(source, folder) {
   const name = path.basename(source).replace(/(\p{Script=Han})(?=LTXC?[_.-]restored(?:[_.-]|$))/giu, "$1 ");
   return deriveWorkTraits({ directoryName: folder ? path.basename(folder) : "", videos: [{ name }] }).flags.ltx;
 }
 const sqliteBusy = (error) => [5, 6].includes(error.errcode & 255);
 const usesVolumeQueue = (plan) => ["replace", "keep", "new"].includes(plan.action);
+const hasPublishedFilesToClean = (plan) => usesVolumeQueue(plan) && !plan.cleaned;
 const oldFiles = (plan) => plan.old ? [plan.old, ...(plan.additionalOld || [])] : [];
 const displacedSubtitles = (plan) => (plan.subtitleConflicts || []).filter(({ backup }) => backup)
   .map(({ target, targetSignature, backup }) => ({ path: target, signature: targetSignature, backup }));
@@ -122,6 +136,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
   const active = new Map();
   const completions = new Map();
   const subtitleSearches = new Map(), subtitleWrites = new Map(), subtitleCodeConfirmations = new Map();
+  let subtitleIndexRefreshPending = false, subtitleIndexRefreshTimer;
   let owner, closing = false, retryTimer, metadataLookup, metadataBatch;
 
   function volumeLabel(folder) {
@@ -185,6 +200,11 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       CREATE TABLE IF NOT EXISTS media_intake_cancel_receipts (
         sequence INTEGER PRIMARY KEY, job_id TEXT NOT NULL UNIQUE, receipt_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS media_intake_prepare_receipts (
+        owner TEXT NOT NULL, request_key TEXT NOT NULL, request_hash TEXT NOT NULL, job_id TEXT NOT NULL,
+        PRIMARY KEY(owner, request_key)
+      );
+      CREATE INDEX IF NOT EXISTS media_intake_jobs_recent_activity ON media_intake_jobs (updated_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS media_intake_video_marker_jobs ON media_intake_jobs (
         json_extract(plan_json,'$.workId'), json_extract(plan_json,'$.correction.videoId'), created_at DESC
       ) WHERE json_extract(plan_json,'$.correction.videoId') IS NOT NULL`);
@@ -267,25 +287,26 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
   }
 
   async function selectedPackage(input, source, { ignoreTemporaryFile, allowLoose = false } = {}) {
-    const candidate = input.packageFolder || matchingPackageParent(source);
-    if (!candidate) {
-      const enclosing = enclosingPackage(source);
-      const name = path.basename(source), code = intakeNameCode(name);
-      if (enclosing && workCodeKey(code) !== workCodeKey(packageCode(enclosing))
-          && (await classifyIntakeVideoAds([{ path: source, name, code }], classifyAds)).has(source)) {
-        throw intakeError("这是下载包中的广告，请重新加入文件夹并选择正片", 400);
+    const candidate = input.packageFolder || (allowLoose && input.looseParts === true ? "" : matchingPackageParent(source));
+    if (candidate) {
+      const folder = packageFolder(candidate);
+      if (!inside(source, folder)) throw intakeError("视频不在所选下载包内", 400);
+      const bundle = await inspectIntakePackage(folder, incomingRoots, classifyAds, ignoreTemporaryFile);
+      if (bundle || input.packageFolder) {
+        if (!bundle || pathKey(bundle.videos[0].path) !== pathKey(source)) throw intakeError("下载包正片已改变，请重新拖入核对");
+        return bundle;
       }
-      const parts = allowLoose ? inspectLooseIntakeParts(source, incoming) : null;
-      if (allowLoose && input.looseParts === true && !parts) throw intakeError("源视频分段已改变，请重新拖入核对");
-      if (parts && pathKey(parts.videos[0].path) !== pathKey(source)) throw intakeError("这份视频已归入分段，请重新拖入核对");
-      return parts;
     }
-    const folder = packageFolder(candidate);
-    if (!inside(source, folder)) throw intakeError("视频不在所选下载包内", 400);
-    const bundle = await inspectIntakePackage(folder, incomingRoots, classifyAds, ignoreTemporaryFile);
-    if (!bundle && !input.packageFolder) return null;
-    if (!bundle || pathKey(bundle.videos[0].path) !== pathKey(source)) throw intakeError("下载包正片已改变，请重新拖入核对");
-    return bundle;
+    const enclosing = enclosingPackage(source);
+    const name = path.basename(source), code = intakeNameCode(name);
+    if (enclosing && workCodeKey(code) !== workCodeKey(packageCode(enclosing))
+        && (await classifyIntakeVideoAds([{ path: source, name, code }], classifyAds)).has(source)) {
+      throw intakeError("这是下载包中的广告，请重新加入文件夹并选择正片", 400);
+    }
+    const parts = allowLoose ? inspectLooseIntakeParts(source, incoming) : null;
+    if (allowLoose && input.looseParts === true && !parts) throw intakeError("源视频分段已改变，请重新拖入核对");
+    if (parts && pathKey(parts.videos[0].path) !== pathKey(source)) throw intakeError("这份视频已归入分段，请重新拖入核对");
+    return parts;
   }
 
   function assertLibraryRemoval(plan) {
@@ -339,6 +360,36 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         && targetRoots.some((root) => inside(folder, root) && pathKey(folder) !== pathKey(root)));
   }
 
+  function movedSubtitleWorkFolder({ folder, localId }) {
+    const name = subtitleFolderNameKey(path.basename(folder));
+    if (!name || VIDEO.test(folder) || isWesternPath(folder)) return "";
+    let candidate = "";
+    try {
+      if (lstat(folder)) return "";
+      const parent = checkedPath(path.dirname(folder), targetRoots);
+      const entries = fs.opendirSync(parent);
+      try {
+        let visited = 0;
+        for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
+          if (++visited > SUBTITLE_SIBLING_LIMIT) return "";
+          if (subtitleFolderNameKey(entry.name) !== name) continue;
+          if (entry.isSymbolicLink()) return "";
+          if (!entry.isDirectory()) continue;
+          if (candidate) return "";
+          candidate = path.join(parent, entry.name);
+        }
+      } finally { entries.closeSync(); }
+      if (!candidate || isWesternPath(candidate) || lstat(folder)
+        || !lstat(checkedPath(candidate, targetRoots))?.isDirectory()) return "";
+    } catch { return ""; }
+    try { assertPackageUnindexed(database(), candidate, localId); }
+    catch (error) {
+      if (error.statusCode === 409) return "";
+      throw error;
+    }
+    return candidate;
+  }
+
   function findLibrarySubtitleFiles(name, size) {
     const indexed = database().prepare(
       "SELECT file_path FROM local_files WHERE file_type='video' AND name=? COLLATE NOCASE AND size=?"
@@ -348,15 +399,23 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     return indexed.concat(subtitleWorkFolders(code).map(({ folder }) => path.join(folder, name)));
   }
 
+  function findRelocatedLibrarySubtitleFiles(name) {
+    const code = intakeNameCode(path.parse(name).name);
+    if (!code) return [];
+    return subtitleWorkFolders(code).map(movedSubtitleWorkFolder).filter(Boolean).map((folder) => path.join(folder, name));
+  }
+
   async function scan(input = {}) {
     const subtitleMode = input.subtitleMode === true;
     const findIndexed = subtitleMode ? findLibrarySubtitleFiles : undefined;
+    const findRelocated = subtitleMode ? findRelocatedLibrarySubtitleFiles : undefined;
     if (subtitleMode) assertSubtitlePath(input.path);
     const found = await collectIntakeFiles(input, input.path ? sourcePathRoots(input.path) : incomingRoots,
-      { searchRoots, excludedRoots: targetRoots, findIndexed, excludePath: subtitleMode ? isWesternPath : undefined });
+      { searchRoots, excludedRoots: targetRoots, findIndexed, findRelocated, excludePath: subtitleMode ? isWesternPath : undefined });
     const packages = new Map(), looseGroups = new Map(), items = new Map();
     const downloadOrigins = new Map([...found.folderOrigins].filter(([, folder]) => incomingRoots.some((root) => inside(folder, root))));
-    const videos = found.files.filter((file) => downloadOrigins.has(pathKey(file))).map((file) => {
+    const videos = found.files.filter((file) => downloadOrigins.has(pathKey(file))
+      || (!matchingPackageParent(file) && enclosingPackage(file))).map((file) => {
       const name = path.basename(file);
       return { path: file, name, code: intakeNameCode(path.parse(name).name) };
     });
@@ -370,7 +429,8 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
           const source = input.locateReplacement === true && input.path && !lstat(checked)
             ? findMissingLibrarySubtitleVideo(checked) : checked;
           const stat = regular(source);
-          const binding = librarySubtitleVideo(source);
+          const exactPath = Boolean(input.path && !input.locateReplacement && pathKey(input.path) === pathKey(source));
+          const binding = librarySubtitleVideo(source, { exactPath });
           items.set(pathKey(source), { path: source, name: path.basename(source), size: stat.size,
             code: binding.code || intakeCode(source), library: true, indexed: binding.id != null });
           continue;
@@ -386,7 +446,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
           }
           if (pathKey(dir) === pathKey(origin)) break;
         }
-        if (!bundle && origin && ads.has(file)) {
+        if (!bundle && ads.has(file)) {
           const enclosing = enclosingPackage(file);
           if (!enclosing || workCodeKey(intakeNameCode(path.parse(file).name)) !== workCodeKey(packageCode(enclosing))) {
             skippedAds.push(file);
@@ -398,8 +458,9 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
           if (bundle) for (const part of bundle.videos) looseGroups.set(pathKey(part.path), bundle);
         }
         const source = incoming(bundle?.videos[0].path || file);
-        const { size } = regular(source);
-        items.set(pathKey(source), { path: source, name: path.basename(source), size, code: bundle?.code || intakeCode(source),
+        const stat = regular(source);
+        items.set(pathKey(source), { path: source, name: path.basename(source), size: stat.size, code: bundle?.code || intakeCode(source),
+          signature: !bundle && !subtitleMode ? signature(stat) : undefined,
           package: packageSummary(bundle) });
       } catch (error) { items.set(pathKey(file), { path: file, name: path.basename(file), error: error.statusCode ? error.message : "文件无法读取" }); }
     }
@@ -427,27 +488,38 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       WHERE json_extract(j.plan_json,'$.code')=? COLLATE NOCASE
       AND json_extract(j.plan_json,'$.action') IN ('replace','keep','new')
       ORDER BY j.updated_at DESC`).all(code);
+    const key = pathKey(source);
+    let sourceVersion = signature(stat), latest = null;
     for (const row of rows) {
       const plan = JSON.parse(row.plan_json);
-      const key = pathKey(source);
       const part = plan.files.find((item) => item.type === "video" && item.source && pathKey(item.source) === key);
       const expected = part?.sourceSignature || (pathKey(plan.source) === key ? plan.sourceSignature
         : plan.files[0]?.concat?.find((part) => pathKey(part.path) === key)?.signature);
-      if (!expected || stat && !same(signature(stat), expected)) continue;
+      if (!expected || sourceVersion && !same(sourceVersion, expected)) continue;
+      // A missing source can fall back within the last recorded file identity.
+      sourceVersion ??= expected;
       const result = JSON.parse(row.result_json);
-      const target = result && (part?.target || result.target);
+      const plannedTarget = result && (part?.target || result.target);
+      const targets = [plannedTarget];
+      if (plan.markFavorite && part?.target && result?.target) {
+        const finalPart = path.join(path.dirname(result.target), path.basename(part.target));
+        if (pathKey(finalPart) !== pathKey(plannedTarget)) targets.unshift(finalPart);
+      }
       const staged = part?.staged || plan.files[0]?.staged;
-      let targetVerified = false;
-      if (target && staged) {
+      const target = staged && targets.find((file) => {
+        if (!file) return false;
         try {
-          targetVerified = same(signature(regular(checkedPath(target, targetRoots))), staged);
+          return same(signature(regular(checkedPath(file, targetRoots))), staged);
         }
         catch { /* The recorded target can be offline, moved, or changed. */ }
-      }
+        return false;
+      });
       const state = row.queued ? "queued" : row.state === "working" && !ownerAlive(row.owner, row.updated_at) ? "interrupted" : row.state;
-      return { jobId: row.id, state, target: targetVerified ? target : "" };
+      const receipt = { jobId: row.id, state, target: target || "" };
+      if (target || stat) return receipt;
+      latest ??= receipt;
     }
-    return null;
+    return latest;
   }
 
   async function compare(input = {}, { signal } = {}) {
@@ -466,14 +538,17 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       ignoreTemporaryFile: isActiveSubtitleTemporary, allowLoose: !input.subtitleMode
     });
     signal?.throwIfAborted();
-    const code = intakeCode(source, input.code || bundle?.code);
+    const sourceFolder = bundle?.folder || (indexOnly && typeof input.packageFolder === "string"
+      && inside(source, input.packageFolder) ? input.packageFolder : "");
+    const directoryName = path.basename(sourceFolder);
+    const indexDetails = indexOnly ? fileDetails(source, null, directoryName) : null;
+    const staleDraftCode = indexDetails && input.draftCodeSignature !== undefined && !same(input.draftCodeSignature, indexDetails.signature);
+    const code = intakeCode(source, (staleDraftCode ? "" : input.code) || bundle?.code);
     const db = database();
     const catalog = catalogForIntake(db, code);
     const meta = currentMetadata(code, catalog);
     const actors = () => meta && !catalog.videos.length ? intakeMetadataResult(db, source, meta).actors : [];
-    const sourceFolder = bundle?.folder || (indexOnly && typeof input.packageFolder === "string"
-      && inside(source, input.packageFolder) ? input.packageFolder : "");
-    const sourceDetails = libraryOnly ? null : fileDetails(source, indexOnly ? null : await probe(source), path.basename(sourceFolder));
+    const sourceDetails = indexDetails ?? (libraryOnly ? null : fileDetails(source, await probe(source), directoryName));
     signal?.throwIfAborted();
     if (!indexOnly && !libraryOnly) {
       const sides = bundle ? packageSubtitles(bundle).filter((item) => item.video === 0) : subtitleFiles(source, { exclusive: true });
@@ -488,7 +563,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       partIds: groups.get(Number(row.id)) }));
     const moreFiles = catalog.videos.length > indexedFiles.length;
     if (indexOnly) {
-      const subtitleCodeConfirmation = input.confirmSubtitleCode === true && input.code && code && !isWesternPath(source)
+      const subtitleCodeConfirmation = input.confirmSubtitleCode === true && !staleDraftCode && input.code && code && !isWesternPath(source)
         ? confirmSubtitleCode(incoming(source), code, sourceDetails.signature) : undefined;
       return { code, source: { ...sourceDetails, probePending: true }, works: catalog.works,
         files: indexedFiles.map((file) => ({ ...file, probePending: true })), moreFiles, metadata: meta, actors: [], subtitleCodeConfirmation };
@@ -666,9 +741,9 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     return present(decodeJob(row));
   }
 
-  function readQueue() {
+  function readQueue(db = database()) {
     const volumes = new Map();
-    return database().prepare(`SELECT j.id,j.plan_json FROM media_intake_queue q JOIN media_intake_jobs j ON j.id=q.job_id
+    return db.prepare(`SELECT j.id,j.plan_json FROM media_intake_queue q JOIN media_intake_jobs j ON j.id=q.job_id
       ORDER BY q.sequence`).all().map(({ id, plan_json }) => {
       const plan = JSON.parse(plan_json);
       return { id, disk: usesVolumeQueue(plan) ? withShareVolume(plan.disk, volumes) : null };
@@ -769,30 +844,84 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     }
   }
 
-  function assertSeparatePlans(plan, other) {
+  function hasConfirmedReplacement(plan) {
+    let candidates;
+    for (const { type, target, staged } of plan.files) {
+      if (type !== "video" || !Array.isArray(staged)) continue;
+      let file, current;
+      try {
+        file = checkedPath(target, targetRoots);
+        current = signature(regular(file));
+      } catch { continue; }
+      if (same(current, staged)) continue;
+      // A disk change is not enough. Follow completed replacements at this
+      // path until their staged identity matches the actual published file.
+      candidates ??= database().prepare(`SELECT j.plan_json FROM media_intake_jobs j
+        WHERE j.state='completed' AND j.result_json IS NOT NULL AND json_extract(j.plan_json,'$.action')='replace'
+        AND EXISTS (SELECT 1 FROM json_each(j.plan_json,'$.files') AS item
+          WHERE lower(replace(json_extract(item.value,'$.target'),char(92),'/'))=lower(?))`);
+      const key = pathKey(file);
+      const replacements = new Map();
+      for (const { plan_json } of candidates.all(file.replaceAll("\\", "/"))) {
+        const successor = JSON.parse(plan_json);
+        const previous = oldFiles(successor).find((old) => old.path && pathKey(old.path) === key && Array.isArray(old.signature));
+        const replacement = successor.files.find((item) => item.target && pathKey(item.target) === key && Array.isArray(item.staged));
+        if (!previous || !replacement) continue;
+        const from = JSON.stringify(previous.signature);
+        if (!replacements.has(from)) replacements.set(from, []);
+        replacements.get(from).push(replacement);
+      }
+      const pending = [JSON.stringify(staged)];
+      const visited = new Set(pending);
+      for (const previous of pending) {
+        for (const replacement of replacements.get(previous) || []) {
+          if (same(replacement.staged, current)) {
+            try { requireStaged(file, replacement); return true; }
+            catch { /* A replacement changed again or is no longer readable. */ }
+          }
+          const next = JSON.stringify(replacement.staged);
+          if (!visited.has(next)) {
+            visited.add(next);
+            pending.push(next);
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function assertSeparatePlans(plan, other, waitingForCleanup = false) {
     const pathsFor = (value) => [value.source, ...oldFiles(value).map((old) => old.path), value.retained?.path, value.bundle?.folder,
       ...(value.discardSubtitles || []).map(({ source }) => source),
       ...(value.subtitleConflicts || []).flatMap(({ source, target, backup }) => [source, target, backup]),
       ...value.files.flatMap((item) => [item.source, item.target, ...(item.concat || []).map(({ path }) => path)])].filter(Boolean).map(pathKey);
     const paths = pathsFor(plan), otherPaths = pathsFor(other);
-    if (otherPaths.some((file) => paths.includes(file) || (plan.bundle && inside(file, pathKey(plan.bundle.folder))))
-      || (other.bundle && paths.some((file) => inside(file, pathKey(other.bundle.folder)))) || sharesSourceIdentity(plan, other)) {
-      throw intakeError("这个视频已在执行队列中");
+    const sharedPath = otherPaths.some((file) => paths.includes(file) || (plan.bundle && inside(file, pathKey(plan.bundle.folder))))
+      || (other.bundle && paths.some((file) => inside(file, pathKey(other.bundle.folder)))) || sharesSourceIdentity(plan, other);
+    const sharedCode = plan.action !== "discard" && other.action !== "discard" && workCodeKey(other.code) === workCodeKey(plan.code);
+    if (!sharedPath && !sharedCode) return;
+    if (waitingForCleanup) {
+      if (hasConfirmedReplacement(other)) return;
+      throw intakeError("该视频的迁移尚未收尾，请先重试原任务");
     }
-    if (plan.action !== "discard" && other.action !== "discard" && workCodeKey(other.code) === workCodeKey(plan.code)) {
-      throw intakeError(`${plan.code} 已有任务在执行队列中，等它完成后再提交`);
-    }
+    throw intakeError(sharedPath ? "这个视频已在执行队列中" : `${plan.code} 已有任务在执行队列中，等它完成后再提交`);
   }
 
-  function assertNotPending(plan, jobId) {
+  function assertNotPending(plan, jobId, resumeCleanup = false) {
     for (const write of subtitleWrites.values()) {
       try { assertSeparatePlans(plan, write); }
       catch { throw intakeError("该视频正在保存外挂字幕，请等字幕保存完成后重试"); }
     }
-    const rows = database().prepare(`SELECT j.id,j.plan_json,j.owner,j.updated_at,q.job_id AS queued FROM media_intake_jobs j
-      LEFT JOIN media_intake_queue q ON q.job_id=j.id WHERE q.job_id IS NOT NULL OR j.owner<>''`).all();
+    const rows = database().prepare(`SELECT j.id,j.plan_json,j.state,j.owner,j.updated_at,q.job_id AS queued FROM media_intake_jobs j
+      LEFT JOIN media_intake_queue q ON q.job_id=j.id WHERE q.job_id IS NOT NULL OR j.owner<>'' OR j.state='committed'`).all();
     for (const row of rows) {
-      if (row.id !== jobId && (row.queued || ownerAlive(row.owner, row.updated_at))) assertSeparatePlans(plan, JSON.parse(row.plan_json));
+      if (row.id === jobId) continue;
+      const running = row.queued || ownerAlive(row.owner, row.updated_at);
+      // Published files must stay intact through cleanup. Older committed
+      // jobs may already overlap; allow their cleanup, but no new publication.
+      if (!running && (resumeCleanup || row.state !== "committed")) continue;
+      const other = JSON.parse(row.plan_json);
+      if (running || hasPublishedFilesToClean(other)) assertSeparatePlans(plan, other, !running);
     }
   }
 
@@ -805,25 +934,40 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     return rows[0];
   }
 
-  function librarySubtitleVideo(source) {
+  function librarySubtitleVideo(source, { exactPath = false } = {}) {
     assertSubtitlePath(source);
     if (!VIDEO.test(source)) throw intakeError("请选择视频文件", 400);
     const indexed = indexedSubtitleVideo(source, { allowMissing: true });
     if (indexed) return indexed;
     const code = intakeNameCode(path.parse(source).name);
-    const folders = code ? subtitleWorkFolders(code).filter(({ folder }) => pathKey(folder) === pathKey(path.dirname(source))) : [];
-    if (folders.length !== 1) throw intakeError("未找到唯一的馆藏视频记录", 404);
+    const currentFolder = path.dirname(source);
+    const currentKey = pathKey(currentFolder);
+    const bindings = code ? subtitleWorkFolders(code) : [];
+    let folders = bindings.filter(({ folder }) => pathKey(folder) === currentKey);
+    if (!folders.length && !exactPath) {
+      const parentKey = pathKey(path.dirname(currentFolder));
+      const nameKey = subtitleFolderNameKey(path.basename(currentFolder));
+      folders = bindings.filter((binding) => {
+        if (pathKey(path.dirname(binding.folder)) !== parentKey || subtitleFolderNameKey(path.basename(binding.folder)) !== nameKey) return false;
+        const moved = movedSubtitleWorkFolder(binding);
+        return moved && pathKey(moved) === currentKey;
+      });
+    }
+    if (folders.length !== 1 && !exactPath) throw intakeError("未找到唯一的馆藏视频记录", 404);
     assertUnindexed(database(), source);
     assertFinished(source);
-    return { id: null, ...folders[0] };
+    if (folders.length === 1) return { id: null, ...folders[0] };
+    return { id: null, localId: null, workId: null, code: intakeCode(source) };
   }
 
   function findMissingLibrarySubtitleVideo(missing) {
     const indexed = indexedSubtitleVideo(missing);
-    const folder = path.dirname(missing);
+    let folder = path.dirname(missing);
     const binding = subtitleWorkFolders(indexed.code).find(({ localId }) => localId === indexed.localId);
     const unresolved = () => intakeError("馆藏记录指向的文件已不存在，请拖入要处理的视频或粘贴完整路径");
-    if (!binding || pathKey(binding.folder) !== pathKey(folder) || !lstat(folder)?.isDirectory()) throw unresolved();
+    if (!binding || pathKey(binding.folder) !== pathKey(folder)) throw unresolved();
+    if (!lstat(folder)?.isDirectory()) folder = movedSubtitleWorkFolder(binding);
+    if (!folder) throw unresolved();
     const count = database().prepare("SELECT count(*) AS total FROM local_files WHERE local_work_id=? AND file_type='video'")
       .get(indexed.localId).total;
     if (count !== 1) throw unresolved();
@@ -850,22 +994,23 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     return id;
   }
 
-  function subtitleTarget(input, { allowMissingCode = false, confirmIncomingCode = false } = {}) {
+  function subtitleTarget(input, { allowMissingCode = false, confirmSourceCode = false } = {}) {
     assertSubtitlePath(input.path);
     const indexed = input.subtitleMode === true && typeof input.path === "string" && path.isAbsolute(input.path)
       && targetRoots.some((root) => inside(path.resolve(input.path), root));
     const source = indexed ? checkedPath(input.path, targetRoots) : incoming(input.path);
-    const library = indexed ? librarySubtitleVideo(source) : null;
+    const library = indexed ? librarySubtitleVideo(source, { exactPath: true }) : null;
     const detected = library?.code || intakeCode(source);
     const code = input.code ? intakeCode(source, input.code) : detected;
     if (!code && !allowMissingCode) throw intakeError("请先确认视频番号", 400);
     const sourceSignature = signature(regular(source));
-    const saved = library ? null : subtitleCodeConfirmations.get(pathKey(source));
+    const canConfirmCode = library?.localId == null;
+    const saved = canConfirmCode ? subtitleCodeConfirmations.get(pathKey(source)) : null;
     const current = saved && same(saved.sourceSignature, sourceSignature) ? saved : null;
     const confirmation = input.subtitleCodeConfirmation;
     const confirmed = Boolean(confirmation && current?.id === confirmation && current.code === code);
     if (confirmation && !confirmed) throw intakeError("视频或已确认的番号已改变，请重新确认番号", 409);
-    if (!confirmed && !(confirmIncomingCode && !library) && detected && workCodeKey(detected) !== workCodeKey(code)) {
+    if (!confirmed && !(confirmSourceCode && canConfirmCode) && detected && workCodeKey(detected) !== workCodeKey(code)) {
       throw intakeError("源视频番号与当前输入不一致，请重新核对", 422);
     }
     if (input.automatic === true && current && current.code !== code) throw intakeError("视频番号已经重新确认", 409);
@@ -878,7 +1023,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     const file = library ? checkedPath(source, targetRoots) : incoming(source);
     assertSubtitlePath(file);
     requireSame(file, sourceSignature);
-    if (!library) {
+    if (library?.localId == null) {
       const current = subtitleCodeConfirmations.get(pathKey(file));
       if ((confirmation && current?.id !== confirmation)
         || (current && same(current.sourceSignature, sourceSignature) && current.code !== code)) {
@@ -886,7 +1031,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       }
     }
     if (library) {
-      const current = librarySubtitleVideo(file);
+      const current = librarySubtitleVideo(file, { exactPath: true });
       if (current.id !== library.id || current.workId !== library.workId || current.localId !== library.localId) {
         throw intakeError("馆藏索引已改变，请重新加入字幕工作台");
       }
@@ -894,11 +1039,12 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
   }
 
   function subtitleSource(input = {}) {
-    const confirmIncomingCode = input.confirmSubtitleCode === true && Boolean(input.code);
-    const { source, code, sourceSignature, library } = subtitleTarget(input, { allowMissingCode: true, confirmIncomingCode });
-    const subtitleCodeConfirmation = !library && confirmIncomingCode && code
+    const confirmSourceCode = input.confirmSubtitleCode === true && Boolean(input.code);
+    const { source, code, sourceSignature, library } = subtitleTarget(input, { allowMissingCode: true, confirmSourceCode });
+    const canConfirmCode = library?.localId == null;
+    const subtitleCodeConfirmation = canConfirmCode && confirmSourceCode && code
       ? confirmSubtitleCode(source, code, sourceSignature) : undefined;
-    return { code, subtitleCodeConfirmation, source: { path: source, name: path.basename(source),
+    return { code, canConfirmCode, subtitleCodeConfirmation, source: { path: source, name: path.basename(source),
       subtitles: subtitleFiles(source, { exclusive: true }).map(({ file }) => path.basename(file)) } };
   }
 
@@ -933,6 +1079,21 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       .some(({ file }) => !/\.(?:en|eng|ja|jpn)\.(?:srt|ass|ssa|vtt)$/i.test(file));
   }
 
+  function refreshSubtitleIndex(scheduleRetry = true) {
+    clearTimeout(subtitleIndexRefreshTimer);
+    subtitleIndexRefreshTimer = undefined;
+    try {
+      subtitleIndexRefreshPending = onIndexChanged() === null;
+    } catch (error) {
+      subtitleIndexRefreshPending = true;
+      console.warn("[media-intake-subtitle-index]", error.code || error.message);
+    }
+    // The file operation has committed. Retry only publication of the latest index.
+    if (subtitleIndexRefreshPending && scheduleRetry && !closing) {
+      subtitleIndexRefreshTimer = setTimeout(() => refreshSubtitleIndex(false), SUBTITLE_INDEX_RETRY_MS).unref();
+    }
+  }
+
   async function saveSourceSubtitle(target, file, signal, { automatic = false, copySource } = {}) {
     const { source, code, sourceSignature, key, library } = target;
     // Use the checked source selected in the workbench even after an online request.
@@ -941,9 +1102,11 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     const language = file.languageCode || file.language || intakeSubtitleLanguage(file.name);
     validateIntakeSubtitle(file, code);
     checkOpen();
+    const expectedVideoStat = fs.lstatSync(source, { bigint: true, throwIfNoEntry: false });
     requireSubtitleSource(target);
+    if (!expectedVideoStat?.isFile()) throw intakeError("视频已发生变化，请重新扫描");
     assertNoIntakeConflict(database(), source, library?.workId || 0);
-    const controller = library ? null : new AbortController();
+    const controller = library?.localId != null ? null : new AbortController();
     const write = { ...target, controller, bundle: copySource?.bundle || bundle };
     if (copySource) {
       requireSubtitleSource(copySource.video);
@@ -958,10 +1121,15 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       const roots = library ? targetRoots : sourcePathRoots(source);
       const writeSignal = controller ? AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]) : signal;
       const result = await writeSubtitleBesideVideo({ path: source, size: sourceSignature[2] }, file.bytes,
-        { language, name: file.name, roots, signal: writeSignal, onTemporaryFile: (file) => { write.temporaryKey = pathKey(file); } });
+        { language, name: file.name, roots, signal: writeSignal, expectedVideoStat,
+          beforePublish: library && library.localId == null ? (target) => assertUnindexed(database(), target) : undefined,
+          onTemporaryFile: (file) => { write.temporaryKey = pathKey(file); } });
       if (library) {
         requireSubtitleSource(target);
-        if (library.id != null && indexIntakeSubtitle(database(), library, checkedPath(result.path, roots), relativeFromRoot)) onIndexChanged();
+        if (library.id != null) {
+          const indexed = indexIntakeSubtitle(database(), library, checkedPath(result.path, roots), relativeFromRoot);
+          if (indexed || subtitleIndexRefreshPending) refreshSubtitleIndex();
+        }
       } else if (automatic && result.created) {
         result.signature = signature(regular(checkedPath(result.path, roots)));
       }
@@ -1079,7 +1247,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     const bundle = library ? null : await selectedPackage({}, incoming(source));
     requireSubtitleSource(target);
     assertNoIntakeConflict(database(), source, library?.workId || 0);
-    if (library) indexedMarkFile(database(), file, library.localId, "info");
+    if (library?.localId != null) indexedMarkFile(database(), file, library.localId, "info");
     else assertUnindexed(database(), file);
     const write = { ...target, bundle, files: [{ source: file }] };
     assertNotPending(write);
@@ -1100,7 +1268,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       signal?.throwIfAborted();
       checkOpen();
       requireSubtitleSource(target);
-      if (library) {
+      if (library?.localId != null) {
         const db = database();
         db.exec("BEGIN IMMEDIATE");
         let removed = false;
@@ -1115,7 +1283,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
           if (removed) fs.copyFileSync(backup, file, fs.constants.COPYFILE_EXCL);
           throw error;
         }
-        onIndexChanged();
+        refreshSubtitleIndex();
       } else {
         assertUnindexed(database(), file);
         removeOwned(file, original, roots);
@@ -1126,14 +1294,21 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
 
   function assertSubtitlesPlanned(plan) {
     if (!usesVolumeQueue(plan)) return;
-    const listed = new Set([...plan.files.filter((item) => item.type === "info" && item.source), ...(plan.subtitleConflicts || [])]
-      .map(({ source }) => pathKey(source)));
+    const planned = [...plan.files.filter((item) => item.type === "info" && item.source && !item.retainedSubtitle), ...(plan.subtitleConflicts || [])];
+    const listed = new Set(planned.map(({ source }) => pathKey(source)));
+    const current = new Set();
     for (const item of plan.files.filter((file) => file.type === "video")) {
       const sources = item.concat ? item.concat.map(({ path }) => path) : [item.source];
-      if (sources.some((source) => subtitleFiles(source, { exclusive: true, preferLongestStem: Boolean(item.concat) })
-        .some(({ file }) => !listed.has(pathKey(file))))) {
-        throw intakeError("源视频增加了外挂字幕，请返回核对并重新提交，让字幕一起迁移");
+      for (const source of sources) {
+        for (const { file } of subtitleFiles(source, { exclusive: true, preferLongestStem: Boolean(item.concat) })) {
+          const key = pathKey(file);
+          if (!listed.has(key)) throw intakeError("源视频增加了外挂字幕，请返回核对并重新提交，让字幕一起迁移");
+          current.add(key);
+        }
       }
+    }
+    if (!plan.bundle && !plan.looseParts && planned.some(({ source }) => !current.has(pathKey(source)) && lstat(source))) {
+      throw intakeError("源外挂字幕的归属已改变，请重新核对");
     }
   }
 
@@ -1209,7 +1384,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     })) throw intakeError("作品必须至少保留一份可读取的馆藏视频");
   }
 
-  function prepareLibraryVideoDiscard(input) {
+  function prepareLibraryVideoDiscard(input, receipt) {
     if (!resolveWork) throw intakeError("单文件删除不可用", 503);
     const work = resolveWork(input.workId);
     const video = work?.videos?.find((item) => String(item.id) === input.videoId);
@@ -1243,7 +1418,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       folder, folderIdentity: identity(lstat(folder)), bindings, files: [], tags: {},
       sourceTrash: path.join(path.dirname(source), `.fh-${id}.discard`) };
     verifyLibraryVideoDiscard(plan);
-    return registerPlan(id, plan, stamp());
+    return registerPlan(id, plan, stamp(), receipt);
   }
 
   async function planSubtitleConflict(db, plan, subtitle, target, jobId) {
@@ -1283,11 +1458,29 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     }
   }
 
-  async function prepare(input = {}) {
+  async function prepareWithReceipt(input = {}, { accountId } = {}) {
+    if (input.idempotencyKey === undefined) return prepare(input);
+    const { idempotencyKey: key, ...request } = input;
+    const reference = prepareReceiptReference(key, accountId);
+    const body = JSON.stringify(request, (_name, value) => value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map((name) => [name, value[name]])) : value);
+    const receipt = { ...reference, hash: createHash("sha256").update(body).digest("hex") };
+    let accepted = preparedJobId(database(), receipt);
+    if (accepted) return presentPreparedJob(accepted);
+    try { return await prepare(request, receipt); }
+    catch (error) {
+      // Another prepare may have registered while this request inspected the files.
+      accepted = preparedJobId(database(), receipt);
+      if (accepted) return presentPreparedJob(accepted);
+      throw error;
+    }
+  }
+
+  async function prepare(input, receipt) {
     const action = input.action;
     if (!ACTIONS.has(action)) throw intakeError("请选择处理方式", 400);
-    if (action === "discardLibraryVideo") return prepareLibraryVideoDiscard(input);
-    if (action === "mark") return prepareMark(input);
+    if (action === "discardLibraryVideo") return prepareLibraryVideoDiscard(input, receipt);
+    if (action === "mark") return prepareMark(input, receipt);
     const source = incoming(input.path);
     const sourceStat = regular(source);
     if (sourceStat.nlink !== 1) throw intakeError("源文件已有多个硬链接，请先核对归属");
@@ -1338,7 +1531,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         quarantine: path.join(path.dirname(folder), `.fh-${id}.discard`),
         videos: files.filter((item) => VIDEO.test(item.relative)).length, files: files.length };
       if (!bundle) plan.sourceTrash = path.join(path.dirname(source), `.fh-${id}.discard`);
-      return registerPlan(id, plan, createdAt);
+      return registerPlan(id, plan, createdAt, receipt);
     }
     if (action !== "discard") {
       if (!code) throw intakeError("请先确认番号", 400);
@@ -1352,9 +1545,11 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       if (action === "new") {
         if (catalog.videos.length || catalog.works.length > 1) throw intakeError("这个番号已有馆藏或多个索引归属，请先对照已有记录");
         const hasActorChoice = Boolean(input.actorFolder || input.actorName);
+        const reviewedDetailUrl = intakeDetailUrl(input.detailUrl);
         plan.meta = currentMetadata(code, catalog);
-        if (!plan.meta && hasActorChoice) {
-          const detailUrl = intakeDetailUrl(input.detailUrl) || intakeDetailUrl(metadata.get(workCodeKey(code))?.value.detailUrl);
+        if (reviewedDetailUrl && intakeDetailUrl(plan.meta?.detailUrl) !== reviewedDetailUrl) plan.meta = null;
+        if (!plan.meta && (hasActorChoice || reviewedDetailUrl)) {
+          const detailUrl = reviewedDetailUrl || intakeDetailUrl(metadata.get(workCodeKey(code))?.value.detailUrl);
           const refreshed = await lookupMetadata({ path: source, code, detailUrl: detailUrl || undefined });
           plan.meta = refreshed.metadata;
           catalog = catalogForIntake(db, code);
@@ -1366,15 +1561,21 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
           : options.length === 1 ? options[0] : null;
         if (!plan.actor && hasActorChoice) throw intakeError("归档选项已变化，请重新查询资料并选择归档目录");
         if (!plan.actor) throw intakeError("请选择要归档的人物目录", 400);
+        plan.actorShareKey = shareKey(plan.actor.folder);
         const actorStat = fs.lstatSync(plan.actor.folder, { bigint: true, throwIfNoEntry: false });
         plan.actorIdentity = identity(actorStat)?.map(Number) ?? null;
         plan.actorExactIdentity = exactDirectoryIdentity(actorStat);
         plan.workId = catalog.works[0]?.id || null;
         const base = nameForIntake(plan.actor.folder, code, plan.meta.title, {}, ".mp4").slice(0, -4);
         plan.folder = checkedPath(path.join(plan.actor.folder, `${plan.tags.a ? "[A]." : ""}${base.slice(0, 115)}`), targetRoots);
-        if (lstat(plan.folder)) {
+        const folderStat = fs.lstatSync(plan.folder, { bigint: true, throwIfNoEntry: false });
+        if (folderStat) {
           assertNotPending(plan, id);
-          throw intakeError("目标作品目录已存在，请先核对该目录");
+          plan.folderExactIdentity = exactDirectoryIdentity(folderStat);
+          if (!plan.folderExactIdentity) throw targetFolderConflict(plan);
+          plan.folderIdentity = identity(folderStat).map(Number);
+          plan.reuseFolder = true;
+          plan.retainedInfo = reusableTargetAssets(db, plan).find(({ target }) => path.basename(target).toLowerCase() === "info.txt")?.target;
         }
       } else {
         const { selected, folder, flat, oldPath, oldSignature } = targetForExisting(catalog, input, action);
@@ -1411,7 +1612,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
           const base = nameForIntake(folder, code, plan.meta.title, {}, ".mp4").slice(0, -4);
           plan.folder = checkedPath(path.join(folder, `${plan.tags.a ? "[A]." : ""}${base.slice(0, 115)}`), targetRoots);
           plan.folderIdentity = null;
-          assertFlatReplacementFolderFree(db, plan.folder);
+          assertFlatReplacementFolderFree(db, plan);
         } else if (plan.tags.a && !hasLocalWorkMarkerPrefix(path.basename(folder))) {
           const first = db.prepare("SELECT id FROM local_works WHERE work_id=? ORDER BY id LIMIT 1").get(plan.workId);
           if (first?.id !== plan.localId) throw intakeError("该作品有多个目录，请在目标作品详情中单独设置 [A]");
@@ -1457,6 +1658,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         if (subtitleTargets.has(key)) throw intakeError("目标有同名字幕，请先核对字幕再迁移");
         subtitleTargets.add(key);
         if (lstat(destination)) {
+          if (plan.reuseFolder) throw intakeError(`目标有同名字幕，请核对 ${destination}`);
           const conflict = await planSubtitleConflict(db, plan, side, destination, id);
           (plan.subtitleConflicts ||= []).push(conflict);
           if (!conflict.backup) continue;
@@ -1474,23 +1676,25 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
             retainedSubtitle: true, linkOnly: true, indexId: row?.id ?? null, fileId: row?.file_id ?? null });
         }
       }
-      if (action === "new") plan.files.push({ type: "info", target: path.join(plan.folder, "info.txt"), content: metadataInfo(plan.meta, code) });
+      if (action === "new" && !plan.retainedInfo) {
+        plan.files.push({ type: "info", target: path.join(plan.folder, "info.txt"), content: metadataInfo(plan.meta, code) });
+      }
       for (const [index, item] of plan.files.entries()) item.temp = path.join(plan.folder, `.fh-${id}-${index}.part`);
       assertNoIntakeConflict(db, plan.folder, plan.workId);
     }
-    return registerPlan(id, plan, createdAt);
+    return registerPlan(id, plan, createdAt, receipt);
   }
 
-  function prepareMark(input) {
+  function prepareMark(input, receipt) {
     const db = database();
     const code = intakeCode("", input.code);
     const target = targetForExisting(catalogForIntake(db, code), input, "mark");
     if (!same(target.oldSignature, input.oldSignature)) throw intakeError("馆藏视频已改变，请重新对照");
     const name = nameWithIntakeMarks(target.oldPath, input.tags || {}, filenameFlags(target.oldPath));
-    return prepareMarkPlan(target, code, name);
+    return prepareMarkPlan(target, code, name, null, receipt);
   }
 
-  function prepareMarkPlan({ selected, folder, oldPath, oldSignature }, code, name, correction = null) {
+  function prepareMarkPlan({ selected, folder, oldPath, oldSignature }, code, name, correction = null, receipt) {
     const db = database();
     const newStem = path.parse(name).name;
     const localId = Number(selected.local_work_id), workId = Number(selected.work.id);
@@ -1516,7 +1720,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     assertNoIntakeConflict(db, folder, workId);
     const old = { id: Number(selected.id), path: oldPath, fileId: selected.file_id, signature: oldSignature };
     return registerPlan(id, { action: "mark", code, source: oldPath, sourceSignature: oldSignature, folder, folderIdentity: identity(lstat(folder)),
-      localId, workId, old, files, tags: correction?.tags || {}, ...(correction ? { correction } : {}) }, stamp());
+      localId, workId, old, files, tags: correction?.tags || {}, ...(correction ? { correction } : {}) }, stamp(), receipt);
   }
 
   function resolveMarkerVideo(workId, videoId) {
@@ -1592,22 +1796,108 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     return { videoId, ...wanted, changed: true, ...readVideoMarkerJob(workId, job.id) };
   }
 
-  function registerPlan(id, plan, createdAt) {
+  function prepareReceiptReference(key, accountId) {
+    if (typeof key !== "string" || !PREPARE_KEY.test(key)) throw intakeError("入库预览请求标识无效", 400);
+    return { account: accountId ? `account:${accountId}` : "guest", key };
+  }
+
+  function prepareReceipt(key, { accountId } = {}) {
+    checkOpen();
+    const { account } = prepareReceiptReference(key, accountId);
+    // A receipt check can be the first intake request to a legacy database.
+    const db = getDb();
+    if (!initialized.has(db) && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='media_intake_prepare_receipts'").get()) {
+      throw intakeError("未找到入库预览回执", 404);
+    }
+    const row = db.prepare(`SELECT job.* FROM media_intake_prepare_receipts AS receipt
+      LEFT JOIN media_intake_jobs AS job ON job.id = receipt.job_id
+      WHERE receipt.owner = ? AND receipt.request_key = ?`).get(account, key);
+    if (!row) throw intakeError("未找到入库预览回执", 404);
+    if (!row.id) throw intakeError("原入库预览已移除，请重新预览", 410);
+    return present(decodeJob(row), readQueue(db));
+  }
+
+  function preparedJobId(db, { account, key, hash }) {
+    const row = db.prepare(`SELECT request_hash,job_id FROM media_intake_prepare_receipts
+      WHERE owner=? AND request_key=?`).get(account, key);
+    if (!row) return null;
+    if (row.request_hash !== hash) throw intakeError("入库预览请求已用于其他内容");
+    return row.job_id;
+  }
+
+  function presentPreparedJob(id) {
+    const row = database().prepare("SELECT * FROM media_intake_jobs WHERE id=?").get(id);
+    if (!row) throw intakeError("原入库预览已移除，请重新预览");
+    return present(decodeJob(row));
+  }
+
+  function registerPlan(id, plan, createdAt, receipt) {
     checkOpen();
     if (!plan.missingSource) requireSame(plan.source, plan.sourceSignature);
     assertNotPending(plan, id);
-    database().prepare("INSERT INTO media_intake_jobs (id,state,plan_json,created_at,updated_at) VALUES (?,'prepared',?,?,?)")
+    const db = database();
+    const insert = () => db.prepare("INSERT INTO media_intake_jobs (id,state,plan_json,created_at,updated_at) VALUES (?,'prepared',?,?,?)")
       .run(id, JSON.stringify(plan), createdAt, createdAt);
-    return present(readJob(id));
+    if (!receipt) {
+      insert();
+      return present(readJob(id));
+    }
+    let accepted;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      accepted = preparedJobId(db, receipt);
+      if (!accepted) {
+        insert();
+        db.prepare(`INSERT INTO media_intake_prepare_receipts (owner,request_key,request_hash,job_id)
+          VALUES (?,?,?,?)`).run(receipt.account, receipt.key, receipt.hash, id);
+      }
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+    return presentPreparedJob(accepted || id);
   }
 
   function requireSame(file, expected) {
     if (!same(signature(regular(file)), expected)) throw intakeError("文件身份已改变，请重新核对");
   }
 
-  function assertFlatReplacementFolderFree(db, folder, { created = false } = {}) {
+  function targetFolderConflict({ code, folder }, reason = "目标作品目录已存在") {
+    return intakeError(`${code} 的${reason}，请核对 ${folder}`);
+  }
+
+  function reusableTargetAssets(db, plan) {
+    const { folder } = plan;
+    const actual = exactDirectoryIdentity(fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false }));
+    if (!same(actual, plan.folderExactIdentity)) throw intakeError("目标作品目录已改变");
+    assertPackageUnindexed(db, folder);
+    const targets = new Map(plan.files.map((item) => [pathKey(item.target), item]));
+    const temps = new Set(plan.files.filter(({ temp }) => temp).map(({ temp }) => pathKey(temp)));
+    const { entries } = snapshotIntakeDirectory(folder, targetRoots, "目标作品", (file) => temps.has(pathKey(file)));
+    const assets = [];
+    for (const { relative, directory } of entries) {
+      if (directory) continue;
+      const target = path.join(folder, relative);
+      const planned = targets.get(pathKey(target));
+      if (planned) {
+        if (!planned.staged) throw targetFolderConflict(plan);
+        // An interrupted publication can leave this job's own links in place.
+        requireStaged(target, planned);
+        continue;
+      }
+      if (VIDEO.test(relative) || EXISTING_LIBRARY_VIDEO.test(relative)) throw targetFolderConflict(plan);
+      if (path.dirname(relative) !== ".") continue;
+      if (EXISTING_LIBRARY_IMAGE.test(relative)) assets.push({ type: "image", target });
+      else if (EXISTING_LIBRARY_INFO.test(relative) || isSubtitleFile(relative)) assets.push({ type: "info", target });
+    }
+    if (plan.retainedInfo && !assets.some(({ target }) => target === plan.retainedInfo)) {
+      throw intakeError("目标目录的原资料文件已改变，请重新核对");
+    }
+    return assets;
+  }
+
+  function assertFlatReplacementFolderFree(db, plan, { created = false } = {}) {
+    const { folder } = plan;
     if ((!created && lstat(folder)) || db.prepare("SELECT 1 FROM local_works WHERE lower(replace(local_path,char(92),'/'))=lower(?)")
-      .get(folder.replaceAll("\\", "/"))) throw intakeError("目标作品目录已存在或已有馆藏记录，请先核对该目录");
+      .get(folder.replaceAll("\\", "/"))) throw targetFolderConflict(plan, "目标作品目录已存在或已有馆藏记录");
   }
 
   function revalidate(job) {
@@ -1641,7 +1931,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       if (plan.flatReplacement) {
         const parent = checkedPath(plan.flatReplacement.parent, targetRoots);
         if (!same(identity(lstat(parent)), plan.flatReplacement.parentIdentity)) throw intakeError("原馆藏视频的所在目录已改变");
-        assertFlatReplacementFolderFree(db, plan.folder, { created: Boolean(plan.folderIdentity) });
+        assertFlatReplacementFolderFree(db, plan, { created: Boolean(plan.folderIdentity) });
       }
       const originals = plan.retained ? [plan.retained] : oldFiles(plan);
       for (const original of originals) {
@@ -1693,19 +1983,39 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         if (!librarySource) assertUnindexed(database(), item.source);
       }
     }
+    return plan.reuseFolder ? reusableTargetAssets(database(), plan) : [];
   }
 
   function createTargetFolder(job) {
     const plan = job.plan;
     if ((plan.action === "new" || plan.flatReplacement) && !plan.folderIdentity) {
       if (!plan.flatReplacement) {
-        checkedPath(plan.actor.folder, targetRoots);
-        const actorStat = lstat(plan.actor.folder);
-        if (plan.actorIdentity && !same(identity(actorStat), plan.actorIdentity)) throw intakeError("人物目录已改变");
-        if (!actorStat) fs.mkdirSync(plan.actor.folder);
-        else if (!actorStat.isDirectory()) throw intakeError("人物目录不可用");
+        const actorFolder = checkedPath(plan.actor.folder, targetRoots);
+        let actorStat = fs.lstatSync(actorFolder, { bigint: true, throwIfNoEntry: false });
+        if (plan.actorIdentity) {
+          const actual = exactDirectoryIdentity(actorStat);
+          const unchanged = plan.actorExactIdentity ? same(actual, plan.actorExactIdentity)
+            : same(identity(actorStat)?.map(Number), plan.actorIdentity);
+          if (!unchanged) {
+            // A reconnect can change the device number while preserving the share and directory file ID.
+            const expectedShare = plannedActorShare(plan);
+            if (!actual || actual[1] !== plan.actorExactIdentity?.[1] || !expectedShare || shareKey(actorFolder) !== expectedShare) {
+              throw intakeError("人物目录已改变");
+            }
+          }
+        }
+        if (!actorStat) {
+          fs.mkdirSync(actorFolder);
+          actorStat = fs.lstatSync(actorFolder, { bigint: true });
+        } else if (!actorStat.isDirectory()) throw intakeError("人物目录不可用");
+        plan.actorIdentity = identity(actorStat).map(Number);
+        plan.actorExactIdentity = exactDirectoryIdentity(actorStat);
       }
-      fs.mkdirSync(plan.folder);
+      try { fs.mkdirSync(plan.folder); }
+      catch (error) {
+        if (error.code === "EEXIST") throw targetFolderConflict(plan);
+        throw error;
+      }
       const stat = fs.lstatSync(plan.folder, { bigint: true });
       plan.folderIdentity = identity(stat).map(Number);
       plan.folderExactIdentity = exactDirectoryIdentity(stat);
@@ -1809,7 +2119,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     const backups = [];
     db.exec("BEGIN IMMEDIATE");
     try {
-      revalidate(job);
+      const retainedFiles = revalidate(job);
       const originals = oldFiles(plan);
       const displaced = [...originals, ...displacedSubtitles(plan)];
       if (plan.action === "replace") for (const old of originals) assertVideoOwner(old.path, old.id);
@@ -1829,7 +2139,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         requireSame(item.target, item.staged);
         published.push(item);
       }
-      job.result = commitIntakeCatalog(db, plan, relativeFromRoot);
+      job.result = commitIntakeCatalog(db, plan, relativeFromRoot, retainedFiles);
       job.state = "committed";
       save(job);
       db.exec("COMMIT");
@@ -1859,6 +2169,17 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
   function finishCommitted(job) {
     const plan = job.plan;
     if (!plan.cleaned) {
+      const sourceRoots = sourcePathRoots(plan.source);
+      const standalone = usesVolumeQueue(plan) && !plan.bundle && !plan.looseParts && !plan.files[0]?.concat;
+      let exclusiveSubtitles;
+      const keepSharedSourceSubtitle = (file) => {
+        if (!standalone) return false;
+        const source = checkedPath(file, sourceRoots);
+        if (!lstat(source)?.isFile() || pathKey(path.dirname(source)) !== pathKey(path.dirname(plan.source))
+          || !subtitleSuffix(path.basename(source), path.basename(plan.source))) return false;
+        exclusiveSubtitles ??= new Set(subtitleFiles(plan.source, { exclusive: true }).map(({ file }) => pathKey(file)));
+        return !exclusiveSubtitles.has(pathKey(source));
+      };
       assertNoIntakeConflict(database(), plan.folder, job.result.workId);
       for (const item of plan.files) requireSame(checkedPath(item.target, targetRoots), item.staged);
       for (const { target, backup, targetSignature } of plan.subtitleConflicts || []) {
@@ -1866,14 +2187,15 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       }
       if (plan.bundle) cleanPackage(job);
       else for (const { source, backup, sourceSignature } of plan.subtitleConflicts || []) {
-        if (backup) continue;
+        if (backup || keepSharedSourceSubtitle(source)) continue;
         assertUnindexed(database(), source);
-        removeOwned(source, sourceSignature, sourcePathRoots(plan.source));
+        removeOwned(source, sourceSignature, sourceRoots);
       }
       for (const item of plan.files) {
-        if (item.source && (!plan.bundle || item.retainedSubtitle)) {
+        if (item.source && (!plan.bundle || item.retainedSubtitle)
+          && (item.type !== "info" || item.retainedSubtitle || !keepSharedSourceSubtitle(item.source))) {
           assertUnindexed(database(), item.source);
-          removeOwned(item.source, item.sourceSignature, plan.action === "mark" || item.retainedSubtitle ? targetRoots : sourcePathRoots(plan.source));
+          removeOwned(item.source, item.sourceSignature, plan.action === "mark" || item.retainedSubtitle ? targetRoots : sourceRoots);
         }
         removeOwned(item.temp, item.staged, targetRoots);
       }
@@ -1911,7 +2233,8 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     } else removeIntakePackage(bundle, incomingRoots, () => save(job));
   }
 
-  function discardSourceVideo(plan) {
+  function discardSourceVideo(job) {
+    const { plan } = job;
     const source = incoming(plan.source, { missing: true });
     const roots = sourcePathRoots(source);
     const subtitles = plan.discardSubtitles || [];
@@ -1923,6 +2246,12 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       if (!exclusive.has(pathKey(file))) throw intakeError("源外挂字幕的归属已改变，请重新核对");
       assertUnindexed(database(), file);
       requireSame(file, sidecar.signature);
+    }
+    if (job.state !== "committed") {
+      // After the first unlink, cancellation cannot restore the original files.
+      const committed = { ...job, state: "committed" };
+      save(committed);
+      job.state = committed.state;
     }
     removeOwned(source, plan.sourceSignature, roots);
     for (const sidecar of subtitles) removeOwned(sidecar.source, sidecar.signature, roots);
@@ -2073,10 +2402,12 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     }
     if (plan.action === "discard") {
       setPhase(progress, "delete");
-      job.state = "working";
-      save(job);
+      if (job.state !== "committed") {
+        job.state = "working";
+        save(job);
+      }
       if (plan.bundle) cleanPackage(job);
-      else discardSourceVideo(plan);
+      else discardSourceVideo(job);
       job.result = { discarded: true };
       job.state = "completed";
       job.error = "";
@@ -2122,7 +2453,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         db.prepare("DELETE FROM media_intake_queue WHERE job_id=?").run(id);
         db.exec("COMMIT"); return true;
       }
-      assertNotPending(job.plan, id);
+      assertNotPending(job.plan, id, job.state === "committed");
       const claims = db.prepare("SELECT owner,updated_at,plan_json FROM media_intake_jobs WHERE owner<>''").all();
       const volumes = new Map();
       let occupied = false;
@@ -2173,7 +2504,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
         const cancellation = active.get(id)?.cancellation;
         active.delete(id);
         if (cancellation) queueMicrotask(() => {
-          try { cancellation.resolve(cancelInactive(id, true)); }
+          try { cancellation.resolve(cancelInactive(id, { remove: true })); }
           catch (error) { cancellation.reject(error); }
         });
       } catch (error) {
@@ -2231,18 +2562,26 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     checkOpen();
     const job = readJob(id);
     if (job.state === "completed" || active.has(id) || ownerAlive(job.owner, job.updatedAt)) return present(job);
+    const db = database();
+    const queued = db.prepare("SELECT 1 FROM media_intake_queue WHERE job_id=?");
+    // An accepted queue entry is already a receipt and does not need a new write claim.
+    if (queued.get(id)) {
+      const waiting = readQueue();
+      return present(readJob(id), waiting);
+    }
     const disk = diskFor(job.plan);
     if (disk) {
-      const db = database();
       db.exec("BEGIN IMMEDIATE");
       try {
         const current = readJob(id);
-        if (current.state !== "completed" && !ownerAlive(current.owner, current.updatedAt) && !db.prepare("SELECT 1 FROM media_intake_queue WHERE job_id=?").get(id)) {
-          assertNotPending(current.plan, id);
-          const previousDisk = current.plan.disk?.key;
-          if (current.plan.action === "new" && current.plan.folderIdentity
-            && previousDisk?.startsWith("smb:") && previousDisk !== disk.key) {
-            throw intakeError("目标网络共享已改变，请放弃并重新核对");
+        if (current.state !== "completed" && !ownerAlive(current.owner, current.updatedAt) && !queued.get(id)) {
+          assertNotPending(current.plan, id, current.state === "committed");
+          if (current.plan.action === "new") {
+            const expectedShare = plannedActorShare(current.plan);
+            if (expectedShare && expectedShare !== disk.key) {
+              throw intakeError("目标网络共享已改变，请放弃并重新核对");
+            }
+            current.plan.actorShareKey = expectedShare;
           }
           if (current.state !== "committed") assertSubtitlesPlanned(current.plan);
           current.plan.disk = disk;
@@ -2305,13 +2644,15 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     }
     for (const { file } of cleanup) assertUnindexed(db, file);
     for (const { file, expected, exact } of cleanup) removeOwned(file, expected, targetRoots, exact);
-    if ((plan.action === "new" || plan.flatReplacement) && plan.folderIdentity && same(identity(lstat(plan.folder)), plan.folderIdentity)) {
+    if (!plan.reuseFolder && (plan.action === "new" || plan.flatReplacement) && plan.folderIdentity
+      && same(identity(lstat(plan.folder)), plan.folderIdentity)) {
       try { fs.rmdirSync(plan.folder); } catch (error) { if (error.code !== "ENOTEMPTY") throw error; }
     }
   }
 
-  function cancel(id, { remove = false } = {}) {
+  function cancel(id, { remove = false, preparedOnly = false } = {}) {
     checkOpen();
+    if (preparedOnly === true) return cancelInactive(id, { remove: true, preparedOnly: true });
     const running = active.get(id);
     if (running?.cancellation) return running.cancellation.promise;
     if (running) {
@@ -2321,22 +2662,41 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
       running.controller.abort(intakeError("任务已取消，可重新核对源文件"));
       return running.cancellation.promise;
     }
-    return cancelInactive(id, remove === true);
+    return cancelInactive(id, { remove: remove === true });
   }
 
-  function cancelInactive(id, remove) {
+  function cancelInactive(id, { remove, preparedOnly = false }) {
+    if (!JOB_ID.test(String(id))) throw intakeError("迁移记录不存在", 404);
     const db = database();
+    const receiptForJob = db.prepare("SELECT receipt_json FROM media_intake_cancel_receipts WHERE job_id=?");
+    const saved = receiptForJob.get(id);
+    if (saved) return JSON.parse(saved.receipt_json);
+
     db.exec("BEGIN IMMEDIATE");
     let job, receipt;
     try {
+      // A concurrent cancellation may have published its receipt before this write claim.
+      const recorded = receiptForJob.get(id);
+      if (recorded) {
+        receipt = JSON.parse(recorded.receipt_json);
+        db.exec("COMMIT");
+        return receipt;
+      }
       job = readJob(id);
+      if (preparedOnly && (job.state !== "prepared" || db.prepare("SELECT 1 FROM media_intake_queue WHERE job_id=?").get(id))) {
+        throw intakeError("预览已不处于待确认状态，原任务已保留。");
+      }
       if (active.has(id) || ownerAlive(job.owner, job.updatedAt)) throw intakeError("任务已开始执行，不能取消");
       const wasQueued = db.prepare("DELETE FROM media_intake_queue WHERE job_id=?").run(id).changes;
       if (remove || !wasQueued || job.state === "prepared") {
+        if (job.state === "committed" && job.plan.action === "discard") throw intakeError("源视频丢弃已开始，只能重试收尾");
         if (!["prepared", "blocked", "working"].includes(job.state)) throw intakeError("这个任务已写入馆藏，不能取消");
         const retainedFiles = job.state !== "prepared" ? abandon(job) : undefined;
         db.prepare("DELETE FROM media_intake_jobs WHERE id=?").run(id);
-        receipt = { id, cancelled: true, ...(retainedFiles ? { retainedFiles } : {}) };
+        const { action, bundle, looseParts, source, code, sourceSignature } = job.plan;
+        const standaloneSource = !bundle && !looseParts && action !== "mark" && action !== "discardLibraryVideo";
+        receipt = { id, cancelled: true, ...(retainedFiles ? { retainedFiles } : {}),
+          ...(standaloneSource && sourceSignature ? { source, code, sourceSignature } : {}) };
         db.prepare("INSERT INTO media_intake_cancel_receipts (job_id,receipt_json) VALUES (?,?)").run(id, JSON.stringify(receipt));
         db.prepare(`DELETE FROM media_intake_cancel_receipts WHERE sequence <= (
           SELECT sequence FROM media_intake_cancel_receipts ORDER BY sequence DESC LIMIT 1 OFFSET ?
@@ -2379,7 +2739,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     if (targetRoots.some((root) => typeof file === "string" && path.isAbsolute(file) && inside(path.resolve(file), root))) {
       target = checkedPath(file, targetRoots);
       regular(target);
-      if (input.subtitleMode === true) librarySubtitleVideo(target);
+      if (input.subtitleMode === true) librarySubtitleVideo(target, { exactPath: true });
       else if (!database().prepare("SELECT 1 FROM local_files WHERE lower(replace(file_path,char(92),'/'))=lower(?) AND file_type='video'")
         .get(target.replaceAll("\\", "/"))) throw intakeError("未找到这个馆藏视频", 404);
     } else target = incoming(file);
@@ -2400,7 +2760,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     discardStats,
     scan: (input) => track(() => scan(input)), compare: (input, options) => track(() => compare(input, options)),
     metadata: (input) => track(() => lookupMetadata(input)),
-    "metadata-batch": (input) => track(() => lookupMetadataBatch(input)), prepare: (input) => track(() => prepare(input)),
+    "metadata-batch": (input) => track(() => lookupMetadataBatch(input)), prepare: (input, options) => track(() => prepareWithReceipt(input, options)),
     "subtitle-source": (input) => track(() => subtitleSource(input)),
     "subtitle-search": (input, options) => track(() => subtitleSearch(input, options)),
     "subtitle-files": (input, options) => track(() => subtitleLanguageFiles(input, options)),
@@ -2413,19 +2773,30 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     readVideoMarkers, readVideoMarkerJob, correctVideoMarkers,
     list: () => {
       const db = database();
-      const recent = db.prepare("SELECT id FROM media_intake_jobs ORDER BY created_at DESC LIMIT 30").all().map(({ id }) => id);
+      // Keep older jobs visible after a recent transition while preserving the history's creation order.
+      const recent = db.prepare(`SELECT id FROM (
+        SELECT id,created_at FROM media_intake_jobs ORDER BY updated_at DESC,id DESC LIMIT 30
+      ) ORDER BY created_at DESC,id DESC`).all().map(({ id }) => id);
       const waiting = readQueue();
       const owned = db.prepare("SELECT id,owner,updated_at FROM media_intake_jobs WHERE owner<>''").all()
         .filter((row) => ownerAlive(row.owner, row.updated_at)).map(({ id }) => id);
+      const finishing = db.prepare("SELECT id,plan_json FROM media_intake_jobs WHERE state='committed'").all()
+        .filter(({ plan_json }) => hasPublishedFilesToClean(JSON.parse(plan_json))).map(({ id }) => id);
       const read = db.prepare("SELECT * FROM media_intake_jobs WHERE id=?");
-      return [...new Set([...active.keys(), ...owned, ...waiting.map((entry) => entry.id), ...recent])]
+      return [...new Set([...active.keys(), ...owned, ...waiting.map((entry) => entry.id), ...recent, ...finishing])]
         .map((id) => read.get(id)).filter(Boolean).map((row) => present(decodeJob(row), waiting));
     },
-    detail: jobDetail, start: pump, beginStop,
+    detail: jobDetail, prepareReceipt, start: pump, beginStop,
     async close() {
       beginStop();
       await Promise.allSettled([...active.values()].map(({ promise }) => promise).concat([...pending, subtitleProvider.stop?.()]));
-      flushCompletions();
+      const deadline = performance.now() + STOP_RECEIPT_WAIT_MS;
+      while (completions.size && !flushCompletions()) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) break;
+        await delay(Math.min(remaining, STOP_RECEIPT_RETRY_MS));
+      }
+      if (completions.size) throw new Error("洗版任务终态回执未保存，重启后请核对迁移记录");
     }
   };
 
@@ -2433,6 +2804,7 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     if (closing) return;
     closing = true;
     clearTimeout(retryTimer);
+    clearTimeout(subtitleIndexRefreshTimer);
     metadataBatch?.abort();
     subtitleProvider.beginStop?.();
   }

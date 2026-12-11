@@ -2,11 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { collectionRunnerSourceUrl } from "./store.js";
 
 const TASK_STATUSES = new Set(["queued", "running", "cancelling", "succeeded", "failed", "cancelled"]);
 const ACTIVE_TASK_STATUSES = new Set(["queued", "running", "cancelling"]);
 const TASK_MODES = new Set(["collect", "test"]);
 const MAX_TASK_HISTORY = 200;
+const TASK_HISTORY_ORDER = "COALESCE(NULLIF(finished_at, ''), created_at) DESC, created_at DESC, id DESC";
 
 export const BUILTIN_NOVEL_ADAPTERS = Object.freeze([
   Object.freeze({
@@ -117,34 +119,50 @@ export function createNovelCollectionStore({ dbPath } = {}) {
 
   function updateAdapter(id, input = {}) {
     const current = getAdapter(id);
-    if (!current) throw httpError(404, "适配器不存在");
+    const expectedUpdatedAt = input.expectedUpdatedAt;
+    if (!current) {
+      if (expectedUpdatedAt !== undefined) throw adapterChangeConflict();
+      throw httpError(404, "适配器不存在");
+    }
     if (current.system) throw httpError(405, "内置适配器不可修改，请新建自定义适配器");
+    if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updatedAt) throw adapterChangeConflict();
     const normalized = normalizeCustomAdapter({ ...current, ...input, config: { ...current.config, ...(input.config || {}) } });
-    getDb()
+    // Consecutive saves must get different version values even in the same millisecond.
+    const updatedAt = new Date(Math.max(Date.now(), (Date.parse(current.updatedAt) || 0) + 1)).toISOString();
+    const saved = getDb()
       .prepare(
         `
         UPDATE novel_collection_adapters
         SET name = ?, description = ?, match_hosts_json = ?, config_json = ?, updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND updated_at = ?
+        RETURNING *
       `
       )
-      .run(
+      .get(
         normalized.name,
         normalized.description,
         JSON.stringify(normalized.matchHosts),
         JSON.stringify(normalized.config),
-        new Date().toISOString(),
-        current.id
+        updatedAt,
+        current.id,
+        current.updatedAt
       );
-    return getAdapter(current.id);
+    if (!saved) throw adapterChangeConflict();
+    return publicCustomAdapter(saved);
   }
 
-  function deleteAdapter(id) {
+  function deleteAdapter(id, { expectedUpdatedAt } = {}) {
     const current = getAdapter(id);
+    if (current?.system) throw httpError(405, "内置适配器不可删除");
+    if (expectedUpdatedAt !== undefined && (!current || expectedUpdatedAt !== current.updatedAt)) throw adapterChangeConflict("delete");
     if (!current) return null;
-    if (current.system) throw httpError(405, "内置适配器不可删除");
-    const result = getDb().prepare("DELETE FROM novel_collection_adapters WHERE id = ?").run(current.id);
-    return result.changes ? current : null;
+    const version = expectedUpdatedAt ?? null;
+    const deleted = getDb().prepare(`
+      DELETE FROM novel_collection_adapters WHERE id = ? AND (? IS NULL OR updated_at = ?)
+      RETURNING *
+    `).get(current.id, version, version);
+    if (!deleted && version !== null) throw adapterChangeConflict("delete");
+    return deleted ? publicCustomAdapter(deleted) : null;
   }
 
   function resolveAdapter(urlValue, requestedId = "") {
@@ -171,24 +189,28 @@ export function createNovelCollectionStore({ dbPath } = {}) {
     return getDb()
       .prepare(`SELECT * FROM novel_collection_tasks
         ORDER BY CASE WHEN (CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') ELSE '' END) = 'unknown' THEN 0 ELSE 1 END,
-          created_at DESC LIMIT ?`)
+          ${TASK_HISTORY_ORDER} LIMIT ?`)
       .all(safeLimit)
-      .map(publicTask);
+      .map((row) => publicTask(row));
   }
 
-  function getTask(id) {
+  function getTask(id, expectedRunId) {
     const row = getDb().prepare("SELECT * FROM novel_collection_tasks WHERE id = ?").get(String(id || ""));
-    return row ? publicTask(row) : null;
+    const task = row ? publicTask(row) : null;
+    if (expectedRunId !== undefined && task?.runId !== expectedRunId) {
+      throw Object.assign(httpError(409, "采集任务已变更，请核对最新状态后再操作。"), { code: "NOVEL_COLLECTION_RUN_CHANGED" });
+    }
+    return task;
   }
 
   function findReusableTask(input = {}) {
-    const startUrl = normalizeHttpUrl(input.url || input.startUrl);
+    const sourceUrls = collectionTaskUrlAliases(normalizeHttpUrl(input.url || input.startUrl));
     const mode = TASK_MODES.has(String(input.mode || "")) ? String(input.mode) : "collect";
     const row = getDb()
       .prepare(
         `
         SELECT * FROM novel_collection_tasks
-        WHERE start_url = ? AND mode = ?
+        WHERE start_url IN (${sourceUrls.map(() => "?").join(", ")}) AND mode = ?
         ORDER BY
           CASE WHEN (CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') ELSE '' END) = 'unknown' THEN -1
                WHEN status IN ('queued', 'running', 'cancelling') THEN 0 ELSE 1 END,
@@ -197,11 +219,71 @@ export function createNovelCollectionStore({ dbPath } = {}) {
         LIMIT 1
       `
       )
-      .get(startUrl, mode);
+      .get(...sourceUrls, mode);
     return row ? publicTask(row) : null;
   }
 
-  function createTask(input = {}) {
+  function recordTaskCreation(input, accountId, submit) {
+    const key = input.idempotencyKey;
+    if (key === undefined) return submit();
+    const owner = creationReceiptOwner(key, accountId);
+    const mode = TASK_MODES.has(String(input.mode || "")) ? String(input.mode) : "collect";
+    const hash = crypto.createHash("sha256").update(JSON.stringify([
+      normalizeHttpUrl(input.url || input.startUrl), mode, cleanText(input.name, 120),
+      String(input.adapterId || "").trim(), input.options ? normalizeTaskOptions(input.options, mode) : null
+    ])).digest("hex");
+    return taskWriteTransaction(database => {
+      const saved = findTaskCreationReceipt(database, owner, key);
+      if (saved) {
+        if (saved.request_hash !== hash) throw httpError(409, "采集任务请求标识已用于其他内容");
+        return publicTaskCreationReceipt(saved);
+      }
+      const result = submit();
+      database.prepare(`INSERT INTO novel_collection_creation_receipts (owner, request_key, request_hash, task_id, run_id)
+        VALUES (?, ?, ?, ?, ?)`).run(owner, key, hash, result.task.id, result.task.runId);
+      return result;
+    });
+  }
+
+  function taskCreationReceipt(key, { accountId } = {}) {
+    const owner = creationReceiptOwner(key, accountId);
+    const saved = findTaskCreationReceipt(getDb(), owner, key);
+    return saved ? publicTaskCreationReceipt(saved) : null;
+  }
+
+  function creationReceiptOwner(key, accountId) {
+    if (typeof key !== "string" || !/^[a-f0-9]{32}$/u.test(key)) throw httpError(400, "采集任务请求标识无效");
+    return accountId ? `account:${accountId}` : "guest";
+  }
+
+  function findTaskCreationReceipt(database, owner, key) {
+    return database.prepare(`SELECT request_hash, task_id, run_id FROM novel_collection_creation_receipts
+      WHERE owner = ? AND request_key = ?`).get(owner, key);
+  }
+
+  function publicTaskCreationReceipt(saved) {
+    const receipt = { taskId: saved.task_id, runId: saved.run_id };
+    const task = getTask(receipt.taskId);
+    if (task?.runId !== receipt.runId) return { ok: true, replayed: true, retired: true, receipt };
+    return { ok: true, task, reused: true, resumed: false, alreadyActive: ACTIVE_TASK_STATUSES.has(task.status), replayed: true, receipt };
+  }
+
+  function taskWriteTransaction(operation) {
+    const database = getDb();
+    // A versioned creation wraps the same retry admission and its receipt in one transaction.
+    if (database.isTransaction) return operation(database);
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation(database);
+      database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try { database.exec("ROLLBACK"); } catch {}
+      throw error;
+    }
+  }
+
+  function createTask(input = {}, { expectedBook } = {}) {
     const resolved = resolveAdapter(input.url || input.startUrl, input.adapterId);
     const mode = TASK_MODES.has(String(input.mode || "")) ? String(input.mode) : "collect";
     const options = normalizeTaskOptions(input.options || {}, mode);
@@ -226,7 +308,7 @@ export function createNovelCollectionStore({ dbPath } = {}) {
         JSON.stringify(resolved.adapter),
         resolved.url,
         mode,
-        JSON.stringify(options),
+        JSON.stringify({ ...options, expectedBook, runId: crypto.randomUUID() }),
         "等待执行",
         now,
         now
@@ -235,70 +317,55 @@ export function createNovelCollectionStore({ dbPath } = {}) {
     return getTask(id);
   }
 
-  function updateTaskDefinition(id, input = {}) {
-    const current = requireTask(id);
-    const resolved = resolveAdapter(input.url || input.startUrl || current.startUrl, input.adapterId || current.adapterId);
-    const mode = TASK_MODES.has(String(input.mode || "")) ? String(input.mode) : current.mode;
-    const options = normalizeTaskOptions(input.options || current.options || {}, mode);
-    const name = cleanText(input.name, 120) || current.name || `${mode === "test" ? "测试" : "采集"}：${resolved.adapter.name}`;
-    getDb()
-      .prepare(
+  function prepareTaskRun(id, {
+    expectedRunId, adapter: retryAdapter, input = {}, resolved, checkpointCount = 0, expectedBook, stageCheckpoint
+  } = {}) {
+    return taskWriteTransaction(database => {
+      const current = getTask(id, expectedRunId);
+      if (!current) throw httpError(404, "采集任务不存在");
+      if (["running", "cancelling"].includes(current.status)) throw httpError(409, "任务正在运行");
+      const adapter = retryAdapter || getAdapter(current.adapterId) || current.adapterSnapshot;
+      if (!adapter) throw httpError(400, "任务缺少可用适配器");
+      const mode = resolved && TASK_MODES.has(String(input.mode || "")) ? String(input.mode) : current.mode;
+      const options = resolved ? normalizeTaskOptions(input.options || current.options, mode) : current.options;
+      const name = resolved
+        ? cleanText(input.name, 120) || current.name || `${mode === "test" ? "测试" : "采集"}：${adapter.name}`
+        : current.name;
+      const now = new Date().toISOString();
+      const progressTotal = checkpointCount ? Math.max(current.progressTotal, checkpointCount) : 0;
+      const message = checkpointCount ? `等待从已保存的 ${checkpointCount} 章继续` : "等待执行";
+      database.prepare(
         `
         UPDATE novel_collection_tasks
-        SET name = ?, adapter_id = ?, adapter_name = ?, adapter_snapshot_json = ?,
-            start_url = ?, mode = ?, options_json = ?, updated_at = ?
-        WHERE id = ?
-      `
-      )
-      .run(
-        name,
-        resolved.adapter.id,
-        resolved.adapter.name,
-        JSON.stringify(resolved.adapter),
-        resolved.url,
-        mode,
-        JSON.stringify(options),
-        new Date().toISOString(),
-        current.id
-      );
-    return getTask(current.id);
-  }
-
-  function prepareTaskRun(id, { preserveCheckpoint = false } = {}) {
-    const current = requireTask(id);
-    if (["running", "cancelling"].includes(current.status)) throw httpError(409, "任务正在运行");
-    const currentAdapter = getAdapter(current.adapterId);
-    const adapter = currentAdapter || current.adapterSnapshot;
-    if (!adapter) throw httpError(400, "任务缺少可用适配器");
-    const now = new Date().toISOString();
-    const checkpointCount = preserveCheckpoint ? current.checkpointCount : 0;
-    const checkpointUpdatedAt = preserveCheckpoint ? current.checkpointUpdatedAt : "";
-    const progressTotal = preserveCheckpoint ? Math.max(current.progressTotal, checkpointCount) : 0;
-    const message = checkpointCount ? `等待从已保存的 ${checkpointCount} 章继续` : "等待执行";
-    getDb()
-      .prepare(
-        `
-        UPDATE novel_collection_tasks
-        SET adapter_name = ?, adapter_snapshot_json = ?, status = 'queued',
+        SET name = ?, adapter_id = ?, adapter_name = ?, adapter_snapshot_json = ?, start_url = ?, mode = ?,
+            options_json = ?, status = 'queued',
             progress_current = ?, progress_total = ?, message = ?, book_id = '',
             result_json = '{}', error = '', log_tail = '', started_at = '', finished_at = '',
             checkpoint_count = ?, checkpoint_updated_at = ?,
             updated_at = ?
         WHERE id = ?
       `
-      )
-      .run(
+      ).run(
+        name,
+        resolved ? adapter.id : current.adapterId,
         adapter.name,
         JSON.stringify(adapter),
+        resolved?.url || current.startUrl,
+        mode,
+        JSON.stringify({ ...options, expectedBook, runId: crypto.randomUUID() }),
         checkpointCount,
         progressTotal,
         message,
         checkpointCount,
-        checkpointUpdatedAt,
+        checkpointCount ? now : "",
         now,
         current.id
       );
-    return getTask(current.id);
+      const task = getTask(current.id);
+      // Keep incompatible files away from the runner before this admission is visible.
+      stageCheckpoint?.();
+      return task;
+    });
   }
 
   function markRunning(id) {
@@ -338,25 +405,29 @@ export function createNovelCollectionStore({ dbPath } = {}) {
   function updateCheckpoint(id, patch = {}) {
     const current = requireTask(id);
     const checkpointCount = clampInteger(patch.count, current.checkpointCount, 0, Number.MAX_SAFE_INTEGER);
+    const progressCurrent = patch.current == null ? null : clampInteger(patch.current, current.progressCurrent, 0, Number.MAX_SAFE_INTEGER);
     const progressTotal = clampInteger(patch.total, current.progressTotal, 0, Number.MAX_SAFE_INTEGER);
     const message = cleanText(patch.message, 500) || current.message;
+    const logTail = patch.logTail == null ? null : cleanLogTail(patch.logTail);
     const now = new Date().toISOString();
     getDb()
       .prepare(
         `
         UPDATE novel_collection_tasks
         SET checkpoint_count = ?, checkpoint_updated_at = ?,
-            progress_current = MAX(progress_current, ?), progress_total = ?,
-            message = ?, updated_at = ?
+            progress_current = COALESCE(?, MAX(progress_current, ?)), progress_total = ?,
+            message = ?, log_tail = COALESCE(?, log_tail), updated_at = ?
         WHERE id = ?
       `
       )
       .run(
         checkpointCount,
-        now,
+        checkpointCount ? now : "",
+        progressCurrent,
         checkpointCount,
         progressTotal,
         message,
+        logTail,
         now,
         current.id
       );
@@ -372,7 +443,7 @@ export function createNovelCollectionStore({ dbPath } = {}) {
     return getTask(current.id);
   }
 
-  function completeTask(id, { bookId = "", result = {}, message = "采集完成", logTail = "" } = {}) {
+  function completeTask(id, { bookId = "", result = {}, message = "采集完成", logTail = "", expectedOperationId = "" } = {}) {
     const now = new Date().toISOString();
     getDb()
       .prepare(
@@ -380,7 +451,8 @@ export function createNovelCollectionStore({ dbPath } = {}) {
         UPDATE novel_collection_tasks
         SET status = 'succeeded', message = ?, book_id = ?, result_json = ?, error = '',
             log_tail = ?, finished_at = ?, updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND (? = '' OR (status = 'failed' AND CASE WHEN json_valid(result_json)
+          THEN json_extract(result_json, '$.outcome') = 'unknown' AND json_extract(result_json, '$.operationId') = ? END))
       `
       )
       .run(
@@ -390,26 +462,31 @@ export function createNovelCollectionStore({ dbPath } = {}) {
         cleanLogTail(logTail),
         now,
         now,
-        String(id || "")
+        String(id || ""), expectedOperationId, expectedOperationId
       );
     return getTask(id);
   }
 
-  function markImportPending(id, { operationId }) {
+  function markImportPending(id, { operationId, receiptVerification }) {
     const current = requireTask(id);
-    const result = { outcome: "unknown", operationId, code: "NOVEL_WRITE_OUTCOME_UNKNOWN" };
-    getDb().prepare("UPDATE novel_collection_tasks SET result_json = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(result), new Date().toISOString(), current.id);
+    const result = { outcome: "unknown", operationId, code: "NOVEL_WRITE_OUTCOME_UNKNOWN", receiptVerification };
+    getDb().prepare("UPDATE novel_collection_tasks SET result_json = ?, message = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(result), "正在导入书库", new Date().toISOString(), current.id);
     return getTask(current.id);
   }
 
   function failTask(id, error, { cancelled = false, logTail = "" } = {}) {
     const now = new Date().toISOString();
     const message = cleanText(error?.message || error, 1500) || (cancelled ? "任务已取消" : "采集失败");
-    const failureResult = error?.outcome === "unknown"
-      ? JSON.stringify({ outcome: "unknown", operationId: String(error.operationId || getTask(id)?.result?.operationId || ""), code: String(error.code || "NOVEL_WRITE_OUTCOME_UNKNOWN") })
-      : error?.outcome === "not_committed" ? "{}" : null;
-    getDb()
+    const db = getDb();
+    let failureResult = error?.outcome === "not_committed" ? "{}" : null;
+    if (error?.outcome === "unknown") {
+      const previous = parseJsonObject(db.prepare("SELECT result_json FROM novel_collection_tasks WHERE id = ?").get(id)?.result_json);
+      const operationId = String(error.operationId || previous.operationId || "");
+      failureResult = JSON.stringify({ outcome: "unknown", operationId, code: String(error.code || "NOVEL_WRITE_OUTCOME_UNKNOWN"),
+        receiptVerification: previous.operationId === operationId ? previous.receiptVerification : undefined });
+    }
+    db
       .prepare(
         `
         UPDATE novel_collection_tasks
@@ -430,8 +507,8 @@ export function createNovelCollectionStore({ dbPath } = {}) {
     return getTask(id);
   }
 
-  function deleteTask(id) {
-    const current = getTask(id);
+  function deleteTask(id, expectedRunId) {
+    const current = getTask(id, expectedRunId);
     if (!current) return null;
     if (ACTIVE_TASK_STATUSES.has(current.status)) throw httpError(409, "运行中或排队中的任务不能删除");
     const result = getDb().prepare("DELETE FROM novel_collection_tasks WHERE id = ?").run(current.id);
@@ -442,20 +519,37 @@ export function createNovelCollectionStore({ dbPath } = {}) {
     return getDb()
       .prepare("SELECT * FROM novel_collection_tasks WHERE status = 'queued' ORDER BY created_at, id")
       .all()
-      .map(publicTask);
+      .map((row) => publicTask(row, { includeExpectedBook: true }));
   }
 
   function recoverInterruptedTasks() {
     const now = new Date().toISOString();
+    const unknownImport = "(CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') END) IS 'unknown'";
+    const acceptedCancellation = `status = 'cancelling' AND NOT (${unknownImport})`;
     getDb()
       .prepare(
         `
         UPDATE novel_collection_tasks
-        SET status = 'failed', message = ?, error = ?, finished_at = ?, updated_at = ?
+        SET status = CASE WHEN ${acceptedCancellation} THEN 'cancelled' ELSE 'failed' END,
+            message = CASE WHEN ${acceptedCancellation} THEN '任务已取消' ELSE '服务重启，任务已中断' END,
+            error = CASE WHEN ${unknownImport} THEN ?
+                         WHEN status = 'cancelling' THEN '' ELSE ? END,
+            finished_at = ?, updated_at = ?
         WHERE status IN ('running', 'cancelling')
       `
       )
-      .run("服务重启，任务已中断", "服务重启，任务已中断，可重新执行", now, now);
+      .run("服务重启，导入结果无法确认。请先核对书库。", "服务重启，任务已中断，可重新执行", now, now);
+  }
+
+  function interruptedImportReceipts() {
+    const rows = getDb().prepare(`SELECT id, result_json, log_tail FROM novel_collection_tasks
+      WHERE status = 'failed' AND mode = 'collect'
+        AND (CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') END) = 'unknown'`).all();
+    return rows.flatMap((row) => {
+      const { operationId, receiptVerification } = parseJsonObject(row.result_json);
+      const { sourceRealm, requestHash, bookId, summary } = receiptVerification || {};
+      return operationId && sourceRealm && requestHash && bookId ? [{ id: row.id, operationId, sourceRealm, requestHash, bookId, summary, logTail: row.log_tail }] : [];
+    });
   }
 
   function summary() {
@@ -487,7 +581,7 @@ export function createNovelCollectionStore({ dbPath } = {}) {
           SELECT id FROM novel_collection_tasks
           WHERE status NOT IN ('queued', 'running', 'cancelling')
             AND (CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') ELSE '' END) IS NOT 'unknown'
-          ORDER BY created_at DESC
+          ORDER BY ${TASK_HISTORY_ORDER}
           LIMIT -1 OFFSET ?
         )
       `
@@ -507,6 +601,7 @@ export function createNovelCollectionStore({ dbPath } = {}) {
     findReusableTask,
     getAdapter,
     getTask,
+    interruptedImportReceipts,
     listAdapters,
     listTasks,
     markCancelling,
@@ -514,12 +609,13 @@ export function createNovelCollectionStore({ dbPath } = {}) {
     markRunning,
     prepareTaskRun,
     queuedTasks,
+    recordTaskCreation,
     recoverInterruptedTasks,
     resolveAdapter,
     summary,
+    taskCreationReceipt,
     updateAdapter,
     updateCheckpoint,
-    updateTaskDefinition,
     updateProgress
   };
 }
@@ -566,6 +662,14 @@ function ensureSchema(db) {
       ON novel_collection_tasks(status, created_at);
     CREATE INDEX IF NOT EXISTS idx_novel_collection_tasks_created
       ON novel_collection_tasks(created_at DESC);
+    CREATE TABLE IF NOT EXISTS novel_collection_creation_receipts (
+      owner TEXT NOT NULL,
+      request_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      PRIMARY KEY (owner, request_key)
+    );
   `);
   const taskColumns = new Set(
     db.prepare("PRAGMA table_info(novel_collection_tasks)").all().map((column) => String(column.name || ""))
@@ -657,8 +761,11 @@ function publicCustomAdapter(row) {
   };
 }
 
-function publicTask(row) {
+function publicTask(row, { includeExpectedBook } = {}) {
   const status = TASK_STATUSES.has(row.status) ? row.status : "failed";
+  const result = parseJsonObject(row.result_json);
+  delete result.receiptVerification;
+  const { expectedBook, runId, ...options } = parseJsonObject(row.options_json);
   return {
     id: row.id,
     name: row.name || "",
@@ -667,13 +774,17 @@ function publicTask(row) {
     adapterSnapshot: parseJsonObject(row.adapter_snapshot_json),
     startUrl: row.start_url || "",
     mode: TASK_MODES.has(row.mode) ? row.mode : "collect",
-    options: parseJsonObject(row.options_json),
+    // Existing records keep a stable identity until their next admission.
+    runId: typeof runId === "string" && runId ? runId : "legacy",
+    options,
+    ...(includeExpectedBook && expectedBook ? { expectedBook } : {}),
     status,
+    canCancel: status === "queued" || (status === "running" && result.outcome !== "unknown"),
     progressCurrent: Number(row.progress_current || 0),
     progressTotal: Number(row.progress_total || 0),
     message: row.message || "",
     bookId: row.book_id || "",
-    result: parseJsonObject(row.result_json),
+    result,
     error: row.error || "",
     logTail: row.log_tail || "",
     checkpointCount: Number(row.checkpoint_count || 0),
@@ -722,6 +833,17 @@ function normalizeHttpUrl(value) {
   if (!parsed.hostname) throw httpError(400, "网页地址缺少域名");
   parsed.hash = "";
   return parsed.toString();
+}
+
+function collectionTaskUrlAliases(startUrl) {
+  const sourceUrl = collectionRunnerSourceUrl(startUrl);
+  const queryStart = sourceUrl.indexOf("?");
+  const pathEnd = queryStart < 0 ? sourceUrl.length : queryStart;
+  const lastSegment = sourceUrl.slice(sourceUrl.lastIndexOf("/", pathEnd - 1) + 1, pathEnd);
+  const aliases = [sourceUrl];
+  if (!lastSegment.includes(";")) aliases.push(`${sourceUrl.slice(0, pathEnd)};${sourceUrl.slice(pathEnd)}`);
+  // Look up the possible stored spellings through the start_url index.
+  return queryStart < 0 ? [...aliases, ...aliases.map((url) => `${url}?`)] : aliases;
 }
 
 function urlObject(value) {
@@ -781,4 +903,9 @@ function httpError(statusCode, message) {
   const error = new Error(message);
   error.statusCode = statusCode;
   return error;
+}
+
+function adapterChangeConflict(action = "edit") {
+  const nextStep = action === "delete" ? "请核对最新配置后再删除" : "请关闭窗口后重新编辑";
+  return Object.assign(httpError(409, `适配器已变更或移除，${nextStep}。`), { code: "NOVEL_COLLECTION_ADAPTER_CHANGED" });
 }

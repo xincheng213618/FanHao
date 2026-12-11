@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { createNovelStore } from "../src/modules/novels/server/store.js";
 import { routeNovelApi } from "../src/modules/novels/server/routes.js";
+import { createNovelsRuntime } from "../src/modules/novels/server/runtime.js";
 
 // Real SQLite and the actual Python scanner, exclusively synthetic temporary
 // files. Deliberately does not invoke verify_novel_storage's real-library checks.
@@ -137,6 +138,42 @@ test("every public book DTO and empty/list/catalog envelope carries the persiste
   const fromCollection = store.importCollectedBook(collected); assert.equal(fromCollection.sourceRealm, realm); assert.equal(fromCollection.book.sourceRealm, realm);
 });
 
+test("author detail opens the exact scanned name returned by the author list", async () => {
+  const { dbPath } = newStore();
+  const { sourceRoot, file } = sourceFixture();
+  const prefix = "𠮷𩸽".repeat(19) + "联合署名";
+  const complete = `${prefix}卷二${"𠮷".repeat(36)}`;
+  assert.equal(prefix.length, 80);
+  assert.equal([...complete].length, 80);
+  assert.ok(complete.length > 80);
+  fs.writeFileSync(file, `作者：${prefix}\n\n${text}`, "utf8");
+  fs.writeFileSync(path.join(sourceRoot, "longer-name.txt"), `作者：${complete}\n\n${text}`, "utf8");
+  scan(dbPath, ["--root", sourceRoot]);
+  const runtime = createNovelsRuntime({
+    dbPath, projectRoot: root,
+    sendJson: (response, status, data) => Object.assign(response, { status, data }),
+    notFound: (response) => { response.status = 404; },
+    collectionServiceFactory: () => ({ start: async () => {}, stop: async () => {} })
+  });
+  const get = async (suffix = "") => {
+    const response = {};
+    assert.equal(await runtime.routeApi({ method: "GET" }, response, new URL(`http://synthetic.invalid/api/novels/authors${suffix}`)), true);
+    assert.equal(response.status, 200);
+    return response.data;
+  };
+  try {
+    await runtime.start();
+    const authors = (await get()).authors.map(author => author.name);
+    assert.deepEqual(new Set(authors), new Set([prefix, complete]), "the real scanner and author list expose both names");
+    for (const author of authors) {
+      const detail = await get(`/${encodeURIComponent(author)}`);
+      const title = author === prefix ? "synthetic" : "longer-name";
+      assert.deepEqual({ profile: detail.author.name, books: detail.books.map(book => [book.author, book.title]) },
+        { profile: author, books: [[author, title]] }, "author detail must not select a different person sharing the same prefix");
+    }
+  } finally { await runtime.stop(); }
+});
+
 test("existing v4 database receives one ID without changing books, progress or unknown metadata", ({ factory }) => {
   const { store, dbPath } = newStore(factory); const book = store.uploadBook(upload).book;
   store.saveProgress(book.id, { chapterIndex: 1, scrollRatio: 0.7 });
@@ -220,6 +257,85 @@ test("actual DELETE route forwards the matching realm and deletes the intended b
   assert.equal(store.bookMeta(current.book.id), null); assert.equal(store.summary().sourceRealm, current.sourceRealm);
 });
 
+test("direct DELETE evaluates its realm and captures its tombstone after obtaining a writer lock", async ({ factory, route }) => {
+  async function deleteAfter(beforeLock, target, book) {
+    const original = DatabaseSync.prototype.exec;
+    let interleaved = false;
+    DatabaseSync.prototype.exec = function (statement, ...args) {
+      if (!interleaved && statement === "BEGIN IMMEDIATE") {
+        interleaved = true;
+        beforeLock();
+      }
+      return original.call(this, statement, ...args);
+    };
+    try {
+      const response = await deleteThroughRoute(target, book.id, book.sourceRealm, route);
+      assert.equal(interleaved, true, "the independent SQLite write won before DELETE obtained its lock");
+      return response;
+    } finally { DatabaseSync.prototype.exec = original; }
+  }
+
+  const changed = newStore(factory);
+  const book = changed.store.importCollectedBook(collected).book;
+  changed.store.saveProgress(book.id, { chapterIndex: 1, scrollRatio: .25 });
+  changed.store.updateBookMetadata(book.id, { summary: "Keep the other library's correction" });
+  const otherRealm = newStore(factory).store.writeIdentity();
+  let winningSnapshot;
+  const foreign = await deleteAfter(() => {
+    sql(changed.dbPath, db => db.prepare("UPDATE novel_meta SET value=? WHERE key='library_id'").run(otherRealm.slice("server:".length)));
+    winningSnapshot = snapshot(changed.dbPath);
+  }, changed.store, book);
+
+  const edited = newStore(factory);
+  const editable = edited.store.importCollectedBook(collected).book;
+  const editor = factory({ dbPath: edited.dbPath });
+  const correctedTitle = "删除取得写锁前已校正的书名";
+  let matching;
+  try {
+    matching = await deleteAfter(() => { editor.updateBookMetadata(editable.id, { title: correctedTitle }); }, edited.store, editable);
+  } finally { editor.invalidate(); }
+  assert.deepEqual([foreign.status, matching.body.deleted?.title], [409, correctedTitle]);
+  assert.equal(foreign.body.code, "NOVEL_BOOK_REALM_CHANGED");
+  assert.deepEqual(snapshot(changed.dbPath), winningSnapshot, "the foreign-realm conflict leaves books, progress, overrides and deletion records intact");
+  assert.equal(changed.store.bookMeta(book.id).sourceRealm, otherRealm);
+  assert.equal(matching.status, 200);
+  assert.equal(sql(edited.dbPath, db => db.prepare("SELECT title FROM novel_book_deletions WHERE book_id=?").get(editable.id).title, true), correctedTitle);
+  assert.equal(edited.store.bookMeta(editable.id), null);
+});
+
+test("actual PATCH route rejects foreign-realm edits and accepts matching and legacy updates", async ({ factory, route = routeNovelApi }) => {
+  const oldLibrary = newStore(factory), currentLibrary = newStore(factory);
+  const old = oldLibrary.store.importCollectedBook(collected);
+  const { store, dbPath } = currentLibrary;
+  const current = store.importCollectedBook(collected);
+  assert.equal(old.book.id, current.book.id);
+  async function patch(sourceRealm, body) {
+    const url = new URL(`http://synthetic.invalid/api/novels/${current.book.id}`);
+    if (sourceRealm !== undefined) url.searchParams.set("sourceRealm", sourceRealm);
+    const responses = [];
+    assert.equal(await route({ method: "PATCH" }, {}, url, {
+      novelStore: store,
+      requireLocalAdmin: () => true,
+      readJsonBody: async () => body,
+      sendJson: (_res, status, payload) => responses.push({ status, payload })
+    }), true);
+    assert.equal(responses.length, 1);
+    return responses[0];
+  }
+  const before = snapshot(dbPath);
+  const rejected = await patch(old.sourceRealm, { title: "Foreign draft" });
+  assert.equal(rejected.status, 409, "a same-ID book from a different library cannot be corrected");
+  assert.equal(rejected.payload.code, "NOVEL_BOOK_REALM_CHANGED");
+  assert.deepEqual(snapshot(dbPath), before);
+  const updated = await patch(current.sourceRealm, { title: "Current book correction" });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.payload.book.title, "Current book correction");
+  const legacy = await patch(undefined, { summary: "Legacy client update" });
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.payload.book.summary, "Legacy client update");
+  assert.equal(legacy.payload.book.title, updated.payload.book.title, "a partial legacy update must preserve the accepted title");
+});
+
 test("legacy TXT downloads remain read-only and do not allocate a library identity", ({ factory }) => {
   const { store, dbPath } = newStore(factory), id = store.uploadBook(upload).book.id;
   sql(dbPath, db => db.prepare("DELETE FROM novel_meta WHERE key = 'library_id'").run());
@@ -254,6 +370,53 @@ function startTxtDownload(store, id, { blockHeader = false } = {}) {
   });
   return { response, request };
 }
+
+test("TXT download keeps a complete Unicode character at the filename boundary", async ({ factory }) => {
+  const { store } = newStore(factory);
+  for (const [prefixLength, retained] of [[174, "🎐"], [175, ""]]) {
+    const prefix = "x".repeat(prefixLength);
+    const title = `${prefix}🎐尾`;
+    const book = store.uploadBook({ ...upload, title }).book;
+    assert.equal(book.title, title, "the full original title is valid in SQLite");
+    const { response, request } = startTxtDownload(store, book.id);
+    assert.equal(await request, true);
+    assert.equal(response.status, 200);
+    assert.ok(response.headers["Content-Disposition"].endsWith(`filename*=UTF-8''${encodeURIComponent(`${prefix}${retained}.txt`)}`));
+    assert.equal(response.body, `${title}\n\n${text}\n`);
+  }
+});
+
+test("Python-imported chapter text after a NUL remains visible in reading, search and TXT export", async ({ factory }) => {
+  const { store, dbPath } = newStore(factory);
+  const source = sourceFixture();
+  const suffix = "𠀀星后的可读正文。";
+  fs.writeFileSync(source.file, `第一章 开始\n\n前半段\0${suffix}\n\n第二章 继续\n\n第二章未受影响。`, "utf8");
+  scan(dbPath, ["--root", source.sourceRoot]);
+  const book = store.listBooks(new URL("http://synthetic.invalid/api/novels")).books[0];
+  const storedContent = () => sql(dbPath, db => JSON.parse(db.prepare(`SELECT json_quote(content) AS quoted
+    FROM novel_chapters WHERE book_id=? AND chapter_index=1`).get(book.id).quoted), true);
+  const originalContent = storedContent();
+  assert.ok(originalContent.includes(`\0${suffix}`), "the actual Python scanner persisted the raw tail");
+  const before = snapshot(dbPath);
+  const chapter = {};
+  assert.equal(await routeNovelApi({ method: "GET" }, chapter, new URL(`http://synthetic.invalid/api/novels/${book.id}/chapters/1`), {
+    novelStore: store,
+    notFound: () => assert.fail("the scanned chapter must exist"),
+    sendJson: (target, status, data) => Object.assign(target, { status, data })
+  }), true);
+  const matches = store.searchBookText(book.id, { query: suffix }).matches;
+  const { response, request } = startTxtDownload(store, book.id);
+  assert.equal(await request, true);
+  assert.deepEqual([chapter.data.chapter.content.includes(suffix), matches.length, response.body.includes(suffix)], [true, 1, true]);
+  assert.equal(chapter.status, 200);
+  assert.equal(chapter.data.chapter.content, originalContent);
+  assert.equal(response.status, 200);
+  assert.equal(matches[0].index, 1);
+  assert.ok(response.body.includes("第二章未受影响。"));
+  assert.equal(response.body.includes("\0"), false, "plain-text downloads must leave out the embedded control character");
+  assert.equal(storedContent(), originalContent);
+  assert.deepEqual(snapshot(dbPath), before, "recovering visible text does not rewrite the scanned library");
+});
 
 test("TXT download retains the original title and chapters across an edit and reimport before body streaming", async ({ factory }) => {
   const { store, dbPath } = newStore(factory);
@@ -333,6 +496,67 @@ test("Python-created library keeps the same UUID through Node reads, full rescan
   fs.writeFileSync(fixture.file, text + "\n\n第三章 末尾\n\n合成追加正文。", "utf8");
   scan(dbPath, ["--file", fixture.file, "--source-root", fixture.sourceRoot, "--book-id", book.id], { source: pythonSource });
   assert.equal(metadata(dbPath, "library_id"), id); assert.equal(store.bookMeta(book.id).book.sourceRealm, realm); assert.equal(store.bookMeta(book.id).book.chapterCount, 3);
+});
+
+test("a full TXT scan preserves the newest update time for corrected books", async () => {
+  const { dbPath } = newStore();
+  const { sourceRoot, file } = sourceFixture();
+  scan(dbPath, ["--root", sourceRoot]);
+  const runtime = createNovelsRuntime({
+    dbPath, projectRoot: root, readJsonBody: async ({ body }) => body,
+    sendJson: (response, status, data) => Object.assign(response, { status, data }),
+    notFound: (response) => { response.status = 404; },
+    collectionServiceFactory: () => ({ start: async () => {}, stop: async () => {} })
+  });
+  const request = async (method, suffix, body, status = 200) => {
+    const response = {};
+    assert.equal(await runtime.routeApi({ method, body }, response, new URL(`http://synthetic.invalid/api/novels${suffix}`)), true);
+    assert.equal(response.status, status, response.data?.error);
+    return response.data;
+  };
+  try {
+    await runtime.start();
+    const [local] = (await request("GET", "")).books;
+    const localCorrection = (await request("PATCH", `/${local.id}`, { title: "本地校正书名" })).book;
+    const category = "合成排序分类";
+    const uploaded = (await request("POST", "/upload", { ...upload, category }, 201)).book;
+    const corrected = (await request("PATCH", `/${uploaded.id}`, { title: "上传校正书名" })).book;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const companion = (await request("POST", "/upload", { ...upload, category, title: "排序对照" }, 201)).book;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const nextText = `${text}\n\n第三章 末尾\n\n合成追加正文。`;
+    const reimported = (await request("POST", `/${uploaded.id}/reimport`, { text: nextText })).book;
+    assert.ok(Date.parse(corrected.updatedAt) < Date.parse(companion.updatedAt));
+    assert.ok(Date.parse(companion.updatedAt) < Date.parse(reimported.updatedAt));
+    const latestUploads = async () => (await request("GET", `?${new URLSearchParams({ category, sort: "updated" })}`)).books;
+    const before = await latestUploads();
+    assert.deepEqual(before.map(book => book.id), [uploaded.id, companion.id]);
+    fs.writeFileSync(file, nextText, "utf8");
+    // The scanner records time to the second; cross the next tick deliberately.
+    await new Promise(resolve => setTimeout(resolve, 1001 - Date.now() % 1000));
+    scan(dbPath, ["--root", sourceRoot]);
+
+    const after = await latestUploads();
+    const rescanned = (await request("GET", `/${local.id}?catalog=0`)).book;
+    const currentChapter = (await request("GET", `/${local.id}/chapters/3`)).chapter;
+    assert.equal(rescanned.title, localCorrection.title);
+    assert.notEqual(rescanned.catalogRevision, local.catalogRevision);
+    assert.deepEqual({ order: after.map(book => book.id), uploaded: after.find(book => book.id === uploaded.id)?.updatedAt,
+      local: rescanned.updatedAt }, { order: [uploaded.id, companion.id], uploaded: reimported.updatedAt, local: currentChapter.updatedAt },
+      "a root rescan must keep the newer content time on both visited and unvisited corrected books");
+
+    const laterCorrection = (await request("PATCH", `/${local.id}`, { author: "新校正作者" })).book;
+    const parseTime = Date.parse(currentChapter.updatedAt) - 1000;
+    const olderWithOffset = new Date(parseTime + 8 * 3600_000).toISOString().replace(".000Z", "+08:00");
+    assert.ok(olderWithOffset > laterCorrection.updatedAt && Date.parse(olderWithOffset) < Date.parse(laterCorrection.updatedAt));
+    const parsedBeforeCorrection = scannerSource.replace("return datetime.now(timezone.utc).astimezone().isoformat(timespec=\"seconds\")",
+      `return ${JSON.stringify(olderWithOffset)}`);
+    assert.notEqual(parsedBeforeCorrection, scannerSource);
+    scan(dbPath, ["--root", sourceRoot], { source: parsedBeforeCorrection });
+    const correctedAfterScan = (await request("GET", `/${local.id}?catalog=0`)).book;
+    assert.equal(correctedAfterScan.author, laterCorrection.author);
+    assert.equal(correctedAfterScan.updatedAt, laterCorrection.updatedAt, "a newer correction wins even when the older parse time sorts later as text");
+  } finally { await runtime.stop(); }
 });
 
 test("a complete scan retires only missing files in its roots, preserving other sources and recovery anchors", ({ factory, pythonSource }) => {

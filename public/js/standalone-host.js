@@ -70,11 +70,11 @@ async function loadCurrentModule(view) {
     };
   }
   if (view === "manga") {
-    const module = await import("../modules/photos/manga-page.js?v=20261113-manga-shelf-filters-01");
+    const module = await import("../modules/photos/manga-page.js?v=20261202-manga-shelf-01");
     return { createPage: module.createMangaPage, view };
   }
   if (view === "novels") {
-      const module = await import("../modules/novels/novel-page.js?v=20261120-novel-resume-01");
+      const module = await import("../modules/novels/novel-page.js?v=20261202-novel-chapter-retry-01");
     return { createPage: module.createNovelPage, view };
   }
   if (view === "music") {
@@ -124,6 +124,7 @@ function createHost({ api, els, initialParams, pages, state, startupOverview }) 
     page = pages.createPage({
       ...shared,
       startupOverview,
+      galleryListRoute: () => routeUrl(currentRouteSnapshot({ galleryMediaId: "" }), { initialParams }),
       clearPersonSelection: () => {
         state.selectedPersonId = null;
         state.selectedPerson = null;
@@ -228,6 +229,10 @@ function createHost({ api, els, initialParams, pages, state, startupOverview }) 
       const parent = replacing ? samePhotoTarget && previous?.photoListParent : nextPhotoListParent;
       if (parent) historyState.photoListParent = parent;
       if (replacing && url === currentUrl && previous?.photoListPosition) historyState.photoListPosition = previous.photoListPosition;
+    }
+    if (next.view === "manga" && replacing && url === currentUrl && previous?.mangaDirectory
+        && next.mangaComicId === previous.mangaComicId && next.mangaChapterIndex === previous.mangaChapterIndex) {
+      historyState.mangaDirectory = previous.mangaDirectory;
     }
     nextPhotoListParent = null;
     if (replacing) {
