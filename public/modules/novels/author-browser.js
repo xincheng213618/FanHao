@@ -1,5 +1,33 @@
 const NOVEL_AUTHOR_PAGE_SIZE = 48;
 
+function pageNumber(value) {
+  return typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+}
+
+function validAuthor(author) {
+  if (typeof author?.name !== "string" || !author.name.trim()) return false;
+  return [author.bookCount, author.chapterCount].every(value => {
+    const count = pageNumber(value ?? 0);
+    return Number.isSafeInteger(count) && count >= 0;
+  });
+}
+
+function authorPageTotal(data, spec) {
+  const total = pageNumber(data?.total);
+  // A short page is valid and an empty page can signal a shrinking library.
+  // Check every row before replacing the accepted page or its cursor.
+  if (!Array.isArray(data?.authors) || data.authors.length > NOVEL_AUTHOR_PAGE_SIZE
+      || !Number.isSafeInteger(total) || total < 0
+      || (data.offset != null && pageNumber(data.offset) !== spec.offset)
+      || (data.query != null && data.query !== spec.query)
+      || (data.sort != null && data.sort !== spec.sort)
+      || (data.authors.length && spec.offset + data.authors.length > total)
+      || !data.authors.every(validAuthor)) {
+    throw new Error("作者列表数据不完整，请重试。");
+  }
+  return total;
+}
+
 export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose }) {
   let dialog = null, controller = null, lifetime = null, requestId = 0;
   let applied = null, failed = null, busy = false, composing = false;
@@ -38,8 +66,7 @@ export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose
     try {
       const data = await api(`/api/novels/authors?${params}`, { signal: controller.signal });
       if (!current() || id !== requestId) return;
-      if (!Array.isArray(data.authors) || data.authors.length > NOVEL_AUTHOR_PAGE_SIZE || !Number.isFinite(Number(data.total))) throw new Error("作者列表数据不完整，请重试。");
-      const total = Math.max(0, Number(data.total)), offset = Math.max(0, Number(data.offset ?? spec.offset));
+      const total = authorPageTotal(data, spec), offset = spec.offset;
       if (!data.authors.length && total > 0 && offset >= total && offset > 0 && !spec.clamped) {
         const last = Math.floor((total - 1) / NOVEL_AUTHOR_PAGE_SIZE) * NOVEL_AUTHOR_PAGE_SIZE;
         const history = [...spec.history.filter(value => value < last), last];
@@ -51,7 +78,6 @@ export function createNovelAuthorBrowser({ api, isCurrent, selectAuthor, onClose
       results.textContent = "";
       status.textContent = `${spec.query ? `“${spec.query}” · ` : "全库 · "}${!total ? "没有匹配的作者" : !data.authors.length ? `此页暂无作者（共 ${total} 位），可返回上一页或重新搜索。` : `显示 ${offset + 1}–${offset + data.authors.length} / ${total} 位作者`}`;
       for (const author of data.authors) {
-        if (!String(author.name || "").trim()) continue;
         const row = document.createElement("li"), button = document.createElement("button");
         button.type = "button"; button.className = "novel-author-result";
         const name = document.createElement("strong"), count = document.createElement("span");

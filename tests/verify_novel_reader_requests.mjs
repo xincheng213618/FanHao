@@ -2371,8 +2371,23 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
             return button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
           }), true, "the retry must be reachable without scrolling past the accepted page");
           const authors = [{ name: "Recovered page", bookCount: 1 }];
+          const valid = { authors, total: "60", offset: "48" };
+          for (const invalid of [
+            { offset: 0 }, { offset: 49 }, { offset: "bad" }, { total: null }, { total: 48 }, { total: 50.5 },
+            { sort: "name" }, { query: "different" }, { authors: null }, { authors: [...authors, null] },
+            { authors: [{ name: " " }] }, { authors: [{ name: {} }] },
+            { authors: [{ name: "Wrong", bookCount: -1 }] }, { authors: [{ name: "Wrong", chapterCount: "bad" }] }
+          ]) {
+            const malformed = hold(match, "", { ...valid, ...invalid });
+            try {
+              await retry.press("Enter"); await requested(malformed); await settle(page, malformed);
+              assert(await retry.isVisible(), "an invalid response must leave the failed offset retryable: " + JSON.stringify(invalid));
+              assert(await retained(), "malformed author data must not replace the accepted rows or scroll position");
+              assert.equal(await results.getAttribute("aria-busy"), null);
+            } finally { malformed.release(); held.delete(malformed); }
+          }
           const beforeRetry = countRequests(match);
-          retried = hold(match, "", { authors, total: 60, offset: 48 });
+          retried = hold(match, "", valid);
           await retry.press("Enter"); await requested(retried);
           assert.equal(countRequests(match), beforeRetry + 1, "keyboard retry must repeat exactly the failed offset");
           await settle(page, retried);
