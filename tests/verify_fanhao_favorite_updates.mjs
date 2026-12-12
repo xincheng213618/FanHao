@@ -267,6 +267,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
     if (!baseline) {
       await run("favorite playback preparation follows rapid focus and page restoration", verifyPlaybackFocus);
       await run("person work append skips the reorder index for its mounted prefix", verifyPersonWorkAppendPrefix);
+      await run("work card reorder retains focus and zero-valued IDs", verifyWorkCardReorder);
       await run("person work facets retain their mounted filter controls across publication", verifyPersonFilterSurface);
       await run("1000-card person bulk selection keeps native cards and covers", verifyPersonBulkNativeSelection);
       await run("person bulk selection all reads the loaded local prefix through append", verifyPersonBulkLoadedPrefix);
@@ -338,8 +339,10 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
           await star(page, "f0000").waitFor(); await star(page, "f0001").focus();
           await page.evaluate(() => { window.__favoriteRetained = document.querySelector('[data-work-id="f0001"]'); window.__favoriteFocus = document.activeElement; });
+          const removedCards = await observeRemovedCards(page);
           await releaseMutation(page, pending);
           assert.equal(await page.locator('[data-work-id="f0000"]').count(), 0, "late confirmed unfavorite must remove the matching card from the newer favorites page");
+          assert.deepEqual(await removedCards(), ["f0000"], "a late removal must not detach the other cards, even briefly");
           const retained = await page.evaluate(() => ({ card: __favoriteRetained.isConnected, focus: document.activeElement === __favoriteFocus, button: __favoriteFocus.isConnected, active: document.activeElement?.tagName, label: document.activeElement?.getAttribute("aria-label") }));
           assert(retained.card && retained.focus, `membership reconciliation must preserve other cards and newer button focus: ${JSON.stringify(retained)}`);
           assert.equal(await page.locator("#workGrid .load-more-row").count(), 1, "membership reconciliation must retain the server continuation");
@@ -873,6 +876,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       assert.equal(await selected("f0000").isChecked(), true);
       assert.equal(await selected("f0050").isChecked(), true);
       await card("f0001").evaluate(node => { window.fixtureRetainedFavorite = node; });
+      const removedCards = await observeRemovedCards(page);
       const reads = runtime.reads.length;
       runtime.mutation = null;
       await control("remove").press("Enter");
@@ -884,6 +888,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       assert.equal(await card("f0000").count(), 0);
       assert.equal(await card("f0050").count(), 0);
       assert.equal(await card("f0001").evaluate(node => node === window.fixtureRetainedFavorite), true);
+      assert.deepEqual(await removedCards(), ["f0000", "f0050"], "a batch removal must only detach confirmed members");
       await page.waitForFunction(() => document.activeElement?.dataset.favoriteBatch === "open");
     } finally { await page.close(); }
   }
@@ -914,6 +919,19 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
     let release, arrived;
     const pending = { requested: new Promise(resolve => { arrived = resolve; }), wait: new Promise(resolve => { release = resolve; }), arrived: () => arrived(), release: () => { gates.delete(pending); release(); } };
     gates.add(pending); return pending;
+  }
+  async function observeRemovedCards(page) {
+    await page.evaluate(() => {
+      const removed = [];
+      const observer = new MutationObserver(records => {
+        for (const { removedNodes } of records) {
+          for (const card of removedNodes) if (card.matches?.(".work-card")) removed.push(card.dataset.workId);
+        }
+      });
+      observer.observe(document.querySelector("#workGrid"), { childList: true });
+      window.finishFavoriteRemovals = () => { observer.disconnect(); return removed.sort(); };
+    });
+    return () => page.evaluate(() => window.finishFavoriteRemovals());
   }
   function star(page, id) { return page.locator(`.work-card[data-work-id="${id}"] .favorite-button`); }
   async function clickStar(page, id) {
@@ -1744,6 +1762,42 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
     for (let count = await cards.count(); count < size; count = await cards.count()) await append(count);
     assert.equal(await cards.count(), size);
     return { selector, cards, append };
+  }
+  async function verifyWorkCardReorder() {
+    const page = await newPage(3);
+    try {
+      await page.goto(`${base}/fanhao`);
+      await page.locator(".person-index-card").waitFor();
+      const cases = await page.evaluate(async () => {
+        const { appendWorkCardsInPlace } = await import("/modules/fanhao/features/works/work-page-appender.js?v=20260724-work-pagination-02");
+        return [false, true].map(fallback => {
+          const container = document.createElement("section");
+          if (fallback) container.moveBefore = undefined;
+          document.body.append(container);
+          const createCard = work => {
+            const card = document.createElement("article");
+            card.className = "work-card";
+            card.dataset.workId = work.id;
+            card.append(document.createElement("button"));
+            return card;
+          };
+          const render = ids => appendWorkCardsInPlace({ container, createCard, items: ids.map(id => ({ id })) });
+          render([0, 1, 2]);
+          const first = container.firstElementChild;
+          const button = container.lastElementChild.firstElementChild;
+          button.focus({ preventScroll: true });
+          const append = render([0, 1, 2, 3]);
+          render([2, 0, 3]);
+          const result = { append, focused: document.activeElement === button, retained: first === container.children[1],
+            ids: Array.from(container.children, card => card.dataset.workId) };
+          container.remove();
+          return result;
+        });
+      });
+      for (const result of cases) assert.deepEqual(result, {
+        append: { added: 1, reordered: false }, focused: true, retained: true, ids: ["2", "0", "3"]
+      });
+    } finally { await page.close(); }
   }
   async function verifyPersonWorkAppendPrefix() {
     const page = await newPage(1200);

@@ -27,9 +27,16 @@ export function appendWorkCardsInPlace(options = {}) {
   const added = visibleIds.filter((id) => !cardById.has(id)).length;
   const desiredIds = new Set(visibleIds);
   const viewport = container.ownerDocument.defaultView;
+  const focused = container.ownerDocument.activeElement;
   const anchor = findScrollAnchor(renderedCards, desiredIds, viewport);
   const anchorTop = anchor?.getBoundingClientRect().top;
-  let reference = renderedCards[0] || null;
+  // Remove departed members first. Using one as the insertion point would
+  // detach and reinsert every following card, including the focused one.
+  let reference = null;
+  for (const card of renderedCards) {
+    if (!desiredIds.has(cardId(card))) card.remove();
+    else reference ??= card;
+  }
 
   for (let index = 0; index < visible.length; index += 1) {
     const id = visibleIds[index];
@@ -37,6 +44,8 @@ export function appendWorkCardsInPlace(options = {}) {
     updatePendingCoverIndex(card, index);
     if (card === reference) {
       reference = nextWorkCard(reference);
+    } else if (reference && card.parentNode === container && container.moveBefore) {
+      container.moveBefore(card, reference);
     } else if (reference) {
       container.insertBefore(card, reference);
     } else {
@@ -44,8 +53,9 @@ export function appendWorkCardsInPlace(options = {}) {
     }
   }
 
-  for (const card of renderedCards) {
-    if (!desiredIds.has(cardId(card))) card.remove();
+  // Older WebViews use insertBefore, which can blur a moved control.
+  if (focused && container.ownerDocument.activeElement === container.ownerDocument.body && container.contains(focused)) {
+    focused.focus({ preventScroll: true });
   }
   activateImages(newImages);
   restoreScrollAnchor(anchor, anchorTop, viewport);
@@ -89,7 +99,7 @@ function stableAppendCount(renderedCards, visible) {
 }
 
 function workId(item) {
-  return String(item?.id || "");
+  return String(item?.id ?? "");
 }
 
 function createTrackedCard(item, index, createCard, newImages) {
@@ -111,7 +121,7 @@ function nextWorkCard(card) {
 
 function updatePendingCoverIndex(card, index) {
   const image = card.querySelector("img.progressive-cover-image[data-src]");
-  if (image) image.dataset.coverIndex = String(index);
+  if (image && image.dataset.coverIndex !== String(index)) image.dataset.coverIndex = String(index);
 }
 
 function findScrollAnchor(cards, desiredIds, viewport) {
