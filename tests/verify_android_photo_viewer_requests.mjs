@@ -253,6 +253,47 @@ test("Android photo detail refreshes cached tiles when only the live archive ide
   assert.deepEqual(visiblePhotoUrls(h), cached.images.slice(0, 2).map(image => h.A + image.url));
 });
 
+test("photo tile, retry and viewer agree across archive replacements", async input => {
+  const urls = [];
+  for (const imageRevision of ["12".repeat(12), "34".repeat(12)]) {
+    const h = harness(input);
+    const value = { ...indexedAlbum(), imageRevision };
+    h.verify(value);
+    const tile = h.open(value);
+    const img = tile.querySelector("img");
+    const expected = h.A + value.images[0].url + "?archive=" + imageRevision;
+    assert.equal(h.viewer.current.url, expected);
+    assert.equal(img.dataset.photoSrc, expected, "tile must point at the verified archive");
+    assert.equal(img.dataset.photoRetrySrc, expected);
+    img.dispatchEvent({ type: "error" });
+    tile.click();
+    assert.equal(img.src, expected, "retry must use the same revision");
+    urls.push(img.src.slice(h.A.length));
+  }
+  assert.notEqual(urls[0], urls[1]);
+});
+
+test("cached photo tiles keep revision URLs offline and preserve legacy and custom sources", async input => {
+  const h = harness(input);
+  h.window.navigator.onLine = false;
+  const value = { ...indexedAlbum(), imageRevision: "56".repeat(12) };
+  h.cacheQueue.push({ payload: photoPage(value, 0, 2) });
+  h.networkQueue.push(new Error("Synthetic offline"));
+  await h.factory.renderPhotoDetail(value.id);
+  assert.deepEqual(visiblePhotoUrls(h), value.images.slice(0, 2).map(image => h.A + image.url + "?archive=" + value.imageRevision));
+  for (const [imageRevision, url] of [
+    [undefined, value.images[0].url], ["invalid", value.images[0].url],
+    [value.imageRevision, value.images[0].url + "?signed=original"],
+    [value.imageRevision, "/synthetic/local.webp"], [value.imageRevision, "https://synthetic.invalid/file.webp"],
+    [value.imageRevision, "/_capacitor_file_/synthetic/tile.webp"]
+  ]) {
+    const custom = { ...value, imageRevision, images: [{ index: 1, url }] };
+    const img = h.mount(custom).querySelector("img");
+    assert.equal(img.dataset.photoSrc, absoluteUrl(h.A, url));
+    assert.equal(img.dataset.photoRetrySrc, img.dataset.photoSrc);
+  }
+});
+
 test("Android photo detail ignores a stale first-page refresh after a cached detail rebases", async input => {
   const h = harness(input), staleRefresh = deferred();
   const old = album("old", "cached-archive", 4), fresh = album("fresh", old.id, 1);

@@ -3306,7 +3306,7 @@ export function createChannelViews(context) {
   function createPhotoTile(album, image = {}, sourceImages = [], options = {}) {
     const activeUrl = getActiveUrl();
     const account = captureAccountOwner(activeUrl);
-    const imageUrl = absoluteUrl(activeUrl, image.url);
+    const imageUrl = photoViewerImageUrl(album, image.url, activeUrl);
     const tile = document.createElement("button");
     tile.type = "button";
     tile.className = "photo-preview-tile";
