@@ -3,6 +3,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { createLatestRequestGate } from "../public/modules/fanhao/latest-request.js";
 import { createPeoplePage } from "../public/modules/fanhao/people-page.js";
+import { createPlaybackPrefetch } from "../public/modules/fanhao/playback-prefetch.js";
 import { createPrefetchCache } from "../public/modules/fanhao/prefetch-cache.js";
 import { createSearchRequestService } from "../public/modules/fanhao/search-request-service.js";
 import { createCodePrefixPage } from "../public/modules/fanhao/code-prefix-page.js";
@@ -76,6 +77,48 @@ async function verifyPrefetchBudget() {
   assert.equal((await expired).data, null);
   assert(expiring.calls[0].signal.aborted, "TTL expiry must cancel the transport, not only discard its reference");
   assert.equal(shortCache.entries.size, 0);
+}
+
+async function verifyPlaybackPrefetch() {
+  const transport = deferredApi({ ignoreAbort: true });
+  const prefetch = createPlaybackPrefetch({ api: transport.api });
+  const intents = Array.from({ length: 40 }, (_, index) => prefetch.prepare("work " + index));
+  assert.equal(transport.calls.length, 2, "rapid focus changes must not flood playback preparation");
+  const activation = prefetch.prepare("work 39");
+  transport.calls[0].resolve({ videoId: "first" });
+  await flush();
+  assert.equal(transport.calls[2].path, "/api/works/work%2039/playback-prewarm",
+    "the latest card should get the next opening without probing skipped cards");
+  transport.calls[2].resolve({ videoId: "last" });
+  assert.deepEqual(await activation, { videoId: "last" });
+  assert.deepEqual(await prefetch.prepare("work 39"), { videoId: "last" });
+  assert.equal(transport.calls.length, 3, "activation and repeat visits should reuse the prepared result");
+  prefetch.clear();
+  assert(transport.calls[1].signal.aborted);
+  assert.deepEqual((await Promise.all(intents)).filter(Boolean), [{ videoId: "first" }, { videoId: "last" }]);
+  const again = prefetch.prepare("work 1");
+  const cancelled = prefetch.prepare("work 2");
+  prefetch.cancel("work 2");
+  assert.equal(await cancelled, null, "leaving the last queued card should drop its pending request");
+  transport.calls[1].resolve({ videoId: "stale" });
+  await flush();
+  assert.equal(transport.calls.length, 4);
+  transport.calls[3].resolve({ videoId: "new" });
+  assert.deepEqual(await again, { videoId: "new" });
+  assert(transport.peak() <= 2, "a transport ignoring cancellation still occupies its request slot");
+  prefetch.clear();
+
+  const reads = [];
+  const recent = createPlaybackPrefetch({ cacheLimit: 2, api: async path => {
+    reads.push(path);
+    if (reads.length === 1) throw new Error("retry");
+    return path;
+  } });
+  assert.equal(await recent.prepare("A"), null);
+  for (const id of ["A", "B", "A", "C", "A", "B"]) await recent.prepare(id);
+  assert.deepEqual(reads.map(path => path.split("/")[3]), ["A", "A", "B", "C", "B"],
+    "failed calls should retry and cache hits should retain the most recently used work");
+  recent.clear();
 }
 
 async function verifySearchRequests() {
@@ -847,6 +890,7 @@ async function verifyCatalogRequests() {
 }
 
 await verifyPrefetchBudget();
+await verifyPlaybackPrefetch();
 await verifySearchRequests();
 verifyWorkSearchComposition();
 await verifySearchPaginationOwnership();

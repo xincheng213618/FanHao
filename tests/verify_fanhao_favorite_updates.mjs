@@ -265,6 +265,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       } finally { await page.close(); }
     });
     if (!baseline) {
+      await run("favorite playback preparation follows rapid focus and page restoration", verifyPlaybackFocus);
       await run("person work append skips the reorder index for its mounted prefix", verifyPersonWorkAppendPrefix);
       await run("person work facets retain their mounted filter controls across publication", verifyPersonFilterSurface);
       await run("1000-card person bulk selection keeps native cards and covers", verifyPersonBulkNativeSelection);
@@ -625,6 +626,45 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   } finally {
     for (const pending of gates) pending.release();
     await browser?.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+  }
+  async function verifyPlaybackFocus() {
+    const page = await newPage(12, true);
+    try {
+      await page.addInitScript(() => {
+        const fetch = window.fetch.bind(window);
+        window.__warmReads = [];
+        window.fetch = (path, options) => {
+          const id = /^\/api\/works\/([^/]+)\/playback-prewarm$/.exec(path)?.[1];
+          if (!id) return fetch(path, options);
+          return new Promise(resolve => __warmReads.push({ id, signal: options.signal,
+            release: () => resolve(Response.json({ ok: true, workId: id })) }));
+        };
+      });
+      await page.goto(base + "/fanhao/favorites");
+      await star(page, "f0011").waitFor({ state: "attached" });
+      const ids = await page.evaluate(() => {
+        const covers = [...document.querySelectorAll(".work-card-main[data-playback-work-id]")];
+        for (const cover of covers) cover.focus({ preventScroll: true });
+        return covers.map(cover => cover.dataset.playbackWorkId);
+      });
+      assert.equal(ids.length, 12);
+      const reads = () => page.evaluate(() => __warmReads.map(read => read.id));
+      assert.deepEqual(await reads(), ids.slice(0, 2), "focus changes must respect the playback prefetch limit");
+      await page.evaluate(() => __warmReads[0].release());
+      await page.waitForFunction(() => __warmReads.length === 3);
+      assert.deepEqual(await reads(), [ids[0], ids[1], ids.at(-1)], "the focused card must have priority over skipped cards");
+      await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        document.querySelector(".work-card-main[data-playback-work-id]").focus({ preventScroll: true });
+      });
+      assert(await page.evaluate(() => __warmReads.slice(1, 3).every(read => read.signal.aborted)));
+      assert.equal((await reads()).length, 3, "page restoration must count old requests until they actually settle");
+      await page.evaluate(() => __warmReads[1].release());
+      await page.waitForFunction(() => __warmReads.length === 4);
+      assert.equal((await reads()).at(-1), ids[0], "returning to a cached page must permit a fresh playback preparation");
+      await page.evaluate(() => __warmReads.forEach(read => read.release()));
+    } finally { await page.close(); }
   }
   async function newPage(count, favorites = false, width = 1280, ignoreFavoriteAbort = false) {
     runtime = { works: Array.from({ length: count }, (_, index) => ({ id: `f${String(index).padStart(4, "0")}`, title: `Synthetic ${String(index).padStart(4, "0")}`, remoteCoverUrl: `/fixture-cover/${index}.svg`, videoCount: 1, playableCount: 1 })), favorites: new Set(), coverRequests: 0, lastCoverAt: 0, reads: [], posts: 0, mutation: null, libraryRead: null };

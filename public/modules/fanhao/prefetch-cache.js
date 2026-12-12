@@ -40,9 +40,16 @@ export function createPrefetchCache({ limit = 8, ttlMs = 60_000, concurrency = 2
     }
   }
 
-  function prefetch(key, load) {
+  function prefetch(key, load, { latestOnly = false } = {}) {
+    if (latestOnly) clear((other, entry) => other !== key && !entry.started);
     const cached = entries.get(key);
-    if (cached?.expiresAt > Date.now()) return cached.promise;
+    if (cached?.expiresAt > Date.now()) {
+      if (latestOnly) {
+        entries.delete(key);
+        entries.set(key, cached);
+      }
+      return cached.promise;
+    }
     remove(key);
     let resolve;
     const entry = {
@@ -85,7 +92,7 @@ export function createPrefetchCache({ limit = 8, ttlMs = 60_000, concurrency = 2
   }
 
   function clear(predicate = () => true) {
-    for (const key of entries.keys()) if (predicate(key)) remove(key);
+    for (const [key, entry] of entries) if (predicate(key, entry)) remove(key);
   }
 
   return { entries, prefetch, consume, clear };

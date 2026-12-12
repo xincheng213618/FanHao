@@ -4270,6 +4270,7 @@ window.addEventListener("fanhao:account-invalidated", () => {
 });
 
 window.addEventListener("pagehide", () => {
+  playbackPrefetch.clear();
   if (!state.routeReady || state.restoringRoute || isAndroidClient) return;
   const route = currentRouteSnapshot();
   if (isWorkBrowseRoute(route)) rememberWorkBrowse(route, captureWorkListPosition());
