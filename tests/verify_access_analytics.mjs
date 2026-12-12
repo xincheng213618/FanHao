@@ -47,7 +47,8 @@ async function verifyAccessStatsClient() {
     [`#access${key}`, Object.assign(new EventTarget(), { textContent: "", innerHTML: "", disabled: false })]));
   const { "#accessNetwork": network, "#accessVisitorRows": rows, "#accessStatus": status,
     "#accessPrev": previous, "#accessNext": next, "#accessPageLabel": label } = nodes;
-  Object.assign(nodes, { "#accessAuth": auth, "#accessProvince": province, "#accessAuthBreakdown": breakdown });
+  const query = Object.assign(new EventTarget(), { value: "" });
+  Object.assign(nodes, { "#accessAuth": auth, "#accessProvince": province, "#accessAuthBreakdown": breakdown, "#accessQuery": query });
   network.value = "remote";
   const calls = [];
   const controller = createAccessAnalyticsController({
@@ -229,6 +230,60 @@ async function verifyAccessStatsClient() {
   await reply(stalled, "late-page", 120);
   assert.match(rows.innerHTML, /fresh-last/);
   assert.doesNotMatch(rows.innerHTML, /late-page/);
+  const type = text => {
+    query.value = text;
+    query.dispatchEvent(new Event("input"));
+  };
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const start = calls.length;
+    type(" 城市 ");
+    assert.equal(previous.disabled, true, "paging the displayed result is unavailable as soon as a new query is typed");
+    click(previous);
+    mock.timers.tick(319);
+    assert.equal(calls.length, start);
+    click(nodes["#accessRefresh"]);
+    const firstSearch = calls.at(-1);
+    assert.deepEqual([firstSearch.params.get("q"), firstSearch.params.get("offset")], ["城市", "0"]);
+    await reply(firstSearch, "current-query", 120);
+    mock.timers.tick(320);
+    assert.equal(calls.length, start + 1, "refresh while typing consumes the pending debounce");
+
+    click(next);
+    const superseded = calls.at(-1);
+    type("新词");
+    assert.equal(superseded.signal.aborted, true, "typing retires a previous page before the debounce fires");
+    await reply(superseded, "stale-page", 120);
+    assert.match(rows.innerHTML, /current-query/);
+    assert.doesNotMatch(rows.innerHTML, /stale-page/);
+    network.value = "lan";
+    network.dispatchEvent(new Event("change"));
+    const filtered = calls.at(-1);
+    assert.deepEqual([filtered.params.get("q"), filtered.params.get("offset")], ["新词", "0"]);
+    await reply(filtered, "filtered", 60);
+    mock.timers.tick(320);
+    assert.equal(calls.length, start + 3, "an immediate filter change consumes the pending query once");
+
+    query.dispatchEvent(new Event("compositionstart"));
+    type("zhe");
+    mock.timers.tick(700);
+    click(next);
+    click(nodes["#accessRefresh"]);
+    assert.equal(calls.length, start + 3, "an unfinished IME composition must not reach visitor search");
+    query.value = "浙江";
+    query.dispatchEvent(new Event("compositionend"));
+    type("浙江");
+    mock.timers.tick(319);
+    assert.equal(calls.length, start + 3);
+    mock.timers.tick(1);
+    const committed = calls.at(-1);
+    assert.equal(calls.length, start + 4);
+    assert.deepEqual([committed.params.get("q"), committed.params.get("offset")], ["浙江", "0"]);
+    await reply(committed, "committed", 2);
+    assert.match(rows.innerHTML, /committed/);
+  } finally {
+    mock.timers.reset();
+  }
   console.log("access analytics client: pagination, filter and account ownership, invalid pages, timeout and retry verified");
 }
 

@@ -89,6 +89,7 @@ export function createAccessAnalyticsController({ api, root }) {
     displayedQuery: "",
     offset: 0,
     limit: 50,
+    composing: false,
     searchTimer: null
   };
   const els = {
@@ -113,6 +114,11 @@ export function createAccessAnalyticsController({ api, root }) {
 
   const initialAuthOptions = els.auth?.innerHTML;
 
+  function cancelSearchTimer() {
+    if (state.searchTimer !== null) clearTimeout(state.searchTimer);
+    state.searchTimer = null;
+  }
+
   function syncAccount() {
     const previous = state.account;
     try { state.account = captureWebAccount(); } catch { state.account = null; }
@@ -125,7 +131,8 @@ export function createAccessAnalyticsController({ api, root }) {
     state.payload = null;
     state.offset = 0;
     state.displayedQuery = "";
-    if (state.searchTimer) window.clearTimeout(state.searchTimer);
+    state.composing = false;
+    cancelSearchTimer();
     if (els.auth) els.auth.innerHTML = initialAuthOptions;
     if (els.province) els.province.value = "";
     if (els.query) els.query.value = "";
@@ -151,11 +158,11 @@ export function createAccessAnalyticsController({ api, root }) {
   function updateControls() {
     const loading = Boolean(state.request);
     if (els.refresh) {
-      els.refresh.disabled = loading;
+      els.refresh.disabled = loading || state.composing;
       els.refresh.textContent = loading ? "刷新中" : "刷新统计";
     }
     const { offset = 0, total = 0 } = state.payload?.pagination || {};
-    const canPage = !loading && state.displayedQuery === queryString(offset);
+    const canPage = !loading && !state.composing && state.searchTimer === null && state.displayedQuery === queryString(offset);
     if (els.previous) els.previous.disabled = !canPage || offset <= 0;
     if (els.next) els.next.disabled = !canPage || offset + state.limit >= total;
   }
@@ -163,7 +170,8 @@ export function createAccessAnalyticsController({ api, root }) {
   async function load({ quiet = false, offset = state.offset } = {}) {
     if (!root) return state.payload;
     if (syncAccount()) offset = 0;
-    if (!state.account) return false;
+    if (!state.account || state.composing) return false;
+    cancelSearchTimer();
     const query = queryString(offset);
     if (state.request?.query === query) return state.request.promise;
     const previous = state.request;
@@ -207,6 +215,18 @@ export function createAccessAnalyticsController({ api, root }) {
 
   function resetAndLoad() {
     load({ offset: 0 }).catch(() => {});
+  }
+
+  function scheduleSearch() {
+    if (syncAccount() || !state.account) return;
+    // Retire the previous page on input, not 320 ms later. A manual refresh
+    // or an immediate filter change can consume the pending search early.
+    cancelSearchTimer();
+    state.request?.controller.abort();
+    state.request = null;
+    state.offset = 0;
+    if (!state.composing) state.searchTimer = setTimeout(resetAndLoad, 320);
+    updateControls();
   }
 
   function render() {
@@ -357,10 +377,15 @@ export function createAccessAnalyticsController({ api, root }) {
   function bind() {
     els.refresh?.addEventListener("click", () => load().catch(() => {}));
     for (const control of [els.days, els.network, els.auth, els.province]) control?.addEventListener("change", resetAndLoad);
-    els.query?.addEventListener("input", () => {
-      window.clearTimeout(state.searchTimer);
-      state.searchTimer = window.setTimeout(resetAndLoad, 320);
+    els.query?.addEventListener("compositionstart", () => {
+      state.composing = true;
+      scheduleSearch();
     });
+    els.query?.addEventListener("compositionend", () => {
+      state.composing = false;
+      scheduleSearch();
+    });
+    els.query?.addEventListener("input", scheduleSearch);
     for (const [button, direction] of [[els.previous, -1], [els.next, 1]]) {
       button?.addEventListener("click", () => {
         if (button.disabled) return;
