@@ -580,6 +580,26 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
           'shelf cover hints must not change the reader image loading policy');
       } finally { await page.close(); }
     });
+    await run('manga read deadline retires a failed direct directory when the reader searches the shelf', async () => {
+      const match = url => url.pathname === '/api/manga/C';
+      const initial = hold(match, 'Directory unavailable'), retry = hold(match);
+      const page = await newPage({ real: true, route: '/manga/C', waitReady: false, installClock: true });
+      try {
+        await requested(initial); await settle(page, initial); await ready(page);
+        const reopen = page.getByRole('button', { name: '重试目录' });
+        await reopen.press('Enter'); await requested(retry); await page.clock.fastForward(15001);
+        assert.match(await page.locator('.manga-status[role="alert"]').textContent(), /超时/);
+        const obsolete = await reopen.elementHandle(), reads = countRequests(match);
+        const search = page.locator('.manga-search input');
+        await search.fill('Comic D'); await search.press('Enter');
+        assert.equal(await reopen.count(), 0, 'a new search must retire the failed directory action');
+        await obsolete.evaluate(button => button.click());
+        await finishOld(page, retry, true);
+        await page.locator('.manga-card[data-comic-id="D"]').waitFor({ timeout: 5000 });
+        assert.equal(countRequests(match), reads);
+        assert.equal(new URL(page.url()).searchParams.get('q'), 'Comic D');
+      } finally { initial.release(); retry.release(); await page.close(); }
+    });
     await run('library read recovery: retry restores the shelf without discarding its draft or filters', async () => {
       const list = url => url.pathname === '/api/manga';
       const initial = hold(list, 'Synthetic initial library failure');
@@ -1585,7 +1605,9 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         assert.equal(addBodies.length, beforeAdds + 1);
       } finally { for (const gate of [post, outage, completed]) gate.release(); await page.close(); }
     });
-    await run('manga job status recovery keeps an incremental update running during rate limiting', async () => {
+    for (const stalled of [false, true]) await run(stalled
+      ? 'manga read deadline retries a stalled status read but leaves the update POST alone'
+      : 'manga job status recovery keeps an incremental update running during rate limiting', async () => {
       const page = await newPage({ real: true, route: '/manga/C' });
       const url = '/api/manga/C/update';
       const poll = (requestUrl, req) => req.method === 'GET' && requestUrl.pathname === url;
@@ -1601,16 +1623,31 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         await detailTitle(page, 'Comic C');
         const button = page.locator('[data-action="update"]');
         await button.click();
-        await requested(post); await settle(page, post);
+        await requested(post);
+        if (stalled) {
+          await page.clock.fastForward(30001);
+          assert.equal(await button.isDisabled(), true, 'a slow update POST must keep ownership of its submission');
+          assert.equal(await page.evaluate(url => __transport.aborted.includes(url), url), false, 'a read deadline must not abort a write');
+        }
+        await settle(page, post);
         await page.clock.fastForward(1300);
-        await requested(outage); await settle(page, outage);
-        assert.equal(await button.isDisabled(), true, 'rate limiting a status read must not re-enable starting an accepted update');
+        await requested(outage);
+        if (stalled) {
+          await page.clock.fastForward(15001);
+          assert.equal(await page.evaluate(url => __transport.aborted.includes(url), url), true, 'the status GET must have a deadline');
+        } else await settle(page, outage);
+        assert.equal(await button.isDisabled(), true, 'a status read failure must not re-enable starting an accepted update');
         assert.equal(await page.getByRole('progressbar').getAttribute('aria-valuenow'), '35');
         await page.getByText('状态暂时无法读取，正在重试。', { exact: true }).waitFor();
         comicSnapshots.set('C', { ...currentComic('C'), title: 'Comic C after status recovery' });
         await page.clock.fastForward(4100);
         await requested(completed); await settle(page, completed);
         await detailTitle(page, 'Comic C after status recovery');
+        if (stalled) {
+          await settle(page, outage);
+          assert.equal(await button.isEnabled(), true);
+          assert.equal(await page.getByText('状态暂时无法读取，正在重试。', { exact: true }).count(), 0);
+        }
         assert.equal(updates, 1);
       } finally { for (const gate of [post, outage, completed]) gate.release(); comicSnapshots.delete('C'); await page.close(); }
     });
@@ -2852,6 +2889,71 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
     });
     for (const ignoreAbort of [true, false]) {
       const transport = ignoreAbort ? "ignore-abort" : "normal";
+      await run(`manga read deadline recovers the shelf and its selected comic ${transport}`, async () => {
+        const shelf = hold(url => url.pathname === '/api/manga', '', { comics: [] });
+        const detail = hold(url => url.pathname === '/api/manga/C', 'Late comic error');
+        const page = await newPage({ real: true, ignoreAbort, waitReady: false, installClock: true });
+        try {
+          await requested(shelf); await page.clock.fastForward(15001);
+          assert.equal(await page.getByRole('button', { name: '重读书库' }).count(), 1, 'a stalled shelf must release the initial load and offer retry');
+          await ready(page);
+          assert.match(await page.locator('.manga-status[role="alert"]').textContent(), /超时/);
+          await page.getByRole('button', { name: '重读书库' }).click();
+          const card = page.locator('.manga-card[data-comic-id="C"] .manga-card-open');
+          await card.waitFor();
+          await finishOld(page, shelf, ignoreAbort);
+          await card.press('Enter'); await requested(detail); await page.clock.fastForward(15001);
+          await assertLibraryOpeningFeedback(page, { title: 'Comic C', cause: '超时' });
+          assert.equal(await card.getAttribute('aria-busy'), null);
+          await page.getByRole('button', { name: '重试目录' }).click();
+          await detailTitle(page, 'Comic C');
+          await finishOld(page, detail, ignoreAbort);
+          await detailTitle(page, 'Comic C');
+          assert.equal(await page.locator('.manga-library-open-feedback').count(), 0);
+        } finally { shelf.release(); detail.release(); await page.close(); }
+      });
+      await run(`manga read deadline retries the original deep link after a stalled directory ${transport}`, async () => {
+        const detail = hold(url => url.pathname === '/api/manga/C');
+        const early = hold(url => url.pathname === '/api/manga/C/chapters/2', 'Late chapter error');
+        const route = '/manga/C/read/2';
+        const page = await newPage({ real: true, ignoreAbort, waitReady: false, installClock: true, route });
+        try {
+          await Promise.all([requested(detail), requested(early)]);
+          const historyLength = await page.evaluate(() => history.length);
+          await page.clock.fastForward(15001);
+          const retry = page.getByRole('button', { name: '重试目录' });
+          assert.equal(await retry.count(), 1, 'timing out a deep link must offer to reopen its own directory');
+          await ready(page);
+          assert.equal(await progress(page, 'C'), null);
+          assert.equal(await page.evaluate(() => ['/api/manga/C', '/api/manga/C/chapters/2'].every(url => __transport.aborted.includes(url))), true);
+          await retry.press('Enter');
+          await readerTitle(page, 'Comic C', 'Chapter 2');
+          await finishOld(page, early, ignoreAbort); await finishOld(page, detail, ignoreAbort);
+          await readerTitle(page, 'Comic C', 'Chapter 2');
+          assert.equal(new URL(page.url()).pathname, route);
+          assert.equal(await page.evaluate(() => history.length), historyLength);
+          assert.equal(await progress(page, 'C'), 2);
+        } finally { detail.release(); early.release(); await page.close(); }
+      });
+      await run(`manga read deadline leaves the live chapter in place during retry ${transport}`, async () => {
+        const match = url => url.pathname === '/api/manga/C/chapters/2';
+        const stale = hold(match), retry = hold(match);
+        const page = await newPage({ real: true, ignoreAbort, route: '/manga/C/read/1', installClock: true });
+        try {
+          await readerTitle(page, 'Comic C', 'Chapter 1');
+          const next = page.locator('.manga-reader-bar [data-action="next"]');
+          await next.press('Enter'); await requested(stale); await page.clock.fastForward(15001);
+          await assertChapterFeedback(page, { cause: '超时', chapter: 2 });
+          assert.equal(await next.getAttribute('aria-busy'), null);
+          await page.locator('[data-action="retry-chapter"]').click(); await requested(retry);
+          await finishOld(page, stale, ignoreAbort);
+          await assertChapterFeedback(page, { pending: true, chapter: 2 });
+          assert.equal(await progress(page, 'C'), 1);
+          await readerTitle(page, 'Comic C', 'Chapter 1');
+          await settle(page, retry); await readerTitle(page, 'Comic C', 'Chapter 2');
+          assert.equal(await progress(page, 'C'), 2);
+        } finally { stale.release(); retry.release(); await page.close(); }
+      });
       await run(`chapter read feedback: a live middle reader survives repeated failure and native retry ${transport}`, async () => {
         readerImageCount = 300;
         readerImageDimensions = { width: 800, height: 1400 };
@@ -3673,8 +3775,9 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
     if (ignoreAbort) await settle(page, gate);
     else { await until(() => gate.closed, "obsolete aborted request must close in the normal transport"); gate.release(); await tick(page); }
   }
-  async function newPage({ real = false, ignoreAbort = true, route = "/manga", waitReady = true, initialBack = false } = {}) {
+  async function newPage({ real = false, ignoreAbort = true, route = "/manga", waitReady = true, initialBack = false, installClock = false } = {}) {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }); page.on("pageerror", error => faults.push(error.message));
+    if (installClock) await page.clock.install();
     page.on("dialog", dialog => dialog.accept()); // Only synthetic delete endpoints exist in this fixture.
     await page.addInitScript(({ ignoreAbort, initialBack }) => {
       window.__documentToken = Math.random(); window.__transport = { started: [], settled: [], aborted: [] };

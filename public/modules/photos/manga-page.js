@@ -1,4 +1,5 @@
 import { routeUrl } from "../../js/router.js?v=20261113-manga-shelf-filters-01";
+import { readWithTimeout } from "../../js/read-timeout.js";
 import { createMangaTaskPanel, mangaJobNeedsLibraryRefresh, mangaJobReadRetryDelay } from "./manga-task-panel.js";
 import { createMangaChapterPicker, normalizeChapterQuery } from "./manga-chapter-picker.js";
 import { canManageWebLibrary, captureWebAccount } from "../../platform/accounts/session-context.js";
@@ -11,7 +12,7 @@ const JOB_STATUS_POLL_INTERVAL_MS = 1200;
 
 export function createMangaPage(deps) {
   const {
-    api,
+    api: hostApi,
     cancelScheduledWorkRendering,
     disconnectPeopleIndexAutoload,
     els,
@@ -25,6 +26,16 @@ export function createMangaPage(deps) {
     syncRouteAfterNavigation,
     writeStoredFlag
   } = deps;
+
+  // A timed-out read must leave its navigation alive to offer a retry.
+  // Mutations may already be accepted, so never expire or replay them here.
+  function api(path, options = {}) {
+    if (options.method && options.method !== "GET") return hostApi(path, options);
+    return readWithTimeout(new AbortController(), signal => hostApi(path, { ...options, signal }), {
+      parentSignal: options.signal, timeoutMessage: "漫画读取超时，请重试"
+    });
+  }
+
   const updatePolls = new Map();
   const comicRefreshes = new Map();
   let readerOwner = null;
@@ -81,13 +92,18 @@ export function createMangaPage(deps) {
   }
 
   function retireLibraryComicRead() {
-    const read = currentLibraryComicRead();
-    if (!read) return;
-    read.owner.controller.abort();
+    if (!readerOwner?.comicId || !readerRequestCurrent(readerOwner) || !currentLibraryView(libraryView)) return;
+    // A direct link can fail before the shelf was loaded. Searching or
+    // filtering now owns this view and must retire the directory retry.
+    if (!state.manga.data) {
+      void loadLibrary({ skipRoute: true }, libraryView);
+      return;
+    }
+    readerOwner.controller.abort();
     readerOwner = null;
     clearLibraryComicRead();
-    read.view.generation = ++readerGeneration;
-    read.view.page.dataset.readerGeneration = String(readerGeneration);
+    libraryView.generation = ++readerGeneration;
+    libraryView.page.dataset.readerGeneration = String(readerGeneration);
     state.manga.loading = false;
     state.manga.status = "";
   }
@@ -351,7 +367,9 @@ export function createMangaPage(deps) {
     if (route.mangaComicId && route.mangaChapterIndex) {
       const coldEntry = !currentReaderView(readerView) && !currentDetailView(detailView);
       const owner = beginReaderRequest("chapter", route.mangaComicId);
-      const detail = openComic(route.mangaComicId, { skipRoute: true, render: false }, owner);
+      const detail = openComic(route.mangaComicId, {
+        skipRoute: true, render: false, retryComic: () => openRouteTarget(route)
+      }, owner);
       const earlyController = initialEntry && typeof globalThis.AbortSignal?.any === "function" ? new AbortController() : null;
       // Hold either outcome until the authoritative comic detail has arrived.
       const earlyChapter = earlyController ? readChapter(route.mangaComicId, route.mangaChapterIndex,
@@ -445,6 +463,7 @@ export function createMangaPage(deps) {
       if (!readerRequestCurrent(owner)) return null;
       state.manga.status = error.message || "漫画详情读取失败";
       if (libraryComicRead?.owner === owner) { libraryComicRead.phase = "failed"; libraryComicRead.error = state.manga.status; }
+      else owner.retryComic = options.retryComic || (() => openComic(comicId, options));
       renderView();
       return null;
     } finally {
@@ -1145,7 +1164,7 @@ export function createMangaPage(deps) {
       page.append(addPanel);
     }
 
-    const failedRead = readerOwner?.type === "library" && readerOwner.libraryReadFailed ? readerOwner : null;
+    const failedRead = readerOwner?.libraryReadFailed || readerOwner?.retryComic ? readerOwner : null;
     const status = currentLibraryComicRead() ? null : renderStatus(failedRead);
     if (status) page.append(status);
     if (comics.length) {
@@ -2119,25 +2138,32 @@ export function createMangaPage(deps) {
     return { source, query, sort, favoritesOnly, reading, favoriteSnapshot, progressSnapshot, comics };
   }
 
-  function renderStatus(failedLibraryOwner = null) {
+  function renderStatus(failedRead = null) {
     if (!state.manga.loading && !state.manga.status) return null;
     const node = document.createElement("div");
     node.className = "manga-status";
-    node.setAttribute("role", failedLibraryOwner ? "alert" : "status");
-    node.textContent = state.manga.status || "正在加载";
-    if (failedLibraryOwner) {
+    node.setAttribute("role", failedRead ? "alert" : "status");
+    const message = failedRead ? document.createElement("span") : node;
+    message.textContent = state.manga.status || "正在加载";
+    if (failedRead) {
       const retry = document.createElement("button");
       retry.type = "button";
       retry.className = "manga-library-open-retry";
-      retry.textContent = "重读书库";
+      retry.textContent = failedRead.retryComic ? "重试目录" : "重读书库";
       retry.addEventListener("click", () => {
         const source = libraryView;
-        if (!retry.isConnected || !readerRequestCurrent(failedLibraryOwner) || !currentLibraryView(source)
+        if (!retry.isConnected || !readerRequestCurrent(failedRead) || !currentLibraryView(source)
           || retry.closest(".manga-library") !== source.page) return;
+        if (failedRead.retryComic) {
+          node.setAttribute("role", "status");
+          node.textContent = "正在读取作品资料和目录";
+          void failedRead.retryComic();
+          return;
+        }
         if (document.activeElement === retry) source.page.querySelector(".manga-search input")?.focus({ preventScroll: true });
         void loadLibrary({ skipRoute: true }, source);
       });
-      node.append(" ", retry);
+      node.append(message, " ", retry);
     }
     return node;
   }
