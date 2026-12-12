@@ -125,7 +125,7 @@ export function createGalleryPage(deps) {
     state.gallery.status = message || "";
     const node = els.workGrid.querySelector(".gallery-status");
     if (node) node.textContent = state.gallery.status;
-    syncPhotoOpenRecovery();
+    syncReaderOpenRecovery();
   }
 
   function setLibraryStatus(message) {
@@ -582,59 +582,68 @@ export function createGalleryPage(deps) {
     const replacePending = readerRequestCurrent(readerOwner) && readerOwner.pendingPhotoRoute;
     const owner = beginReaderRequest("photo", albumId);
     if (options.listReturn) owner.listReturn = { ...options.listReturn, key: imageLibraryListKey() };
-    owner.photoOpen = { options, pending: false, error: "" };
-    return readPhotoSet(owner, replacePending);
-  }
-
-  async function readPhotoSet(owner, replacePending = false) {
-    const { id: albumId, photoOpen } = owner;
-    const { options } = photoOpen;
-    photoOpen.pending = true;
-    setReaderRequestStatus(owner, owner, "正在读取套图");
-    try {
+    return openReaderTarget(owner, "套图", async signal => {
       if (options.listReturn && !options.skipRoute && !owner.pendingPhotoRoute) {
         // Browser Back must be able to cancel the open before the archive responds.
         owner.pendingPhotoRoute = true;
         syncRouteAfterNavigation({ ...options, replaceRoute: options.replaceRoute || replacePending,
           routeOverrides: { ...options.routeOverrides, galleryAlbumId: albumId } });
       }
-      const data = await readGallery(photoSetPath(albumId, { imageLimit: photoReaderInitialLimit() }), { signal: owner.controller.signal });
-      if (!readerRequestCurrent(owner)) return null;
-      const album = photoReaderAlbum(data, albumId);
-      const moveFocus = els.workGrid.querySelector(".gallery-photo-open-retry") === document.activeElement;
-      owner.photoOpen = null;
-      clearReaderRequestStatus(owner, owner);
+      const data = await readGallery(photoSetPath(albumId, { imageLimit: photoReaderInitialLimit() }), { signal });
+      return { album: photoReaderAlbum(data, albumId), cache: data.cache };
+    }, ({ album, cache }) => {
       const routeOptions = owner.pendingPhotoRoute ? { skipRoute: true } : options;
       owner.pendingPhotoRoute = false;
-      const opened = showPhotoSet(album, data.cache, routeOptions);
-      if (moveFocus) els.workGrid.querySelector(".gallery-reader-back")?.focus({ preventScroll: true });
-      return opened;
-    } catch (error) {
-      if (readerRequestCurrent(owner)) {
-        photoOpen.pending = false;
-        photoOpen.error = error.message || "套图读取失败";
-        setReaderRequestStatus(owner, owner, photoOpen.error);
+      return showPhotoSet(album, cache, routeOptions);
+    });
+  }
+
+  function openReaderTarget(owner, label, load, show) {
+    const opening = { label, pending: false, error: "", retry: read };
+    owner.openRead = opening;
+    return read();
+
+    async function read() {
+      if (!readerRequestCurrent(owner) || owner.openRead !== opening || opening.pending) return null;
+      opening.pending = true;
+      setReaderRequestStatus(owner, owner, `正在读取${label}`);
+      try {
+        const data = await load(owner.controller.signal);
+        if (!readerRequestCurrent(owner)) return null;
+        const moveFocus = els.workGrid.querySelector(".gallery-reader-open-retry") === document.activeElement;
+        owner.openRead = null;
+        clearReaderRequestStatus(owner, owner);
+        const opened = show(data);
+        if (moveFocus) els.workGrid.querySelector(".gallery-reader-back")?.focus({ preventScroll: true });
+        return opened;
+      } catch (error) {
+        if (readerRequestCurrent(owner)) {
+          opening.pending = false;
+          opening.error = error.message || `${label}读取失败`;
+          owner.openRead = opening;
+          setReaderRequestStatus(owner, owner, opening.error);
+        }
+        return null;
       }
-      return null;
     }
   }
 
-  function syncPhotoOpenRecovery() {
+  function syncReaderOpenRecovery() {
     const shell = els.workGrid.querySelector(".gallery-shell");
     if (!shell) return;
     const owner = readerOwner;
-    const failure = readerRequestCurrent(owner) && owner.photoOpen;
-    let panel = shell.querySelector(":scope > .gallery-photo-open-recovery");
+    const failure = readerRequestCurrent(owner) && owner.openRead;
+    let panel = shell.querySelector(":scope > .gallery-reader-open-recovery");
     if (!failure?.error) { panel?.remove(); return; }
     if (!panel) {
       panel = document.createElement("div");
-      panel.className = "empty-state gallery-list-state gallery-summary-recovery gallery-photo-open-recovery";
+      panel.className = "empty-state gallery-list-state gallery-summary-recovery gallery-reader-open-recovery";
       const retry = document.createElement("button");
       retry.type = "button";
-      retry.className = "text-button gallery-photo-open-retry";
-      retry.textContent = "重试读取套图";
+      retry.className = "text-button gallery-reader-open-retry";
+      retry.textContent = `重试读取${failure.label}`;
       retry.addEventListener("click", () => {
-        if (retry.isConnected && readerRequestCurrent(owner) && owner.photoOpen === failure && !failure.pending) void readPhotoSet(owner);
+        if (retry.isConnected) void failure.retry();
       });
       panel.append(document.createElement("span"), retry);
       shell.insertBefore(panel, shell.querySelector(":scope > .gallery-content"));
@@ -643,7 +652,7 @@ export function createGalleryPage(deps) {
       }
     }
     panel.setAttribute("role", failure.pending ? "status" : "alert");
-    panel.firstElementChild.textContent = failure.pending ? "正在重新读取套图" : failure.error;
+    panel.firstElementChild.textContent = failure.pending ? `正在重新读取${failure.label}` : failure.error;
     panel.lastElementChild.setAttribute("aria-disabled", String(failure.pending));
     panel.lastElementChild.setAttribute("aria-busy", String(failure.pending));
   }
@@ -1006,27 +1015,25 @@ export function createGalleryPage(deps) {
     }
   }
 
-  async function openGalleryMedia(mediaId, options = {}) {
+  function openGalleryMedia(mediaId, options = {}) {
     const owner = beginReaderRequest("media", mediaId);
-    setReaderRequestStatus(owner, owner, `正在读取${galleryModeLabel(state.gallery.mode)}`);
-    try {
-      const data = await api(`/api/gallery-media/${encodeURIComponent(mediaId)}`, { signal: owner.controller.signal });
-      if (!readerRequestCurrent(owner)) return;
-      if (["movie", "tv", "anime"].includes(data.item?.mediaKind)) {
-        const params = new URLSearchParams({ mediaId: String(data.item.id || mediaId) });
+    return openReaderTarget(owner, "媒体", async signal => {
+      const data = await readGallery(`/api/gallery-media/${encodeURIComponent(mediaId)}`, { signal });
+      if (!mediaId || data?.item?.id !== mediaId) throw new Error("媒体详情响应无效，请重试");
+      return data.item;
+    }, item => {
+      if (["movie", "tv", "anime"].includes(item.mediaKind)) {
+        const params = new URLSearchParams({ mediaId: String(mediaId) });
         params.set("returnTo", galleryListReturnPath());
         window.location.href = `/player.html?${params.toString()}`;
         return;
       }
       clearReaderState();
-      state.gallery.media = data.item;
-      clearReaderRequestStatus(owner, owner);
+      state.gallery.media = item;
       renderGalleryView();
       syncRouteAfterNavigation(options);
       window.scrollTo({ top: 0, behavior: "smooth" });
-    } catch (error) {
-      if (readerRequestCurrent(owner)) setReaderRequestStatus(owner, owner, error.message || "媒体读取失败");
-    }
+    });
   }
 
   return {
@@ -1046,7 +1053,7 @@ export function createGalleryPage(deps) {
     openMangaChapter,
     openMangaComic,
     openPhotoSet,
-    syncPhotoOpenRecovery,
+    syncReaderOpenRecovery,
     photoReaderNeighbors,
     openAdjacentPhotoSet,
     closePhotoSet,

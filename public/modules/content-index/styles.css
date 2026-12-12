@@ -732,7 +732,7 @@ body.gallery-view .gallery-controls {
 
 .gallery-summary-recovery { flex-wrap: wrap; }
 .gallery-summary-recovery > span { min-width: 0; overflow-wrap: anywhere; }
-.gallery-photo-open-recovery {
+.gallery-reader-open-recovery {
   position: fixed;
   z-index: 5;
   inset: auto 12px max(12px, env(safe-area-inset-bottom)) 12px;
@@ -745,7 +745,7 @@ body.gallery-view .gallery-controls {
   box-shadow: 0 4px 20px rgb(37 39 51 / 16%);
 }
 
-.gallery-photo-open-retry { min-height: 44px; }
+.gallery-reader-open-retry { min-height: 44px; }
 
 .gallery-summary-retry {
   min-height: 44px;

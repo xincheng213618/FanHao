@@ -767,7 +767,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
           await clickAlbum(page, 'A'); await requested(first); await page.clock.fastForward(15001);
           const retry = page.getByRole('button', { name: '重试读取套图', exact: true });
           assert.equal(await retry.isVisible(), true, 'a stalled album must keep its own retry');
-          assert.match(await page.locator('.gallery-photo-open-recovery').textContent(), /超时/);
+          assert.match(await page.locator('.gallery-reader-open-recovery').textContent(), /超时/);
           await retry.press('Enter'); await requested(opened); await settle(page, opened); await readerTitle(page, 'Album A');
           await finishOld(page, first, ignoreAbort);
           await page.locator('.gallery-reader-open').click(); await requested(stale); await page.clock.fastForward(15001);
@@ -1536,6 +1536,69 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
           assert.equal(countRequests(matches), before);
         } finally { await page.close(); }
       }
+    });
+
+    for (const ignoreAbort of [true, false]) await run("media opening recovery releases a stalled detail " + (ignoreAbort ? "ignore-abort" : "normal"), async () => {
+      const path = url => url.pathname === "/api/gallery-media/W";
+      const stale = hold(path, "Late media error"), fresh = hold(path);
+      const page = await newPage({ real: true, route: "/media/W", waitReady: false, ignoreAbort, clock: true });
+      try {
+        await page.setViewportSize({ width: 320, height: 640 });
+        await requested(stale); await page.clock.fastForward(15001);
+        const retry = page.getByRole("button", { name: "重试读取媒体", exact: true });
+        assert(await retry.isVisible(), "a stalled media detail should offer a read-only retry");
+        assert(await retry.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return box.top >= 0 && box.bottom <= innerHeight && node === document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        }));
+        assert(await page.evaluate(url => __transport.aborted.includes(url), stale.url));
+        const reads = countRequests(path), depth = await page.evaluate(() => history.length);
+        await retry.press("Enter"); await requested(fresh);
+        await retry.evaluate(node => node.click()); await tick(page);
+        assert.equal(await retry.getAttribute("aria-busy"), "true");
+        assert.equal(countRequests(path), reads + 1);
+        await finishOld(page, stale, ignoreAbort);
+        assert.equal(await retry.getAttribute("aria-busy"), "true");
+        await settle(page, fresh); await readerTitle(page, "Media W");
+        assert.equal(await retry.count(), 0);
+        assert.equal(await page.evaluate(() => document.activeElement === document.querySelector(".gallery-reader-back")), true);
+        assert.equal(new URL(page.url()).pathname, "/media/W");
+        assert.equal(await page.evaluate(() => history.length), depth);
+      } finally { releaseSummaryGates(stale, fresh); await page.close(); }
+    });
+    await run("media opening recovery refuses a different movie before redirecting to the player", async () => {
+      const target = url => url.pathname === "/api/gallery-media/Selected";
+      const wrong = hold(target, "", { item: { id: "Other", mediaKind: "movie" } });
+      const valid = hold(target, "", { item: { id: "Selected", mediaKind: "movie" } });
+      const page = await newPage({ real: true, route: "/movies/Selected?sort=title", waitReady: false });
+      try {
+        await page.route(/\/player\.html\?/, route => route.fulfill({ contentType: "text/html", body: "<title>Synthetic player</title>" }));
+        await requested(wrong); wrong.release();
+        await page.waitForFunction(() => location.pathname === "/player.html" || document.querySelector('.gallery-shell [role="alert"]'), null, { timeout: 5000 });
+        assert.equal(new URL(page.url()).pathname, "/movies/Selected", "the wrong movie must never open its player");
+        await page.getByRole("button", { name: "重试读取媒体" }).press("Enter"); await requested(valid); valid.release();
+        await page.waitForURL(url => url.pathname === "/player.html");
+        const params = new URL(page.url()).searchParams;
+        assert.equal(params.get("mediaId"), "Selected"); assert.equal(params.get("returnTo"), "/movies?sort=title");
+      } finally { releaseSummaryGates(wrong, valid); await page.close(); }
+    });
+    await run("media opening recovery releases an obsolete retry on navigation", async () => {
+      const target = url => url.pathname === "/api/gallery-media/W";
+      const failed = hold(target, "Synthetic media failure"), pending = hold(target);
+      const page = await newPage({ real: true, route: "/media/W", waitReady: false });
+      try {
+        await requested(failed); await settle(page, failed);
+        const retry = page.getByRole("button", { name: "重试读取媒体" });
+        assert(await retry.isVisible(), "failed details must expose a retry");
+        const retired = await retry.elementHandle();
+        await retry.press("Enter"); await requested(pending);
+        await navigateRoute(page, "/photo/set/B"); await readerTitle(page, "Album B");
+        const before = countRequests(target);
+        await retired.evaluate(node => node.click()); await settle(page, pending);
+        assert.equal(countRequests(target), before);
+        assert.equal(await retry.count(), 0); assert.equal(new URL(page.url()).pathname, "/photo/set/B");
+        assert.equal(await page.locator(".gallery-reader-title strong").textContent(), "Album B");
+      } finally { releaseSummaryGates(failed, pending); await page.close(); }
     });
 
     for (const { mode, kind, id, path: expectedPath, filters } of [

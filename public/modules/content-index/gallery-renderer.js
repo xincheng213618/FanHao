@@ -6616,7 +6616,7 @@ function renderGalleryView(options = {}) {
   renderGalleryContent(content);
   shell.append(content);
   els.workGrid.append(shell);
-  getGalleryPage().syncPhotoOpenRecovery?.();
+  getGalleryPage().syncReaderOpenRecovery?.();
   observePhotoCategoryStrip(shell.querySelector(".gallery-photo-category-strip"));
   if (searchValueToRestore !== null) restoreGallerySearchFocus();
   restoreGalleryScrollPosition(scrollAnchor);
