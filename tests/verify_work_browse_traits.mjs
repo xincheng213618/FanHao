@@ -282,6 +282,17 @@ check("favorite title/code search intersects the folder and filters before pagin
   assert.equal(Object.hasOwn(read(""), "query"), false, "unfiltered payloads retain the prior shape");
 });
 
+check("summary-only and file-only works count toward the same search facet", () => {
+  const { works, service } = fixture(4);
+  works[0].infoCount = 0;
+  works[1].infoSummary = null;
+  Object.assign(works[2], { infoCount: 0, infoSummary: null });
+  const search = (filter, offset = 0) => service.searchPayload(request(filter, { q: "class:all", offset }));
+  assert.equal(search("all").facets.info, 3);
+  assert.deepEqual([0, 2].flatMap(offset => search("info", offset).works.map(work => work.id)), ["work-0", "work-1", "work-3"]);
+  assert.deepEqual(search("not:info").works.map(work => work.id), ["work-2"]);
+});
+
 check("sidecar cover excludes a local work from missing cover filters", () => {
   const env = fixture(3, () => false);
   env.works[0].infoSummary.imageUrl = "https://c0.jdbstatic.com/covers/fixture/AB-100.jpg";

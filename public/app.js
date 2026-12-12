@@ -23,7 +23,7 @@ import { installWorkSearchShortcut } from "./modules/fanhao/search-shortcut.js?v
 import { createWorkSearchSuggestions } from "./modules/fanhao/search-suggestions.js";
 import { createReadRecoveryPanel, createSearchRecoveryPanel } from "./modules/fanhao/search-recovery.js";
 import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261210-quick-filters";
-import { baseWorkFilter, excludedWorkFilter } from "./modules/fanhao/work-filter-condition.js";
+import { baseWorkFilter, excludedWorkFilter, hasWorkSummaryOrFiles } from "./modules/fanhao/work-filter-condition.js";
 import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, QUICK_EDITION_FILTERS, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261210-quick-filters";
 import { prepareWorkTagFilters } from "./modules/fanhao/work-tags.js";
 import { createPersonWorkSort, syncPersonWorkSort } from "./modules/fanhao/person-work-sort.js?v=20261209-popularity-sort";
@@ -2480,7 +2480,7 @@ function clientWorkMatchesFilter(work, filter, matchTags) {
   if (filter === "playable") return work.playableCount > 0;
   if (filter === "favorite") return work.favorite;
   if (filter === "progress") return Boolean(work.progress);
-  if (filter === "info") return work.infoCount > 0;
+  if (filter === "info") return hasWorkSummaryOrFiles(work);
   if (filter === "localOnly") return !work.missingLocal;
   if (filter === "rated") return numericRating(work.infoSummary?.rating) !== null;
   if (filter === "highRating") {
@@ -2491,7 +2491,7 @@ function clientWorkMatchesFilter(work, filter, matchTags) {
   if (filter === "hasMagnet") return work.availability?.hasMagnet === true;
   if (filter === "localMarkedA") return (work.localMarkers || []).includes("A");
   if (filter === "missingLocal") return Boolean(work.missingLocal);
-  if (filter === "missingCover") return !workCoverUrl(work);
+  if (filter === "missingCover") return !work.missingLocal && !workCoverUrl(work);
   return true;
 }
 

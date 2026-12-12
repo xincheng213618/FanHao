@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS } from "./work-category.js";
 import { createPersonWorkMatcher, isVrWork as isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../../../../../public/modules/fanhao/file-workflows/intake-work-matches.js";
-import { baseWorkFilter } from "../../../../../public/modules/fanhao/work-filter-condition.js";
+import { baseWorkFilter, hasWorkSummaryOrFiles } from "../../../../../public/modules/fanhao/work-filter-condition.js";
 import { createWorkSorter } from "./work-sorter.js";
 import { createWorkSortMetadata } from "./work-sort-metadata.js";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "./work-cache-budget.js";
@@ -292,7 +292,7 @@ export function createWorkQueryService({
       case "playable": return Number(work.playableCount || 0) > 0;
       case "favorite": return favoriteStateService.isFavoriteWork(work.id);
       case "progress": return Boolean(playbackProgressService.getWorkProgress(work));
-      case "info": return Boolean(work.infoSummary) || Number(work.infoCount || 0) > 0;
+      case "info": return hasWorkSummaryOrFiles(work);
       case "rated": return numericSummaryRating(work) !== null;
       case "highRating": return (numericSummaryRating(work) ?? -Infinity) >= 4;
       case "vr": return isVrWork(work);
@@ -393,7 +393,7 @@ export function createWorkQueryService({
       const missingLocal = Boolean(work.missingLocal);
       const rating = numericSummaryRating(work);
       if (Number(work.playableCount || 0) > 0) facets.playable += 1;
-      if (work.infoSummary || Number(work.infoCount || 0) > 0) facets.info += 1;
+      if (hasWorkSummaryOrFiles(work)) facets.info += 1;
       if (missingLocal) facets.missingLocal += 1;
       else facets.localOnly += 1;
       if (rating !== null) facets.rated += 1;

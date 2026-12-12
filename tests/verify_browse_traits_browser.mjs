@@ -50,8 +50,14 @@ const person = { id: "trait-person", name: "标签测试人物", workCount: work
 const secondPerson = { ...person, id: "second-person", name: "另一位人物", workCount: 1, videoCount: 1 };
 const remoteWorks = [true, false].map((hasMagnet) => ({
   ...works[0], id: hasMagnet ? "remote-magnet" : "remote-no-magnet", missingLocal: true,
-  videoCount: 0, playableCount: 0, availability: { hasMagnet }, javdbUrl: "/fixture-javdb/source"
+  videoCount: 0, playableCount: 0, infoCount: 0, availability: { hasMagnet }, javdbUrl: "/fixture-javdb/source"
 }));
+const metadataWorks = [
+  { ...works[0], id: "summary-only", infoCount: 0, remoteCoverUrl: "/fixture-logo.svg" },
+  { ...works[0], id: "file-only", infoSummary: null },
+  { ...works[0], id: "no-metadata", infoSummary: null, infoCount: 0 },
+  remoteWorks[0]
+];
 const studios = [
   { id: "alpha", name: "Alpha Studio", localWorkCount: 4, logoUrl: "/fixture-logo.svg" },
   { id: "beta", name: "Beta Studio", localWorkCount: 96 },
@@ -130,6 +136,13 @@ const server = createServer((req, res) => {
       data = url.searchParams.get("q") === "remote-fixture"
         ? { people: [], works: remoteWorks, total: remoteWorks.length }
         : paged(url, { people: [] }, [...extraSearchWorks, ...works]);
+      // Supply a mixed page so client filtering is exercised independently
+      // of the server. Classification pages only include local works.
+      if (["metadata-fixture", "class:all metadata-fixture"].includes(url.searchParams.get("q"))) {
+        const classification = url.searchParams.get("q").startsWith("class:");
+        const items = classification ? metadataWorks.filter(work => !work.missingLocal) : metadataWorks;
+        data = { people: [], works: items, total: items.length, supportsFilterExclusion: classification };
+      }
     }
     if (url.pathname === "/api/code-prefixes") data = { prefixes: [{ prefix: "ZZZ", localCount: 96 }], localWorkCount: 96 };
     if (url.pathname === "/api/code-prefixes/ZZZ") data = paged(url, { codePrefix: { prefix: "ZZZ", localCount: 96 } });
@@ -791,6 +804,20 @@ try {
   await page.waitForURL(`${address}/fanhao?classification=all&missing=1&compilations=0`);
   await page.locator(".work-card[data-work-id='trait-0']").waitFor();
   await page.setViewportSize({ width: 1366, height: 900 });
+
+  for (const [filter, expected] of [
+    ["info", ["file-only", "remote-magnet", "summary-only"]],
+    ["not:info", ["no-metadata"]],
+    ["missingCover", ["file-only", "no-metadata"]],
+    ["not:missingCover", ["summary-only"]]
+  ]) {
+    const scope = filter.startsWith("not:") ? "classification=all&" : "";
+    await page.goto(`${address}/fanhao?${scope}q=metadata-fixture&filter=${filter}&missing=1`);
+    const cards = page.locator("#workGrid .work-card");
+    await cards.first().waitFor();
+    assert.deepEqual(await cards.evaluateAll(items => items.map(item => item.dataset.workId).sort()), expected,
+      `client ${filter} must distinguish catalogue summaries, local files and missing downloads`);
+  }
 
   await page.goto(`${address}/fanhao?q=remote-fixture`);
   const remoteMagnet = page.locator('.work-card.missing-local[data-work-id="remote-magnet"]');
