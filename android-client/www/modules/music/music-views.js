@@ -5935,7 +5935,7 @@ export function createMusicViews(deps) {
     const item = normalizeQueueTrack(track);
     if (!item) return;
     const currentId = state.current?.id || "";
-    const queue = withoutQueueTrack(state.queue || [], item.id);
+    const queue = queueForInsertion(item.id);
     const currentIndex = currentId ? queue.findIndex((entry) => entry.id === currentId) : -1;
     queue.splice(currentIndex >= 0 ? currentIndex + 1 : 0, 0, item);
     state.queue = queue;
@@ -5949,7 +5949,7 @@ export function createMusicViews(deps) {
   function appendTrackToQueue(track) {
     const item = normalizeQueueTrack(track);
     if (!item) return;
-    const queue = withoutQueueTrack(state.queue || [], item.id);
+    const queue = queueForInsertion(item.id);
     queue.push(item);
     state.queue = queue;
     queueEditOwner = captureQueueEdit();
@@ -5961,6 +5961,20 @@ export function createMusicViews(deps) {
 
   function batchListKey() {
     return JSON.stringify([state.mode, state.searchScope, musicListPath()]);
+  }
+
+  function markMixedQueue() {
+    // Keep the account guard, but no one playlist owns a cross-list queue.
+    if (batchQueueOwner && !batchQueueOwner.mixedLists && batchQueueOwner.key !== batchListKey()) {
+      batchQueueOwner = { ...batchQueueOwner, mixedLists: true };
+    }
+  }
+
+  function queueForInsertion(trackId) {
+    const previous = state.queue || [];
+    const remaining = previous.filter(track => track.id !== trackId);
+    if (remaining.length === previous.length) markMixedQueue();
+    return remaining;
   }
 
   function ownsBatchList(owner) {
@@ -6058,8 +6072,9 @@ export function createMusicViews(deps) {
       seen.add(item.id);
       additions.push(item);
     }
-    if (additions.length || skipped) batchQueueOwner = owner;
+    if (!owned && (additions.length || skipped)) batchQueueOwner = owner;
     if (additions.length) {
+      if (owned) markMixedQueue();
       state.queue = [...queue, ...additions];
       scheduleGaplessPreload();
       rememberPlaybackQueue();
@@ -6392,7 +6407,7 @@ export function createMusicViews(deps) {
     const playlistId = state.mode === "playlist" ? String(state.playlistId || "").trim() : "";
     if (!playlistId) return null;
     // A user-built batch queue survives navigation and belongs to its source.
-    if (batchQueueOwner && (batchQueueOwner.key !== batchListKey() || batchQueueOwner.sourceUrl !== request.sourceUrl
+    if (batchQueueOwner && (batchQueueOwner.mixedLists || batchQueueOwner.key !== batchListKey() || batchQueueOwner.sourceUrl !== request.sourceUrl
       || !isAccountOwnerCurrent(batchQueueOwner.account))) return null;
     const owner = trackPreferences.owner(request.sourceUrl, request.accountOwner);
     if (request.queue.some(track => {
@@ -6427,10 +6442,6 @@ export function createMusicViews(deps) {
       artist: track.artist || "未知歌手",
       album: track.album || "未知专辑"
     });
-  }
-
-  function withoutQueueTrack(queue, trackId) {
-    return (queue || []).filter((track) => track.id !== trackId);
   }
 
   function captureTrackPreferenceUi() {

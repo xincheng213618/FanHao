@@ -68,7 +68,7 @@ async function importFactory(source = viewSource) {
   const hook = "  installLifecycle();";
   assert.equal(source.split(hook).length, 2);
   const instrumented = source.replace(hook, `
-  globalThis.__musicPlaylistFixture = { state, renderShell, openTrack, appendTrackToQueue, moveQueueTrack, removeTrackFromQueue,
+  globalThis.__musicPlaylistFixture = { state, renderShell, openTrack, appendTrackToQueue, queueTrackNext, moveQueueTrack, removeTrackFromQueue,
     removeTrackFromCurrentPlaylist, editCurrentPlaylist, deleteCurrentPlaylist,
     toggleFavorite, setTrackRating, readPlaybackQueuePreference, loadPlaylists,
     createPlaylistFromPrompt, saveQueueAsPlaylist, addTrackToPlaylist,
@@ -106,9 +106,9 @@ function fixture(createMusicViews) {
     const queryAll = prototype.querySelectorAll;
     prototype.querySelectorAll = function(selector) {
       if (selector.includes(",")) return [...new Set(selector.split(",").flatMap(part => this.querySelectorAll(part.trim())))];
-      if (selector.startsWith(":scope > ")) {
-        const parts = selector.slice(9).trim().split(/\s*>\s*/);
-        let nodes = [this];
+      if (selector.includes(" > ")) {
+        const [root, ...parts] = selector.split(/\s*>\s*/);
+        let nodes = root === ":scope" ? [this] : this.querySelectorAll(root);
         for (const part of parts) nodes = nodes.flatMap(node => node.children.filter(child => child.matches(part)));
         return nodes;
       }
@@ -315,8 +315,8 @@ async function loadedPlaylistFixture(createMusicViews, count = 3) {
   window.localStorage = globalThis.localStorage;
   const playlist = { ...f.playlist, trackCount: count, updatedAt: "2026-01-01" };
   const tracks = Array.from({ length: count }, (_, i) => playlistTrack(["P", "A", "B"][i] || "L" + i));
-  const load = async (playlistId = playlist.id) => {
-    const selected = { ...playlist, id: playlistId };
+  const load = async (playlistId = playlist.id, items = tracks) => {
+    const selected = { ...playlist, id: playlistId, trackCount: items.length };
     const before = f.requests.length;
     const pending = f.music.renderMusicList({ mode: "playlist", playlistId, dashboard: "0" });
     await settle();
@@ -327,7 +327,7 @@ async function loadedPlaylistFixture(createMusicViews, count = 3) {
       else if (path === "/api/music/playlists") request.resolve({ playlists: [copy(selected)] });
       else {
         assert.equal(path, "/api/music/playlists/" + playlistId);
-        request.resolve({ playlist: selected, tracks: copy(tracks), total: count, hasMore: false });
+        request.resolve({ playlist: selected, tracks: copy(items), total: items.length, hasMore: false });
       }
     }
     await pending; await settle();
@@ -679,6 +679,37 @@ try {
     f.audit.moveQueueTrack("B", -1); await settle();
     assert.equal(f.requests.length, before, "never write the first playlist's custom queue to another playlist");
     assert.deepEqual(queueIds(f), ["P", "B", "A"]);
+    assert.deepEqual(playlistIds(f), ["P", "A", "B"]);
+  });
+  for (const action of ["duplicates", "batch", "next", "append"]) await runCase("playlist order receipt: preserve custom queue origin after " + action, async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    const batch = () => {
+      for (const step of ["open", "all", "add"]) f.document.querySelector('[data-music-batch-action="' + step + '"]').click();
+    };
+    f.back();
+    batch();
+    const other = action === "duplicates" ? ["P", "A", "B"] : ["P", "X", "B"];
+    await f.load("second-playlist", other.map(playlistTrack));
+    const before = f.requests.length;
+    if (action === "next") f.audit.queueTrackNext(f.state.data.tracks[1]);
+    else if (action === "append") f.audit.appendTrackToQueue(f.state.data.tracks[1]);
+    else batch();
+    const queue = queueIds(f);
+    assert.equal(queue.includes("X"), action !== "duplicates");
+    f.audit.moveQueueTrack("B", -1); await settle();
+    assert.equal(f.requests.length, before, "even a duplicate selection must not transfer the queue to another playlist");
+    assert.equal(queueIds(f).indexOf("B"), queue.indexOf("B") - 1);
+    assert.deepEqual(playlistIds(f), other);
+    await f.load();
+    const returned = f.requests.length;
+    f.audit.moveQueueTrack("B", 1); await settle();
+    assert.deepEqual(queueIds(f), queue);
+    if (action === "duplicates") {
+      assert.equal(f.requests.length, returned + 1, "the unmodified membership still belongs to the original playlist");
+      const write = f.requests.at(-1);
+      assert.equal(new URL(write.url).pathname, "/api/music/playlists/" + f.playlist.id + "/tracks/order");
+      write.resolve(f.receipt(queue)); await settle();
+    } else assert.equal(f.requests.length, returned, "a mixed queue must not overwrite its original playlist on return");
     assert.deepEqual(playlistIds(f), ["P", "A", "B"]);
   });
   await runCase("playlist order receipt: a custom queue from a retired account revision stays local", async () => {
