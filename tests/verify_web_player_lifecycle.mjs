@@ -3204,6 +3204,67 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await page.evaluate(() => __progressSends.at(-1).path), "/api/progress/B");
       } finally { await page.close(); }
     });
+    await run("final progress keyboard pause immediately saves the new position", async () => {
+      const fixture = { reads: [] };
+      historyFixture = fixture;
+      const page = await open(true, "", { beforeNavigate: page => page.clock.install() });
+      try {
+        if (await page.locator("#playerVideo").evaluate(video => video.paused)) await page.keyboard.press("k");
+        await page.keyboard.press("k");
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.paused), true);
+        assert.equal(await page.evaluate(() => __progressSends.length), 0, "pausing an unready source must not save its starting frame");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        await page.keyboard.press("Space");
+        await page.keyboard.press("ArrowRight");
+        await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith("fanhao.web.watchHistoryRevision.v1:")));
+        await page.evaluate(() => { document.querySelector("#playerVideo").currentTime = 41.75; });
+        await page.keyboard.press("k");
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => write.body.position)), [41, 41.75],
+          "a keyboard pause must save the new frame without waiting for the next timer");
+        if (fixture.progress?.position !== 41.75) await waitForProgressWrite(write => write.body.position === 41.75);
+        assert.equal(fixture.progress.position, 41.75, "the new position must reach the private server on pause");
+      } finally { await page.close(); historyFixture = null; }
+    });
+    await run("final progress pause reuses the same pending seek and retries a failed save", async () => {
+      let release;
+      const pending = new Promise(resolve => { release = resolve; });
+      const page = await open(true, "", { beforeNavigate: async page => {
+        await page.clock.install();
+        await page.route("**/api/progress/A", async route => {
+          await pending;
+          await route.fulfill({ status: 503, json: { error: "Synthetic failure" } });
+        });
+      } });
+      try {
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        await page.keyboard.press("ArrowRight");
+        await page.keyboard.press("Space");
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => write.body.position)), [41],
+          "a pause at the active seek must not duplicate the same pending POST");
+        const failed = page.waitForResponse(response => response.url().endsWith("/api/progress/A") && response.status() === 503);
+        release();
+        await (await failed).finished();
+        await tick(page);
+        await page.keyboard.press("Space");
+        await page.keyboard.press("Space");
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => write.body.position)), [41, 41],
+          "a failed seek must be eligible for another save on pause");
+      } finally { release(); await page.close(); }
+    });
+    if (realPlyr) await run("real Plyr final progress pause button saves the remux position immediately", async () => {
+      const page = await open(), remux = hold("B", info("B", { mode: "remux" }));
+      try {
+        await choose(page, "B"); await remux.requested; remux.release();
+        await page.waitForFunction(() => document.querySelector("#playerVideo").src.endsWith("/synthetic/B?t=73"));
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata");
+          document.querySelector("#playerVideo").currentTime = 8.25;
+        });
+        await page.locator('.plyr__controls [data-plyr="play"]').click();
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => write.body.position)), [81.25],
+          "the pause button must publish elapsed remux time plus the source offset");
+      } finally { remux.release(); await page.close(); }
+    });
     await run("final progress leaves a newer device checkpoint intact after pause", async () => {
       const fixture = { reads: [] };
       historyFixture = fixture;
@@ -3665,6 +3726,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "direct terminal seek before metadata", marker: "if (bounded && appliedTarget >= directDuration) pauseVideoPlayback();", replacement: "", failure: /a pending seek to the end must apply the terminal position/ },
       { name: "direct terminal seek after metadata", marker: "&& Number.isFinite(elementDuration) && elementDuration > 0) return elementDuration;", replacement: "&& false) return elementDuration;", failure: /ready direct seeks must clamp to decoded duration/ },
       { name: "direct terminal seek after metadata", marker: "if (target >= els.video.duration) pauseVideoPlayback();", replacement: "", failure: /an explicit seek to the end must stop/ },
+      { name: "final progress keyboard pause", marker: "reportProgress(null, { force: true, onPause: true });", replacement: "", failure: /a keyboard pause must save the new frame/ },
+      { name: "final progress pause reuses", marker: "if (options.onPause && checkpoint.inFlight) return;", replacement: "", failure: /a pause at the active seek must not duplicate/ },
       { name: "final progress leaves", marker: "else if (checkpoint.confirmed) return;", replacement: "", failure: /an acknowledged paused checkpoint must not be sent again/ },
       { name: "final progress bypasses", marker: "reportProgress(null, { force: true, keepalive: true });", replacement: "reportProgress(null, { keepalive: true });", failure: /final progress must bypass/ },
       { name: "final progress bypasses", marker: "...(options.keepalive ? { keepalive: true } : {}),", replacement: "", failure: /final progress must request delivery/ },

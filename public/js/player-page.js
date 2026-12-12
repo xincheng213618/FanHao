@@ -485,7 +485,7 @@ function handlePlayerKeyboard(event) {
     if (els.video.paused && streamNeedsActivation && usesCustomControls()) {
       startDeferredStream();
     } else if (els.video.paused) requestVideoPlayback({ restartEnded: true });
-    else pauseVideoPlayback();
+    else pauseVideoPlayback({ saveProgress: true });
   } else if (key === "arrowleft") {
     event.preventDefault();
     seekTo(mediaPosition() - 10);
@@ -1153,11 +1153,16 @@ function requestVideoPlayback(options = {}) {
   });
 }
 
-function pauseVideoPlayback() {
+function pauseVideoPlayback({ saveProgress = false } = {}) {
   sourceAutoPlay = false;
   if (pendingSourcePosition != null) pendingSourceAutoPlay = false;
   playbackAttempt += 1;
   els.video.pause();
+  // Only explicit pauses publish a frame. Source replacement and seeking to
+  // the end already own their saves, and a pending source has no frame yet.
+  if (saveProgress && pendingSourcePosition == null && els.video.readyState >= 1 && !els.video.ended) {
+    reportProgress(null, { force: true, onPause: true });
+  }
 }
 
 function restoreAutoplayAudioFromInteraction(event) {
@@ -1236,7 +1241,7 @@ function configurePlyrForCurrentMode() {
       if (streamNeedsActivation && usesCustomControls()) startDeferredStream();
       else requestVideoPlayback({ restartEnded: true });
     } else {
-      pauseVideoPlayback();
+      pauseVideoPlayback({ saveProgress: true });
     }
   };
   placePlaybackBar();
@@ -2934,9 +2939,10 @@ function reportProgress(positionOverride = null, options = {}) {
   let checkpoint = lastProgressCheckpoint;
   if (options.explicitSeek || replaying || checkpoint?.scope !== progressScope || checkpoint.reset !== reset
       || checkpoint.position !== body.position || checkpoint.duration !== body.duration) {
-    checkpoint = { scope: progressScope, position: body.position, duration: body.duration, reset, confirmed: false };
+    checkpoint = { scope: progressScope, position: body.position, duration: body.duration, reset, confirmed: false, inFlight: 0 };
     lastProgressCheckpoint = checkpoint;
   } else if (checkpoint.confirmed) return;
+  if (options.onPause && checkpoint.inFlight) return;
   if (options.keepalive && lastKeepaliveProgress?.source === playbackSourceController
       && lastKeepaliveProgress.checkpoint === checkpoint && now - lastKeepaliveProgress.at < 1000) return;
   lastProgressReport = now;
@@ -2945,6 +2951,7 @@ function reportProgress(positionOverride = null, options = {}) {
   // Use the same eligible checkpoint on an immediate return to this file.
   if (body.position > 0 || body.resetAtStart) sessionResumePositions.set(videoId, body.position);
   body.progressOrder = { sessionId: progressSessionId, sequence: ++progressSequence };
+  checkpoint.inFlight += 1;
   api(`/api/progress/${encodeURIComponent(videoId)}`, {
     method: "POST",
     ...(options.keepalive ? { keepalive: true } : {}),
@@ -2959,6 +2966,8 @@ function reportProgress(positionOverride = null, options = {}) {
     }
   }).catch(() => {
     if (attempt && lastKeepaliveProgress === attempt) lastKeepaliveProgress = null;
+  }).finally(() => {
+    checkpoint.inFlight -= 1;
   });
 }
 
