@@ -705,6 +705,63 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert(measured.decodedBytes < 100_000, 'cold shelf must receive only the flat visible page');
       } finally { collectionShelf = null; await page.close(); }
     });
+    await run('gallery page validation keeps the initial request retryable', async () => {
+      const items = url => url.pathname === '/api/image-library/items';
+      const first = hold(items, '', { count: 2, total: 2 }), retry = hold(items);
+      const page = await newPage({ real: true, route: '/photo?photoView=albums&category=fixture', waitReady: false });
+      try {
+        await requested(first); await settle(page, first);
+        const button = page.locator('.gallery-list-state button');
+        assert.equal(await button.isVisible(), true, 'a missing items array must not be displayed as an empty gallery');
+        await button.press('Enter'); await requested(retry);
+        assert.equal(retry.url, first.url);
+        await settle(page, retry);
+        assert.deepEqual(await page.locator('.gallery-card-body > strong').allTextContents(), ['Album A', 'Album B']);
+      } finally { releaseSummaryGates(first, retry); await page.close(); }
+    });
+    await run('gallery page validation preserves accepted collections through bad tails and partial reloads', async () => {
+      collectionShelf = collectionShelfFixture(167);
+      const page = await newPage({ real: true, route: '/photo?sort=title' });
+      const wire = (offset, limit = 80) => collectionShelf(new URL(`/api/image-library/items?collectionPage=1&sort=title&offset=${offset}&limit=${limit}`, base));
+      const gates = [], more = page.locator('.gallery-more');
+      const at = (offset, body) => {
+        const gate = hold(url => url.pathname === '/api/image-library/items' && Number(url.searchParams.get('offset')) === offset, '', body);
+        gates.push(gate); return gate;
+      };
+      const append = async body => {
+        const tail = at(80, body);
+        await more.evaluate(button => button.click()); await requested(tail);
+        assert.equal(new URL(tail.url, base).searchParams.get('limit'), '80');
+        await settle(page, tail);
+      };
+      const retained = async () => {
+        assert.equal(await more.count(), 1, 'a malformed tail must not end pagination');
+        assert.match(await more.textContent(), /^重试.*80 \/ 167/);
+        assert.equal(await more.isEnabled(), true);
+        assert.equal(await page.evaluate(() => {
+          const current = document.querySelectorAll('.gallery-collection-card');
+          return current.length === 80 && __originalCards.every((card, index) => card === current[index]);
+        }), true, 'a bad range must keep every accepted card mounted');
+      };
+      try {
+        await page.evaluate(() => { window.__originalCards = [...document.querySelectorAll('.gallery-collection-card')]; });
+        const tail = wire(80);
+        for (const fields of [{ items: null }, { items: [null, ...tail.items.slice(1)] }, { offset: 0 },
+          { nextOffset: 161 }, { nextOffset: 80 }, { count: 79 }, { total: 'unknown' }]) {
+          await append({ ...tail, ...fields }); await retained();
+        }
+        const prefix = at(0, { ...wire(0, 32), listRevision: 'new' });
+        const broken = at(32, { ...wire(32), listRevision: 'new', offset: 0 });
+        await append({ ...tail, listRevision: 'new' });
+        await requested(prefix); await settle(page, prefix); await requested(broken); await settle(page, broken);
+        await retained();
+        await append({ ...tail, count: '80', offset: '80', nextOffset: '160' });
+        const last = at(160, wire(160));
+        await more.evaluate(button => button.click()); await requested(last); await settle(page, last);
+        assert.equal(await more.count(), 0);
+        assert.deepEqual(await page.locator('.gallery-collection-card strong').allTextContents(), Array.from({ length: 167 }, (_, i) => `Collection ${i + 1}`));
+      } finally { releaseSummaryGates(...gates); collectionShelf = null; await page.close(); }
+    });
     await run('collection shelf native load-more covers each item without rebuilding the prefix', async () => {
       collectionShelf = collectionShelfFixture(167);
       const page = await newPage({ real: true, route: '/photo?sort=title' });

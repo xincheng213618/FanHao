@@ -343,9 +343,21 @@ export function createGalleryPage(deps) {
     return String(left?.scannedAt || "") === String(right?.scannedAt || "");
   }
 
-  function imageLibraryNextOffset(data, offset) {
-    const fallback = offset + (Array.isArray(data.items) ? data.items.length : 0);
-    return Number.isSafeInteger(data.nextOffset) && data.nextOffset >= fallback ? data.nextOffset : fallback;
+  function matchesPageValue(value, expected) {
+    return value == null || value === expected || value === String(expected);
+  }
+
+  function checkImageLibraryPage(data, offset) {
+    // The cursor describes server rows, including repeated cards. Check it
+    // before merging or replacing the index of the last accepted list.
+    const items = data?.items;
+    const total = Number(data?.total ?? 0);
+    if (!Array.isArray(items) || items.some(item => !item || typeof item !== "object" || Array.isArray(item))
+        || !matchesPageValue(data.offset, offset) || !matchesPageValue(data.count, items.length)
+        || !matchesPageValue(data.nextOffset, offset + items.length)
+        || !Number.isSafeInteger(total) || total < 0 || !matchesPageValue(data.total, total)) {
+      throw new Error("图库分页数据不完整，请重试。");
+    }
   }
 
   async function reloadImageLibraryPrefix(path, target, request, isCurrent, firstPage = null) {
@@ -356,10 +368,10 @@ export function createGalleryPage(deps) {
       let items = [];
       let hasMore = true;
       if (attempt === 0 && firstPage) {
-        items = mergeImageLibraryListItems([], Array.isArray(firstPage.items) ? firstPage.items : []);
-        offset = imageLibraryNextOffset(firstPage, 0);
+        items = mergeImageLibraryListItems([], firstPage.items);
+        offset = firstPage.items.length;
         const total = Number(firstPage.total ?? offset);
-        hasMore = firstPage.items?.length > 0 && offset < total;
+        hasMore = offset > 0 && offset < total;
         prefix = { ...firstPage, items, rawLoaded: offset, total, hasMore };
         if (offset >= target || !hasMore) return prefix;
       }
@@ -370,12 +382,12 @@ export function createGalleryPage(deps) {
         params.set("limit", String(Math.min(IMAGE_LIBRARY_PAGE_LIMIT, target - offset)));
         const data = await api(`${endpoint}?${params}`, { signal: request.controller.signal });
         if (!isCurrent()) return null;
+        checkImageLibraryPage(data, offset);
         if (prefix && !sameImageLibraryRevision(prefix, data)) break;
-        const incoming = Array.isArray(data.items) ? data.items : [];
-        items = mergeImageLibraryListItems(items, incoming);
-        offset = imageLibraryNextOffset(data, offset);
+        items = mergeImageLibraryListItems(items, data.items);
+        offset += data.items.length;
         const total = Number(data.total ?? offset);
-        hasMore = incoming.length > 0 && offset < total;
+        hasMore = data.items.length > 0 && offset < total;
         prefix = { ...data, items, rawLoaded: offset, total, hasMore };
         if (offset >= target || !hasMore) return prefix;
       }
@@ -415,17 +427,18 @@ export function createGalleryPage(deps) {
     try {
       let data = await api(requestPath, { signal: request.controller.signal, ...(state.gallery.mode === "photo" ? { priority: "high" } : {}) });
       if (!isCurrent()) return null;
+      checkImageLibraryPage(data, offset);
       const prefixTarget = Math.max(targetCount, rawLoaded);
-      const reloadingPrefix = offset === 0 && imageLibraryNextOffset(data, 0) < prefixTarget
-        && Array.isArray(data.items) && data.items.length > 0 && imageLibraryNextOffset(data, 0) < Number(data.total ?? Infinity);
+      const reloadingPrefix = offset === 0 && data.items.length > 0 && data.items.length < prefixTarget
+        && data.items.length < Number(data.total ?? Infinity);
       const rebased = reloadingPrefix || offset > 0 && !sameImageLibraryRevision(currentList, data);
       if (rebased) {
         data = await reloadImageLibraryPrefix(requestPath, reloadingPrefix ? prefixTarget : offset + requestLimit, request, isCurrent, reloadingPrefix ? data : null);
         if (!data || !isCurrent()) return null;
       }
-      const incoming = Array.isArray(data.items) ? data.items : [];
+      const incoming = data.items;
       const items = rebased ? incoming : mergeImageLibraryListItems(offset > 0 ? currentList?.items : [], incoming);
-      const nextRawLoaded = rebased ? data.rawLoaded : imageLibraryNextOffset(data, offset);
+      const nextRawLoaded = rebased ? data.rawLoaded : offset + incoming.length;
       const nextTotal = Number(data.total ?? currentList?.total ?? nextRawLoaded);
       state.gallery.list = {
         ...(currentList || {}),
