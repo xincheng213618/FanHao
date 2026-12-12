@@ -111,6 +111,7 @@ let activeFileRow = null;
 let fileSearchTerms = [];
 let composingFileSearch = false;
 let progressDeferredUntilPlayback = false;
+let passiveResumePosition = null;
 let currentVideo = null;
 let tagCorrection = null;
 let currentPlayInfo = null;
@@ -120,7 +121,7 @@ let lastProgressReport = 0;
 let lastProgressCheckpoint = null;
 let lastKeepaliveProgress = null;
 let pendingSeekProgress = null;
-const sessionResumePositions = new Map();
+const sessionResumeCheckpoints = new Map();
 const pendingProgressResets = new Map();
 const progressSessionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 let progressSequence = 0;
@@ -393,7 +394,10 @@ function installPlayerVideoEvents() {
   listen("timeupdate", () => updateSeekControl());
   listen("waiting", () => setPlaybackStatus("缓冲中", { transient: true }));
   listen("playing", () => {
-    if (playbackSourceController && els.video.readyState >= 2 && !els.video.paused) progressDeferredUntilPlayback = false;
+    if (playbackSourceController && els.video.readyState >= 2 && !els.video.paused) {
+      progressDeferredUntilPlayback = false;
+      passiveResumePosition = null;
+    }
     streamNeedsActivation = false;
     setPlaybackStatus(els.video.dataset.autoplayMuted === "1" ? "已静音自动播放，点击页面恢复声音" : "");
     hideFrameHold();
@@ -976,9 +980,15 @@ async function playVideo(video, options = {}) {
   const savedPosition = Number(savedProgress?.position);
   const requestedResumePosition = Number(options.resumePosition !== undefined ? options.resumePosition
     : (linkPosition ?? undefined));
-  const resumePosition = Number.isFinite(requestedResumePosition)
+  const sessionCheckpoint = sessionResumeCheckpoints.get(video.id);
+  const requested = Number.isFinite(requestedResumePosition);
+  const resumePosition = requested
     ? Math.max(0, requestedResumePosition)
-    : sessionResumePositions.get(video.id) ?? (savedPosition > 5 ? savedPosition : 0);
+    : sessionCheckpoint?.position ?? (savedPosition > 5 ? savedPosition : 0);
+  // Keep the restored frame passive until playback or a seek. An unconfirmed
+  // local checkpoint still needs its normal retry when returning to the file.
+  const passive = requested ? options.passiveResume : (sessionCheckpoint?.confirmed ?? savedPosition > 5);
+  passiveResumePosition = passive ? resumePosition : null;
   pendingSourcePosition = resumePosition;
   pendingSourceAutoPlay = options.autoPlay !== false;
   setPlyrLayoutMode(false);
@@ -1080,6 +1090,7 @@ function setVideoSourceAt(position, options = {}) {
       if (bounded && appliedTarget >= directDuration) pauseVideoPlayback();
       pendingSourcePosition = null;
       pendingSourceAutoPlay = null;
+      if (passiveResumePosition !== null) passiveResumePosition = appliedTarget;
       if (pendingLinkVideoId === currentVideo?.id) pendingLinkStart = null;
       updateSeekControl(appliedTarget);
       if (appliedTarget !== seekTarget || (bounded && directDuration !== Number(currentPlayInfo.duration))) {
@@ -1357,6 +1368,7 @@ function reloadCurrentStream() {
 function seekTo(position) {
   if (!currentVideo || !currentPlayInfo || !els.video) return;
   progressDeferredUntilPlayback = false;
+  passiveResumePosition = null;
   const target = clampSeekTime(position);
   const progressOptions = { force: true, explicitSeek: true, resetAtStart: target === 0 };
   if (pendingLinkStart !== null && pendingLinkVideoId === currentVideo.id) pendingLinkStart = target;
@@ -1921,6 +1933,7 @@ function capturePlaybackSnapshot() {
     position: pendingSourcePosition ?? (hasPreparedPlayback ? mediaPosition() : Number(currentVideo.progress?.position || 0)),
     autoPlay: pendingSourceAutoPlay ?? (hasPreparedPlayback ? (!els.video.paused && !els.video.ended) : true),
     deferProgress: progressDeferredUntilPlayback,
+    passiveResume: passiveResumePosition !== null,
     muted: Boolean(els.video.muted),
     volume: Number(els.video.volume)
   };
@@ -1935,7 +1948,7 @@ async function restorePlaybackSnapshot(snapshot) {
   els.video.muted = snapshot.muted;
   await playVideo(video, {
     autoPlay: snapshot.autoPlay,
-    ...(originalVideo ? { resumePosition: snapshot.position, deferProgress: snapshot.deferProgress } : {})
+    ...(originalVideo ? { resumePosition: snapshot.position, deferProgress: snapshot.deferProgress, passiveResume: snapshot.passiveResume } : {})
   });
 }
 
@@ -2952,6 +2965,11 @@ function reportProgress(positionOverride = null, options = {}) {
     position: positionOverride == null ? mediaPosition() : clampSeekTime(positionOverride),
     duration
   };
+  // Autoplay can be denied after metadata has already restored the old frame.
+  // Never let a timer, a visibility change or a file switch claim that frame.
+  if (passiveResumePosition !== null && !options.explicitSeek && replayedSource !== playbackSourceController
+    && Math.abs(body.position - passiveResumePosition) < 0.001) return;
+  passiveResumePosition = null;
   const progressScope = JSON.stringify([account.owner, account.revision, body.workId, videoId]);
   if (flushingUnreadySeek && pendingSeekProgress.scope !== progressScope) return;
   if (options.explicitSeek) pendingSeekProgress = { scope: progressScope, position: body.position };
@@ -2978,7 +2996,7 @@ function reportProgress(positionOverride = null, options = {}) {
   const attempt = options.keepalive ? { source: playbackSourceController, checkpoint, at: now } : null;
   if (attempt) lastKeepaliveProgress = attempt;
   // Use the same eligible checkpoint on an immediate return to this file.
-  if (body.position > 0 || body.resetAtStart) sessionResumePositions.set(videoId, body.position);
+  if (body.position > 0 || body.resetAtStart) sessionResumeCheckpoints.set(videoId, checkpoint);
   body.progressOrder = { sessionId: progressSessionId, sequence: ++progressSequence };
   checkpoint.inFlight += 1;
   api(`/api/progress/${encodeURIComponent(videoId)}`, {

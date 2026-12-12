@@ -2928,10 +2928,17 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.deepEqual(await video.evaluate(node => [node.currentTime, node.paused]), [31, true],
           "a remaining video must resume its own checkpoint while retaining the user's paused intent");
         await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => [write.path, write.body.position])),
+          [["/api/progress/B", 187.25]], "a paused replacement must not claim an unplayed frame");
+        await video.evaluate(async node => {
+          await node.play(); __emitMedia("canplay"); __emitMedia("playing");
+          node.currentTime = 42.75;
+          window.dispatchEvent(new Event("beforeunload"));
+        });
         assert.deepEqual(await page.evaluate(() => {
           const latest = __progressSends.at(-1);
           return [latest.path, latest.body.position];
-        }), ["/api/progress/A", 31], "flushing the replacement must save its own checkpoint under its own ID");
+        }), ["/api/progress/A", 42.75], "flushing the replacement must save its own checkpoint under its own ID");
       } finally { await page.close(); }
     });
     await run("playback progress updates only changed timeline controls", async () => {
@@ -3380,6 +3387,98 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 73);
       } finally { old.release(); await page.close(); }
     });
+    for (const mode of ["direct", "remux"]) await run(`passive resume ${mode} survives denied autoplay, backgrounding and persisted return`, async () => {
+      const fixture = { reads: [] };
+      historyFixture = fixture;
+      const remux = mode === "remux" && hold("A", info("A", { mode }));
+      const page = await open(true, "", { waitForSource: false, beforeNavigate: async page => {
+        await page.clock.install();
+        await page.addInitScript(() => {
+          HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException("Synthetic autoplay denial", "NotAllowedError"));
+        });
+      } });
+      try {
+        if (remux) { await remux.requested; remux.release(); }
+        await page.waitForFunction(() => document.querySelector("#playerVideo").src.includes("/synthetic/A"));
+        const before = await page.request.post(base + "/api/progress/A", {
+          data: { workId: work.id, position: 218, duration: 600 }
+        });
+        assert.equal(before.ok(), true);
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("seeking"); __emitMedia("seeked");
+        });
+        await page.waitForFunction(() => document.querySelector("#playerVideo").dataset.playbackError?.includes("NotAllowedError"));
+        await page.clock.fastForward(5200);
+        assert.deepEqual(await page.evaluate(() => __progressSends), [], "an unplayed resume must not replace progress from another session");
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event("beforeunload"));
+          window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+          window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        });
+        await page.waitForFunction(() => __readFinished.length === 2);
+        await sourceIs(page, "A");
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata"); __emitMedia("timeupdate");
+          window.dispatchEvent(new Event("beforeunload"));
+        });
+        assert.deepEqual(await page.locator("#playerVideo").evaluate(video => [video.currentTime, video.paused]), [31, true]);
+        await choose(page, "B"); await sourceIs(page, "B");
+        assert.deepEqual(await page.evaluate(() => __progressSends), [], "page restoration and file selection keep passive checkpoints silent");
+        assert.equal(fixture.progress.position, 218);
+      } finally { if (remux) remux.release(); await page.close(); historyFixture = null; }
+    });
+    await run("passive resume preserves an explicit seek back to the same frame", async () => {
+      const page = await open();
+      try {
+        await page.keyboard.press("Space"); await page.keyboard.press("Space");
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata");
+          window.dispatchEvent(new Event("beforeunload"));
+        });
+        assert.deepEqual(await page.evaluate(() => __progressSends), [], "pausing before metadata cannot claim the restored frame");
+        await page.keyboard.press("ArrowRight"); await page.keyboard.press("ArrowLeft");
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => write.body.position)), [41, 31]);
+      } finally { await page.close(); }
+    });
+    for (const accepted of [false, true]) await run(`passive resume on file return respects a ${accepted ? "confirmed" : "rejected"} checkpoint`, async () => {
+      const fixture = { reads: [], rejectedPosition: accepted ? null : 82.25 };
+      historyFixture = fixture;
+      const page = await open();
+      try {
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("playing");
+          const video = document.querySelector("#playerVideo");
+          video.currentTime = 82.25;
+          video.pause();
+        });
+        const saved = page.waitForResponse(response => response.url().endsWith("/api/progress/A"));
+        await choose(page, "B"); await sourceIs(page, "B");
+        const response = await saved;
+        assert.equal(response.status(), accepted ? 200 : 409);
+        await response.finished();
+        if (accepted) await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith("fanhao.web.watchHistoryRevision.v1:")));
+        fixture.rejectedPosition = null;
+        if (accepted) {
+          const remote = await page.request.post(base + "/api/progress/A", {
+            data: { workId: work.id, position: 218, duration: 600 }
+          });
+          assert.equal(remote.ok(), true);
+        }
+        await choose(page, "A"); await sourceIs(page, "A");
+        await page.evaluate(() => {
+          HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException("Synthetic autoplay denial", "NotAllowedError"));
+          __emitMedia("loadedmetadata");
+        });
+        await page.waitForFunction(() => document.querySelector("#playerVideo").dataset.playbackError?.includes("NotAllowedError"));
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 82.25);
+        const retry = !accepted && page.waitForResponse(response => response.url().endsWith("/api/progress/A") && response.ok());
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(item => item.body.position)), accepted ? [82.25] : [82.25, 82.25],
+          "returning without playback must retry only an unconfirmed local checkpoint");
+        if (retry) await (await retry).finished();
+        assert.equal(fixture.progress.position, accepted ? 218 : 82.25);
+      } finally { await page.close(); historyFixture = null; }
+    });
     await run("unready file does not overwrite saved progress with zero", async () => {
       const page = await open();
       try {
@@ -3388,6 +3487,9 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await page.evaluate(() => window.dispatchEvent(new Event("beforeunload"))); await tick(page);
         assert.equal(await page.evaluate(() => __progressSends.length), before, "metadata-free navigation must not report a fake zero progress");
         await page.evaluate(() => __emitMedia("loadedmetadata"));
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.equal(await page.evaluate(() => __progressSends.length), before, "metadata alone must not claim the restored frame");
+        await page.evaluate(() => { __emitMedia("canplay"); __emitMedia("playing"); });
         await page.evaluate(() => window.dispatchEvent(new Event("beforeunload"))); await tick(page);
         assert.equal(await page.evaluate(() => __progressSends.at(-1).body.position), 73);
         assert.equal(await page.evaluate(() => __progressSends.at(-1).path), "/api/progress/B");
@@ -3969,6 +4071,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "direct terminal seek before metadata", marker: "if (bounded && appliedTarget >= directDuration) pauseVideoPlayback();", replacement: "", failure: /a pending seek to the end must apply the terminal position/ },
       { name: "direct terminal seek after metadata", marker: "&& Number.isFinite(elementDuration) && elementDuration > 0) return elementDuration;", replacement: "&& false) return elementDuration;", failure: /ready direct seeks must clamp to decoded duration/ },
       { name: "direct terminal seek after metadata", marker: "if (target >= els.video.duration) pauseVideoPlayback();", replacement: "", failure: /an explicit seek to the end must stop/ },
+      { name: "passive resume direct", marker: "passiveResumePosition = passive ? resumePosition : null;", replacement: "passiveResumePosition = null;", failure: /an unplayed resume must not replace progress/ },
       { name: "final progress replay restarts", marker: "setVideoSourceAt(0, { autoPlay: true, replay: true });", replacement: "els.video.play();", failure: /replay must discard the old generated stream offset/ },
       { name: "final progress natural ending", marker: "\n  reportProgress(null, { force: true, skipPending: true });", replacement: "", failure: /natural completion must save once/ },
       { name: "final progress keyboard pause", marker: "\n    reportProgress(null, { force: true, skipPending: true });", replacement: "", failure: /a keyboard pause must save the new frame/ },
