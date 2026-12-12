@@ -1155,13 +1155,21 @@ async function verifyWorkerRestartAbortAndBoundedLru() {
     workerUrl: failureWorkerUrl,
     extraWorkerData: { attemptBuffer: abortAttempts, failFirst: false, delayMs: 200 }
   });
-  const controller = new AbortController();
-  const pending = abortClient.queryStats({}, { catalogStamp: "abort", signal: controller.signal });
-  setTimeout(() => controller.abort(), 20);
-  await assert.rejects(pending, (error) => error?.name === "AbortError");
-  await delay(240);
-  assert.equal(abortClient.diagnostics().singleFlights, 0, "an aborted waiter must not leak a single-flight entry");
-  await abortClient.stop();
+  try {
+    const controller = new AbortController();
+    const pending = abortClient.queryStats({}, { catalogStamp: "abort", signal: controller.signal });
+    assert.equal(abortClient.diagnostics().statsDispatches, 1);
+    controller.abort();
+    await assert.rejects(pending, { name: "AbortError", code: "ABORT_ERR" });
+    assert.equal(abortClient.diagnostics().activeRequests, 1, "aborting the waiter leaves the worker slot occupied");
+    // The worker is serial. Its next reply proves the physical stats request
+    // finished, regardless of how long starting the thread took.
+    await abortClient.query(new URL("http://fixture/api/short-videos?stats=0"));
+    assert.equal(Atomics.load(new Int32Array(abortAttempts), 0), 2, "the aborted read ran exactly once");
+    assert.equal(abortClient.diagnostics().singleFlights, 0, "an aborted waiter must not leak a single-flight entry");
+  } finally {
+    await abortClient.stop();
+  }
   assert.equal(abortClient.diagnostics().pendingRequests, 0, "abort shutdown must settle worker requests");
 }
 
