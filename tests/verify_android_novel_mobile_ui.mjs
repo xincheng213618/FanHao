@@ -220,6 +220,8 @@ const detailProgressBook = { ...catalogBook, catalogRevision: detailRevision,
   progress: { chapterIndex: 100, chapterId: "chapter-100", catalogRevision: detailRevision, scrollRatio: 0 } };
 const catalogText = Array.from({ length: 1000 }, (_, index) => `Synthetic paragraph ${index + 1}. Private text for measuring the Android catalog opening.`).join("\n\n");
 const catalogChapters = chapters.map(chapter => ({ ...chapter, bookId: catalogBook.id, content: catalogText }));
+// Catalog rows and neighboring chapters match publicChapter(row, false).
+const chapterMetadata = chapter => chapter ? { ...chapter, content: "" } : null;
 const requests = [];
 const catalogGates = new Set();
 const server = createServer(async (request, response) => {
@@ -255,10 +257,12 @@ const server = createServer(async (request, response) => {
       const anchor = Number(url.searchParams.get('anchor') || 0);
       const anchorPosition = anchor ? matching.findIndex(chapter => chapter.index === anchor) : 0;
       const offset = url.searchParams.has('offset') ? Number(url.searchParams.get("offset")) : Math.max(0, Math.floor(anchorPosition / 80) * 80);
-      payload = { book: apiBook, sourceRealm, chapters: matching.slice(offset, offset + 80), total: apiChapters.length, filteredTotal: matching.length, offset };
+      payload = { book: apiBook, sourceRealm, chapters: matching.slice(offset, offset + 80).map(chapterMetadata),
+        total: apiChapters.length, filteredTotal: matching.length, offset };
     } else if (url.pathname.includes("/chapters/")) {
       const index = Number(url.pathname.split("/").at(-1)) - 1;
-      payload = { book: apiBook, sourceRealm, chapter: apiChapters[index], prev: apiChapters[index - 1] || null, next: apiChapters[index + 1] || null };
+      payload = { book: apiBook, sourceRealm, chapter: apiChapters[index],
+        prev: chapterMetadata(apiChapters[index - 1]), next: chapterMetadata(apiChapters[index + 1]) };
     } else if (url.pathname.endsWith("/progress")) {
       payload = { ok: true, sourceRealm };
     } else if (url.pathname.startsWith("/api/novels/")) {
@@ -630,11 +634,12 @@ async function newCatalogReader({ local = false, ignoreAbort = false, readingMod
     await writeCachedJson(location.origin, `/api/novels/${book.id}`, { book, sourceRealm: book.sourceRealm, chapters });
   }, { book: { ...catalogBook, title: 'Old cached title' }, chapters: catalogChapters.map(({ content, ...chapter }) => chapter) });
   if (local) {
-    await page.evaluate(async ({ book, chapters }) => {
+    // Transfer the shared text once and restore full chapters in the browser.
+    await page.evaluate(async ({ book, chapters, content }) => {
       const { saveLocalNovelEntry } = await import('/js/local-novels.js');
-      await saveLocalNovelEntry({ book, chapters });
+      await saveLocalNovelEntry({ book, chapters: chapters.map(chapter => ({ ...chapter, bookId: book.id, content })) });
     }, { book: { ...catalogBook, id: 'local:catalog-fixture', local: true },
-      chapters: catalogChapters.map(chapter => ({ ...chapter, bookId: 'local:catalog-fixture' })) });
+      chapters: catalogChapters.map(chapterMetadata), content: catalogText });
   }
   if (detail) {
     await page.evaluate(id => __novelUiFixture.showView('novelDetail', { id }), local ? 'local:catalog-fixture' : catalogBook.id);
@@ -664,19 +669,22 @@ async function resetCatalogProbe(page) {
 }
 
 async function catalogStats(page) {
-  return page.evaluate(() => ({
-    renders: __novelRenderProbe.renders.slice(), created: __novelRenderProbe.created,
-    overlays: __novelRenderProbe.overlays.slice(),
-    sameScreen: __catalogNodes.screen === document.querySelector('.novel-reader-screen'),
-    sameContent: __catalogNodes.content === document.querySelector('.novel-reader-content'),
-    sameToolbar: __catalogNodes.toolbar === document.querySelector('.novel-reader-toolbar'),
-    sameParagraphs: __catalogNodes.paragraphs.every((p, i) => p === document.querySelectorAll('.novel-reader-content p')[i]),
-    paragraphsCreated: __novelRenderProbe.paragraphsCreated,
-    paragraphs: document.querySelectorAll('.novel-reader-content p').length, scroll: scrollY,
-    loading: document.querySelector('.novel-reader-catalog-loading:not(.error)')?.textContent || '',
-    error: document.querySelector('.novel-reader-catalog-loading.error')?.textContent || '',
-    chapters: document.querySelectorAll('.novel-reader-catalog-drawer .novel-mobile-chapter').length
-  }));
+  return page.evaluate(() => {
+    const paragraphs = document.querySelectorAll('.novel-reader-content p');
+    return {
+      renders: __novelRenderProbe.renders.slice(), created: __novelRenderProbe.created,
+      overlays: __novelRenderProbe.overlays.slice(),
+      sameScreen: __catalogNodes.screen === document.querySelector('.novel-reader-screen'),
+      sameContent: __catalogNodes.content === document.querySelector('.novel-reader-content'),
+      sameToolbar: __catalogNodes.toolbar === document.querySelector('.novel-reader-toolbar'),
+      sameParagraphs: __catalogNodes.paragraphs.every((p, i) => p === paragraphs[i]),
+      paragraphsCreated: __novelRenderProbe.paragraphsCreated,
+      paragraphs: paragraphs.length, scroll: scrollY,
+      loading: document.querySelector('.novel-reader-catalog-loading:not(.error)')?.textContent || '',
+      error: document.querySelector('.novel-reader-catalog-loading.error')?.textContent || '',
+      chapters: document.querySelectorAll('.novel-reader-catalog-drawer .novel-mobile-chapter').length
+    };
+  });
 }
 
 async function finishCatalog(page, gate) {
