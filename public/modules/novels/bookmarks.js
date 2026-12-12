@@ -143,7 +143,8 @@ export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, 
         try {
           if (!remove.isConnected || !current()) return;
           const focused = document.activeElement === remove;
-          const items = read().filter(mark => mark.id !== item.id);
+          const stored = read(), items = stored.filter(mark => mark.id !== item.id);
+          if (items.length === stored.length) { refresh(items); return; }
           write(items); render(items);
           message.textContent = "已移除本机书签。";
           if (focused) {
@@ -164,15 +165,14 @@ export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, 
   const refresh = items => {
     const focused = document.activeElement;
     const previousRow = focused && list.contains(focused) ? focused.closest("li") : null;
-    const index = previousRow ? Array.from(list.children).indexOf(previousRow) : -1;
     render(items);
     message.textContent = BOOKMARK_STORAGE_HINT;
     if (!previousRow) return;
 
-    const replacement = Array.from(list.children).find(row => row.dataset.bookmarkId === previousRow.dataset.bookmarkId)
-      || list.children[Math.min(index, list.childElementCount - 1)];
+    // Only an intentional local removal may move focus to the next remove button.
+    const replacement = Array.from(list.children).find(row => row.dataset.bookmarkId === previousRow.dataset.bookmarkId);
     const selector = focused.classList.contains("novel-bookmark-remove") ? ".novel-bookmark-remove" : ".novel-bookmark-open:not(:disabled)";
-    (replacement?.querySelector(selector) || replacement?.querySelector(".novel-bookmark-remove") || save || summary).focus({ preventScroll: true });
+    (replacement?.querySelector(selector) || summary).focus({ preventScroll: true });
   };
   mountedBookmarkPanels.set(panel, changedKey => {
     if ((changedKey !== null && changedKey !== key) || !current()) return;

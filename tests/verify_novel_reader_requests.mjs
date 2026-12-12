@@ -1564,6 +1564,46 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         assert.equal(countRequests(metadata), previousReads + 2);
       } finally { for (const gate of gates) { gate.release(); held.delete(gate); } await context.close(); }
     });
+    await run("reader bookmarks keep Enter from removing another saved place after an external deletion", async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      try {
+        const page = await context.newPage(), other = await context.newPage();
+        browserPages += 2;
+        totalBrowserPages += 2;
+        for (const tab of [page, other]) tab.on("pageerror", error => faults.push(error.message));
+        await other.goto(`${base}/novels/A/1`);
+        await readerTitle(other, "A", 1);
+        await saveBookmarkAt(other, .2);
+        const [retained] = (await bookmarkStorage(other))[0].value.items;
+        for (const route of ["/novels/A", "/novels/A/1", "/novels/mine"]) {
+          await saveBookmarkAt(other, .65);
+          const shelf = route === "/novels/mine";
+          if (shelf) await mockEmptyReadingHistory(page, () => "server:fixture");
+          await page.goto(base + route);
+          if (route === "/novels/A/1") {
+            await readerTitle(page, "A", 1);
+            await page.locator('[data-reader-focus="toolbar-设置"]').click();
+          }
+          const panel = page.locator(shelf ? ".novel-bookmark-shelf" : ".novel-bookmarks");
+          await panel.locator("summary").click();
+          const remove = panel.locator(shelf ? ".novel-bookmark-shelf-remove" : ".novel-bookmark-remove");
+          await remove.nth(1).waitFor();
+          await remove.first().focus();
+          await other.getByRole("button", { name: /移除书签：A Chapter 1 · 65%/ }).click();
+          await remove.nth(1).waitFor({ state: "detached" });
+          const safe = await panel.locator(shelf ? "input" : "summary").evaluate(node => node === document.activeElement);
+          await page.keyboard.press("Enter");
+          assert.deepEqual((await bookmarkStorage(page))[0].value.items, [retained], `${route} must not redirect Enter to another bookmark`);
+          assert.equal(safe, true, `${route} needs a live, non-destructive keyboard target`);
+        }
+        await saveBookmarkAt(other, .65);
+        const remove = page.locator(".novel-bookmark-shelf-remove");
+        await remove.nth(1).waitFor();
+        await remove.first().press("Enter");
+        assert.equal(await remove.evaluate(button => button === document.activeElement), true,
+          "an intentional local removal keeps keyboard focus on the neighbouring shelf action");
+      } finally { await context.close(); }
+    });
     await run("reader bookmarks detail and reader panels follow the same book across tabs", async () => {
       const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
       const key = 'fanhao.novel.bookmarks.v1:["guest","server:fixture","A"]';

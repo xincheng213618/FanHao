@@ -86,7 +86,7 @@ export function createNovelBookmarkShelf({ api, formatNumber, openBookmark, reop
       return latest;
     }
 
-    function syncRows({ preserveFocus = false } = {}) {
+    function syncRows({ preserveFocus = false, removedRow } = {}) {
       if (!records || !browse.metadata) return;
       const focused = preserveFocus ? document.activeElement : null;
       const focusedRow = focused && list.contains(focused) ? focused.closest("li") : null;
@@ -117,10 +117,11 @@ export function createNovelBookmarkShelf({ api, formatNumber, openBookmark, reop
       status.textContent = lastOpen ? "正在打开书签…" : readError || [matches.length ? `${formatNumber(matches.length)} 个书签` : query ? "没有匹配的书签。" : "阅读正文时可保存当前位置。",
         records.unreadable ? "部分本机书签无法读取。" : ""].filter(Boolean).join(" ");
       if (focusedRow) {
+        const allowNeighbour = focusedRow === removedRow || !focused.classList.contains("novel-bookmark-shelf-remove");
         const replacement = Array.from(list.children).find(row => row.dataset.novelBookKey === focusedRow.dataset.novelBookKey)
-          || list.children[Math.min(focusedIndex, list.childElementCount - 1)];
+          || (allowNeighbour ? list.children[Math.min(focusedIndex, list.childElementCount - 1)] : null);
         const control = replacement?.getElementsByClassName(focused.classList[0])[0];
-        const nextFocus = control && !control.disabled ? control : replacement?.querySelector("button:not(:disabled)") || input;
+        const nextFocus = control && !control.disabled ? control : replacement?.querySelector("button:not(:disabled):not(.novel-bookmark-shelf-remove)") || input;
         nextFocus.focus({ preventScroll: true });
       } else if (focused && pager.contains(focused) && (pager.hidden || focused.disabled)) {
         (pager.hidden ? input : pager.querySelector("button:not(:disabled)") || input).focus({ preventScroll: true });
@@ -214,10 +215,12 @@ export function createNovelBookmarkShelf({ api, formatNumber, openBookmark, reop
       remove.addEventListener("click", () => {
         if (!current() || !row.isConnected) return;
         try {
-          writeStoredBookmarks(book.key, readStoredBookmarks(book.key).filter(item => item.id !== mark.id));
+          const stored = readStoredBookmarks(book.key), items = stored.filter(item => item.id !== mark.id);
+          if (items.length === stored.length) { present({ preserveFocus: true }); return; }
+          writeStoredBookmarks(book.key, items);
           browse.conflicts.delete(rowKey);
           if (lastOpen?.rowKey === rowKey) cancelOpen();
-          present({ preserveFocus: true });
+          present({ preserveFocus: true, removedRow: row });
         } catch { status.textContent = "移除失败，请检查浏览器存储。"; }
       });
       return row;
@@ -262,7 +265,7 @@ export function createNovelBookmarkShelf({ api, formatNumber, openBookmark, reop
       } finally { if (controller === request) controller = null; }
     }
 
-    function present({ preserveFocus = false } = {}) {
+    function present({ preserveFocus = false, removedRow } = {}) {
       if (!current()) return;
       if (!browse.metadata) { void load({ preserveFocus }); return; }
       try {
@@ -270,7 +273,7 @@ export function createNovelBookmarkShelf({ api, formatNumber, openBookmark, reop
         const candidates = records.books.filter(book => browse.invalidBooks.has(book.id)
           || book.items.some(mark => !browse.checkedRevisions.get(book.id)?.has(mark.catalogRevision)));
         if (!candidates.length) { retry.hidden = true; readError = ""; }
-        if (!candidates.length || preserveFocus || browse.invalidBooks.size) syncRows({ preserveFocus });
+        if (!candidates.length || preserveFocus || browse.invalidBooks.size) syncRows({ preserveFocus, removedRow });
         if (candidates.length) void load({ candidates, preserveFocus });
       } catch { status.textContent = "无法读取本机书签，请检查浏览器存储。"; }
     }
