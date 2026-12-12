@@ -1,4 +1,5 @@
 import { createApiClient } from "../../../js/api.js";
+import { readWithTimeout } from "../../../js/read-timeout.js";
 import { downloadDuplicateReviews, snapshotDuplicateReviews } from "./review-export.js?v=20261113-duplicates-review-export-01";
 
 const api = createApiClient();
@@ -6,6 +7,8 @@ const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = 20;
 const INDEX_BATCH_SIZE = 50;
 const INDEX_CACHE_MS = 30_000;
+// Allow the server's 30 s cold index build plus one cache window for all pages.
+const CATALOG_TIMEOUT_MS = 60_000;
 const FILE_BATCH_SIZE = 6;
 const WHOLE_GROUP_LIMIT = 64;
 const POLL_MS = 1000;
@@ -414,6 +417,7 @@ async function readCatalog(request, force) {
   if (!Number.isSafeInteger(count) || count < 0) throw invalidCatalog();
   const unique = new Map();
   const addPage = (page, start) => {
+    request.signal.throwIfAborted();
     if (!page || page.offset !== start || page.total !== count || page.catalogRevision !== revision
       || !Array.isArray(page.groups) || page.groups.length !== Math.min(INDEX_BATCH_SIZE, count - start)) throw invalidCatalog();
     for (const group of page.groups) {
@@ -537,15 +541,21 @@ async function load({ force = false } = {}) {
   $("status").className = "notice"; $("status").textContent = "正在读取索引中的候选文件组…"; $("resultCount").textContent = "正在读取候选…";
   updatePaging(); $("refresh").disabled = true; $("search").disabled = true;
   try {
-    const result = await readCatalog(request, force);
+    const result = await readWithTimeout(request, () => readCatalog(request, force), {
+      timeoutMs: CATALOG_TIMEOUT_MS, timeoutMessage: "候选索引读取超时，请重新读取候选。"
+    });
     if (request.signal.aborted || version !== view || !active) return;
     catalog = result; migrateLegacyKeeps(result.groups); renderSummary(result.summary); renderPage();
   } catch (error) {
-    if (request.signal.aborted || version !== view || !active) return;
+    if (version !== view || !active) return;
+    request.abort(); // A failed batch may have other page reads in flight.
     if (catalog?.query === query) catalog = null;
     orderedGroups = [];
     total = 0; hasMore = false; $("status").textContent = error.message || "候选读取失败，请重试。"; $("status").classList.add("error"); $("retry").hidden = false; $("resultCount").textContent = "候选读取失败";
-  } finally { if (version === view) { loading = false; $("refresh").disabled = false; $("search").disabled = false; updatePaging(); } }
+  } finally {
+    if (listRequest === request) listRequest = null;
+    if (version === view) { loading = false; $("refresh").disabled = false; $("search").disabled = false; updatePaging(); }
+  }
 }
 function updatePaging() {
   $("reviewFilter").disabled = loading;

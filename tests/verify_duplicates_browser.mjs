@@ -34,6 +34,56 @@ function snapshot(record) {
   if (record.reads >= 2 && !record.holdOpen) return { ...job, status: "complete", progressBytes: job.totalBytes, files: jobFiles(group, "hashed"), matches: [{ fileIds: group.files.slice(0, 2).map((file) => file.id), bytes: size }], finishedAt: new Date().toISOString() };
   return { ...job, progressBytes: size, files: jobFiles(group, "hashing") };
 }
+async function verifyCatalogRecovery(browser, address) {
+  const tab = await browser.newPage();
+  try {
+    await tab.clock.install();
+    await tab.addInitScript(group => {
+      const fetch = window.fetch;
+      const reads = window.reads = [];
+      window.fetch = async (path, options) => {
+        const url = new URL(path, location.href);
+        if (url.pathname !== "/api/fanhao/duplicates") return fetch(path, options);
+        const offset = Number(url.searchParams.get("offset"));
+        const read = { offset, signal: options.signal, method: options.method || "GET" };
+        reads.push(read);
+        // Ignore AbortSignal to exercise both the deadline and late body disposal.
+        const total = offset || reads.length <= 2 ? 301 : 1;
+        const groups = Array.from({ length: Math.min(50, total - offset) }, (_, i) => ({
+          ...group, id: total === 1 ? "restored" : "late-" + (offset + i)
+        }));
+        return { ok: true, status: 200, headers: new Headers(), async json() {
+          if (reads.length === 1 || offset > 0) await new Promise(resolve => { read.release = resolve; });
+          return { total, offset, groups };
+        } };
+      };
+    }, sourceGroups[0]);
+    await tab.goto(address);
+    const retry = tab.locator("#retry");
+    for (const expected of [[0], [0, 0, 50, 100, 150, 200]]) {
+      await tab.waitForFunction(count => window.reads.length === count && Boolean(window.reads.at(-1)?.release), expected.length);
+      await tab.clock.fastForward(60_001);
+      assert.equal(await retry.isVisible(), true, "a stalled candidate batch must release the search controls");
+      assert.match(await tab.locator("#status").textContent(), /超时/);
+      assert.equal(await tab.locator("#search").isEnabled(), true);
+      assert.equal(await tab.locator("#openReviewExport").isDisabled(), true);
+      assert.deepEqual(await tab.evaluate(() => reads.map(read => read.offset)), expected);
+      assert.equal(await tab.evaluate(() => reads.every(read => read.signal.aborted)), true);
+      await retry.click();
+    }
+    await tab.locator('[data-group-id="restored"]').waitFor();
+    await tab.evaluate(async () => {
+      for (const read of reads) read.release?.();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.deepEqual(await tab.evaluate(() => reads.map(read => [read.method, read.offset])),
+      [0, 0, 50, 100, 150, 200, 0].map(offset => ["GET", offset]), "a timed-out batch cannot start any more pages");
+    assert.equal(await tab.locator(".duplicate-group").count(), 1);
+    assert.equal(await tab.locator('[data-group-id="restored"]').isVisible(), true);
+    console.log("PASS duplicate list releases stalled first and concurrent batches, retries only GET and discards late pages");
+  } finally { await tab.close(); }
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   let body = null;
@@ -117,6 +167,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   const errors = [], remoteImages = []; page.on("pageerror", (error) => errors.push(error.message)); page.on("request", (request) => { if (request.resourceType() === "image") remoteImages.push(request.url()); });
   const address = `http://127.0.0.1:${server.address().port}/fanhao/duplicates`;
+  await verifyCatalogRecovery(browser, address);
   const screenshotIndex = process.argv.indexOf("--screenshots"), screenshotDir = screenshotIndex >= 0 ? path.resolve(process.argv[screenshotIndex + 1]) : null;
   if (screenshotDir) fs.mkdirSync(screenshotDir, { recursive: true });
   const group = (id) => page.locator(`.duplicate-group[data-group-id="${id}"]`);
