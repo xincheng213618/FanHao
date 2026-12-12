@@ -2695,6 +2695,9 @@ function activateGalleryReaderImages(root) {
   let progressFrame = null;
   const reportProgress = () => {
     if (galleryReaderRegistration !== registration || !root.isConnected) return;
+    // A pending frame can see the new geometry before resize has restored
+    // the reading line. Keep its old anchor until onResize requests progress.
+    if (viewportWidth !== window.innerWidth || viewportHeight !== window.innerHeight) return;
     const readingLine = galleryReaderReadingLine();
     const { index, rect } = galleryReaderPositionAtLine(figures, readingLine, true, progressFigureIndex);
     progressFigureIndex = Math.min(index, figures.length - 1);

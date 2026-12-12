@@ -3588,7 +3588,9 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         }
       } finally { await page.close(); }
     });
-    for (const observer of [true, false]) await run(`reader width live viewport retains photo, ratio and stored position ${observer ? "observer" : "fallback"}`, async () => {
+    for (const [observer, pendingFrame] of [[true, false], [false, false], [true, true]]) await run(
+      pendingFrame ? "reader width pending progress frame before resize"
+        : `reader width live viewport retains photo, ratio and stored position ${observer ? "observer" : "fallback"}`, async () => {
       const page = await newPage({ real: true, observer, clock: true });
       const delayed = Promise.withResolvers();
       let waitForScroll = false;
@@ -3616,6 +3618,14 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       });
       try {
         await mockReadingArchive(page, { revision: "1".repeat(24), total: 40 });
+        if (pendingFrame) await page.evaluate(() => {
+          // Register before opening the reader. Run the queued scroll frame
+          // with the new dimensions just before the reader receives resize.
+          window.__pendingReaderFrames = [];
+          window.addEventListener("resize", () => {
+            for (const callback of window.__pendingReaderFrames.splice(0)) callback(performance.now());
+          });
+        });
         await page.route(/\/synthetic\/A\/\d+\.svg(?:\?|$)/, async route => {
           if (waitForScroll) await delayed.promise;
           await route.continue();
@@ -3633,6 +3643,12 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(before.shown, before.index, "the toolbar must catch up after neighboring images settle");
         assert.equal(before.stored, before.index, "the saved photo must match the end of the wheel gesture");
         for (const [width, height] of [[390, 844], [844, 390], [390, 844], [1280, 900]]) {
+          if (pendingFrame) await page.evaluate(() => {
+            const frame = window.requestAnimationFrame;
+            window.requestAnimationFrame = callback => -window.__pendingReaderFrames.push(callback);
+            try { window.dispatchEvent(new Event("scroll")); }
+            finally { window.requestAnimationFrame = frame; }
+          });
           await page.setViewportSize({ width, height }); await settleLayout();
           const after = await position();
           console.log("MEASURE photo viewport", JSON.stringify({ width, height, before, after }));
