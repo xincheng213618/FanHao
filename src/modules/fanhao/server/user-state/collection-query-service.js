@@ -61,10 +61,11 @@ export function createCollectionQueryService({
     const cached = readPage(cacheKey);
     if (cached) return cached;
 
-    const queried = preparedQuery(["favorites", selectedFolderId, filter, sort, query], () => {
+    const queried = preparedQuery(["favorites", selectedFolderId, filter, query], () => {
       const favorites = favoriteStateService.favoriteWorks(selectedFolderId);
-      return query ? favorites.filter(createWorkTitleMatcher(query, work => workInfoFacetRow(work.id)?.code)) : favorites;
-    }, { filter, sort });
+      const matches = query ? favorites.filter(createWorkTitleMatcher(query, work => workInfoFacetRow(work.id)?.code)) : favorites;
+      return queryWorks(matches, filter);
+    }, sort);
     const page = limit ? queried.works.slice(offset, offset + limit) : queried.works.slice(offset);
     const works = preparePage(page);
     return cachePage(cacheKey, {
@@ -115,12 +116,12 @@ export function createCollectionQueryService({
       pageBudget.drop(pageCache, cacheKey);
     }
 
-    const loadSource = () => historyWorks(playbackProgressService.historyEntries({ days }), watch, query);
+    const loadSelection = () => queryWorks(historyWorks(playbackProgressService.historyEntries({ days }), watch, query), filter);
     // Providers without a timed snapshot keep their existing per-page reads.
     let queried;
-    if (!days) queried = preparedQuery(["history", watch, filter, sort, query], loadSource, { filter, sort });
+    if (!days) queried = preparedQuery(["history", days, watch, filter, query], loadSelection, sort);
     else if (typeof playbackProgressService.historySnapshot === "function") queried = preparedHistoryQuery(days, { filter, sort, watch, query }, now);
-    else queried = queryWorks(loadSource(), { filter, sort });
+    else queried = orderSelection(loadSelection(), sort);
     const page = limit ? queried.works.slice(offset, offset + limit) : queried.works.slice(offset);
     const works = preparePage(page);
     const payload = {
@@ -161,44 +162,59 @@ export function createCollectionQueryService({
     return query ? works.filter(createWorkTitleMatcher(query, work => workInfoFacetRow(work.id)?.code)) : works;
   }
 
-  function preparedHistoryQuery(days, options, now) {
-    ensureCache();
-    const key = JSON.stringify(["history", days, options.watch, options.filter, options.sort, options.query]);
-    const cached = queryBudget.read(queryCache, key);
-    if (cached) {
-      if (currentHistoryWindow(cached.historyWindow, now)) return cached;
-      queryBudget.drop(queryCache, key);
-    }
-    const snapshot = playbackProgressService.historySnapshot({ days });
-    const result = queryWorks(historyWorks(snapshot.entries, options.watch, options.query), options);
-    result.historyWindow = { observedAt: snapshot.observedAt, expiresAt: snapshot.expiresAt };
-    if (key.length <= COLLECTION_QUERY_KEY_LIMIT && workInfoReadCacheable() !== false
-      && currentHistoryWindow(result.historyWindow, Date.now())) {
-      queryBudget.write(queryCache, key, result, result.works.length);
-    }
-    return result;
+  function preparedHistoryQuery(days, { watch, filter, query, sort }, now) {
+    return preparedQuery(["history", days, watch, filter, query], () => {
+      const snapshot = playbackProgressService.historySnapshot({ days });
+      const result = queryWorks(historyWorks(snapshot.entries, watch, query), filter);
+      result.historyWindow = { observedAt: snapshot.observedAt, expiresAt: snapshot.expiresAt };
+      return result;
+    }, sort, now);
   }
 
-  function preparedQuery(parts, loadSource, options) {
-    ensureCache();
-    const key = JSON.stringify(parts);
+  function readQuery(key, now) {
     const cached = queryBudget.read(queryCache, key);
+    if (!cached?.historyWindow || currentHistoryWindow(cached.historyWindow, now)) return cached;
+    queryBudget.drop(queryCache, key);
+  }
+
+  function preparedQuery(parts, loadSelection, sort, now) {
+    ensureCache();
+    const key = JSON.stringify([...parts, sort]);
+    const cached = readQuery(key, now);
     if (cached) return cached;
-    const result = queryWorks(loadSource(), options);
-    if (key.length <= COLLECTION_QUERY_KEY_LIMIT && workInfoReadCacheable() !== false) {
-      queryBudget.write(queryCache, key, result, result.works.length);
+
+    // Always sort from the original collection order so ties survive a sort change.
+    const naturalKey = sort ? JSON.stringify([...parts, ""]) : key;
+    const natural = sort ? readQuery(naturalKey, now) : null;
+    const selection = natural ?? loadSelection();
+    const result = orderSelection(selection, sort);
+    const count = selection.works.length;
+    if (key.length <= COLLECTION_QUERY_KEY_LIMIT && count <= COLLECTION_QUERY_WORK_BUDGET && workInfoReadCacheable() !== false
+      && (!selection.historyWindow || currentHistoryWindow(selection.historyWindow, Date.now()))) {
+      // Both arrays use the same reference budget. Prefer the requested order
+      // when the pair would exceed it, so large collections still page cheaply.
+      if (!natural && (!sort || count * 2 <= COLLECTION_QUERY_WORK_BUDGET)) {
+        queryBudget.write(queryCache, naturalKey, { ...selection, works: selection.works.slice() }, count);
+      }
+      if (sort) queryBudget.write(queryCache, key, result, result.works.length);
     }
     return result;
   }
 
-  function queryWorks(sourceWorks, { filter, sort }) {
+  function orderSelection(selection, sort) {
+    if (!sort) return selection;
+    const filtered = selection.works.slice();
+    return { ...selection, works: sortWorkList(filtered, sort) };
+  }
+
+  function queryWorks(sourceWorks, filter) {
     const source = Array.isArray(sourceWorks) ? sourceWorks : [];
     let traitFacets;
     const filtered = filterWorkList(source, filter, {
       onTraitFacets(summary) { traitFacets = summary; }
     });
     return {
-      works: sort ? sortWorkList(filtered, sort) : filtered,
+      works: filtered,
       traitFacets: traitFacets ?? summarizeWorkTraits(filtered, (work) => deriveWorkTraits(work, workInfoFacetRow(work.id) || {})),
       facets: workFacets(source)
     };

@@ -9,11 +9,11 @@ import { deriveWorkTraits, summarizeWorkTraits } from "../lib/work-traits.js";
 const legacy = process.argv.includes("--legacy-query-reuse");
 assert(process.argv.slice(2).every(value => value === "--legacy-query-reuse"));
 const source = readFileSync(new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-const start = source.indexOf("  function preparedQuery("), end = source.indexOf("  function queryWorks(", start);
+const start = source.indexOf("  function preparedQuery("), end = source.indexOf("  function orderSelection(", start);
 assert(start >= 0 && end > start);
 // Restore the preceding per-page source/filter/sort/facet work, preserving the
 // actual DTO assembly, page/work caches, prewarming and source providers.
-const previous = source.slice(0, start) + "  function preparedQuery(_parts, loadSource, options) {\n    return queryWorks(loadSource(), options);\n  }\n\n" + source.slice(end);
+const previous = source.slice(0, start) + "  function preparedQuery(_parts, loadSelection, sort) {\n    return orderSelection(loadSelection(), sort);\n  }\n\n" + source.slice(end);
 function inspectFactory(text) {
   const slot = "    favoritesPayload,\n    historyPayload,\n    prewarm";
   assert.equal(text.split(slot).length, 2);
@@ -86,6 +86,71 @@ function compare(owners, kind, values) {
   return actual;
 }
 function both(owners, callback) { callback(owners.current); callback(owners.previous); }
+
+if (!legacy) {
+  const owners = pair(5000);
+  both(owners, ({ works }) => {
+    for (const work of works) {
+      work.title = "Same title";
+      work.videos = [{ name: `FIX-${work.id}-LTX-4K.mp4` }];
+    }
+  });
+  const filter = "ltx,quality4k,formatMp4";
+  for (const kind of ["favorites", "history"]) {
+    for (const sort of ["ratingDesc", "title", "ratingAsc", "updated"]) {
+      const page = compare(owners, kind, { filter, sort });
+      if (sort === "title") assert.equal(page.works[0].id, "0", "ties preserve the original collection order");
+    }
+    compare(owners, kind, { filter, sort: "ratingDesc", offset: 48 });
+    compare(owners, kind, { filter });
+  }
+  const { calls } = owners.current.state;
+  console.log("collection sort changes", { uncached: owners.previous.state.calls, cached: calls });
+  assert.equal(calls.source, 2, "each collection loads its selection once across sort changes");
+  assert.equal(calls.filter, 10000);
+  assert.equal(calls.facets, 10000);
+  assert.equal(calls.trait, 10000);
+  assert.equal(calls.sort, 40000, "a second page reuses the requested order");
+  assert.equal(owners.current.service.budgets()[0].weight, 50000, "both natural and sorted rows count towards the query budget");
+}
+
+if (!legacy) {
+  let sourceRows;
+  const owner = fixture(deps => createCollectionQueryService({
+    ...deps,
+    favoriteStateService: { ...deps.favoriteStateService, favoriteWorks: () => sourceRows },
+    sortWorkList: (rows, mode) => mode === "reverse" ? rows.reverse() : rows
+  }), 4);
+  sourceRows = owner.works.slice();
+  const ids = sort => read(owner, "favorites", { sort }).works.map(work => work.id);
+  assert.deepEqual(ids("reverse"), ["3", "2", "1", "0"]);
+  assert.deepEqual(sourceRows, owner.works, "a sorter cannot mutate the provider's natural order");
+  sourceRows.pop();
+  assert.deepEqual(ids("title"), ["0", "1", "2", "3"], "prepared membership owns its array");
+  owner.state.work = "next";
+  assert.deepEqual(ids("title"), ["0", "1", "2"], "new metadata invalidates every order");
+}
+
+if (!legacy) {
+  const large = fixture(currentFactory, 25001);
+  read(large, "favorites", { sort: "title", limit: 1 });
+  read(large, "favorites", { sort: "title", limit: 1, offset: 1 });
+  assert.equal(large.service.budgets()[0].weight, 25001);
+  assert.equal(large.state.calls.source, 1, "the requested order survives even when both arrays would exceed the budget");
+  assert.equal(large.state.calls.sort, 25001);
+
+  const degraded = fixture(currentFactory, 100);
+  degraded.state.cacheable = false;
+  read(degraded, "favorites", { sort: "title" });
+  assert.equal(degraded.service.budgets()[0].weight, 0, "an incomplete read publishes neither order");
+  degraded.state.cacheable = true;
+  read(degraded, "favorites", { sort: "updated" });
+  read(degraded, "favorites", { sort: "title" });
+  assert.equal(degraded.state.calls.source, 2, "the first healthy order can share its selection after retry");
+  degraded.state.user = "bob:1";
+  assert.equal(read(degraded, "favorites", { sort: "ratingDesc" }).works[0].owner, "bob:1");
+  assert.equal(degraded.state.calls.source, 3, "account changes retire natural and sorted orders");
+}
 
 {
   let traitReads = 0;

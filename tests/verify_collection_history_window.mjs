@@ -23,7 +23,7 @@ assert(process.argv.slice(2).every(value => ["--without-history-query-reuse", "-
 const withoutReuse = process.argv.includes("--without-history-query-reuse");
 let subject = createCollectionQueryService;
 if (withoutReuse) {
-  const start = source.indexOf("  function preparedHistoryQuery("), end = source.indexOf("  function preparedQuery(", start);
+  const start = source.indexOf("  function readQuery("), end = source.indexOf("  function preparedQuery(", start);
   assert(start >= 0 && end > start);
   const block = source.slice(start, end), slot = "const cached = queryBudget.read(queryCache, key);";
   assert.equal(block.split(slot).length, 2);
@@ -276,6 +276,18 @@ try {
   const scale = pair(Array.from({ length: 5000 }, (_, index) => fixedNow - 3 * DAY - index * 1000));
   for (let page = 0; page < 10; page++) { clock++; compare(scale, { offset: page * 48, sort: "title" }); }
   const visits = { previous: { ...scale.oracle.state.calls }, current: { ...scale.current.state.calls } };
+
+  clock = fixedNow;
+  const ordered = pair([fixedNow - 7 * DAY + 10, fixedNow - DAY, fixedNow - 2 * DAY]);
+  compare(ordered, { sort: "title" });
+  clock += 10;
+  assert.equal(compare(ordered, { sort: "ratingDesc" }).total, 3);
+  assert.equal(ordered.current.state.calls.source, withoutReuse ? 2 : 1, "all orders share an inclusive history window");
+  clock++;
+  assert.equal(compare(ordered, { sort: "ratingAsc" }).total, 2, "another order cannot reuse expired membership");
+  assert.equal(compare(ordered, { sort: "title", offset: 1 }).total, 2);
+  clock = fixedNow;
+  assert.equal(compare(ordered, { sort: "updated" }).total, 3, "clock rollback invalidates the shared selection");
 
   // A source member at the exact boundary is still included. A hidden member
   // must also expire the facets and total of a filtered, already-cached page.
