@@ -1,9 +1,9 @@
-import { fetchJson } from "./api.js?v=assets-bfeec3390268";
+import { fetchJson } from "./api.js?v=assets-df10f9332e82";
 import { formatBytes, formatNumber, formatTime } from "./format.js";
 import { absoluteUrl } from "./image.js";
 import { createDetailSectionTitle, revealDetailBlock } from "./detail-ui.js";
 import { captureAccountOwner, isAccountOwnerCurrent } from "./account-owner.js";
-import { openMobileActionSheet } from "./mobile-action-sheet.js?v=assets-bfeec3390268";
+import { openMobileActionSheet } from "./mobile-action-sheet.js?v=assets-df10f9332e82";
 
 const VIDEO_PICKER_PAGE_SIZE = 40;
 

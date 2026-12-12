@@ -1,9 +1,9 @@
-import { createChannelViews } from "../../platform/content-index/channel-views.js?v=assets-bfeec3390268";
+import { createChannelViews } from "../../platform/content-index/channel-views.js?v=assets-df10f9332e82";
 import { PHOTO_ALBUM_SORT_OPTIONS, PHOTO_COLLECTION_SORT_OPTIONS } from "../../platform/content-index/photo-catalog.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-bfeec3390268";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-df10f9332e82";
 import { discardPhotoPosition, readPhotoPositions, savePhotoPosition } from "./reading-positions.js";
-import { openPhotoResumeHistory } from "./resume-history.js?v=assets-bfeec3390268";
-import { openMangaCatalogSearch } from "./manga-catalog-search.js?v=assets-bfeec3390268";
+import { openPhotoResumeHistory } from "./resume-history.js?v=assets-df10f9332e82";
+import { openMangaCatalogSearch } from "./manga-catalog-search.js?v=assets-df10f9332e82";
 
 const DEFAULT_CATEGORY = "我喜欢的";
 const CATEGORY_PRIORITY = [DEFAULT_CATEGORY, "all", "[XIUREN] 秀人网", "[COS]", "内购私拍", "日本写真集", "韩国写真集", "国模"];

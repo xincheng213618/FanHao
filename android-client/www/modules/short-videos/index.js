@@ -1,11 +1,11 @@
-import { createShortVideoApi } from "./api.js?v=assets-bfeec3390268";
-import { createShortVideoListController } from "./list/controller.js?v=assets-bfeec3390268";
-import { createShortVideoListView } from "./list/view.js?v=assets-bfeec3390268";
-import { createShortVideoNativeFeed } from "./player/native-feed.js?v=assets-bfeec3390268";
-import { createShortVideoSearch } from "./search.js?v=assets-bfeec3390268";
-import { DEFAULT_SORT, DEFAULT_SOURCE } from "./shared.js?v=assets-bfeec3390268";
-import { createShortVideoIcons } from "./ui/icons.js?v=assets-bfeec3390268";
-import { createShortVideoInteractions } from "./ui/interactions.js?v=assets-bfeec3390268";
+import { createShortVideoApi } from "./api.js?v=assets-df10f9332e82";
+import { createShortVideoListController } from "./list/controller.js?v=assets-df10f9332e82";
+import { createShortVideoListView } from "./list/view.js?v=assets-df10f9332e82";
+import { createShortVideoNativeFeed } from "./player/native-feed.js?v=assets-df10f9332e82";
+import { createShortVideoSearch } from "./search.js?v=assets-df10f9332e82";
+import { DEFAULT_SORT, DEFAULT_SOURCE } from "./shared.js?v=assets-df10f9332e82";
+import { createShortVideoIcons } from "./ui/icons.js?v=assets-df10f9332e82";
+import { createShortVideoInteractions } from "./ui/interactions.js?v=assets-df10f9332e82";
 
 export function createShortVideoViews(deps) {
   const { els, getActiveUrl, setActiveBottom } = deps;
