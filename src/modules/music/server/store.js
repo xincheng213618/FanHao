@@ -1524,6 +1524,8 @@ export function createMusicStore(options = {}) {
     };
   }
 
+  // A playlist receipt changes neither catalogue metadata nor listening state.
+  // Keep the existing summary lifetime and publication checks for those writes.
   function deletePlaylist(playlistId) {
     const deleted = mutate((database) => {
       const row = database.prepare("SELECT id FROM music_playlists WHERE id = ?").get(playlistId);
@@ -1531,7 +1533,7 @@ export function createMusicStore(options = {}) {
       database.prepare("DELETE FROM music_playlist_items WHERE playlist_id = ?").run(playlistId);
       database.prepare("DELETE FROM music_playlists WHERE id = ?").run(playlistId);
       return true;
-    });
+    }, false);
     return deleted ? { ok: true } : null;
   }
 
@@ -1548,7 +1550,7 @@ export function createMusicStore(options = {}) {
         .run(playlistId, track.id, nextOrder, now);
       database.prepare("UPDATE music_playlists SET updated_at = ? WHERE id = ?").run(now, playlistId);
       return receiptOnly ? { ok: true } : playlistDetail(playlistId);
-    });
+    }, !receiptOnly);
     return added || null;
   }
 
@@ -1609,7 +1611,7 @@ export function createMusicStore(options = {}) {
       database.prepare("UPDATE music_playlists SET updated_at = ? WHERE id = ?").run(now, playlistId);
       receipt.addedCount = available.length;
       return receipt;
-    }, result => Boolean(result?.addedCount));
+    }, false);
   }
 
   function removeFromPlaylist(playlistId, trackId, { receiptOnly = false } = {}) {
@@ -1619,7 +1621,7 @@ export function createMusicStore(options = {}) {
       database.prepare("DELETE FROM music_playlist_items WHERE playlist_id = ? AND track_id = ?").run(playlistId, trackId);
       database.prepare("UPDATE music_playlists SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), playlistId);
       return receiptOnly ? { ok: true } : playlistDetail(playlistId);
-    });
+    }, !receiptOnly);
     return removed || null;
   }
 
@@ -1633,7 +1635,7 @@ export function createMusicStore(options = {}) {
       for (const trackId of requested) removedCount += remove.run(playlistId, trackId).changes;
       if (removedCount) database.prepare("UPDATE music_playlists SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), playlistId);
       return { ok: true, removedCount, alreadyAbsentCount: requested.size - removedCount };
-    }, result => Boolean(result?.removedCount));
+    }, false);
   }
 
   function reorderPlaylist(playlistId, input = {}, { receiptOnly = false } = {}) {
@@ -1679,7 +1681,7 @@ export function createMusicStore(options = {}) {
         return { playlist: publicPlaylist({ ...playlist, updated_at: now, track_count: trackIds.length }), trackIds, total: trackIds.length };
       }
       return playlistDetail(playlistId);
-    });
+    }, !receiptOnly);
     return reordered || null;
   }
 

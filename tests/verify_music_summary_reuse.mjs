@@ -65,6 +65,7 @@ try {
   verifyChangedState();
   verifyFailedTransactions();
   verifyExpiryFloor();
+  verifyPlaylistReceipts();
   verifyTimeToLive();
   verifyScanInvalidation();
   assert.notStrictEqual(MUSIC_FACET_CACHE.get(connection), facetCache, "publication opens a new cache owner");
@@ -254,6 +255,35 @@ function verifyExpiryFloor() {
   }), error => error.code === "MUSIC_PLAYED_REPORT_EXPIRED");
   assertCacheHit(baseline);
   metrics.expiry = { floorCommitted: true, summarySql: 0, rollbackCannotReviveToken: true };
+  scenarios += 1;
+}
+
+function verifyPlaylistReceipts() {
+  const created = store.createPlaylist({ name: "Synthetic order", trackIds: ["track-0", "track-1"] });
+  const id = created.playlist.id;
+  const receipt = { receiptOnly: true };
+  clock += 5000;
+  const baseline = readSummary().value;
+  const measure = (name, change) => {
+    const result = change();
+    assertCacheHit(baseline, name + " must not evict the song, artist or listening summary");
+    return result;
+  };
+  const order = measure("reorder", () => store.reorderPlaylist(id, { trackIds: ["track-1"] }, receipt));
+  assert.deepEqual(order.trackIds, ["track-1", "track-0"]);
+  assert.deepEqual(measure("add", () => store.addToPlaylist(id, "track-2", receipt)), { ok: true });
+  assert.deepEqual(measure("remove", () => store.removeFromPlaylist(id, "track-0", receipt)), { ok: true });
+  assert.equal(measure("batch add", () => store.addTracksToPlaylist(id, ["track-0", "track-3"])).addedCount, 2);
+  assert.equal(measure("batch remove", () => store.removeTracksFromPlaylist(id, ["track-0", "track-1"])).removedCount, 2);
+  const current = store.playlistDetail(id);
+  assert.deepEqual(current.tracks.map(track => track.id), ["track-2", "track-3"]);
+  assert.equal(current.summary, baseline);
+  clock += 4999;
+  assert.deepEqual(measure("delete", () => store.deletePlaylist(id)), { ok: true });
+  assert.equal(store.playlistDetail(id), null);
+  clock += 1;
+  assert.deepEqual(assertFreshSummary(baseline), baseline, "playlist receipts must not extend the five-second summary lifetime");
+  metrics.playlistReceipts = { operations: 6, summarySql: 0, orderVerified: true, ttlPreserved: true };
   scenarios += 1;
 }
 
