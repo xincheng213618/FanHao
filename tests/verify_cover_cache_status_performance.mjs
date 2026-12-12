@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
+import { runInNewContext } from "node:vm";
 import { createAdminMaintenanceTaskService } from "../src/modules/fanhao/server/admin/admin-maintenance-task-service.js";
 import { routeAdminApi } from "../src/modules/system/server/admin/routes.js";
 import { COVER_STATUS_STAT_CONCURRENCY, createWorkCoverMutationService } from "../src/modules/fanhao/server/works/work-cover-mutation-service.js";
@@ -55,11 +57,72 @@ try {
 
   await verifyMaintenanceLimits();
   await verifyAdminRoute();
+  await verifyMaintenanceRefresh();
+  let timestampReads = 0;
+  for (const work of works) {
+    const modifiedAt = work.modifiedAt;
+    Object.defineProperty(work, "modifiedAt", { get() { timestampReads++; return modifiedAt; } });
+  }
+  assert.equal((await service.generationStatus(0)).candidates, CANDIDATE_COUNT);
+  assert.equal(timestampReads, 0, "the count-only admin request must not sort the candidate library");
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(unhandledRejections, [], "missing and permission errors must not create unhandled rejections");
   console.log(`cover-cache-status-performance: ok (cached=${CACHED_COVER_COUNT}, works=${WORK_COUNT}, candidates=${CANDIDATE_COUNT}, stat-concurrency=${peakStats}, health-gate=${healthGate.elapsedMs.toFixed(1)}ms)`);
 } finally {
   process.off("unhandledRejection", onUnhandledRejection);
+}
+
+async function verifyMaintenanceRefresh() {
+  const actions = new Map();
+  const nodes = new Map(["adminRescanPerson", "adminRefreshCoverStatus", "adminRefreshImageReaderCache", "adminCoverStatus",
+    "adminImageReaderCacheFiles", "adminImageReaderCacheStatus", "adminCleanupImageReaderCache"].map(id =>
+    ["#" + id, { dataset: {}, addEventListener(_event, handler) { actions.set(id, handler); } }]));
+  const cover = "/api/admin/cover-cache-status?limit=0", reader = "/api/image-reader/cache";
+  const counts = new Map(), gates = new Map();
+  const source = readFileSync(new URL("../public/admin.js", import.meta.url), "utf8");
+  const host = await runInNewContext(`(async () => {
+    ${source}
+    return { loadView, loadResource };
+  })()`, {
+    URLSearchParams,
+    window: { location: { hash: "#maintenance", search: "" }, addEventListener() {}, confirm: () => true },
+    document: { querySelector: id => nodes.get(id), querySelectorAll: () => [], addEventListener() {} },
+    async fetch(url, options) {
+      if (url === "/api/library") return Response.json({ people: [{ id: "fixture-person" }] });
+      if (url === "/api/admin/rescan-person" && options.method === "POST") {
+        assert.equal(JSON.parse(options.body).personId, "fixture-person");
+        return Response.json({ ok: true });
+      }
+      if (url === reader + "/cleanup?force=1" && options.method === "POST") return Response.json({ cache: { fileCount: 0 } });
+      assert([cover, reader].includes(url), url);
+      const call = (counts.get(url) || 0) + 1;
+      counts.set(url, call);
+      if (call === 1) return Response.json({ error: "transient failure" }, { status: 503 });
+      await gates.get(url)?.promise;
+      return Response.json(url === cover ? { candidates: call, ready: call } : { cache: { fileCount: call } });
+    }
+  });
+  await host.loadView("maintenance");
+  for (const [url, button, resource] of [[cover, "adminRefreshCoverStatus", "coverCache"], [reader, "adminRefreshImageReaderCache", "readerCache"]]) {
+    assert.equal(counts.get(url), 2, "reopening maintenance retries a failed initial request");
+    const held = Promise.withResolvers();
+    gates.set(url, held);
+    const pending = [host.loadResource(resource, { force: true }), actions.get(button)(), actions.get(button)()];
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(counts.get(url), 3, "panel and manual refreshes must share one pending request");
+    gates.delete(url);
+    if (resource === "coverCache") {
+      await actions.get("adminRescanPerson")();
+      assert.equal(counts.get(url), 4, "a completed rescan requires fresh counts even during an earlier refresh");
+    } else {
+      await actions.get("adminCleanupImageReaderCache")();
+    }
+    held.resolve();
+    await Promise.all(pending);
+  }
+  assert.match(nodes.get("#adminCoverStatus").textContent, /候选 4/);
+  assert.equal(nodes.get("#adminImageReaderCacheFiles").textContent, "0", "a late read must not undo cleanup");
+  assert.equal(nodes.get("#adminImageReaderCacheStatus").textContent, "阅读缓存已清理");
 }
 
 function createProductionShapeFixture() {

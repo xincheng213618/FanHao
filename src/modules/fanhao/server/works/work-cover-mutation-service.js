@@ -162,58 +162,46 @@ export function createWorkCoverMutationService({
     return null;
   }
 
-  async function mapWithConcurrency(items, mapper) {
-    const results = new Array(items.length);
+  async function generationStatus(sampleLimit = 8) {
+    const cachedCoverIds = cachedWorkCoverIds();
+    const candidates = getWorks().filter(work =>
+      !work.missingLocal && !work.coverId && !cachedCoverIds.has(work.id) && work.videos?.length > 0);
+    // The maintenance panel only requests counts. Keep ordering and per-work
+    // results only when the caller also wants a newest-first sample.
+    const readyFlags = sampleLimit > 0 ? new Uint8Array(candidates.length) : null;
+    if (readyFlags) candidates.sort((a, b) => String(b.modifiedAt || "").localeCompare(String(a.modifiedAt || "")));
+    let ready = 0;
     let nextIndex = 0;
-    const workerCount = Math.min(COVER_STATUS_STAT_CONCURRENCY, items.length);
+    const workerCount = Math.min(COVER_STATUS_STAT_CONCURRENCY, candidates.length);
 
     async function worker() {
-      while (nextIndex < items.length) {
-        const index = nextIndex;
-        nextIndex += 1;
-        results[index] = await mapper(items[index]);
+      while (nextIndex < candidates.length) {
+        const index = nextIndex++;
+        if (await chooseCoverVideoForStatus(candidates[index])) {
+          ready++;
+          if (readyFlags) readyFlags[index] = 1;
+        }
       }
     }
 
     await Promise.all(Array.from({ length: workerCount }, worker));
-    return results;
-  }
-
-  async function generationStatus(sampleLimit = 8) {
-    const cachedCoverIds = cachedWorkCoverIds();
-    const candidates = getWorks()
-      .filter((work) => !work.missingLocal)
-      .filter((work) => !work.coverId)
-      .filter((work) => !cachedCoverIds.has(work.id))
-      .filter((work) => (work.videos || []).length > 0)
-      .sort((a, b) => String(b.modifiedAt || "").localeCompare(String(a.modifiedAt || "")));
-
-    const candidateVideos = await mapWithConcurrency(candidates, chooseCoverVideoForStatus);
     const sample = [];
-    let ready = 0;
-    let missingVideo = 0;
-    for (const [index, work] of candidates.entries()) {
-      const video = candidateVideos[index];
-      if (video) {
-        ready += 1;
-        if (sample.length < sampleLimit) {
-          sample.push({
-            workId: work.id,
-            personId: work.personId || "",
-            title: work.title || work.directoryName || "",
-            videoCount: (work.videos || []).length,
-            modifiedAt: work.modifiedAt || ""
-          });
-        }
-        continue;
-      }
-      missingVideo += 1;
+    for (let index = 0; readyFlags && index < candidates.length && sample.length < sampleLimit; index++) {
+      if (!readyFlags[index]) continue;
+      const work = candidates[index];
+      sample.push({
+        workId: work.id,
+        personId: work.personId || "",
+        title: work.title || work.directoryName || "",
+        videoCount: (work.videos || []).length,
+        modifiedAt: work.modifiedAt || ""
+      });
     }
 
     return {
       candidates: candidates.length,
       ready,
-      missingVideo,
+      missingVideo: candidates.length - ready,
       sample
     };
   }

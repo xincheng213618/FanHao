@@ -211,6 +211,7 @@ const workMoveOpsRoot = document.querySelector("#adminWorkMoveOps");
 
 function invalidateResource(name) {
   loadedResources.delete(name);
+  resourceLoads.delete(name);
 }
 
 function loadStylesheet(href) {
@@ -286,8 +287,14 @@ function setText(node, value) {
   if (node) node.textContent = value;
 }
 
-async function loadLibrary() {
+function reloadLibrary() {
+  invalidateResource("library");
+  return loadResource("library");
+}
+
+async function loadLibrary(isCurrent) {
   const data = await api("/api/library");
+  if (!isCurrent()) return false;
   const firstLibraryLoad = state.library === null;
   state.library = data;
   state.people = data.people || [];
@@ -297,13 +304,13 @@ async function loadLibrary() {
   renderPeopleSelect();
   renderSystemSummary();
   syncScriptPersonFields(firstLibraryLoad);
-  loadedResources.add("library");
 }
 
-async function loadHealth() {
-  state.health = await api("/api/health");
+async function loadHealth(isCurrent) {
+  const data = await api("/api/health");
+  if (!isCurrent()) return false;
+  state.health = data;
   renderHealth();
-  loadedResources.add("health");
 }
 
 async function loadScripts() {
@@ -346,15 +353,15 @@ const VIEW_RESOURCES = {
 };
 
 const RESOURCE_LOADERS = {
-  health: () => loadHealth(),
-  library: () => loadLibrary(),
+  health: loadHealth,
+  library: loadLibrary,
   scripts: () => loadScripts(),
   tasks: () => refreshTasks(),
   access: async () => (await accessAnalyticsController()).load({ quiet: true }),
   settings: async () => (await settingsController()).load({ quiet: true }),
   workMoves: async () => (await workMoveOpsController()).load({ quiet: true }),
-  readerCache: () => loadImageReaderCache({ quiet: true }),
-  coverCache: () => refreshCoverCacheStatus({ quiet: true })
+  readerCache: loadImageReaderCache,
+  coverCache: refreshCoverCacheStatus
 };
 
 async function loadResource(name, options = {}) {
@@ -362,13 +369,21 @@ async function loadResource(name, options = {}) {
   if (resourceLoads.has(name)) return resourceLoads.get(name);
   const loader = RESOURCE_LOADERS[name];
   if (!loader) return false;
+  // A completed job or cleanup can invalidate a read while it is in flight.
+  const isCurrent = () => resourceLoads.get(name) === pending;
   const pending = Promise.resolve()
-    .then(loader)
+    .then(() => isCurrent() ? loader(isCurrent) : false)
     .then((result) => {
-      if (result !== false) loadedResources.add(name);
+      if (!isCurrent()) return false;
+      if (result === false) loadedResources.delete(name);
+      else loadedResources.add(name);
       return result;
+    }, error => {
+      if (!isCurrent()) return false;
+      loadedResources.delete(name);
+      throw error;
     })
-    .finally(() => resourceLoads.delete(name));
+    .finally(() => { if (isCurrent()) resourceLoads.delete(name); });
   resourceLoads.set(name, pending);
   return pending;
 }
@@ -383,6 +398,8 @@ async function refreshActiveView() {
   setBusy(els.refreshAll, true, "刷新中");
   try {
     await loadView(state.activeView, { force: true });
+  } catch (error) {
+    reportViewLoadError(error);
   } finally {
     setBusy(els.refreshAll, false);
   }
@@ -942,7 +959,9 @@ async function adminRescanSelectedPerson() {
   try {
     await api("/api/admin/rescan-person", { method: "POST", body: { personId } });
     setText(els.status, "本地检测已刷新");
-    await loadLibrary();
+    invalidateResource("coverCache");
+    if (state.activeView === "maintenance") void loadResource("coverCache").catch(reportViewLoadError);
+    await reloadLibrary();
   } catch (error) {
     setText(els.status, error.message || "刷新失败");
   } finally {
@@ -990,16 +1009,17 @@ function renderImageReaderCache() {
   setText(els.imageReaderCacheLimit, formatBytes(cache.maxBytes || 0));
 }
 
-async function loadImageReaderCache(options = {}) {
-  if (!options.quiet) setText(els.imageReaderCacheStatus, "正在读取图库阅读缓存");
+async function loadImageReaderCache(isCurrent) {
+  setText(els.imageReaderCacheStatus, "正在读取图库阅读缓存");
   try {
     const data = await api("/api/image-reader/cache");
+    if (!isCurrent()) return false;
     state.readerCache = data.cache || null;
     renderImageReaderCache();
-    loadedResources.add("readerCache");
-    if (!options.quiet) setText(els.imageReaderCacheStatus, "缓存状态已更新");
+    setText(els.imageReaderCacheStatus, "缓存状态已更新");
   } catch (error) {
-    if (!options.quiet) setText(els.imageReaderCacheStatus, error.message || "缓存状态读取失败");
+    if (isCurrent()) setText(els.imageReaderCacheStatus, error.message || "缓存状态读取失败");
+    return false;
   }
 }
 
@@ -1010,8 +1030,10 @@ async function cleanupImageReaderCache() {
   setText(els.imageReaderCacheStatus, "正在清理图库阅读缓存");
   try {
     const data = await api("/api/image-reader/cache/cleanup?force=1", { method: "POST" });
+    invalidateResource("readerCache");
     state.readerCache = data.status || data.cache || state.readerCache;
     renderImageReaderCache();
+    if (data.status || data.cache) loadedResources.add("readerCache");
     setText(els.imageReaderCacheStatus, "阅读缓存已清理");
   } catch (error) {
     setText(els.imageReaderCacheStatus, error.message || "清理失败");
@@ -1020,10 +1042,11 @@ async function cleanupImageReaderCache() {
   }
 }
 
-async function refreshCoverCacheStatus(options = {}) {
-  if (!options.quiet) setText(els.coverStatus, "正在统计缺封面");
+async function refreshCoverCacheStatus(isCurrent) {
+  setText(els.coverStatus, "正在统计缺封面");
   try {
     const data = await api("/api/admin/cover-cache-status?limit=0");
+    if (!isCurrent()) return false;
     const candidates = Number(data.candidates || 0);
     const ready = Number(data.ready || 0);
     const missingVideo = Number(data.missingVideo || 0);
@@ -1033,9 +1056,9 @@ async function refreshCoverCacheStatus(options = {}) {
         ? `缺封面候选 ${formatNumber(candidates)}，可生成 ${formatNumber(ready)}，视频不可读 ${formatNumber(missingVideo)}`
         : "当前没有需要补齐的封面"
     );
-    loadedResources.add("coverCache");
   } catch (error) {
-    if (!options.quiet) setText(els.coverStatus, error.message || "封面状态读取失败");
+    if (isCurrent()) setText(els.coverStatus, error.message || "封面状态读取失败");
+    return false;
   }
 }
 
@@ -1075,7 +1098,7 @@ async function importActorAvatars() {
   setText(els.status, "正在扫描本地演员头像");
   try {
     const data = await api("/api/admin/import-actor-avatars", { method: "POST", body: { replace: false } });
-    await loadLibrary();
+    await reloadLibrary();
     const summary = data.summary || {};
     setText(els.status, `头像扫描完成：导入 ${formatNumber(summary.imported || 0)}，匹配 ${formatNumber(summary.matched || 0)}`);
   } catch (error) {
@@ -1139,7 +1162,7 @@ async function applyActorAvatarCandidate(personId, relPath, button) {
       method: "POST",
       body: { personId, relPath }
     });
-    await loadLibrary();
+    await reloadLibrary();
     await previewActorAvatars();
   } catch (error) {
     setText(els.status, error.message || "设置头像失败");
@@ -1257,9 +1280,9 @@ function bindEvents() {
   els.refreshRankings?.addEventListener("click", adminRefreshRankings);
   els.previewActorAvatars?.addEventListener("click", previewActorAvatars);
   els.importActorAvatars?.addEventListener("click", importActorAvatars);
-  els.refreshCoverStatus?.addEventListener("click", refreshCoverCacheStatus);
+  els.refreshCoverStatus?.addEventListener("click", () => loadResource("coverCache", { force: true }));
   els.generateCovers?.addEventListener("click", generateMissingCovers);
-  els.refreshImageReaderCache?.addEventListener("click", () => loadImageReaderCache());
+  els.refreshImageReaderCache?.addEventListener("click", () => loadResource("readerCache", { force: true }));
   els.cleanupImageReaderCache?.addEventListener("click", cleanupImageReaderCache);
   for (const button of els.navButtons) {
     button.addEventListener("click", () => setView(button.dataset.adminNav, { pushHash: true }));
