@@ -243,7 +243,7 @@ if ($Foreground) {
 }
 
 $process = Start-Process -FilePath "node" `
-  -ArgumentList @($ServerFile) `
+  -ArgumentList ('"{0}"' -f $ServerFile) `
   -WorkingDirectory $ProjectDir `
   -RedirectStandardOutput $OutLog `
   -RedirectStandardError $ErrLog `

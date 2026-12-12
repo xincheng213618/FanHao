@@ -92,6 +92,7 @@ function Invoke-StartupFixture {
 
   $oldMode = $env:FANHAO_STARTUP_FIXTURE_MODE
   $oldDelay = $env:FANHAO_STARTUP_FIXTURE_DELAY_MS
+  $oldStorageRoot = $env:FANHAO_SHORT_VIDEO_STORAGE_ROOT
   $launcher = Join-Path $fixtureRoot "start-fanhao.ps1"
   $powerShellPath = (Get-Process -Id $PID).Path
   $invocationId = [guid]::NewGuid().ToString("N")
@@ -100,6 +101,7 @@ function Invoke-StartupFixture {
   try {
     $env:FANHAO_STARTUP_FIXTURE_MODE = $Mode
     $env:FANHAO_STARTUP_FIXTURE_DELAY_MS = [string]$DelayMilliseconds
+    $env:FANHAO_SHORT_VIDEO_STORAGE_ROOT = Join-Path $fixtureRoot "storage"
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $launcherProcess = Start-Process -FilePath $powerShellPath `
       -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $launcher), "-Port", [string]$Port, "-HostName", "127.0.0.1", "-SkipDownloadManager", "-StartupTimeoutSeconds", [string]$TimeoutSeconds) `
@@ -130,6 +132,7 @@ function Invoke-StartupFixture {
   } finally {
     $env:FANHAO_STARTUP_FIXTURE_MODE = $oldMode
     $env:FANHAO_STARTUP_FIXTURE_DELAY_MS = $oldDelay
+    $env:FANHAO_SHORT_VIDEO_STORAGE_ROOT = $oldStorageRoot
   }
 }
 
@@ -169,11 +172,12 @@ if (-not (Test-Path -LiteralPath $launcherSource -PathType Leaf)) {
 }
 
 $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\')
-$fixtureRoot = Join-Path $tempRoot ("fanhao-startup-gate-" + [guid]::NewGuid().ToString("N"))
+$fixtureRoot = Join-Path $tempRoot ("fanhao-startup-gate-" + [guid]::NewGuid().ToString("N") + " spaced path")
 
 try {
   New-Item -ItemType Directory -Path (Join-Path $fixtureRoot "tools") -Force | Out-Null
   Copy-Item -LiteralPath $launcherSource -Destination (Join-Path $fixtureRoot "start-fanhao.ps1")
+  Set-Content -LiteralPath (Join-Path $fixtureRoot "package.json") -Encoding ASCII -Value '{"type":"module"}'
   Set-Content -LiteralPath (Join-Path $fixtureRoot "tools\build_short_video_web.mjs") -Encoding UTF8 -Value 'console.log("fixture-build: ok");'
   Set-Content -LiteralPath (Join-Path $fixtureRoot "server.js") -Encoding UTF8 -Value @'
 import fs from "node:fs";
@@ -263,7 +267,7 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   $oldSentinelPort = $env:FANHAO_STARTUP_SENTINEL_PORT
   try {
     $env:FANHAO_STARTUP_SENTINEL_PORT = [string]$sentinelPort
-    $sentinel = Start-Process -FilePath "node" -ArgumentList @((Join-Path $fixtureRoot "sentinel.js")) -WorkingDirectory $fixtureRoot -WindowStyle Hidden -PassThru
+    $sentinel = Start-Process -FilePath "node" -ArgumentList ('"{0}"' -f (Join-Path $fixtureRoot "sentinel.js")) -WorkingDirectory $fixtureRoot -WindowStyle Hidden -PassThru
     $fixtureProcesses.Add($sentinel)
   } finally {
     $env:FANHAO_STARTUP_SENTINEL_PORT = $oldSentinelPort
