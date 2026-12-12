@@ -1194,9 +1194,13 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await page.evaluate(() => __progressSends.some(write => write.path.endsWith("/A") && write.body.position === 600)), true);
         await end();
         await sourceIs(page, "C");
+        assert.equal(await page.evaluate(() => __progressSends.filter(write => write.path.endsWith("/B") && write.body.position === 600).length),
+          1, "switching on completion must save the previous file only once");
         await page.evaluate(() => __emitMedia("loadedmetadata"));
         await end();
         assert.equal(await page.evaluate(() => __readSignals.length), 3, "autoplay stops at the end of the file list");
+        assert.equal(await page.evaluate(() => __progressSends.filter(write => write.path.endsWith("/C") && write.body.position === 600).length),
+          1, "the final file must also be saved immediately");
         await page.reload({ waitUntil: "domcontentloaded" });
         await page.waitForFunction(() => !document.documentElement.classList.contains("app-module-loading"));
         const sidebar = page.locator("#toggleSidebarButton");
@@ -1222,6 +1226,8 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
           __emitMedia("ended");
         });
         assert.equal(await page.evaluate(() => __readSignals.length), 2, "a stream ending far before the reported full duration must stay on that file");
+        assert.equal(await page.evaluate(() => __progressSends.some(write => write.path.endsWith("/B"))), false,
+          "a truncated stream must not issue a completion save");
         next = hold("C", info("C"));
         const nextRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/playinfo/C", { timeout: 5000 });
         await page.evaluate(() => {
@@ -3204,6 +3210,60 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await page.evaluate(() => __progressSends.at(-1).path), "/api/progress/B");
       } finally { await page.close(); }
     });
+    await run("final progress natural ending saves immediately with autoplay off", async () => {
+      const fixture = { reads: [] };
+      historyFixture = fixture;
+      const page = await open(true, "", { beforeNavigate: page => page.clock.install() });
+      try {
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata");
+          const video = document.querySelector("#playerVideo");
+          video.currentTime = video.duration;
+          video.pause();
+          __emitMedia("ended");
+          __emitMedia("ended");
+        });
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => write.body.position)), [600],
+          "natural completion must save once without waiting for the next timer");
+        await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith("fanhao.web.watchHistoryRevision.v1:")));
+        assert.equal(fixture.progress.position, 600);
+        await page.clock.fastForward(5100);
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.equal(await page.evaluate(() => __progressSends.length), 1, "an acknowledged completion must remain settled");
+      } finally { await page.close(); historyFixture = null; }
+    });
+    await run((realPlyr ? "real Plyr " : "") + "final progress replay restarts the full generated stream", async () => {
+      const page = await open(), stream = hold("B", info("B", { mode: realPlyr ? "transcode" : "remux" }));
+      try {
+        await choose(page, "B"); await stream.requested; stream.release();
+        await page.waitForFunction(() => document.querySelector("#playerVideo").src.endsWith("/synthetic/B?t=73"));
+        const plays = await page.evaluate(() => {
+          __media.duration = 527;
+          __emitMedia("loadedmetadata");
+          const video = document.querySelector("#playerVideo");
+          video.currentTime = 527;
+          video.pause();
+          __emitMedia("ended");
+          document.activeElement.blur();
+          return __media.plays.length;
+        });
+        if (realPlyr) await page.locator('.plyr__controls [data-plyr="play"]').click();
+        else await page.keyboard.press("k");
+        assert.equal(await page.locator("#playerVideo").evaluate(video => new URL(video.src).search), "",
+          "replay must discard the old generated stream offset");
+        assert.equal(await page.evaluate(() => __media.plays.length), plays + 1, "replay must start exactly one fresh stream");
+        await page.evaluate(() => {
+          __media.duration = 600;
+          __emitMedia("loadedmetadata");
+          __emitMedia("canplay");
+          window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        });
+        const last = await page.evaluate(() => __progressSends.at(-1));
+        assert.equal(last.path, "/api/progress/B");
+        assert.equal(last.body.position, 0, "a full replay must report the beginning of the file");
+        assert.equal(last.body.resetAtStart, true, "a generated replay must carry the deliberate reset");
+      } finally { stream.release(); await page.close(); }
+    });
     await run("final progress keyboard pause immediately saves the new position", async () => {
       const fixture = { reads: [] };
       historyFixture = fixture;
@@ -3726,8 +3786,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "direct terminal seek before metadata", marker: "if (bounded && appliedTarget >= directDuration) pauseVideoPlayback();", replacement: "", failure: /a pending seek to the end must apply the terminal position/ },
       { name: "direct terminal seek after metadata", marker: "&& Number.isFinite(elementDuration) && elementDuration > 0) return elementDuration;", replacement: "&& false) return elementDuration;", failure: /ready direct seeks must clamp to decoded duration/ },
       { name: "direct terminal seek after metadata", marker: "if (target >= els.video.duration) pauseVideoPlayback();", replacement: "", failure: /an explicit seek to the end must stop/ },
-      { name: "final progress keyboard pause", marker: "reportProgress(null, { force: true, onPause: true });", replacement: "", failure: /a keyboard pause must save the new frame/ },
-      { name: "final progress pause reuses", marker: "if (options.onPause && checkpoint.inFlight) return;", replacement: "", failure: /a pause at the active seek must not duplicate/ },
+      { name: "final progress replay restarts", marker: "setVideoSourceAt(0, { autoPlay: true, replay: true });", replacement: "els.video.play();", failure: /replay must discard the old generated stream offset/ },
+      { name: "final progress natural ending", marker: "\n  reportProgress(null, { force: true, skipPending: true });", replacement: "", failure: /natural completion must save once/ },
+      { name: "final progress keyboard pause", marker: "\n    reportProgress(null, { force: true, skipPending: true });", replacement: "", failure: /a keyboard pause must save the new frame/ },
+      { name: "final progress pause reuses", marker: "if (options.skipPending && checkpoint.inFlight) return;", replacement: "", failure: /a pause at the active seek must not duplicate/ },
       { name: "final progress leaves", marker: "else if (checkpoint.confirmed) return;", replacement: "", failure: /an acknowledged paused checkpoint must not be sent again/ },
       { name: "final progress bypasses", marker: "reportProgress(null, { force: true, keepalive: true });", replacement: "reportProgress(null, { keepalive: true });", failure: /final progress must bypass/ },
       { name: "final progress bypasses", marker: "...(options.keepalive ? { keepalive: true } : {}),", replacement: "", failure: /final progress must request delivery/ },

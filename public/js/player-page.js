@@ -919,14 +919,19 @@ function sourceReachedEnd(tolerance) {
 
 function handlePlayerEnded() {
   revealPlayerUi();
-  if (subtitlePreview || !els.autoNextFile?.checked || !playbackSourceController || !els.video.ended
-      || pendingSourcePosition != null || !sourceAutoPlay || autoNextBlockedBySeek
-      || document.querySelector("dialog[open], .player-move-dialog") || !sourceReachedEnd(0.75)) return;
-  const videos = currentWork?.videos || [];
-  const index = currentFileIndex(videos);
-  if (index < 0) return;
-  const next = videos.find((video, offset) => offset > index && video.id && video.id !== currentVideo.id);
-  if (next) void playVideo(next, { resumePosition: 0 });
+  if (subtitlePreview || !playbackSourceController || !els.video.ended || pendingSourcePosition != null
+      || !sourceAutoPlay || autoNextBlockedBySeek || !sourceReachedEnd(0.75)) return;
+  if (els.autoNextFile?.checked && !document.querySelector("dialog[open], .player-move-dialog")) {
+    const videos = currentWork?.videos || [];
+    const index = currentFileIndex(videos);
+    const next = index >= 0 && videos.find((video, offset) => offset > index && video.id && video.id !== currentVideo.id);
+    if (next) {
+      // playVideo saves the previous file before changing sources.
+      void playVideo(next, { resumePosition: 0 });
+      return;
+    }
+  }
+  reportProgress(null, { force: true, skipPending: true });
 }
 
 async function playVideo(video, options = {}) {
@@ -1012,6 +1017,7 @@ function setVideoSourceAt(position, options = {}) {
   resetPlaybackSource();
   const controller = new AbortController();
   playbackSourceController = controller;
+  if (options.replay) replayedSource = controller;
   const sourceEvents = { once: true, signal: controller.signal };
   const mode = currentPlayInfo.mode || "direct";
   const target = clampSeekTime(position, { deferUpperBound: mode === "direct" });
@@ -1118,6 +1124,12 @@ function requestVideoPlayback(options = {}) {
   const source = playbackSourceController;
   if (!source || source.signal.aborted) return;
   if (options.restartEnded && els.video?.ended) {
+    // A generated stream starts at its requested offset. Replaying that
+    // element would only repeat the suffix, even with currentTime at zero.
+    if (usesCustomControls() && playbackOffset > 0 && sourceReachedEnd(0.75)) {
+      setVideoSourceAt(0, { autoPlay: true, replay: true });
+      return;
+    }
     replayedSource = source;
     autoNextBlockedBySeek = false;
   }
@@ -1161,7 +1173,7 @@ function pauseVideoPlayback({ saveProgress = false } = {}) {
   // Only explicit pauses publish a frame. Source replacement and seeking to
   // the end already own their saves, and a pending source has no frame yet.
   if (saveProgress && pendingSourcePosition == null && els.video.readyState >= 1 && !els.video.ended) {
-    reportProgress(null, { force: true, onPause: true });
+    reportProgress(null, { force: true, skipPending: true });
   }
 }
 
@@ -2942,7 +2954,7 @@ function reportProgress(positionOverride = null, options = {}) {
     checkpoint = { scope: progressScope, position: body.position, duration: body.duration, reset, confirmed: false, inFlight: 0 };
     lastProgressCheckpoint = checkpoint;
   } else if (checkpoint.confirmed) return;
-  if (options.onPause && checkpoint.inFlight) return;
+  if (options.skipPending && checkpoint.inFlight) return;
   if (options.keepalive && lastKeepaliveProgress?.source === playbackSourceController
       && lastKeepaliveProgress.checkpoint === checkpoint && now - lastKeepaliveProgress.at < 1000) return;
   lastProgressReport = now;
