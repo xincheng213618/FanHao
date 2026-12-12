@@ -161,7 +161,14 @@ async function contracts(page) {
 async function measure(page, count) {
   await page.setViewportSize({ width: 1280, height: 900 }); await reset(page, count);
   await page.locator(".gallery-reader-figure").nth(Math.floor(count * 0.8)).scrollIntoViewIfNeeded(); await tick(page);
-  await page.waitForFunction(() => [...document.querySelectorAll(".gallery-reader-figure img")].filter(image => { const box = image.getBoundingClientRect(); return box.top < innerHeight && box.bottom > 0; }).every(image => image.complete && image.naturalWidth > 0));
+  await page.waitForFunction(() => {
+    const visible = node => { const box = node.getBoundingClientRect(); return box.top < innerHeight && box.bottom > 0; };
+    // Reading an offscreen descendant's bounds forces Chromium to lay out
+    // the contents of each content-visibility:auto figure before images can settle.
+    const images = [...document.querySelectorAll(".gallery-reader-figure")]
+      .filter(visible).map(figure => figure.querySelector("img")).filter(visible);
+    return images.length > 0 && images.every(image => image.complete && image.naturalWidth > 0);
+  });
   await check(page); await tick(page);
   return page.evaluate(async () => {
     const baseTop = scrollY; fixture.startMeter(); const started = performance.now();
