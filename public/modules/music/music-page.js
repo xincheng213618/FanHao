@@ -7,7 +7,7 @@ import { ensureMusicState } from "./state.js?v=20261113-music-track-sleep-01";
 import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
 import { createMusicApi } from "./api.js?v=20261113-music-batch-remove-01";
 import { createMusicPlayer } from "./player/engine.js?v=20261120-music-initial-progress-01";
-import { createMusicActions } from "./actions.js?v=20261120-music-initial-progress-01";
+import { createMusicActions } from "./actions.js?v=20261213-smart-playlist-pages";
 import { isLocalTrackSearch, matchingTrackPositions } from "./list-search.js";
 import { createComponents } from "./views/components.js";
 import { createLyricFinder } from "./views/lyric-finder.js";

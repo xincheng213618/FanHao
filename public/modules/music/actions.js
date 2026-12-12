@@ -356,6 +356,25 @@ export function createMusicActions({ state, api, player, view, router, showError
   }
 
   function musicCataloguePages(request) {
+    if (music().mode === "smart" && music().activeSmartPlaylistId) {
+      const { activeSmartPlaylistId: id, query = "" } = music();
+      const { signal } = request.controller;
+      return { field: "tracks", pageSize: MUSIC_PAGE_LIMIT, async read(offset, limit = MUSIC_PAGE_LIMIT) {
+        const params = new URLSearchParams({ limit: String(limit) });
+        if (offset !== null) params.set("offset", String(offset));
+        if (query) {
+          params.set("smart", id);
+          params.set("q", query);
+        }
+        const page = query ? await api.getTracks(params, signal) : await api.getSmartPlaylist(id, params, signal);
+        if (page?.smartPlaylist?.id !== id || (page.smartId !== undefined && page.smartId !== id)
+            || (page.query !== undefined && page.query !== query.trim())
+            || (page.offset != null && page.offset !== (offset ?? 0))) {
+          throw new Error("无法确认当前智能歌单，请重试");
+        }
+        return page;
+      } };
+    }
     if (!request.artistMode && !request.albumMode && music().mode !== "library") return null;
     const { artistMode, albumMode, controller } = request;
     const field = artistMode ? "artists" : albumMode ? "albums" : "tracks";
@@ -378,7 +397,7 @@ export function createMusicActions({ state, api, player, view, router, showError
 
   async function reloadMusicCataloguePrefix(request, catalogue) {
     const targetOffset = request.offset + catalogue.pageSize;
-    // Never publish a partial prefix or join pages from two scan publications.
+    // Never publish a partial prefix or mix two catalogue or track-state revisions.
     for (let attempt = 0; attempt < 3; attempt++) {
       const rows = [];
       let first = null;
@@ -441,21 +460,6 @@ export function createMusicActions({ state, api, player, view, router, showError
         data = await api.getHistory(MUSIC_PAGE_LIMIT, signal);
       } else if (music().mode === "playlist" && music().activePlaylistId) {
         data = await api.getPlaylist(music().activePlaylistId, signal);
-      } else if (music().mode === "smart" && music().activeSmartPlaylistId) {
-        const smartId = music().activeSmartPlaylistId;
-        const smartParams = new URLSearchParams();
-        smartParams.set("limit", String(MUSIC_PAGE_LIMIT));
-        if (append) smartParams.set("offset", String(request.offset));
-        if (music().query) {
-          smartParams.set("smart", smartId);
-          smartParams.set("q", music().query);
-          readPage = async () => {
-            const page = await api.getTracks(smartParams, signal);
-            if (page?.smartPlaylist?.id !== smartId) throw new Error("无法确认当前智能歌单，请重试");
-            return page;
-          };
-        } else readPage = () => api.getSmartPlaylist(smartId, smartParams, signal);
-        data = await readPage();
       } else if (music().mode === "report") {
         data = await api.getReport(signal);
       } else if (music().mode === "home") {

@@ -575,6 +575,46 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         assert.equal(page.url(), route);
       } finally { for (const read of [continuation, refreshedHead, refreshedTail]) { read.release(); held.delete(read); } await page.close(); }
     });
+    for (const query of ["", "a+b"]) await run(`list more smart playlist refresh keeps the ${query ? "search" : "detail"} and playing queue`, async () => {
+      const page = await newPage({ real: true });
+      const endpoint = query ? "/api/music/tracks" : "/api/music/smart-playlists/new-smart";
+      const gates = [];
+      const read = (offset, revision, ids, extra = {}) => {
+        const body = { tracks: ids.map(track), smartPlaylist: { id: "new-smart", name: "New smart", trackCount: 3 },
+          summary: summary(), catalogueRevision: revision, total: 3, offset, hasMore: offset + ids.length < 3, query, ...extra };
+        gates.push(hold(url => url.pathname === endpoint && Number(url.searchParams.get("offset") || 0) === offset
+          && (!query || (url.searchParams.get("q") === query && url.searchParams.get("smart") === "new-smart")), "", body));
+      };
+      const rows = page.locator(".music-track-table .music-track-row:not(.head)");
+      const ids = () => rows.evaluateAll(items => items.map(item => item.dataset.musicTrackId));
+      const more = page.locator(".music-load-more");
+      const finish = async index => { await requested(gates[index]); await settle(page, gates[index]); };
+      try {
+        await startPausedSortAudio(page);
+        read(0, "a", ["P", "A"]);
+        await navigateRoute(page, "/music/smart/new-smart" + (query ? "?q=a%2Bb" : ""));
+        await finish(0);
+        const playback = await playlistPlaybackState(page), route = page.url();
+        read(2, "b", ["A"]);
+        read(0, "b", ["Q", "P"], query ? { query: "other" } : { smartPlaylist: { id: "other" } });
+        await more.press("Space"); await finish(1); await finish(2);
+        assert.deepEqual(await ids(), ["P", "A"], "a foreign smart page leaves the old rows mounted");
+        assert.equal(await more.textContent(), "重试加载更多");
+        read(2, "b", ["A"]);
+        read(0, "b", ["Q", "P"]);
+        read(2, "c", ["B"]);
+        read(0, "c", ["B", "P", "Q"]);
+        await more.press("Space");
+        for (const index of [3, 4, 5]) await finish(index);
+        await requested(gates[6]);
+        assert.deepEqual(await ids(), ["P", "A"], "do not mix two revisions while refreshing the smart prefix");
+        await finish(6);
+        assert.deepEqual(await ids(), ["B", "P", "Q"]);
+        assert.equal(await more.count(), 0);
+        assert.equal(page.url(), route);
+        assert.deepEqual(await playlistPlaybackState(page), playback);
+      } finally { for (const gate of gates) { gate.release(); held.delete(gate); } await page.close(); }
+    });
     await run("list more live catalogue scan keeps a retryable prefix while publications keep changing", async () => {
       const pageSize = 120;
       const before = { ...moreKeyboardData("library", 0, pageSize, true), catalogueRevision: "before", offset: 0 };

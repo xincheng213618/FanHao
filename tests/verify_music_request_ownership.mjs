@@ -495,8 +495,11 @@ test("favorite ownership keeps favorite-sort and smart membership maintenance", 
     const params = f.requests[1].args[context === "sort" ? 0 : 1];
     assert.equal(Number(params.get("offset") || 0), 0);
     if (context === "sort") assert.equal(params.get("sort"), "favorite");
-    f.requests[1].resolve(listData("B")); await saving;
+    else assert.equal(f.requests[1].args[0], "new-smart");
+    const details = context === "smart" ? { smartPlaylist: { id: "new-smart" } } : {};
+    f.requests[1].resolve({ ...listData("B"), ...details }); await saving;
     assert.equal(f.state.music.current.favorite, false);
+    assert.deepEqual(f.state.music.data.tracks.map(row => row.id), ["B"]);
   });
 });
 
