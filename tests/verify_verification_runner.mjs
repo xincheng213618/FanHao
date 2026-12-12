@@ -1340,6 +1340,11 @@ assert.deepEqual(selectScripts(['public/modules/music/actions.js']).scripts, ['v
 for (const name of ['music-progress-writer', 'progress-session']) {
   assert.deepEqual(selectScripts([`public/modules/music/${name}.js`]).scripts, ['verify:music-progress', 'verify:music-progress-browser', 'verify:music-rescan-worker', 'verify:music-scale', 'verify:imports']);
 }
+const readFocusPlan = selectScripts(['public/js/read-focus.js']);
+assert.deepEqual(readFocusPlan.unknownSourceFiles, []);
+for (const script of ['verify:fanhao-requests-browser', 'verify:fanhao-collection-recovery-browser', 'verify:fanhao-startup-recovery-browser', 'verify:novel-reader-browser']) {
+  assert(readFocusPlan.scripts.includes(script), 'shared keyboard recovery must exercise ' + script);
+}
 const readTimeoutPlan = selectScripts(['public/js/read-timeout.js']);
 assert.deepEqual(readTimeoutPlan.unknownSourceFiles, []);
 for (const script of ['verify:fanhao-requests', 'verify:fanhao-collection-recovery-browser', 'verify:fanhao-startup-recovery-browser', 'verify:web-player-browser', 'verify:music-requests', 'verify:music-reader-browser', 'verify:novel-reader-browser', 'verify:novel-reader', 'verify:photo-reader-browser', 'verify:manga-reader-browser']) {

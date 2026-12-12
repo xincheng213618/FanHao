@@ -11,6 +11,7 @@ import { createNovelReadLater, readingLaterBookKey } from "./read-later.js";
 import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js";
 import { canManageWebLibrary, captureWebAccount } from "../../platform/accounts/session-context.js";
 import { readWithTimeout } from "../../js/read-timeout.js";
+import { readWithFocus } from "../../js/read-focus.js";
 
 const NOVEL_BOOK_PAGE_SIZE = 48;
 const NOVEL_RANKING_PAGE_SIZE = 48;
@@ -1903,6 +1904,9 @@ export function createNovelPage(deps) {
     libraryList = state.novel.mode === "mine" ? list.querySelector(".novel-recent-strip") || list : list;
     libraryFooter = document.createElement("div");
     libraryFooter.className = "novel-library-autoload";
+    const loadedCount = document.createElement("span");
+    loadedCount.setAttribute("role", "status");
+    libraryFooter.append(loadedCount);
     results.append(libraryFooter);
     libraryPresentation = {
       mode: state.novel.mode, author: state.novel.author, query: state.novel.query, category: state.novel.category,
@@ -1926,23 +1930,48 @@ export function createNovelPage(deps) {
       }
     }
     for (const book of newBooks) libraryList.append(state.novel.mode === "mine" ? renderRecentItem(book) : renderBookRow(book));
-    libraryFooter.replaceChildren();
     const loaded = state.novel.data?.books?.length || 0;
-    const count = document.createElement("span");
-    count.setAttribute("role", "status");
+    const count = libraryFooter.firstElementChild;
     count.textContent = state.novel.loading ? "正在读取小说书库…" : state.novel.loadingMore ? "正在继续加载…" : state.novel.libraryError ? `加载中断：${state.novel.libraryError}` : loaded ? `已显示 ${formatNumber(loaded)} / ${formatNumber(state.novel.data?.total || loaded)} 本` : "";
-    libraryFooter.append(count);
     libraryPresentation?.results.setAttribute("aria-busy", String(state.novel.loading || state.novel.loadingMore));
     const retryRead = state.novel.libraryError && state.novel.libraryErrorAppend !== true;
-    if ((retryRead || state.novel.hasMore) && !state.novel.loading && !state.novel.loadingMore) {
-      const more = document.createElement("button");
-      more.type = "button";
-      more.className = "novel-text-button";
-      more.textContent = retryRead ? "重新读取" : state.novel.libraryError ? "重试加载" : "加载更多";
-      more.addEventListener("click", () => retryLibraryRead({ append: !retryRead, skipRoute: true }).catch(() => {}));
-      libraryFooter.append(more);
-    }
+    let more = libraryFooter.querySelector("button");
+    const busy = state.novel.loadingMore;
+    if ((retryRead || state.novel.hasMore) && !state.novel.loading && (!busy || more === document.activeElement)) {
+      if (!more) {
+        more = document.createElement("button");
+        more.type = "button";
+        more.className = "novel-text-button";
+        more.addEventListener("click", activateLibraryTail);
+        libraryFooter.append(more);
+      }
+      if (!busy) more.textContent = retryRead ? "重新读取" : state.novel.libraryError ? "重试加载" : "加载更多";
+      more.setAttribute("aria-disabled", String(busy));
+      more.setAttribute("aria-busy", String(busy));
+    } else more?.remove();
     armLibraryAutoload();
+  }
+
+  function activateLibraryTail(event) {
+    const button = event.currentTarget;
+    if (!button.isConnected || button.parentElement !== libraryFooter || state.activeView !== "novels"
+        || state.novel.loading || state.novel.loadingMore || navigationController) return;
+    const append = !state.novel.libraryError || state.novel.libraryErrorAppend === true;
+    const start = append ? libraryList.children.length : 0;
+    const read = () => retryLibraryRead({ append, skipRoute: true }).catch(() => {});
+    if (event.detail !== 0 || document.activeElement !== button) return read();
+    let owner, request;
+    return readWithFocus(button, () => {
+      const pending = read();
+      owner = navigationId;
+      request = libraryRequestId;
+      return pending;
+    }, () => owner === navigationId && request === libraryRequestId && state.activeView === "novels" && libraryFooter?.isConnected, () => {
+      const retry = libraryFooter.querySelector("button");
+      if (state.novel.libraryError) return retry;
+      const row = libraryList.children[start];
+      return row?.matches(".novel-recent-item") ? row : row?.querySelector(".novel-book-title") || retry || libraryFooter.firstElementChild;
+    });
   }
 
   function armLibraryAutoload() {
@@ -1955,7 +1984,8 @@ export function createNovelPage(deps) {
       (entries) => {
         if (libraryObserver !== observer || owner !== navigationId || !sentinel.isConnected
             || state.activeView !== "novels" || state.novel.book || state.novel.chapter) return;
-        if (!entries.some((entry) => entry.isIntersecting)) return;
+        // Tab can reveal the sentinel before the keyboard activation.
+        if (sentinel.contains(document.activeElement) || !entries.some((entry) => entry.isIntersecting)) return;
         libraryObserver?.disconnect();
         libraryObserver = null;
         loadNovels({ append: true, skipRoute: true }).catch(() => {});

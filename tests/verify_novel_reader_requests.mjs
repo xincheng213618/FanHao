@@ -6418,12 +6418,14 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-library-results").getAttribute("aria-busy"), "false");
           assert.equal(await page.locator(".novel-status-line").textContent(), "controlled library error");
           const retry = hold(url => url.pathname === "/api/novels", "", libraryPage(48));
-          await page.locator(".novel-library-autoload button").filter({ hasText: "重新读取" }).click(); await requested(retry);
+          await page.locator(".novel-library-autoload button").filter({ hasText: "重新读取" }).press("Enter"); await requested(retry);
           assert.equal(new URL(retry.url, base).searchParams.get("offset"), "0", "retrying a replacement must read the new query's first page, not append after old cards");
           assert.equal(await page.locator(".novel-status-line").textContent(), "正在读取小说书库");
           assert.equal(await page.locator(".novel-library-autoload button").count(), 0);
           await settle(page, retry);
           assert.equal(await page.locator(".novel-book-row").count(), 48);
+          assert(await page.locator(".novel-book-title").first().evaluate(node => node === document.activeElement),
+            "a keyboard retry of a replacement starts at the first book of the new result");
           const detail = hold(url => url.pathname === "/api/novels/A");
           await page.evaluate(() => { fixture.beforeBook = document.querySelector(".novel-library"); fixture.pending.push(fixture.page.openBook("A", { skipRoute: true })); }); await requested(detail);
           assert.equal(await page.evaluate(() => fixture.beforeBook.isConnected), false, "an unknown target outside the delivered prefix must use the fallback layout rather than claim the old list as its confirmed source");
@@ -6466,6 +6468,70 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-library-results").getAttribute("aria-busy"), "false");
           assert.equal(await page.evaluate(() => [...__observers].filter(value => value.targets.size).length), 0, "complete list does not rearm the observer");
         } finally { await page.close(); }
+      });
+
+      await run(`library keyboard paging keeps control over autoload, failure and overlapping results ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort, manualObservers: true });
+        const list = url => url.pathname === "/api/novels";
+        const failure = hold(list, "Controlled append failure");
+        const next = libraryPage(5, "Fixture", 48, 53);
+        next.books[0] = { ...book("Fixture-47"), title: "Refreshed overlapping book", coverUrl: "" };
+        const retry = hold(list, "", next);
+        try {
+          await seedLibrary(page, 48, 53);
+          const more = page.locator(".novel-library-autoload button");
+          const retired = await more.elementHandle();
+          const before = countRequests(list);
+          await more.focus();
+          await page.evaluate(() => [...__observers].find(entry => entry.targets.size).callback([{ isIntersecting: true }]));
+          await tick(page);
+          assert.equal(countRequests(list), before, "tabbing to the paging button cannot consume a page before activation");
+          await more.press("Enter"); await requested(failure);
+          assert(await retired.evaluate(button => button === document.activeElement && button.getAttribute("aria-busy") === "true"),
+            "a pending page must leave a focused busy control");
+          await retired.evaluate(button => button.click()); await tick(page);
+          assert.equal(countRequests(list), before + 1, "pending activation must be single-flight");
+          await settle(page, failure);
+          assert.equal(await more.textContent(), "重试加载");
+          assert(await more.evaluate(button => button === document.activeElement && button.getAttribute("aria-disabled") !== "true"));
+          await page.keyboard.press("Enter"); await requested(retry);
+          assert.equal(new URL(retry.url, base).searchParams.get("offset"), "48");
+          await settle(page, retry);
+          const added = page.locator(".novel-book-title").nth(48);
+          assert.equal(await added.textContent(), next.books[1].title);
+          assert(await added.evaluate(node => node === document.activeElement && node.getBoundingClientRect().bottom <= innerHeight),
+            "keyboard retry should reach the first newly appended book, skipping the overlapping card");
+          assert.equal(await more.count(), 0);
+          await retired.evaluate(button => button.click()); await tick(page);
+          assert.equal(countRequests(list), before + 2, "a finished footer must never restart its old request");
+        } finally {
+          for (const gate of [failure, retry]) { gate.release(); held.delete(gate); }
+          await page.close();
+        }
+      });
+      for (const intent of ["search", "wheel", "pointer"]) await run(`library keyboard paging yields to ${intent} ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort, manualObservers: true });
+        const next = hold(url => url.pathname === "/api/novels", "", libraryPage(48, "Fixture", 48, 144));
+        try {
+          await seedLibrary(page, 48, 144);
+          const more = page.locator(".novel-library-autoload button");
+          const search = page.locator(".novel-section-search input");
+          if (intent === "pointer") await more.click();
+          else await more.press("Enter");
+          await requested(next);
+          if (intent === "search") await search.fill("new draft");
+          if (intent === "wheel") {
+            await page.mouse.move(40, 300); await page.mouse.wheel(0, -1300); await tick(page);
+          }
+          const scrollY = await page.evaluate(() => window.scrollY);
+          await settle(page, next);
+          assert.equal(await page.locator(".novel-book-row").count(), 96);
+          assert.equal(await page.locator(".novel-book-title").nth(48).evaluate(node => node === document.activeElement), false);
+          if (intent === "search") {
+            assert.equal(await search.inputValue(), "new draft");
+            assert(await search.evaluate(node => node === document.activeElement));
+          } else assert.equal(await page.evaluate(() => window.scrollY), scrollY, "appending must not move a pointer or newer scroll position");
+        } finally { next.release(); held.delete(next); await page.close(); }
       });
 
       await run(`library pagination incomplete pages preserve the last usable cursor ${transport}`, async () => {
@@ -6587,8 +6653,10 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           const middle = { ...libraryPage(2, "Fixture", 48, 50), nextOffset: 50, listRevision: "mine-list" };
           middle.books[0] = { ...initial.books[47], progress: { chapterIndex: 3, scrollRatio: .9 } };
           const append = hold(url => url.pathname === "/api/novels", "", middle);
-          await startLibraryRead(page, { append: true }); await requested(append); await settle(page, append);
+          await page.locator(".novel-library-autoload button").press("Enter"); await requested(append); await settle(page, append);
           assert.equal(await page.locator(".novel-recent-item").count(), 49);
+          assert(await page.locator(".novel-recent-item").nth(48).evaluate(node => node === document.activeElement),
+            "keyboard paging should focus the first new reading record");
           assert.equal(await page.evaluate(() => fixture.cards.slice(0, 47).every((card, index) => card === document.querySelectorAll(".novel-recent-item")[index])), true);
           assert.notEqual(await page.locator(".novel-recent-item span").nth(47).textContent(), await page.evaluate(() => fixture.oldProgress), "repeated mine identity refreshes the displayed reading ratio");
           assert.equal(await page.locator(".novel-recent-item span").nth(47).textContent(), "第 3/3 章 · 全书 96.7%");
