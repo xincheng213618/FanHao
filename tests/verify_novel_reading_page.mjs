@@ -25,19 +25,19 @@ for (const [before, after] of [['=== 5) return;', '=== 6) return;'], ['if (versi
 }
 const beforeFactory = await factory(readableBaseline);
 const source = fs.readFileSync(ownerUrl, "utf8").replace(/\r\n/g, "\n");
-const joinSlot = 'const pageFrom = stateDrivenPage\n        ? "novel_reading_state s CROSS JOIN novel_books b ON s.book_id = b.id"\n        : "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id";';
+const joinSlot = "const pageFrom = stateDrivenPage ? STATE_WITH_BOOKS : BOOKS_WITH_STATE;";
 assert.equal(source.split(joinSlot).length, 2, "one page-only FROM choice");
-const fallbackFactory = await factory(source.replace(joinSlot, 'const pageFrom = "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id";'));
+const fallbackFactory = await factory(source.replace(joinSlot, "const pageFrom = BOOKS_WITH_STATE;"));
 const negative = process.argv.includes("--legacy-reading-page");
 const testedFactory = negative ? fallbackFactory : createNovelStore;
-const reviewSlot = 'const sparseReview = readingStatus === "review" && hasSparseReviewCandidates(database);';
-assert.equal(source.split(reviewSlot).length, 2);
-const reviewBaselineFactory = await factory(source.replace(reviewSlot, "const sparseReview = false;"));
+const sparseSlot = "const sparseState = hasSparseReadingCandidates(database, readingStatus, where, params);";
+assert.equal(source.split(sparseSlot).length, 2);
+const sparseBaselineFactory = await factory(source.replace(sparseSlot, "const sparseState = false;"));
 const directory = createVerifiedTempDir("fanhao-novel-reading-page-");
 const dbPath = path.join(directory.tempDir, "private.sqlite");
 const current = testedFactory({ dbPath }), previous = beforeFactory({ dbPath });
 const fallback = fallbackFactory({ dbPath });
-const reviewBaseline = reviewBaselineFactory({ dbPath });
+const sparseBaseline = sparseBaselineFactory({ dbPath });
 const prepare = DatabaseSync.prototype.prepare, randomUuid = crypto.randomUUID;
 let writer, definitions, work = null, fault = null, beforePage = null, readerSetup = null;
 let responseOracles = 0, errorOracles = 0;
@@ -52,14 +52,20 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
   if (readerSetup && this !== writer) { const setup = readerSetup; readerSetup = null; setup(this); }
   const page = isPage(sql), probe = !work?.pageSeen && probeName(sql);
   const reviewCount = /^SELECT COUNT\(\*\) AS count FROM/u.test(sql) && sql.includes("s.book_id IS NOT NULL AND NOT COALESCE");
+  const resolvedCount = sql.startsWith("SELECT COUNT(*) AS count FROM ") && sql.includes("s.status = 'resolved'");
+  const tieCheck = sql.includes("HAVING COUNT(*) > 1 LIMIT 1");
   if (page && beforePage) { const action = beforePage; beforePage = null; action(); }
   if (fault?.phase === "prepare" && fault.matches(sql, probe)) { const error = fault.error; fault = null; throw error; }
   const nativeSql = sql, connection = this;
+  if (work?.countVisits && (resolvedCount || tieCheck)) {
+    this.function("fixture_filter_visit", value => { work[tieCheck ? "tieVisits" : "countRows"]++; return value; });
+    sql = sql.replace("b.status = 'ok'", "b.status = 'ok' AND fixture_filter_visit(b.title) IS NOT NULL");
+  }
   if (page && work) {
     work.pageSeen = true;
     if (work.countVisits) {
       this.function("fixture_reading_page_visit", value => { if (work) work.visits++; return value; });
-      sql = sql.replace("b.status = 'ok'", "b.status = 'ok' AND fixture_reading_page_visit(b.status) = 'ok'");
+      sql = sql.replace("b.status = 'ok'", "b.status = 'ok' AND fixture_reading_page_visit(b.title) IS NOT NULL");
     }
   }
   const statement = prepare.call(this, sql, ...rest);
@@ -71,7 +77,17 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
       if (work && ["get", "all"].includes(key)) {
         work.reads++;
         if (probe) { work.probes++; work.probeNames.push(probe); }
+        if (sql.startsWith("EXPLAIN QUERY PLAN SELECT COUNT(*) AS count FROM novel_reading_state s CROSS JOIN")) {
+          const rows = value.apply(target, args);
+          work.candidatePlan = rows.map(row => row.detail);
+          return rows;
+        }
         if (reviewCount && key === "get") work.reviewCountPlan = prepare.call(connection, `EXPLAIN QUERY PLAN ${nativeSql}`).all(...args).map(row => row.detail);
+        if (resolvedCount || tieCheck) {
+          const plan = text => prepare.call(connection, "EXPLAIN QUERY PLAN " + text).all(...args).map(row => row.detail);
+          work[tieCheck ? "tiePlan" : "countPlan"] = plan(nativeSql);
+          assert.deepEqual(plan(sql), plan(nativeSql), "visits preserve the native filter plan");
+        }
       }
       if (page && key === "all" && work) {
         const plan = text => prepare.call(connection, "EXPLAIN QUERY PLAN " + text).all(...args).map(row => row.detail);
@@ -115,7 +131,7 @@ function rebuild(table, change = sql => sql) {
   writer.exec("COMMIT");
 }
 function measure(owner, params, countVisits = false) {
-  work = { reads: 0, probes: 0, probeNames: [], pageSeen: false, visits: 0, pageMs: 0, pageRows: 0, countVisits };
+  work = { reads: 0, probes: 0, probeNames: [], pageSeen: false, visits: 0, countRows: 0, tieVisits: 0, pageMs: 0, pageRows: 0, countVisits };
   const start = performance.now();
   try { const result = owner.listBooks(url(params)); return { result, ms: performance.now() - start, ...work }; }
   finally { work = null; }
@@ -250,6 +266,7 @@ function verifyReadingStatus() {
   assert.deepEqual(ids(list("review")), ["b70", "b71", "b72", "b73"]);
   const small = measure(current, { readingStatus: "review", sort: "title" });
   assert(small.sql.includes("FROM novel_books b LEFT JOIN"), "small catalogues keep the original query");
+  assert.equal(measure(current, { readingStatus: "reading" }).tiePlan, undefined);
   assert.equal(list("unread", { limit: "1" }).total, 72);
   assert.equal(list("unread", { reading: "1" }).total, 0);
   assert.equal(list("unsupported", { limit: "1" }).total, 80);
@@ -292,12 +309,77 @@ function verifySparseChapterReadingStatus() {
   }
 }
 
+function verifyProgressFilters() {
+  // Use verifyScale's books before any ANALYZE. Include old chapter counts,
+  // an orphan, a stale catalog and a state that still needs recovery.
+  function progress(count) {
+    writer.exec("BEGIN");
+    states(count, { orphan: true });
+    writer.exec(`UPDATE novel_reading_state SET
+        status=CASE WHEN book_id='b3' THEN 'needs_review' ELSE 'resolved' END,
+        catalog_revision=CASE WHEN book_id='b4' THEN 'stale' END,
+        chapter_index=CASE WHEN rowid%2=0 THEN 10 ELSE 1 END, scroll_ratio=1;
+      COMMIT`);
+  }
+  function parity(params, visits = false) {
+    const old = measure(sparseBaseline, params, visits), next = measure(current, params, visits);
+    assert.equal(JSON.stringify(next.result), JSON.stringify(old.result), `filtered response ${JSON.stringify(params)}`);
+    responseOracles++;
+    return { old, next };
+  }
+  progress(128);
+  writer.exec("UPDATE novel_books SET title=CASE WHEN id IN ('b50','b51') THEN 'Twin' ELSE 'tWIN' END WHERE id IN ('b50','b51','b52','b53')");
+  const request = { readingStatus: "reading", sort: "progress", limit: "48" };
+  for (const readingStatus of ["reading", "finished"]) {
+    const params = { ...request, readingStatus };
+    const { old, next } = parity(params, true);
+    assert(old.countRows >= 8192 && old.visits >= 8192, "the original query traverses the books");
+    for (const visits of [next.countRows, next.tieVisits, next.visits]) {
+      assert(visits >= next.result.total && visits <= 128, "state-driven work is bounded by the number of progress rows");
+    }
+    for (const plan of [next.countPlan, next.tiePlan, next.plan]) {
+      assert.equal(plan[0], "SCAN s");
+      assert.match(plan[1], /^SEARCH b USING INDEX /u);
+    }
+    measurements.push({ readingStatus, previous: [old.countRows, old.visits], visits: [next.countRows, next.tieVisits, next.visits] });
+    parity({ ...params, offset: 48, sort: "updated" });
+    parity({ ...params, sort: "chars", category: "分类1", q: "Book" });
+    parity({ ...params, sort: "size", author: "Author 1", reading: "yes" });
+    const tied = parity({ ...params, sort: "chapters" }).next;
+    assert.equal(tied.countPlan[0], "SCAN s");
+    assert(tied.sql.includes("FROM novel_books b LEFT JOIN"), "equal sort keys keep the original page traversal");
+    assert.equal(parity({ ...params, offset: 999 }).next.tiePlan, undefined);
+  }
+  fault = { phase: "prepare", matches: sql => sql.startsWith("EXPLAIN QUERY PLAN"), error: new Error("plan unavailable") };
+  const unavailable = parity(request);
+  assert.equal(fault, null);
+  assert.deepEqual(unavailable.next.countPlan, unavailable.old.countPlan);
+  assert.equal(unavailable.next.sql, unavailable.old.sql);
+  progress(129);
+  assert.equal(parity(request).next.tiePlan, undefined, "larger state sets retain the original query");
+  progress(120);
+  writer.exec("ANALYZE novel_chapters");
+  assert.equal(parity(request).next.countPlan[0], "SCAN s", "unrelated statistics do not disable sparse filters");
+  writer.exec("ANALYZE");
+  const analyzed = parity(request);
+  assert.equal(analyzed.old.countPlan[0], "SCAN s");
+  assert.equal(analyzed.next.tiePlan, undefined, "a native state scan needs no extra grouping");
+  // Make the planner expect far more state rows than books. A forced state
+  // scan may now build a Bloom filter by walking the entire books table.
+  writer.exec("UPDATE sqlite_stat1 SET stat='20000000 1' WHERE tbl='novel_reading_state'; ANALYZE sqlite_schema");
+  const stale = parity(request);
+  assert.equal(stale.old.countPlan[0], "SCAN b");
+  assert(stale.next.candidatePlan.some(step => step.includes("BLOOM FILTER ON b")), "the forced join really would pre-scan books");
+  assert.deepEqual(stale.next.countPlan, stale.old.countPlan);
+  assert.equal(stale.next.tiePlan, undefined);
+}
+
 function verifyReviewPage() {
   // verifyScale has already populated the real 100,000-book catalogue.
   writer.exec("BEGIN"); states(36); writer.exec("COMMIT; ANALYZE");
   const params = { readingStatus: "review", sort: "progress", limit: "10" };
   function parity(request, label, countVisits = false) {
-    const old = measure(reviewBaseline, request, countVisits), next = measure(current, request, countVisits);
+    const old = measure(sparseBaseline, request, countVisits), next = measure(current, request, countVisits);
     assert.equal(JSON.stringify(next.result), JSON.stringify(old.result), label);
     responseOracles++;
     return { old, next };
@@ -321,7 +403,7 @@ function verifyReviewPage() {
   assert(tied.next.reviewCountPlan[0].includes("SCAN s"), "ties only require the original page traversal");
 
   const shadow = db => db.exec("CREATE TEMP VIEW novel_reading_state AS SELECT * FROM main.novel_reading_state");
-  readerSetup = shadow; const shadowOld = measure(reviewBaseline, params);
+  readerSetup = shadow; const shadowOld = measure(sparseBaseline, params);
   readerSetup = shadow; const shadowNext = measure(current, params);
   assert.deepEqual(shadowNext.result, shadowOld.result);
   assert(shadowNext.sql.includes("FROM novel_books b LEFT JOIN")); responseOracles++;
@@ -346,9 +428,9 @@ try {
   current.bookMeta("missing"); writer = new DatabaseSync(dbPath);
   definitions = writer.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('table','index')").all();
   verifyResponses(); verifyLegacy(); verifyErrors(); verifyWal(); verifyReadingStatus(); verifySparseChapterReadingStatus(); verifyScale();
-  if (!negative) verifyReviewPage();
+  if (!negative) { verifyProgressFilters(); verifyReviewPage(); }
   console.log(JSON.stringify({ fixture: "novel-reading-page", responseOracles, errorOracles, measurements }, null, 2));
 } finally {
   DatabaseSync.prototype.prepare = prepare; crypto.randomUUID = randomUuid;
-  current.invalidate(); previous.invalidate(); fallback.invalidate(); reviewBaseline.invalidate(); if (writer?.isOpen) writer.close(); directory.cleanup();
+  current.invalidate(); previous.invalidate(); fallback.invalidate(); sparseBaseline.invalidate(); if (writer?.isOpen) writer.close(); directory.cleanup();
 }

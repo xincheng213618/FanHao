@@ -12,6 +12,8 @@ const MAX_CHAPTER_CHARS = 12000;
 const MAX_UPLOAD_TEXT_CHARS = 50 * 1024 * 1024;
 const MAX_CATALOG_SEARCH_MATCHES = 20000;
 const MAX_SPARSE_REVIEW_ROWS = 1024;
+const MAX_SPARSE_PROGRESS_ROWS = 128;
+const MIN_PROGRESS_FILTER_BOOKS = 8192;
 const MAX_CHAR_RANK_ROWS = 1024;
 const MAX_AUTHOR_CHARS = 80;
 const DEFAULT_CATEGORY = "全部";
@@ -115,24 +117,41 @@ function hasBoundedAuthorProfile(database, authorWhere, author, limit) {
   }
 }
 
-function hasSparseReviewCandidates(database) {
+const BOOKS_WITH_STATE = "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id";
+const STATE_WITH_BOOKS = "novel_reading_state s CROSS JOIN novel_books b ON s.book_id = b.id";
+
+function hasSparseReadingCandidates(database, status, where, params) {
+  // These filters all exclude NULL-extended rows from the original LEFT JOIN.
+  const review = status === "review";
+  if (!review && status !== "reading" && status !== "finished") return false;
   if (database.isTransaction !== true || !hasStandardIndexedBookSchema(database)) return false;
   try {
+    if (!review) {
+      // SQLite can already drive resolved progress from state after ANALYZE.
+      // Stale estimates can also make a forced state scan build a full-book
+      // Bloom filter. Require direct indexed lookups before changing drivers.
+      const plan = from => database.prepare(`EXPLAIN QUERY PLAN SELECT COUNT(*) AS count FROM ${from} ${where}`).all(...params);
+      if (plan(BOOKS_WITH_STATE)[0]?.detail !== "SCAN b") return false;
+      const [state, book] = plan(STATE_WITH_BOOKS);
+      if (state?.detail !== "SCAN s" || !book?.detail.startsWith("SEARCH b USING INDEX ")) return false;
+    }
+    const maxStates = review ? MAX_SPARSE_REVIEW_ROWS : MAX_SPARSE_PROGRESS_ROWS;
+    const minBooks = review ? MAX_SPARSE_REVIEW_ROWS + 1 : MIN_PROGRESS_FILTER_BOOKS;
     return Boolean(database.prepare(`SELECT 1
-      WHERE NOT EXISTS (SELECT 1 FROM novel_reading_state LIMIT 1 OFFSET ${MAX_SPARSE_REVIEW_ROWS})
-        AND EXISTS (SELECT 1 FROM novel_books LIMIT 1 OFFSET ${MAX_SPARSE_REVIEW_ROWS})`).get());
+      WHERE NOT EXISTS (SELECT 1 FROM novel_reading_state LIMIT 1 OFFSET ${maxStates})
+        AND EXISTS (SELECT 1 FROM novel_books LIMIT 1 OFFSET ${minBooks - 1})`).get());
   } catch {
     return false;
   }
 }
 
-function hasUniqueReviewOrder(database, where, params, order) {
+function hasUniqueReadingOrder(database, where, params, order) {
   try {
     // Reversing the scan can only change the order of equal sort keys.
     // The grouping uses the same expressions and collations as ORDER BY.
     const keys = order.slice("ORDER BY ".length).replace(/\s(?:ASC|DESC)\b/gu, "");
     return !database.prepare(`SELECT 1
-      FROM novel_reading_state s CROSS JOIN novel_books b ON s.book_id = b.id
+      FROM ${STATE_WITH_BOOKS}
       ${where}
       GROUP BY ${keys}
       HAVING COUNT(*) > 1 LIMIT 1`).get(...params);
@@ -509,12 +528,11 @@ export function createNovelStore(options = {}) {
       // Stabilize the standard producer's previous rowid tie order only in the
       // qualified author path. Other and legacy queries retain their old order.
       const order = bookOrderSql(sort) + (indexedAuthor ? (sort === "updated" ? ", b.rowid DESC" : ", b.rowid ASC") : "");
-      // Review excludes NULL-extended rows, so a bounded state scan can count the same matches.
-      const sparseReview = readingStatus === "review" && hasSparseReviewCandidates(database);
-      const countFrom = sparseReview
-        ? "novel_reading_state s CROSS JOIN novel_books b ON s.book_id = b.id"
+      const sparseState = hasSparseReadingCandidates(database, readingStatus, where, params);
+      const countFrom = sparseState
+        ? STATE_WITH_BOOKS
         : readingCondition
-          ? "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id"
+          ? BOOKS_WITH_STATE
           : readingOnly
             ? "novel_reading_state rs CROSS JOIN novel_books b ON b.id = rs.book_id"
             : "novel_books b";
@@ -535,7 +553,7 @@ export function createNovelStore(options = {}) {
       const countRow = cachedTotal !== null ? { count: cachedTotal }
         : database.prepare(`SELECT COUNT(*) AS count FROM ${countFrom} ${where}`).get(...params);
       const total = Number(countRow?.count || 0);
-      let stateDrivenPage = sparseReview && total > offset && hasUniqueReviewOrder(database, where, params, order);
+      let stateDrivenPage = sparseState && total > offset && hasUniqueReadingOrder(database, where, params, order);
       if (!stateDrivenPage && readingOnly && sort === "progress" && total > offset
         && canDriveRecentReadingFromState(database)) {
         try {
@@ -545,9 +563,7 @@ export function createNovelStore(options = {}) {
           stateDrivenPage = /^CREATE\s+TABLE\s+novel_reading_state\s*\(\s*book_id\s+TEXT\s+PRIMARY\s+KEY\s*,/iu.test(declaration?.sql || "");
         } catch {}
       }
-      const pageFrom = stateDrivenPage
-        ? "novel_reading_state s CROSS JOIN novel_books b ON s.book_id = b.id"
-        : "novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id";
+      const pageFrom = stateDrivenPage ? STATE_WITH_BOOKS : BOOKS_WITH_STATE;
       const pageSql = `
           SELECT b.*, ${PROGRESS_COLUMNS}
           FROM ${pageFrom}
