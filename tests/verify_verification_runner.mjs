@@ -68,6 +68,8 @@ assert.deepEqual(selectScripts(['tests/verify_web_settings_drafts.mjs']).scripts
 for (const file of ['public/modules/system/settings-controller.js', 'public/modules/system/admin.css']) {
   assert.deepEqual(selectScripts([file]).scripts, ['verify:system-control', 'verify:settings', 'verify:web-settings-browser', 'verify:imports']);
 }
+assert.deepEqual(selectScripts(['public/modules/system/access-analytics-controller.js']).scripts,
+  ['verify:access-analytics', 'verify:system-control', 'verify:settings', 'verify:imports']);
 assert(FULL_SCRIPTS.includes('verify:web-settings-browser'));
 assert(!DAILY_SCRIPTS.includes('verify:web-settings-browser'));
 assert(!WEB_SCRIPTS.includes('verify:web-settings-browser'), 'admin settings keep their independent browser entry');
@@ -555,6 +557,7 @@ for (const [file, script] of [
   ['tests/verify_ranking_cache_recovery.mjs', 'verify:ranking-cache'],
   ['tests/verify_actor_movie_cache_recovery.mjs', 'verify:actor-movie-cache'],
   ['tests/verify_actor_movie_info_cache_recovery.mjs', 'verify:actor-movie-info-cache'],
+  ['tests/verify_access_analytics.mjs', 'verify:access-analytics'],
   ['tests/verify_access_analytics_close.mjs', 'verify:access-analytics-close'],
   ['tests/verify_work_detail_cache.mjs', 'verify:work-detail-cache'],
   ['tests/verify_manga_file_streams.mjs', 'verify:manga-streams'],

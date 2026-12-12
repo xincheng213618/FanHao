@@ -174,6 +174,8 @@ const RULES = [
   [/^(?:public\/js\/(?:player-page|player-time-link|player-time-jump|player-bookmarks|player-episode-(?:navigation|picker))\.js|public\/player\.html)$/, ['verify:subtitles', 'verify:video-playback', 'verify:web-player-browser', 'verify:web-player-plyr', 'verify:web-player-time-links', 'verify:web-player-file-list', 'verify:fanhao-requests', 'verify:web-player-adjacent-files', 'verify:imports']],
   [/^android-client\/scripts\/verify-android-security\.mjs$/, ['verify:android-security', 'verify:android-update-streams', 'verify:imports']],
   [/^android-client\/scripts\/verification-java\.mjs$/, [...ANDROID_SCRIPTS, 'verify:verification-runner']],
+  [/^public\/modules\/system\/access-analytics-controller\.js$/, ['verify:access-analytics', 'verify:system-control', 'verify:settings', 'verify:imports']],
+  [/^tests\/verify_access_analytics\.mjs$/, ['verify:access-analytics', 'verify:imports']],
   [/^tests\/verify_access_analytics_close\.mjs$/, ['verify:access-analytics-close', 'verify:imports']],
   [/^tests\/verify_api_error_boundary\.mjs$/, ['verify:mutation-auth', 'verify:imports']],
   [/^tests\/verify_json_responses\.mjs$/, ['verify:json-responses', 'verify:imports']],
