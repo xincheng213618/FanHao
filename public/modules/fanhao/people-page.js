@@ -1,6 +1,6 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPrefetchCache } from "./prefetch-cache.js?v=20261004-fanhao-requests-01";
-import { applyWorkPage } from "./features/works/work-page-state.js";
+import { applyWorkPage, requireWorkPage } from "./features/works/work-page-state.js";
 import { createPersonShortcutStore, resolvePinnedPeople } from "./person-shortcuts.js?v=20261113-people-shortcuts-01";
 import { createReadRecoveryPanel } from "./search-recovery.js";
 
@@ -555,6 +555,7 @@ async function fetchPersonWorksPage(personId, offset = 0, options = {}) {
     }
   }
   data ??= await api(requestUrl, options.signal ? { signal: options.signal } : {});
+  requireWorkPage(data);
   if (query && data.query !== query) throw new Error("人物作品查找结果与当前条件不一致");
   return data;
 }
@@ -595,7 +596,7 @@ function prefetchPersonDetails(personId) {
   cancelPersonDetailPrefetch();
   if (globalThis.navigator?.connection?.saveData) return Promise.resolve(null);
   const requestUrl = personDetailRequestUrl(personId, 0);
-  return personDetailPrefetches.prefetch(requestUrl, (signal) => api(requestUrl, { signal }))
+  return personDetailPrefetches.prefetch(requestUrl, async (signal) => requireWorkPage(await api(requestUrl, { signal })))
     .then((result) => result.data);
 }
 

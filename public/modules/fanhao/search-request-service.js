@@ -1,6 +1,7 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPrefetchCache } from "./prefetch-cache.js?v=20261004-fanhao-requests-01";
 import { baseWorkFilter } from "./work-filter-condition.js";
+import { requireWorkPage } from "./features/works/work-page-state.js";
 
 const PREFETCH_TTL_MS = 60 * 1000;
 const PREFETCH_LIMIT = 8;
@@ -26,7 +27,7 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
     const normalized = String(query || "").trim();
     if (!normalized) return Promise.resolve(null);
     const request = requestFor(normalized, 0, overrides);
-    return prefetchCache.prefetch(request.key, (signal) => api(request.path, { signal }), { latestOnly: true })
+    return prefetchCache.prefetch(request.key, async (signal) => requireWorkPage(await api(request.path, { signal })), { latestOnly: true })
       .then((result) => result.data);
   }
 
@@ -59,7 +60,7 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
         readRevision = favoriteRevision;
         data = await read(loadPage);
       }
-      return request.isCurrent() ? data : null;
+      return request.isCurrent() ? requireWorkPage(data) : null;
     } catch (error) {
       if (!request.isCurrent()) return null;
       throw error;

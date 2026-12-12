@@ -268,7 +268,40 @@ try {
     assert.equal(f.state.collectionHasMore, false);
   });
 
+  await test("history: a malformed background refresh keeps the rendered range and next offset", async () => {
+    const f = fixture("history");
+    await reply(f, f.load(), payload(["current"], 2));
+    f.page.invalidateHistoryProgress();
+    f.requests.at(-1).resolve({ total: 0, works: null });
+    await new Promise(setImmediate);
+    assert.deepEqual(f.state.works.map(work => work.id), ["current"]);
+    assert.equal(f.rendered.length, 1);
+    assert.deepEqual(f.errors, []);
+    const more = f.more();
+    assert.equal(offset(f.requests.at(-1)), 1);
+    await reply(f, more, payload(["next"], 2));
+    assert.deepEqual(f.state.works.map(work => work.id), ["current", "next"]);
+  });
+
   for (const view of ["favorites", "history", "vr", "rankings"]) {
+    await test(`${view}: missing rows fail a first page and a malformed append retries at the same offset`, async () => {
+      const f = fixture(view);
+      await reply(f, f.load(), { total: 0 });
+      if (view === "rankings") assert.match(f.els.workGrid.children[0]?.className, /read-error-state/);
+      else assert.match(f.errors[0], /重试/);
+      assert.equal(f.rendered.length, 0);
+      await reply(f, f.load(), payload(["a"], 2));
+      const button = new Element("button");
+      await reply(f, f.more(button), { works: {}, total: 0 });
+      assert.equal(button.disabled, false);
+      assert.match(button.textContent, /重试/);
+      assert.equal(f.state[`${f.prefix}RawLoaded`], 1);
+      assert.equal(f.state[`${f.prefix}HasMore`], true);
+      assert.equal(f.rendered.length, 1);
+      await reply(f, f.more(button), payload(["b"], 2));
+      assert.deepEqual(f.requests.map(offset), [0, 0, 1, 1]);
+      assert.deepEqual(f.state.works.map(work => work.id), ["a", "b"]);
+    });
     await test(`${view}: raw cursor, within/across-page duplicates, duplicate-only final page`, async () => {
       const f = fixture(view);
       await reply(f, f.load(), payload(["a", "a", "b"], 9));
@@ -461,6 +494,15 @@ try {
       await reply(f, f.load(), payload(["recovered"], 1));
       assert.equal(f.requests.length, 2, "a consumed boot failure cannot block the next explicit read");
       assert.deepEqual(f.state.works.map(work => work.id), ["recovered"]);
+    });
+    await test(`${view}: malformed speculative page is discarded before activation`, async () => {
+      const f = fixture(view);
+      await reply(f, f.page.prefetch(view), { total: 1 });
+      const loading = f.load();
+      assert.equal(f.requests.length, 2);
+      await reply(f, loading, payload(["fresh"], 1));
+      assert.deepEqual(f.state.works.map(work => work.id), ["fresh"]);
+      assert.deepEqual(f.errors, []);
     });
     await test(`${view}: failed speculative read does not replace an explicit read`, async () => {
       const f = fixture(view);

@@ -282,6 +282,17 @@ async function verifySearchRequests() {
   blocked.calls[0].resolve({}); blocked.calls[1].resolve({});
   urgent.cancel();
   await flush();
+
+  const incomplete = service.prefetch("broken");
+  transport.calls.at(-1).resolve({ total: 123 });
+  assert.equal(await incomplete, null, "a partial suggestion must not be cached as an empty page");
+  const submittedAgain = service.fetchPage("broken");
+  assert.equal(transport.calls.length, 5);
+  transport.calls.at(-1).resolve(null);
+  await assert.rejects(submittedAgain, /重试/, "a null response must not look like a cancelled search");
+  const retry = service.fetchPage("broken");
+  transport.calls.at(-1).resolve({ works: [] });
+  assert.deepEqual(await retry, { works: [] });
 }
 
 function verifyWorkSearchComposition() {
@@ -765,6 +776,22 @@ async function verifyDetailRawPagination() {
     await replacement;
     assert.deepEqual(f.state.works, []); assert.equal(f.state[rawKey], 0); assert.equal(f.state[totalKey], 0); assert.equal(f.state[moreKey], false);
     await more(); assert.equal(f.calls.length, 7, `${kind} an explicit empty first page must not offer continuation`);
+
+    const current = select();
+    f.calls.at(-1).resolve(payload([{ id: "visible" }], 2));
+    await current;
+    const invalid = more(button);
+    f.calls.at(-1).resolve({ total: 0, works: null, selectedSeriesId: "invalid", studio: { id: "invalid" } });
+    await invalid;
+    assert.equal(button.disabled, false);
+    assert.equal(f.state[rawKey], 1);
+    assert.equal(f.state[moreKey], true);
+    if (kind === "studio") assert.equal(f.state.selectedStudio.id, "studio");
+    const again = more();
+    assert.equal(offset(f.calls.at(-1)), 1);
+    f.calls.at(-1).resolve(payload([{ id: "tail" }], 2));
+    await again;
+    assert.deepEqual(f.state.works.map(work => work.id), ["visible", "tail"]);
   }
 }
 

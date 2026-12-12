@@ -8,8 +8,15 @@ function existingIds(works) {
   return new Set(works.map(work => String(work.id)));
 }
 
+// Only an explicit empty list ends pagination. A missing list must leave the
+// last successful page and its offset available for a retry.
+export function requireWorkPage(data) {
+  if (!Array.isArray(data?.works)) throw new Error("作品列表数据不完整，请重试。");
+  return data;
+}
+
 export function applyWorkPage(state, data, { append = false, offset = 0, previousTotal = 0 } = {}) {
-  const rows = Array.isArray(data?.works) ? data.works : [];
+  const rows = requireWorkPage(data).works;
   const seen = append ? existingIds(state.works) : new Set();
   const added = [];
   for (const work of rows) {

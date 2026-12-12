@@ -1,5 +1,5 @@
 import { createLatestRequestGate, readWithTimeout } from "../../latest-request.js?v=20260717-fanhao-latest-request-01";
-import { applyWorkPage } from "../works/work-page-state.js";
+import { applyWorkPage, requireWorkPage } from "../works/work-page-state.js";
 import { createFavoriteFolderMergeDialog } from "./favorite-folder-merge.js?v=20261113-favorite-folder-merge-01";
 
 const HISTORY_RANGES = [
@@ -272,7 +272,7 @@ export function createCollectionPage(deps) {
     // until activation can show recovery; speculative hover failures are dropped.
     const controller = new AbortController();
     const entry = { view, controller, consumed: false, expiresAt: now + COLLECTION_PREFETCH_TTL_MS, promise: null };
-    const promise = readWithTimeout(controller, () => api(path, { signal: controller.signal })).then(
+    const promise = readWithTimeout(controller, () => api(path, { signal: controller.signal })).then(requireWorkPage).then(
       (data) => ({ data, error: null }),
       (error) => ({ data: null, error })
     ).then((result) => {
@@ -327,7 +327,7 @@ export function createCollectionPage(deps) {
 
   function trimPrefetchedPage(data, path) {
     const limit = Number(new URL(path, "http://fanhao.local").searchParams.get("limit") || 0);
-    const sourceWorks = Array.isArray(data?.works) ? data.works : [];
+    const sourceWorks = data.works;
     if (!limit || sourceWorks.length <= limit) return data;
     const works = sourceWorks.slice(0, limit);
     return { ...data, count: works.length, limit, works };

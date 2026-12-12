@@ -299,8 +299,6 @@ assert(personSelectionSource.includes('const isCurrent = () => request.isCurrent
   && personSelectionSource.includes("if (!isCurrent()) return;"), "stale person responses and changed-query snapshots must not overwrite newer navigation");
 assert(webApp.includes("if (view !== \"people\") peoplePage.cancelPendingSelection()"), "leaving the people view must cancel pending person work");
 assert(webApp.includes("const searchRequests = createSearchRequestService({"), "FanHao search must retain a cancellable active request");
-assert(searchRequestSource.includes("const request = requests.begin()"), "search and load-more requests must replace stale work");
-assert(searchRequestSource.includes("return request.isCurrent() ? data : null"), "stale search responses must not overwrite current navigation");
 assert(searchRequestSource.includes("const prefetchCache = createPrefetchCache(") && searchRequestSource.includes("consumePrefetch(target.key, request.signal)"), "Web search submit must consume cancellable input-time request warmups");
 assert(webApp.includes("searchRequests.prefetch(scopedWorkSearch(query), overrides)")
   && webApp.includes("const scopedQuery = scopedWorkSearch(value)")
@@ -328,6 +326,10 @@ assert.deepEqual(await sharedSearchSubmit, { q: "J", works: [{ id: "j-1" }] }, "
 await searchRequestService.prefetch("SSIS");
 assert.deepEqual(await searchRequestService.fetchPage("SSIS"), { q: "SSIS", works: [{ id: "ssis-1" }] }, "search submit must consume a completed input prefetch");
 assert.equal(searchRequestPaths.length, 2, "completed search prefetches must also be reused once");
+const replacedSearch = searchRequestService.fetchPage("previous", 48);
+const currentSearch = searchRequestService.fetchPage("SSIS");
+assert.equal(await replacedSearch, null, "a successful obsolete page must not overwrite a new search");
+assert.deepEqual(await currentSearch, { q: "SSIS", works: [{ id: "ssis-1" }] }, "only the latest submission may publish results");
 assert(rankingPageSource.includes("const rankingRequests = createLatestRequestGate()"), "ranking navigation must own a cancellable latest request");
 assert(rankingPageSource.includes('state.activeView !== "rankings"'), "stale ranking responses must not overwrite newer navigation");
 assert(webApp.includes('if (view !== "rankings") rankingPage.cancelPendingRequests()'), "leaving rankings must cancel pending requests");

@@ -1,6 +1,6 @@
 import { createLatestRequestGate } from "../../latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPrefetchCache } from "../../prefetch-cache.js?v=20261004-fanhao-requests-01";
-import { applyWorkPage } from "../works/work-page-state.js";
+import { applyWorkPage, requireWorkPage } from "../works/work-page-state.js";
 import { compareSeriesByLocalCount, createStudioSeriesPicker } from "./series-picker.js?v=20261113-studio-series-picker-01";
 import { showBrowseReadError } from "../../search-recovery.js";
 
@@ -120,6 +120,7 @@ export function createStudioPage(deps) {
     try {
       const data = await request.read(() => fetchStudioDetail(path, request, !append));
       if (!isCurrent()) return;
+      requireWorkPage(data);
       if (!append) resetSelection();
       state.selectedStudio = data.studio || state.selectedStudio || null;
       state.selectedStudioSeriesId = data.selectedSeriesId || seriesId || "all";
@@ -166,7 +167,7 @@ export function createStudioPage(deps) {
   function prefetchStudioDetail(studioId, seriesId = "all") {
     if (globalThis.navigator?.connection?.saveData) return null;
     const path = studioDetailPath(studioId, seriesId, 0);
-    return studioPrefetches.prefetch(path, (signal) => api(path, { signal }));
+    return studioPrefetches.prefetch(path, async (signal) => requireWorkPage(await api(path, { signal })));
   }
 
   async function fetchStudioDetail(path, request, allowPrefetch) {

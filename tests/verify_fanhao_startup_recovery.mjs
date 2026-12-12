@@ -27,6 +27,11 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
         json(res, { people: [0, 1, 2].map(index => ({ id: `person-${index}`, name: `Synthetic ${scope} person ${index}`, workCount: 3 })), works: [], totals: {}, user: {}, access: { mode: "local" }, scope }); return;
       }
       if (["/api/favorites", "/api/history", "/api/works", "/api/search"].includes(url.pathname)) {
+        if (current.invalidPage === url.pathname) {
+          current.invalidPage = "";
+          json(res, url.pathname === "/api/search" ? null : { total: 0 });
+          return;
+        }
         if (url.pathname === "/api/favorites" && current.incompleteFavorites) {
           current.incompleteFavorites = false;
           send(res, '{"works":[{"id":"partial"', "application/json");
@@ -241,6 +246,25 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
         assert.equal(page.url(), url);
       } finally { await page.close(); }
     });
+    for (const [route, invalidPage, retry] of [
+      ["/fanhao/favorites", "/api/favorites", ".collection-retry-button"],
+      ["/fanhao?q=needle", "/api/search", ".search-retry-button"]
+    ]) {
+      await run(`missing works in ${invalidPage} offers recovery without changing the route`, async () => {
+        const page = await open(route, [{}], false, "", { invalidPage });
+        try {
+          page.setDefaultTimeout(4000);
+          await page.locator(retry).waitFor();
+          assert.match(await page.locator("#workGrid").textContent(), /数据不完整/);
+          const url = page.url();
+          await page.locator(retry).focus();
+          await page.keyboard.press("Enter");
+          await page.locator(".work-card").first().waitFor();
+          assert.equal(await page.locator(".work-card").count(), 3);
+          assert.equal(page.url(), url);
+        } finally { await page.close(); }
+      });
+    }
     await run("interactive scope failure and timeout retain the requested people tab for retry", async () => {
       const stalled = gate();
       const page = await open("/fanhao/favorites", [{}, { error: "Synthetic switch failure" }, stalled, {}], true);
@@ -332,8 +356,8 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
     assert(checks > 0); assert.deepEqual(faults, []); console.log(`Startup recovery passed (${checks} actual-shell scenarios).`);
     return { checks };
   } finally { for (const pending of held) pending.release(); await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
-  async function open(route, plans, ignoreAbort = false, collectionError = "", { assets = new Map(), waitUntil = "load" } = {}) {
-    runtime = { plans: [...plans], reads: [], lastPlan: null, collectionError, assets, assetReads: [] };
+  async function open(route, plans, ignoreAbort = false, collectionError = "", { assets = new Map(), waitUntil = "load", invalidPage = "" } = {}) {
+    runtime = { plans: [...plans], reads: [], lastPlan: null, collectionError, assets, assetReads: [], invalidPage };
     const page = await browser.newPage({ viewport: { width: 320, height: 900 } }); page.on("pageerror", error => faults.push(error.message));
     await page.addInitScript(ignoreAbort => { Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } }); if (ignoreAbort) { const read = fetch.bind(window); window.fetch = (url, options = {}) => { const next = { ...options }; if (String(url).startsWith("/api/library")) delete next.signal; return read(url, next); }; } }, ignoreAbort);
     await page.goto(`${base}${route}`, { waitUntil }); return page;
