@@ -1330,33 +1330,25 @@ export function createMusicPage(deps) {
       });
       headingActions.append(start);
     }
-    if (state.music.mode === "history" && (state.music.data?.tracks || []).length) {
-      const clear = document.createElement("button");
-      clear.type = "button";
-      clear.className = "music-inline-button";
-      clear.textContent = "清空";
-      clear.addEventListener("click", () => actions.clearHistory().catch(showError));
-      headingActions.append(clear);
+    function addListAction(label, run, danger = false) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "music-inline-button" + (danger ? " danger" : "");
+      button.textContent = label;
+      button.dataset.musicListAction = "";
+      button.addEventListener("click", () => {
+        if (button.isConnected && isListOwnerCurrent(owner.current) && actions.canSelectListTracks()) run();
+      });
+      headingActions.append(button);
     }
-    if (state.music.mode === "playlist" && state.music.activePlaylist) {
-      const editPlaylist = document.createElement("button");
-      editPlaylist.type = "button";
-      editPlaylist.className = "music-inline-button";
-      editPlaylist.textContent = "编辑";
-      editPlaylist.addEventListener("click", () => actions.editActivePlaylist().catch(showError));
-      headingActions.append(editPlaylist);
-      const exportPlaylist = document.createElement("button");
-      exportPlaylist.type = "button";
-      exportPlaylist.className = "music-inline-button";
-      exportPlaylist.textContent = "导出 M3U";
-      exportPlaylist.addEventListener("click", () => actions.downloadPlaylistM3u(state.music.activePlaylist));
-      headingActions.append(exportPlaylist);
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "music-inline-button danger";
-      remove.textContent = "删除歌单";
-      remove.addEventListener("click", () => actions.deleteActivePlaylist().catch(showError));
-      headingActions.append(remove);
+    if (mode === "history" && tracks.length && !failure) {
+      addListAction("清空", () => actions.clearHistory().catch(showError));
+    }
+    const playlist = state.music.activePlaylist;
+    if (mode === "playlist" && playlist?.id && playlist.id === state.music.activePlaylistId && !failure) {
+      addListAction("编辑", () => actions.editActivePlaylist().catch(showError));
+      addListAction("导出 M3U", () => actions.downloadPlaylistM3u(playlist));
+      addListAction("删除歌单", () => actions.deleteActivePlaylist().catch(showError), true);
     }
     heading.append(headingText, headingActions);
     const controls = scopedSearch ? renderScopedTrackSearch(panel, mode) : renderLibraryTrackControls();
@@ -2003,8 +1995,14 @@ export function createMusicPage(deps) {
 
   function setMusicListLoadingState(loading, { append = false } = {}) {
     syncFavoriteFeedback();
+    syncPlaylistRemoval(els.workGrid?.querySelector?.(".music-now-panel"));
     const panel = els.workGrid?.querySelector?.(".music-track-panel");
     if (!panel) return;
+    if (["playlist", "history"].includes(panel.dataset.musicListMode)) {
+      for (const button of panel.querySelector(".music-panel-actions")?.querySelectorAll("[data-music-list-action]") || []) {
+        button.disabled = loading && !append;
+      }
+    }
     panel.classList.toggle("list-loading", loading);
     if (loading) panel.setAttribute("aria-busy", "true");
     else panel.removeAttribute("aria-busy");
@@ -2239,6 +2237,39 @@ export function createMusicPage(deps) {
   }
 
   // ================= 当前播放 / 队列 =================
+  // The now-playing panel can outlive several list loads when the same
+  // track keeps playing. Its remove button belongs to one confirmed playlist.
+  function syncPlaylistRemoval(panel) {
+    const controls = panel?.querySelector(".music-now-actions");
+    if (!controls) return;
+    const old = controls.querySelector("[data-music-remove-from]");
+    const playlistId = state.music.activePlaylistId;
+    const trackId = (state.music.current || state.music.queue[0])?.id;
+    const ownsTrack = () => playlistId && state.music.mode === "playlist"
+      && state.music.activePlaylistId === playlistId && state.music.data?.playlist?.id === playlistId
+      && (state.music.current || state.music.queue[0])?.id === trackId && actions.canSelectListTracks()
+      && state.music.data.tracks.some(item => item.id === trackId);
+    if (panel.dataset.musicTrackId !== String(trackId) || !ownsTrack()) {
+      old?.remove();
+      return;
+    }
+    if (old?.dataset.musicRemoveFrom === playlistId) return;
+    old?.remove();
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "music-secondary-button danger";
+    remove.textContent = "移出歌单";
+    remove.dataset.musicRemoveFrom = playlistId;
+    remove.addEventListener("click", async () => {
+      if (!remove.isConnected || remove.disabled || !ownsTrack()) return;
+      remove.disabled = true;
+      try { await actions.removeTrackFromActivePlaylist(trackId); }
+      catch (error) { showError(error); }
+      finally { remove.disabled = false; }
+    });
+    controls.append(remove);
+  }
+
   function renderNowPanel({ includeQueue = true } = {}) {
     const panel = document.createElement("aside");
     panel.className = "music-now-panel";
@@ -2281,17 +2312,10 @@ export function createMusicPage(deps) {
     download.disabled = !track.downloadUrl;
     download.addEventListener("click", () => actions.downloadTrack(track));
     actionsEl.append(play, fav, playlist, download);
-    if (state.music.mode === "playlist" && state.music.activePlaylistId) {
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "music-secondary-button danger";
-      remove.textContent = "移出歌单";
-      remove.addEventListener("click", () => actions.removeTrackFromActivePlaylist(track.id).catch(showError));
-      actionsEl.append(remove);
-    }
     info.append(title, meta, rating, actionsEl);
     summary.append(h.renderCover(track, "large"), info);
     panel.append(summary);
+    syncPlaylistRemoval(panel);
     if (includeQueue) panel.append(renderQueuePanel());
     return panel;
   }

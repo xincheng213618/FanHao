@@ -575,6 +575,85 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         assert.equal(page.url(), route);
       } finally { for (const read of [continuation, refreshedHead, refreshedTail]) { read.release(); held.delete(read); } await page.close(); }
     });
+    for (const result of ["member", "missing", "failed"]) await run(`playlist stale remove during navigation to a ${result} destination`, async () => {
+      const destination = result === "missing" ? ["A"] : ["P", "A"];
+      playlistState = new Map([
+        ["other", { id: "other", name: "Other playlist", description: "", trackIds: ["P", "B"] }],
+        ["new", { id: "new", name: "New playlist", description: "", trackIds: destination.slice() }]
+      ]);
+      const page = await newPage({ real: true, route: "/music/playlist/other" });
+      const pending = hold((url, method) => method === "GET" && url.pathname === "/api/music/playlists/new",
+        result === "failed" ? "Destination unreadable" : "");
+      const start = methodRequests.length;
+      const deletes = () => methodRequests.slice(start).filter(request => request.method === "DELETE");
+      const remove = page.locator(".music-now-panel").getByRole("button", { name: "移出歌单", exact: true });
+      try {
+        await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+        await page.waitForFunction(() => document.querySelector(".music-now-panel")?.dataset.musicTrackId === "P" && !__audios[0].paused);
+        const playback = await playlistPlaybackState(page);
+        const sidebar = page.locator(".music-sidebar.embedded");
+        await revealSidebarPlaylists(sidebar);
+        await remove.evaluate(element => { window.__oldRemove = element; });
+        await page.locator(".music-panel-actions").getByRole("button", { name: "删除歌单" })
+          .evaluate(element => { window.__oldDelete = element; });
+        let dialogs = 0;
+        page.on("dialog", dialog => { dialogs++; return dialog.dismiss(); });
+        await sidebar.getByRole("button", { name: /^New playlist/ }).click();
+        await requested(pending);
+        assert.deepEqual(await visiblePlaylistTracks(page), ["P", "B"]);
+        assert.equal(await remove.count(), 0, "the old remove action must retire before loading a different playlist");
+        await page.evaluate(() => __oldRemove.click());
+        await settle(page, pending);
+        await page.evaluate(() => { __oldRemove.click(); __oldDelete.click(); });
+        await tick(page);
+        assert.equal(dialogs, 0, "a retired button cannot offer to delete a newer playlist");
+        assert.deepEqual(deletes(), [], "an old action must never remove a song from the new playlist");
+        assert.deepEqual(playlistState.get("new").trackIds, destination);
+        assert.equal(await remove.count(), result === "member" ? 1 : 0, "only the confirmed member can be removed");
+        assert.deepEqual(await playlistPlaybackState(page), playback);
+        if (result === "member") {
+          const write = hold((url, method) => method === "DELETE" && url.pathname === "/api/music/playlists/new/tracks/P");
+          try {
+            await remove.click();
+            await requested(write);
+            assert.ok(await remove.isDisabled(), "a pending removal cannot be submitted twice");
+            await remove.evaluate(button => button.click());
+            await settle(page, write);
+          } finally { write.release(); held.delete(write); }
+          await until(() => playlistState.get("new").trackIds.length === 1, "the current playlist action must still work");
+          await page.waitForFunction(() => document.querySelectorAll(".music-track-table .music-track-row:not(.head)").length === 1);
+          assert.deepEqual(deletes(), [{ method: "DELETE", path: "/api/music/playlists/new/tracks/P" }]);
+          assert.deepEqual(await visiblePlaylistTracks(page), ["A"]);
+          assert.equal(await remove.count(), 0);
+          assert.deepEqual(await playlistPlaybackState(page), playback);
+        }
+      } finally { pending.release(); held.delete(pending); await page.close(); playlistState = null; }
+    });
+    await run("playlist stale remove and history controls retire with the selected list", async () => {
+      historyState = { trackIds: ["P", "A"], cleared: 0 };
+      playlistState = new Map([["new", { id: "new", name: "New playlist", description: "", trackIds: ["P"] }]]);
+      const page = await newPage({ real: true, route: "/music/history" });
+      const pending = hold((url, method) => method === "GET" && url.pathname === "/api/music/playlists/new");
+      const start = methodRequests.length;
+      let dialogs = 0;
+      page.on("dialog", dialog => { dialogs++; return dialog.dismiss(); });
+      try {
+        const sidebar = page.locator(".music-sidebar.embedded");
+        await revealSidebarPlaylists(sidebar);
+        const clear = page.locator(".music-panel-actions").getByRole("button", { name: "清空", exact: true });
+        await clear.evaluate(button => { window.__oldClear = button; });
+        await sidebar.getByRole("button", { name: /^New playlist/ }).click();
+        await requested(pending);
+        await page.evaluate(() => __oldClear.click());
+        assert.equal(dialogs, 0, "the previous history button cannot prompt after navigation");
+        await settle(page, pending);
+        await page.evaluate(() => __oldClear.click());
+        await tick(page);
+        assert.equal(dialogs, 0);
+        assert.equal(historyState.cleared, 0);
+        assert.deepEqual(methodRequests.slice(start).filter(request => request.method !== "GET"), []);
+      } finally { pending.release(); held.delete(pending); await page.close(); historyState = null; playlistState = null; }
+    });
     for (const query of ["", "a+b"]) await run(`list more smart playlist refresh keeps the ${query ? "search" : "detail"} and playing queue`, async () => {
       const page = await newPage({ real: true });
       const endpoint = query ? "/api/music/tracks" : "/api/music/smart-playlists/new-smart";
