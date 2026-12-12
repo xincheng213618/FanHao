@@ -2043,6 +2043,82 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       } finally { release.resolve(); releaseDetails.resolve(); await page?.close(); }
     });
 
+    for (const phase of ["work lookup", "remembered job", "submission lookup", "completed details"]) await run(`player move timeout releases a stalled ${phase} without replaying a command`, async () => {
+      const storageKey = "fanhao.work-move.fixture-work";
+      const job = { id: "fixture-timeout", workId: work.id, status: "completed" };
+      const jobPath = `/api/work-move-jobs/${job.id}`;
+      const detailPath = "/api/works/fixture-work";
+      const currentPath = `${detailPath}/move-job`;
+      const firstPath = phase === "remembered job" ? jobPath : currentPath;
+      const byKey = phase === "submission lookup";
+      const keyStorage = "fanhao.work-move-request.fixture-work";
+      const requestKey = "fixture-pending-submission";
+      const delayedDetails = phase === "completed details";
+      const retiredJob = { ...job, status: "cleanup_pending", retryRequired: true };
+      const first = holdPath(firstPath, { job: delayedDetails ? job : retiredJob });
+      let details, retry;
+      const page = await open(true, "&videoId=B&t=125.75", { waitForSource: false, beforeNavigate: async page => {
+        await page.clock.install();
+        await page.addInitScript(({ phase, storageKey, jobId, firstPath, detailPath, keyStorage, requestKey }) => {
+          if (phase === "remembered job") localStorage.setItem(storageKey, jobId);
+          if (phase === "submission lookup") localStorage.setItem(keyStorage, requestKey);
+          const fetch = window.fetch.bind(window);
+          let workReads = 0;
+          window.__moveWrites = [];
+          window.__moveKeys = [];
+          window.fetch = (url, init = {}) => {
+            if (String(url).includes("move") && init.method === "POST") __moveWrites.push(url);
+            const target = new URL(url, location.href);
+            if (target.pathname === firstPath) __moveKeys.push(target.searchParams.get("idempotencyKey"));
+            const delayed = phase === "completed details" ? url === detailPath && ++workReads === 2 : target.pathname === firstPath;
+            if (!delayed || window.__oldLookupSignal) return fetch(url, init);
+            window.__oldLookupSignal = init.signal;
+            return fetch(url, { ...init, signal: undefined });
+          };
+        }, { phase, storageKey, jobId: job.id, firstPath, detailPath, keyStorage, requestKey });
+      } });
+      try {
+        await first.requested;
+        if (delayedDetails) {
+          await page.clock.fastForward(12_000);
+          details = holdPath(detailPath, { work: { ...work, title: "Retired refresh", videos: [] } });
+          first.release();
+          await details.requested;
+        }
+        const action = page.locator("#moveToPersonButton");
+        assert.equal(await action.isDisabled(), true);
+        await page.clock.fastForward(delayedDetails ? 3001 : 15_001);
+        await page.waitForFunction(() => document.querySelector("#playerVideo").src.endsWith("/synthetic/B"), null, { timeout: 3500 });
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.evaluate(() => __oldLookupSignal.aborted), true);
+        const byId = phase === "remembered job" || delayedDetails;
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), storageKey), byId ? job.id : null);
+        if (byKey) assert.equal(await page.evaluate(key => localStorage.getItem(key), keyStorage), requestKey);
+        assert.equal(await action.textContent(), "核对迁移");
+        assert.match(await action.getAttribute("title"), /超时/);
+        retry = holdPath(byId ? jobPath : currentPath, { job: byId || byKey ? job : null });
+        await action.click();
+        await retry.requested;
+        assert.equal(await action.isDisabled(), true);
+        const obsolete = page.waitForResponse(response => new URL(response.url()).pathname === (details || first).path);
+        (details || first).release();
+        await (await obsolete).finished();
+        await tick(page);
+        assert.equal(await action.isDisabled(), true, "a late response must not release the next lookup");
+        assert.equal(await page.locator("#playerTitle").textContent(), work.title);
+        retry.release();
+        await page.waitForFunction(() => !document.querySelector("#moveToPersonButton").disabled);
+        assert.equal(await action.textContent(), "迁移演员");
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), storageKey), null);
+        if (byKey) {
+          assert.deepEqual(await page.evaluate(() => __moveKeys), [requestKey, requestKey]);
+          assert.equal(await page.evaluate(key => localStorage.getItem(key), keyStorage), null);
+        }
+        assert.deepEqual(await page.evaluate(() => __moveWrites), []);
+        assert.deepEqual(await page.locator("#playerVideo").evaluate(node => [node.hidden, node.currentTime, __readSignals.length]), [false, 125.75, 1]);
+      } finally { first.release(); details?.release(); retry?.release(); await page.close(); }
+    });
+
     await run("player move recovery retires a late completed work refresh on page return", async () => {
       const releaseOld = Promise.withResolvers(), releaseStatus = Promise.withResolvers();
       const job = { id: "fixture-held-completed", workId: work.id, status: "completed" };
@@ -3880,7 +3956,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "player cleanup retry handles completed receipts", marker: "        rememberMoveJob(job);\n        continue;", replacement: "        rememberMoveJob(job);", failure: /the cleanup receipt must be applied without polling/ },
       { name: "player cleanup retry ignores a late poll receipt", marker: "      controller.signal.throwIfAborted();\n      job = requireMoveJob", replacement: "      job = requireMoveJob", failure: /a retired migration receipt must not replace the remembered status/ },
       { name: "player move recovery retires a late remembered job lookup", marker: "  startupWorkInterrupted ||= Boolean(initialWorkSelection?.isCurrent());\n", replacement: "", failure: /must wait for refreshed work details before play-info/ },
-      { name: "player move recovery retires a late completed work refresh", marker: "await applyCompletedMoveJob(job, request.signal);", replacement: "await applyCompletedMoveJob(job);", failure: /a retired completed work refresh must not replace/ },
+      { name: "player move recovery retires a late completed work refresh", marker: "applyCompletedMoveJob(job, request.signal)", replacement: "applyCompletedMoveJob(job)", failure: /a retired completed work refresh must not replace/ },
       { name: "latest play-info ignores abort old success", marker: "const request = playInfoRequests.begin();", replacement: "const request = createLatestRequestGate().begin();", failure: /late play-info must not replace/ },
       { name: "metadata belongs to latest file", marker: "const sourceEvents = { once: true, signal: controller.signal };", replacement: "const sourceEvents = { once: true };", failure: /replaced source must not apply/ },
       { name: "old success cannot clear latest play error", marker: " && attemptId === playbackAttempt", replacement: "", failure: /earlier success must not clear/ },

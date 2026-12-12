@@ -140,6 +140,7 @@ let pendingMoveRequest = null;
 let moveActionPending = false;
 let movePollController = null;
 let moveRecoveryPending = false;
+let moveLookupTimedOut = false;
 let moveRecoveryNotice = "";
 let playbackSourceController = null;
 let replayedSource = null;
@@ -2005,7 +2006,7 @@ function updateMoveToPersonButton() {
   const available = canManageWebLibrary() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
   els.moveToPerson.hidden = !available;
   els.moveToPerson.disabled = !available || moveRecoveryPending || moveActionPending;
-  els.moveToPerson.textContent = pendingMoveJob?.status === "blocked" ? "迁移需处理"
+  els.moveToPerson.textContent = moveLookupTimedOut ? "核对迁移" : pendingMoveJob?.status === "blocked" ? "迁移需处理"
     : pendingMoveJob?.status === "completed" ? "刷新作品资料" : pendingMoveJob?.id ? "恢复迁移"
     : pendingMoveRequest ? "核对迁移" : "迁移演员";
   els.moveToPerson.title = available
@@ -2439,6 +2440,7 @@ function createMoveField(labelText, control) {
 
 async function handleMoveAction() {
   if (moveActionPending || moveRecoveryPending || !canManageWebLibrary()) return;
+  if (moveLookupTimedOut) return restoreMoveJobEntry();
   moveActionPending = true;
   els.moveToPerson.disabled = true;
   moveRecoveryNotice = "";
@@ -2674,6 +2676,9 @@ function requireMoveJob(job, jobId) {
 async function restoreMoveJobEntry() {
   if (!ACTIVE_MOVE_STORAGE_KEY || !canManageWebLibrary() || moveActionPending) return;
   const request = moveRecoveryRequests.begin();
+  // Share one deadline across startup reads. Cleanup commands and polling
+  // have their own owner and must never be restarted by this timer.
+  const lookup = load => request.read(load, { timeoutMessage: "迁移状态读取超时，请重新核对" });
   movePollController?.abort();
   moveRecoveryPending = true;
   moveRecoveryNotice = "";
@@ -2687,7 +2692,7 @@ async function restoreMoveJobEntry() {
     let job = null;
     if (jobId) {
       try {
-        const payload = await api(`/api/work-move-jobs/${encodeURIComponent(jobId)}`, { signal: request.signal });
+        const payload = await lookup(() => api(`/api/work-move-jobs/${encodeURIComponent(jobId)}`, { signal: request.signal }));
         if (!request.isCurrent()) return;
         job = requireMoveJob(payload?.job, jobId);
       } catch (error) {
@@ -2698,20 +2703,18 @@ async function restoreMoveJobEntry() {
         }
       }
     }
-    if (!job && pendingMoveRequest) {
-      job = await findMoveJobForWork(pendingMoveRequest.key, request.signal);
-      // A successful early lookup can precede the original POST's commit.
-      if (!request.isCurrent() || !job) return;
-    }
-    if (!job) job = await findMoveJobForWork("", request.signal);
+    const requestKey = pendingMoveRequest?.key || "";
+    if (!job) job = await lookup(() => findMoveJobForWork(requestKey, request.signal));
     if (!request.isCurrent()) return;
+    moveLookupTimedOut = false;
     if (!job) {
-      clearRememberedMoveJob();
+      // A successful early lookup can precede the original POST's commit.
+      if (!requestKey) clearRememberedMoveJob();
       return;
     }
     rememberMoveJob(job);
     if (job.status === "completed") {
-      await applyCompletedMoveJob(job, request.signal);
+      await lookup(() => applyCompletedMoveJob(job, request.signal));
       return;
     }
     if (workMoveCleanupRetryRequired(job)) {
@@ -2722,6 +2725,11 @@ async function restoreMoveJobEntry() {
     }
   } catch (error) {
     if (!request.isCurrent() || error?.name === "AbortError") return;
+    if (request.signal.aborted && error?.name === "TimeoutError") {
+      moveLookupTimedOut = true;
+      moveRecoveryNotice = error.message;
+      return;
+    }
     if (error?.statusCode === 404 && !pendingMoveRequest) clearRememberedMoveJob();
     else {
       showMoveRecoveryNotice(error.message || "恢复迁移任务失败");
