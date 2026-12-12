@@ -3059,9 +3059,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const viewer = await page.locator('.gallery-reader-images').elementHandle();
         for (const target of targets) {
           await page.locator(`.gallery-reader-figure[data-image-index="${target}"]`).scrollIntoViewIfNeeded();
-          try { await page.waitForFunction(visibleReaderImage, null, { timeout: 3000 }); }
-          catch (error) { if (error.name !== 'TimeoutError') throw error; }
-          const visible = await page.evaluate(visibleReaderImage);
+          const visible = await waitForVisibleReaderImage(page);
           const pending = await page.evaluate(() => [...document.querySelectorAll('[data-gallery-loading="1"]')].map(figure => figure.dataset.imageIndex));
           console.log(JSON.stringify({ mode: 'photo-reader-visible-loading', observer, target, visible, pending }));
           assert(visible, "long scrolling must decode an actually visible image instead of stalling behind native-lazy queue slots");
@@ -3072,6 +3070,42 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert(requestedImages <= 4 + targets.length * 16, "long scrolling must retain the application preload window instead of loading the whole album");
         console.log(JSON.stringify({ mode: 'photo-reader-request-budget', observer, pages: count, requestedImages }));
         await viewer.dispose();
+      } finally { await page.close(); }
+    });
+    await run("reader loading reaches visible images after delayed scroll notifications", async () => {
+      const page = await newPage({ real: true });
+      try {
+        // Collect real intersections while the viewport moves, then deliver
+        // them in order in one turn. Earlier windows are already far away
+        // when their requests take slots in the application queue.
+        await page.evaluate(() => {
+          window.readerBatches = [];
+          window.IntersectionObserver = class extends window.IntersectionObserver {
+            constructor(callback, options) {
+              super((entries, observer) => {
+                if (window.deferReader && entries.some(entry => entry.target.classList.contains("gallery-reader-figure"))) {
+                  window.readerBatches.push({ entries, deliver: () => callback(entries, observer) });
+                } else callback(entries, observer);
+              }, options);
+            }
+          };
+        });
+        await clickAlbum(page, "A"); await readerTitle(page, "Album A");
+        await page.waitForFunction(visibleReaderImage);
+        await page.evaluate(() => { window.deferReader = true; });
+        for (const index of [20, 40, 60, 80, 100]) {
+          await page.locator(`.gallery-reader-figure[data-image-index="${index}"]`).evaluate(figure => figure.scrollIntoView({ block: "center", behavior: "instant" }));
+          await page.waitForFunction(index => window.readerBatches.some(({ entries }) =>
+            entries.some(entry => entry.isIntersecting && Number(entry.target.dataset.imageIndex) === index)), index, { timeout: 5000 });
+        }
+        await page.evaluate(() => {
+          window.deferReader = false;
+          for (const batch of window.readerBatches.splice(0)) batch.deliver();
+        });
+        const visible = await waitForVisibleReaderImage(page);
+        assert(visible, "late preload notifications must not block a visible image behind native-lazy queue slots");
+        assert(Number(visible.index) > 90, "the decoded image must belong to the final viewport");
+        await page.locator(`.gallery-reader-figure[data-image-index="${visible.index}"] img`).evaluate(image => image.decode());
       } finally { await page.close(); }
     });
     for (const observer of [true, false]) await run(`reader loading discards queued images after fast jumps ${observer ? "observer" : "fallback"}`, async () => {
@@ -5579,6 +5613,11 @@ async function dragPager(page, input, x1, y1, x2, y2, selector = '.gallery-image
     } finally { await session.detach(); }
   }
   await tick(page);
+}
+async function waitForVisibleReaderImage(page) {
+  try { await page.waitForFunction(visibleReaderImage, null, { timeout: 3000 }); }
+  catch (error) { if (error.name !== "TimeoutError") throw error; }
+  return page.evaluate(visibleReaderImage);
 }
 function visibleReaderImage() {
   const top = Math.max(0, document.querySelector('.gallery-reader-toolbar')?.getBoundingClientRect().bottom || 0);
