@@ -153,11 +153,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       sourceOverrides: { [actionPath]: source.replace(appendSearch, "false") } }),
     { name: "AssertionError", message: /a search append with the same accepted result prefix must keep its existing rows/ });
     console.log("PASS negative control detects missing search result prefix reuse");
-    const rawSync = "    if (Array.isArray(music().data?.rawTracks)) {\n      music().data.rawTracks = music().data.rawTracks.map(patchTrack);\n    }";
+    const rawSync = "    if (Array.isArray(data?.rawTracks)) data.rawTracks = data.rawTracks.map(patchTrack);";
     assert.equal(source.split(rawSync).length, 2, "raw-confirmation negative must remove one actual update block");
     await assert.rejects(() => runMusicReaderFixture({ casePattern: "search append confirmed writes", sourceOverrides: { [actionPath]: source.replace(rawSync, "") } }),
       { name: "AssertionError", message: /a confirmed search metadata write must update its matching raw member before another append/ });
     console.log("PASS negative control detects missing confirmed raw-member update");
+    const replaceRow = "view.refreshTrackResult(previous[index], data.tracks[index], index)";
+    assert.equal(source.split(replaceRow).length, 2, "the negative must disable the representative row replacement");
+    await assert.rejects(() => runMusicReaderFixture({ casePattern: "search duplicate switches the visible version and its actions after a rating",
+      sourceOverrides: { [actionPath]: source.replace(replaceRow, "void 0") } }),
+    { name: "AssertionError", message: /the visible track must switch to the newly preferred version/ });
+    console.log("PASS negative control detects stale representative controls");
     let shared;
     assert.throws(() => verifySearchDedupPure({ scenario: "fresh", factory: () => shared ||= createDuplicateTrackAccumulator() }),
       { name: "AssertionError", message: /a fresh accumulator session must contain no groups or member IDs from an earlier search/ });

@@ -1289,11 +1289,33 @@ export function createMusicActions({ state, api, player, view, router, showError
     music().queue = (music().queue || []).map(patchTrack);
     const selection = trackOpenRequest?.queueSelection;
     if (selection) selection.tracks = selection.tracks.map(patchTrack);
-    if (music().data?.tracks) {
-      music().data.tracks = music().data.tracks.map(patchTrack);
-    }
-    if (Array.isArray(music().data?.rawTracks)) {
-      music().data.rawTracks = music().data.rawTracks.map(patchTrack);
+    const data = music().data;
+    if (Array.isArray(data?.rawTracks)) data.rawTracks = data.rawTracks.map(patchTrack);
+    if (!data?.tracks) return;
+    const previous = data.tracks;
+    const searching = music().mode === "library" && music().query && Array.isArray(data.rawTracks);
+    const textChanged = "title" in updated || "artist" in updated || "album" in updated || "fileName" in updated;
+    const groupIndex = searching ? previous.findIndex(track => track?.duplicateIds?.includes(updated.id)) : -1;
+    let regroup = searching && ("title" in updated || "artist" in updated)
+      && data.rawTracks.some(track => track?.id === updated.id);
+    if (groupIndex >= 0 && !regroup) {
+      // Rank the actual files, never the aggregate row with its borrowed score.
+      // Preserve unrelated rows and the currently playing version in the queue.
+      const ids = previous[groupIndex].duplicateIds;
+      const members = new Set(ids);
+      const raw = data.rawTracks.filter(track => members.has(track?.id));
+      const group = collapseDuplicateTracks(raw);
+      if (group.length === 1 && raw.length === ids.length) {
+        data.tracks = previous.slice();
+        data.tracks[groupIndex] = group[0];
+      } else regroup = true;
+    } else if (!regroup) data.tracks = previous.map(patchTrack);
+    if (regroup) data.tracks = collapseDuplicateTracks(data.rawTracks);
+    if (state.activeView !== "music" || music().mode !== "library") return;
+    if (regroup) view.refreshMusicLibraryContent({ preserveTrackFocus: true });
+    else if (groupIndex >= 0 || textChanged) {
+      const index = groupIndex >= 0 ? groupIndex : previous.findIndex(track => track?.id === updated.id);
+      if (index >= 0) view.refreshTrackResult(previous[index], data.tracks[index], index);
     }
   }
 

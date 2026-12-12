@@ -4,6 +4,7 @@ import test from "node:test";
 import { createMusicActions } from "../public/modules/music/actions.js";
 import { createMusicApi } from "../public/modules/music/api.js";
 import { ensureMusicState } from "../public/modules/music/state.js";
+import { collapseDuplicateTracks } from "../public/modules/music/format.js";
 
 // Real actions source with controlled API, player and browser globals only.
 // This never opens a server, media file, database or browser profile.
@@ -241,6 +242,50 @@ for (const destination of ["detail", "sort", "search", "playlist"]) test(`in-fli
   await next;
   assert.equal(installed().rating, 1, "later reads must honour independent changes");
   assert.equal(installed().favorite, true);
+});
+
+for (const change of ["rating", "unfavorite", "favorite hidden", "split", "merge"]) test(`search recomputes the affected duplicate group after ${change} without changing playback`, async t => {
+  const f = fixture(t);
+  const m = f.state.music;
+  const twin = (id, ext, rating, favorite) => ({
+    ...track(id), title: "Twin", artist: "Artist", fileName: id + "." + ext, rating, favorite
+  });
+  const mp3 = twin("A", "mp3", 5, change === "unfavorite");
+  const flac = twin("B", "flac", 4, change === "unfavorite");
+  if (change === "favorite hidden") mp3.rating = 0;
+  if (change === "merge") mp3.title = "Other";
+  m.query = "Twin";
+  const initial = f.actions.loadMusic({ keepCurrent: true, restoreLast: false });
+  const raw = [mp3, null, track("control"), flac];
+  f.requests[0].resolve({ tracks: raw, hasMore: true, total: 5 });
+  await initial;
+  const control = m.data.tracks.find(item => item.id === "control");
+  const expectedInitial = change === "favorite hidden" ? "B" : "A";
+  assert.equal(m.data.tracks[0].id, expectedInitial);
+  const previous = structuredClone(m.data.tracks);
+  const oldTracks = m.data.tracks;
+  m.current = mp3;
+  m.queue = [mp3, track("playing-next")];
+  f.audio.src = mp3.streamUrl;
+  const mutation = change === "rating" ? f.actions.setTrackRating("A", 1) : f.actions.toggleFavorite("A");
+  const updated = change === "rating" ? { id: "A", rating: 1 } : {
+    ...mp3, favorite: !mp3.favorite, title: change === "split" ? "Other" : "Twin"
+  };
+  f.requests[1].resolve({ track: updated });
+  await mutation;
+  assert.deepEqual(m.data.tracks, collapseDuplicateTracks(m.data.rawTracks));
+  assert.deepEqual(oldTracks, previous, "previously published search groups are immutable");
+  assert.equal(m.data.tracks.find(item => item.id === "control"), control);
+  assert.equal(f.requests.length, 2, "a plain search needs no extra list request");
+  assert.equal(m.current.id, "A");
+  assert.equal(f.audio.src, mp3.streamUrl);
+  assert.deepEqual(m.queue.map(track => track.id), ["A", "playing-next"]);
+  assert.equal(m.data.rawTracks[1], null);
+  const next = f.actions.loadMusic({ keepCurrent: true, append: true });
+  assert.equal(f.requests[2].args[0].get("offset"), "4");
+  f.requests[2].resolve({ tracks: [twin("C", "mp3", 2, false)], hasMore: false, total: 5 });
+  await next;
+  assert.deepEqual(m.data.tracks, collapseDuplicateTracks(m.data.rawTracks));
 });
 
 test("favorite ownership late success and failure preserve newer navigation, playback and controller leave", async t => {

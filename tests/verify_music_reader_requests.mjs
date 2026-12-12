@@ -5813,6 +5813,46 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
     }
   }
   async function verifySearchDuplicateSessions() {
+    for (const field of ["rating", "favorite"]) await run(`search duplicate switches the visible version and its actions after a ${field} change`, async () => {
+      const primary = { ...track("A"), title: "Twin", artist: "Shared", fileName: "Twin.mp3", rating: 5, favorite: field === "favorite" };
+      const alternate = { ...primary, id: "B", streamUrl: "/synthetic/audio/B", fileName: "Twin.flac", rating: 4 };
+      const list = hold(url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === "Twin", "",
+        { ...trackList(), tracks: [primary, track("control"), alternate], hasMore: false, total: 3 });
+      const detail = hold(url => url.pathname === "/api/music/tracks/A", "", { track: primary, lyrics: lyrics("A") });
+      const write = hold((url, method) => url.pathname === "/api/music/tracks/A/" + field && method === "POST", "",
+        { track: { ...primary, [field]: field === "rating" ? 1 : false } });
+      const page = await newPage();
+      const row = id => page.locator(`.music-track-table [data-music-track-id="${id}"]`);
+      try {
+        await page.locator('[data-music-search="library"]').fill("Twin");
+        await requested(list); await settle(page, list);
+        await row("A").locator(".music-track-title").click();
+        await requested(detail); await settle(page, detail);
+        await page.waitForFunction(() => fixture.state.music.current?.id === "A" && !__audios[0].paused);
+        await page.evaluate(() => { __audios[0].currentTime = 42; });
+        const before = await playbackState(page);
+        const reads = countMethodRequests("GET", "/api/music/tracks");
+        if (field === "rating") await clickRating(page, 1);
+        else await page.locator(".music-now-panel").getByRole("button", { name: "已收藏", exact: true }).click();
+        await requested(write);
+        await row("control").evaluate(node => { window.__unrelatedResult = node; });
+        await row("A").focus();
+        await settle(page, write);
+        await assertSearchDuplicateOracle(page);
+        assert.equal(await row("B").count(), 1, "the visible track must switch to the newly preferred version");
+        assert.equal(await row("B").evaluate(node => node === document.activeElement), true);
+        assert.equal(await row("control").evaluate(node => node === __unrelatedResult), true);
+        assert.equal(countMethodRequests("GET", "/api/music/tracks"), reads);
+        assert.deepEqual(await playbackState(page), before);
+        assert.equal(await page.evaluate(() => fixture.state.music.current.id), "A");
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => fixture.state.music.current?.id === "B" && !__audios[0].paused);
+        assert.equal(await page.evaluate(() => fixture.state.music.queue[0].id), "B");
+      } finally {
+        for (const gate of [list, detail, write]) { gate.release(); held.delete(gate); }
+        await page.close();
+      }
+    });
     await run('search append preserves a large unchanged result prefix', async () => {
       const count = 1200, nextCount = 120;
       const data = moreKeyboardData('library', 0, count, true);
@@ -5886,9 +5926,10 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           await page.waitForFunction(() => !fixture.state.music.loadingMore);
           await page.locator('.music-player-bar').getByRole('button', { name: field === 'favorite' ? '收藏' : '设为 5 星', exact: true }).click();
           await requested(write); await settle(page, write);
-          await page.waitForFunction(({ field, confirmed }) => fixture.state.music.data.tracks[0][field] === confirmed, { field, confirmed });
+          await page.waitForFunction(({ field, confirmed }) => fixture.state.music.current?.[field] === confirmed, { field, confirmed });
           const rawValue = await page.evaluate(field => fixture.state.music.data.rawTracks.find(track => track?.id === 'same-flac')[field], field);
           assert.equal(rawValue, confirmed, 'a confirmed search metadata write must update its matching raw member before another append');
+          assert.equal(await page.evaluate(field => fixture.state.music.data.tracks[0][field], field), confirmed);
           await page.locator('.music-load-more').click(); await requested(next); await settle(page, next);
           await page.waitForFunction(() => !fixture.state.music.loadingMore);
           assert.equal(await page.evaluate(field => fixture.state.music.data.tracks[0][field], field), confirmed, 'a confirmed duplicate-group metadata write must survive appending an unrelated page');

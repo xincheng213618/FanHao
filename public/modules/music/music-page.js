@@ -208,6 +208,7 @@ export function createMusicPage(deps) {
     renderStats,
     syncFavoriteFeedback,
     refreshTrackMetadata,
+    refreshTrackResult,
     updatePlaybackUi,
     updatePlaybackModeControls
   };
@@ -530,16 +531,16 @@ export function createMusicPage(deps) {
     syncFavoriteFeedback();
   }
 
-  function refreshMusicLibraryContent({ localSearch = false, appendStart = 0, playlistOrder = false } = {}) {
+  function refreshMusicLibraryContent({ localSearch = false, appendStart = 0, playlistOrder = false, preserveTrackFocus = playlistOrder } = {}) {
     const shell = els.workGrid?.querySelector?.(".music-shell.music-library-page");
     const currentPanel = shell?.querySelector?.(".music-track-panel");
     if (!shell || !currentPanel || state.music.trackPageOpen) return false;
     const positions = localSearch || playlistOrder ? localTrackPositions() : undefined;
     if (playlistOrder && retainPlaylistOrder(currentPanel, positions)) return true;
     if (localSearch && retainLocalTrackSearchRows(currentPanel, positions)) return true;
-    const focusedTrack = playlistOrder && listResultRecords.get(document.activeElement?.closest?.(".music-track-row"));
+    const focusedTrack = preserveTrackFocus && listResultRecords.get(document.activeElement?.closest?.(".music-track-row"));
     const focusedAction = focusedTrack && document.activeElement.closest(".music-track-action")?.textContent;
-    const scrollTop = playlistOrder && currentPanel.scrollTop;
+    const scrollTop = preserveTrackFocus && currentPanel.scrollTop;
     const mountedTrackId = shell.querySelector(".music-now-panel")?.dataset.musicTrackId || "";
     const inputFocus = captureMusicInputFocus();
     unregisterMusicTrackElements(currentPanel);
@@ -552,7 +553,7 @@ export function createMusicPage(deps) {
     setTrackOpeningState(state.music.openingTrackId);
     setMusicListLoadingState(Boolean(state.music.loading || state.music.loadingMore), { append: state.music.loadingMore });
     restoreMusicInputFocus(retained ? currentPanel : nextPanel, inputFocus, appendStart);
-    if (playlistOrder) {
+    if (preserveTrackFocus) {
       const panel = retained ? currentPanel : nextPanel;
       if (focusedTrack && document.activeElement === document.body) {
         const row = musicTrackElementMap.get(focusedTrack.id)?.find(item => panel.contains(item));
@@ -1619,6 +1620,28 @@ export function createMusicPage(deps) {
     if (!selection) return;
     selection.loaded = new Set(tracks.map(trackSelectionKey).filter(Boolean));
     for (const key of selection.selected) if (!selection.loaded.has(key)) selection.selected.delete(key);
+  }
+
+  function refreshTrackResult(previous, track, index) {
+    const panel = els.workGrid?.querySelector('.music-track-panel[data-music-list-mode="library"]');
+    if (!panel || panel.dataset.musicListQuery !== state.music.query || state.music.trackPageOpen) return;
+    const row = musicTrackElementMap.get(previous.id)?.find(item => panel.contains(item)
+      && item.classList.contains("music-track-row") && trackSelectionKey(listResultRecords.get(item)) === trackSelectionKey(previous));
+    if (!row) return;
+    const focused = document.activeElement;
+    const restore = row.contains(focused);
+    const control = restore ? [...row.querySelectorAll("input, button")].indexOf(focused) : -1;
+    unregisterMusicTrackElements(row);
+    const rest = currentTrackIndicatorMap.get(previous.id)?.filter(item => !row.contains(item.element));
+    if (rest?.length) currentTrackIndicatorMap.set(previous.id, rest);
+    else currentTrackIndicatorMap.delete(previous.id);
+
+    // The actions close over the selected file. Update them together with its
+    // label and keep the stable first-member selection key and keyboard target.
+    const next = createTrackListRow(track, index, currentTrackSelection());
+    row.replaceWith(next);
+    if (restore) (next.querySelectorAll("input, button")[control] || next).focus({ preventScroll: true });
+    setTrackOpeningState(state.music.openingTrackId);
   }
 
   function createTrackListRow(track, index, selection) {
