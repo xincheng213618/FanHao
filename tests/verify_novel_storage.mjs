@@ -495,6 +495,16 @@ function verifyBookTextSearchMaterialization(dbPath, novelStore, book) {
     assert.equal(tail.nextAfter, null);
     assert.equal(chapterRows, 7);
 
+    assert.deepEqual(search("缺失的第42页").matches, []);
+    assert.equal(chapterRows, 0, "a mixed Han and digit miss stays inside SQLite");
+    const expected = Array.from({ length: 245 }, (_, i) => i + 1).filter(index => String(index).startsWith("2"));
+    const mixed = search("正文 2");
+    assert.deepEqual(mixed.matches.map(row => row.index), expected.slice(0, 20));
+    assert.equal(mixed.nextAfter, expected[19]);
+    assert.equal(chapterRows, 21, "mixed literals still look ahead by one actual match");
+    assert.deepEqual(search("正文 2", mixed.nextAfter).matches.map(row => row.index), expected.slice(20, 40));
+    assert.equal(chapterRows, 21);
+
     // Existing SQLite files can contain text with NULs and values stored as BLOBs.
     const db = new DatabaseSync(dbPath);
     try {
@@ -515,6 +525,13 @@ function verifyBookTextSearchMaterialization(dbPath, novelStore, book) {
     const folded = search("kelvin soul", 241);
     assert.deepEqual(folded.matches.map(row => [row.index, row.match]), [[243, "KELVIN ſOUL"]]);
     assert.equal(chapterRows, 2, "Unicode case folds for ASCII K and S stay eligible");
+    const mixedFold = search("折叠字母 kelvin soul", 241);
+    assert.deepEqual(mixedFold.matches.map(row => [row.index, row.match]), [[243, "折叠字母 KELVIN ſOUL"]]);
+    assert.equal(chapterRows, 2, "the uncased part filters candidates without imposing SQL case folding");
+    assert.deepEqual(search("折叠字母 nothing", 241).matches, [], "the uncased part alone is never a match");
+    assert.equal(chapterRows, 2);
+    assert.deepEqual(search("𠀀星 ascii marker", 241).matches.map(row => row.index), [244], "mixed text after NUL is searchable");
+    assert.equal(chapterRows, 3, "both occurrences of 𠀀星 and the non-text candidate are checked");
     const numeric = search("1076", 241);
     assert.deepEqual(numeric.matches.map(row => [row.index, row.match]), [[243, "1076"]]);
     assert.equal(chapterRows, 2);

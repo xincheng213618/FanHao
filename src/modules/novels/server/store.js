@@ -908,12 +908,7 @@ export function createNovelStore(options = {}) {
       let hasMore = false;
       const params = [bookId, after];
       let contentFilter = "";
-      // Han literals have no case-folding variants. Keep the JavaScript match
-      // for snippets and for candidates whose decoded content differs from SQLite text.
-      if (/^\p{Script=Han}+$/u.test(text)) {
-        contentFilter = " AND (typeof(content) <> 'text' OR instr(content, ?) > 0)";
-        params.push(text);
-      } else if (/^[\x20-\x7e]+$/u.test(text)) {
+      if (/^[\x20-\x7e]+$/u.test(text)) {
         const literal = text.toLowerCase();
         let foldedContent = /[a-z]/u.test(literal) ? "lower(content)" : "content";
         // JavaScript /iu also equates ASCII K and S with K and ſ. Fold
@@ -922,6 +917,17 @@ export function createNovelStore(options = {}) {
         if (literal.includes("s")) foldedContent = `replace(${foldedContent}, 'ſ', 's')`;
         contentFilter = ` AND (typeof(content) <> 'text' OR instr(${foldedContent}, ?) > 0)`;
         params.push(literal);
+      } else {
+        // A literal /iu match must include its uncased runs unchanged. Use
+        // the longest one to reject unrelated chapters before decoding them.
+        // A replacement character can stand for invalid UTF-8 in older rows.
+        const runs = text.match(/[^\p{Cased}\p{Surrogate}\uFFFD\0]+/gu);
+        const literal = runs?.reduce((a, b) => a.length >= b.length ? a : b);
+        // A lone character in a longer query can occur in every chapter.
+        if (literal && (literal === text || literal.trim().length >= 2)) {
+          contentFilter = " AND (typeof(content) <> 'text' OR instr(content, ?) > 0)";
+          params.push(literal);
+        }
       }
       const chapters = database.prepare(`SELECT id, chapter_index, title, content, ${CHAPTER_FULL_TEXT_SQL} FROM novel_chapters
         WHERE book_id = ? AND chapter_index > ?${contentFilter} ORDER BY chapter_index`).iterate(...params);
