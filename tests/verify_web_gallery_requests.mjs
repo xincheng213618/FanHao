@@ -873,6 +873,90 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.deepEqual(await page.locator('.gallery-collection-card strong').allTextContents(), Array.from({ length: 167 }, (_, i) => `Collection ${i + 1}`));
       } finally { releaseSummaryGates(...gates); collectionShelf = null; await page.close(); }
     });
+    await run('gallery keyboard continuation keeps Tab inert and hands off to each new collection page', async () => {
+      collectionShelf = collectionShelfFixture(167);
+      const page = await newPage({ real: true, route: '/photo?sort=title', clock: true });
+      const button = page.locator('.gallery-more'), cards = page.locator('.gallery-collection-card');
+      const at = offset => url => url.pathname === '/api/image-library/items' && Number(url.searchParams.get('offset')) === offset;
+      const first = hold(at(80), 'Synthetic tail unavailable'), retry = hold(at(80)), last = hold(at(160));
+      try {
+        await cards.last().evaluate(card => card.focus({ preventScroll: true }));
+        await page.keyboard.press('Tab');
+        await tick(page); await page.clock.fastForward(180); await tick(page);
+        assert.equal(await button.evaluate(node => node === document.activeElement), true, 'Tab should leave the loading decision to the user');
+        assert.equal(first.used, false, 'focus scrolling is not a scrollbar drag');
+        await page.keyboard.press('Enter'); await requested(first);
+        assert.equal(await button.getAttribute('aria-busy'), 'true');
+        assert.equal(await button.evaluate(node => node === document.activeElement), true);
+        await page.keyboard.press('Enter'); await tick(page);
+        assert.equal(retry.used, false);
+        await settle(page, first);
+        assert.match(await button.textContent(), /^重试/);
+        assert.equal(await button.evaluate(node => node === document.activeElement), true);
+        await page.keyboard.press('Space'); await requested(retry); await settle(page, retry);
+        assert.equal(await cards.count(), 160);
+        assert.equal(await cards.nth(80).evaluate(node => node === document.activeElement), true);
+        await button.press('Enter'); await requested(last); await settle(page, last);
+        assert.equal(await cards.count(), 167);
+        assert.equal(await button.count(), 0);
+        assert.equal(await cards.nth(160).evaluate(node => node === document.activeElement), true);
+      } finally { releaseSummaryGates(first, retry, last); collectionShelf = null; await page.close(); }
+    });
+    await run('gallery keyboard continuation follows accepted collection identities and respects new input', async () => {
+      collectionShelf = collectionShelfFixture(167);
+      const page = await newPage({ real: true, route: '/photo?sort=title' });
+      const button = page.locator('.gallery-more'), search = page.locator('.gallery-search');
+      const next = hold(url => url.pathname === '/api/image-library/items' && url.searchParams.get('offset') === '80');
+      const end = hold(url => url.pathname === '/api/image-library/items' && url.searchParams.get('offset') === '160');
+      try {
+        collectionShelf = collectionShelfFixture(167, { revision: 'replaced', first: 1001 });
+        await button.press('Enter'); await requested(next); await settle(page, next);
+        const cards = page.locator('.gallery-collection-card');
+        await cards.nth(159).waitFor();
+        assert.match(await cards.first().innerText(), /Collection 1001\b/);
+        assert.equal(await cards.first().evaluate(node => node === document.activeElement), true, 'the prefix changed while loading');
+        await button.press('Enter'); await requested(end);
+        await search.focus(); await settle(page, end);
+        assert.equal(await cards.count(), 167);
+        assert.equal(await search.evaluate(node => node === document.activeElement), true);
+      } finally { releaseSummaryGates(next, end); collectionShelf = null; await page.close(); }
+    });
+    await run('gallery keyboard continuation keeps local grouped collections reachable after a downgrade', async () => {
+      collectionShelf = collectionShelfFixture(167);
+      const page = await newPage({ real: true, route: '/photo?sort=title' });
+      const button = page.locator('.gallery-more'), cards = page.locator('.gallery-collection-card');
+      try {
+        collectionShelf = collectionShelfFixture(167, { grouped: true });
+        await button.press('Enter');
+        await cards.nth(159).waitFor(); await tick(page);
+        assert.equal(await cards.nth(80).evaluate(node => node === document.activeElement), true, 'match by collection id across a grouped response');
+        const requests = countRequests(url => url.pathname === '/api/image-library/items');
+        await button.press('Space'); await tick(page);
+        assert.equal(await cards.count(), 167);
+        assert.equal(await cards.nth(160).evaluate(node => node === document.activeElement), true, 'local grouped expansion must keep keyboard navigation in place');
+        assert.equal(countRequests(url => url.pathname === '/api/image-library/items'), requests);
+      } finally { collectionShelf = null; await page.close(); }
+    });
+    await run('gallery keyboard continuation moves to the first appended photo without changing its Tab order', async () => {
+      const page = await newPage();
+      const button = page.locator('.gallery-more');
+      const tail = url => url.pathname === '/api/photo-sets/A' && url.searchParams.has('imageOffset');
+      const first = hold(tail, 'Synthetic tail unavailable'), retry = hold(tail), next = hold(tail);
+      try {
+        await open(page, 'A');
+        await button.press('Enter'); await requested(first);
+        assert.equal(await button.evaluate(node => node === document.activeElement), true);
+        await settle(page, first);
+        assert.equal(await button.evaluate(node => node === document.activeElement && !node.disabled), true);
+        await page.keyboard.press('Enter'); await requested(retry); await settle(page, retry);
+        const photo = page.locator('.gallery-reader-figure[data-image-index="161"]');
+        assert.equal(await photo.evaluate(node => node === document.activeElement && node.tabIndex === 0), true);
+        await page.keyboard.press('Tab');
+        assert.equal(await page.evaluate(() => document.activeElement.dataset.imageIndex), '162');
+        await button.press('Enter'); await requested(next); await page.keyboard.press('Shift+Tab'); await settle(page, next);
+        assert.equal(await page.evaluate(() => document.activeElement.dataset.imageIndex), '320', 'newer keyboard intent must win');
+      } finally { releaseSummaryGates(first, retry, next); await page.close(); }
+    });
     await run('collection shelf native load-more covers each item without rebuilding the prefix', async () => {
       collectionShelf = collectionShelfFixture(167);
       const page = await newPage({ real: true, route: '/photo?sort=title' });

@@ -8,6 +8,7 @@ import {
 import { createPhotoReadingPositions } from "./photo-reading-positions.js";
 import { createGalleryImageOverview } from "./gallery-image-overview.js?v=20261113-photo-preview-01";
 import { routeUrl } from "../../js/router.js?v=20261113-series-episode-search-01";
+import { readWithFocus } from "../../js/read-focus.js";
 import { isTrustedNetworkFeatureAvailable } from "../../js/client-shell.js?v=20260712-project-refactor-03";
 import { canManageWebLibrary, captureWebAccount } from "../../platform/accounts/session-context.js";
 
@@ -2284,6 +2285,17 @@ function galleryListMoreState(list) {
   return { shown, total: Number(list.total || shown), hasMore: list.hasMore !== false && Number(list.rawLoaded ?? shown) < Number(list.total || shown) };
 }
 
+function galleryMoreHasKeyboardFocus(button) {
+  return document.activeElement === button && button.matches(":focus-visible");
+}
+
+function setGalleryMoreBusy(button, busy) {
+  // A natively disabled button drops keyboard focus before a retry can render.
+  button.disabled = busy && !galleryMoreHasKeyboardFocus(button);
+  button.setAttribute("aria-disabled", String(busy));
+  button.setAttribute("aria-busy", String(busy));
+}
+
 function updateGalleryListMore() {
   const registration = galleryListRegistration;
   if (!registration) return;
@@ -2300,34 +2312,73 @@ function updateGalleryListMore() {
   if (!button && parent) {
     button = document.createElement("button");
     button.type = "button"; button.className = "text-button gallery-more";
-    button.addEventListener("click", () => showMoreGalleryList(registration.options.label));
+    button.addEventListener("click", showMoreGalleryList);
     parent.append(button); setupGalleryMoreAutoload(button);
   }
   if (!button) return;
   const loading = page.isImageLibraryListLoading?.();
   const error = state.gallery.listErrorKey === registration.key && state.gallery.listError;
-  button.disabled = Boolean(loading);
-  button.setAttribute("aria-busy", String(Boolean(loading)));
+  setGalleryMoreBusy(button, Boolean(loading));
   button.textContent = `${loading ? "正在加载" : error ? "重试 · 显示更多" : "显示更多"}${registration.options.label || ""} ${formatNumber(shown)} / ${formatNumber(total)}`;
   if (!loading) delete button.dataset.autoloading;
 }
 
-function showMoreGalleryList(label = "") {
+function showMoreGalleryList(event) {
+  const button = event.currentTarget;
   const page = getGalleryPage();
-  if (page.isImageLibraryListLoading?.()) return;
+  if (!button.isConnected || page.isImageLibraryListLoading?.()) return;
   const list = currentImageLibraryList();
   if (!list) return;
   const { shown, total, hasMore } = galleryListMoreState(list);
   if (!hasMore) return;
-  if (state.gallery.listErrorKey !== list.key || !state.gallery.listError) {
-    state.gallery.visibleLimit = Math.min(total, Math.max(shown, Number(state.gallery.visibleLimit || 80)) + 80);
+  let accepted;
+  const read = async () => {
+    if (state.gallery.listErrorKey !== list.key || !state.gallery.listError) {
+      state.gallery.visibleLimit = Math.min(total, Math.max(shown, Number(state.gallery.visibleLimit || 80)) + 80);
+    }
+    if (!refreshGalleryList({ loading: true })) {
+      if (["photo", "manga"].includes(state.gallery.mode)) renderGalleryResults({ preserveScroll: true });
+      else renderGalleryView({ preserveScroll: true });
+    }
+    if (page.imageLibraryListNeedsLoad?.()) accepted = await page.loadImageLibraryItems?.({ renderStart: false });
+    else {
+      refreshGalleryList({ listChanged: true });
+      accepted = list;
+    }
+  };
+  return readMoreGalleryCards(event, read, () => !page.isImageLibraryListLoading?.() && (accepted
+    ? currentImageLibraryList() === accepted
+    : currentImageLibraryList() === list && state.gallery.listErrorKey === list.key));
+}
+
+function* galleryListFocusRows() {
+  if (galleryListRegistration?.grid.isConnected) {
+    for (const [key, { node }] of galleryListRegistration.entries) yield [node.dataset.photoListCard || key, node];
+  } else {
+    // Older servers return grouped collections that are expanded in memory.
+    for (const node of els.workGrid.querySelectorAll(".gallery-collection-card")) yield [node.dataset.photoListCard, node];
   }
-  if (!refreshGalleryList({ loading: true })) {
-    if (["photo", "manga"].includes(state.gallery.mode)) renderGalleryResults({ preserveScroll: true });
-    else renderGalleryView({ preserveScroll: true });
-  }
-  if (page.imageLibraryListNeedsLoad?.()) void page.loadImageLibraryItems?.({ renderStart: false });
-  else refreshGalleryList({ listChanged: true });
+}
+
+function readMoreGalleryCards(event, read, isCurrent) {
+  const button = event.currentTarget;
+  if (event.detail !== 0 || button.dataset.autoloading || document.activeElement !== button) return read();
+  const previous = new Set();
+  for (const [key] of galleryListFocusRows()) previous.add(key);
+  return readWithFocus(button, read, () => state.activeView === "gallery"
+    && !state.gallery.album && !state.gallery.comic && !state.gallery.media && isCurrent(), () => {
+    // A revision change may have replaced the entire prefix or moved a matching card.
+    let last;
+    for (const [key, node] of galleryListFocusRows()) {
+      last = node;
+      if (!previous.has(key)) return galleryListPrimaryAction(node);
+    }
+    return els.workGrid.querySelector(".gallery-more") || galleryListPrimaryAction(last);
+  });
+}
+
+function galleryListPrimaryAction(node) {
+  return node?.matches("button, a") ? node : node?.querySelector("button:not(.gallery-watch-toggle), a");
 }
 
 function refreshGalleryList(options = {}) {
@@ -2477,7 +2528,8 @@ function setupGalleryMoreAutoload(button) {
   };
 
   const run = () => {
-    if (!button.isConnected || button.disabled || button.dataset.autoloading === "1") return;
+    if (!button.isConnected || button.disabled || button.dataset.autoloading === "1"
+        || button.getAttribute("aria-busy") === "true" || galleryMoreHasKeyboardFocus(button)) return;
     if (!photoList) {
       galleryMoreGestureConsumed = true;
       scheduleGestureRelease();
@@ -3309,9 +3361,13 @@ function appendPhotoCatalogMore(container, shown, total) {
   more.type = "button";
   more.className = "text-button gallery-more";
   more.textContent = `加载更多合集 · 已显示 ${formatNumber(shown)} / ${formatNumber(total)}`;
-  more.addEventListener("click", () => {
-    state.gallery.visibleLimit = Math.min(total, Math.max(shown, Number(state.gallery.visibleLimit || 80)) + 80);
-    renderGalleryResults({ preserveScroll: true });
+  more.addEventListener("click", event => {
+    if (!more.isConnected) return;
+    const list = currentImageLibraryList();
+    return readMoreGalleryCards(event, () => {
+      state.gallery.visibleLimit = Math.min(total, Math.max(shown, Number(state.gallery.visibleLimit || 80)) + 80);
+      renderGalleryResults({ preserveScroll: true });
+    }, () => currentImageLibraryList() === list);
   });
   container.append(more);
   setupGalleryMoreAutoload(more);
@@ -3875,7 +3931,7 @@ function appendPagedGalleryMore(container, list, label) {
   more.type = "button";
   more.className = "text-button gallery-more";
   more.textContent = `显示更多${label} ${formatNumber(shown)} / ${formatNumber(total)}`;
-  more.addEventListener("click", () => showMoreGalleryList(label));
+  more.addEventListener("click", showMoreGalleryList);
   container.append(more);
   setupGalleryMoreAutoload(more);
 }
@@ -4074,7 +4130,7 @@ function renderMovieShelf(container) {
     more.type = "button";
     more.className = "text-button gallery-more";
     more.textContent = `显示更多 ${formatNumber(visible.length)} / ${formatNumber(total)}`;
-    more.addEventListener("click", () => showMoreGalleryList());
+    more.addEventListener("click", showMoreGalleryList);
     setupGalleryMoreAutoload(more);
     main.append(more);
   }
@@ -6035,22 +6091,29 @@ function renderPhotoReaderMore(container, album) {
     more.type = "button";
     more.className = "text-button gallery-more";
     more.textContent = `向下滑动继续显示 ${formatNumber(visibleCount)} / ${formatNumber(totalCount)}`;
-    more.addEventListener("click", async () => {
-      if (!more.isConnected || more.disabled || state.gallery.album?.id !== album.id) return;
-      more.disabled = true;
-      more.textContent = "正在继续读取图片";
-      try {
-        await loadPhotoReaderImages((state.gallery.album.images?.length || 0) + photoReaderBatchSize());
-      } catch (error) {
-        if (!more.isConnected || state.gallery.album?.id !== album.id) return;
-        more.disabled = false;
-        more.textContent = error.message || "读取失败，点一下重试";
-      } finally {
-        if (more.isConnected && state.gallery.album?.id === album.id) {
-          more.disabled = false;
-          delete more.dataset.autoloading;
+    more.addEventListener("click", event => {
+      const currentAlbum = state.gallery.album;
+      if (!more.isConnected || more.getAttribute("aria-busy") === "true" || currentAlbum?.id !== album.id) return;
+      const loaded = currentAlbum.images?.length || 0;
+      let accepted;
+      const read = async () => {
+        setGalleryMoreBusy(more, true);
+        more.textContent = "正在继续读取图片";
+        try {
+          accepted = await loadPhotoReaderImages(loaded + photoReaderBatchSize());
+        } catch (error) {
+          if (more.isConnected && state.gallery.album === currentAlbum) more.textContent = error.message || "读取失败，点一下重试";
+        } finally {
+          if (more.isConnected && state.gallery.album?.id === album.id) {
+            setGalleryMoreBusy(more, false);
+            delete more.dataset.autoloading;
+          }
         }
-      }
+      };
+      if (event.detail !== 0 || more.dataset.autoloading || document.activeElement !== more) return read();
+      return readWithFocus(more, read,
+        () => container.isConnected && state.activeView === "gallery" && state.gallery.album === (accepted || currentAlbum),
+        () => accepted ? container.querySelector(".gallery-reader-images")?.children[loaded] : more);
     });
     setupGalleryMoreAutoload(more);
     container.append(more);

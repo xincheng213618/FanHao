@@ -1342,7 +1342,7 @@ for (const name of ['music-progress-writer', 'progress-session']) {
 }
 const readFocusPlan = selectScripts(['public/js/read-focus.js']);
 assert.deepEqual(readFocusPlan.unknownSourceFiles, []);
-for (const script of ['verify:fanhao-requests-browser', 'verify:fanhao-collection-recovery-browser', 'verify:fanhao-startup-recovery-browser', 'verify:novel-reader-browser']) {
+for (const script of ['verify:fanhao-requests-browser', 'verify:fanhao-collection-recovery-browser', 'verify:fanhao-startup-recovery-browser', 'verify:novel-reader-browser', 'verify:gallery-rendering', 'verify:photo-reader-browser']) {
   assert(readFocusPlan.scripts.includes(script), 'shared keyboard recovery must exercise ' + script);
 }
 const readTimeoutPlan = selectScripts(['public/js/read-timeout.js']);

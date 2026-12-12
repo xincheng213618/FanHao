@@ -14,7 +14,7 @@ export async function readWithFocus(button, read, isCurrent, getFocusTarget) {
     if (!hadFocus || newerFocusIntent || !isCurrent()) return;
     const target = getFocusTarget();
     if (target?.isConnected) {
-      if (!target.matches("button, input, a, select, textarea")) target.tabIndex = -1;
+      if (!target.matches("button, input, a, select, textarea, [tabindex]")) target.tabIndex = -1;
       target.focus({ preventScroll: true });
       target.scrollIntoView({ block: "nearest" });
     }
