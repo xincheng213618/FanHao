@@ -102,8 +102,32 @@ function both(owners, callback) { callback(owners.current); callback(owners.prev
   assert.deepEqual(first.works.map(work => work.id), owner.works.slice(0, 48).map(work => work.id));
   console.log(`favorites (5,000 works, three traits): ${traitReads} filter reads, ${owner.state.calls.trait} summary reads`);
   assert.equal(traitReads, 5000, "each matching work needs one trait projection across all conditions");
+  assert.equal(owner.state.calls.trait, 0, "matched traits should feed the summary without another metadata pass");
+  assert.deepEqual(first.traitFacets, summarizeWorkTraits(owner.works));
   assert.equal(read(owner, "favorites", { filter, offset: 48 }).works[0].id, "48");
   assert.equal(traitReads, 5000, "paging reuses the filtered result");
+}
+
+{
+  // A two-argument adapter exercises the original separate summary path.
+  const make = inline => fixture(deps => {
+    const filters = createWorkFilterService({ workInfoFacetRow: deps.workInfoFacetRow, favoriteStateService: deps.favoriteStateService });
+    return createCollectionQueryService({ ...deps, filterWorkList: inline ? filters.filter : (works, filter) => filters.filter(works, filter) });
+  }, 90);
+  const inline = make(true), separate = make(false);
+  for (const { works } of [inline, separate]) {
+    for (const [index, work] of works.entries()) {
+      work.videos = [{ name: index % 3 ? "SAMPLE-123-LTX-4K.mp4" : "SAMPLE-234.mkv" }];
+    }
+    works.push({ ...works[1], tags: ["duplicate should not affect counts"] });
+  }
+  for (const kind of ["favorites", "history"]) {
+    for (const filter of ["quality4k", "ltx,quality4k,formatMp4", "tag:Tag%20A,playable", "favorite,formatMp4", "quality4k,formatMkv", "playable"]) {
+      const options = { filter, sort: "title", limit: 9, offset: 1 };
+      assert.deepEqual(read(inline, kind, options), read(separate, kind, options), "inline summary must preserve " + kind + " / " + filter);
+    }
+  }
+  assert(inline.state.calls.trait < separate.state.calls.trait);
 }
 
 {

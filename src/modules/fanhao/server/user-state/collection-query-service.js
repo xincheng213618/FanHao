@@ -193,10 +193,13 @@ export function createCollectionQueryService({
 
   function queryWorks(sourceWorks, { filter, sort }) {
     const source = Array.isArray(sourceWorks) ? sourceWorks : [];
-    const filtered = filterWorkList(source, filter);
+    let traitFacets;
+    const filtered = filterWorkList(source, filter, {
+      onTraitFacets(summary) { traitFacets = summary; }
+    });
     return {
       works: sort ? sortWorkList(filtered, sort) : filtered,
-      traitFacets: summarizeWorkTraits(filtered, (work) => deriveWorkTraits(work, workInfoFacetRow(work.id) || {})),
+      traitFacets: traitFacets ?? summarizeWorkTraits(filtered, (work) => deriveWorkTraits(work, workInfoFacetRow(work.id) || {})),
       facets: workFacets(source)
     };
   }

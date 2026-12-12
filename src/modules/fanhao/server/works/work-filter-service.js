@@ -1,4 +1,4 @@
-import { deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
+import { createWorkTraitSummary, deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
 
 export function createWorkFilterService({
   favoriteStateService = { isFavoriteWork: () => false },
@@ -42,15 +42,22 @@ export function createWorkFilterService({
     return [...new Set(items.filter((item) => item && item !== "all"))];
   }
 
-  function filter(works = [], value = "all") {
+  function filter(works = [], value = "all", { onTraitFacets } = {}) {
     const requested = filters(value);
     if (!requested.length) return works;
-    if (requested.filter(isWorkTraitFilter).length < 2) return works.filter(work => requested.every((item) => matches(work, item)));
-    return works.filter((work) => {
+    if (!requested.some(isWorkTraitFilter)) return works.filter(work => requested.every((item) => matches(work, item)));
+    // Count accepted rows while their traits are live, without retaining
+    // every work's tags and edition evidence until a second pass.
+    const summary = onTraitFacets && createWorkTraitSummary();
+    const filtered = works.filter((work) => {
       let workTraits;
-      return requested.every((item) => !isWorkTraitFilter(item) ? matches(work, item)
+      const accepted = requested.every((item) => !isWorkTraitFilter(item) ? matches(work, item)
         : matchesWorkTraitFilter(workTraits ??= traits(work), item) === true);
+      if (accepted) summary?.add(work, workTraits);
+      return accepted;
     });
+    if (summary) onTraitFacets(summary.result());
+    return filtered;
   }
 
   function facets(works = []) {
