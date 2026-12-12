@@ -364,13 +364,10 @@ export function createNovelPage(deps) {
     let rebased = false;
     const progressAtRead = filteredProgressRevision;
     try {
-      response = !paged && !append && options.restoreCount
-        ? await reloadNovelPrefix(endpoint, params, request, options.restoreCount)
-        : await api(`${endpoint}${query.mode !== "manage" && params.toString() ? `?${params}` : ""}`, {
-          signal: request.controller.signal
-        });
+      if (query.mode === "manage") response = await api(endpoint, { signal: request.controller.signal });
+      else if (!paged && !append && options.restoreCount) response = await reloadNovelPrefix(endpoint, params, request, options.restoreCount);
+      else response = await readNovelListPage(endpoint, params, request);
       if (!isCurrentLibraryRequest(request)) return false;
-      checkReadingStatusResponse(query.readingStatus, response);
       if (append && novelListChanged(existingData, response)) {
         response = await reloadNovelPrefix(endpoint, params, request, requestOffset + pageSize);
         if (!response) return false;
@@ -453,10 +450,30 @@ export function createNovelPage(deps) {
     }
   }
 
-  function checkReadingStatusResponse(readingStatus, response) {
-    if (readingStatus && response?.readingStatus !== readingStatus) {
+  function pageNumber(value) {
+    return typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  }
+
+  async function readNovelListPage(endpoint, params, request) {
+    const page = await api(`${endpoint}?${params}`, { signal: request.controller.signal });
+    if (!isCurrentLibraryRequest(request)) return null;
+    const readingStatus = params.get("readingStatus");
+    if (readingStatus && page?.readingStatus !== readingStatus) {
       throw new Error("当前服务未返回阅读状态筛选结果。");
     }
+    // Validate the wire page before merging. Overlapping books still consume
+    // raw offsets, and a rebuilt prefix can contain fewer unique cards.
+    const offset = Number(params.get("offset"));
+    const total = pageNumber(page?.total);
+    if (!Array.isArray(page?.books)
+        || page.books.some(book => !Number.isSafeInteger(book?.id) && (typeof book?.id !== "string" || !book.id.trim()))
+        || !Number.isSafeInteger(total) || total < 0
+        || (page.offset != null && pageNumber(page.offset) !== offset)
+        || (page.nextOffset != null && pageNumber(page.nextOffset) !== offset + page.books.length)
+        || (!page.books.length && page.hasMore)) {
+      throw new Error("书库分页数据不完整，请重试。");
+    }
+    return { ...page, total };
   }
 
   function novelBookKey(book, realm = "") {
@@ -464,7 +481,7 @@ export function createNovelPage(deps) {
   }
 
   function novelNextOffset(data, requestedOffset) {
-    const nextOffset = Number(data?.nextOffset);
+    const nextOffset = pageNumber(data?.nextOffset);
     return Number.isSafeInteger(nextOffset) && nextOffset >= requestedOffset
       ? nextOffset
       : requestedOffset + (data?.books?.length || 0);
@@ -512,9 +529,8 @@ export function createNovelPage(deps) {
         const params = new URLSearchParams(initialParams);
         params.set("offset", String(offset));
         params.set("limit", String(Math.min(NOVEL_PREFIX_PAGE_SIZE, targetOffset - offset)));
-        const page = await api(`${endpoint}?${params}`, { signal: request.controller.signal });
+        const page = await readNovelListPage(endpoint, params, request);
         if (!isCurrentLibraryRequest(request)) return null;
-        checkReadingStatusResponse(params.get("readingStatus"), page);
         if (first && novelListChanged(first, page)) break;
         first ||= page;
         last = page;
@@ -1727,7 +1743,9 @@ export function createNovelPage(deps) {
       categoryHeading.append(categoryHint);
       sidebar.append(categoryHeading);
       categories.append(categoryButton("all", "全部", summary.totals?.books || 0));
-      for (const item of data.facets || summary.categories || []) {
+      const facets = Array.isArray(data.facets) ? data.facets : summary.categories;
+      for (const item of Array.isArray(facets) ? facets : []) {
+        if (!item?.name) continue;
         categories.append(categoryButton(item.name, item.name, item.count));
       }
       sidebar.append(categories);

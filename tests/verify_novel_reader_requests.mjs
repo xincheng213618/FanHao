@@ -6347,6 +6347,62 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
+      await run(`library pagination incomplete pages preserve the last usable cursor ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort, manualObservers: true });
+        try {
+          const list = url => url.pathname === "/api/novels";
+          const button = page.locator(".novel-library-autoload button");
+          const read = async (data, offset) => {
+            const gate = hold(list, "", data);
+            await button.click(); await requested(gate);
+            assert.equal(new URL(gate.url, base).searchParams.get("offset"), String(offset));
+            await settle(page, gate);
+          };
+          await readLibraryPage(page, { total: 50 });
+          assert(await page.evaluate(() => !fixture.state.novel.loading && Boolean(fixture.state.novel.libraryError)),
+            "a missing book list cannot be published as an empty library");
+          assert.equal(await button.textContent(), "重新读取");
+          const first = { ...libraryPage(48, "Fixture", 0, 50), listRevision: "original", total: "50",
+            nextOffset: null, facets: [null, { name: "Fixture", count: 50 }] };
+          delete first.offset;
+          await read(first, 0);
+          await page.evaluate(() => {
+            fixture.originalLibraryData = fixture.state.novel.data;
+            fixture.cards = [...document.querySelectorAll(".novel-book-row")];
+          });
+          const preserved = async (reason) => {
+            assert.equal(await page.evaluate(() => {
+              const current = fixture.state.novel;
+              return current.data === fixture.originalLibraryData && current.data.nextOffset === 48
+                && current.hasMore && !current.loadingMore && !!current.libraryError
+                && fixture.cards.length === 48 && fixture.cards.every(card => card.isConnected)
+                && ![...__observers].some(observer => observer.targets.size);
+            }), true, reason);
+            assert.equal(await button.textContent(), "重试加载");
+          };
+          const tail = libraryPage(2, "Fixture", 48, 50);
+          for (const invalid of [
+            { books: null }, { books: [null] }, { books: [{ title: "No identity" }] },
+            { offset: 0 }, { nextOffset: 48 }, { nextOffset: 51 }, { total: null },
+            { books: [], hasMore: true }
+          ]) {
+            await read({ ...tail, ...invalid }, 48);
+            await preserved(JSON.stringify(invalid));
+          }
+          const prefix = hold(url => list(url) && url.searchParams.get("offset") === "0", "",
+            { ...libraryPage(3, "New", 0, 50), listRevision: "new" });
+          const broken = hold(url => list(url) && url.searchParams.get("offset") === "3", "",
+            { books: null, offset: 3, total: 50, listRevision: "new" });
+          await read({ ...tail, listRevision: "new" }, 48);
+          await requested(prefix); await settle(page, prefix); await requested(broken); await settle(page, broken);
+          await preserved("a failed rebase must not publish a partial replacement");
+          await read({ ...tail, offset: "48", nextOffset: "50" }, 48);
+          assert.equal(await page.locator(".novel-book-row").count(), 50);
+          assert.equal(await page.evaluate(() => fixture.state.novel.data.nextOffset), 50);
+          assert.equal(await button.count(), 0);
+        } finally { await page.close(); }
+      });
+
       await run(`library pagination stable duplicates use raw offsets ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
