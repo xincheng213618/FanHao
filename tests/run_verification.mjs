@@ -459,7 +459,7 @@ const RULES = [
   [/^src\/modules\/fanhao\/server\/works\/(?:work-info-service|presenter-service|work-detail-service)\.js$/, ['verify:work-info-cache', 'verify:work-detail-cache', 'verify:fanhao', 'verify:works-performance', 'verify:imports']],
   [/^tests\/(verify_novel_write_worker\.mjs|fixtures\/novel-write-worker-fault\.mjs)$/, ['verify:novel-write-worker', 'verify:imports']],
   [/^tests\/verify_novel_credentials_async\.mjs$/, ['verify:novel-credentials-async', 'verify:imports']],
-  [/^tests\/verify_novel_(?:collection|library_identity)\.mjs$/, ['verify:novels', 'verify:imports']],
+  [/^tests\/verify_novel_(?:storage|collection|library_identity|chapter_identity)\.mjs$/, ['verify:novels', 'verify:imports']],
   [/^tests\/(verify_novel_collection_worker\.mjs|fixtures\/novel-collection-worker-fault\.mjs)$/, ['verify:novel-collection-worker', 'verify:imports']],
   [/^(?:tests\/verify_novel_reimport_async\.mjs|tests\/verify_novel_text_formatter\.py|tools\/novel_text_formatter\.py)$/, ['verify:novel-reimport-async', 'verify:imports']],
   [/^tools\/rescan_novel_library\.py$/, ['verify:novels', 'verify:novel-summary-cache', 'verify:imports']],

@@ -1436,8 +1436,10 @@ assert.deepEqual(selectScripts(['tests/fixtures/novel-write-worker-fault.mjs']).
 assert.deepEqual(selectScripts(['tests/verify_novel_credentials_async.mjs']).scripts, ['verify:novel-credentials-async', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_novel_collection_worker.mjs']).scripts, ['verify:novel-collection-worker', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/fixtures/novel-collection-worker-fault.mjs']).scripts, ['verify:novel-collection-worker', 'verify:imports']);
-for (const fixture of ['verify_novel_collection.mjs', 'verify_novel_library_identity.mjs']) {
-  assert.deepEqual(selectScripts([`tests/${fixture}`]), { scripts: ['verify:novels', 'verify:imports'], unknownSourceFiles: [] });
+for (const fixture of ['verify_novel_storage.mjs', 'verify_novel_collection.mjs', 'verify_novel_library_identity.mjs', 'verify_novel_chapter_identity.mjs']) {
+  const plan = selectScripts([`tests/${fixture}`]);
+  assert.deepEqual(plan, { scripts: ['verify:novels', 'verify:imports'], unknownSourceFiles: [] });
+  assert.equal(expandCommands(plan.scripts, webPackageScripts).filter(command => command === `node tests/${fixture}`).length, 1);
 }
 for (const file of ['tests/verify_novel_reimport_async.mjs', 'tests/verify_novel_text_formatter.py', 'tools/novel_text_formatter.py']) {
   assert.deepEqual(selectScripts([file]).scripts, ['verify:novel-reimport-async', 'verify:imports']);
