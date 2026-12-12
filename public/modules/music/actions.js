@@ -39,6 +39,11 @@ import { captureWebAccount } from "../../platform/accounts/session-context.js";
 
 const PLAYLIST_BATCH_TIMEOUT_MS = 25000;
 
+function validMusicRows(rows) {
+  return Array.isArray(rows) && rows.every(row =>
+    (typeof row?.id === "string" && row.id.length > 0) || Number.isFinite(row?.id));
+}
+
 function sameCatalogueVersion(previous, current) {
   const before = previous?.catalogueRevision, after = current?.catalogueRevision;
   if ((typeof before === "string" && before) || (typeof after === "string" && after)) return before === after;
@@ -365,7 +370,7 @@ export function createMusicActions({ state, api, player, view, router, showError
         const sameVersion = sameCatalogueVersion(first || page, page);
         if (sameVersion === false) break;
         const items = page?.[catalogue.field];
-        if (sameVersion !== true || !Array.isArray(items) || items.length > limit || typeof page.hasMore !== "boolean"
+        if (sameVersion !== true || !validMusicRows(items) || items.length > limit || typeof page.hasMore !== "boolean"
           || (page.offset != null && page.offset !== offset) || (!items.length && page.hasMore)) {
           throw new Error("无法完整刷新音乐库列表，请重试");
         }
@@ -424,7 +429,7 @@ export function createMusicActions({ state, api, player, view, router, showError
           smartParams.set("smart", smartId);
           smartParams.set("q", music().query);
           data = await api.getTracks(smartParams, signal);
-          if (data.smartPlaylist?.id !== smartId) throw new Error("无法确认当前智能歌单，请重试");
+          if (data?.smartPlaylist?.id !== smartId) throw new Error("无法确认当前智能歌单，请重试");
         } else data = await api.getSmartPlaylist(smartId, smartParams, signal);
       } else if (music().mode === "report") {
         data = await api.getReport(signal);
@@ -436,6 +441,13 @@ export function createMusicActions({ state, api, player, view, router, showError
         if (append) params.set("offset", String(request.offset));
         music().mode = "library";
         data = await api.getTracks(params, signal);
+      }
+      // Validate the page before committing a selection, extending the queue
+      // or retiring the original load-more button. Empty results are valid.
+      const rows = data?.[catalogue?.field || "tracks"];
+      if (!rebased && (!validMusicRows(rows) || (!rows.length && data.hasMore)
+          || (data.offset != null && data.offset !== request.offset))) {
+        throw new Error("音乐列表数据不完整，请重试");
       }
       if (!deferSideLists) await listsPromise;
     } catch (error) {
@@ -615,8 +627,8 @@ export function createMusicActions({ state, api, player, view, router, showError
       const data = await api[method](controller.signal);
       if (!isCurrent()) return false;
       const list = data?.[kind];
-      if (receiptSummaries && !Array.isArray(list)) return false;
-      music()[kind] = receiptSummaries ? mergeRecoveredPlaylists(list, receiptSummaries) : list || [];
+      if (!validMusicRows(list)) throw new Error("歌单数据不完整，请重试");
+      music()[kind] = receiptSummaries ? mergeRecoveredPlaylists(list, receiptSummaries) : list;
       music()[loadedAt] = Date.now();
       if (owner?.keepSideLists || receiptSummaries) view.refreshSidebarPlaylists(kind);
       return true;

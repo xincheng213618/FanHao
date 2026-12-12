@@ -704,6 +704,27 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.equal(await page.locator(".music-load-more").count(), 0);
         } finally { await page.close(); }
       });
+      if (ignoreAbort) for (const [mode, broken] of [
+        ["library", { tracks: null }], ["artists", { artists: [null] }], ["albums", { albums: [], hasMore: true }]
+      ]) await run(`incomplete music response preserves ${mode} continuation`, async () => {
+        const { page, endpoint, rows, firstCount } = await newMoreKeyboardPage(mode);
+        const match = url => url.pathname === endpoint && url.searchParams.get("offset") === String(firstCount);
+        const failed = hold(match, "", broken);
+        const retried = hold(match, "", moreKeyboardData(mode, firstCount, 2, false));
+        try {
+          const playing = await playlistPlaybackState(page);
+          await page.locator(rows).evaluateAll(items => { window.__originalMoreItems = items; });
+          await page.locator(".music-load-more").focus();
+          await page.keyboard.press("Space"); await requested(failed); await settle(page, failed);
+          assert.equal(await page.locator(".music-list-append-error").count(), 1, "a malformed page must expose retry at the original offset");
+          assert.equal(await page.evaluate(() => __originalMoreItems.every(item => item.isConnected)
+            && document.activeElement === document.querySelector(".music-load-more")), true);
+          await page.keyboard.press("Space"); await requested(retried); await settle(page, retried);
+          assert.equal(await page.locator(rows).count(), firstCount + 2);
+          assert.equal(await page.locator(".music-list-append-error").count(), 0);
+          assert.deepEqual(await playlistPlaybackState(page), playing);
+        } finally { failed.release(); retried.release(); await page.close(); }
+      });
       if (ignoreAbort) for (const mode of ["library", "artists", "albums"]) await run(`list more keyboard ${mode} retries its original offset after failure`, async () => {
         const { page, endpoint, rows, firstCount } = await newMoreKeyboardPage(mode);
         const failed = hold(url => url.pathname === endpoint && url.searchParams.get("offset") === String(firstCount), "Synthetic continuation failure");
@@ -1337,6 +1358,25 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           } finally { await page.evaluate(() => { __fanhaoWebAccountContext.owner = __contextOwner; __fanhaoWebAccountContext.invalid = false; }); await page.close(); }
         });
       }
+      if (ignoreAbort) await run("incomplete music response distinguishes a failed search from no results", async () => {
+        const page = await newPage({ ignoreAbort });
+        const match = url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === "Absent";
+        const invalid = [hold(match, "", {}), hold(match, "", { toJSON: () => null })];
+        const empty = hold(match, "", { tracks: [], total: 0, hasMore: false });
+        try {
+          await page.locator('[data-music-search="library"]').fill("Absent");
+          for (const failed of invalid) {
+            await requested(failed); await settle(page, failed);
+            assert.equal((await listState(page)).loading, false);
+            assert.equal(await page.locator(".music-list-retry").count(), 1, "missing rows must never count as an empty music library");
+            await page.locator(".music-list-retry").click();
+          }
+          await requested(empty); await settle(page, empty);
+          assert.equal(await page.locator(".music-list-retry").count(), 0);
+          assert.equal((await listState(page)).count, 0);
+          assert.equal((await listState(page)).query, "Absent");
+        } finally { for (const gate of [...invalid, empty]) gate.release(); await page.close(); }
+      });
       for (const mode of ["library", "artists", "albums"]) await run(`library recovery ${mode} replaces failed results and retries current conditions ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const endpoint = `/api/music/${mode === "library" ? "tracks" : mode}`, query = "Recovered";

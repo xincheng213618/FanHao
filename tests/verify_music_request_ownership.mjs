@@ -58,6 +58,54 @@ const track = id => ({ id, title: id, streamUrl: `/fixture/${id}`, durationMs: 1
 const trackData = id => ({ track: track(id), lyrics: { lines: [{ text: id }] } });
 const listData = (...ids) => ({ tracks: ids.map(track), total: ids.length, hasMore: false });
 
+test("an incomplete playlist sidebar keeps the last good lists eligible for refresh", async t => {
+  const f = fixture(t);
+  const { music } = f.state;
+  const playlists = [{ id: "manual" }], smartPlaylists = [{ id: "smart" }];
+  Object.assign(music, { playlists, smartPlaylists, playlistsLoadedAt: 0, smartPlaylistsLoadedAt: 0 });
+  const read = async (manual, smart) => {
+    const pending = f.actions.loadMusic({ restoreLast: false });
+    f.requests.findLast(request => request.method === "getPlaylists").resolve(manual);
+    f.requests.findLast(request => request.method === "getSmartPlaylists").resolve(smart);
+    f.requests.findLast(request => request.method === "getTracks").resolve(listData("active"));
+    await pending;
+  };
+  await read({}, { smartPlaylists: [{}] });
+  assert.equal(music.playlists, playlists);
+  assert.equal(music.smartPlaylists, smartPlaylists);
+  assert.equal(music.playlistsLoadedAt, 0);
+  assert.equal(music.smartPlaylistsLoadedAt, 0);
+  assert.equal(music.data.tracks[0].id, "active");
+  await read({ playlists: [] }, { smartPlaylists: [] });
+  assert.deepEqual(music.playlists, []);
+  assert.deepEqual(music.smartPlaylists, []);
+  assert.ok(music.playlistsLoadedAt && music.smartPlaylistsLoadedAt);
+});
+
+test("a mismatched music offset leaves the same continuation and idle queue available", async t => {
+  const f = fixture(t);
+  const { music } = f.state;
+  const initial = f.actions.loadMusic({ restoreLast: false });
+  f.requests[0].resolve({ ...listData("A"), total: 2, hasMore: true });
+  await initial;
+  const { data, queue } = music;
+  for (const page of [{ ...listData("A"), offset: 0 }, { tracks: [{}], offset: 1 }]) {
+    const pending = f.actions.loadMusic({ append: true });
+    const request = f.requests.at(-1);
+    assert.equal(request.args[0].get("offset"), "1");
+    request.resolve(page);
+    await assert.rejects(pending, /数据不完整/);
+    assert.equal(music.data, data);
+    assert.equal(music.queue, queue);
+    assert.equal(music.loadingMore, false);
+    assert.equal(music.hasMore, true);
+  }
+  const retry = f.actions.loadMusic({ append: true });
+  f.requests.at(-1).resolve({ ...listData("B"), offset: 1 });
+  await retry;
+  assert.deepEqual(music.queue.map(track => track.id), ["A", "B"]);
+});
+
 function favoriteOwnershipFixture(t) {
   const f = fixture(t);
   const current = { ...track("A"), title: "Current A metadata", rating: 5, favorite: true };
