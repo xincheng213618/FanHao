@@ -3,6 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createServer, request } from "node:http";
+import { createRequestHandler } from "../src/platform/server/http-app.js";
+import { readJsonBody } from "../src/platform/server/request-io.js";
+import { sendJson } from "../src/platform/server/responses.js";
 import { createUserStateService } from "../src/modules/fanhao/server/collections/user-state-service.js";
 import { createAccountUserStateService } from "../src/modules/fanhao/server/collections/account-user-state-service.js";
 import { createFavoriteStateService } from "../src/modules/fanhao/server/collections/favorite-state-service.js";
@@ -40,6 +44,93 @@ function createServices(stateService) {
     recentWatchedDays: 7, getUserState: stateService.state, userStateService: stateService
   });
   return { favorites, playback };
+}
+
+async function verifyOverlappingProgress(scope, playback) {
+  const endpoint = "/api/progress/video-1";
+  const empty = () => {};
+  let arrived;
+  const server = createServer(createRequestHandler({
+    attachAccessAnalytics: empty, attachAccessLogger: empty, requestCorsOrigin: () => "", routeAuth: () => false,
+    requestAuthState(req) {
+      const id = req.headers["x-fixture-user"];
+      return { allowed: true, user: id ? { id } : null };
+    },
+    runForUser: scope.runForUser, sendJson,
+    routeApi(req, res, url) {
+      if (req.headers["x-fixture-split"]) req.once("data", () => arrived.resolve(req.complete));
+      return routeUserStateApi(req, res, url, { library, playbackProgressService: playback,
+        readJsonBody, resolvePlayableVideoFile: id => library.filesById.get(id), sendJson });
+    }
+  }));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  function post(user, body, { split = false, chunked = false, video = endpoint } = {}) {
+    const bytes = Buffer.from(JSON.stringify(body));
+    const done = Promise.withResolvers();
+    const req = request({ host: "127.0.0.1", port: server.address().port, path: video, method: "POST", agent: false,
+      headers: { "Content-Type": "application/json", "X-Fixture-User": user,
+        ...(!chunked && { "Content-Length": bytes.length }), ...(split && { "X-Fixture-Split": "1" }) }
+    }, async res => {
+      try {
+        const reply = await readJsonBody(res);
+        done.resolve({ status: res.statusCode, ...reply });
+      } catch (error) { done.reject(error); }
+    });
+    req.on("error", done.reject);
+    req.setTimeout(5000, () => req.destroy(new Error("progress fixture timed out")));
+    if (split) req.write(bytes.subarray(0, -1));
+    else req.end(bytes);
+    return { done: done.promise, finish: () => req.end(bytes.subarray(-1)) };
+  }
+  const report = (session, sequence, position, fields = {}) => ({ workId: work1.id, duration: 120, position,
+    ...(session && { progressOrder: { sessionId: session.repeat(32), sequence } }), ...fields });
+  const slow = report("a", 1, 82.25);
+  const fresh = report("b", 1, 96.5);
+  try {
+    for (const [name, first, next, expected, options = {}] of [
+      ["new-page", slow, fresh, 96.5],
+      ["guest-rewind", slow, report("b", 1, 21.5), 21.5, { guest: true, chunked: true }],
+      ["reset", slow, report("b", 1, 0, { resetAtStart: true }), 0],
+      ["same-session", slow, report("a", 2, 96.5), 96.5],
+      ["higher-sequence", report("b", 2, 82.25), fresh, 82.25],
+      ["other-owner", slow, fresh, 82.25, { other: true }],
+      ["other-work", slow, { ...fresh, workId: work2.id }, 82.25],
+      ["other-video", slow, { ...fresh, workId: work2.id }, 82.25, { video: "/api/progress/video-2" }],
+      ["invalid", slow, { ...fresh, duration: 0 }, 82.25, { status: 400 }],
+      ["startup-zero", slow, report("b", 1, 0), 82.25],
+      ["legacy-first", report("", 0, 82.25), fresh, 82.25],
+      ["legacy-last", slow, report("", 0, 96.5), 82.25]
+    ]) {
+      const user = options.guest ? "" : "overlap-" + name;
+      const scoped = fn => scope.runForUser(user ? { id: user } : null, fn);
+      arrived = Promise.withResolvers();
+      const delayed = post(user, first, { split: true, chunked: options.chunked });
+      // The first request is already reading its body. Withhold the final byte
+      // until the second connection has committed and returned its response.
+      assert.equal(await Promise.race([arrived.promise, delayed.done]), false);
+      const saved = await post(options.other ? "second-owner" : user, next, options).done;
+      assert.equal(saved.status, options.status || 200, name);
+      const revision = scoped(scope.revision);
+      delayed.finish();
+      const late = await delayed.done;
+      assert.equal(late.status, 200, name);
+      assert.equal(late.progress.position, expected, name + ": a late body must respect the accepted order");
+      assert.equal(scoped(() => playback.getVideoProgress("video-1").position), expected, name);
+      const superseded = ["new-page", "guest-rewind", "reset"].includes(name);
+      assert.equal(late.progressSuperseded, superseded ? true : undefined, name);
+      if (superseded) {
+        assert.equal(scoped(scope.revision), revision, name + ": superseded reads must not persist");
+        assert.deepEqual(late.progress, saved.progress);
+        assert.equal(Object.hasOwn(late.progress, "progressOrder"), false);
+      }
+      const later = await post(user, report("a", 3, 35.5)).done;
+      assert.equal(later.progress.position, 35.5, name + ": a subsequent seek must still be allowed");
+    }
+    console.log("PASS overlapping video progress across real split HTTP requests");
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
 }
 
 async function verifyGuestProgressPersistence() {
@@ -415,6 +506,7 @@ try {
     assert.equal(reloadedFavorites.toggleFavorite(work2.id).favorite, true, "legacy unkeyed requests continue to toggle");
   });
 
+  await verifyOverlappingProgress(service, restarted.playback);
   const future = new DatabaseSync(futurePath);
   future.exec("PRAGMA user_version=99;");
   future.close();

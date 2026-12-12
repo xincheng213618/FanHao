@@ -24,6 +24,7 @@ export function createPlaybackProgressService({
   let workProgressCache = new WeakMap();
   let workProgressCacheProgress = null;
   let workProgressCacheRevision = -1;
+  const pendingProgressReads = new Map();
 
   function getVideoProgress(videoId, work = null) {
     return publicVideoProgress(videoId, getUserState().progress[videoId]);
@@ -362,7 +363,28 @@ export function createPlaybackProgressService({
     progressRevision += 1;
   }
 
-  function saveVideoProgress(videoId, body = {}) {
+  // Only overlapping HTTP bodies need a shared arrival order. The caller
+  // supplies the authenticated account, never an identity from the payload.
+  async function withVideoProgressWrite(accountId, videoId, handle) {
+    const key = JSON.stringify([accountId ?? null, videoId]);
+    let batch = pendingProgressReads.get(key);
+    if (!batch) {
+      batch = { pending: 0, issued: 0, latest: null };
+      pendingProgressReads.set(key, batch);
+    }
+    batch.pending++;
+    const read = { batch, index: ++batch.issued };
+    try {
+      return await handle(body => {
+        const progress = saveVideoProgress(videoId, body, read);
+        return read.superseded ? { progress, progressSuperseded: true } : { progress };
+      });
+    } finally {
+      if (--batch.pending === 0) pendingProgressReads.delete(key);
+    }
+  }
+
+  function saveVideoProgress(videoId, body = {}, read = null) {
     const userState = getUserState();
     const library = getLibrary();
     const position = Number(body.position || 0);
@@ -384,8 +406,7 @@ export function createPlaybackProgressService({
 
     const existing = userState.progress[videoId];
     const previousOrder = normalizeVideoProgressOrder(existing?.progressOrder);
-    // The latest ordered producer gets a per-video high-water mark. Other
-    // documents and legacy clients keep their existing arrival-order behavior.
+    // Within one producer the sequence takes precedence over HTTP arrival.
     if (order && previousOrder?.sessionId === order.sessionId && order.sequence <= previousOrder.sequence) {
       return getVideoProgress(videoId);
     }
@@ -398,6 +419,16 @@ export function createPlaybackProgressService({
       return null;
     }
 
+    // A newer request for this same work finished while the older body was
+    // still arriving. Only a successful ordered commit can supersede it.
+    const latest = read?.batch.latest;
+    if (latest && latest.index > read.index && order && previousOrder && order.sessionId !== previousOrder.sessionId
+        && latest.sessionId === previousOrder.sessionId && latest.sequence === previousOrder.sequence
+        && latest.workId === workId && existing.workId === workId && existing.duration === duration) {
+      read.superseded = true;
+      return getVideoProgress(videoId);
+    }
+
     const progressOrder = order || previousOrder;
     persistVideoProgress(userState, videoId, {
       workId,
@@ -406,6 +437,11 @@ export function createPlaybackProgressService({
       updatedAt: new Date().toISOString(),
       ...(progressOrder ? { progressOrder } : {})
     });
+    if (read) {
+      // A higher same-session sequence can itself have arrived first.
+      const index = latest?.workId === workId ? Math.max(latest.index, read.index) : read.index;
+      read.batch.latest = order && workId ? { ...order, workId, index } : null;
+    }
     return getVideoProgress(videoId, library.worksById.get(workId));
   }
 
@@ -436,6 +472,7 @@ export function createPlaybackProgressService({
     historyEntries,
     historySnapshot,
     historyWorks,
+    withVideoProgressWrite,
     saveVideoProgress,
     userStateSummary
   };

@@ -3622,6 +3622,71 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await page.evaluate(() => __progressSends.at(-1).path), "/api/progress/B");
       } finally { await page.close(); }
     });
+    const superseded = { ok: true, progressSuperseded: true, progress: { workId: work.id, videoId: "A", position: 218, duration: 600 } };
+    async function deliverProgressReply(page, gate) {
+      await gate.requested;
+      const received = page.waitForResponse(response => response.url().endsWith("/api/progress/A"));
+      gate.release();
+      await (await received).finished();
+      await tick(page);
+    }
+    for (const zero of [false, true]) await run(`final progress superseded ${zero ? "zero and keepalive" : "pause and timer"}`, async () => {
+      const page = await open(true, "", { beforeNavigate: page => page.clock.install() });
+      const initial = holdPath("/api/progress/A", superseded);
+      const copy = holdPath("/api/progress/A", superseded);
+      const position = zero ? 0 : 82.25;
+      try {
+        await page.evaluate(zero => {
+          __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("playing");
+          const video = document.querySelector("#playerVideo");
+          video.currentTime = zero ? 5 : 82.25;
+          if (zero) video.pause();
+        }, zero);
+        await page.keyboard.press(zero ? "ArrowLeft" : "k");
+        await initial.requested;
+        if (zero) await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        else await page.clock.fastForward(5100);
+        await deliverProgressReply(page, copy);
+        await page.clock.fastForward(5100);
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(row => [row.body.position, row.keepalive])),
+          [[position, false], [position, zero]], "superseded frames must stay settled on timers and exit");
+        assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith("fanhao.web.watchHistoryRevision.v1:"))),
+          false, "a skipped write must not publish a history update");
+
+        // The first receipt is still pending. A new jump to the very same
+        // point must retain its own retry even when the old reply arrives.
+        const rejected = holdPath("/api/progress/A", { error: "Synthetic write unavailable" }, 503);
+        await page.locator("#playerTimeJumpButton").click();
+        const field = page.getByRole("dialog", { name: "跳到时间", exact: true }).getByLabel("播放位置", { exact: true });
+        await field.fill(String(position)); await field.press("Enter");
+        await deliverProgressReply(page, rejected);
+        await deliverProgressReply(page, initial);
+        await page.clock.fastForward(5100);
+        assert.deepEqual(await page.evaluate(() => __progressSends.slice(2).map(row => [row.body.position, !!row.body.resetAtStart])),
+          [[position, zero], [position, zero]], "an older superseded reply cannot swallow a new explicit seek or reset");
+      } finally { initial.release(); copy.release(); await page.close(); }
+    });
+    await run("final progress checks the identity and values of superseded replies", async () => {
+      const page = await open(true, "", { beforeNavigate: page => page.clock.install() });
+      try {
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata");
+          const video = document.querySelector("#playerVideo");
+          video.currentTime = 82.25; video.pause();
+        });
+        let count = 0;
+        for (const patch of [{ videoId: "B" }, { workId: "other" }, { position: null }, { position: -1 },
+          { position: 601 }, { duration: 601 }, {}]) {
+          const gate = holdPath("/api/progress/A", { ...superseded, progress: { ...superseded.progress, ...patch } });
+          await page.keyboard.press("k"); await page.keyboard.press("k");
+          assert.equal(await page.evaluate(() => __progressSends.length), ++count, "an invalid superseded receipt cannot settle a frame");
+          await deliverProgressReply(page, gate);
+        }
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.equal(await page.evaluate(() => __progressSends.length), count, "only a valid superseded reply may retire the retry");
+      } finally { await page.close(); }
+    });
     await run("final progress natural ending saves immediately with autoplay off", async () => {
       const fixture = { reads: [] };
       historyFixture = fixture;

@@ -3044,15 +3044,21 @@ function reportProgress(positionOverride = null, options = {}) {
     method: "POST",
     ...(options.keepalive ? { keepalive: true } : {}),
     body
-  }).then(({ ok, progress }) => {
-    if (ok !== true || progress?.videoId !== videoId || progress.position !== body.position || progress.duration !== body.duration) return;
+  }).then(({ ok, progress, progressSuperseded }) => {
+    if (ok !== true || progress?.videoId !== videoId || progress.duration !== body.duration) return;
+    if (progressSuperseded === true) {
+      // A newer document has already saved this work. Settle only the
+      // superseded checkpoint so an idle retry cannot take it back.
+      if (!body.workId || progress.workId !== body.workId || !Number.isFinite(progress.position)
+          || progress.position < 0 || progress.position > progress.duration) return;
+    } else if (progress.position !== body.position) return;
     checkpoint.confirmed = true;
     if (pendingSeek && pendingSeekProgress === pendingSeek) pendingSeekProgress = null;
     if (reset && pendingProgressResets.get(progressScope) === reset) {
       pendingProgressResets.delete(progressScope);
       checkpoint.reset = null;
     }
-    if (workId && !mediaId && body.workId === workId && progress.workId === workId) {
+    if (progressSuperseded !== true && workId && !mediaId && body.workId === workId && progress.workId === workId) {
       publishWatchHistoryChange(captureWebAccount());
     }
   }).catch(() => {

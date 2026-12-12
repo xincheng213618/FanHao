@@ -169,13 +169,15 @@ export async function routeUserStateApi(req, res, url, deps) {
       return true;
     }
 
-    const body = await readJsonBody(req);
-    try {
-      sendJson(res, 200, { ok: true, progress: playbackProgressService.saveVideoProgress(videoId, body), user: playbackProgressService.userStateSummary() });
-    } catch (error) {
-      const status = error.statusCode || 400;
-      sendJson(res, status, { error: status < 500 ? error.message || "播放进度无效" : "播放进度保存失败，请重试" });
-    }
+    await playbackProgressService.withVideoProgressWrite(req.authenticatedUser?.id, videoId, async save => {
+      const body = await readJsonBody(req);
+      try {
+        sendJson(res, 200, { ok: true, ...save(body), user: playbackProgressService.userStateSummary() });
+      } catch (error) {
+        const status = error.statusCode || 400;
+        sendJson(res, status, { error: status < 500 ? error.message || "播放进度无效" : "播放进度保存失败，请重试" });
+      }
+    });
     return true;
   }
 
