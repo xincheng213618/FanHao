@@ -25,6 +25,8 @@ sources:
   - tests/verify_music_track_projection.mjs
   - tests/verify_music_search_deduplication.mjs
   - tests/verify_music_reader_requests.mjs
+  - tests/verify_music_request_ownership.mjs
+  - tests/verify_music_search_suggestions.mjs
   - tests/verify_android_music_requests.mjs
   - tests/verify_music_active_catalogue.mjs
   - tests/verify_music_facet_cache.mjs
@@ -39,6 +41,12 @@ sources:
 直接命中的最多五张专辑，以及候选歌曲关联的专辑，复用普通列表的九字段投影与旧库缺列回退。联想卡片省去未使用的简介和来源路径读取；歌曲选择、歌手查询、直接匹配、合并顺序、拼音回退与公开数量限制保持，专辑详情仍返回完整简介。
 
 正常表结构的私有样本中，八张关联专辑和五张直接命中专辑各有 512 KiB 简介时，冷、暖联想请求的简介读取均从 6.5 MiB 减至零，语句准备与执行次数保持。零简介、8 KiB 简介、重复关联、缺项、旧列类型与缺列回退另有完整响应、SQL 参数及查询计划对照；旧库回退仍读取简介，不承诺所有资料分布都更快。
+
+## Web 搜索时切歌和翻页
+
+输入关键词后，自动搜索会短暂等待下一次输入。如果这时在列表内点歌或切到下一首，页面会提交仍在等待的搜索。选择联想中的歌曲、歌手或专辑时，则按所选项跳转，取消原来的自动搜索。
+
+例如，旧列表已显示 120 首歌。修改搜索词后，即使点歌失败让旧歌曲重新出现在屏幕上，「加载更多」也会等到新搜索的第一页返回。首屏读取失败后，重试仍从第一首开始。若只是在同一份列表里修改评分，刷新排序期间仍可加载下一页。较早的刷新结果不会盖住新请求的错误。
 
 ## Web 搜索如何选择歌曲版本
 

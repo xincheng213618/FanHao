@@ -12,6 +12,8 @@ sources:
   - android-client/www/js/local-novels.js
   - src/modules/novels/server/store.js
   - tests/verify_android_novel_mobile_ui.mjs
+  - tests/verify_android_novel_catalog_filter.mjs
+  - tests/verify_novel_storage.mjs
   - tests/verify_novel_reading_page.mjs
   - tests/verify_novel_recent_reading.mjs
   - tests/verify_novel_summary_cache.mjs
@@ -66,6 +68,18 @@ Android 离线书架的「目录」用来从设备选择一个文件夹。书籍
 
 计数结果为零时，常规分页语句会加上恒假条件，保留参数校验和错误处理。符合条件的大目录搜索也可以一次收集匹配项并取得总数与分页。两条路径都在同一读快照中定位。
 
+### Android 离线章节筛选
+
+每段显示 80 章。先输入「第 9」，再输入「第 99」时，所有可能命中的章节都在上一批结果中。退格或改用其他关键词时，客户端会重新检查完整目录。标题和章节序号都参与匹配。切换倒序只需取出当前段再反转，最后一段可能不足 80 章。
+
+标题小写转换的结果只供当前目录使用。章节改名、增删或换序后，即使仍传入同一个数组，也会重新匹配。远程目录由服务端筛选和分页。
+
+### 在书内搜索正文
+
+搜索中英文混排的正文时，服务端可以先用不含大小写字母的连续片段缩小检查范围。例如，搜索「第07号A」时，SQLite 可以先筛出包含「第07号」的章节，再由 JavaScript 按完整关键词核对。没有合适的片段时会直接核对全文。每次最多返回 20 个匹配章节。
+
+有些旧库将正文保存为二进制数据。阅读、搜索和导出 TXT 时，服务端会解码其中有效的 UTF-8 正文。搜索会跳过无法解码的二进制内容。读取不会改写数据库，重新导入仍按原始存储类型校验，失败时回滚。
+
 ## Web 书签和键盘焦点
 
 阅读器、书籍详情和书签列表按书签身份追踪焦点。其他标签页移除当前书签时，原来的删除按钮会消失，焦点回到书签摘要或筛选输入框。此时再按 Enter 不会误删相邻书签。只有在本页主动移除并保存成功后，才可以继续用键盘移除相邻项。
@@ -78,6 +92,9 @@ Android 离线书架的「目录」用来从设备选择一个文件夹。书籍
 
 ~~~powershell
 npm run verify:android-novel-ui
+npm run verify:android-novel-catalog-filter
+$env:FANHAO_NOVEL_VERIFY_SYNTHETIC_ONLY = '1'
+node tests/verify_novel_storage.mjs
 npm run verify:novel-bookmarks-browser
 npm run verify:novel-summary-cache
 npm run verify:novel-catalog
