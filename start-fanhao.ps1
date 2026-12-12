@@ -57,7 +57,7 @@ function Test-FanhaoHealth {
       return $false
     }
     $health = ConvertFrom-Json $readTask.GetAwaiter().GetResult()
-    return [bool]$health.ok
+    return ($health.ok -is [bool] -and $health.ok)
   } catch {
     return $false
   } finally {

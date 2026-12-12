@@ -202,9 +202,18 @@ if (mode === "exit") {
 } else if (mode === "never") {
   setInterval(() => {}, 1000);
 } else {
+  let attempts = 0;
   const server = http.createServer((request, response) => {
     if (request.url === "/api/health") {
       response.writeHead(200, { "content-type": "application/json" });
+      if (mode === "healthy" && ++attempts === 1) {
+        // A truthy string is not confirmation. Bound a regression where the
+        // launcher exits early while its child is still waiting for a retry.
+        fs.writeFileSync(new URL("./health-hit.json", import.meta.url), JSON.stringify({ ok: "false", pid: process.pid, attempts }));
+        response.end('{"ok":"false"}');
+        setTimeout(() => server.close(), 6000).unref();
+        return;
+      }
       if (mode === "drip") {
         response.write('{"ok":');
         const dripTimer = setInterval(() => response.write(" "), 100);
@@ -217,7 +226,7 @@ if (mode === "exit") {
       }
       response.end(JSON.stringify({ ok: mode === "healthy" }));
       if (mode === "healthy") {
-        fs.writeFileSync(new URL("./health-hit.json", import.meta.url), JSON.stringify({ ok: true, pid: process.pid }));
+        fs.writeFileSync(new URL("./health-hit.json", import.meta.url), JSON.stringify({ ok: true, pid: process.pid, attempts }));
         response.on("finish", () => server.close());
       }
       return;
@@ -241,7 +250,7 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   $healthEvidencePath = Join-Path $fixtureRoot "health-hit.json"
   Assert-True -Condition (Test-Path -LiteralPath $healthEvidencePath -PathType Leaf) -Message "successful startup must probe the fixture health endpoint"
   $healthEvidence = ConvertFrom-Json ([System.IO.File]::ReadAllText($healthEvidencePath))
-  Assert-True -Condition ([bool]$healthEvidence.ok) -Message "successful startup must observe true health"
+  Assert-True -Condition ($healthEvidence.ok -is [bool] -and $healthEvidence.ok -and $healthEvidence.attempts -ge 2) -Message "only a boolean true health response confirms readiness"
   Assert-True -Condition ([int]$healthEvidence.pid -eq $successProcessId) -Message "the healthy listener PID must be the process started by the launcher"
   Assert-True -Condition ($success.ReadinessElapsedMilliseconds -ge 650 -and $success.ReadinessElapsedMilliseconds -lt 5000) -Message "delayed health must succeed within the five-second deadline"
   Assert-True -Condition (Wait-ProcessExit -ProcessId $successProcessId) -Message "self-closing successful fixture must release its process after proving readiness"
