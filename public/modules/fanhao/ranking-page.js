@@ -1,6 +1,6 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
 import { showBrowseReadError } from "./search-recovery.js";
-import { resolveWorkPage } from "./features/works/work-page-state.js";
+import { applyWorkPage } from "./features/works/work-page-state.js";
 import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
 
 const RANKING_DESKTOP_PAGE_SIZE = 64;
@@ -225,17 +225,12 @@ export function createRankingPage(deps) {
   }
 
   function applyRankingPage(data, options = {}) {
-    const page = resolveWorkPage(data, {
-      existingWorks: options.append ? state.works : [], offset: options.offset || 0,
+    const page = applyWorkPage(state, data, {
+      append: options.append, offset: options.offset || 0,
       previousTotal: options.append ? pageableTotal : 0
     });
-    if (options.append) {
-      state.works.push(...page.works);
-      state.workVisibleLimit += rankingPageSize();
-    } else {
-      state.works = page.works;
-      resetWorkPaging();
-    }
+    if (options.append) state.workVisibleLimit += rankingPageSize();
+    else resetWorkPaging();
     state.rankingRawLoaded = page.rawLoaded;
     state.rankingHasMore = page.hasMore;
     pageableTotal = page.total;

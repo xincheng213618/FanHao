@@ -13,7 +13,7 @@ import {
   createStudioPage,
   createViewportBatchRenderer,
   createWorkActions,
-  resolveWorkPage,
+  applyWorkPage,
   selectVisibleWorks,
   workServerMoreState
 } from "./modules/fanhao/index.js?v=20261209-prefix-actors";
@@ -2659,8 +2659,7 @@ async function loadSearchResults(query, options = {}) {
     state.personWorksTotal = 0;
     state.personWorksFacets = null;
     state.searchPeople = data.people || [];
-    const page = resolveWorkPage(data);
-    state.works = page.works;
+    const page = applyWorkPage(state, data);
     state.searchRawLoaded = page.rawLoaded;
     state.searchHasMore = page.hasMore;
     state.searchTotal = page.total;
@@ -2702,8 +2701,7 @@ async function loadMoreSearchResults(button) {
   try {
     const data = await searchRequests.fetchPage(query, offset, () => loadSearchResults(query, { replaceRoute: true, preserveSearchDraft: true }));
     if (!data || searchLoadMoreOwner !== owner || state.activeView !== "search" || state.searchQuery !== query) return;
-    const page = resolveWorkPage(data, { existingWorks: state.works, offset, previousTotal: state.searchTotal });
-    state.works.push(...page.works);
+    const page = applyWorkPage(state, data, { append: true, offset, previousTotal: state.searchTotal });
     state.searchRawLoaded = page.rawLoaded;
     state.searchHasMore = page.hasMore;
     state.searchTotal = page.total;

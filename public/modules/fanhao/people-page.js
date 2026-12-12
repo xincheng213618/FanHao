@@ -1,6 +1,6 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPrefetchCache } from "./prefetch-cache.js?v=20261004-fanhao-requests-01";
-import { resolveWorkPage } from "./features/works/work-page-state.js";
+import { applyWorkPage } from "./features/works/work-page-state.js";
 import { createPersonShortcutStore, resolvePinnedPeople } from "./person-shortcuts.js?v=20261113-people-shortcuts-01";
 import { createReadRecoveryPanel } from "./search-recovery.js";
 
@@ -449,8 +449,7 @@ async function selectPerson(personId, options = {}) {
     const resolvedPersonId = state.selectedPerson?.id || personId;
     state.selectedPersonId = resolvedPersonId;
     if (recordVisit) personShortcuts.visit(state.peopleScope || "main", String(resolvedPersonId));
-    const page = resolveWorkPage(data);
-    state.works = page.works;
+    const page = applyWorkPage(state, data);
     state.personWorksTotal = page.total;
     state.personWorksRawLoaded = page.rawLoaded;
     state.personWorksHasMore = page.hasMore;
@@ -492,8 +491,7 @@ async function loadMoreWorks(button) {
   try {
     const data = await request.read(() => fetchPersonWorksPage(personId, offset, { signal: request.signal }), PERSON_WORKS_READ);
     if (!isCurrent()) return;
-    const page = resolveWorkPage(data, { existingWorks: state.works, offset, previousTotal: state.personWorksTotal });
-    state.works.push(...page.works);
+    const page = applyWorkPage(state, data, { append: true, offset, previousTotal: state.personWorksTotal });
     state.personWorksRawLoaded = page.rawLoaded;
     state.personWorksHasMore = page.hasMore;
     state.workVisibleLimit = Math.max(state.workVisibleLimit, state.works.length);

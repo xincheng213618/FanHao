@@ -1,5 +1,5 @@
 import { createLatestRequestGate, readWithTimeout } from "../../latest-request.js?v=20260717-fanhao-latest-request-01";
-import { resolveWorkPage } from "../works/work-page-state.js";
+import { applyWorkPage } from "../works/work-page-state.js";
 import { createFavoriteFolderMergeDialog } from "./favorite-folder-merge.js?v=20261113-favorite-folder-merge-01";
 
 const HISTORY_RANGES = [
@@ -158,7 +158,7 @@ export function createCollectionPage(deps) {
       for (const id of removedWorkIds) favoriteBatch.ids.delete(String(id));
       syncFavoriteBatchControls();
     }
-    if (state.activeView !== "favorites"
+    if (!removedWorkIds.length || state.activeView !== "favorites"
       || loadedShapes.collection !== requestShape(favoritesPath())
       || !Number.isSafeInteger(state.collectionRawLoaded)) return;
     const remaining = new Set(state.works.map(work => String(work.id)));
@@ -822,23 +822,19 @@ export function createCollectionPage(deps) {
   }
 
   function applyCollectionWorks(data, append, offset, prefix) {
-    const page = resolveWorkPage(data, {
-      existingWorks: append ? state.works : [], offset,
+    const page = applyWorkPage(state, data, {
+      append, offset,
       previousTotal: append ? state[`${prefix}Total`] : 0
     });
     resetSelection();
-    if (append) {
-      state.works.push(...page.works);
-      state.workVisibleLimit += collectionPageSize();
-    } else state.works = page.works;
+    if (append) state.workVisibleLimit += collectionPageSize();
     state[`${prefix}Total`] = page.total;
     state[`${prefix}RawLoaded`] = page.rawLoaded;
     state[`${prefix}HasMore`] = page.hasMore;
-    if (prefix === "collection") {
-      loadedFavoriteIds.clear();
-      if (state.activeView === "favorites") {
-        for (const work of state.works) loadedFavoriteIds.add(String(work.id));
-      }
+    if (prefix === "collection" && state.activeView === "favorites") {
+      const extend = append && loadedFavoriteIds.size === state.works.length - page.added.length;
+      if (!extend) loadedFavoriteIds.clear();
+      for (const work of extend ? page.added : state.works) loadedFavoriteIds.add(String(work.id));
     }
   }
 

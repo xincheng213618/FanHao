@@ -9,7 +9,7 @@ import { createSearchRequestService } from "../public/modules/fanhao/search-requ
 import { createCodePrefixPage } from "../public/modules/fanhao/code-prefix-page.js";
 import { createStudioPage } from "../public/modules/fanhao/features/studios/studio-page.js";
 import { workServerMoreState } from "../public/modules/fanhao/features/works/work-page-appender.js";
-import { resolveWorkPage } from "../public/modules/fanhao/features/works/work-page-state.js";
+import { applyWorkPage } from "../public/modules/fanhao/features/works/work-page-state.js";
 import { normalizeFanhaoSearchSort } from "../public/js/router.js";
 
 // Execute production request/page services and the current shell functions.
@@ -443,7 +443,7 @@ async function verifySearchPaginationOwnership() {
       parseClassificationQuery: () => null, normalizeFanhaoSearchSort,
       syncNavigationState() {}, hidePersonProfile() {}, setMainHeader() {}, selectedWorkFilters: () => [],
       visibleWorks: () => state.works,
-      renderSearchStats() {}, renderWorks() {}, syncRouteAfterNavigation() {}, appendLoadedWorkPage() {}, resolveWorkPage,
+      renderSearchStats() {}, renderWorks() {}, syncRouteAfterNavigation() {}, appendLoadedWorkPage() {}, applyWorkPage,
       resetWorkPaging() { state.workVisibleLimit = 48; },
       renderEmpty(message) { errors.push(message); }, toastInline(_button, message) { errors.push(message); }
     });

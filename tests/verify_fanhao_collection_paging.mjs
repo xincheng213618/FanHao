@@ -233,6 +233,41 @@ Object.defineProperty(globalThis, "navigator", { configurable: true, value: { co
 Object.defineProperty(globalThis, "Option", { configurable: true, value: class extends Element { constructor(text, value) { super("option"); this.textContent = text; this.value = value; } } });
 Object.defineProperty(globalThis, "matchMedia", { configurable: true, writable: true, value: () => ({ matches: false }) });
 try {
+  await test("favorites: overlapping pages index new rows without rescanning the entire loaded list", async () => {
+    // Exclude the fixture's renderer, which copies every visible id for snapshots.
+    const f = fixture("favorites", deps => createCollectionPage({ ...deps, renderWorks() {}, appendLoadedWorkPage() {} }));
+    const expected = new Map();
+    const size = f.state.workPageSize, total = size * 80;
+    let idReads = 0;
+    for (let start = 0; start < total; start += size) {
+      const works = Array.from({ length: size }, (_, index) => {
+        const position = start + index;
+        const id = index === 0 && start ? String(start - 1) : position;
+        const work = { get id() { idReads++; return id; }, position };
+        if (!expected.has(String(id))) expected.set(String(id), work);
+        return work;
+      });
+      await reply(f, start ? f.more() : f.load(), { works, total });
+      assert.equal(offset(f.requests.at(-1)), start);
+    }
+    assert.ok(idReads <= total * 4, `indexing ${total} rows should take linear work, saw ${idReads} id reads`);
+    assert.deepEqual(f.state.works.map(work => work.position), [...expected.values()].map(work => work.position));
+    assert.equal(f.state.collectionHasMore, false);
+    assert.deepEqual(f.errors, []);
+  });
+
+  await test("favorites: a new page can return a removed id after the raw cursor is corrected", async () => {
+    const f = fixture("favorites");
+    await reply(f, f.load(), payload(["a", "b"], 7));
+    await reply(f, f.more(), payload(["b", "c"], 7));
+    f.state.works = f.state.works.filter(work => work.id !== "c");
+    f.page.onCollectionStateChanged({ removedWorkIds: ["c"] });
+    await reply(f, f.more(), payload(["c", "a", "d"], 6));
+    assert.equal(offset(f.requests.at(-1)), 3);
+    assert.deepEqual(f.state.works.map(work => work.id), ["a", "b", "c", "d"]);
+    assert.equal(f.state.collectionHasMore, false);
+  });
+
   for (const view of ["favorites", "history", "vr", "rankings"]) {
     await test(`${view}: raw cursor, within/across-page duplicates, duplicate-only final page`, async () => {
       const f = fixture(view);

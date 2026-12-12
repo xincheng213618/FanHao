@@ -1,6 +1,6 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
 import { showBrowseReadError } from "./search-recovery.js";
-import { resolveWorkPage } from "./features/works/work-page-state.js";
+import { applyWorkPage } from "./features/works/work-page-state.js";
 import { createCodeBatchLookup } from "./code-batch-lookup.js?v=20261113-code-batch-lookup-01";
 
 const PREFIX_INDEX_DESKTOP_PAGE_SIZE = 96;
@@ -592,12 +592,7 @@ export function createCodePrefixPage(deps) {
   }
 
   function applyDetailPayload(data, append, offset = 0) {
-    const page = resolveWorkPage(data, { existingWorks: append ? state.works : [], offset, previousTotal: append ? state.codePrefixTotal : 0 });
-    if (append) {
-      state.works.push(...page.works);
-    } else {
-      state.works = page.works;
-    }
+    const page = applyWorkPage(state, data, { append, offset, previousTotal: append ? state.codePrefixTotal : 0 });
     state.codePrefixRawLoaded = page.rawLoaded;
     state.codePrefixHasMore = page.hasMore;
     state.selectedCodePrefixMeta = data.codePrefix || state.selectedCodePrefixMeta;

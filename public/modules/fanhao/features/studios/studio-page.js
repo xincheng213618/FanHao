@@ -1,6 +1,6 @@
 import { createLatestRequestGate } from "../../latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPrefetchCache } from "../../prefetch-cache.js?v=20261004-fanhao-requests-01";
-import { resolveWorkPage } from "../works/work-page-state.js";
+import { applyWorkPage } from "../works/work-page-state.js";
 import { compareSeriesByLocalCount, createStudioSeriesPicker } from "./series-picker.js?v=20261113-studio-series-picker-01";
 import { showBrowseReadError } from "../../search-recovery.js";
 
@@ -181,11 +181,8 @@ export function createStudioPage(deps) {
   }
 
   function applyStudioWorks(data, append, offset) {
-    const page = resolveWorkPage(data, { existingWorks: append ? state.works : [], offset, previousTotal: append ? state.studioWorksTotal : 0 });
-    if (append) {
-      state.works.push(...page.works);
-      state.workVisibleLimit += studioPageSize();
-    } else state.works = page.works;
+    const page = applyWorkPage(state, data, { append, offset, previousTotal: append ? state.studioWorksTotal : 0 });
+    if (append) state.workVisibleLimit += studioPageSize();
     state.studioWorksTotal = page.total;
     state.studioWorksRawLoaded = page.rawLoaded;
     state.studioWorksHasMore = page.hasMore;
