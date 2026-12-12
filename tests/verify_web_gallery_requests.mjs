@@ -4579,21 +4579,20 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       } finally { full.release(); await page.close(); }
     });
     await run("pager keyboard controls remain visible while focused", async () => {
-      const page = await newPage();
+      const page = await newPage({ clock: true });
       const full = hold(url => url.pathname === "/api/photo-sets/A" && url.searchParams.get("imageLimit") === "all");
       try {
         await open(page, "A");
-        await page.evaluate(() => {
-          const setTimeout = window.setTimeout.bind(window);
-          window.__pagerHide = [];
-          window.setTimeout = (callback, delay, ...args) => delay === 2500 ? (__pagerHide.push(callback), 0) : setTimeout(callback, delay, ...args);
-        });
-        await page.locator(".gallery-reader-open").click(); await requested(full);
+        // Let opening and decoding settle before starting the idle interval.
+        // A late pointer move or image load would reveal the controls again.
+        await page.locator(".gallery-reader-open").press("Enter"); await requested(full);
+        await page.locator(".gallery-image-pager-stage img").evaluate(image => image.decode());
+        await tick(page);
         await page.locator(".gallery-image-pager-range").focus();
-        await page.evaluate(() => __pagerHide.at(-1)());
+        await page.clock.fastForward(2501);
         assert.equal(await page.locator(".gallery-image-pager").evaluate(node => node.classList.contains("chrome-hidden")), false, "idle timeout must not hide a focused control");
         await page.locator(".gallery-image-pager-stage").focus();
-        await page.evaluate(() => __pagerHide.at(-1)());
+        await page.clock.fastForward(2501);
         assert.equal(await page.locator(".gallery-image-pager").evaluate(node => node.classList.contains("chrome-hidden")), true, "idle image viewing still hides chrome");
         await page.keyboard.press("Tab");
         assert.equal(await page.locator(".gallery-image-pager").evaluate(node => node.classList.contains("chrome-hidden")), false, "Tab reveals the control that receives focus");
