@@ -67,9 +67,12 @@ async function verifyLatestSearchWarmup() {
 
 async function verifySearchDeadlines() {
   const original = { setTimeout, clearTimeout };
+  const originalNow = Date.now;
+  let now = originalNow();
   const timers = new Map();
   let next = 0;
   try {
+    Date.now = () => now;
     globalThis.setTimeout = (callback, delay) => {
       const id = next++;
       timers.set(id, { callback, delay });
@@ -88,6 +91,7 @@ async function verifySearchDeadlines() {
       const reading = service.fetchPage("blocked", offset);
       if (kind === "revision") {
         service.invalidateFavoriteSnapshots();
+        now += 12000;
         transport.calls[0].resolve({ works: [] });
         await flush();
       }
@@ -96,6 +100,7 @@ async function verifySearchDeadlines() {
       assert.equal(new URL(call.path, "http://fixture").searchParams.get("offset"), String(offset));
       const deadline = [...timers.values()].find(item => item.delay > 0 && item.delay <= 15000);
       assert.ok(deadline, kind + " search needs a foreground deadline");
+      if (kind === "revision") assert.equal(deadline.delay, 3000, "refresh must share the original deadline");
       const rejected = assert.rejects(reading, error => error.name === "TimeoutError" && /搜索超时/.test(error.message));
       deadline.callback();
       await rejected;
@@ -122,7 +127,15 @@ async function verifySearchDeadlines() {
       await flush();
       assert.equal(timers.size, 0);
     }
-  } finally { Object.assign(globalThis, original); }
+    const request = createLatestRequestGate().begin();
+    now += 60000;
+    await request.read(() => "activated");
+    now += 15001;
+    let extraReads = 0;
+    await assert.rejects(request.read(() => ++extraReads), { name: "TimeoutError" });
+    assert.equal(extraReads, 0, "a fallback after expiry must not start a new network request");
+    request.finish();
+  } finally { Date.now = originalNow; Object.assign(globalThis, original); }
 }
 
 async function verifyPrefetchBudget() {

@@ -1131,12 +1131,10 @@ async function loadLibrary(options = {}) {
   const isCurrent = () => request.isCurrent() && state.peopleScope === scope;
   const params = new URLSearchParams();
   if (scope !== "main") params.set("scope", scope);
-  const deadline = Date.now() + 30_000;
   const read = (revision = "") => {
     params.set("peopleRevision", revision);
-    // A revision mismatch and its full retry share one startup budget.
     return request.read(() => api(`/api/library?${params}`, { signal: request.signal }), {
-      timeoutMs: Math.max(1, deadline - Date.now()), timeoutMessage: "资料库读取超时，请重试"
+      timeoutMs: 30_000, timeoutMessage: "资料库读取超时，请重试"
     });
   };
   const isFull = (data) => Array.isArray(data?.people) && data.peopleUnchanged !== true
