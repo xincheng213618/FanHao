@@ -245,6 +245,7 @@ export function createMusicStore(options = {}) {
   let trackCountStampStatement = null;
   let dataVersionStatement = null;
   let scanPublicationStatement = null;
+  let progressStateStatement = null;
   let scanPublication = null;
   const coverFileTasks = new Map();
 
@@ -278,6 +279,7 @@ export function createMusicStore(options = {}) {
     trackCountStampStatement = null;
     dataVersionStatement = null;
     scanPublicationStatement = null;
+    progressStateStatement = null;
     scanPublication = null;
   }
 
@@ -321,6 +323,18 @@ export function createMusicStore(options = {}) {
       if (!isMusicDatabaseBusyError(error)) throw error;
       return null;
     }
+  }
+
+  // State changes can move songs across a page boundary without a new scan.
+  // Keep these tokens in the writer's transaction so other connections and
+  // existing WAL snapshots observe the same order as the rows they return.
+  function publishTrackPages(database, { filtered = true, played = true, priority = true } = {}) {
+    if (!filtered && !played && !priority) return;
+    const stamp = crypto.randomUUID();
+    const publish = database.prepare("INSERT OR REPLACE INTO music_meta (key, value) VALUES (?, ?)");
+    if (filtered) publish.run("tracks_filtered", stamp);
+    if (played) publish.run("tracks_played", stamp);
+    if (priority) publish.run("tracks_priority", stamp);
   }
 
   function pageCatalogueRevision(database, ownsSnapshot) {
@@ -857,7 +871,7 @@ export function createMusicStore(options = {}) {
     // lifetimes; a writer cannot make an already-empty page become nonempty.
     database.exec("SAVEPOINT music_track_page");
     try {
-      const catalogueRevision = pageCatalogueRevision(database, reusableCount);
+      const scanRevision = pageCatalogueRevision(database, reusableCount);
       const resolvedSearch = resolveTrackSearch(database, params, catalogFilter(params), reusableCount);
       const filter = resolvedSearch.filter;
       const smartMix = findSmartMix(filter.smartId);
@@ -869,6 +883,11 @@ export function createMusicStore(options = {}) {
         ? (filter.searchKind ? musicSearchIndexRank(filter.searchKind, filter.searchTerm) : searchRankSql(filter.q))
         : { sql: "", args: [] };
       const order = smartMix ? smartMix.order : rank.sql || trackOrderSql(sort);
+      const stateKey = sort === "played" ? "tracks_played"
+        : sort === "rating" || sort === "favorite" ? "tracks_priority"
+          : filter.favorite || filter.minRating ? "tracks_filtered" : "";
+      const stateRevision = stateKey && database.prepare("SELECT value FROM main.music_meta WHERE key = ?").get(stateKey)?.value;
+      const catalogueRevision = stateRevision ? `${scanRevision}:${stateRevision}` : scanRevision;
       const stateJoin = filter.needsState ? "LEFT JOIN music_track_state s ON s.track_id = t.id" : "";
       const searchJoin = musicSearchIndexJoin(filter.searchKind);
       const total = resolvedSearch.total;
@@ -1096,7 +1115,24 @@ export function createMusicStore(options = {}) {
       const playedApplied = Boolean(body.played) && accepted.playedAccepted;
       if (!progressApplied && !playedApplied) return { track: publicTrack(trackRow(database, row.id), { detail: true }), progressApplied, playedApplied };
       const now = new Date().toISOString();
-      const current = database.prepare("SELECT play_count,position_ms,duration_ms FROM music_track_state WHERE track_id = ?").get(row.id);
+      // Position saves also update the priority tie-breaker. A song already
+      // strictly newest in both groups cannot move on another forward update.
+      // Probe the two existing (priority, updated_at) indexes, including NULLs
+      // because both priority sorts treat a missing value as zero.
+      progressStateStatement ||= database.prepare(`
+        SELECT play_count, position_ms, duration_ms, last_played_at IS NULL AS no_history,
+               updated_at IS NULL OR updated_at > ? OR EXISTS (
+                 SELECT 1 FROM music_track_state p
+                 WHERE (p.favorite = COALESCE(s.favorite, 0) OR p.favorite IS NULL)
+                   AND p.updated_at >= s.updated_at AND p.track_id IS NOT s.track_id
+                 UNION ALL
+                 SELECT 1 FROM music_track_state p
+                 WHERE (p.rating = COALESCE(s.rating, 0) OR p.rating IS NULL)
+                   AND p.updated_at >= s.updated_at AND p.track_id IS NOT s.track_id
+               ) AS can_move
+        FROM music_track_state s WHERE track_id = ?
+      `);
+      const current = progressStateStatement.get(now, row.id);
       database
         .prepare(
           `
@@ -1113,6 +1149,9 @@ export function createMusicStore(options = {}) {
         .run(row.id, progressApplied ? positionMs : Number(current?.position_ms || 0), progressApplied ? durationMs : Number(current?.duration_ms || row.duration_ms || 0),
           Number(current?.play_count || 0) + (playedApplied ? 1 : 0), playedApplied ? now : "", now,
           progressApplied ? 1 : 0, progressApplied ? 1 : 0, playedApplied ? 1 : 0, playedApplied ? 1 : 0);
+      publishTrackPages(database, {
+        filtered: false, played: playedApplied || !current || current.no_history, priority: !current || current.can_move
+      });
       return { track: publicTrack(trackRow(database, row.id), { detail: true }), progressApplied, playedApplied };
     }, result => Boolean(result?.track && (result.progressApplied || result.playedApplied)));
     if (outcome?.error) throw outcome.error;
@@ -1137,6 +1176,7 @@ export function createMusicStore(options = {}) {
         `
         )
         .run(row.id, favorite ? 1 : 0, Number(row.duration_ms || 0), now);
+      publishTrackPages(database);
       return publicTrack(trackRow(database, row.id), { detail: true });
     });
   }
@@ -1158,6 +1198,7 @@ export function createMusicStore(options = {}) {
         `
         )
         .run(row.id, rating, Number(row.duration_ms || 0), now);
+      publishTrackPages(database);
       return publicTrack(trackRow(database, row.id), { detail: true });
     });
   }
@@ -1179,14 +1220,14 @@ export function createMusicStore(options = {}) {
   }
 
   function clearHistory() {
-    mutate((database) => database.prepare(
-        `
+    mutate((database) => {
+      const result = database.prepare(`
         UPDATE music_track_state
         SET last_played_at = '', play_count = 0, updated_at = ?
         WHERE COALESCE(last_played_at, '') <> '' OR COALESCE(play_count, 0) > 0
-      `
-      )
-      .run(new Date().toISOString()));
+      `).run(new Date().toISOString());
+      if (result.changes) publishTrackPages(database, { filtered: false });
+    });
     return { ok: true };
   }
 

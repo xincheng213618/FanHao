@@ -113,6 +113,7 @@ async function verifyFixture() {
     assert(plan.some((detail) => detail.includes("SEARCH t")), "recent pages must look up catalogue rows by ID");
     console.log(JSON.stringify({ ok: true, cases: cases.length, tracks: 30000, baselineMs: baseline.ms, optimizedMs: optimized.ms, plan }));
     verifyPlayedTies(db, store);
+    await verifyStatePublications(db, dbPath, store);
     verifySparseStatePages(db, store);
     verifySparseFirstPage(db, store);
   } finally {
@@ -165,6 +166,66 @@ function verifyPlayedTies(db, store) {
   }
   db.exec("DELETE FROM music_track_state; DELETE FROM music_tracks WHERE artist_id='tie-artist'");
   console.log(JSON.stringify({ check: "played-ties-between-pages", checked }));
+}
+
+async function verifyStatePublications(db, dbPath, reader) {
+  const writer = createMusicStore({ dbPath, roots: [] });
+  const page = (query, limit = 1, offset = 0) => reader.listTracks({
+    searchParams: new URLSearchParams(query + "&limit=" + limit + "&offset=" + offset)
+  });
+  const revision = query => page(query).catalogueRevision;
+  const staticPages = () => [revision("sort=album"), revision("sort=artist"),
+    reader.listArtists().catalogueRevision, reader.listAlbums().catalogueRevision];
+  const statePages = () => ["sort=rating", "sort=favorite", "sort=played", "favorite=1", "minRating=4"].map(revision);
+  try {
+    const stable = staticPages();
+    const first = page("sort=rating", 120);
+    const promoted = page("sort=rating", 1, 120).tracks[0].id;
+    const played = revision("sort=played");
+    const rated = revision("minRating=4");
+    writer.setRating(promoted, { rating: 5 });
+    const tail = page("sort=rating", 1, 120);
+    assert.equal(tail.tracks[0].id, first.tracks.at(-1).id, "blind append would repeat the old last row");
+    assert.notEqual(tail.catalogueRevision, first.catalogueRevision, "the client must reload the displaced prefix");
+    assert.equal(page("sort=rating").tracks[0].id, promoted);
+    assert.notEqual(revision("minRating=4"), rated);
+    assert.notEqual(revision("sort=played"), played, "a newly created empty history sorts before absent state");
+
+    const settled = statePages();
+    for (let positionMs = 1000; positionMs <= 12000; positionMs += 1000) writer.saveProgress(promoted, { positionMs });
+    assert.deepEqual(statePages(), settled, "position ticks without movement keep all page versions");
+    writer.invalidate();
+    writer.saveProgress(promoted, { played: true, positionMs: 15000 });
+    const afterPlay = revision("sort=played");
+    assert.notEqual(afterPlay, settled[2]);
+    assert.equal(reader.listHistory().tracks[0].id, promoted);
+    writer.clearHistory();
+    assert.notEqual(revision("sort=played"), afterPlay);
+    assert.equal(reader.listHistory().tracks.length, 0);
+
+    const other = "track-00190";
+    writer.toggleFavorite(promoted, { favorite: true });
+    writer.toggleFavorite(other, { favorite: true });
+    db.prepare("UPDATE music_track_state SET updated_at = CASE WHEN track_id = ? THEN '2000' ELSE '2001' END").run(promoted);
+    const order = page("sort=favorite");
+    const selected = page("favorite=1");
+    assert.equal(order.tracks[0].id, other);
+    writer.saveProgress(promoted, { positionMs: 16000 });
+    const moved = page("sort=favorite");
+    assert.equal(moved.tracks[0].id, promoted);
+    assert.notEqual(moved.catalogueRevision, order.catalogueRevision, "updated_at breaks equal priorities");
+    assert.equal(revision("favorite=1"), selected.catalogueRevision, "progress does not change membership");
+    writer.toggleFavorite(selected.tracks[0].id, { favorite: false });
+    const empty = page("favorite=1", 1, 1);
+    assert.equal(empty.tracks.length, 0);
+    assert.notEqual(empty.catalogueRevision, selected.catalogueRevision, "losing a row can also produce an empty tail");
+    assert.notEqual(page("favorite=1").tracks[0].id, selected.tracks[0].id);
+    assert.deepEqual(staticPages(), stable, "ordinary album and artist browsing depends only on scan publication");
+    console.log(JSON.stringify({ check: "state-publication-between-pages", repeatedProgress: 12 }));
+  } finally {
+    await writer.stop();
+    db.exec("DELETE FROM music_track_state");
+  }
 }
 
 function verifySparseStatePages(db, store) {
