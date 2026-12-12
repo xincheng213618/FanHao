@@ -1,4 +1,4 @@
-import { openFanhaoSheet } from "./sheet.js?v=assets-96f7718b4c88";
+import { openFanhaoSheet } from "./sheet.js?v=assets-b7160f66d85a";
 
 export const FANHAO_ROOT_VIEWS = Object.freeze(["people", "works", "rankings", "categories", "codePrefixes", "studios"]);
 

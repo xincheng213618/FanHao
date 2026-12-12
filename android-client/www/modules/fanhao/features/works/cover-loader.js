@@ -1,4 +1,4 @@
-import { createViewportImageLoader } from "../shared/viewport-image-loader.js?v=assets-96f7718b4c88";
+import { createViewportImageLoader } from "../shared/viewport-image-loader.js?v=assets-b7160f66d85a";
 
 const WORK_COVER_ROOT_MARGIN = "720px 0px";
 

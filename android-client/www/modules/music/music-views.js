@@ -1,31 +1,31 @@
-import { deleteJson as deleteMusicApiJson, fetchJson as fetchMusicApiJson, postJson as postMusicApiJson, putJson as putMusicApiJson } from "../../js/api.js?v=assets-96f7718b4c88";
+import { deleteJson as deleteMusicApiJson, fetchJson as fetchMusicApiJson, postJson as postMusicApiJson, putJson as putMusicApiJson } from "../../js/api.js?v=assets-b7160f66d85a";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../../js/account-owner.js";
-import { absoluteUrl } from "../../js/image.js?v=assets-96f7718b4c88";
+import { absoluteUrl } from "../../js/image.js?v=assets-b7160f66d85a";
 import { formatBytes, formatCompact, formatNumber } from "../../js/format.js";
-import { buildTrackVersionGroups, createTrackVersionGrouping, findTrackVersionGroup, getTrackVersionInfo } from "./track-versions.js?v=assets-96f7718b4c88";
-import { createMusicSearchController } from "./music-search-controller.js?v=assets-96f7718b4c88";
-import { createMusicSheets } from "./music-sheets.js?v=assets-96f7718b4c88";
-import { createMusicHomeView } from "./music-home-view.js?v=assets-96f7718b4c88";
-import { createMusicPlaylistView } from "./music-playlist-view.js?v=assets-96f7718b4c88";
-import { createMusicAutoCollectionView } from "./music-auto-collection-view.js?v=assets-96f7718b4c88";
-import { createMusicHistoryActionsView } from "./music-history-actions-view.js?v=assets-96f7718b4c88";
-import { createMusicListRequestBuilder } from "./music-list-request.js?v=assets-96f7718b4c88";
-import { createMusicListPagination } from "./music-list-pagination.js?v=assets-96f7718b4c88";
-import { createMusicBatchQueue, newPlaylistCreationKey } from "./music-batch-queue.js?v=assets-96f7718b4c88";
+import { buildTrackVersionGroups, createTrackVersionGrouping, findTrackVersionGroup, getTrackVersionInfo } from "./track-versions.js?v=assets-b7160f66d85a";
+import { createMusicSearchController } from "./music-search-controller.js?v=assets-b7160f66d85a";
+import { createMusicSheets } from "./music-sheets.js?v=assets-b7160f66d85a";
+import { createMusicHomeView } from "./music-home-view.js?v=assets-b7160f66d85a";
+import { createMusicPlaylistView } from "./music-playlist-view.js?v=assets-b7160f66d85a";
+import { createMusicAutoCollectionView } from "./music-auto-collection-view.js?v=assets-b7160f66d85a";
+import { createMusicHistoryActionsView } from "./music-history-actions-view.js?v=assets-b7160f66d85a";
+import { createMusicListRequestBuilder } from "./music-list-request.js?v=assets-b7160f66d85a";
+import { createMusicListPagination } from "./music-list-pagination.js?v=assets-b7160f66d85a";
+import { createMusicBatchQueue, newPlaylistCreationKey } from "./music-batch-queue.js?v=assets-b7160f66d85a";
 import { createMusicPlaylistReceipts } from "./music-playlist-receipts.js";
-import { openMusicQueueSearch } from "./music-queue-search.js?v=assets-96f7718b4c88";
-import { openMusicQueuePosition } from "./music-queue-position.js?v=assets-96f7718b4c88";
-import { createMusicCatalogueRequests } from "./music-catalogue-requests.js?v=assets-96f7718b4c88";
-import { createMusicCatalogueRefresh } from "./music-catalogue-refresh.js?v=assets-96f7718b4c88";
-import { createMusicLibraryView } from "./music-library-view.js?v=assets-96f7718b4c88";
-import { createMusicLibrarySort } from "./music-library-sort.js?v=assets-96f7718b4c88";
+import { openMusicQueueSearch } from "./music-queue-search.js?v=assets-b7160f66d85a";
+import { openMusicQueuePosition } from "./music-queue-position.js?v=assets-b7160f66d85a";
+import { createMusicCatalogueRequests } from "./music-catalogue-requests.js?v=assets-b7160f66d85a";
+import { createMusicCatalogueRefresh } from "./music-catalogue-refresh.js?v=assets-b7160f66d85a";
+import { createMusicLibraryView } from "./music-library-view.js?v=assets-b7160f66d85a";
+import { createMusicLibrarySort } from "./music-library-sort.js?v=assets-b7160f66d85a";
 import { createMusicControlFocus } from "./music-control-focus.js";
-import { createMusicTrackPreferences } from "./music-track-preferences.js?v=assets-96f7718b4c88";
-import { createMusicCollectionView, musicLoadMoreText } from "./music-collection-view.js?v=assets-96f7718b4c88";
-import { createMusicProgressWriter } from "./music-progress-writer.js?v=assets-96f7718b4c88";
-import { createMusicProgressSession, createMusicPlayedReport } from "./progress-session.js?v=assets-96f7718b4c88";
-import { captureMusicProgressOwner, createMusicResumePositions, sendMusicProgress } from "./progress-transport.js?v=assets-96f7718b4c88";
-import { createMusicAudioSourceStore } from "./music-audio-source.js?v=assets-96f7718b4c88";
+import { createMusicTrackPreferences } from "./music-track-preferences.js?v=assets-b7160f66d85a";
+import { createMusicCollectionView, musicLoadMoreText } from "./music-collection-view.js?v=assets-b7160f66d85a";
+import { createMusicProgressWriter } from "./music-progress-writer.js?v=assets-b7160f66d85a";
+import { createMusicProgressSession, createMusicPlayedReport } from "./progress-session.js?v=assets-b7160f66d85a";
+import { captureMusicProgressOwner, createMusicResumePositions, sendMusicProgress } from "./progress-transport.js?v=assets-b7160f66d85a";
+import { createMusicAudioSourceStore } from "./music-audio-source.js?v=assets-b7160f66d85a";
 import {
   DEFAULT_MODE,
   DEFAULT_SORT,
@@ -84,9 +84,9 @@ import {
   clearPlaybackQueuePreference,
   readLastTrackPreference,
   writeLastTrackPreference
-} from "./music-state.js?v=assets-96f7718b4c88";
+} from "./music-state.js?v=assets-b7160f66d85a";
 
-export { selectTrackByVersionStrategy, shuffleTrackQueue } from "./music-state.js?v=assets-96f7718b4c88";
+export { selectTrackByVersionStrategy, shuffleTrackQueue } from "./music-state.js?v=assets-b7160f66d85a";
 
 const DEFAULT_LIMIT = 80;
 const AUTO_COLLECTION_LIMIT = 300;
