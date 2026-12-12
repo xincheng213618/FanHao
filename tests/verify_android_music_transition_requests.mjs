@@ -149,7 +149,7 @@ function fixture(source, { restore = false } = {}) {
     let moduleActive=false, musicRenderGeneration=0, openTrackGeneration=0, pendingTrackSelection=0, routeControlFocus=null;
     let trackAudioPreparation=null, mountedSearchController=null, musicRenderGuard=null;
     let batchListOwner=null, collectionDataOwner=null, collectionSearchError="";
-    let queueEditOwner=null, previewQueue=null;
+    let playbackQueueOwner=null, queueEditOwner=null, previewQueue=null;
     let playReportSession=0, currentPlaybackUrl="http://synthetic.invalid";
     let gaplessPreloadAudio=incoming, gaplessPreloadTrackId="A", gaplessPreloadActiveUrl=currentPlaybackUrl;
     let gaplessPreloadAccount=captureAccountOwner(currentPlaybackUrl);

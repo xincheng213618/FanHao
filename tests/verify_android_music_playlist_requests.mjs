@@ -882,6 +882,34 @@ try {
     assert.deepEqual(JSON.parse(request.options.body).trackIds, ["P", "B", "A"]);
     request.resolve(restarted.receipt()); await settle();
   });
+  await runCase("a direct track link after the playlist read fails cannot change the saved order", async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    f.back();
+    const before = f.requests.length;
+    const route = f.music.renderMusicList({ mode: "playlist", playlistId: f.playlist.id, trackId: "X", dashboard: "0" });
+    await settle();
+    const reads = f.requests.slice(before);
+    assert.equal(reads.length, 3);
+    for (const request of reads) {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/music/playlists") request.resolve({ playlists: [f.playlist] });
+      else if (path === "/api/music/smart-playlists") request.resolve({ smartPlaylists: [] });
+      else {
+        assert.equal(path, "/api/music/playlists/" + f.playlist.id);
+        request.reject(new Error("Synthetic playlist offline"));
+      }
+    }
+    await settle();
+    const detail = f.requests.at(-1);
+    assert.equal(new URL(detail.url).pathname, "/api/music/tracks/X");
+    detail.resolve({ track: playlistTrack("X") }); await route; await settle();
+    assert.equal(f.state.current.id, "X");
+    const count = f.requests.length;
+    f.audit.moveQueueTrack("B", -1); await settle();
+    assert.deepEqual(savedQueueIds(f), ["X", "P", "B", "A"]);
+    assert.equal(f.requests.length, count, "failed list reads cannot authorize an order containing another song");
+    assert.equal(f.audit.readPlaybackQueuePreference().queueSource.playlistKey, "");
+  });
   for (const other of [false, true]) await runCase("opening a missing song from " + (other ? "another playlist" : "a direct link"), async () => {
     const f = await loadedPlaylistFixture(createMusicViews);
     f.back();

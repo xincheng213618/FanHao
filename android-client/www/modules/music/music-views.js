@@ -1229,15 +1229,17 @@ export function createMusicViews(deps) {
         ? trackPreferences.inherit({ ...item, ...track }, track) : item));
       return;
     }
-    if (batchListOwner) markMixedQueue(track.id);
+    markMixedQueue(track.id);
     state.queue = [track, ...queue];
   }
 
   function markMixedQueue(trackId = "") {
     const source = playbackQueueOwner;
     if (!source?.playlist || source.mixedLists) return;
-    // A direct track link can also add a song outside the currently open list.
-    if (source.key !== batchListKey() || (trackId && !state.data?.tracks?.some(track => track.id === trackId))) {
+    // A direct link can open even after the list request failed. The previous
+    // page's tracks cannot prove membership in a retired or missing list.
+    if (source.key !== batchListOwner?.key || source.key !== batchListKey()
+      || (trackId && !state.data?.tracks?.some(track => track.id === trackId))) {
       playbackQueueOwner = { ...source, mixedLists: true };
     }
   }

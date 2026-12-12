@@ -76,6 +76,7 @@ function fixture() {
     let selectedUrl=BASE,moduleActive=true,audio=null,audioPlayback=null,openTrackGeneration=0,pendingTrackSelection=0;
     let trackAudioPreparation=null,gaplessPreloadTrackId="",mountedSearchController=null;
     // The list and receipt lifecycles are covered through the full factory in the browser fixture.
+    let playbackQueueOwner=null, batchListOwner=null;
     const retireBatchList=()=>{},ownsBatchPlaybackQueue=()=>false,cancelCollectionSearch=()=>{},closeQueuePosition=()=>{},closeQueueSearch=()=>{};
     const playlistReceipts={cancel(){},confirmAccount(){}},refreshPlaylistReceiptUi=()=>{};
     let playReportSession=7,currentPlaybackUrl=BASE,progressSession=createMusicProgressSession("P",BASE,CLOCK),
@@ -130,7 +131,7 @@ function fixture() {
     const sleepAfterCurrentTimerActive=()=>false,tryPromoteGaplessPreload=()=>false;
   `;
   deps.deferred = deferred;
-  let bodies = ["openTrack", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "loadAudioTrack", "installAudioEvents", "playAudio",
+  let bodies = ["openTrack", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "markMixedQueue", "loadAudioTrack", "installAudioEvents", "playAudio",
     "createAudioPlayback", "currentAudioPlayback", "attachedAudioPlayback", "seekCurrentAudio",
     "reportPlayedOnce", "saveProgressSoon", "saveProgress", "currentProgressRecord", "seekToLyric", "setLyricFollowPaused", "installLifecycle"]
     .map(name => sourceFunction(currentSource, name)).join("\n");
