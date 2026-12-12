@@ -19,11 +19,17 @@ sources:
   - public/modules/music/music-page.js
   - public/modules/music/prefs.js
   - android-client/www/modules/music/music-views.js
+  - android-client/www/modules/music/music-state.js
+  - android-client/www/modules/music/music-track-preferences.js
   - tests/verify_music_playlist_order.mjs
   - tests/verify_music_summary_reuse.mjs
   - tests/verify_music_request_ownership.mjs
   - tests/verify_music_reader_requests.mjs
   - tests/verify_android_music_playlist_requests.mjs
+  - tests/verify_android_music_list_rendering.mjs
+  - tests/verify_android_music_back.mjs
+  - android-client/www/modules/music/music-playlist-view.js
+  - android-client/www/modules/music/music-sheets.js
   - tests/verify_android_music_playback_requests.mjs
   - tests/verify_android_music_transition_requests.mjs
   - tests/verify_music_playback_lifecycle.mjs
@@ -50,6 +56,26 @@ sources:
 | 明确从歌单重新开始播放 | 以新选择的歌单确定队列来源。 |
 
 例如，歌单甲的顺序为 A、P、B。正在播放 P 时保留 P，从歌单乙加入 X、Y，再回到甲调整 X 的位置。此时甲应保持 A、P、B。即使服务端会跳过 X、Y，误提交 P、X、Y 也会把 P 提到甲的首位。
+
+## 切换歌单时的操作
+
+假设歌曲 P 同时出现在歌单甲和乙。播放 P 时从甲切换到乙，即使播放器没有更换，原来用于移出 P 的按钮也不能操作乙。两个客户端都要确认目标歌单的详情，并核对 P 仍在其中。
+
+- Web 在切换列表时暂停使用原列表的编辑、导出、删除和清空历史操作。只有当前歌单包含正在显示的歌曲时，播放区才提供“移出歌单”。
+- Android 可以先从歌单列表取得名称。如果旧服务只返回歌曲，仍可浏览和点播。编辑、删除和移出歌曲都要等详情确认当前服务器、账号和歌单 ID。之前打开的管理菜单不能操作新歌单。
+- Android 切换曲库筛选时，加载提示下可能仍有上次浏览的歌曲，可直接点播。这些歌曲不会计入新结果。新歌单首屏读取失败可点“重新加载”，智能歌单内的搜索失败则用“重试搜索”保留原词。
+
+### 浏览时接下来播放哪首歌
+
+Android 的普通预览队列可以随列表翻页扩展。点过“随机播放”、手动调过顺序或恢复了保存的队列后，迟到的下一页不能把这些歌曲重新排成列表顺序。
+
+开启“恢复播放现场”后，Android 最多保存 300 首。随机播放也按打乱后的顺序保存。恢复时核对服务器和账号，切换服务器或登录其他账号后，原队列不会自动带入。
+
+队列很长时，保存范围会随当前歌曲往后移。例如，听到第 501 首时退出，再打开仍可接着听第 502 首。列表循环时，保存到队尾后会从开头补齐。顺序播放时保留真正的队尾。恢复的队列如果从歌单中段开始，在里面调序只影响本地播放，以免把这段歌曲移到整张歌单的最前面。
+
+例如，从智能歌单随机播放后去看最近播放，原队列继续决定下一首。点选新歌、播放搜索结果或从新列表开始随机播放时，等歌曲详情确认后才更新队列。详情读取失败可继续原队列。等待期间手动调过顺序的歌曲，会保留调整后的相对位置。
+
+自建歌单加载成功后使用该歌单的顺序。如果从当前歌曲开始播放整张自建歌单，点按时就会确认队列来源，方便直接调序。单个列表内的临时编辑只对原列表有效，跨列表多选仍遵循上表。
 
 ## 服务端如何保存顺序
 
@@ -93,6 +119,12 @@ sources:
 如果收藏或评分在切换视图后才确认，而且新视图的首屏仍在加载，页面会检查这次保存是否影响成员或顺序。收藏筛选、按收藏、评分或最近播放排序的曲库，以及依赖这些字段的智能歌单会在必要时重读首屏。普通标题排序不会仅因此重读。
 
 重读沿用当前页面的请求，多次确认可合并。最多再读两次，期间仍反复变化时给出重试提示。追加页和已经显示的新视图不会因旧页面的保存回执而重新打开。
+
+## Android 切歌与补充详情
+
+播放器确认详情里的歌曲 ID 与当前选择一致，音频地址非空且能解析。对包含歌曲 ID 的本库地址，还会核对路径里的 ID。反向代理可以使用其他音频路径。
+
+例如，P 播放到 37 秒时选择 A，但服务端返回了另一首歌。播放器会保留 P 的歌词、播放进度和上次播放记录。播放到 48 秒时，进度仍归 P。自动衔接后补充详情也会核对歌曲身份，失败时可继续播放。
 
 ## 播放和进度回执
 

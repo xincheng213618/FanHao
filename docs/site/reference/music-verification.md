@@ -92,6 +92,13 @@ Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多
 
 具体写回条件和兼容规则见[播放队列与歌单排序](../architecture/music-playlists.md)。Web 浏览器检查需要 Chrome 或 Edge，其他交互场景见[网页交互验证](./web-verification.md)。
 
+### 切换歌单时的检查
+
+- `node tests/verify_music_reader_requests.mjs --case="playlist stale remove"` 在浏览器中切换两张含同一首歌的歌单。检查目的歌单含有该曲、不含该曲或加载失败时，“移出歌单”和“清空”操作的可用性及实际请求目标。
+- `npm run verify:android-music-playlists` 覆盖歌单详情迟到、缺少歌曲列表、返回另一张歌单、切换账号或服务器、重试搜索和点歌失败后的队列。用 `npm run verify:android-music-back` 检查管理菜单打开后切换歌单。
+- 同一组歌单测试还会恢复超过 300 首的队列，检查第 300 首之后的衔接、顺序播放与列表循环的队尾、两处循环按钮，以及移动恢复片段里的歌曲时是否误写整张歌单。
+- `node tests/verify_android_music_list_rendering.mjs --startup-catalogue-only` 验证加载期间的点播。换成 `--queue-pagination-only` 可检查分页与队列编辑交错时的结果。两项都使用私有 Chromium。
+
 ## 播放和进度
 
 | 命令 | 覆盖范围 |
@@ -101,6 +108,8 @@ Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多
 | `npm run verify:music-progress-browser` | 在私有 Chromium 和动态本机端口核对迟到进度、最新 keepalive、真实文档离开、播放去重和会话续期。固定时钟核对两个页面争用同一首歌，后台继续播放不能重占新会话，离页后旧事件不能恢复发送。 |
 
 浏览器检查会触发页面离开。测试收到回执只能确认当次合成请求完成，无法保证设备断网或进程被系统结束时仍能送达。
+
+Android 切换歌曲时，用 `node tests/verify_android_music_playback_requests.mjs` 验证空响应、错误 ID、音频地址缺失或指向其他歌曲。用 `node tests/verify_android_music_transition_requests.mjs` 检查自动衔接后补充的详情。两项都要确认原歌曲仍可继续记录进度。
 
 ## 曲库查询和扫描
 
