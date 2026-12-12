@@ -1334,7 +1334,15 @@ async function verifyFanhaoRequestLifecycle(browser) {
     await page.route((url) => url.origin === new URL(baseUrl).origin && url.pathname.startsWith("/api/"), async (route) => {
       const url = new URL(route.request().url());
       let payload, status = 200;
-      if (favoriteRemovalScenario && url.pathname === "/api/favorites") {
+      if (url.pathname === "/api/search") workSearchQueries.push(url.searchParams.get("q"));
+      const recovery = recoveryScenarios.get(url.pathname === "/api/search" ? url.searchParams.get("q") : url.pathname);
+      if (recovery) {
+        recovery.requests.push(url);
+        const response = recovery.responses.shift() || { error: "Unexpected extra formal recovery request" };
+        if (response.gate) { response.gate.arrived(); await response.gate.wait; }
+        status = response.error ? 503 : 200;
+        payload = response.error ? { error: response.error } : response.data;
+      } else if (favoriteRemovalScenario && url.pathname === "/api/favorites") {
         const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit"));
         favoriteRemovalScenario.requests.push({ offset, limit });
         payload = { works: favoriteRemovalScenario.works.slice(offset, offset + limit), total: favoriteRemovalScenario.works.length, offset, folders: [], selectedFolderId: "all" };
@@ -1389,16 +1397,8 @@ async function verifyFanhaoRequestLifecycle(browser) {
           }))
         };
       } else if (url.pathname === "/api/search") {
-        workSearchQueries.push(url.searchParams.get("q"));
         payload = { works: [], people: [], total: 0 };
-        const recovery = recoveryScenarios.get(url.searchParams.get("q"));
-        if (recovery) {
-          recovery.requests.push(url);
-          const response = recovery.responses.shift() || { error: "Unexpected extra formal recovery request" };
-          if (response.gate) { response.gate.arrived(); await response.gate.wait; }
-          status = response.error ? 503 : 200;
-          payload = response.error ? { error: response.error } : response.data;
-        } else if (url.searchParams.get("q") === "cursor-fixture") {
+        if (url.searchParams.get("q") === "cursor-fixture") {
           const offset = Number(url.searchParams.get("offset") || 0);
           searchPageOffsets.push(offset);
           if (offset === 3) { overlappingSearchPage.arrived(); await overlappingSearchPage.wait; }
@@ -1757,6 +1757,38 @@ async function verifyFanhaoRequestLifecycle(browser) {
     assert.equal(await page.locator('.work-card[data-work-id="timed-out-result"]').count(), 0);
     assert.equal(await page.locator('.work-card[data-work-id="after-timeout"]').count(), 1);
     console.log("PASS FanHao search timeout exposes retry and ignores late success");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await openPagingView("people");
+    await page.locator("#workGrid .work-card").first().waitFor();
+    const heldPerson = delayed();
+    const personResults = id => ({ ...recoveryResults(id), person: people[0] });
+    const personRecovery = recoveryScenario("/api/people/request-person", [
+      { error: "合成人物排序失败" }, { data: personResults("person-sort-retry") },
+      { gate: heldPerson, data: personResults("late-person") }, { data: personResults("person-filter-retry") }
+    ]);
+    const sortControl = page.locator("#sortSelect");
+    const newSort = await sortControl.inputValue() === "ratingDesc" ? "releaseDesc" : "ratingDesc";
+    await sortControl.selectOption(newSort);
+    const retryPerson = page.locator(".person-detail-retry");
+    await page.getByRole("alert").filter({ hasText: "合成人物排序失败" }).waitFor({ timeout: 3000 });
+    await retryPerson.click();
+    await page.locator('.work-card[data-work-id="person-sort-retry"]').waitFor();
+    assert.equal(personRecovery.requests[1].search, personRecovery.requests[0].search);
+    assert.equal(personRecovery.requests[1].searchParams.get("sort"), newSort);
+    await page.locator('[data-work-filter="favorite"]').click();
+    await heldPerson.requested;
+    await page.clock.fastForward(15001);
+    await page.getByRole("alert").filter({ hasText: "读取超时" }).waitFor({ timeout: 3000 });
+    await retryPerson.click();
+    await page.locator('.work-card[data-work-id="person-filter-retry"]').waitFor();
+    heldPerson.release();
+    await page.waitForTimeout(80);
+    assert.equal(personRecovery.requests.length, 4);
+    assert.equal(personRecovery.requests[3].search, personRecovery.requests[2].search);
+    assert.equal(personRecovery.requests[3].searchParams.get("filter"), "favorite");
+    assert.equal(await page.locator('.work-card[data-work-id="late-person"]').count(), 0);
+    assert.equal(await page.locator('.work-card[data-work-id="person-filter-retry"]').count(), 1);
+    console.log("PASS FanHao person sort failure and stalled filter offer retry under the same conditions");
     assert.deepEqual(pageErrors, [], "FanHao request fixtures must not emit browser script errors");
   } finally {
     for (const pending of delayedRequests) pending.release();

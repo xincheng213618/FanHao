@@ -1488,7 +1488,7 @@ async function openSearchPerson(person, source) {
     if (scope !== activeScope && (!await setPeopleScope(scope) || navigationIntent !== navigationSequence)) return;
     if (["favorites", "history", "vr"].includes(state.activeView)) collectionPage.cancelPendingRequests();
     clearWorkSearch();
-    await selectPerson(person.id, { navigationIntent, fromWorkList });
+    await selectPerson(person.id, { navigationIntent, fromWorkList, recoverInline: true });
   } catch (error) {
     if (navigationIntent === navigationSequence && error?.code !== "ACCOUNT_CHANGED") toastInline(null, error.message);
   }
@@ -1679,7 +1679,7 @@ function handleSortModeChange(event) {
     return;
   }
   if (state.activeView === "people" && state.selectedPersonId) {
-    selectPerson(state.selectedPersonId, { resetFilter: false });
+    void selectPerson(state.selectedPersonId, { resetFilter: false, recoverInline: true });
     return;
   }
   if (codePrefixPage.reloadForActiveView()) return;
@@ -1714,7 +1714,7 @@ function handleFilterModeChange() {
     return;
   }
   if (state.activeView === "people" && state.selectedPersonId) {
-    selectPerson(state.selectedPersonId, { resetFilter: false });
+    void selectPerson(state.selectedPersonId, { resetFilter: false, recoverInline: true });
     return;
   }
   if (codePrefixPage.reloadForActiveView()) return;
@@ -3045,7 +3045,7 @@ function showMissingLocalFromEmptyState() {
   setShowMissingLocalForCurrentView(true);
   resetWorkPaging();
   if (state.activeView === "people" && state.selectedPersonId) {
-    selectPerson(state.selectedPersonId, { resetFilter: false });
+    void selectPerson(state.selectedPersonId, { resetFilter: false, recoverInline: true });
     return;
   }
   if (codePrefixPage.reloadForActiveView()) return;
@@ -4192,7 +4192,7 @@ els.missingLocalToggle?.addEventListener("change", (event) => {
   resetWorkPaging();
   if (state.activeView === "search" && routeFromUrl().q === state.searchQuery) replaceRoute();
   if (state.activeView === "people" && state.selectedPersonId) {
-    selectPerson(state.selectedPersonId, { resetFilter: false });
+    void selectPerson(state.selectedPersonId, { resetFilter: false, recoverInline: true });
     return;
   }
   if (codePrefixPage.reloadForActiveView()) return;
@@ -4210,7 +4210,7 @@ els.collectionToggle?.addEventListener("change", (event) => {
   resetWorkPaging();
   if (state.activeView === "search" && routeFromUrl().q === state.searchQuery) replaceRoute();
   if (state.activeView === "people" && state.selectedPersonId) {
-    selectPerson(state.selectedPersonId, { resetFilter: false });
+    void selectPerson(state.selectedPersonId, { resetFilter: false, recoverInline: true });
     return;
   }
   if (codePrefixPage.reloadForActiveView()) return;

@@ -10,6 +10,7 @@ const PERSON_INDEX_DESKTOP_PAGE_SIZE = 64;
 const PERSON_INDEX_MOBILE_PAGE_SIZE = 48;
 const PERSON_DETAIL_PREFETCH_LIMIT = 8;
 const PERSON_DETAIL_PREFETCH_TTL_MS = 15_000;
+const PERSON_WORKS_READ = { timeoutMs: 15_000, timeoutMessage: "人物作品读取超时，请重试" };
 const PERSON_DETAIL_HOVER_DELAY_MS = 80;
 
 export function createPeoplePage(deps) {
@@ -378,10 +379,10 @@ function personIndexCard(root, target) {
 
 function openIndexedPerson(personId) {
   clearWorkSearch();
-  void selectPerson(personId, { recoverFromIndex: true });
+  void selectPerson(personId, { recoverInline: true });
 }
 
-function renderIndexedPersonReadFailure(personId, query, error) {
+function renderPersonReadFailure(personId, query, error, options) {
   const isCurrent = () => state.activeView === "people" && state.selectedPersonId === personId
     && personDetailRequestUrl(personId, 0) === query;
   renderPersonWorkSearch?.({ error: true });
@@ -389,7 +390,7 @@ function renderIndexedPersonReadFailure(personId, query, error) {
     message: error?.message, isCurrent,
     heading: "人物作品暂时无法读取", hintText: "可重新读取当前人物，或返回人物索引。",
     retryLabel: "重新读取", className: "collection-error-state", retryClass: "person-detail-retry",
-    retry: () => selectPerson(personId, { resetFilter: false, reusePrefetch: false, recoverFromIndex: true }),
+    retry: () => selectPerson(personId, { ...options, resetFilter: false, reusePrefetch: false }),
     getFocusTarget: () => els.workGrid.querySelector(".person-detail-retry, .work-card") || els.currentTitle
   }));
 }
@@ -439,10 +440,10 @@ async function selectPerson(personId, options = {}) {
 
   const finishWorkRead = onWorkRead(query, isCurrent);
   try {
-    const data = await fetchPersonWorksPage(personId, 0, {
+    const data = await request.read(() => fetchPersonWorksPage(personId, 0, {
       reusePrefetch: options.reusePrefetch !== false,
       signal: request.signal
-    });
+    }), PERSON_WORKS_READ);
     if (!isCurrent()) return;
     state.selectedPerson = mergeIndexedPerson(indexedPerson, data.person, data.works);
     const resolvedPersonId = state.selectedPerson?.id || personId;
@@ -466,8 +467,8 @@ async function selectPerson(personId, options = {}) {
     });
   } catch (error) {
     if (!isCurrent()) return;
-    if (!options.recoverFromIndex) throw error;
-    if (error?.code !== "ACCOUNT_CHANGED") renderIndexedPersonReadFailure(personId, query, error);
+    if (!options.recoverInline) throw error;
+    if (error?.code !== "ACCOUNT_CHANGED") renderPersonReadFailure(personId, query, error, options);
   } finally {
     finishWorkRead?.();
     request.finish();
@@ -489,7 +490,7 @@ async function loadMoreWorks(button) {
   let restoreText = true;
   if (button) { button.disabled = true; button.textContent = "正在加载"; }
   try {
-    const data = await fetchPersonWorksPage(personId, offset, { signal: request.signal });
+    const data = await request.read(() => fetchPersonWorksPage(personId, offset, { signal: request.signal }), PERSON_WORKS_READ);
     if (!isCurrent()) return;
     const page = resolveWorkPage(data, { existingWorks: state.works, offset, previousTotal: state.personWorksTotal });
     state.works.push(...page.works);

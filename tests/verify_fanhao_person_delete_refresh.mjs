@@ -83,8 +83,11 @@ async function verifyNewPerson(settlement, source = actionSource) {
   else write.resolve({ deletedCount: 1, failed: settlement === "partial" ? [{ title: "A0", error: "synthetic failure" }] : [] });
   const priorCalls = f.calls.length;
   await flush();
-  assert.equal(f.calls.length, priorCalls, "old receipt must not refresh the new person");
+  // The negative control deliberately starts an obsolete refresh. Let that
+  // synthetic transport finish so its deadline cannot outlive the assertion.
+  for (const extra of f.calls.slice(priorCalls)) extra.resolve(response("A", []));
   await deleting;
+  assert.equal(f.calls.length, priorCalls, "old receipt must not refresh the new person");
   assert.equal(currentRead.options.signal.aborted, false, "old receipt must not cancel the newer append");
   assert.deepEqual([...f.state.personBulkDeleteSelectedIds], ["b0"]);
   assert.equal(f.state.personBulkDeleteActive, true);
