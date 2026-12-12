@@ -4558,6 +4558,39 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await page.evaluate(() => fixture.state.gallery.album.id), "B"); assert.equal(await page.evaluate(() => Boolean(fixture.state.gallery.album.fullImages)), false); assert.equal(await page.locator(".gallery-image-pager").count(), 0);
       } finally { await page.close(); }
     });
+    await run("photo inline append avoids reindexing previously accepted pages", async () => {
+      const page = await newPage();
+      try {
+        await open(page, "A");
+        const result = await page.evaluate(async () => {
+          let reads = 0;
+          const first = fixture.state.gallery.album.images;
+          const watched = [];
+          let images = first;
+          // Exercise the reader's real paging API without mounting 10000 figures.
+          for (let offset = 160; offset < 10000; offset += 160) {
+            for (const image of images.slice(watched.length)) {
+              const index = image.index;
+              Object.defineProperty(image, "index", { get() { reads++; return index; } });
+              watched.push(image);
+            }
+            const previous = images;
+            const album = await fixture.page.loadPhotoReaderImages(offset + 160);
+            images = album.images;
+            if (previous.length !== offset || images.length !== Math.min(offset + 160, 10000)) throw new Error("unstable page boundary");
+          }
+          return { reads, firstLength: first.length, total: images.length,
+            stable: watched.every((image, index) => image === images[index]),
+            ordered: images.every((image, index) => image.index === index + 1) };
+        });
+        console.log("PHOTO_INLINE_APPEND_MEASUREMENT " + JSON.stringify(result));
+        assert.equal(result.firstLength, 160);
+        assert.equal(result.total, 10000);
+        assert(result.ordered && result.stable, "continuations keep every image in archive order without replacing earlier records");
+        assert(result.reads <= result.total, "continuous appends must not repeatedly walk all accepted images");
+      } finally { await page.close(); }
+    });
+
     for (const profile of ["revisioned", "legacy", "directory missing revision", "noncontiguous prefix"]) {
       await run("photo inline directory reuse: " + profile, async () => {
         const page = await newPage();

@@ -813,7 +813,22 @@ export function createGalleryPage(deps) {
     return replacePhotoReaderArchive(owner, replacement.album, replacement.cache);
   }
 
+  function hasContiguousPhotoPrefix(images) {
+    if (contiguousPhotoPrefixes.has(images)) return true;
+    if (!images.every((image, index) => Number(image?.index) === index + 1)) return false;
+    contiguousPhotoPrefixes.add(images);
+    return true;
+  }
+
   function mergePhotoReaderImages(existing = [], incoming = []) {
+    // The regular archive API returns successive one-based ranges. Keep
+    // earlier snapshots intact and only index/sort irregular legacy pages.
+    if (hasContiguousPhotoPrefix(existing)
+        && incoming.every((image, index) => Number(image?.index) === existing.length + index + 1)) {
+      const images = existing.concat(incoming);
+      contiguousPhotoPrefixes.add(images);
+      return images;
+    }
     const merged = new Map();
     for (const image of [...existing, ...incoming]) {
       const key = Number(image?.index || 0) > 0 ? `index:${Number(image.index)}` : `url:${String(image?.url || image?.name || "")}`;
@@ -826,10 +841,7 @@ export function createGalleryPage(deps) {
     const revision = photoImageRevision(album);
     const directory = album.fullImages;
     if (!revision || revision !== album.fullImagesRevision || !Array.isArray(directory) || directory.length !== total) return null;
-    if (!contiguousPhotoPrefixes.has(prefix)) {
-      if (!prefix.every((image, index) => Number(image?.index) === index + 1)) return null;
-      contiguousPhotoPrefixes.add(prefix);
-    }
+    if (!hasContiguousPhotoPrefix(prefix)) return null;
     const offset = prefix.length;
     const page = directory.slice(offset, offset + limit);
     // The offset must still refer to the same contiguous version-bound member range.
