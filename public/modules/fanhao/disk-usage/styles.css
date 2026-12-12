@@ -14,7 +14,6 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body.disk-usage-page {
-  min-width: 1120px;
   min-height: 100vh;
   margin: 0;
   background: var(--disk-bg);
@@ -386,4 +385,73 @@ button:disabled { cursor: wait; opacity: .55; }
   .disk-page { width: calc(100% - 28px); }
   .browser-toolbar { grid-template-columns: minmax(260px, 1fr) minmax(280px, 430px); }
   .browser-actions { grid-column: 1 / -1; justify-content: flex-end; }
+}
+
+@media (max-width: 1119px) {
+  .product-topbar { padding: 0 14px; gap: 10px; grid-template-columns: auto minmax(0, 1fr) auto; }
+  .product-tab { flex: 0 0 auto; min-width: 56px; padding: 0 9px; font-size: 14px; }
+  .product-action { min-height: 44px; }
+  .disk-app-shell { display: block; }
+  .disk-sidebar { position: static; height: auto; padding: 6px 12px; border: 0; border-bottom: 1px solid var(--disk-line); }
+  .fanhao-sidebar-heading { display: none; }
+  .fanhao-subnav { flex-direction: row; gap: 5px; overflow-x: auto; scrollbar-width: thin; }
+  .fanhao-subnav .view-tab { flex: 0 0 auto; width: auto; min-height: 44px; padding: 0 12px; }
+  .path-tools button, .disk-search-tools select, .browser-actions button, .content-tab,
+  .scan-status .secondary-button, .disk-search-feedback .secondary-button, .disk-context-menu button { min-height: 44px; }
+  .path-breadcrumb { overflow-x: auto; scrollbar-width: thin; }
+  .path-breadcrumb button { flex: 0 0 auto; max-width: min(230px, 100%); }
+  .disk-search { height: 46px; }
+  .disk-search input { height: 44px; font-size: 16px; }
+  .disk-content { min-height: 0; height: clamp(420px, 76vh, 720px); }
+  .preview-shell header > div { min-width: 0; }
+  .preview-shell header h2 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dialog-close { flex: 0 0 44px; height: 44px; }
+  .preview-stage { min-height: 0; }
+  .preview-stage video, .preview-stage img { max-height: 54vh; }
+  .preview-stage audio { margin: 24px 0; }
+}
+
+@media (max-width: 740px) {
+  .product-topbar { position: static; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 6px; padding: 7px 10px 0; }
+  .product-brand { grid-template-columns: 36px minmax(0, auto); gap: 8px; min-height: 44px; }
+  .product-logo { width: 36px; height: 36px; }
+  .product-brand-text strong { font-size: 17px; }
+  .product-actions { gap: 5px; grid-column: 2; grid-row: 1; }
+  .product-action { padding-inline: 8px; }
+  .product-nav { grid-column: 1 / -1; }
+  .product-tab { flex: 1 0 auto; min-width: 46px; min-height: 44px; padding: 0 4px; }
+  .disk-sidebar { padding: 5px 8px; }
+  .fanhao-subnav .view-tab { flex-grow: 1; padding: 0 10px; justify-content: center; }
+  .disk-page { width: calc(100% - 16px); padding-top: 10px; }
+  .disk-hero { padding: 0 3px; gap: 6px; }
+  .disk-hero h1 { margin: 0; font-size: 21px; }
+  .disk-kicker, .section-kicker, .disk-intro { display: none; }
+  .cache-policy { font-size: 11px; }
+  .drive-grid { margin-bottom: 5px; }
+  .drive-card { flex-basis: max(160px, 45%); }
+  .drive-card__meta { font-size: 10px; }
+  .browser-toolbar { grid-template-columns: minmax(0, 1fr); padding: 6px 8px 8px; gap: 6px; }
+  .browser-actions button, .content-tab { flex: 1; }
+  .disk-search { padding: 0 7px; gap: 6px; }
+  .scan-status, .disk-search-feedback { padding-inline: 10px; overflow-wrap: anywhere; }
+  .section-heading { align-items: center; gap: 8px; }
+  .section-heading h2 { white-space: nowrap; font-size: 14px; }
+  .entry-panel, .treemap-panel { padding: 8px; }
+  .entry-heading { flex-wrap: wrap; padding: 0; }
+  .entry-navigation { gap: 6px; }
+  .entry-navigation button { padding-inline: 9px; }
+  .entry-row { grid-template-columns: 35px minmax(0, 1fr) 63px; gap: 5px; padding: 6px 3px; }
+  .entry-name { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .entry-meta { overflow-wrap: anywhere; }
+  .preview-dialog { width: calc(100% - 16px); }
+  .preview-shell header, .preview-shell footer { gap: 6px; padding: 10px; }
+  .preview-shell footer button { min-height: 44px; padding: 6px; font-size: 12px; }
+}
+
+@media (max-width: 500px) {
+  .folder-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .folder-summary > div { padding: 5px 10px; }
+  .folder-summary > div:nth-child(even) { border-right: 0; }
+  .entry-heading:has(#entryNext:not([hidden])) > div:first-child { display: none; }
+  .entry-navigation:has(#entryNext:not([hidden])) { width: 100%; justify-content: space-between; }
 }

@@ -8,7 +8,7 @@
     <style>html.app-module-loading body { visibility: hidden; }</style>
     <link rel="stylesheet" href="/css/foundation.css?v=20260710-web-css-modules-01" />
     <link rel="stylesheet" href="/css/shell.css?v=20260713-search-index-02" />
-    <link rel="stylesheet" href="/modules/fanhao/disk-usage/styles.css?v=20261213-disk-paging" />
+    <link rel="stylesheet" href="/modules/fanhao/disk-usage/styles.css?v=20261213-disk-mobile" />
   </head>
   <body class="disk-usage-page">
     <header class="product-topbar" aria-label="资料库模块">
@@ -107,7 +107,7 @@
                 <p class="section-kicker">TREEMAP</p>
                 <h2 id="treemapTitle">空间分布</h2>
               </div>
-              <span id="treemapHint">按可见空间逐层展开 · 小项归入右下角“其他” · 左键进入或播放</span>
+              <span id="treemapHint">点击文件夹进入下一级。较小的项目合并到“其他”。</span>
             </div>
             <div class="treemap" id="treemap" role="group" aria-label="磁盘空间矩形图"></div>
           </section>
@@ -158,7 +158,7 @@
 
     <script type="module">
       try {
-        await import("/modules/fanhao/disk-usage/app.js?v=20261213-disk-paging");
+        await import("/modules/fanhao/disk-usage/app.js?v=20261213-disk-mobile");
       } finally {
         document.documentElement.classList.remove("app-module-loading");
       }

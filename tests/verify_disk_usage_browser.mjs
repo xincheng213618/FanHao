@@ -215,6 +215,29 @@ async function verifyDirectoryPages(browser) {
     await rows.first().waitFor();
     assert.match(await count.textContent(), /1[–-]600.*2,003/);
     await checkPage(1, 600);
+    for (const width of [320, 390, 768, 1024]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.clock.runFor(150);
+      const layout = await page.evaluate(() => {
+        const controls = ["upButton", "pathSearch", "searchScope", "openCurrentButton", "refreshButton",
+          "mapViewTab", "listViewTab", "entryPrevious", "entryNext"];
+        const outside = controls.filter(id => {
+          const bounds = document.getElementById(id).getBoundingClientRect();
+          return bounds.width < 44 || bounds.height < 44 || bounds.left < 0 || bounds.right > innerWidth;
+        });
+        const next = document.querySelector("#entryNext");
+        next.scrollIntoView({ block: "center" });
+        const box = next.getBoundingClientRect();
+        return {
+          width: document.documentElement.scrollWidth,
+          outside,
+          activeTab: document.querySelector(".disk-sidebar [aria-current=page]").getBoundingClientRect().right <= innerWidth,
+          hit: document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === next
+        };
+      });
+      assert.deepEqual(layout, { width, outside: [], activeTab: true, hit: true }, "directory controls must fit and remain usable at " + width);
+    }
+    await page.setViewportSize({ width: 1280, height: 920 });
     await next.focus();
     await page.keyboard.press("Enter");
     await checkPage(601, 1200);

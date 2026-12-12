@@ -362,6 +362,7 @@ function renderBreadcrumb() {
     appendBreadcrumbButton(fragment, part, accumulated);
   }
   els.breadcrumb.replaceChildren(fragment);
+  els.breadcrumb.scrollLeft = els.breadcrumb.scrollWidth;
 }
 
 function appendBreadcrumbButton(fragment, label, targetPath) {
@@ -394,7 +395,7 @@ function renderTreemap() {
     return;
   }
   if (!children.some(item => Number(item.size) > 0)) {
-    if (!els.treemap.childElementCount) renderTreemapEmpty("当前文件夹没有可绘制内容", "空文件夹和 0 字节文件仍会保留在右侧目录列表中。");
+    if (!els.treemap.childElementCount) renderTreemapEmpty("当前文件夹没有可绘制内容", "空文件夹和 0 字节文件可在“目录列表”中查看。");
     return;
   }
 
@@ -892,7 +893,7 @@ function renderScanStatus(drive) {
     els.scanStatus.textContent = drive?.cacheNeedsRefresh
       ? `当前缓存还未包含 ${(drive.monitoredLinks || []).join("、")}，请手动刷新 ${drive.name} 缓存。`
       : drive?.cache
-        ? "正在读取已保存缓存；不会自动检查磁盘变化。"
+        ? "显示上次扫描结果。磁盘内容变化后请手动刷新缓存。"
         : "该磁盘尚无缓存，点击“手动刷新缓存”开始第一次扫描。";
     els.scanStatus.classList.remove("is-error");
     return;
@@ -939,6 +940,9 @@ function syncPolling() {
 }
 
 function installEvents() {
+  const subnav = document.querySelector(".disk-sidebar .fanhao-subnav");
+  if (subnav) subnav.scrollLeft = subnav.scrollWidth;
+  let viewportWidth = window.innerWidth;
   window.addEventListener("hashchange", restoreLocation);
   els.upButton.addEventListener("click", navigateUp);
   els.refreshButton.addEventListener("click", refreshSelectedDrive);
@@ -971,6 +975,12 @@ function installEvents() {
   });
   window.addEventListener("blur", hideContextMenu);
   window.addEventListener("resize", () => {
+    if (viewportWidth !== window.innerWidth) {
+      viewportWidth = window.innerWidth;
+      for (const strip of [subnav, els.breadcrumb]) {
+        if (strip && !strip.contains(document.activeElement)) strip.scrollLeft = strip.scrollWidth;
+      }
+    }
     clearTimeout(state.resizeTimer);
     state.resizeTimer = setTimeout(renderTreemap, 120);
   });
