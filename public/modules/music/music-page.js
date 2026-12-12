@@ -95,9 +95,9 @@ export function createMusicPage(deps) {
   const player = createMusicPlayer({
     getState: () => state,
     callbacks: {
-      onPlay: () => {
+      onPlay: (options) => {
         setPlaybackError("");
-        actions.reportPlayedOnce();
+        actions.reportPlayedOnce(options);
         updatePlaybackUi();
       },
       onPositionReady: () => actions.reportPlayedOnce({ reclaim: false }),
@@ -111,7 +111,7 @@ export function createMusicPage(deps) {
         actions.saveProgressSoon();
       },
       onEnded: ({ stopAfterCurrent }) => {
-        if (stopAfterCurrent && document.hidden) actions.flushProgressKeepalive(0);
+        if (stopAfterCurrent && document.hidden) actions.flushProgressKeepalive(0, { background: true });
         else actions.saveProgressSoon(0, { immediate: true });
         if (stopAfterCurrent || state.music.openingTrackId) {
           updatePlaybackUi();
@@ -130,7 +130,7 @@ export function createMusicPage(deps) {
         updatePlaybackUi();
       },
       onSleepTimerChange: () => updateSleepTimerUi(),
-      onSaveProgress: () => document.hidden ? actions.flushProgressKeepalive() : actions.saveProgressSoon(null, { immediate: true }),
+      onSaveProgress: () => document.hidden ? actions.flushProgressKeepalive(null, { background: true }) : actions.saveProgressSoon(null, { immediate: true }),
       onLyricFollowResume: () => {
         setLyricFollowButtonsVisible(false);
         updateLyricHighlight(true);
@@ -160,10 +160,11 @@ export function createMusicPage(deps) {
         actions.flushProgressKeepalive();
       });
       window.addEventListener("pageshow", event => {
-        actions.resumeProgress();
+        actions.resumeProgress({ hidden: document.hidden });
         if (event.persisted) refreshPlaylistCreationRecovery();
       });
-      document.addEventListener("visibilitychange", () => { if (!document.hidden) actions.resumeProgress(); });
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) actions.resumeProgress({ visibilityOnly: true }); });
+      if (document.hidden) actions.resumeProgress({ hidden: true });
       progressLifecycleInstalled = true;
     }
     if (!visibilityInstalled) {

@@ -10,7 +10,7 @@ import { captureWebAccount } from "../../../platform/accounts/session-context.js
  * @param {object} options
  * @param {() => object} options.getState  返回宿主全局 state（需含 .music 与 .activeView）
  * @param {object} options.callbacks  UI 更新回调
- *   onPlay / onPause / onTimeUpdate / onEnded({ stopAfterCurrent }) / onError(message)
+ *   onPlay({ reclaim }) / onPause / onTimeUpdate / onEnded({ stopAfterCurrent }) / onError(message)
  *   onPositionReady() / onSleepTimerChange() / onSaveProgress() / onLyricFollowResume()
  */
 export function createMusicPlayer({ getState, callbacks = {} }) {
@@ -20,6 +20,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
   let audio = null;
   let audioEventsInstalled = false;
   let playGeneration = 0;
+  let reclaimOnPlay = true;
   let metadataLoaded = false;
   let restoreSavedPosition = false;
   let previewPositionMs = null;
@@ -60,7 +61,9 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
       previewPositionMs = null;
       music().playing = true;
       startVisualizer();
-      callbacks.onPlay && callbacks.onPlay();
+      const reclaim = reclaimOnPlay;
+      reclaimOnPlay = true;
+      callbacks.onPlay?.({ reclaim });
     });
     audio.addEventListener("pause", () => {
       if (discardStaleRetry() || sourceDiscarded || !audio.paused) return;
@@ -117,7 +120,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     installMediaSessionHandlers();
   }
 
-  function play() {
+  function play({ reclaim = true } = {}) {
     ensureAudio();
     discardStaleRetry();
     sourceDiscarded = false;
@@ -138,6 +141,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
       // progress flush during the reload must not persist its unloaded zero.
       if (Number.isFinite(position) && position > 0) audio.currentTime = position;
     }
+    reclaimOnPlay = reclaim;
     audio.play().catch((error) => {
       // A source change or a later playback intent can reject an older play().
       // That promise no longer owns the current track's error surface.
@@ -175,7 +179,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     audio.pause();
   }
 
-  function load(track, autoplay) {
+  function load(track, autoplay, playOptions) {
     ensureAudio();
     sourceDiscarded = false;
     // An initial seek also installs a native default start. It must not carry
@@ -200,7 +204,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     }
     callbacks.onError && callbacks.onError("");
     updateMediaSession();
-    if (autoplay) play();
+    if (autoplay) play(playOptions);
   }
 
   function seek(seconds) {

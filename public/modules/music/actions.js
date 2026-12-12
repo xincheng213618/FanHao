@@ -82,7 +82,8 @@ export function createMusicActions({ state, api, player, view, router, showError
   let progressSession = null;
   let playedReport = null;
   let progressClockRequest = null;
-  let progressHidden = false;
+  let progressHidden = null;
+  let progressClaimRequired = false;
   let playlistDialogReturnFocus = null;
   const creatingPlaylists = new Set();
   let playlistReceiptRead = null;
@@ -118,7 +119,9 @@ export function createMusicActions({ state, api, player, view, router, showError
     onError(error, record) {
       if (error?.code === "MUSIC_PROGRESS_SESSION_EXPIRED" && record) {
         resumePositions.expire(record);
-        if (record.trackId === music().current?.id && record.progressSessionId === progressSession?.id) void refreshProgressClock();
+        // An old document's expiry receipt can arrive after it becomes visible.
+        // Only an explicit play or seek may reclaim such a session.
+        if (!progressClaimRequired && record.trackId === music().current?.id && record.progressSessionId === progressSession?.id) void refreshProgressClock();
       } else if (["MUSIC_PROGRESS_QUEUE_FULL", "MUSIC_PLAYED_QUEUE_FULL", "MUSIC_PROGRESS_KEEPALIVE_FULL", "MUSIC_PROGRESS_CAPACITY"].includes(error?.code)) {
         showError(error);
       }
@@ -711,12 +714,15 @@ export function createMusicActions({ state, api, player, view, router, showError
     music().openingTrackId = trackId;
     setRequestStatus(request, "正在打开歌曲");
     view.setTrackOpeningState(trackId);
+    const background = progressHidden;
     let data;
+    let trackAccount;
     try {
       const resumeRead = resumePositions.atRead(trackId, captureWebAccount());
       data = await api.getTrack(trackId, musicListParams(), controller.signal);
       if (isCurrent() && data?.track?.id) {
-        const resumeMs = resumePositions.positionFor(resumeRead, data.track.id, captureWebAccount());
+        trackAccount = captureWebAccount();
+        const resumeMs = resumePositions.positionFor(resumeRead, data.track.id, trackAccount);
         if (resumeMs !== null) data = { ...data, track: { ...data.track, positionMs: resumeMs } };
       }
     } catch (error) {
@@ -752,7 +758,15 @@ export function createMusicActions({ state, api, player, view, router, showError
     settleRequestStatus(request, "");
     playReportSession += 1;
     cancelProgressClock();
-    progressSession = createMusicProgressSession(data.track.id, "", data.serverClockMs);
+    // Advancing the queue in the background is not a new user claim. A fresh
+    // detail GET must not outrank another tab or extend the original lifetime.
+    const hidden = background || progressHidden;
+    const source = hidden?.account && hidden.account.owner === trackAccount.owner && hidden.account.revision === trackAccount.revision
+      ? hidden.source : null;
+    progressSession = source?.trackId === data.track.id
+      ? source
+      : createMusicProgressSession(data.track.id, "", source?.startedAt ?? data.serverClockMs);
+    progressClaimRequired = Boolean(source || progressHidden);
     playedReport = null;
     music().playReportedTrackId = "";
     music().lyricFollowPaused = false;
@@ -778,7 +792,7 @@ export function createMusicActions({ state, api, player, view, router, showError
       music().queue = [data.track];
     }
     if (!resumedSavedQueue) rememberLastTrack(data.track);
-    player.load(data.track, trackOpenAutoplay);
+    player.load(data.track, trackOpenAutoplay, { reclaim: !source });
     releaseTrackOpen();
     view.setTrackOpeningState("");
     if (state.activeView === "music") {
@@ -2251,20 +2265,23 @@ export function createMusicActions({ state, api, player, view, router, showError
     // Every explicit play can reclaim ownership from another document. The
     // original played receipt remains stable across pause/resume and retries.
     if (reclaim) void refreshProgressClock();
-    const record = captureProgressRecord();
+    const record = captureProgressRecord(null, "play");
     const reportKey = record ? `${playReportSession}:${record.trackId}` : "";
     if (!record || music().playReportedTrackId === record.trackId) return;
     playedReport ||= createMusicPlayedReport(progressSession);
     progressWriter.reportPlayed({ ...record, ...playedReport, reportKey, session: playReportSession });
   }
 
-  function captureProgressRecord(positionOverride = null) {
+  function captureProgressRecord(positionOverride = null, activity = "") {
+    if (activity && progressHidden?.departed) return null;
     const track = music().current;
     const audio = player.getAudio();
     if (!track || !audio) return null;
     const currentTime = positionOverride === null && !audio.ended ? player.progressPosition() : 0;
     if (currentTime === null) return null;
     const account = captureWebAccount();
+    const previous = progressHidden?.account;
+    if (previous && (previous.owner !== account.owner || previous.revision !== account.revision)) return null;
     const record = {
       trackId: track.id,
       webAccountOwner: account.owner,
@@ -2274,6 +2291,13 @@ export function createMusicActions({ state, api, player, view, router, showError
         : Number(positionOverride || 0),
       durationMs: Math.round((Number.isFinite(audio.duration) ? audio.duration : 0) * 1000) || track.durationMs || 0
     };
+    // visibilitychange may be the last opportunity to flush, or the start of
+    // hours of listening. Resume delivery only, never a new owner claim.
+    if (activity && progressHidden?.source && progressSession && !progressHidden.resumed) {
+      if (activity !== "play" && progressHidden.session === playReportSession && progressHidden.positionMs === record.positionMs) return null;
+      progressHidden.resumed = true;
+      progressWriter.resume();
+    }
     const captured = progressSession?.trackId === track.id ? progressSession.capture(record) : record;
     resumePositions.remember(captured);
     return captured;
@@ -2309,6 +2333,7 @@ export function createMusicActions({ state, api, player, view, router, showError
       const next = createMusicProgressSession(trackId, "", data?.progressSessionStartedAt, data?.progressSessionId);
       if (!next) return;
       if (next.id !== progressSession?.id) progressSession = next;
+      progressClaimRequired = false;
       saveProgressSoon(null, { immediate: true });
     } catch {
       // Retain the captured owner; a failed refresh must not relabel old work.
@@ -2317,19 +2342,30 @@ export function createMusicActions({ state, api, player, view, router, showError
     }
   }
 
-  function flushProgressKeepalive(positionOverride = null) {
-    progressHidden = true;
+  function flushProgressKeepalive(positionOverride = null, { background = false } = {}) {
+    if (progressHidden?.departed) return;
     cancelProgressClock();
-    progressWriter.flushKeepalive(captureProgressRecord(positionOverride));
+    progressClaimRequired = true;
+    const record = captureProgressRecord(positionOverride);
+    const source = progressHidden?.source || progressSession;
+    const account = progressHidden?.account || (music().current && captureWebAccount());
+    progressHidden = { departed: !background, account, source, session: playReportSession, positionMs: record?.positionMs, resumed: false };
+    progressWriter.flushKeepalive(record);
   }
 
-  function resumeProgress() {
-    progressHidden = false;
+  function resumeProgress({ visibilityOnly = false, hidden = false } = {}) {
+    if (visibilityOnly && progressHidden?.departed) return;
+    if (hidden) {
+      if (progressHidden) progressHidden.departed = false;
+      else progressHidden = { resumed: true };
+      return;
+    }
+    progressHidden = null;
     progressWriter.resume();
   }
 
   function saveProgressSoon(positionOverride = null, { immediate = false } = {}) {
-    const record = captureProgressRecord(positionOverride);
+    const record = captureProgressRecord(positionOverride, "progress");
     if (!record) return;
     const elapsed = Date.now() - lastProgressSavedAt;
     const delay = Math.max(700, 10000 - Math.max(0, elapsed));

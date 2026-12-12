@@ -373,6 +373,165 @@ export async function runMusicProgressFixture({ legacy = false, sourceOverrides 
       } finally { oldClock.release(); await page.close(); }
     });
 
+    await run("hidden playback keeps saving on its original session through a delayed keepalive and a song switch", async test => {
+      const page = await newPage(test);
+      let leave;
+      try {
+        await open(page, "A"); await play(page, 15);
+        await until(() => saved(test, "A").playCount === 1, "playing must be confirmed before hiding");
+        await stable(test);
+        const owner = test.committed.at(-1).body.progressSessionId;
+        leave = hold(test, entry => entry.path.endsWith("/progress"));
+        await hidden(page, true); await requested(leave);
+        const before = test.received.length;
+        await page.evaluate(() => { __holdWriteTimers = true; });
+        await position(page, 15); await position(page, 15);
+        assert.equal(await page.evaluate(() => __blockedWriteTimers.size), 0, "stationary media events cannot restart the hidden writer");
+        await position(page, 95); await releaseTimers(page);
+        await until(() => saved(test, "A").positionMs === 95000, "continuing playback must save while visibility remains hidden");
+        assert.equal(test.received.length, before + 1);
+        assert.equal(test.received.at(-1).body.progressSessionId, owner);
+        assert.equal((await packets(page)).at(-1).keepalive, false);
+        leave.release(); await completed(leave);
+        assert.equal(leave.entry.result.progressApplied, false, "a late keepalive must not rewind background playback");
+        await position(page, 102, true);
+        await until(() => saved(test, "A").positionMs === 102000, "hidden pause must save immediately");
+        await open(page, "B"); await play(page, 35); await position(page, 39, true);
+        await open(page, "A");
+        await until(() => saved(test, "B").positionMs === 39000 && saved(test, "B").playCount === 1, "the background song must retain its own progress and play count");
+        assert.equal((await audioState(page)).currentTime, 102);
+        await hidden(page, false); await stable(test);
+        assert.equal(saved(test, "A").playCount, 1);
+        assert.equal(saved(test, "B").playCount, 1);
+        assert.equal(test.requests.filter(entry => entry.path.endsWith("/progress-session")).length, 1, "background playback must not reserve another owner");
+      } finally { leave?.release(); await page.close(); }
+    });
+
+    await run("hidden playback cannot reclaim a retired session or resume a departed document before pageshow", async test => {
+      const page = await newPage(test);
+      let newer;
+      try {
+        await open(page, "A"); await play(page, 12);
+        await until(() => saved(test, "A").playCount === 1, "the first player must own the song");
+        await stable(test);
+        const oldOwner = test.committed.at(-1).body.progressSessionId;
+        await hidden(page, true);
+        newer = await newPage(test); await open(newer, "A"); await play(newer, 90);
+        await until(() => saved(test, "A").positionMs === 90000 && saved(test, "A").playCount === 2, "a second player must take ownership");
+        await stable(test);
+        await play(page, 25); await position(page, 33, true);
+        await until(() => test.committed.some(entry => entry.body.positionMs === 33000), "the old player must submit its own captured position");
+        const stale = test.committed.find(entry => entry.body.positionMs === 33000);
+        assert.equal(stale.body.progressSessionId, oldOwner); assert.equal(stale.result.progressApplied, false);
+        assert.equal(saved(test, "A").positionMs, 90000);
+        await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+        await stable(test);
+        const before = test.requests.length;
+        await hidden(page, false); await play(page, 45); await position(page, 46, true);
+        await stable(test);
+        assert.equal(test.requests.length, before, "visibility and late media events cannot undo pagehide");
+        await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+        await play(page, 55); await position(page, 55, true);
+        await until(() => saved(test, "A").positionMs === 55000, "explicit playback after pageshow can reclaim the song");
+        assert.equal(saved(test, "A").playCount, 2);
+      } finally { await page.close(); await newer?.close(); }
+    });
+
+    await run("hidden playback cannot acquire a newer cursor by reopening songs", async test => {
+      test.serverNow = Date.now();
+      const page = await newPage(test);
+      try {
+        await open(page, "A"); await play(page, 15);
+        await until(() => saved(test, "A").playCount === 1, "establish the original player");
+        await stable(test);
+        const first = test.committed.at(-1).body;
+        await hidden(page, true); await stable(test);
+        for (const trackId of ["A", "B"]) {
+          const owner = test.store.claimProgressSession(trackId);
+          const updated = test.store.saveProgressOutcome(trackId, { ...owner, progressSequence: 1, positionMs: 90000, durationMs: 180000 });
+          assert.equal(updated.progressApplied, true);
+        }
+        test.serverNow += 5000;
+        for (const trackId of ["B", "A"]) {
+          await open(page, trackId); await play(page, 42); await position(page, 42, true);
+          await until(() => test.committed.some(entry => entry.trackId === trackId && entry.body.positionMs === 42000), "the background player must submit a fenced sample");
+          const stale = test.committed.find(entry => entry.trackId === trackId && entry.body.positionMs === 42000);
+          fence(stale.body);
+          assert.equal(stale.result.progressApplied, false, "a later track GET is not permission to take ownership");
+          assert(stale.body.progressSessionStartedAt <= first.progressSessionStartedAt);
+          if (trackId === "A") {
+            assert.equal(stale.body.progressSessionId, first.progressSessionId);
+            assert(stale.body.progressSequence > first.progressSequence);
+          }
+          assert.equal(saved(test, trackId).positionMs, 90000);
+        }
+        await hidden(page, false); await position(page, 48, true); await stable(test);
+        assert.equal(saved(test, "A").positionMs, 90000, "visibility alone must not reclaim the song");
+        assert.deepEqual([saved(test, "A").playCount, saved(test, "B").playCount], [2, 1]);
+      } finally { await page.close(); }
+    });
+
+    await run("hidden playback starting a delayed song cannot reclaim it when visibility returns mid-read", async test => {
+      const page = await newPage(test), detail = hold(test, entry => entry.path === "/api/music/tracks/B");
+      try {
+        await open(page, "A"); await play(page, 15);
+        await until(() => saved(test, "A").playCount === 1, "the outgoing song must be playing");
+        await stable(test); await hidden(page, true);
+        const opening = page.evaluate(() => fixture.page.openTrack("B", { autoplay: true, skipRoute: true }));
+        await requested(detail);
+        const owner = test.store.claimProgressSession("B");
+        test.store.saveProgressOutcome("B", { ...owner, progressSequence: 1, positionMs: 90000, durationMs: 180000 });
+        await hidden(page, false); detail.release(); await opening;
+        await position(page, 42, true);
+        await until(() => saved(test, "B").playCount === 1, "the delayed autoplay still contributes its own played receipt");
+        await stable(test);
+        assert.equal(saved(test, "B").positionMs, 90000, "the background autoplay must not acquire a new owner on return");
+        assert(!test.requests.some(entry => entry.path === "/api/music/tracks/B/progress-session"));
+        await play(page, 48); await position(page, 48, true);
+        await until(() => saved(test, "B").positionMs === 48000, "a later explicit play must still be able to claim the song");
+        assert.equal(saved(test, "B").playCount, 1);
+      } finally { detail.release(); await page.close(); }
+    });
+
+    for (const identity of ["owner", "revision"]) await run(`hidden playback ignores late metadata after an account ${identity} change`, async test => {
+      const page = await newPage(test, { deferMetadata: true });
+      try {
+        await open(page, "A"); await play(page, 0); await hidden(page, true);
+        await page.evaluate(identity => {
+          const account = window.__fanhaoWebAccountContext;
+          account[identity] = "new-synthetic-account";
+          if (identity === "revision") localStorage.setItem("fanhao.web.accountRevision.v1", account.revision);
+          __audios[0].metadata();
+        }, identity);
+        await position(page, 42, true);
+        await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pagehide")));
+        await stable(test);
+        assert.equal(test.received.length, 0, "an unready song still belongs to the account that hid it");
+      } finally { await page.close(); }
+    });
+
+    await run("hidden playback cannot renew an expired cursor from a late response on return", async test => {
+      const page = await newPage(test);
+      let expired;
+      try {
+        await open(page, "A"); await play(page, 15);
+        await until(() => saved(test, "A").playCount === 1, "play must precede the background interval");
+        await stable(test); await hidden(page, true); await stable(test);
+        advanceClock(test, test.committed.at(-1).body.progressSessionStartedAt + 24 * 60 * 60 * 1000 + 1);
+        const owner = test.store.claimProgressSession("A");
+        test.store.saveProgressOutcome("A", { ...owner, progressSequence: 1, positionMs: 90000, durationMs: 180000 });
+        expired = hold(test, entry => entry.body.positionMs === 70000);
+        await position(page, 70, true); await requested(expired);
+        await hidden(page, false); expired.release();
+        await until(() => expired.entry.result?.code === "MUSIC_PROGRESS_SESSION_EXPIRED", "the old cursor must retain its original expiry");
+        await position(page, 72, true); await stable(test);
+        assert.equal(saved(test, "A").positionMs, 90000, "a late expiration must not reclaim a newer document's progress");
+        await play(page, 73); await position(page, 73, true);
+        await until(() => saved(test, "A").positionMs === 73000, "explicit playback must still renew the expired cursor");
+        assert.equal(saved(test, "A").playCount, 1);
+      } finally { expired?.release(); await page.close(); }
+    });
+
     await run("pageshow resumes bounded writer work without replaying played receipt", async test => {
       const page = await newPage(test);
       try {
@@ -510,6 +669,12 @@ async function play(page, seconds, { holdTimers = false } = {}) { await page.eva
 async function releaseTimers(page) { await page.evaluate(() => { __holdWriteTimers = false; const timers = [...__blockedWriteTimers.values()]; __blockedWriteTimers.clear(); for (const value of timers) value.callback(...value.args); }); }
 async function untilBrowserOwner(page, id) { await page.waitForFunction(id => window.__lastClaimOwner === id, id); }
 async function position(page, seconds, pause = false) { await page.evaluate(({ seconds, pause }) => { __audios[0].currentTime = seconds; __audios[0].dispatchEvent(new Event("timeupdate")); if (pause) __audios[0].pause(); }, { seconds, pause }); }
+async function hidden(page, value) {
+  await page.evaluate(value => {
+    Object.defineProperty(document, "hidden", { value, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, value);
+}
 async function audioState(page) { return page.evaluate(() => ({ current: window.fixture?.state.music.current?.id || new URL(__audios[0].src).pathname.split("/").at(-1), src: __audios[0].src, currentTime: __audios[0].currentTime, paused: __audios[0].paused, loads: __audios[0].loads })); }
 async function packets(page) { return page.evaluate(() => JSON.parse(localStorage.getItem(__packetsKey) || "[]")); }
 async function requested(gate) { await until(() => gate.used, "controlled actual music request did not arrive"); }
