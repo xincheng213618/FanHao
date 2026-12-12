@@ -4,7 +4,7 @@ import path from "node:path";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { mediaClassificationSearch } from "../lib/work-traits.js";
+import { matchesWorkTraitFilter, mediaClassificationSearch } from "../lib/work-traits.js";
 import { baseWorkFilter } from "../public/modules/fanhao/work-filter-condition.js";
 
 const root = fileURLToPath(new URL("../public/", import.meta.url));
@@ -73,7 +73,7 @@ function traitFacets(items) {
 function matches(work, filter) {
   const base = baseWorkFilter(filter);
   if (base !== filter) return !matches(work, base);
-  if (filter.startsWith("tag:")) return work.traits.tags.includes(decodeURIComponent(filter.slice(4)));
+  if (filter.startsWith("tag:")) return matchesWorkTraitFilter(work.traits, filter);
   if (filter === "favorite") return work.favorite;
   if (filter === "hasMagnet") return work.availability.hasMagnet;
   if (filter === "localMarkedA") return work.localMarkers?.includes("A") === true;
@@ -487,6 +487,19 @@ try {
   assert.equal(await page.locator("#sortSelect").inputValue(), "title");
   assert.deepEqual(await page.evaluate(() => [localStorage.getItem("fanhao.showMissingLocalWorks"),
     localStorage.getItem("fanhao.showCompilationWorks")]), ["1", "0"], "opening a link must not rewrite browser preferences");
+  const aliasSearch = new URL("/fanhao", address);
+  const aliasFilter = `tag:${encodeURIComponent("美少女電影")}`;
+  aliasSearch.search = new URLSearchParams({ q: "测试", filter: aliasFilter });
+  await page.goto(aliasSearch.href);
+  const selectedAlias = page.locator(`.browse-trait-chip[data-work-filter="${aliasFilter}"]`);
+  await selectedAlias.waitFor();
+  assert.equal(await selectedAlias.getAttribute("aria-pressed"), "true");
+  assert.equal(await selectedAlias.getAttribute("aria-label"), "美少女电影，26 部");
+  assert.equal(await page.locator('.browse-trait-chip').filter({ hasText: "美少女电影" }).count(), 1);
+  await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
+  await selectedAlias.click();
+  await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
+  assert.equal(new URL(page.url()).searchParams.has("filter"), false, "the selected alias can be removed with one click");
   const specialSearch = new URL("/fanhao", address);
   specialSearch.search = new URLSearchParams({ q: "测试", filter: `tag:${encodeURIComponent(specialTag)},unknown-filter`, sort: "invalid" });
   await page.goto(specialSearch.href);

@@ -25,6 +25,7 @@ import { createReadRecoveryPanel, createSearchRecoveryPanel } from "./modules/fa
 import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261210-quick-filters";
 import { baseWorkFilter, excludedWorkFilter } from "./modules/fanhao/work-filter-condition.js";
 import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, QUICK_EDITION_FILTERS, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261210-quick-filters";
+import { prepareWorkTagFilters } from "./modules/fanhao/work-tags.js";
 import { createPersonWorkSort, syncPersonWorkSort } from "./modules/fanhao/person-work-sort.js?v=20261209-popularity-sort";
 import { createLatestRequestGate } from "./modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
 import { adminUrl } from "./js/admin-navigation.js?v=20260727-admin-merge-01";
@@ -2455,7 +2456,8 @@ function visibleWorks() {
   });
 }
 
-function selectWorkCards(works, { query = "", filters, sortMode = state.sortMode }) {
+function selectWorkCards(works, { query = "", filters = [], sortMode = state.sortMode }) {
+  const matchTags = prepareWorkTagFilters(filters.map(baseWorkFilter));
   return selectVisibleWorks(works, {
     query,
     filters,
@@ -2465,15 +2467,15 @@ function selectWorkCards(works, { query = "", filters, sortMode = state.sortMode
     includesText,
     workSearchText: (work) => `${workInfoSearchText(work)} ${workPersonSearchText(work)}`,
     isCompilation: isCompilationWork,
-    matchesFilter: clientWorkMatchesFilter,
+    matchesFilter: (work, filter) => clientWorkMatchesFilter(work, filter, matchTags),
     compareTitle: compareWorkTitle
   });
 }
 
-function clientWorkMatchesFilter(work, filter) {
+function clientWorkMatchesFilter(work, filter, matchTags) {
   const base = baseWorkFilter(filter);
-  if (base !== filter) return !clientWorkMatchesFilter(work, base);
-  const traitMatch = workMatchesTraitFilter(work, filter);
+  if (base !== filter) return !clientWorkMatchesFilter(work, base, matchTags);
+  const traitMatch = workMatchesTraitFilter(work, filter, matchTags);
   if (traitMatch !== null) return traitMatch;
   if (filter === "playable") return work.playableCount > 0;
   if (filter === "favorite") return work.favorite;

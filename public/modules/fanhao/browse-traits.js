@@ -1,4 +1,7 @@
 import { baseWorkFilter, excludedWorkFilter } from "./work-filter-condition.js";
+import { canonicalTag, createWorkTagCounter, matchesWorkTagFilter, tagFilterName } from "./work-tags.js";
+
+export { tagFilterName };
 
 const VERSION_FILTERS = [
   ["uncensored", "无码"],
@@ -31,53 +34,53 @@ export function tagFilterValue(name) {
   return `tag:${encodeURIComponent(String(name || "").trim())}`;
 }
 
-export function tagFilterName(filter) {
-  if (!String(filter || "").startsWith("tag:")) return null;
-  try { return decodeURIComponent(filter.slice(4)).trim() || null; }
-  catch { return null; }
-}
-
 export function traitFilterLabel(filter) {
   return editionLabels.get(filter) || tagFilterName(filter);
 }
 
-export function workMatchesTraitFilter(work, filter) {
+export function workMatchesTraitFilter(work, filter, matchTags = matchesWorkTagFilter) {
   if (filter === "ltx") return Boolean(work?.traits?.flags?.ltx || work?.traits?.flags?.ltxLocal);
   if (editionLabels.has(filter)) return work?.traits?.flags?.[filter] === true;
-  if (String(filter).startsWith("tag:")) {
-    const name = tagFilterName(filter);
-    return Boolean(name && work?.traits?.tags?.includes(name));
-  }
-  return null;
+  return String(filter).startsWith("tag:") ? matchTags(work?.traits?.tags, filter) : null;
 }
 
 export function loadedTraitFacets(works = []) {
-  const tags = new Map();
+  const tags = createWorkTagCounter();
   const editions = new Map();
   for (const work of works) {
-    for (const name of new Set((work?.traits?.tags || []).filter((tag) => typeof tag === "string" && tag.trim()))) {
-      tags.set(name, (tags.get(name) || 0) + 1);
-    }
+    tags.add(work?.traits?.tags);
     for (const [key] of EDITION_FILTERS) {
       if (workMatchesTraitFilter(work, key)) editions.set(key, (editions.get(key) || 0) + 1);
     }
   }
   return {
     total: works.length,
-    tags: [...tags].map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "zh-Hans")),
+    tags: tags.result(),
     editions: EDITION_FILTERS.filter(([key]) => editions.has(key))
       .map(([key, name]) => ({ key, name, count: editions.get(key) }))
   };
 }
 
 export function createBrowseTraitControls({ facets, filters = [], toggle, loadedOnly = false, showResultTotal = true, allowExclusion = false }) {
-  const tags = new Map((facets?.tags || []).map((item) => [String(item.name), item]));
+  const tags = new Map();
+  for (const item of facets?.tags || []) {
+    const name = canonicalTag(item.name);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    const tag = tags.get(key) || { name, value: tagFilterValue(name), count: 0 };
+    tag.count += Number(item.count) || 0;
+    tags.set(key, tag);
+  }
   const editions = new Map((facets?.editions || []).filter((item) => editionLabels.has(item.key)).map((item) => [item.key, item]));
   // Both surfaces keep the shared controls available when their count is zero.
   for (const filter of [...QUICK_EDITION_FILTERS, ...filters.map(baseWorkFilter)]) {
     const name = tagFilterName(filter);
-    if (name && !tags.has(name)) tags.set(name, { name, count: 0 });
+    // Preserve the actual URL token for toggle/removal even when the facet
+    // label was normalized or came from a different spelling.
+    if (name) {
+      const key = name.toLowerCase();
+      tags.set(key, { ...(tags.get(key) || { name, count: 0 }), value: filter });
+    }
     if (editionLabels.has(filter) && !editions.has(filter)) editions.set(filter, { key: filter, count: 0 });
   }
   const root = document.createElement("section");
@@ -133,6 +136,6 @@ export function createBrowseTraitControls({ facets, filters = [], toggle, loaded
     addRow(label, options.filter(([key]) => editions.has(key))
       .map(([key, name]) => ({ ...editions.get(key), name, value: key })));
   }
-  addRow("内容标签", [...tags.values()].map((item) => ({ ...item, value: tagFilterValue(item.name) })));
+  addRow("内容标签", [...tags.values()]);
   return root;
 }

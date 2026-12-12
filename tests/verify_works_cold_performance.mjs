@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { readFileSync } from "node:fs";
 import { normalizeWorkCode, workCodeKey } from "../lib/code-parser.js";
-import { deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, summarizeWorkTraits } from "../lib/work-traits.js";
+import { deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits } from "../lib/work-traits.js";
 import { createActorMovieService } from "../src/modules/fanhao/server/people/actor-movie-service.js";
 import { prewarmLocalMetadataBeforeListen } from "../src/modules/fanhao/server/runtime.js";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
@@ -1149,9 +1149,9 @@ async function verifyHistoryOwnerLookup() {
 const LEGACY_PERSON_LIST_FROM_WORKS = String.raw`  function listFromWorksPayload(sourceWorks, url, extra = {}, options = {}) {
     const filter = extra.filter || url.searchParams.get("filter") || "all";
     const sort = url.searchParams.get("sort") || "releaseDesc";
-    const matchesFilter = options.lightweightInfo ? lightweightWorkMatchesFilter : workMatchesFilter;
     const visibleWorks = workClassificationService.filterForRequest(sourceWorks, url, filter);
     const filters = requestedFilters(filter);
+    const matchesFilter = prepareWorkFilters(filters, options.lightweightInfo);
     const matchedWorks = filters.length
       ? visibleWorks.filter((work) => filters.every((item) => matchesFilter(work, item)))
       : visibleWorks;
@@ -1244,7 +1244,7 @@ function personSourceFactories(legacy = false, observeBudget = () => {}) {
     createHash, randomUUID, classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS,
     createPersonWorkMatcher, isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr,
     baseWorkFilter, createWorkTitleMatcher, createWorkSorter, normalizeWorkSortMode, deriveWorkTraits,
-    isTraitFilter: isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, summarizeWorkTraits,
+    isTraitFilter: isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits,
     createWeightedCacheBudget(...args) {
       const budget = createWeightedCacheBudget(...args);
       if (args[0] === 4_000_000) observeBudget(budget);

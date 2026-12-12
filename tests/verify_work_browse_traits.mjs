@@ -686,6 +686,23 @@ for (const [mode, call] of Object.entries(modes)) {
     assert.equal(tagCount(reduced, "美少女电影"), 0);
   });
 
+  check(`${mode}: equivalent tag spellings share counts and edits invalidate the selection`, () => {
+    const env = fixture();
+    env.rows.get("work-0").trait_tags.push("Camera Lens", "CAMERA LENS");
+    env.rows.get("work-2").trait_tags.push("camera lens");
+    env.rows.get("work-3").trait_tags.push("CAMERA LENS");
+    const selected = () => call(env, request(`${tagFilter("ＣＡＭＥＲＡ   lens")},${tagFilter("眼鏡")}`));
+    const both = selected();
+    assert.deepEqual(both.works.map(work => work.id), ["work-0", "work-2"]);
+    assert.deepEqual(both.traitFacets.tags.filter(tag => tag.name.toLowerCase() === "camera lens"),
+      [{ name: "Camera Lens", count: 2 }]);
+    env.rows.get("work-0").trait_tags = ["眼鏡"];
+    env.state.stamp++;
+    const fresh = selected();
+    assert.deepEqual(fresh.works.map(work => work.id), ["work-2"]);
+    assert.equal(tagCount(fresh, "camera lens"), 1);
+  });
+
   check(`${mode}: commas in labels remain one encoded filter token`, () => {
     const env = fixture();
     const payload = call(env, request(`${tagFilter("制服,眼镜")},uncensored`));

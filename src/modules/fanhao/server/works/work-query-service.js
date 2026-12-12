@@ -5,7 +5,7 @@ import { baseWorkFilter } from "../../../../../public/modules/fanhao/work-filter
 import { createWorkSorter } from "./work-sorter.js";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "./work-cache-budget.js";
 import { createWorkTitleMatcher } from "./work-title-search.js";
-import { deriveWorkTraits, isWorkTraitFilter as isTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
+import { deriveWorkTraits, isWorkTraitFilter as isTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
 
 const LIST_PAGE_CACHE_LIMIT = 96;
 const SEARCH_PAGE_CACHE_LIMIT = 192;
@@ -179,8 +179,15 @@ export function createWorkQueryService({
     return result;
   }
 
+  function prepareWorkFilters(filters, lightweight = false) {
+    const matchTags = prepareWorkTagFilters(filters);
+    const matches = lightweight ? lightweightWorkMatchesFilter : workMatchesFilter;
+    return (work, filter, stamp) => isTraitFilter(filter)
+      ? matchesWorkTraitFilter(traitsForWork(work, stamp), filter, matchTags) === true
+      : matches(work, filter, stamp);
+  }
+
   function workMatchesFilter(work, filter, stamp) {
-    if (isTraitFilter(filter)) return matchesWorkTraitFilter(traitsForWork(work, stamp), filter) === true;
     switch (filter) {
       case "localOnly":
         return !work.missingLocal;
@@ -287,7 +294,6 @@ export function createWorkQueryService({
   }
 
   function lightweightWorkMatchesFilter(work, filter, stamp) {
-    if (isTraitFilter(filter)) return matchesWorkTraitFilter(traitsForWork(work, stamp), filter) === true;
     switch (filter) {
       case "localOnly": return !work.missingLocal;
       case "missingLocal": return Boolean(work.missingLocal);
@@ -509,13 +515,13 @@ export function createWorkQueryService({
   function loadListFromWorksPayload(sourceWorks, url, extra, options, filterContext) {
     const filter = extra.filter || url.searchParams.get("filter") || "all";
     const sort = url.searchParams.get("sort") || "releaseDesc";
-    const matchesFilter = options.lightweightInfo ? lightweightWorkMatchesFilter : workMatchesFilter;
     const cached = filterContext ? derivedBudget.read(filterContext.cache, filterContext.key) : null;
     let matchedWorks = cached && cached.sourceWorks === sourceWorks ? cached.works : null;
     let cacheable = false;
     if (!matchedWorks) {
       const visibleWorks = workClassificationService.filterForRequest(sourceWorks, url, filter);
       const filters = requestedFilters(filter);
+      const matchesFilter = prepareWorkFilters(filters, options.lightweightInfo);
       const stamp = filters.length || options.titleQuery ? currentStamp() : "";
       const matchesTitle = options.titleQuery
         ? createWorkTitleMatcher(options.titleQuery, work => compactFacetRow(work, stamp)?.code)
@@ -666,8 +672,9 @@ export function createWorkQueryService({
       const scopedWorks = scoped.works;
       cacheable = scoped.cacheable !== false;
       if (cacheable && workInfoReadCacheable()) writeFilterCache(listSourceCache, scopedCacheKey, { stamp, works: scopedWorks });
+      const matchesFilter = prepareWorkFilters(filters);
       filtered = filters.length
-        ? measure("filter", () => scopedWorks.filter((work) => filters.every((item) => workMatchesFilter(work, item, stamp))))
+        ? measure("filter", () => scopedWorks.filter((work) => filters.every((item) => matchesFilter(work, item, stamp))))
         : scopedWorks;
       if (cacheable && workInfoReadCacheable() && filters.every((item) => cacheableFilters.has(item) || isTraitFilter(item))) {
         writeFilterCache(listSourceCache, cacheKey, { stamp: filterStamp, works: filtered });
@@ -1086,8 +1093,9 @@ export function createWorkQueryService({
       const key = baseWorkFilter(item);
       return { key, excluded: item !== key, known: cacheableFilters.has(key) || isTraitFilter(key) };
     });
+    const matchesFilter = prepareWorkFilters(conditions.map(({ key }) => key), true);
     const matchesFilters = (work) => conditions.every(({ key, excluded, known }) =>
-      !known || Boolean(lightweightWorkMatchesFilter(work, key, workStamp)) !== excluded);
+      !known || Boolean(matchesFilter(work, key, workStamp)) !== excluded);
     if (!conditions.every(({ known }) => known)) return categoryWorks.filter(matchesFilters);
     // Catalogue changes replace the source. Only personal conditions (including
     // exclusions) need a revision here, so static arrays retain their sort cache.

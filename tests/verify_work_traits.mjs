@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, summarizeWorkTraits } from "../lib/work-traits.js";
+import { loadedTraitFacets, tagFilterValue, workMatchesTraitFilter } from "../public/modules/fanhao/browse-traits.js";
 
 let checks = 0;
 function check(name, callback) {
@@ -41,6 +42,27 @@ check("case folding, width folding and whitespace normalize deduplication", () =
   const traits = deriveWorkTraits({ tags: ["ＯＬ", "ol", " OL ", "眼鏡", "眼镜", "  自定义   标签  "] });
   assert.deepEqual(traits.tags, ["OL", "眼镜", "自定义 标签"]);
   assert.deepEqual(deriveWorkTraits({ tags: ["ol", "ｏｌ", "Ol"] }).tags, ["OL"]);
+});
+
+check("tag links and counts agree across server results and loaded cards", () => {
+  const cards = [
+    { id: 0, traits: { tags: ["Camera Lens", "CAMERA LENS", "眼镜", "眼鏡", "OL"] } },
+    { id: 1, traits: { tags: ["camera lens", "眼镜", "OL"] } },
+    { id: 2, traits: { tags: ["other"] } }
+  ];
+  for (const name of ["ＯＬ", "ol", "眼鏡", "ＣＡＭＥＲＡ  lens"]) {
+    const value = tagFilterValue(name);
+    assert.deepEqual(cards.filter(work => matchesWorkTraitFilter(work.traits, value)).map(work => work.id), [0, 1]);
+    assert.deepEqual(cards.filter(work => workMatchesTraitFilter(work, value)).map(work => work.id), [0, 1]);
+  }
+  for (const value of ["tag:%FF", "tag:%20", "tag:"]) {
+    assert.equal(matchesWorkTraitFilter(cards[0].traits, value), false);
+    assert.equal(workMatchesTraitFilter(cards[0], value), false);
+  }
+  for (const facets of [summarizeWorkTraits(cards, work => work.traits), loadedTraitFacets(cards)]) {
+    assert.deepEqual(Object.fromEntries(facets.tags.map(({ name, count }) => [name, count])),
+      { "Camera Lens": 2, "眼镜": 2, OL: 2, other: 1 });
+  }
 });
 
 for (const name of ["MIDA-744-U.mp4", "ABF-158-UN.mkv", "MIDA-744U.mp4", "MIDA-744UC.mp4", "www.example.test@MIDA-744U.mp4", "sample_UN.mkv", "MIDA-744.uncensored.mp4"]) {
