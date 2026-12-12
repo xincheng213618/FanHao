@@ -132,7 +132,11 @@ export function createNovelProgressWriter({
       }
       void Promise.resolve(receipt).then(
         data => {
-          if (data?.progress) supersedeActiveAutomatic(key, record);
+          if (data?.progress) {
+            // Repeated pagehide events can mirror one active write more than once.
+            retireResumeCandidate(key, record);
+            supersedeActiveAutomatic(key, record);
+          }
           notify(onResult, record, data);
           settleKeepalive(key, request);
         },

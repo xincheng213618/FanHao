@@ -302,35 +302,50 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
       } finally { await page.close(); }
     });
 
-    await run("a failed keepalive mirror cannot override newer saved progress after its normal acknowledgement", async test => {
+    await run("a failed keepalive mirror cannot override newer saved progress after its normal acknowledgement", test => verifyMirrorRecovery(test, false));
+    await run("a failed keepalive mirror cannot override newer saved progress after an earlier mirror succeeded", test => verifyMirrorRecovery(test, true));
+
+    async function verifyMirrorRecovery(test, repeatedHide) {
       const bookA = test.books.get("A"), bookB = test.books.get("B"), page = await newPage(test);
       const first = hold(entry => entry.bookId === bookA && entry.body.scrollRatio > .8);
-      let normal, mirror;
+      let normal, confirmed, mirror;
       try {
         await openChapter(page, bookA, 1);
         await until(() => test.committed.length > 0, "initial progress must commit");
         await stable(test);
         await scrollRatio(page, .84); await requested(first);
-        normal = hold(entry => entry.bookId === bookA && entry.body.progressSequence > first.entry.body.progressSequence);
+        normal = hold(entry => entry.bookId === bookA && entry.body.progressSequence > first.entry.body.progressSequence,
+          repeatedHide ? "Synthetic normal failure" : "");
         await openChapter(page, bookB, 1);
         await settleProgress(page, first); await requested(normal);
         const sequence = normal.entry.body.progressSequence;
-        mirror = hold(entry => entry.bookId === bookA && entry.body.progressSequence === sequence, "Synthetic keepalive mirror failure");
-        await page.evaluate(() => {
+        const sameWrite = entry => entry.bookId === bookA && entry.body.progressSequence === sequence;
+        const hideAndShow = () => page.evaluate(() => {
           dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
           dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
         });
+        confirmed = normal;
+        if (repeatedHide) {
+          confirmed = hold(sameWrite);
+          await hideAndShow();
+          await requested(confirmed);
+          assert.deepEqual(confirmed.entry.body, normal.entry.body);
+        }
+        mirror = hold(sameWrite, "Synthetic keepalive mirror failure");
+        await hideAndShow();
         await requested(mirror);
         assert.deepEqual(mirror.entry.body, normal.entry.body, "pagehide must mirror the exact normal packet");
-        await settleProgress(page, normal);
+        await settleProgress(page, confirmed);
         const { sourceRealm, catalogRevision, chapterId } = normal.entry.body;
         const external = test.store.saveProgress(bookA, { sourceRealm, catalogRevision, chapterId, chapterIndex: 1, scrollRatio: .61 });
-        assert(Date.parse(external.updatedAt) > Date.parse(normal.entry.result.updatedAt));
+        assert(Date.parse(external.updatedAt) > Date.parse(confirmed.entry.result.updatedAt));
         mirror.release();
-        await page.waitForFunction(({ id, sequence }) => __progressReceipts.filter(receipt => receipt.bookId === id && receipt.sequence === sequence).length === 2,
-          { id: bookA, sequence });
+        if (repeatedHide) normal.release();
+        await page.waitForFunction(({ id, sequence, count }) => __progressReceipts.filter(receipt => receipt.bookId === id && receipt.sequence === sequence).length === count,
+          { id: bookA, sequence, count: repeatedHide ? 3 : 2 });
         await frames(page);
         assert.equal(mirror.entry.error, "Synthetic keepalive mirror failure");
+        if (repeatedHide) assert.equal(normal.entry.error, "Synthetic normal failure");
 
         await openChapter(page, bookA, 1);
         const restored = await page.evaluate(() => {
@@ -340,8 +355,8 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
         assert(Math.abs(restored - .61) < .02, `a failed mirror of an acknowledged write must yield to newer stored progress, restored ${restored}`);
         await until(() => test.committed.some(entry => entry.bookId === bookA && entry.body.progressSequence > sequence), "the reader must save its restored position");
         assert(Math.abs(saved(test, "A").scrollRatio - .61) < .02);
-      } finally { first.release(); normal?.release(); mirror?.release(); await page.close(); }
-    });
+      } finally { first.release(); normal?.release(); confirmed?.release(); mirror?.release(); await page.close(); }
+    }
 
     for (const mode of ["pending write", "settled write and stale read", "fresher server read", "explicit start", "account revision changed", "catalog revision changed"]) {
       await run(`quick return: ${mode} keeps the intended chapter position`, async test => {

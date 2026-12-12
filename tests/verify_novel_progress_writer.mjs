@@ -243,6 +243,43 @@ test("a normal acknowledgement retires its failed keepalive mirror in either set
   }
 });
 
+test("one confirmed pagehide mirror retires the same position across repeated hides in either settlement order", async () => {
+  for (const confirmFirst of [true, false]) {
+    const f = fixture({ sendKeepalive(value) {
+      return new Promise((resolve, reject) => f.keepalive.push({ record: value, resolve, reject }));
+    } });
+    f.writer.save(record(1));
+    f.writer.flushKeepalive(); f.writer.resume();
+    f.writer.flushKeepalive(); f.writer.resume();
+    const [first, second] = f.keepalive;
+    assert.equal(first.record, f.normal[0].record);
+    assert.equal(second.record, first.record);
+    if (confirmFirst) await acknowledge(first);
+    second.reject(Object.assign(new Error("second mirror failed"), { status: 503 }));
+    f.normal[0].reject(Object.assign(new Error("normal write failed"), { status: 503 }));
+    await tick();
+    if (!confirmFirst) {
+      assert.equal(f.writer.pendingAutomatic(record(1)), first.record);
+      await acknowledge(first);
+    }
+    assert.equal(f.writer.pendingAutomatic(record(1)), null);
+    assert.equal(f.settled.length, 3);
+  }
+});
+
+test("a late pagehide receipt preserves a newer failed position even after scrolling back", async () => {
+  const f = fixture({ sendKeepalive(value) {
+    return new Promise((resolve, reject) => f.keepalive.push({ record: value, resolve, reject }));
+  } });
+  f.writer.flushKeepalive(record(1, { ratio: 0.8 }));
+  f.writer.resume();
+  f.writer.flushKeepalive(record(2, { ratio: 0.3 }));
+  f.keepalive[1].reject(Object.assign(new Error("latest position failed"), { status: 503 }));
+  await tick();
+  await acknowledge(f.keepalive[0]);
+  assert.equal(f.writer.pendingAutomatic(record(1)), f.keepalive[1].record);
+});
+
 test("an older normal acknowledgement leaves a newer keepalive position available", async () => {
   const f = fixture({ sendKeepalive(value) {
     return new Promise(resolve => f.keepalive.push({ record: value, resolve }));
