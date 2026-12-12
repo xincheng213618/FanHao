@@ -5756,7 +5756,8 @@ export function createMusicViews(deps) {
   function playVisibleCollection(shuffle = false) {
     if (collectionSearchRequest || collectionSearchError || (state.collectionQuery && !collectionDataCurrent())) return;
     const tracks = (Array.isArray(state.data?.tracks) ? state.data.tracks : []).filter((track) => track?.id);
-    const queue = shuffle ? shuffleTrackQueue(tracks) : tracks.map((track) => trackPreferences.clone(track));
+    const queue = shuffle ? shuffleTrackQueue(tracks, Math.random, trackPreferences.clone)
+      : tracks.map(track => trackPreferences.clone(track));
     if (!queue.length) return;
     replaceListQueue(queue);
     rememberPlaybackQueue();

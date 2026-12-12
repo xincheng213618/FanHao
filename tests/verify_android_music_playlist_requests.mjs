@@ -770,6 +770,37 @@ try {
       assert.equal(f.requests.length, before + 3, "cancelled or invalid choices never send a write");
     });
   }
+  await runCase("shuffle saves every song in playback order and restores playlist ownership", async () => {
+    const record = await savedPlaylistQueue(createMusicViews, "preview");
+    record.queue = record.queue.slice(0, 1);
+    const f = await loadedPlaylistFixture(createMusicViews, 3, { record });
+    f.back();
+    assert.deepEqual(savedQueueIds(f), ["P"]);
+    const original = Math.random;
+    try {
+      Math.random = () => 0.6;
+      f.document.querySelector(".music-mobile-playlist-primary-actions .secondary").click();
+    } finally { Math.random = original; }
+    await settle();
+    const detail = f.requests.at(-1);
+    assert.equal(new URL(detail.url).pathname, "/api/music/tracks/P");
+    detail.resolve({ track: { ...playlistTrack("P"), streamUrl: "/media/music/P" } });
+    await settle();
+    assert.deepEqual(queueIds(f), ["P", "B", "A"]);
+    assert.deepEqual(savedQueueIds(f), queueIds(f));
+    assert.deepEqual(f.state.data.tracks.map(track => track.id), ["P", "A", "B"], "shuffle leaves the original list untouched");
+    assert.notEqual(f.state.queue[1], f.state.data.tracks[2]);
+    const restarted = await loadedPlaylistFixture(createMusicViews, 3, { record: f.audit.readPlaybackQueuePreference() });
+    assert.equal(restarted.state.current.id, "P");
+    assert.deepEqual(queueIds(restarted), ["P", "B", "A"]);
+    const before = restarted.requests.length;
+    restarted.audit.moveQueueTrack("A", -1); await settle();
+    assert.equal(restarted.requests.length, before + 1);
+    const order = restarted.requests.at(-1);
+    assert.equal(new URL(order.url).pathname, "/api/music/playlists/" + restarted.playlist.id + "/tracks/order");
+    assert.deepEqual(JSON.parse(order.options.body).trackIds, ["P", "A", "B"]);
+    order.resolve(restarted.receipt(["P", "A", "B"])); await settle();
+  });
   await runCase("library filter preview can play but cannot supply the next page", async () => {
     const f = fixture(createMusicViews, {});
     const load = async favorite => {

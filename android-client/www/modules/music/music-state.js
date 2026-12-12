@@ -145,8 +145,9 @@ export function selectTrackByVersionStrategy(tracks = [], strategy = "smart", fa
   return compact.reduce((best, track) => Number(track.sizeBytes) < Number(best.sizeBytes) ? track : best, compact[0]) || defaultTrack;
 }
 
-export function shuffleTrackQueue(tracks = [], random = Math.random) {
-  const queue = (Array.isArray(tracks) ? tracks : []).filter((track) => track?.id).map((track) => ({ ...track }));
+export function shuffleTrackQueue(tracks = [], random = Math.random, clone = track => ({ ...track })) {
+  // The player also tracks per-object account and preference information.
+  const queue = (Array.isArray(tracks) ? tracks : []).filter(track => track?.id).map(track => clone(track));
   for (let index = queue.length - 1; index > 0; index -= 1) {
     const sample = Number(random());
     const bounded = Number.isFinite(sample) ? Math.min(0.999999, Math.max(0, sample)) : 0;
