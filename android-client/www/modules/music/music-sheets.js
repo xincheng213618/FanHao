@@ -23,7 +23,7 @@ import {
 export function createMusicSheets(deps) {
   const {
     bindTrackPreference,
-    activateSearchResultQueue,
+    playTrackFromList,
     addTrackToPlaylist,
     appendTrackToQueue,
     attachSheetDismissSwipe,
@@ -32,7 +32,6 @@ export function createMusicSheets(deps) {
     downloadTrack,
     els,
     getActiveUrl,
-    openTrack,
     queueTrackNext,
     rememberPlaybackQueue,
     currentPlaylistForAction,
@@ -188,8 +187,7 @@ export function createMusicSheets(deps) {
     if (track) {
       actions.append(trackActionChoice("立即播放", "用这首歌替换当前播放位置。", () => {
         state.trackActionId = "";
-        activateSearchResultQueue(track.id);
-        openTrack(track.id, { autoplay: true }).catch(() => {});
+        playTrackFromList(track.id);
       }, { primary: true, icon: "play-circle" }));
       actions.append(trackActionChoice("下一首播放", "插入到当前歌曲后面。", () => {
         state.trackActionId = "";

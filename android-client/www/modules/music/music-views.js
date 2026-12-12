@@ -365,7 +365,7 @@ export function createMusicViews(deps) {
     renderTrackActionsSheet
   } = createMusicSheets({
     bindTrackPreference,
-    activateSearchResultQueue,
+    playTrackFromList,
     addTrackToPlaylist,
     appendTrackToQueue,
     attachSheetDismissSwipe,
@@ -375,7 +375,6 @@ export function createMusicViews(deps) {
     els,
     getActiveUrl,
     iconButton,
-    openTrack,
     queueTrackNext,
     rememberPlaybackQueue,
     currentPlaylistForAction,
@@ -1139,8 +1138,10 @@ export function createMusicViews(deps) {
     const id = String(trackId || "").trim();
     if (!id || (options.renderGuard && !options.renderGuard())) return;
     const generation = ++openTrackGeneration;
-    const selection = options.fromList && batchListOwner?.deferredPreview ? batchListOwner : null;
-    const originalQueue = selection && state.queue;
+    const originalQueue = state.queue;
+    const queue = options.queue?.length ? options.queue : null;
+    const queueOwner = queue && ((options.fromList && batchListOwner) || localQueueOwner());
+    const selection = !queue && options.fromList && batchListOwner?.deferredPreview ? batchListOwner : null;
     pendingTrackSelection = generation;
     retireTrackAudioPreparation();
     const activeUrl = getActiveUrl();
@@ -1159,7 +1160,7 @@ export function createMusicViews(deps) {
       // A playback selection can reuse the currently owned queue URL.
       // Detail still supplies the final stream URL, resume point and play session.
       const candidate = options.autoplay !== false && !options.renderGuard && gaplessPreloadTrackId !== id
-        ? state.queue.find(track => track.id === id) : null;
+        ? (queue || state.queue).find(track => track.id === id) : null;
       const owner = trackPreferences.ownerOf(candidate);
       if (id !== "." && id !== ".." && candidate?.streamUrl === `/media/music/${encodeURIComponent(id)}` && owner?.sourceUrl === activeUrl
         && owner.accountScope.owner !== "pending" && isAccountOwnerCurrent(owner.accountScope)) {
@@ -1206,10 +1207,13 @@ export function createMusicViews(deps) {
       state.playReportedTrackId = "";
       state.lyricFollowPaused = false;
       currentLyricIndex = -1;
-      if (selection && state.queue === originalQueue && state.current?.id === id && ownsBatchList(selection)
+      // The requested order may supply a preload hint, but does not replace
+      // the playing or saved queue before the detail succeeds. A later edit wins.
+      if (queueOwner && state.queue === originalQueue && isAccountOwnerCurrent(queueOwner.account)) {
+        queueEditOwner = null;
+        replaceListQueue(queue, queueOwner);
+      } else if (selection && state.queue === originalQueue && ownsBatchList(selection)
           && state.data?.tracks?.some(track => track.id === id) && !ownsQueueEdit() && !ownsBatchPlaybackQueue()) {
-        // Wait for detail confirmation before giving the selected list the
-        // queue. A failed selection or later queue edit keeps the old order.
         previewQueue = state.data.tracks;
         replaceListQueue(previewQueue);
       }
@@ -2277,9 +2281,8 @@ export function createMusicViews(deps) {
 
   function playSearchDiscoveryTrack(track, tracks) {
     if (!track?.id) return;
-    playbackQueueOwner = localQueueOwner();
-    state.queue = (Array.isArray(tracks) ? tracks : []).map((item) => trackPreferences.clone(item));
-    openTrack(track.id, { autoplay: true }).catch(() => {});
+    const queue = (Array.isArray(tracks) ? tracks : []).map(item => trackPreferences.clone(item));
+    openTrack(track.id, { autoplay: true, queue }).catch(() => {});
   }
 
   function searchScopePlaceholder(scope) {
@@ -2668,9 +2671,8 @@ export function createMusicViews(deps) {
     const versions = (Array.isArray(tracks) ? tracks : []).filter((item) => item?.id).map((item) => trackPreferences.clone(item));
     rememberTrackVersionChoice(track, versions);
     const searchQueue = preferredSearchQueue(state.data?.tracks, track);
-    playbackQueueOwner = localQueueOwner();
-    state.queue = searchQueue.length ? searchQueue : versions.length ? versions : [trackPreferences.clone(track)];
-    openTrack(track.id, { autoplay: true }).catch(() => {});
+    const queue = searchQueue.length ? searchQueue : versions.length ? versions : [trackPreferences.clone(track)];
+    openTrack(track.id, { autoplay: true, queue }).catch(() => {});
   }
 
   function rememberTrackVersionChoice(track, tracks) {
@@ -2912,12 +2914,9 @@ export function createMusicViews(deps) {
       seen.add(item.track.id);
       queue.push(item.track);
     }
-    if (queue.length) {
-      playbackQueueOwner = localQueueOwner();
-      state.queue = queue;
-    }
     await openTrack(track.id, {
       autoplay: true,
+      queue,
       seekMs: Math.max(0, Number(match.timeMs || 0)),
       openLyrics: true
     });
@@ -3899,11 +3898,7 @@ export function createMusicViews(deps) {
         playSearchTrackVersion(preferredVersion, versionGroup.tracks);
         return;
       }
-      if (state.collectionQuery && collectionDataCurrent()) {
-        replaceListQueue((state.data?.tracks || []).map(item => trackPreferences.clone(item)));
-      }
-      activateSearchResultQueue(track.id);
-      openTrack(track.id, { autoplay: true, fromList: true }).catch(() => {});
+      playTrackFromList(track.id);
     };
     row.addEventListener("click", (event) => { if (!batchQueue.handleRowClick(row, event)) play(); });
     row.addEventListener("keydown", (event) => {
@@ -3916,21 +3911,21 @@ export function createMusicViews(deps) {
     return row;
   }
 
-  function activateSearchResultQueue(trackId) {
-    if (!state.query || state.mode !== "library") return;
+  function playTrackFromList(trackId) {
     const tracks = Array.isArray(state.data?.tracks) ? state.data.tracks : [];
-    if (!tracks.some((item) => item.id === trackId)) return;
-    playbackQueueOwner = localQueueOwner();
-    state.queue = preferredSearchQueue(tracks);
+    let queue;
+    if ((state.query || state.collectionQuery) && tracks.some(item => item.id === trackId)) {
+      if (state.query && state.mode === "library") queue = preferredSearchQueue(tracks);
+      else if (state.collectionQuery && collectionDataCurrent()) queue = tracks.map(item => trackPreferences.clone(item));
+    }
+    openTrack(trackId, { autoplay: true, fromList: true, queue }).catch(() => {});
   }
 
   function playSearchResults() {
     const tracks = Array.isArray(state.data?.tracks) ? state.data.tracks : [];
     const queue = preferredSearchQueue(tracks);
     if (!queue.length) return;
-    playbackQueueOwner = localQueueOwner();
-    state.queue = queue;
-    openTrack(queue[0].id, { autoplay: true }).catch(() => {});
+    openTrack(queue[0].id, { autoplay: true, queue }).catch(() => {});
   }
 
   function preferredSearchQueue(tracks = state.data?.tracks, selectedTrack = null) {
@@ -5759,9 +5754,15 @@ export function createMusicViews(deps) {
     const queue = shuffle ? shuffleTrackQueue(tracks, Math.random, trackPreferences.clone)
       : tracks.map(track => trackPreferences.clone(track));
     if (!queue.length) return;
-    replaceListQueue(queue);
-    rememberPlaybackQueue();
-    openTrack(queue[0].id, { autoplay: true }).catch(() => {});
+    // Starting the manual playlist at the current song also confirms its
+    // order for editing, even before the same song is opened again.
+    if (state.mode === "playlist" && queue[0].id === state.current?.id) {
+      replaceListQueue(queue);
+      rememberPlaybackQueue();
+      openTrack(queue[0].id, { autoplay: true }).catch(() => {});
+      return;
+    }
+    openTrack(queue[0].id, { autoplay: true, fromList: true, queue }).catch(() => {});
   }
 
   function retireAudioElement(target) {
@@ -6160,9 +6161,9 @@ export function createMusicViews(deps) {
     replaceListQueue(tracks);
   }
 
-  function replaceListQueue(tracks) {
-    if (batchListOwner) batchListOwner.deferredPreview = false;
-    playbackQueueOwner = batchListOwner || localQueueOwner();
+  function replaceListQueue(tracks, owner = batchListOwner || localQueueOwner()) {
+    owner.deferredPreview = false;
+    playbackQueueOwner = owner;
     state.queue = tracks;
   }
 
