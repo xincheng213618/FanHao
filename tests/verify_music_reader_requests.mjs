@@ -1641,7 +1641,11 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         try {
           await page.locator('[data-music-search="library"]').fill(query); await requested(first); await settle(page, first);
           await page.locator(".music-sort").selectOption("title"); await requested(sorted); await settle(page, sorted);
-          await page.locator(".music-favorite-filter").click(); await requested(filtered); await settle(page, filtered);
+          const favorite = page.locator(".music-favorite-filter");
+          assert.equal(await favorite.getAttribute("aria-pressed"), "false");
+          await favorite.focus(); await page.keyboard.press("Enter"); await requested(filtered); await settle(page, filtered);
+          assert.equal(await favorite.evaluate(button => button === document.activeElement && button.matches('.active[aria-pressed="true"]')), true,
+            "the favorite filter must retain keyboard focus and communicate its current state");
           assert.equal(await page.locator('[data-music-search="library"]').inputValue(), query, "local sorting and filtering must not turn a query into an unfiltered collection navigation");
           assert.equal(new URL(page.url()).searchParams.get("q"), query);
           assert.equal(new URL(page.url()).searchParams.get("sort"), "title");
@@ -2024,12 +2028,19 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
       await run(`search suggestions composition and navigation cancel nonempty responses ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const old = hold(url => url.pathname === "/api/music/suggest" && url.searchParams.get("q") === "before-ime-suggest", "", { tracks: [track("A")], artists: [], albums: [] });
+        const list = hold(url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === "before-ime-suggest");
         try {
-          await page.locator('[data-music-search="library"]').fill("before-ime-suggest"); await requested(old);
-          await page.locator('[data-music-search="library"]').evaluate(input => {
+          const editor = await page.locator('[data-music-search="library"]').elementHandle();
+          await editor.fill("before-ime-suggest");
+          await Promise.all([requested(old), requested(list)]);
+          // Start composition on the original editor on both sides of the
+          // list response, independently of the two debounce intervals.
+          if (ignoreAbort) await settle(page, list);
+          await editor.evaluate(input => {
             input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); input.value = "输入草稿";
             input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
           });
+          if (!ignoreAbort) await finishOld(page, list, false);
           await finishOld(page, old, ignoreAbort); await page.waitForTimeout(280);
           assert.equal(await page.locator(".music-search-suggest-item").count(), 0);
           assert.equal(await page.locator('[data-music-search="library"]').inputValue(), "输入草稿");
@@ -2042,7 +2053,7 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
             await finishOld(page, leaving, ignoreAbort);
             assert.deepEqual(await page.evaluate(() => [fixture.state.music.mode, fixture.state.music.query, document.querySelectorAll(".music-search-suggest-item").length]), ["artists", "", 0], "leaving the library must invalidate even a nonempty late suggestion");
           } finally { leaving.release(); }
-        } finally { old.release(); await page.close(); }
+        } finally { list.release(); old.release(); await page.close(); }
       });
       if (ignoreAbort) {
         await run("search suggestions cached choice consumes the pending automatic search", async () => {
@@ -3168,6 +3179,31 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.deepEqual(await page.evaluate(() => __componentCalls), [], "IME, modified and already handled events must not play the row");
           assert(outcomes.every(item => item.prevented === Boolean(item.flags.handled)), "ignored keys must preserve their default behavior and existing cancellation");
         } finally { await page.close(); }
+      });
+      if (ignoreAbort) for (const mode of ["library", "artists", "albums"]) await run(`IME search ${mode} keeps native undo after a response`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const endpoint = `/api/music/${mode === "library" ? "tracks" : mode}`;
+        const list = hold(url => url.pathname === endpoint && url.searchParams.get("q") === "undo901");
+        try {
+          if (mode !== "library") {
+            await launchRoute(page, { musicMode: mode });
+            await page.waitForFunction(mode => fixture.state.music.mode === mode && !fixture.state.music.loading, mode);
+          }
+          const input = page.locator(`[data-music-search="${mode}"]`);
+          await input.focus();
+          await input.evaluate(input => {
+            fixture.searchBlurs = 0;
+            input.addEventListener("blur", () => { fixture.searchBlurs++; });
+          });
+          await page.keyboard.type("undo901");
+          await requested(list);
+          await settle(page, list);
+          await page.waitForFunction(() => !fixture.state.music.loading);
+          await page.keyboard.press("Control+z");
+          assert.notEqual(await input.inputValue(), "undo901", "a list response must preserve the browser's native search undo history");
+          assert.equal(await page.evaluate(() => fixture.searchBlurs), 0, "an automatic refresh must not blur an active search");
+          assert.equal(await input.inputValue(), await page.evaluate(() => fixture.state.music.query));
+        } finally { list.release(); held.delete(list); await page.close(); }
       });
       for (const mode of ["library", "artists", "albums"]) await run(`IME search ${mode} commits once and retains input ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });

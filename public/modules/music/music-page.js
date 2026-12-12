@@ -541,10 +541,13 @@ export function createMusicPage(deps) {
 
   function retainMusicSortControls(currentPanel, nextPanel) {
     const mode = nextPanel.dataset.musicListMode;
-    if (!["library", "artists", "albums"].includes(mode) || currentPanel.dataset.musicListMode !== mode
-        || currentPanel.dataset.musicListQuery !== nextPanel.dataset.musicListQuery) return false;
+    if (!["library", "artists", "albums"].includes(mode) || currentPanel.dataset.musicListMode !== mode) return false;
     const selector = mode === "library" ? ".music-controls" : ".music-artist-browser-controls";
     const controls = currentPanel.querySelector(selector), nextControls = nextPanel.querySelector(selector);
+    const input = controls?.querySelector("[data-music-search]"), nextInput = nextControls?.querySelector("[data-music-search]");
+    // A typed query can differ from the displayed results. Keep the native
+    // editor and its undo history when the response matches the live field.
+    if (!input || !nextInput || input.value.trim() !== nextInput.value) return false;
     const sort = controls?.querySelector("select"), nextSort = nextControls?.querySelector("select");
     if (!sort || !nextSort || sort.options.length !== nextSort.options.length
         || [...sort.options].some((option, index) => option.value !== nextSort.options[index].value)) return false;
@@ -553,10 +556,14 @@ export function createMusicPage(deps) {
     }
     sort.value = nextSort.value;
     sort.disabled = nextSort.disabled;
-    // Keep the select and both ancestors mounted: moving an active native
-    // select into a replacement panel dismisses it and blurs keyboard focus.
-    for (const child of [...controls.children]) if (child !== sort) child.remove();
-    for (const child of [...nextControls.children]) if (child !== nextSort) controls.insertBefore(child, sort);
+    if (mode === "library") {
+      // Suggestion actions belong to the latest response. Neither the input
+      // nor the native sort control should be moved to the replacement panel.
+      controls.querySelector(".music-search-suggestions").replaceWith(nextControls.querySelector(".music-search-suggestions"));
+      syncMusicFavoriteFilter(controls.querySelector(".music-favorite-filter"));
+    }
+    if (currentPanel.dataset.musicListQuery !== nextPanel.dataset.musicListQuery) currentPanel.scrollTop = 0;
+    currentPanel.dataset.musicListQuery = nextPanel.dataset.musicListQuery;
     return replaceMusicPanelContent(currentPanel, nextPanel, controls, nextControls);
   }
 
@@ -670,7 +677,7 @@ export function createMusicPage(deps) {
       return;
     }
     const input = shell.querySelector(`[data-music-search="${focus.key}"]`);
-    if (!input) return;
+    if (!input || input === document.activeElement) return;
     input.focus({ preventScroll: true });
     const length = String(input.value || "").length;
     input.setSelectionRange(Math.min(length, focus.start), Math.min(length, focus.end));
@@ -1435,6 +1442,12 @@ export function createMusicPage(deps) {
     return controls;
   }
 
+  function syncMusicFavoriteFilter(button) {
+    const active = Boolean(state.music.favorite);
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+
   function renderLibraryTrackControls() {
     const controls = document.createElement("div");
     controls.className = "music-controls";
@@ -1477,8 +1490,9 @@ export function createMusicPage(deps) {
     search.append(input, suggestions);
     const favorite = document.createElement("button");
     favorite.type = "button";
-    favorite.className = `music-favorite-filter${state.music.favorite ? " active" : ""}`;
+    favorite.className = "music-favorite-filter";
     favorite.textContent = "收藏";
+    syncMusicFavoriteFilter(favorite);
     favorite.disabled = state.music.mode !== "library";
     favorite.addEventListener("click", () => {
       state.music.favorite = !state.music.favorite;
