@@ -89,12 +89,25 @@ function Write-FanhaoLogTail {
 function Stop-FanhaoStartupProcess {
   param([Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process)
 
-  if (-not $Process.HasExited) {
-    try {
-      $Process.Kill()
-      $Process.WaitForExit(5000) | Out-Null
-    } catch {}
+  $reason = "The five-second wait for exit elapsed."
+  try {
+    if ($Process.HasExited) { return "The startup process had already exited." }
+    $Process.Kill()
+    if ($Process.WaitForExit(5000)) {
+      return "Only the startup process created by this invocation was stopped."
+    }
+  } catch {
+    $reason = $_.Exception.Message
   }
+
+  # Exit can race with Kill or the end of the wait. Check the same process
+  # handle again without trying to terminate another process by PID or port.
+  try {
+    if ($Process.HasExited) { return "The startup process has exited." }
+  } catch {
+    $reason = $_.Exception.Message
+  }
+  return "Could not confirm that the startup process exited. $reason"
 }
 
 function Get-ListeningProcessId {
@@ -211,7 +224,7 @@ if (-not (Test-Path -LiteralPath $ServerFile)) {
 }
 
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  throw "Node.js was not found in PATH. Install Node.js 20+ or add node.exe to PATH."
+  throw "Node.js was not found in PATH. Install Node.js 24+ or add node.exe to PATH."
 }
 
 if (-not (Test-Path -LiteralPath $ShortVideoBuildScript)) {
@@ -250,6 +263,9 @@ $process = Start-Process -FilePath "node" `
   -WindowStyle Hidden `
   -PassThru
 
+# Windows PowerShell needs the process handle opened while the child is live
+# to retain its exit code after a short-lived startup failure.
+$null = $process.Handle
 Write-Host "Starting FanHao on port $Port (PID $($process.Id))..."
 
 $ready = $false
@@ -285,16 +301,26 @@ $startupTimer.Stop()
 Write-Host "Waited $($startupTimer.ElapsedMilliseconds) ms for FanHao readiness."
 
 if ($exitedEarly) {
-  Write-Host "FanHao failed to start before opening its port (PID $($process.Id))."
+  if ($listenerObserved) {
+    Write-Host "FanHao exited after listening on port $Port, before /api/health became healthy (PID $($process.Id))."
+  } else {
+    Write-Host "FanHao failed to start before opening its port (PID $($process.Id))."
+  }
+  $childExitCode = $process.ExitCode
+  if ($null -ne $childExitCode) {
+    Write-Host "Child exit code: $childExitCode."
+  } else {
+    Write-Host "Child exit code unavailable."
+  }
   Write-FanhaoLogTail
   exit 1
 }
 
 if (-not $ready) {
-  Stop-FanhaoStartupProcess -Process $process
+  $stopMessage = Stop-FanhaoStartupProcess -Process $process
   $readiness = if ($listenerObserved) { "its /api/health endpoint did not become healthy" } else { "it did not listen on port $Port" }
   Write-Host "FanHao startup timed out after $StartupTimeoutSeconds seconds: $readiness (PID $($process.Id))."
-  Write-Host "Only the startup process created by this invocation was stopped."
+  Write-Host $stopMessage
   Write-FanhaoLogTail
   exit 2
 }

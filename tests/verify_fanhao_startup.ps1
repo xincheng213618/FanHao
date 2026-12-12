@@ -178,6 +178,27 @@ if (-not (Test-Path -LiteralPath $launcherSource -PathType Leaf)) {
   throw "launcher not found: $launcherSource"
 }
 
+# Run only the cleanup function against an unstarted Process. Simulate a denied
+# Kill and an expired wait without leaving a real child running or targeting a PID.
+$launcherAst = [System.Management.Automation.Language.Parser]::ParseFile($launcherSource, [ref]$null, [ref]$null)
+$stopFunction = $launcherAst.Find({
+  param($node)
+  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Stop-FanhaoStartupProcess"
+}, $false).Body.GetScriptBlock()
+$unconfirmed = New-Object System.Diagnostics.Process
+try {
+  Add-Member -InputObject $unconfirmed -MemberType NoteProperty -Name HasExited -Value $false -Force
+  Add-Member -InputObject $unconfirmed -MemberType ScriptMethod -Name Kill -Value { throw "Synthetic termination denied" } -Force
+  $deniedMessage = & $stopFunction -Process $unconfirmed
+  Assert-Match -Value $deniedMessage -Pattern 'Could not confirm.*Synthetic termination denied' -Message "a denied kill must not be reported as success"
+  Add-Member -InputObject $unconfirmed -MemberType ScriptMethod -Name Kill -Value {} -Force
+  Add-Member -InputObject $unconfirmed -MemberType ScriptMethod -Name WaitForExit -Value { param($milliseconds) return $false } -Force
+  $waitMessage = & $stopFunction -Process $unconfirmed
+  Assert-Match -Value $waitMessage -Pattern 'Could not confirm.*wait for exit elapsed' -Message "an expired wait must not be reported as success"
+} finally {
+  $unconfirmed.Dispose()
+}
+
 $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\')
 $fixtureRoot = Join-Path $tempRoot ("fanhao-startup-gate-" + [guid]::NewGuid().ToString("N") + " spaced path")
 
@@ -206,6 +227,12 @@ if (mode === "exit") {
   const server = http.createServer((request, response) => {
     if (request.url === "/api/health") {
       response.writeHead(200, { "content-type": "application/json" });
+      if (mode === "exit-unhealthy") {
+        fs.writeFileSync(new URL("./unhealthy-hit.json", import.meta.url), JSON.stringify({ ok: false, pid: process.pid }));
+        response.on("finish", () => { process.exitCode = 27; server.close(); });
+        response.end('{"ok":false}');
+        return;
+      }
       if (mode === "healthy" && ++attempts === 1) {
         // A truthy string is not confirmation. Bound a regression where the
         // launcher exits early while its child is still waiting for a retry.
@@ -255,10 +282,23 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   Assert-True -Condition ($success.ReadinessElapsedMilliseconds -ge 650 -and $success.ReadinessElapsedMilliseconds -lt 5000) -Message "delayed health must succeed within the five-second deadline"
   Assert-True -Condition (Wait-ProcessExit -ProcessId $successProcessId) -Message "self-closing successful fixture must release its process after proving readiness"
 
+  $listenedPort = Get-DynamicPort
+  $listenedExit = Invoke-StartupFixture -Mode "exit-unhealthy" -Port $listenedPort -TimeoutSeconds 5
+  $listenedProcessId = Get-StartedProcessId -Output $listenedExit.Output
+  $unhealthyHit = ConvertFrom-Json ([System.IO.File]::ReadAllText((Join-Path $fixtureRoot "unhealthy-hit.json")))
+  Assert-True -Condition ($unhealthyHit.pid -eq $listenedProcessId -and $unhealthyHit.ok -eq $false) -Message "the launched listener must return an unhealthy response before exiting"
+  Assert-True -Condition ($listenedExit.ExitCode -eq 1) -Message "exit after a failed health check must remain a startup failure: $($listenedExit.Output)"
+  Assert-Match -Value $listenedExit.Output -Pattern "after listening on port $listenedPort.*?/api/health.*?\(PID $listenedProcessId\)" -Message "a failed health check must identify the observed listener"
+  Assert-True -Condition (-not $listenedExit.Output.Contains("before opening its port")) -Message "a confirmed listener must not be reported as never listening"
+  Assert-Match -Value $listenedExit.Output -Pattern 'Child exit code: 27\.' -Message "the startup failure must report the child exit code separately"
+  Assert-Match -Value $listenedExit.Output -Pattern 'fixture-stdout:exit-unhealthy' -Message "the listener exit must include the stdout tail"
+  Assert-Match -Value $listenedExit.Output -Pattern 'fixture-stderr:exit-unhealthy' -Message "the listener exit must include the stderr tail"
+
   $unhealthyPort = Get-DynamicPort
   $unhealthy = Invoke-StartupFixture -Mode "unhealthy" -Port $unhealthyPort -TimeoutSeconds 5
   Assert-True -Condition ($unhealthy.ExitCode -eq 2) -Message "a listening but unhealthy server must time out: $($unhealthy.Output)"
   Assert-Match -Value $unhealthy.Output -Pattern 'health endpoint did not become healthy' -Message "unhealthy startup must explain the failed health contract"
+  Assert-Match -Value $unhealthy.Output -Pattern 'Only the startup process created by this invocation was stopped' -Message "confirmed termination must identify its scope"
   $unhealthyProcessId = Get-StartedProcessId -Output $unhealthy.Output
   Assert-True -Condition (Wait-ProcessExit -ProcessId $unhealthyProcessId) -Message "unhealthy startup must stop the process created by the launcher"
   Assert-True -Condition ($unhealthy.ReadinessElapsedMilliseconds -ge 4500 -and $unhealthy.ReadinessElapsedMilliseconds -lt 7500) -Message "health probing must honor the five-second startup budget"
@@ -275,6 +315,7 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   $earlyExit = Invoke-StartupFixture -Mode "exit" -Port $exitPort -TimeoutSeconds 5
   Assert-True -Condition ($earlyExit.ExitCode -eq 1) -Message "an early process exit must fail immediately: $($earlyExit.Output)"
   Assert-Match -Value $earlyExit.Output -Pattern 'failed to start before opening its port \(PID \d+\)' -Message "early exit must report the child PID"
+  Assert-Match -Value $earlyExit.Output -Pattern 'Child exit code: 23\.' -Message "early exit must report the child exit code"
   Assert-Match -Value $earlyExit.Output -Pattern 'fixture-stdout:exit' -Message "early exit must include the stdout tail"
   Assert-Match -Value $earlyExit.Output -Pattern 'fixture-stderr:exit' -Message "early exit must include the stderr tail"
   Assert-True -Condition ($earlyExit.ReadinessElapsedMilliseconds -lt 3000) -Message "early exit must not wait for the startup deadline"
