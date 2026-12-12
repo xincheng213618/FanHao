@@ -241,8 +241,6 @@ function hashPanel(group, job, matches) {
   if (job.status === "cancelled") detail += " 未完成的文件仍待校验。";
   if (job.error) detail += ` ${job.error}`;
   panel.append(heading, progress, node("p", detail, "hash-detail"));
-  const pollError = pollErrors.get(group.id);
-  if (pollError) { const warning = node("div", "", "group-error"); warning.append(node("span", `进度读取失败：${pollError}`), button("重试读取进度", () => pollJob(group.id, job.id, view), key("poll-retry", group.id))); panel.append(warning); }
   return panel;
 }
 
@@ -293,6 +291,15 @@ function renderGroup(id) {
     article.append(more);
   }
   if (catalogJob || isRunning(job)) article.append(hashPanel(group, job, matches));
+  // Restoring a saved check can fail before we have a job to build a panel for.
+  const pollError = pollErrors.get(id), jobId = savedJobId(id);
+  if (pollError && jobId) {
+    const warning = node("div", "", "group-error");
+    warning.setAttribute("role", "status");
+    warning.append(node("span", `进度读取失败：${pollError}`),
+      button("重试读取进度", () => pollJob(id, jobId, view), key("poll-retry", id)));
+    article.append(warning);
+  }
   if (job && !catalogJob) {
     const reason = savedJobs[id]?.signature == null ? "校验记录缺少文件版本信息" : "文件索引已更新";
     article.append(node("p", `${reason}，请重新校验文件内容。`, "group-note"));
@@ -352,8 +359,11 @@ function probeGroup(id) {
     updateGroup(result.group);
   });
 }
-function acceptJob(groupId, job, signature) {
+function acceptJob(groupId, job, signature, expectedId) {
   if (!job?.id) throw new Error("未取得校验任务，请重试。");
+  if ((expectedId && job.id !== expectedId) || (job.groupId !== undefined && job.groupId !== groupId)) {
+    throw new Error("校验任务与当前文件组不匹配，请重试。");
+  }
   const previous = jobs.get(groupId);
   if (previous?.id === job.id) {
     if (terminal.has(previous.status) && isRunning(job)) return;
@@ -375,7 +385,7 @@ function cancelJob(id) {
   return action(id, key("cancel", id), async () => {
     const signature = savedJobs[id].signature;
     const result = await api(`/api/fanhao/duplicates/checks/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
-    if (savedJobId(id) === job.id) acceptJob(id, result.job, signature);
+    if (savedJobId(id) === job.id) acceptJob(id, result.job, signature, job.id);
   });
 }
 function schedulePoll(groupId, jobId, version) { clearTimeout(pollTimers.get(groupId)); if (active && version === view && groups.has(groupId)) pollTimers.set(groupId, setTimeout(() => pollJob(groupId, jobId, version), POLL_MS)); }
@@ -384,14 +394,19 @@ async function pollJob(groupId, jobId, version) {
   clearTimeout(pollTimers.get(groupId)); pollRequests.get(groupId)?.abort();
   const request = new AbortController(); pollRequests.set(groupId, request);
   const signature = savedJobs[groupId]?.signature ?? null;
+  const current = () => active && view === version && pollRequests.get(groupId) === request && savedJobId(groupId) === jobId;
   try {
-    const result = await api(`/api/fanhao/duplicates/checks/${encodeURIComponent(jobId)}`, { signal: request.signal });
-    if (request.signal.aborted || view !== version || !active || savedJobId(groupId) !== jobId) return;
-    acceptJob(groupId, result.job, signature);
+    const result = await readWithTimeout(request, signal =>
+      api(`/api/fanhao/duplicates/checks/${encodeURIComponent(jobId)}`, { signal }), { timeoutMessage: "校验进度读取超时。" });
+    if (current()) acceptJob(groupId, result.job, signature, jobId);
   } catch (error) {
-    if (request.signal.aborted || view !== version || !active || savedJobId(groupId) !== jobId) return;
-    pollErrors.set(groupId, error.message || "请重试"); renderGroup(groupId);
-    if (error.status === 404) { delete savedJobs[groupId]; saveStored(sessionStorage, JOBS_KEY, savedJobs); jobs.delete(groupId); errors.set(groupId, "校验任务已失效，可以重新发起校验。"); renderGroup(groupId); }
+    if (!current()) return;
+    if (error.status === 404) {
+      delete savedJobs[groupId]; saveStored(sessionStorage, JOBS_KEY, savedJobs);
+      jobs.delete(groupId); pollErrors.delete(groupId);
+      errors.set(groupId, "校验任务已失效，可以重新发起校验。");
+    } else pollErrors.set(groupId, error.message || "请重试");
+    renderGroup(groupId);
   } finally { if (pollRequests.get(groupId) === request) pollRequests.delete(groupId); }
 }
 function stopPolling() { for (const timer of pollTimers.values()) clearTimeout(timer); pollTimers.clear(); for (const request of pollRequests.values()) request.abort(); pollRequests.clear(); }

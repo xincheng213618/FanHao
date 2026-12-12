@@ -84,6 +84,62 @@ async function verifyCatalogRecovery(browser, address) {
   } finally { await tab.close(); }
 }
 
+async function verifyProgressRecovery(browser, address) {
+  const tab = await browser.newPage();
+  try {
+    await tab.clock.install();
+    await tab.addInitScript(group => {
+      const signature = JSON.stringify(group.files.map(file => JSON.stringify([file.path, file.size, file.modifiedAt])).sort());
+      sessionStorage.setItem("fanhao.duplicates.jobs.v1", JSON.stringify({ g0: { id: "saved", signature } }));
+      const fetch = window.fetch;
+      const reads = window.polls = [];
+      window.fetch = async (path, options) => {
+        if (!String(path).startsWith("/api/fanhao/duplicates/check")) return fetch(path, options);
+        const read = { path, method: options.method || "GET", signal: options.signal };
+        const index = reads.push(read);
+        const job = { id: "saved", groupId: "g0", status: "complete", files: [], matches: [] };
+        if (index === 2) job.id = "different-job";
+        if (index === 3) job.groupId = "different-group";
+        if (index === 4) job.status = "running";
+        return { ok: true, status: 200, headers: new Headers(), async json() {
+          if (index === 1 || index === 5) {
+            await new Promise(resolve => { read.release = resolve; });
+            job.status = "failed";
+          }
+          return { job };
+        } };
+      };
+    }, sourceGroups[0]);
+    await tab.goto(address + "?q=TEST-001");
+    const retry = tab.getByRole("button", { name: "重试读取进度" });
+    for (const count of [1, 5]) {
+      await tab.waitForFunction(n => polls.length === n && Boolean(polls.at(-1).release), count);
+      await tab.clock.fastForward(15_001);
+      assert.equal(await retry.isVisible(), true, "a stalled saved or active progress read must offer a read-only retry");
+      assert.match(await tab.locator(".group-error").textContent(), /超时/);
+      assert.equal(await tab.evaluate(() => polls.at(-1).signal.aborted), true);
+      if (count === 1) {
+        for (const index of [2, 3]) {
+          await retry.click();
+          await tab.waitForFunction(n => polls.length === n, index);
+          assert.match(await tab.locator(".group-error").textContent(), /不匹配/);
+          assert.equal(await tab.locator(".hash-panel").count(), 0, "foreign job status cannot replace a saved check");
+        }
+      }
+      await retry.click();
+      if (count === 1) await tab.getByRole("button", { name: "取消校验" }).waitFor();
+    }
+    await tab.getByText("本次校验已完成", { exact: true }).waitFor();
+    await tab.evaluate(() => polls.forEach(read => read.release?.()));
+    await tab.clock.fastForward(5_000);
+    assert.deepEqual(await tab.evaluate(() => polls.map(({ path, method }) => [path, method])),
+      Array(6).fill(["/api/fanhao/duplicates/checks/saved", "GET"]));
+    assert.equal(await tab.getByText("本次校验已完成", { exact: true }).isVisible(), true);
+    assert.equal(await retry.count(), 0);
+    console.log("PASS duplicate check progress recovery for saved and active jobs, mismatched replies and late failure");
+  } finally { await tab.close(); }
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   let body = null;
@@ -168,6 +224,7 @@ try {
   const errors = [], remoteImages = []; page.on("pageerror", (error) => errors.push(error.message)); page.on("request", (request) => { if (request.resourceType() === "image") remoteImages.push(request.url()); });
   const address = `http://127.0.0.1:${server.address().port}/fanhao/duplicates`;
   await verifyCatalogRecovery(browser, address);
+  await verifyProgressRecovery(browser, address);
   const screenshotIndex = process.argv.indexOf("--screenshots"), screenshotDir = screenshotIndex >= 0 ? path.resolve(process.argv[screenshotIndex + 1]) : null;
   if (screenshotDir) fs.mkdirSync(screenshotDir, { recursive: true });
   const group = (id) => page.locator(`.duplicate-group[data-group-id="${id}"]`);
