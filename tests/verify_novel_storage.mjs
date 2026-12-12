@@ -525,6 +525,27 @@ function verifyBookTextSearchMaterialization(dbPath, novelStore, book) {
     assert.equal(chapterRows, 1, "an ASCII miss materializes only the legacy non-text row");
     assert.deepEqual(search("Kelvin", 241).matches.map(row => row.index), [243], "non-ASCII queries retain the JavaScript search path");
     assert.equal(chapterRows, 4);
+    assert.deepEqual(search("65", 244).matches, [], "raw bytes must not be searched as comma-separated numbers");
+    assert.equal(novelStore.chapterDetail(book.id, 245).chapter.content, "A\0B");
+    const legacyHit = search("B", 244).matches;
+    assert.deepEqual(legacyHit.map(row => [row.index, row.before, row.match]), [[245, "A\0", "B"]]);
+    const download = novelStore.openDownload(book.id);
+    try {
+      let tail = "";
+      for (let chunk = download.nextChunk(); chunk !== null; chunk = download.nextChunk()) tail = chunk;
+      assert(tail.endsWith("\n\nAB"), "TXT export reads the same text with the embedded NUL removed");
+    } finally { download.close(); }
+    const legacy = new DatabaseSync(dbPath);
+    try {
+      const contents = legacy.prepare("SELECT typeof(content) AS kind, hex(content) AS bytes FROM novel_chapters WHERE book_id = ? AND chapter_index = 245").get(book.id);
+      assert.deepEqual({ ...contents }, { kind: "blob", bytes: "410042" }, "reading must not rewrite legacy bytes");
+      const set = legacy.prepare("UPDATE novel_chapters SET content = ? WHERE book_id = ? AND chapter_index = ?");
+      set.run(new Uint8Array([255, 254, 65]), book.id, 244);
+      set.run(Buffer.from("第255站。𠀀星", "utf8"), book.id, 245);
+    } finally { legacy.close(); }
+    assert.deepEqual(search("255", 243).matches.map(row => row.index), [245], "invalid bytes must not hide valid matches");
+    assert.deepEqual(search("𠀀星", 243).matches.map(row => row.index), [245]);
+    assert.equal(novelStore.chapterDetail(book.id, 245).chapter.content, "第255站。𠀀星");
   } finally {
     DatabaseSync.prototype.prepare = prepare;
   }

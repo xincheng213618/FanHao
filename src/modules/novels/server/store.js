@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isUtf8 } from "node:buffer";
 import path from "node:path";
 import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -925,7 +926,9 @@ export function createNovelStore(options = {}) {
       const chapters = database.prepare(`SELECT id, chapter_index, title, content, ${CHAPTER_FULL_TEXT_SQL} FROM novel_chapters
         WHERE book_id = ? AND chapter_index > ?${contentFilter} ORDER BY chapter_index`).iterate(...params);
       for (const chapter of chapters) {
-        const content = chapterTextForRead(chapter);
+        const content = chapterTextForDisplay(chapter);
+        // RegExp would otherwise search a binary row as a list of byte values.
+        if (typeof content !== "string") continue;
         const match = pattern.exec(content);
         if (!match) continue;
         if (matches.length === limit) { hasMore = true; break; }
@@ -1120,7 +1123,7 @@ export function createNovelStore(options = {}) {
           if (result.done) return null;
           const chapter = result.value;
           const title = chapter.title || `第 ${chapter.chapter_index} 章`;
-          const content = String(chapterTextForRead(chapter) || "").replace(/\u0000/g, "").trim().replace(/\n{3,}/g, "\n\n");
+          const content = String(chapterTextForDisplay(chapter) || "").replace(/\u0000/g, "").trim().replace(/\n{3,}/g, "\n\n");
           const prefix = firstChapter ? "" : "\n\n";
           firstChapter = false;
           return `${prefix}${title}${content ? `\n\n${content}` : ""}`;
@@ -2297,13 +2300,20 @@ function chapterTextForRead(row) {
   return row.quoted_content == null ? row.content : JSON.parse(row.quoted_content);
 }
 
+function chapterTextForDisplay(row) {
+  // Only decode legacy UTF-8 bytes for readers. Replacement snapshots must
+  // keep the stored type so a malformed chapter still rolls back the write.
+  if (row.content instanceof Uint8Array && isUtf8(row.content)) return Buffer.from(row.content).toString("utf8");
+  return chapterTextForRead(row);
+}
+
 function publicChapter(row, includeContent) {
   return {
     id: row.id,
     bookId: row.book_id,
     index: Number(row.chapter_index || 0),
     title: row.title || `第 ${row.chapter_index || ""} 章`,
-    content: includeContent ? chapterTextForRead(row) || "" : "",
+    content: includeContent ? chapterTextForDisplay(row) || "" : "",
     charCount: Number(row.char_count || 0),
     updatedAt: row.updated_at || ""
   };
