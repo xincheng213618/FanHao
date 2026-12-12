@@ -3549,6 +3549,63 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(fixture.progress.position, accepted ? 218 : 82.25);
       } finally { await page.close(); historyFixture = null; }
     });
+    for (const outcome of ["confirmed", "rounded", "rejected", "account revision"]) await run(`passive resume delayed file receipt: ${outcome}`, async () => {
+      const progress = createPlaybackProgressService({
+        getLibrary: () => ({ worksById: new Map([[work.id, work]]) }),
+        userState: { progress: { A: { workId: work.id, position: 31, duration: 600 } } },
+        userStateService: { save() {} }
+      });
+      const page = await open(true, "", { beforeNavigate: page => page.clock.install() });
+      const receipt = Promise.withResolvers();
+      const historyChanged = () => Object.keys(localStorage).some(key => key.startsWith("fanhao.web.watchHistoryRevision.v1:"));
+      try {
+        await page.route("**/api/progress/A", async route => {
+          const body = route.request().postDataJSON();
+          const first = body.progressOrder.sequence === 1;
+          const saved = first && outcome === "rejected" ? null : progress.saveVideoProgress("A", body);
+          if (first) await receipt.promise;
+          return saved ? route.fulfill({ json: { ok: true, progress: saved } })
+            : route.fulfill({ status: 503, json: { error: "Synthetic progress write unavailable" } });
+        });
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("playing");
+          document.querySelector("#playerVideo").currentTime = 82.25;
+        });
+        await choose(page, "B"); await sourceIs(page, "B");
+        if (outcome === "account revision") await page.evaluate(async () => {
+          const { publishWebAccountChange } = await import("/platform/accounts/session-context.js");
+          publishWebAccountChange("account:fixture-admin");
+        });
+        await choose(page, "A"); await sourceIs(page, "A");
+        await page.keyboard.press("k"); await page.keyboard.press("k");
+        await page.evaluate(() => { __emitMedia("loadedmetadata"); __emitMedia("canplay"); });
+        assert.deepEqual(await page.locator("#playerVideo").evaluate(video => [video.currentTime, video.paused]),
+          [outcome === "account revision" ? 31 : 82.25, true], "a local resume must belong to the same account revision");
+        const response = page.waitForResponse(res => res.url().endsWith("/api/progress/A"));
+        receipt.resolve();
+        const reply = await response;
+        await reply.finished();
+        assert.equal(reply.status(), outcome === "rejected" ? 503 : 200);
+        assert.equal(progress.getVideoProgress("A").position, outcome === "rejected" ? 31 : 82.25);
+        if (outcome === "confirmed" || outcome === "rounded") await page.waitForFunction(historyChanged);
+        if (outcome === "rounded") await page.locator("#playerVideo").evaluate(video => { video.currentTime = 82.249999; });
+        if (outcome !== "rejected") progress.saveVideoProgress("A", {
+          workId: work.id, position: 218, duration: 600, progressOrder: { sessionId: "b".repeat(32), sequence: 1 }
+        });
+        const retry = outcome === "rejected" && page.waitForResponse(res => res.url().endsWith("/api/progress/A") && res.ok());
+        await page.clock.fastForward(5100);
+        if (retry) {
+          await (await retry).finished();
+          await page.waitForFunction(historyChanged);
+        }
+        await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => write.body.position)),
+          retry ? [82.25, 82.25] : [82.25], "a late receipt must settle the restored frame without swallowing a rejected write");
+        assert.equal(progress.getVideoProgress("A").position, retry ? 82.25 : 218);
+        if (outcome === "account revision") assert.equal(await page.evaluate(historyChanged), false,
+          "a previous account revision must not publish a watch history update for the new session");
+      } finally { receipt.resolve(); await page.close(); }
+    });
     await run("unready file does not overwrite saved progress with zero", async () => {
       const page = await open();
       try {
@@ -4150,6 +4207,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "direct terminal seek after metadata", marker: "&& Number.isFinite(elementDuration) && elementDuration > 0) return elementDuration;", replacement: "&& false) return elementDuration;", failure: /ready direct seeks must clamp to decoded duration/ },
       { name: "direct terminal seek after metadata", marker: "if (target >= els.video.duration) pauseVideoPlayback();", replacement: "", failure: /an explicit seek to the end must stop/ },
       { name: "passive resume direct", marker: "passiveResumePosition = passive ? resumePosition : null;", replacement: "passiveResumePosition = null;", failure: /an unplayed resume must not replace progress/ },
+      { name: "passive resume delayed file receipt: rounded", marker: "Boolean(sessionCheckpoint || savedPosition > 5)", replacement: "(sessionCheckpoint?.confirmed ?? savedPosition > 5)", failure: /a late receipt must settle the restored frame/ },
+      { name: "passive resume delayed file receipt: account revision", marker: 'JSON.stringify([account.owner, account.revision, currentWork?.id || "", videoId])', replacement: "videoId", failure: /a local resume must belong to the same account revision/ },
       { name: "final progress replay restarts", marker: "setVideoSourceAt(0, { autoPlay: true, replay: true });", replacement: "els.video.play();", failure: /replay must discard the old generated stream offset/ },
       { name: "final progress natural ending", marker: "\n  reportProgress(null, { force: true, skipPending: true });", replacement: "", failure: /natural completion must save once/ },
       { name: "final progress keyboard pause", marker: "\n    reportProgress(null, { force: true, skipPending: true });", replacement: "", failure: /a keyboard pause must save the new frame/ },

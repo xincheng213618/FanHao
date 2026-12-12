@@ -980,14 +980,12 @@ async function playVideo(video, options = {}) {
   const savedPosition = Number(savedProgress?.position);
   const requestedResumePosition = Number(options.resumePosition !== undefined ? options.resumePosition
     : (linkPosition ?? undefined));
-  const sessionCheckpoint = sessionResumeCheckpoints.get(video.id);
   const requested = Number.isFinite(requestedResumePosition);
+  const sessionCheckpoint = requested ? null : sessionResumeCheckpoints.get(playbackProgressScope(video.id));
   const resumePosition = requested
     ? Math.max(0, requestedResumePosition)
     : sessionCheckpoint?.position ?? (savedPosition > 5 ? savedPosition : 0);
-  // Keep the restored frame passive until playback or a seek. An unconfirmed
-  // local checkpoint still needs its normal retry when returning to the file.
-  const passive = requested ? options.passiveResume : (sessionCheckpoint?.confirmed ?? savedPosition > 5);
+  const passive = requested ? options.passiveResume : Boolean(sessionCheckpoint || savedPosition > 5);
   passiveResumePosition = passive ? resumePosition : null;
   pendingSourcePosition = resumePosition;
   pendingSourceAutoPlay = options.autoPlay !== false;
@@ -2977,6 +2975,12 @@ function stopProgressTimer() {
   progressTimer = null;
 }
 
+function playbackProgressScope(videoId) {
+  let account;
+  try { account = captureWebAccount(); } catch { return null; }
+  return JSON.stringify([account.owner, account.revision, currentWork?.id || "", videoId]);
+}
+
 function reportProgress(positionOverride = null, options = {}) {
   if (subtitlePreview || progressDeferredUntilPlayback) return;
   const duration = mediaDuration();
@@ -2989,9 +2993,9 @@ function reportProgress(positionOverride = null, options = {}) {
   if (els.video.readyState < 1 && (currentPlayInfo.mode || "direct") === "direct" && positionOverride > duration) return;
   const now = performance.now();
   if (!options.force && now - lastProgressReport < 1000) return;
-  let account;
-  try { account = captureWebAccount(); } catch { return; }
   const videoId = currentVideo.id;
+  const progressScope = playbackProgressScope(videoId);
+  if (!progressScope) return;
   const body = {
     workId: currentWork?.id || "",
     position: positionOverride == null ? mediaPosition() : clampSeekTime(positionOverride),
@@ -3000,9 +3004,14 @@ function reportProgress(positionOverride = null, options = {}) {
   // Autoplay can be denied after metadata has already restored the old frame.
   // Never let a timer, a visibility change or a file switch claim that frame.
   if (passiveResumePosition !== null && !options.explicitSeek && replayedSource !== playbackSourceController
-    && Math.abs(body.position - passiveResumePosition) < 0.001) return;
+    && Math.abs(body.position - passiveResumePosition) < 0.001) {
+    // A save from before the file switch may finish after this return.
+    // Check its receipt now, retaining retries for an unconfirmed position.
+    const restored = sessionResumeCheckpoints.get(progressScope);
+    if (!restored || (restored.confirmed && restored.duration === duration)) return;
+    lastProgressCheckpoint = restored;
+  }
   passiveResumePosition = null;
-  const progressScope = JSON.stringify([account.owner, account.revision, body.workId, videoId]);
   if (flushingUnreadySeek && pendingSeekProgress.scope !== progressScope) return;
   if (options.explicitSeek) pendingSeekProgress = { scope: progressScope, position: body.position };
   const pendingSeek = pendingSeekProgress?.scope === progressScope ? pendingSeekProgress : null;
@@ -3028,7 +3037,7 @@ function reportProgress(positionOverride = null, options = {}) {
   const attempt = options.keepalive ? { source: playbackSourceController, checkpoint, at: now } : null;
   if (attempt) lastKeepaliveProgress = attempt;
   // Use the same eligible checkpoint on an immediate return to this file.
-  if (body.position > 0 || body.resetAtStart) sessionResumeCheckpoints.set(videoId, checkpoint);
+  if (body.position > 0 || body.resetAtStart) sessionResumeCheckpoints.set(progressScope, checkpoint);
   body.progressOrder = { sessionId: progressSessionId, sequence: ++progressSequence };
   checkpoint.inFlight += 1;
   api(`/api/progress/${encodeURIComponent(videoId)}`, {
