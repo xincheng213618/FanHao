@@ -170,7 +170,8 @@ export async function routeUserStateApi(req, res, url, deps) {
     }
 
     const galleryId = file.galleryMedia === true ? file.id : null;
-    await playbackProgressService.withVideoProgressWrite({ accountId: req.authenticatedUser?.id, videoId, galleryId }, async save => {
+    const checkpoint = req.headers?.["x-fanhao-progress-checkpoint"];
+    await playbackProgressService.withVideoProgressWrite({ accountId: req.authenticatedUser?.id, videoId, galleryId, checkpoint }, async save => {
       const body = await readJsonBody(req);
       try {
         sendJson(res, 200, { ok: true, ...save(body), user: playbackProgressService.userStateSummary() });

@@ -3040,9 +3040,13 @@ function reportProgress(positionOverride = null, options = {}) {
   if (body.position > 0 || body.resetAtStart) sessionResumeCheckpoints.set(progressScope, checkpoint);
   const gallery = currentWork?.galleryMedia === true;
   body.progressOrder = { sessionId: progressSessionId, sequence: ++progressSequence };
+  // Identify copies before the server reads the body. A deliberate seek
+  // makes a fresh checkpoint even when it lands on exactly the same frame.
+  checkpoint.firstSequence ??= body.progressOrder.sequence;
   checkpoint.inFlight += 1;
   api(`/api/progress/${encodeURIComponent(videoId)}`, {
     method: "POST",
+    headers: { "X-FanHao-Progress-Checkpoint": progressSessionId + ":" + checkpoint.firstSequence },
     ...(options.keepalive ? { keepalive: true } : {}),
     body
   }).then(({ ok, progress, progressSuperseded }) => {

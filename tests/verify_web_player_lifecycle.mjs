@@ -196,7 +196,8 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       window.__readFinished = [];
       window.__progressSends = [];
       window.fetch = (url, init = {}) => {
-        if (String(url).includes("/api/progress/")) __progressSends.push({ path: String(url), body: JSON.parse(init.body), keepalive: init.keepalive === true });
+        if (String(url).includes("/api/progress/")) __progressSends.push({ path: String(url), body: JSON.parse(init.body),
+          keepalive: init.keepalive === true, checkpoint: new Headers(init.headers).get("X-FanHao-Progress-Checkpoint") });
         const playInfo = String(url).includes("/api/playinfo/");
         if (playInfo) {
           __readSignals.push(init.signal);
@@ -3665,6 +3666,14 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await page.clock.fastForward(5100);
         assert.deepEqual(await page.evaluate(() => __progressSends.slice(2).map(row => [row.body.position, !!row.body.resetAtStart])),
           [[position, zero], [position, zero]], "an older superseded reply cannot swallow a new explicit seek or reset");
+        const writes = await page.evaluate(() => __progressSends);
+        for (const first of [0, 2]) {
+          const { sessionId, sequence } = writes[first].body.progressOrder;
+          assert.equal(writes[first].checkpoint, sessionId + ":" + sequence);
+          assert.equal(writes[first + 1].checkpoint, writes[first].checkpoint, "the same checkpoint retains its identity across copies");
+          assert.ok(writes[first + 1].body.progressOrder.sequence > sequence);
+        }
+        assert.notEqual(writes[2].checkpoint, writes[0].checkpoint, "a new seek owns a new checkpoint at the same frame");
       } finally { initial.release(); copy.release(); await page.close(); }
     });
     await run("final progress checks the identity and values of superseded replies", async () => {

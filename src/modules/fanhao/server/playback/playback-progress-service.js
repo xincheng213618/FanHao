@@ -365,22 +365,35 @@ export function createPlaybackProgressService({
 
   // Only overlapping HTTP bodies need a shared arrival order. The caller
   // supplies the authenticated account, never an identity from the payload.
-  async function withVideoProgressWrite({ accountId, videoId, galleryId }, handle) {
+  async function withVideoProgressWrite({ accountId, videoId, galleryId, checkpoint }, handle) {
     const key = JSON.stringify([accountId ?? null, videoId]);
     let batch = pendingProgressReads.get(key);
     if (!batch) {
-      batch = { pending: 0, issued: 0, latest: null };
+      batch = { pending: new Map(), issued: 0, latest: null };
       pendingProgressReads.set(key, batch);
     }
-    batch.pending++;
-    const read = { batch, index: ++batch.issued, galleryId };
+    // Timer and teardown retries have separate sequences but represent one
+    // frame. Share its arrival only while a copy is still reading the body.
+    const arrival = ++batch.issued;
+    const marker = typeof checkpoint === "string" && /^([a-f0-9]{32}):([1-9]\d{0,15})$/.exec(checkpoint);
+    const token = marker ? checkpoint : arrival;
+    let group = batch.pending.get(token);
+    if (!group) {
+      group = { index: arrival, pending: 0 };
+      batch.pending.set(token, group);
+    }
+    group.pending++;
     try {
       return await handle(body => {
+        const sameFrame = marker && marker[1] === body?.progressOrder?.sessionId
+          && Number(marker[2]) <= body.progressOrder.sequence;
+        const read = { batch, index: sameFrame ? group.index : arrival, galleryId };
         const progress = saveVideoProgress(videoId, body, read);
         return read.superseded ? { progress, progressSuperseded: true } : { progress };
       });
     } finally {
-      if (--batch.pending === 0) pendingProgressReads.delete(key);
+      if (--group.pending === 0) batch.pending.delete(token);
+      if (!batch.pending.size) pendingProgressReads.delete(key);
     }
   }
 

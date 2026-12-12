@@ -75,11 +75,12 @@ async function verifyOverlappingProgress(scope, playback) {
     }
   }));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  function post(user, body, { split = false, chunked = false, video = endpoint } = {}) {
+  function post(user, body, { split = false, chunked = false, video = endpoint, checkpoint } = {}) {
     const bytes = Buffer.from(JSON.stringify(body));
     const done = Promise.withResolvers();
     const req = request({ host: "127.0.0.1", port: server.address().port, path: video, method: "POST", agent: false,
       headers: { "Content-Type": "application/json", "X-Fixture-User": user,
+        ...(checkpoint && { "X-FanHao-Progress-Checkpoint": checkpoint }),
         ...(!chunked && { "Content-Length": bytes.length }), ...(split && { "X-Fixture-Split": "1" }) }
     }, async res => {
       try {
@@ -151,6 +152,34 @@ async function verifyOverlappingProgress(scope, playback) {
       }
       const later = await post(user, report("a", 3, 35.5, { workId: options.gallery ? galleryId : work1.id }), { video }).done;
       assert.equal(later.progress.position, 35.5, name + ": a subsequent seek must still be allowed");
+    }
+    // The idle/teardown copy can start after a different page's save.
+    // Order the three HTTP arrivals independently of all six completions.
+    const key = "a".repeat(32) + ":1";
+    for (const order of ["012", "021", "102", "120", "201", "210", "seek", "foreign", "invalid"]) {
+      const user = "copies-" + order;
+      const retry = order === "foreign" ? report("c", 2, 82.25) : report("a", 2, 82.25);
+      const marker = order === "seek" ? "a".repeat(32) + ":2" : order === "invalid" ? "invalid" : key;
+      const requests = [];
+      for (const [body, checkpoint] of [[slow, key], [fresh, null], [retry, marker]]) {
+        arrived = Promise.withResolvers();
+        const pending = post(user, body, { split: true, checkpoint });
+        assert.equal(await Promise.race([arrived.promise, pending.done]), false);
+        requests.push(pending);
+      }
+      const same = /^\d{3}$/.test(order);
+      for (const slot of same ? order : "120") {
+        requests[slot].finish();
+        const result = await requests[slot].done;
+        assert.equal(result.status, 200);
+        if (same && slot !== "1" && order.indexOf(slot) > order.indexOf("1")) {
+          assert.equal(result.progressSuperseded, true, order + ": late copies settle without rewriting the frame");
+        }
+      }
+      const stored = scope.runForUser({ id: user }, () => playback.getVideoProgress("video-1"));
+      assert.equal(stored.position, same ? 96.5 : 82.25, order + ": only matching copies retain the first arrival");
+      const later = await post(user, report("a", 3, 82.25), { checkpoint: key }).done;
+      assert.equal(later.progress.position, 82.25, order + ": a completed group cannot own a later arrival");
     }
     console.log("PASS overlapping video progress across real split HTTP requests");
   } finally {
