@@ -328,7 +328,7 @@ export function createAccessAnalyticsService({
 
     const groupColumns = "d.ip, d.auth_reason, d.access_mode";
     const total = publicNumber(db.prepare(`SELECT COUNT(*) AS count FROM (SELECT 1 ${aggregateSource} GROUP BY ${groupColumns})`).get(...params)?.count);
-    const visitors = db.prepare(`
+    const visitorPage = `
       SELECT d.ip, d.auth_reason, d.access_mode,
         COALESCE(NULLIF(g.country, ''), '${UNKNOWN}') AS country,
         COALESCE(NULLIF(g.province, ''), '${UNKNOWN}') AS province,
@@ -343,14 +343,26 @@ export function createAccessAnalyticsService({
         SUM(d.error_count) AS error_requests,
         SUM(d.response_bytes) AS response_bytes,
         MIN(d.first_seen) AS first_seen,
-        MAX(d.last_seen) AS last_seen,
-        MAX(d.last_path) AS last_path,
-        MAX(d.user_agent) AS user_agent
+        MAX(d.last_seen) AS last_seen
       ${source}
       GROUP BY ${groupColumns}
       ORDER BY requests DESC, last_seen DESC
       LIMIT ? OFFSET ?
-    `).all(...params, filters.limit, filters.offset).map((row) => ({
+    `;
+    // Text maxima need not describe the latest visit. Look up both fields
+    // together, only for visible groups, using the IP and timestamp index.
+    const visitors = db.prepare(`
+      SELECT page.*, latest.last_path, latest.user_agent
+      FROM (${visitorPage}) page
+      JOIN access_daily latest ON latest.rowid = (
+        SELECT v.rowid FROM access_daily v INDEXED BY idx_access_daily_ip
+        WHERE v.ip IS page.ip AND v.last_seen IS page.last_seen
+          AND v.auth_reason IS page.auth_reason AND v.access_mode IS page.access_mode
+          AND v.day >= ?
+        ORDER BY v.day DESC, v.rowid DESC LIMIT 1
+      )
+      ORDER BY page.requests DESC, page.last_seen DESC
+    `).all(...params, filters.limit, filters.offset, filters.startDay).map((row) => ({
       ...row,
       located: Boolean(row.located),
       requests: publicNumber(row.requests),

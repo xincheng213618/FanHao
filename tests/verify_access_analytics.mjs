@@ -96,6 +96,56 @@ async function verifyAccessStatsClient() {
 
 await verifyAccessStatsClient();
 
+async function verifyLatestVisitor(tempDir) {
+  const fixture = createStatsProbe(createAccessAnalyticsService);
+  const time = daysAgo => {
+    const date = new Date();
+    date.setHours(12, 0, 0, 0);
+    date.setDate(date.getDate() - daysAgo);
+    return date.toISOString();
+  };
+  const latest = time(1);
+  const visit = (timestamp, pathname, userAgent, auth = "password", access = "remote") =>
+    JSON.stringify({ time: timestamp, path: pathname, userAgent, auth, access, remote: "192.0.2.1", method: "GET", status: 200 });
+  const log = path.join(tempDir, "synthetic-latest.log");
+  try {
+    // Neither insertion order nor the two independent text maxima identify the newest daily row.
+    fs.writeFileSync(log, [
+      visit(latest, "/superseded", "superseded"),
+      visit(latest, "/a", "B3"),
+      visit(latest, "/app", "app", "app"),
+      visit(latest, "/lan", "lan", "password", "lan"),
+      visit(time(2), "/b", "Z2"),
+      visit(time(3), "/zzz", "A1")
+    ].join("\n"));
+    const receipt = await fixture.service.bootstrapFromAccessLogs([log]);
+    assert.equal(receipt.imported, 6);
+    fixture.reset();
+    const captures = [];
+    const url = new URL("http://fixture.invalid/api/admin/access-stats?days=30&access=all&limit=1");
+    assert.equal(await routeAdminApi({ method: "GET" }, {}, url, {
+      accessAnalyticsService: fixture.service, requireLocalAdmin: () => true,
+      sendJson: (_res, status, payload) => captures.push({ status, payload })
+    }), true);
+    const { status, payload } = captures[0];
+    assert.equal(status, 200);
+    assert.deepEqual(payload.pagination, { total: 3, limit: 1, offset: 0 });
+    assert.equal(payload.visitors.length, 1);
+    const [visitor] = payload.visitors;
+    assert.deepEqual([visitor.authReason, visitor.accessMode, visitor.requests], ["password", "remote", 4]);
+    assert.deepEqual([visitor.lastSeen, visitor.lastPath, visitor.userAgent, visitor.last_path, visitor.user_agent],
+      [latest, "/a", "B3", "/a", "B3"], "last path and agent must come from the same latest visit");
+    const { calls } = fixture.snapshot();
+    assert.equal(calls.length, 7, "latest visitor details remain part of the paged query");
+    const page = calls[5];
+    const plan = fixture.db.prepare("EXPLAIN QUERY PLAN " + page.sql).all(...page.args).map(row => row.detail);
+    assert.ok(plan.some(step => step.includes("idx_access_daily_ip") && step.includes("ip=? AND last_seen=?")),
+      "the visible visitor lookup must seek by IP and timestamp");
+  } finally {
+    await fixture.service.close();
+  }
+}
+
 const LEGACY_STATS_PAYLOAD = `  async function statsPayload(url) {
     await queueFlush();
     const filters = parseFilters(url);
@@ -774,6 +824,7 @@ assert.equal(bootstrapped.summary.uniqueIps, 1);
 assert.equal(bootstrapped.summary.requests, 1);
 assert.equal(bootstrapped.visitors[0].ip, "9.9.9.9");
 await bootstrapService.close();
+await verifyLatestVisitor(tempDir);
 
 fs.rmSync(tempDir, { recursive: true, force: true });
 const retryFixture = createVerifiedTempDir("fanhao-access-bootstrap-retry-");
