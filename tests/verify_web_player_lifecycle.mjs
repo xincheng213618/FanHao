@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { parsePlaybackTimeInput } from "../public/js/player-time-jump.js";
+import { createPlaybackProgressService } from "../src/modules/fanhao/server/playback/playback-progress-service.js";
 
 // Actual standalone player/DOM, private loopback and synthetic play-info only.
 // Media callbacks and play promises are controlled; no video bytes are decoded.
@@ -121,7 +122,7 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
             if (replaceOwner) currentWork = { ...currentWork, videos }; else currentWork.videos = videos;
             renderFiles(currentWork);
           };\n`
-          + (realPlyr ? "\nwindow.__playerHostVideo = () => els.video;\n" : "")); return;
+          + (realPlyr ? "\nwindow.__playerHostVideo = () => els.video;\nwindow.__playerProgressConfirmed = () => lastProgressCheckpoint?.confirmed;\n" : "")); return;
       }
       const pathname = historyFixture && url.pathname === "/fanhao/history" ? "/index.html" : url.pathname;
       const target = path.resolve(publicRoot, pathname.replace(/^\/+/, ""));
@@ -468,6 +469,75 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         } finally { hold.release.resolve(); }
       });
     });
+    if (realPlyr) for (const action of ["passive", "Home", "ArrowRight", "0", "5", "click", "unrelated"]) {
+      await run(`real Plyr direct progress ${action} then next episode`, async () => {
+        const fixture = episodeFixture("tv");
+        const id = "episode-1";
+        const linked = action !== "Home" && action !== "passive";
+        const progress = createPlaybackProgressService({
+          getLibrary: () => ({ worksById: new Map() }),
+          userState: { progress: { [id]: { position: 39, duration: 600 } } },
+          userStateService: { save() {} }
+        });
+        const updates = [];
+        const page = await open(true, `&mediaId=${id}&episodePosition=1${linked ? "&t=143" : ""}`, {
+          waitForSource: false, beforeNavigate: async page => {
+            await installEpisodeCatalog(page, fixture);
+            await page.route("**/api/progress/episode-1", route => {
+              const body = route.request().postDataJSON();
+              updates.push(body);
+              return route.fulfill({ json: { ok: true, progress: progress.saveVideoProgress(id, body) } });
+            });
+          }
+        });
+        try {
+          await sourceIs(page, id);
+          await page.waitForFunction(() => document.querySelector("#playerVideo")?.plyr?.ready);
+          const next = page.getByRole("group", { name: "剧集切换" }).getByRole("button", { name: "下一集" });
+          await next.waitFor();
+          await page.evaluate(() => {
+            HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException("Synthetic autoplay denial", "NotAllowedError"));
+            __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("timeupdate");
+            __emitMedia("seeking"); __emitMedia("seeked");
+          });
+          await page.waitForFunction(() => document.querySelector("#playerVideo").dataset.playbackError?.includes("NotAllowedError"));
+          const video = page.locator("#playerVideo");
+          const seek = page.locator('[data-plyr="seek"]');
+          assert.deepEqual(await video.evaluate(node => [node.currentTime, node.paused]), [linked ? 143 : 39, true]);
+          const active = !["passive", "unrelated"].includes(action);
+          if (!active) {
+            progress.saveVideoProgress(id, { position: 218, duration: 600 });
+            if (action === "unrelated") {
+              await seek.press("ArrowUp");
+              await seek.press("m");
+            }
+          } else if (action === "click") {
+            const box = await seek.boundingBox();
+            await page.mouse.click(box.x + box.width * 0.55, box.y + box.height / 2);
+          } else await seek.press(action);
+          const position = await video.evaluate(node => node.currentTime);
+          if (active) {
+            assert.equal(await video.evaluate(node => node.paused), true);
+            if (action === "click") assert(Math.abs(position - 330) < 5);
+            else assert.equal(position, { ArrowRight: 153, Home: 0, 0: 0, 5: 300 }[action]);
+            assert.equal(await page.evaluate(() => __progressSends.length), 1, "a native Plyr seek must save the selected frame once");
+            await page.waitForFunction(() => __playerProgressConfirmed());
+            assert.equal(updates.length, 1);
+            assert.equal(updates[0].position, position);
+            assert.equal(updates[0].resetAtStart, position === 0 ? true : undefined);
+          }
+          await page.evaluate(() => {
+            __emitMedia("seeking"); __emitMedia("seeked"); __emitMedia("timeupdate");
+            window.dispatchEvent(new Event("beforeunload"));
+          });
+          assert.equal(await page.evaluate(() => __progressSends.length), active ? 1 : 0,
+            "passive restoration, unrelated controls and settled seeks must not add progress writes");
+          await next.click();
+          await sourceIs(page, "episode-2");
+          assert.equal(progress.getVideoProgress(id).position, active ? position : 218);
+        } finally { await page.close(); }
+      });
+    }
     if (realPlyr) await run("real Plyr YouTube-style playback chrome stays in sync", async () => {
       const page = await open();
       const remux = hold("B", info("B", { mode: "remux" }));
@@ -3759,15 +3829,23 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
 
         const flush = received();
         await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
-        await (await flush).finished(); await tick(page);
+        await (await flush).finished();
+        await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith("fanhao.web.watchHistoryRevision.v1:")));
         assert.equal(persisted, 0, "a rejected explicit zero must survive the final report's handoff to the server");
         assert.equal(checkpointWrites[1].resetAtStart, true);
         assert.equal(checkpointWrites[1].progressOrder.sessionId, checkpointWrites[0].progressOrder.sessionId);
         assert.ok(checkpointWrites[1].progressOrder.sequence > checkpointWrites[0].progressOrder.sequence);
 
-        const afterReceipt = received();
         await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+        assert.equal(await page.evaluate(() => __progressSends.length), 2, "a confirmed zero must not be posted again on exit");
+        const afterReceipt = received();
+        await page.evaluate(() => {
+          __media.duration = 601;
+          window.dispatchEvent(new Event("beforeunload"));
+        });
         await (await afterReceipt).finished();
+        assert.equal(checkpointWrites[2].position, 0);
+        assert.equal(checkpointWrites[2].duration, 601);
         assert.equal(checkpointWrites[2].resetAtStart, undefined, "an acknowledged reset must retire the explicit intent");
       } finally { await page.close(); }
     });

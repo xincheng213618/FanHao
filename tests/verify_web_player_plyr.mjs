@@ -22,6 +22,16 @@ if (!caseOption) {
   const playbackBridge = /  const currentPlayer = player;\n  player\.togglePlay = \(playing\) => \{[\s\S]*?\n  \};/;
   for (const negative of [
     {
+      name: "real Plyr direct progress Home", label: "native seek progress",
+      marker: /      if \(mode === "direct"\) bindDirectSeekProgress\(controller\);/,
+      failure: /a native Plyr seek must save the selected frame once/
+    },
+    {
+      name: "real Plyr direct progress 0", label: "confirmed zero checkpoint",
+      marker: /      checkpoint\.reset = null;/,
+      failure: /settled seeks must not add progress writes/
+    },
+    {
       name: "real Plyr mode changes preserve the visible owned video",
       marker: mediaAdoption, failure: /Plyr mode changes must keep the host's owned video connected and visible/
     },
@@ -36,6 +46,7 @@ if (!caseOption) {
   ]) {
     assert.equal([...source.matchAll(new RegExp(negative.marker.source, "g"))].length, 1, `negative must change exactly one owning boundary: ${negative.marker}`);
     await assert.rejects(() => runWebPlayerFixture({ realPlyr: true, casePattern: negative.name, sourceOverride: source.replace(negative.marker, "") }), { name: "AssertionError", message: negative.failure });
-    console.log(`PASS real Plyr negative detects missing ${negative.marker === mediaAdoption ? "media adoption" : negative.marker === playbackBridge ? "playback intent bridge" : "host autoplay ownership"}`);
+    const label = negative.label || (negative.marker === mediaAdoption ? "media adoption" : negative.marker === playbackBridge ? "playback intent bridge" : "host autoplay ownership");
+    console.log(`PASS real Plyr negative detects missing ${label}`);
   }
 }

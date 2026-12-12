@@ -1091,6 +1091,7 @@ function setVideoSourceAt(position, options = {}) {
       pendingSourcePosition = null;
       pendingSourceAutoPlay = null;
       if (passiveResumePosition !== null) passiveResumePosition = appliedTarget;
+      if (mode === "direct") bindDirectSeekProgress(controller);
       if (pendingLinkVideoId === currentVideo?.id) pendingLinkStart = null;
       updateSeekControl(appliedTarget);
       if (appliedTarget !== seekTarget || (bounded && directDuration !== Number(currentPlayInfo.duration))) {
@@ -1278,6 +1279,34 @@ function configurePlyrForCurrentMode() {
   placePlaybackBar();
 }
 
+// Plyr sets currentTime itself for pointer scrubbing and focused shortcuts.
+// Only a committed control operation is a seek. Loading a saved position also
+// fires seeking/seeked and must remain passive until playback actually starts.
+function bindDirectSeekProgress(source) {
+  const seek = player?.elements?.inputs?.seek;
+  const container = player?.elements?.container;
+  if (!seek || !container) return;
+  const { signal } = source;
+  let edited = false;
+  function commit() {
+    if (source !== playbackSourceController || pendingSourcePosition !== null || !els.video.isConnected || els.video.readyState < 1) return;
+    saveSeekProgress(mediaPosition());
+  }
+  seek.addEventListener("input", () => { edited = true; }, { signal });
+  seek.addEventListener("change", () => {
+    if (!edited) return;
+    edited = false;
+    commit();
+  }, { signal });
+  // The bundled player handles these in its container keydown listener.
+  // It suppresses the range input events and ignores repeated number keys.
+  container.addEventListener("keydown", event => {
+    if (!event.defaultPrevented || event.isComposing || event.keyCode === 229
+      || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight" || (!event.repeat && /^[0-9]$/.test(event.key))) commit();
+  }, { signal });
+}
+
 function placePlaybackBar() {
   const controls = player?.elements?.controls;
   if (!controls) return;
@@ -1365,13 +1394,16 @@ function reloadCurrentStream() {
   setVideoSourceAt(mediaPosition(), { autoPlay: !wasPaused, holdFrame: true });
 }
 
-function seekTo(position) {
-  if (!currentVideo || !currentPlayInfo || !els.video) return;
+function saveSeekProgress(target) {
   progressDeferredUntilPlayback = false;
   passiveResumePosition = null;
-  const target = clampSeekTime(position);
-  const progressOptions = { force: true, explicitSeek: true, resetAtStart: target === 0 };
   if (pendingLinkStart !== null && pendingLinkVideoId === currentVideo.id) pendingLinkStart = target;
+  reportProgress(target, { force: true, explicitSeek: true, resetAtStart: target === 0 });
+}
+
+function seekTo(position) {
+  if (!currentVideo || !currentPlayInfo || !els.video) return;
+  const target = clampSeekTime(position);
   const wasPaused = els.video.paused;
   isSeeking = false;
 
@@ -1384,11 +1416,11 @@ function seekTo(position) {
       pendingSourcePosition = target;
     }
     updateSeekControl(target);
-    reportProgress(target, progressOptions);
+    saveSeekProgress(target);
     return;
   }
 
-  reportProgress(target, progressOptions);
+  saveSeekProgress(target);
   setVideoSourceAt(target, { autoPlay: !wasPaused, holdFrame: true });
 }
 
@@ -2979,7 +3011,7 @@ function reportProgress(positionOverride = null, options = {}) {
   // A deliberate zero must keep its reset flag until it is acknowledged or playback moves on.
   if (body.position === 0 && (options.resetAtStart || replaying)) pendingProgressResets.set(progressScope, {});
   if (body.position > 0) pendingProgressResets.delete(progressScope);
-  const reset = body.position === 0 ? pendingProgressResets.get(progressScope) : null;
+  const reset = body.position === 0 ? pendingProgressResets.get(progressScope) ?? null : null;
   if (reset) body.resetAtStart = true;
   // A paused tab must not overwrite a newer device's progress. Retries and
   // teardown copies share a receipt, but a new seek owns its own checkpoint.
@@ -3007,7 +3039,10 @@ function reportProgress(positionOverride = null, options = {}) {
     if (ok !== true || progress?.videoId !== videoId || progress.position !== body.position || progress.duration !== body.duration) return;
     checkpoint.confirmed = true;
     if (pendingSeek && pendingSeekProgress === pendingSeek) pendingSeekProgress = null;
-    if (reset && pendingProgressResets.get(progressScope) === reset) pendingProgressResets.delete(progressScope);
+    if (reset && pendingProgressResets.get(progressScope) === reset) {
+      pendingProgressResets.delete(progressScope);
+      checkpoint.reset = null;
+    }
     if (workId && !mediaId && body.workId === workId && progress.workId === workId) {
       publishWatchHistoryChange(captureWebAccount());
     }
