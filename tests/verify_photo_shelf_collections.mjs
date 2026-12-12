@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
 import { createImageLibraryService, photoShelfCollectionScope } from "../src/modules/content-index/server/image-library-service.js";
 import { createPhotoBrowseCategoryStore } from "../src/modules/content-index/server/photo-browse-category-store.js";
+import { BOBO_SOCKS_CATEGORY } from "../src/modules/content-index/server/photo-album-number.js";
 import { createPhotoLibraryStore } from "../src/modules/content-index/server/photo-library-store.js";
 import { createPhotoSetService } from "../src/modules/photos/server/photo-set-service.js";
 
@@ -188,7 +189,10 @@ try {
     { ...album("western-credit", likes, "Faina Bona"), personName: "Faina Bona",
       title: "SexArt - 2018-10-11 - Faina Bona & Lena Raz - Girlfriends" },
     { ...album("direct-credit", "其他", "无别名"), personName: "\u3000Lena Raz " },
-    { ...album("partial-credit", "其他", "无别名"), personName: "Lena Razer" }
+    { ...album("partial-credit", "其他", "无别名"), personName: "Lena Razer" },
+    { ...album("derived-credit", BOBO_SOCKS_CATEGORY, "样例"), personName: undefined },
+    { ...album("nontext-credit", "其他", "样例"), personName: false },
+    { ...album("null-credit", "其他", "样例"), personName: null }
   ];
   store.publish({ scannedAt: timestamp, roots: [], photoSets: [...photoSets, ...personAlbums] });
   const options = { ...baseOptions, cachePreparedQueries: true, getImageLibraryRevision: store.revision };
@@ -196,10 +200,20 @@ try {
   const full = createImageLibraryService({ ...options, photoLibraryStore: { ...store, indexForPerson: undefined } });
   const personUrl = new URL("http://fixture/api/image-library/items?mode=photo&photoView=albums&person=Lena+Raz&sort=title");
   const result = scoped.itemsPayload(personUrl);
+  const cold = store.indexForPerson("Lena Raz");
+  assert.deepEqual(cold.photoSets.filter(item => item.id.endsWith("-credit")).map(item => item.id),
+    ["western-credit", "direct-credit", "partial-credit", "derived-credit", "nontext-credit"]);
   const { listRevision: _scopedRevision, ...scopedPage } = result;
   const { listRevision: _fullRevision, ...fullPage } = full.itemsPayload(personUrl);
   assert.deepEqual(scopedPage, fullPage, "scope keeps exact credits and the full gallery facets");
   assert.deepEqual(result.items.map(item => item.id).sort(), ["direct-credit", "western-credit"]);
+
+  const alternate = new URL(personUrl);
+  alternate.searchParams.set("person", "Lena Razer");
+  assert.deepEqual(scoped.itemsPayload(alternate).items.map(item => item.id), ["partial-credit"]);
+  const warm = scoped.itemsPayload(personUrl);
+  assert.deepEqual(store.indexForPerson("Lena Raz"), cold, "hot selection keeps the SQL candidates and their publication order");
+  assert.equal(JSON.stringify(warm), JSON.stringify(result), "switching back preserves the entire direct-link response");
 
   const beforePublish = page("catalog:likes", { sort: "title", limit: 1 });
   const newShelf = album("fresh-shelf", likes, "A Fresh Person");

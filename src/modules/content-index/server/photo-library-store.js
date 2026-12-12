@@ -12,6 +12,7 @@ const collectionLocales = ["zh-CN", "en-US"];
 const LARGE_COLLECTION_DIRECTORY = 192 * 1024;
 const largeCollectionDirectory = `typeof(scopes_json) = 'text' AND substr(scopes_json, 1, 1) = '{'
   AND length(CAST(scopes_json AS BLOB)) >= ${LARGE_COLLECTION_DIRECTORY}`;
+const PERSON_POSITION_LIMIT = 4096;
 const CONTENT_COUNT_CACHE_PAGE_SIZE = 100;
 const CONTENT_COUNT_CACHE_REQUEST_SIZE = 16_384;
 const CONTENT_COUNT_CACHE_ENTRIES = 1_600;
@@ -22,6 +23,15 @@ const mediaPublicationRevision = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0
 function scopeInCollectionDirectory(scopesJson, category) {
   const scopes = JSON.parse(scopesJson);
   return Object.hasOwn(scopes, category) ? scopes[category] : null;
+}
+
+function personCandidateName(album) {
+  // Like the SQL prefilter, always pass derived credits and non-text names
+  // through to the service's exact match.
+  const raw = album?.personName;
+  if (album?.category === BOBO_SOCKS_CATEGORY || album?.category === PHOTO_PERSON_SHELF_CATEGORY
+    || (raw != null && typeof raw !== "string")) return true;
+  return raw;
 }
 
 function contentImageCount(row) {
@@ -307,26 +317,38 @@ export function createPhotoLibraryStore({ getDb, archiveExts, photoSetRoots, dir
 
   function index(collectionId = "") {
     return readSnapshot(db => {
-      const cached = collectionId ? cachedCollection : cachedIndex;
+      const cached = collectionId ? cachedCollection : cachedIndex?.value;
       if (cached && cached.collectionId === collectionId && cached.revision === readRevision(db)) return cached;
       const state = header(db, "revision, scanned_at, roots_json");
       if (!state) return null;
       const shelf = photoShelfCollectionScope(collectionId);
+      // Only compare ordinals with array offsets. REAL avoids asking Node to
+      // decode out-of-range legacy integers and leaves the original order intact.
+      const full = collectionId ? null : db.prepare(`SELECT data_json,
+        CASE WHEN typeof(position)='integer' THEN CAST(position AS REAL) END AS ordinal
+        FROM photo_library_archives ORDER BY position`);
+      const arrayRows = typeof full?.setReturnArrays === "function";
+      if (arrayRows) full.setReturnArrays(true);
       const rows = shelf ? db.prepare(`SELECT data_json FROM photo_library_archives
         WHERE json_extract(data_json, '$.category')=? AND json_extract(data_json, '$.subCategory')=?
           AND json_extract(data_json, '$.sourceRoot')=? ORDER BY position`).all(shelf.category, shelf.subCategory, shelf.sourceRoot)
         : collectionId
         ? db.prepare("SELECT data_json FROM photo_library_archives WHERE collection_id=? ORDER BY position").all(collectionId)
-        : db.prepare("SELECT data_json FROM photo_library_archives ORDER BY position").all();
+        : full.all();
+      // The returned rows are mutable. Keep the original names privately and
+      // only use array offsets for a dense, zero-based publication.
+      let personNames = collectionId ? null : new Array(rows.length);
       const value = {
         revision: state.revision, collectionId, scannedAt: state.scanned_at, roots: JSON.parse(state.roots_json),
-        photoSets: rows.map(row => {
-          const album = JSON.parse(row.data_json);
+        photoSets: rows.map((row, position) => {
+          const album = JSON.parse(arrayRows ? row[0] : row.data_json);
+          if (personNames && (arrayRows ? row[1] : row.ordinal) !== position) personNames = null;
+          if (personNames) personNames[position] = personCandidateName(album);
           return shelf ? { ...album, collectionId } : album;
         })
       };
       if (collectionId) cachedCollection = value;
-      else cachedIndex = value;
+      else cachedIndex = { value, revision: state.revision, personNames };
       return value;
     });
   }
@@ -346,6 +368,21 @@ export function createPhotoLibraryStore({ getDb, archiveExts, photoSetRoots, dir
     });
   }
 
+  function loadedPersonPositions(person, revision) {
+    const names = cachedIndex?.revision === revision && cachedIndex.personNames;
+    if (!names || typeof person !== "string") return null;
+    const limit = Math.min(PERSON_POSITION_LIMIT, Math.ceil(names.length / 3));
+    const positions = [];
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (name !== true && !name?.includes(person)) continue;
+      // Bound the JSON parameter and keep the scan for broad selections.
+      if (positions.length >= limit) return null;
+      positions.push(i);
+    }
+    return positions;
+  }
+
   function indexForPerson(person) {
     return readSnapshot(db => {
       if (cachedPerson && cachedPerson.person === person && cachedPerson.revision === readRevision(db)) return cachedPerson;
@@ -355,13 +392,17 @@ export function createPhotoLibraryStore({ getDb, archiveExts, photoSetRoots, dir
       const subCategories = JSON.parse(state.scopes_json)?.all?.subCategories;
       if (!Array.isArray(facets?.categories) || !Array.isArray(facets.people) || !Array.isArray(subCategories)) return null;
 
-      // Only these categories can derive other names from the folder or title.
-      // Keep them as candidates and leave the exact person match to the service.
-      const rows = db.prepare(`SELECT data_json FROM photo_library_archives
-        WHERE instr(json_extract(data_json, '$.personName'), ?) > 0
-          OR json_type(data_json, '$.personName') NOT IN ('text', 'null')
-          OR json_extract(data_json, '$.category') IN (?, ?) ORDER BY position`)
-        .all(person, BOBO_SOCKS_CATEGORY, PHOTO_PERSON_SHELF_CATEGORY);
+      // Look up published rows in the same snapshot as the revision check.
+      // A direct person link must never load the full index just to filter it.
+      const positions = loadedPersonPositions(person, state.revision);
+      const rows = positions
+        ? db.prepare(`SELECT data_json FROM photo_library_archives
+          WHERE position IN (SELECT value FROM json_each(?)) ORDER BY position`).all(JSON.stringify(positions))
+        : db.prepare(`SELECT data_json FROM photo_library_archives
+          WHERE instr(json_extract(data_json, '$.personName'), ?) > 0
+            OR json_type(data_json, '$.personName') NOT IN ('text', 'null')
+            OR json_extract(data_json, '$.category') IN (?, ?) ORDER BY position`)
+          .all(person, BOBO_SOCKS_CATEGORY, PHOTO_PERSON_SHELF_CATEGORY);
       cachedPerson = { person, collectionId: "", revision: state.revision, scannedAt: state.scanned_at,
         photoSets: rows.map(row => JSON.parse(row.data_json)), personFacets: { ...facets, subCategories } };
       return cachedPerson;

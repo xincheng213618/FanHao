@@ -248,6 +248,7 @@ try {
     await covers.stop();
   }
   await verifyArchiveMarks(album.id);
+  verifyPersonSelection(galleryDb.getDb());
   assert.equal(fs.readFileSync(jsonPath, "utf8"), "invalid JSON must never be read or overwritten");
   console.log(`photo-library-sqlite: single source, atomic photo and media publication, ${collectionRows} paged DTOs, indexed lookups, cover reuse and durable archive marks passed`);
 } finally {
@@ -323,6 +324,67 @@ async function verifyCollectionScopeProjection(db) {
     db.prepare = prepare;
     db.exec("DROP VIEW IF EXISTS temp.photo_library_snapshot");
     write.run(original);
+  }
+}
+
+function verifyPersonSelection(db) {
+  const writer = createImageGalleryDbService({ dbPath, ensureDataDir() {} });
+  const publisher = createPhotoLibraryStore({ ...configuration, getDb: writer.getDb, project });
+  const reader = createPhotoLibraryStore({ ...configuration, getDb: () => db, project });
+  const albums = snapshot.photoSets.slice(0, 240);
+  const matching = (rows, person) => rows.filter(row => row.personName.includes(person));
+  const prepare = db.prepare, reads = [];
+  let publishDuringRead;
+  try {
+    publisher.publish({ ...snapshot, photoSets: albums });
+    db.prepare = function (sql) {
+      const statement = prepare.call(this, sql);
+      if (!sql.includes("FROM photo_library_archives")) return statement;
+      const all = statement.all.bind(statement);
+      statement.all = (...args) => {
+        publishDuringRead?.();
+        publishDuringRead = null;
+        const plan = prepare.call(db, `EXPLAIN QUERY PLAN ${sql}`).all(...args);
+        const rows = all(...args);
+        reads.push({ scan: plan.some(row => row.detail.startsWith("SCAN photo_library_archives")), count: rows.length });
+        return rows;
+      };
+      return statement;
+    };
+    const cold = reader.indexForPerson("人物 8");
+    assert.deepEqual(cold.photoSets, matching(albums, "人物 8"));
+    assert.deepEqual(reads.splice(0), [{ scan: true, count: cold.photoSets.length }], "direct person reads must not load the full index");
+    const loaded = reader.index();
+    assert.deepEqual(reads.splice(0), [{ scan: true, count: albums.length }]);
+    const changed = loaded.photoSets.find(row => row.personName === "人物 9");
+    changed.personName = "edited by caller";
+    loaded.photoSets.reverse();
+    const hot = reader.indexForPerson("人物 9");
+    assert.deepEqual(hot.photoSets, matching(albums, "人物 9"), "reordering or editing the returned index cannot change published candidates");
+    assert.deepEqual(reads.splice(0), [{ scan: false, count: hot.photoSets.length }], "switching people on a loaded directory must avoid an archive scan");
+    hot.photoSets[0].title = "edited by caller";
+    assert.notEqual(changed.title, hot.photoSets[0].title);
+    const broad = reader.indexForPerson("人物 1");
+    assert.deepEqual(broad.photoSets, matching(albums, "人物 1"));
+    assert.deepEqual(reads.splice(0), [{ scan: true, count: broad.photoSets.length }], "broad matches should not bind the whole directory as positions");
+
+    const replacement = albums.map(row => ({ ...row, title: `new ${row.title}` })).reverse();
+    publishDuringRead = () => publisher.publish({ ...snapshot, photoSets: replacement });
+    const pinned = reader.indexForPerson("人物 3");
+    assert.equal(pinned.revision, cold.revision);
+    assert.deepEqual(pinned.photoSets, matching(albums, "人物 3"), "the header and position lookups must share one WAL snapshot");
+    const fresh = reader.indexForPerson("人物 3");
+    assert.notEqual(fresh.revision, pinned.revision);
+    assert.deepEqual(fresh.photoSets, matching(replacement, "人物 3"));
+    assert.deepEqual(reads.splice(0).map(read => read.scan), [false, true], "a new publication must invalidate old positions");
+
+    db.exec("UPDATE photo_library_archives SET position=position+9007199254740992");
+    reader.index();
+    const sparse = reader.indexForPerson("人物 4");
+    assert.deepEqual(sparse.photoSets, matching(replacement, "人物 4"), "legacy positions cannot be assumed to equal array offsets");
+  } finally {
+    db.prepare = prepare;
+    writer.close();
   }
 }
 
