@@ -6622,6 +6622,30 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         });
       }
 
+      await run(`novel chapter cache respects an updated adjacent identity ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const middle = url => url.pathname === "/api/novels/A/chapters/2";
+        const old = hold(middle);
+        const end = chapterResponse("A", 3), replacement = chapterResponse("A", 2);
+        end.prev.id = replacement.chapter.id = "A-2-current";
+        replacement.chapter.title = "Updated Chapter 2";
+        const last = hold(url => url.pathname === "/api/novels/A/chapters/3", "", end);
+        const fresh = hold(middle, "", replacement);
+        try {
+          await openChapter(page, "A", 1); await requested(old); await settle(page, old);
+          await launchChapter(page, "A", 3); await requested(last); await settle(page, last);
+          await readerTitle(page, "A", 3);
+          const before = await rememberReader(page);
+          await page.evaluate(() => fixture.page.openAdjacent(-1)); await tick(page);
+          assert.equal((await snapshot(page)).chapter, 3, "a cached chapter with a superseded id must not replace the current text");
+          await requested(fresh); await assertReaderPreserved(page, before);
+          assert.equal(new URL(fresh.url, base).searchParams.get("chapterId"), "A-2-current");
+          await settle(page, fresh);
+          assert.equal(await page.locator(".novel-reader-paper h1").textContent(), "Updated Chapter 2");
+          assert.equal(await page.evaluate(() => fixture.state.novel.chapter.id), "A-2-current");
+        } finally { old.release(); last.release(); fresh.release(); await page.close(); }
+      });
+
       await run(`novel chapter integrity preserves mounted text and progress during a bad read ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const target = url => url.pathname === "/api/novels/A/chapters/3";

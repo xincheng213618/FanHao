@@ -1186,12 +1186,15 @@ export function createNovelPage(deps) {
     return `${String(bookId || "")}::${JSON.stringify([book?.sourceRealm || "", book?.catalogRevision || "", String(chapterIndex || "")])}`;
   }
 
-  function cachedChapter(bookId, chapterIndex, book) {
+  function cachedChapter(bookId, chapterIndex, book, targetId) {
     if (!book?.catalogRevision) return null;
     const key = chapterCacheKey(bookId, chapterIndex, book);
     const data = chapterCache.get(key);
     if (!data) return null;
     chapterCache.delete(key);
+    // A freshly read neighbor or catalog can supersede an entry at the
+    // same index. Revalidate its id with the server before showing text.
+    if (targetId != null && data.chapter.id !== targetId) return null;
     chapterCache.set(key, data);
     return data;
   }
@@ -1213,14 +1216,15 @@ export function createNovelPage(deps) {
     const book = options.expectedBook || currentBook;
     const target = sameBookSnapshot(book, currentBook) ? [state.novel.chapter, state.novel.prev, state.novel.next, ...(state.novel.chapters || [])]
       .find(chapter => chapter && Number(chapter.index) === Number(chapterIndex)) : null;
+    const requestedId = options.expectedChapterId || target?.id;
     if (options.allowCache) {
-      const cached = cachedChapter(bookId, chapterIndex, book);
+      const cached = cachedChapter(bookId, chapterIndex, book, target?.id);
       if (cached) return options.expectedChapterId && cached.chapter?.id !== options.expectedChapterId
         ? Promise.reject(chapterVersionConflict("书签对应的章节已变化，请重新打开书籍后核对。")) : Promise.resolve(cached);
     }
     const key = chapterCacheKey(bookId, chapterIndex, book);
     const pending = chapterRequests.get(key);
-    if (pending && !pending.controller.signal.aborted && options.allowCache && pending.prefetch) {
+    if (pending && !pending.controller.signal.aborted && options.allowCache && pending.prefetch && pending.requestedId === requestedId) {
       pending.navigation = navigationId;
       pending.prefetch = Boolean(options.prefetch);
       attachChapterSignal(pending, options.signal);
@@ -1233,8 +1237,8 @@ export function createNovelPage(deps) {
     const params = new URLSearchParams();
     if (book?.sourceRealm) params.set("sourceRealm", book.sourceRealm);
     if (book?.catalogRevision) params.set("catalogRevision", book.catalogRevision);
-    if (book?.catalogRevision && (options.expectedChapterId || target?.id)) params.set("chapterId", options.expectedChapterId || target.id);
-    const request = { controller: new AbortController(), navigation: navigationId, prefetch: Boolean(options.prefetch), detach: null };
+    if (book?.catalogRevision && requestedId) params.set("chapterId", requestedId);
+    const request = { controller: new AbortController(), requestedId, navigation: navigationId, prefetch: Boolean(options.prefetch), detach: null };
     attachChapterSignal(request, options.signal);
     chapterRequests.set(key, request);
     request.promise = api(`/api/novels/${encodeURIComponent(bookId)}/chapters/${encodeURIComponent(chapterIndex)}${params.size ? `?${params}` : ""}`, {
