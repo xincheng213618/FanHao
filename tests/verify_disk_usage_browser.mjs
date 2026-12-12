@@ -61,10 +61,114 @@ const server = createServer(async (req, res) => {
   } catch (error) { faults.push(error.message); if (!res.headersSent) res.writeHead(500); res.end(); }
 });
 
+async function verifyScanPublication(browser, mode) {
+  const page = await browser.newPage();
+  page.on("pageerror", error => faults.push(error.message));
+  const epoch = Date.parse("2026-12-13T00:00:00Z");
+  await page.clock.install({ time: epoch });
+  await page.clock.pauseAt(epoch + 60_000);
+  await page.addInitScript(({ drive, item, mode }) => {
+    const fetchOriginal = window.fetch.bind(window);
+    const scan = window.scan = { summaries: 0, posts: 0, queries: [], complete: false };
+    const task = { driveId: drive.id, scanId: "scan-1", state: "scanning" };
+    const snapshot = () => ({
+      ...drive, cache: scan.complete ? { scanId: task.scanId } : null,
+      task: scan.posts || mode !== "stall" ? { ...task, state: scan.complete ? "complete" : "scanning" } : null
+    });
+    window.confirm = () => true;
+    window.fetch = async (input, options = {}) => {
+      const url = new URL(input, location.href);
+      if (!url.pathname.startsWith("/api/disk-usage/")) return fetchOriginal(input, options);
+      const action = url.pathname.split("/").at(-1);
+      if (action === "refresh" && options.method === "POST") {
+        scan.posts++;
+        if (mode === "older-summary") {
+          task.scanId = "scan-2";
+          scan.complete = false;
+          return Response.json({ ok: true, task });
+        }
+        const response = Response.json({ ok: true, task });
+        response.json = () => new Promise(resolve => {
+          scan.release = () => resolve({ ok: true, task: { ...task, state: "failed", error: "stale" } });
+        });
+        return response;
+      }
+      if (action === "summary") {
+        scan.summaries++;
+        if (mode === "older-summary" && scan.summaries === 3) {
+          const drives = [snapshot()], response = Response.json({});
+          response.json = () => new Promise(resolve => { scan.release = () => resolve({ drives }); });
+          return response;
+        }
+        return Response.json({ drives: [snapshot()] });
+      }
+      if (action === "tree") {
+        if (mode === "older-summary" && !scan.posts) return Response.json({ error: "第一次读取失败" }, { status: 503 });
+        const { cache } = snapshot();
+        return Response.json({ cache, path: drive.root, node: { path: drive.root, size: item.size }, children: [item] });
+      }
+      if (action === "search") {
+        scan.queries.push(url.searchParams.get("q"));
+        return Response.json({ items: [item] });
+      }
+      throw new Error("Unexpected disk call");
+    };
+  }, { drive, item: publishedItem, mode });
+  try {
+    await page.goto("http://127.0.0.1:" + server.address().port + "/disk-usage#drive=fixture&q=published");
+    await page.waitForFunction(() => typeof window.__diskLinkCounts === "function");
+    const status = page.locator("#scanStatus"), refresh = page.locator("#refreshButton");
+    assert.match(await page.locator("#entryList").textContent(), /没有可搜索/);
+    assert.equal(await page.locator("#pathSearch").isEnabled(), false);
+    if (mode === "stall") {
+      await refresh.click();
+      await page.waitForFunction(() => Boolean(scan.release));
+      await page.clock.fastForward(14_999);
+      assert.deepEqual(await page.evaluate(() => [scan.posts, scan.summaries]), [1, 1]);
+      await page.clock.fastForward(2);
+      assert.deepEqual(await page.evaluate(() => [scan.posts, scan.summaries]), [1, 2],
+        "reconcile a stalled scan receipt with a summary read, without a second scan");
+      await page.waitForFunction(() => document.querySelector("#scanStatus").textContent.includes("后台扫描中"));
+    }
+    assert.match(await status.textContent(), /后台扫描中/);
+    assert.equal(await refresh.isDisabled(), true);
+    await page.evaluate(() => { scan.complete = true; });
+    await page.clock.fastForward(1501);
+    if (mode === "older-summary") {
+      await page.waitForFunction(() => document.querySelector("#scanStatus").textContent.includes("第一次读取失败"));
+      await page.clock.fastForward(1501);
+      await page.waitForFunction(() => Boolean(scan.release));
+      await refresh.click();
+      await page.waitForFunction(() => document.querySelector("#scanStatus").textContent.includes("后台扫描中"));
+      await page.evaluate(() => scan.release());
+      await page.clock.runFor(50);
+      assert.match(await status.textContent(), /后台扫描中/, "the previous poll cannot retire a new scan");
+      assert.equal(await refresh.isDisabled(), true);
+      await page.evaluate(() => { scan.complete = true; });
+      await page.clock.fastForward(1501);
+    }
+    await page.waitForFunction(() => document.querySelector("#scanStatus").textContent.includes("缓存刷新完成"));
+    assert.match(await status.textContent(), /缓存刷新完成/);
+    assert.equal(await refresh.isEnabled(), true);
+    assert.equal(await page.locator("#pathSearch").isEnabled(), true);
+    const expectedQueries = mode === "older-summary" ? ["published", "published"] : ["published"];
+    assert.deepEqual(await page.evaluate(() => scan.queries), expectedQueries, "each publication must resume the requested query once");
+    await page.locator("#entryList .entry-name").waitFor();
+    assert.deepEqual(await page.locator("#entryList .entry-name").allTextContents(), [publishedItem.name]);
+    await page.evaluate(() => scan.release?.());
+    await page.clock.fastForward(5000);
+    assert.match(await status.textContent(), /缓存刷新完成/);
+    assert.deepEqual(await page.evaluate(() => [scan.posts, scan.summaries, scan.queries.length]),
+      mode === "older-summary" ? [1, 4, 2] : mode === "stall" ? [1, 3, 1] : [0, 2, 1],
+      "late responses cannot restart polling or clear current results");
+  } finally { await page.close(); }
+}
+
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
   browser = await chromium.launch({ executablePath, headless: true });
+  for (const mode of ["older-summary", "link", "stall"]) await verifyScanPublication(browser, mode);
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.on("pageerror", error => faults.push(error.message));
   await page.goto(`http://127.0.0.1:${server.address().port}/disk-usage`);

@@ -45,8 +45,10 @@ const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bm
 const MIN_TREEMAP_TILE_AREA = 72;
 const SEARCH_LIMIT = 120;
 const SEARCH_PARALLEL_DRIVES = 3;
+const SCAN_RECEIPT_TIMEOUT_MS = 15_000;
 const formatter = new Intl.NumberFormat("zh-CN");
 let treemapPresentation = null;
+let summaryRequest = null;
 let treeRequest = null;
 let searchResult = null;
 let pathActionVersion = 0;
@@ -81,8 +83,11 @@ async function loadNavigation() {
 }
 
 async function loadSummary(options = {}) {
+  summaryRequest?.abort();
+  const request = summaryRequest = new AbortController();
   try {
-    const payload = await readCache(signal => api(`/api/disk-usage/summary?t=${Date.now()}`, { signal }));
+    const payload = await readCache(signal => api(`/api/disk-usage/summary?t=${Date.now()}`, { signal }), request.signal);
+    if (request.signal.aborted) return false;
     requireCacheData(Array.isArray(payload?.drives) && payload.drives.every(drive =>
       typeof drive?.id === "string" && drive.id && typeof drive.root === "string" && drive.root
       && typeof drive.name === "string" && (drive.labels == null || Array.isArray(drive.labels))
@@ -104,8 +109,12 @@ async function loadSummary(options = {}) {
     syncPolling();
     return true;
   } catch (error) {
-    if (options.reportError !== false) showReadError(error.message, state.drives.length ? null : () => loadSummary());
+    if (!request.signal.aborted && options.reportError !== false) {
+      showReadError(error.message, state.drives.length ? null : () => loadSummary());
+    }
     return false;
+  } finally {
+    if (summaryRequest === request) summaryRequest = null;
   }
 }
 
@@ -695,6 +704,22 @@ function beginPathAction() {
   };
 }
 
+async function requestScan(driveId) {
+  // The server may already be scanning. Bound only our wait for its
+  // receipt, then reconcile via GET without cancelling or resending POST.
+  let timer;
+  try {
+    return await Promise.race([
+      api("/api/disk-usage/refresh", { method: "POST", body: { driveId } }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("未能确认扫描是否启动，请先检查扫描状态。")), SCAN_RECEIPT_TIMEOUT_MS);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function refreshSelectedDrive() {
   const drive = selectedDrive();
   if (!drive?.capacity?.available || startingScanDriveId || activeScanDrive()) return;
@@ -703,15 +728,17 @@ async function refreshSelectedDrive() {
   pathActionVersion++;
   const previousScanId = drive.task?.scanId;
   startingScanDriveId = drive.id;
+  // A poll already reading the previous publication must not replace
+  // this scan's receipt or re-enable the refresh action.
+  summaryRequest?.abort();
+  syncPolling();
   renderScanStatus(drive);
   let failure;
   try {
-    const payload = await api("/api/disk-usage/refresh", {
-      method: "POST",
-      body: { driveId: drive.id }
-    });
+    const payload = await requestScan(drive.id);
     const task = payload?.task;
-    if (!task?.scanId || !["scanning", "publishing", "complete", "failed"].includes(task.state)) {
+    if (!task?.scanId || (task.driveId != null && task.driveId !== drive.id)
+      || !["scanning", "publishing", "complete", "failed"].includes(task.state)) {
       throw new Error("没有收到有效的扫描回执。");
     }
     const current = state.drives.find((entry) => entry.id === drive.id);
@@ -778,7 +805,7 @@ function hasPublishedCacheToLoad(drive) {
 }
 
 function syncPolling() {
-  if (!activeScanDrive() && !hasPublishedCacheToLoad(selectedDrive())) {
+  if (startingScanDriveId || (!activeScanDrive() && !hasPublishedCacheToLoad(selectedDrive()))) {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
     return;
@@ -874,8 +901,8 @@ function updateSearchAvailability() {
   els.pathSearch.disabled = !searchDrives().length;
 }
 
-function resetSearch() {
-  searchResult = null;
+function resetSearch(result = null) {
+  searchResult = result;
   els.searchFeedback.hidden = true;
   els.searchRetry.hidden = true;
   els.searchStatus.textContent = "";
@@ -958,12 +985,14 @@ function searchCache(query, { retry = false } = {}) {
   } else {
     cancelSearch();
     const drives = searchDrives(scope);
+    // A shared link can select a drive before its first scan is published.
+    // Keep the query live so the next summary can add that drive to it.
+    result = { query, scope, drives, outcomes: new Map(), reads: new Map() };
     if (query.length < 2 || !drives.length) {
-      resetSearch();
+      resetSearch(query.length < 2 ? null : result);
       renderEntries([], "搜索结果", query.length < 2 ? "请输入至少两个字符。" : "所选范围没有可搜索的磁盘缓存。");
       return;
     }
-    result = { query, scope, drives, outcomes: new Map(), reads: new Map() };
     searchResult = result;
   }
   renderSearchResult(result);
