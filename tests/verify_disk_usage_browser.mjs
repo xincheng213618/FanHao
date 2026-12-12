@@ -164,10 +164,46 @@ async function verifyScanPublication(browser, mode) {
   } finally { await page.close(); }
 }
 
+async function verifyTreemapRemainder(browser) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  page.on("pageerror", error => faults.push(error.message));
+  const remainder = (path, size, count) => ({
+    path, parentPath: path, name: `其他 ${count} 项`, size, aggregate: true,
+    aggregateCount: count, fileCount: count + 4, isDirectory: true
+  });
+  const folder = { ...directory, size: 500000, treemapChildren: [
+    { ...subitems[0], size: 250000 }, remainder(directory.path, 250000, 2)
+  ] };
+  await page.route("**/api/disk-usage/tree?*", route => route.fulfill({ json: {
+    path: drive.root, cache: drive.cache, node: { path: drive.root, size: 1000001 },
+    children: [folder, { ...children[1], size: 1 }], hiddenCount: 100,
+    treemapRemainder: remainder(drive.root, 500000, 100)
+  } }));
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/disk-usage`);
+    await page.locator("#treemap .treemap-group").waitFor();
+    const rest = page.locator("#treemap > .is-aggregate");
+    assert.equal(await rest.count(), 1, "the root map must include bytes omitted by the server");
+    assert.equal(await rest.locator(".treemap-label").textContent(), "其他 101 项", "combine small visible entries with the omitted ones");
+    assert.equal(await page.locator(".treemap-group .is-aggregate .treemap-label").textContent(), "其他 2 项");
+    const fraction = await rest.evaluate(el => el.offsetWidth * el.offsetHeight / (el.parentNode.clientWidth * el.parentNode.clientHeight));
+    assert(Math.abs(fraction - .5) < .04, `expected half of the map, got ${fraction}`);
+    for (const item of await page.locator("#treemap .is-aggregate").all()) {
+      assert.equal(await item.evaluate(el => el.tabIndex), -1, "a group with no path action cannot be a keyboard stop");
+      assert.match(await item.getAttribute("aria-label"), /其他 [0-9]+ 项/);
+      assert.doesNotMatch(await item.getAttribute("title"), /个文件/);
+    }
+    await page.locator("#listViewTab").click();
+    assert.deepEqual(await page.locator("#entryList .entry-name").allTextContents(), [directory.name, children[1].name]);
+    console.log("PASS disk usage map: root and nested remainders retain their areas and direct entry counts");
+  } finally { await page.close(); }
+}
+
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
   browser = await chromium.launch({ executablePath, headless: true });
+  await verifyTreemapRemainder(browser);
   for (const mode of ["older-summary", "link", "stall"]) await verifyScanPublication(browser, mode);
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.on("pageerror", error => faults.push(error.message));

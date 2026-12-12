@@ -90,6 +90,7 @@ try {
   await verifyPointReader(storeOptions, driveId, outputPath);
   await verifyCapacityReads(fixture.cacheDir);
   await verifyRootChecks(path.join(fixture.baseDir, "drive-check-cache"));
+  await verifyTreeRemainder(storeOptions, driveId, fixture.baseDir);
 
   const staticServer = createStaticFileServer({
     publicDir: path.resolve("public"),
@@ -250,6 +251,45 @@ async function verifyRootChecks(cacheDir) {
     assert.equal((await request()).status, 409, "an active Worker keeps the scan slot");
   } finally {
     pending?.resolve(stat);
+    await store.stop();
+  }
+}
+
+async function verifyTreeRemainder(options, driveId, baseDir) {
+  const root = path.join(baseDir, "large-tree");
+  const folder = path.join(root, "folder");
+  const cacheDir = path.join(baseDir, "large-tree-cache");
+  const write = (parent, count, size) => {
+    fs.mkdirSync(parent, { recursive: true });
+    for (let i = 0; i < count; i++) fs.writeFileSync(path.join(parent, `item-${i}`), Buffer.alloc(size));
+  };
+  write(path.join(folder, "visible"), 20, 10);
+  write(folder, 319, 10);
+  write(path.join(folder, "hidden"), 3, 1);
+  fs.writeFileSync(path.join(folder, "small"), Buffer.alloc(2));
+  fs.writeFileSync(path.join(folder, "tiny"), Buffer.alloc(1));
+  const prefix = driveId.toLowerCase();
+  const databaseFile = `${prefix}-fixture.sqlite`;
+  const result = await scanFixture(root, path.join(cacheDir, databaseFile));
+  fs.writeFileSync(path.join(cacheDir, prefix + ".json"), JSON.stringify({ ...result, databaseFile }));
+  const store = createDiskUsageStore({ ...options, cacheDir, sources: [root] });
+  try {
+    store.start();
+    const group = store.tree(driveId, root, 10, 4).children[0];
+    const rest = group.treemapChildren.at(-1);
+    assert.equal(rest.aggregate, true);
+    assert.equal(rest.aggregateCount, 3, "only the three omitted direct children belong in the aggregate");
+    assert.deepEqual([rest.size, rest.fileCount, rest.directoryCount], [6, 5, 1]);
+    assert.equal(group.treemapChildren.reduce((sum, child) => sum + child.size, 0), group.size);
+    const limited = store.tree(driveId, folder, 1);
+    assert.equal(limited.hiddenCount, 322, "one extra row only proves truncation, not the size of the remainder");
+    assert.equal(limited.children.length, 1);
+    assert.equal(limited.treemapRemainder.size, group.size - limited.children[0].size);
+    assert.equal(limited.treemapRemainder.aggregateCount, limited.hiddenCount);
+    const complete = store.tree(driveId, folder, 323);
+    assert.equal(complete.hiddenCount, 0);
+    assert.equal(complete.treemapRemainder, undefined);
+  } finally {
     await store.stop();
   }
 }

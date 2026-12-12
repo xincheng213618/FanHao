@@ -134,36 +134,46 @@ export function createDiskUsageStore({
       const node = database.prepare("SELECT * FROM nodes WHERE path = ?").get(targetPath);
       if (!node) throw publicError("缓存中没有这个路径，请手动刷新磁盘缓存", 404);
       if (!node.is_directory) throw publicError("该路径不是文件夹", 400);
-      const children = database.prepare(`
-        SELECT * FROM nodes
-        WHERE parent_path = ?
-        ORDER BY size_bytes DESC, is_directory DESC, name COLLATE NOCASE
-        LIMIT ?
-      `).all(targetPath, limit + 1);
-      let visible = children.slice(0, limit).map(publicNode);
+      const parent = publicNode(node);
+      const readChildren = createChildReader(database);
+      const { visible, hiddenCount, remainder } = readChildren(parent, limit);
       if (Number(requestedDepth) >= 2) {
-        visible = attachTreemapDescendants(database, visible, node, requestedDepth);
+        attachTreemapDescendants(readChildren, visible, parent.size, requestedDepth);
       }
-      const hiddenCount = Math.max(0, children.length - visible.length);
       return {
         cache: publicManifest(manifest),
         children: visible,
         drive: publicDrive(drive),
         hiddenCount,
-        node: publicNode(node),
-        path: targetPath
+        node: parent,
+        path: targetPath,
+        ...(remainder && { treemapRemainder: remainder })
       };
     });
   }
 
-  function attachTreemapDescendants(database, topNodes, parentRow, requestedDepth) {
+  function createChildReader(database) {
     const statement = database.prepare(`
       SELECT * FROM nodes
       WHERE parent_path = ?
       ORDER BY size_bytes DESC, is_directory DESC, name COLLATE NOCASE
       LIMIT ?
     `);
-    const parentSize = Math.max(1, Number(parentRow.size_bytes || 0));
+    let count;
+    return (parent, limit) => {
+      const rows = statement.all(parent.path, limit + 1);
+      if (rows.length <= limit) return { visible: rows.map(publicNode), hiddenCount: 0 };
+      // Folder counters include descendants. Only a truncated directory
+      // needs a separate count of its direct children in the parent index.
+      count ??= database.prepare("SELECT count(*) AS total FROM nodes WHERE parent_path = ?");
+      const visible = rows.slice(0, limit).map(publicNode);
+      const hiddenCount = count.get(parent.path).total - limit;
+      return { visible, hiddenCount, remainder: treemapRemainder(parent, visible, hiddenCount) };
+    };
+  }
+
+  function attachTreemapDescendants(readChildren, topNodes, size, requestedDepth) {
+    const parentSize = Math.max(1, size);
     const maxDepth = clampInteger(requestedDepth, TREEMAP_MAX_DEPTH, 2, TREEMAP_MAX_DEPTH);
     let budget = TREEMAP_NODE_BUDGET;
     const queue = topNodes
@@ -176,30 +186,10 @@ export function createDiskUsageStore({
       const node = candidate.node;
       if (candidate.level >= maxDepth || node.size / parentSize < 0.00001) continue;
       const limit = Math.min(TREEMAP_CHILD_LIMIT, budget);
-      const rows = statement.all(node.path, limit + 1);
-      const visibleRows = rows.slice(0, limit).map(publicNode);
+      const { visible: visibleRows, remainder } = readChildren(node, limit);
       budget -= visibleRows.length;
       if (!visibleRows.length) continue;
-      const visibleBytes = visibleRows.reduce((sum, child) => sum + child.size, 0);
-      const hiddenBytes = Math.max(0, node.size - visibleBytes);
-      const hiddenCount = Math.max(0, node.fileCount + node.directoryCount - visibleRows.length);
-      if (hiddenBytes > 0) {
-        visibleRows.push({
-          aggregate: true,
-          aggregateCount: hiddenCount,
-          depth: node.depth + 1,
-          directoryCount: 0,
-          errorCount: 0,
-          extension: "",
-          fileCount: hiddenCount,
-          isDirectory: true,
-          modifiedMs: 0,
-          name: hiddenCount ? `其他 ${hiddenCount} 项` : "其他",
-          parentPath: node.path,
-          path: node.path,
-          size: hiddenBytes
-        });
-      }
+      if (remainder) visibleRows.push(remainder);
       node.treemapChildren = visibleRows;
       for (const child of visibleRows) {
         if (!child.aggregate && child.isDirectory && child.size > 0) {
@@ -207,7 +197,6 @@ export function createDiskUsageStore({
         }
       }
     }
-    return topNodes;
   }
 
   function search(driveId, rawQuery, requestedLimit) {
@@ -663,6 +652,31 @@ function publicNode(row) {
     parentPath: String(row.parent_path || ""),
     path: String(row.path || ""),
     size: Number(row.size_bytes || 0)
+  };
+}
+
+function treemapRemainder(parent, visible, hiddenCount) {
+  let { size, fileCount, directoryCount } = parent;
+  for (const child of visible) {
+    size -= child.size;
+    fileCount -= child.fileCount;
+    directoryCount -= child.directoryCount + Number(child.isDirectory);
+  }
+  if (size <= 0) return;
+  return {
+    aggregate: true,
+    aggregateCount: hiddenCount,
+    depth: parent.depth + 1,
+    directoryCount: Math.max(0, directoryCount),
+    errorCount: 0,
+    extension: "",
+    fileCount: Math.max(0, fileCount),
+    isDirectory: true,
+    modifiedMs: 0,
+    name: `其他 ${hiddenCount} 项`,
+    parentPath: parent.path,
+    path: parent.path,
+    size
   };
 }
 

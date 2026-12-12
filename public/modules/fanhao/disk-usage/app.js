@@ -252,6 +252,8 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
       // selected from the cache, including root fallback, are exact.
       const fromLink = fallbackToRoot && !background && requested !== drive.root;
       requireCacheData((!tree?.drive || tree.drive.id === drive.id) && validEntries(tree?.children)
+        && (!tree.treemapRemainder || (tree.treemapRemainder.aggregate === true
+          && tree.treemapRemainder.path === tree.path && validEntries([tree.treemapRemainder])))
         && (tree.node === null ? tree.cache === null && !tree.children.length
           : typeof tree.node?.path === "string" && tree.node.path && tree.node.path === tree.path
             && (fromLink || tree.path.replaceAll("\\", "/") === requested.replaceAll("\\", "/"))));
@@ -369,7 +371,7 @@ function renderTreemap() {
     treemapPresentation = { tree, width: 0, height: 0 };
   }
   if (state.contentView !== "map") return;
-  const children = tree?.children || [];
+  const children = tree?.treemapRemainder ? [...tree.children, tree.treemapRemainder] : tree?.children || [];
   if (!tree?.cache) {
     if (!els.treemap.childElementCount) renderTreemapEmpty("尚无磁盘缓存", "选择上方磁盘后点击“手动刷新缓存”。扫描在后台运行，完成前页面仍可正常使用。");
     return;
@@ -445,30 +447,36 @@ function shouldRenderGroup(item, layout) {
 }
 
 function createTreemapNode(item, layout, options = {}) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = [
+  const tile = document.createElement(item.aggregate ? "div" : "button");
+  if (item.aggregate) {
+    tile.setAttribute("role", "img");
+    tile.title = `${item.name} · ${formatBytes(item.size)}`;
+    tile.setAttribute("aria-label", tile.title);
+  } else {
+    tile.type = "button";
+    tile.title = `${item.path}\n${formatBytes(item.size)}${item.isDirectory ? ` · ${formatter.format(item.fileCount || 0)} 个文件` : ""}`;
+  }
+  tile.className = [
     "treemap-node",
     item.isDirectory ? "is-directory" : "",
     options.secondary ? "is-secondary" : "",
     item.aggregate ? "is-aggregate" : ""
   ].filter(Boolean).join(" ");
-  button.style.cssText = `${rectangleStyle(layout)}background:${nodeColor(item, options)};`;
-  button.title = `${item.path}\n${formatBytes(item.size)}${item.isDirectory ? ` · ${formatter.format(item.fileCount || 0)} 个文件` : ""}`;
+  tile.style.cssText = `${rectangleStyle(layout)}background:${nodeColor(item, options)};`;
   if (layout.width >= 62 && layout.height >= 28) {
     const label = document.createElement("span");
     label.className = "treemap-label";
     label.textContent = item.name;
-    button.append(label);
+    tile.append(label);
   }
   if (layout.width >= 74 && layout.height >= 50) {
     const size = document.createElement("span");
     size.className = "treemap-size";
     size.textContent = formatBytes(item.size);
-    button.append(size);
+    tile.append(size);
   }
-  installNodeEvents(button, item, state.linkedElements.treemap);
-  return button;
+  installNodeEvents(tile, item, state.linkedElements.treemap);
+  return tile;
 }
 
 function rectangleStyle(rectangle) {
@@ -1065,7 +1073,6 @@ function prepareTreemapItems(items, bounds, parentItem) {
     directoryCount: 0,
     errorCount: 0,
     extension: "",
-    fileCount: aggregateCount,
     isDirectory: true,
     modifiedMs: 0,
     name: `其他 ${formatter.format(aggregateCount)} 项`,
