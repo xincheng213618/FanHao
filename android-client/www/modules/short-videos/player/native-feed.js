@@ -1,6 +1,6 @@
 import { DEFAULT_SORT } from "../shared.js";
-import { clearCachedJsonByPrefix } from "../../../js/cache.js?v=assets-741c04a480c5";
-import { stringifyNativeShortVideoFeed } from "./native-feed-contract.js?v=assets-741c04a480c5";
+import { clearCachedJsonByPrefix } from "../../../js/cache.js?v=assets-bfeec3390268";
+import { stringifyNativeShortVideoFeed } from "./native-feed-contract.js?v=assets-bfeec3390268";
 
 const MAX_ACTION_RESULT_SNAPSHOTS = 512;
 const MAX_ACTION_RESULT_VIDEO_ID_CHARS = 512;

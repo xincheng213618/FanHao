@@ -1,10 +1,10 @@
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-741c04a480c5";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-bfeec3390268";
 import { formatNumber } from "../../../../js/format.js";
-import { openMobileActionSheet } from "../../../../js/mobile-action-sheet.js?v=assets-741c04a480c5";
-import { createWorkListState } from "../../../../js/work-filtering.js?v=assets-741c04a480c5";
-import { workCollectionPath } from "./collection-request.js?v=assets-741c04a480c5";
-import { createFavoriteFolderFeature } from "./favorite-folders.js?v=assets-741c04a480c5";
+import { openMobileActionSheet } from "../../../../js/mobile-action-sheet.js?v=assets-bfeec3390268";
+import { createWorkListState } from "../../../../js/work-filtering.js?v=assets-bfeec3390268";
+import { workCollectionPath } from "./collection-request.js?v=assets-bfeec3390268";
+import { createFavoriteFolderFeature } from "./favorite-folders.js?v=assets-bfeec3390268";
 
 const FAVORITE_BATCH_LIMIT = 500;
 const QUERY_LIMIT = 120;

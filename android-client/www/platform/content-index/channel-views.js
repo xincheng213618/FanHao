@@ -1,6 +1,6 @@
-import { fetchJson } from "../../js/api.js?v=assets-741c04a480c5";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-741c04a480c5";
-import { cacheAgeText, captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-741c04a480c5";
+import { fetchJson } from "../../js/api.js?v=assets-bfeec3390268";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-bfeec3390268";
+import { cacheAgeText, captureCachedJsonFence, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-bfeec3390268";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../../js/account-owner.js";
 import { isChannelFavorite, toggleChannelFavorite } from "../../js/channel-favorites.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../../js/format.js";
