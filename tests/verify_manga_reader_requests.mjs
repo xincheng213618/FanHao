@@ -580,6 +580,98 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
           'shelf cover hints must not change the reader image loading policy');
       } finally { await page.close(); }
     });
+    await run("manga response integrity preserves the reader and progress on mismatched chapters", async () => {
+      const page = await newPage({ real: true, route: "/manga/C/read/1" });
+      const target = url => url.pathname === "/api/manga/C/chapters/2";
+      try {
+        await readerTitle(page, "Comic C", "Chapter 1");
+        const next = page.locator('.manga-reader-bar [data-action="next"]');
+        const retry = page.locator('[data-action="retry-chapter"]');
+        await next.focus(); await snapshotChapterSurface(page, ".manga-reader", next);
+        const responses = [
+          { comic: comic("D"), chapter: chapter("D", 2) },
+          { chapter: { ...chapter("D", 2), comicId: "D" } },
+          { chapter: chapter("C", 1) }, { chapter: null },
+          { chapter: { ...chapter("C", 2), images: [] } },
+          { chapter: { ...chapter("C", 2), images: [null] } },
+          { chapter: { ...chapter("C", 2), images: [{ url: " " }] } }
+        ];
+        for (const [index, response] of responses.entries()) {
+          const gate = hold(target, "", { comic: comic("C"), ...response });
+          try {
+            await (index ? retry : next).press("Enter"); await requested(gate); await settle(page, gate);
+            assert.equal(await progress(page, "C"), 1, "an invalid chapter must not advance saved progress");
+            assert.equal(await progress(page, "D"), null);
+            assert.equal(new URL(page.url()).pathname, "/manga/C/read/1");
+            await assertChapterSurface(page); await assertChapterFeedback(page, { chapter: 2 });
+            assert(await retry.isEnabled());
+          } finally { gate.release(); }
+        }
+        await retry.press("Enter"); await readerTitle(page, "Comic C", "Chapter 2");
+        assert.equal(await progress(page, "C"), 2);
+      } finally { await page.close(); }
+    });
+    await run("manga response integrity rejects wrong directories before adopting a prefetched chapter", async () => {
+      const route = "/manga/C/read/2";
+      const target = url => url.pathname === "/api/manga/C";
+      const wrong = hold(target, "", { comic: comic("D") });
+      const page = await newPage({ real: true, route, waitReady: false });
+      try {
+        await requested(wrong); await settle(page, wrong); await ready(page);
+        const retry = page.getByRole("button", { name: "重试目录" });
+        assert(await retry.isVisible(), "a foreign comic cannot own the requested directory");
+        for (const chapters of [null, [null], [{ title: "missing index" }]]) {
+          const broken = hold(target, "", { comic: { ...comic("C"), chapters } });
+          try {
+            await retry.press("Enter"); await requested(broken); await settle(page, broken);
+            assert(await retry.isVisible()); assert.equal(await progress(page, "C"), null);
+            assert.equal(await page.locator(".manga-reader, .manga-detail").count(), 0);
+          } finally { broken.release(); }
+        }
+        await retry.press("Enter"); await readerTitle(page, "Comic C", "Chapter 2");
+        assert.equal(new URL(page.url()).pathname, route);
+        assert.equal(await progress(page, "C"), 2);
+      } finally { wrong.release(); await page.close(); }
+    });
+    await run("manga response integrity follows a legacy directory ID under its canonical comic", async () => {
+      const dirName = "测试漫画 01";
+      const legacy = "mg_" + Buffer.from("C:\\private\\" + dirName).toString("base64url");
+      const canonical = "manga_0123456789abcdefgh";
+      const entry = { ...comic(canonical), dirName };
+      const detail = hold(url => url.pathname === "/api/manga/" + legacy, "", { comic: entry });
+      const early = hold(url => url.pathname === "/api/manga/" + legacy + "/chapters/1", "",
+        { comic: entry, chapter: chapter(canonical, 1) });
+      const page = await newPage({ real: true, route: "/manga/" + legacy + "/read/1", waitReady: false });
+      try {
+        await Promise.all([requested(detail), requested(early)]);
+        await settle(page, early); await settle(page, detail); await ready(page);
+        assert.equal(await progress(page, canonical), 1, "old directory links must resolve and save progress under the canonical ID");
+        assert.equal(await progress(page, legacy), null);
+        await page.locator('.manga-reader-bar [data-action="next"]').press("Enter");
+        await readerTitle(page, entry.title, "Chapter 2");
+        assert.equal(new URL(page.url()).pathname, "/manga/" + canonical + "/read/2");
+        const wrong = hold(detail.match, "", { comic: { ...entry, dirName: "Different" } });
+        try {
+          await navigateRoute(page, "/manga/" + legacy); await requested(wrong); await settle(page, wrong);
+          assert(await page.getByRole("button", { name: "重试目录" }).isVisible(), "a directory alias cannot accept another folder");
+        } finally { wrong.release(); }
+      } finally { early.release(); detail.release(); await page.close(); }
+    });
+
+    await run("manga response integrity keeps an invalid shelf retryable", async () => {
+      const shelf = url => url.pathname === "/api/manga";
+      const wrong = hold(shelf, "", { comics: [{ title: "Missing comic ID" }] });
+      const page = await newPage({ real: true, waitReady: false });
+      try {
+        await requested(wrong); await settle(page, wrong); await ready(page);
+        const retry = page.getByRole("button", { name: "重读书库", exact: true });
+        assert(await retry.isVisible(), "a malformed shelf is not a successful empty read");
+        assert.equal(await page.locator(".manga-card").count(), 0);
+        await retry.press("Enter"); await page.locator('.manga-card[data-comic-id="C"]').waitFor();
+        assert.equal(await page.locator(".manga-card").count(), 2);
+      } finally { wrong.release(); await page.close(); }
+    });
+
     await run('manga read deadline retires a failed direct directory when the reader searches the shelf', async () => {
       const match = url => url.pathname === '/api/manga/C';
       const initial = hold(match, 'Directory unavailable'), retry = hold(match);

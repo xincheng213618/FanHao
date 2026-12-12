@@ -10,7 +10,7 @@ const source = fs.readFileSync(new URL("../public/modules/photos/manga-page.js",
 for (const negative of [
   {
     name: "saved position on continue",
-    marker: "renderView({ position: options.restorePosition ? readingPositionFor(comic.id, data.chapter?.index) : null });",
+    marker: "renderView({ position: options.restorePosition ? readingPositionFor(comic.id, chapter.index) : null });",
     replacement: "renderView({ position: null });",
     casePattern: "reader position: continue reading",
     failure: /continue reading must restore the saved page position inside a long chapter instead of restarting at page one/

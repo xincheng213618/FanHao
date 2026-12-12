@@ -36,6 +36,33 @@ export function createMangaPage(deps) {
     });
   }
 
+  function validChapterIndex(value) {
+    return (typeof value === "number" || typeof value === "string") && Number.isFinite(Number(value)) && Number(value) > 0;
+  }
+
+  function validDirectory(chapters) {
+    return Array.isArray(chapters) && chapters.every(chapter => validChapterIndex(chapter?.index));
+  }
+
+  function matchesComic(comic, requestedId) {
+    if (comic?.id === requestedId) return true;
+    // Old bookmarks encode the absolute directory as mg_<base64url>.
+    // The server now returns a stable ID and only the directory basename.
+    if (!/^mg_[\w-]+$/.test(requestedId) || !/^manga_[\w-]{18}$/.test(comic?.id) || !comic.dirName) return false;
+    try {
+      const encoded = requestedId.slice(3).replaceAll("-", "+").replaceAll("_", "/");
+      const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
+      const directory = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return directory.split(/[\\/]/).at(-1) === comic.dirName;
+    } catch { return false; }
+  }
+
+  async function readComic(comicId, signal) {
+    const data = await api(`/api/manga/${encodeURIComponent(comicId)}`, { signal });
+    if (!matchesComic(data?.comic, comicId) || !validDirectory(data.comic.chapters)) throw new Error("漫画目录数据不完整，请重试");
+    return data;
+  }
+
   const updatePolls = new Map();
   const comicRefreshes = new Map();
   let readerOwner = null;
@@ -261,7 +288,10 @@ export function createMangaPage(deps) {
     libraryReads.add(removed);
     try {
       const data = await api("/api/manga", options);
-      const current = removed.size && Array.isArray(data.comics)
+      if (!Array.isArray(data?.comics) || data.comics.some(comic => typeof comic?.id !== "string" || !comic.id.trim())) {
+        throw new Error("漫画书库数据不完整，请重试");
+      }
+      const current = removed.size
         ? { ...data, comics: data.comics.filter(comic => !removed.has(comic.id)) } : data;
       if (version === libraryVersion && !options.signal?.aborted && state.activeView === "manga") {
         state.manga.data = current;
@@ -444,20 +474,21 @@ export function createMangaPage(deps) {
       syncLibraryComicFeedback();
     } else if (options.render !== false) renderView();
     try {
-      const data = await api(`/api/manga/${encodeURIComponent(comicId)}`, { signal: owner.controller.signal });
+      const data = await readComic(comicId, owner.controller.signal);
       if (!readerRequestCurrent(owner)) return null;
       clearLibraryComicRead();
+      owner.comicId = data.comic.id;
       state.manga.comic = data.comic;
-      state.manga.updates[comicId] = data.update || { status: "idle" };
+      state.manga.updates[owner.comicId] = data.update || { status: "idle" };
       state.manga.chapter = null;
       state.manga.status = "";
-      if (options.directory) directoryReturn = { ...options.directory, comicId, generation: readerGeneration };
+      if (options.directory) directoryReturn = { ...options.directory, comicId: owner.comicId, generation: readerGeneration };
       if (options.render !== false) renderView();
       syncRouteAfterNavigation(options);
       if (options.render !== false && directoryReturn) {
         revealDirectoryChapter(directoryReturn.chapterIndex, directoryReturn.focus, directoryReturn.fallbackIndex);
       } else window.scrollTo({ top: 0, left: 0, behavior: "auto" });
-      if (data.update?.status === "running") void watchComicUpdate(comicId);
+      if (data.update?.status === "running") void watchComicUpdate(owner.comicId);
       return state.manga.comic;
     } catch (error) {
       if (!readerRequestCurrent(owner)) return null;
@@ -625,7 +656,7 @@ export function createMangaPage(deps) {
     comicRefreshes.set(comicId, refresh);
     if (state.manga.comic?.id === comicId) refreshBackgroundView();
     const [detailRead, libraryRead] = await Promise.allSettled([
-      api(`/api/manga/${encodeURIComponent(comicId)}`),
+      readComic(comicId),
       readLibrary()
     ]);
     if (comicRefreshes.get(comicId) !== refresh) return;
@@ -810,6 +841,16 @@ export function createMangaPage(deps) {
         const olderSnapshot = earlyData && Date.parse(earlyData.comic?.updatedAt) < Date.parse(comic.updatedAt);
         const data = earlyData && !olderSnapshot ? earlyData : await readChapter(comic.id, chapterIndex, owner.controller.signal);
         if (!readerRequestCurrent(owner) || state.manga.comic?.id !== comic.id) return null;
+        // Validate both the early and ordinary response before changing
+        // directory history, the mounted reader or saved progress.
+        const chapter = data?.chapter;
+        if (data?.comic?.id !== comic.id || (data.comic.chapters !== undefined && !validDirectory(data.comic.chapters))
+            || (chapter?.comicId != null && chapter.comicId !== comic.id)
+            || !validChapterIndex(chapter?.index) || Number(chapter.index) !== Number(chapterIndex)
+            || !Array.isArray(chapter.images) || !chapter.images.length
+            || chapter.images.some(image => typeof image?.url !== "string" || !image.url.trim())) {
+          throw new Error("漫画章节数据不完整，请重试");
+        }
         let directory = mangaDirectoryHistory(comic.id);
         if (!options.skipRoute && currentDetailView(read.view)) {
           directory = { chapterIndex, query: read.view.input.value, accountOwner: captureWebAccount().owner,
@@ -820,12 +861,12 @@ export function createMangaPage(deps) {
         readerPosition?.retain();
         stopReaderPosition();
         chapterRead = null;
-        state.manga.comic = { ...state.manga.comic, ...(data.comic || {}) };
-        state.manga.chapter = { ...data.chapter, comicId: comic.id };
+        state.manga.comic = { ...state.manga.comic, ...data.comic };
+        state.manga.chapter = { ...chapter, comicId: comic.id };
         state.manga.status = "";
         state.manga.loading = false;
-        saveProgress(comic.id, data.chapter?.index);
-        renderView({ position: options.restorePosition ? readingPositionFor(comic.id, data.chapter?.index) : null });
+        saveProgress(comic.id, chapter.index);
+        renderView({ position: options.restorePosition ? readingPositionFor(comic.id, chapter.index) : null });
         syncRouteAfterNavigation(options);
         if (!options.skipRoute && directory) rememberMangaDirectory(comic.id, directory);
         return state.manga.chapter;
