@@ -1451,6 +1451,47 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(countRequests(url => url.pathname.startsWith('/api/')), reads);
       } finally { collectionShelf = null; await page.close(); }
     });
+    await run('media watchlist keeps keyboard removal on the same film across tab and page changes', async () => {
+      const owner = 'account:watch-focus', key = `fanhao.media.watchlist.v1:${owner}`;
+      const films = Array.from({ length: 21 }, (_, index) => ({
+        ...listItem(`watch-focus-${index}`), type: 'movie', mediaKind: 'movie', title: `Watch ${index}`, coverUrl: ''
+      }));
+      collectionShelf = () => ({ mode: 'media', items: films, total: films.length, facets: {} });
+      const context = await browser.newContext({ extraHTTPHeaders: { 'X-Fixture-Owner': owner } });
+      try {
+        const [first, second] = await Promise.all([context.newPage(), context.newPage()]);
+        for (const page of [first, second]) page.on('pageerror', error => faults.push(error.message));
+        await Promise.all([first, second].map(page => page.goto(`${base}/media`)));
+        await first.evaluate(({ key, items }) => localStorage.setItem(key, JSON.stringify(items)), {
+          key, items: films.slice(0, 20).map(({ id, title }) => ({ kind: 'movie', id, title }))
+        });
+        await first.getByRole('button', { name: '待看清单', exact: true }).click();
+        const panel = first.getByRole('dialog', { name: '本机待看清单' });
+        const search = panel.getByRole('searchbox');
+        const remove = panel.getByRole('button', { name: '移出待看 · Watch 0', exact: true });
+        const saved = () => first.evaluate(key => JSON.parse(localStorage.getItem(key)).map(item => item.id), key);
+        await remove.focus();
+        await second.getByRole('button', { name: '加入待看 · Watch 20', exact: true }).click();
+        await panel.getByText('21 部待看', { exact: true }).waitFor();
+        await first.keyboard.press('Enter'); await tick(first);
+        assert.deepEqual(await saved(), films.map(film => film.id), 'a row moving off the page must not redirect Enter to another removal');
+        assert.equal(await search.evaluate(input => input === document.activeElement), true);
+
+        await panel.getByRole('button', { name: '下一页' }).click();
+        await remove.focus();
+        await second.getByRole('button', { name: '已加入待看 · Watch 20', exact: true }).click();
+        await panel.getByText('20 部待看', { exact: true }).waitFor();
+        assert.equal(await remove.evaluate(button => {
+          const row = button.getBoundingClientRect(), list = button.closest('ul').getBoundingClientRect();
+          return button === document.activeElement && row.top >= list.top && row.bottom <= list.bottom;
+        }), true, 'the same action stays focused and visible when the last page disappears');
+        await second.getByRole('button', { name: '已加入待看 · Watch 0', exact: true }).click();
+        await panel.getByText('19 部待看', { exact: true }).waitFor();
+        await first.keyboard.press('Enter'); await tick(first);
+        assert.deepEqual(await saved(), films.slice(1, 20).map(film => film.id), 'an external removal must not arm its neighbor');
+        assert.equal(await search.evaluate(input => input === document.activeElement), true);
+      } finally { collectionShelf = null; await context.close(); }
+    });
     await run('media watchlist reconciles controls and the open list across real browser tabs', async () => {
       const films = ['First Film', 'Second Film', 'Third Film'].map((title, index) => ({
         ...listItem(`watch-tab-film-${index}`), type: 'movie', mediaKind: 'movie', title, coverUrl: ''
@@ -1488,7 +1529,11 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await button(second, 0).click();
         await firstLink.waitFor({ state: 'detached', timeout: 3000 });
         assert.equal(await button(first, 0).getAttribute('aria-pressed'), 'false');
-        assert.equal(await panel.getByRole('link', { name: films[1].title }).evaluate(link => link === document.activeElement), true);
+        assert.equal(await search.evaluate(input => input === document.activeElement), true, 'an external removal must not redirect a focused link');
+        assert.equal(await search.inputValue(), 'film');
+        await first.keyboard.press('Enter'); await tick(first);
+        assert.equal(first.url(), `${base}/media`);
+        assert.equal(await panel.isVisible(), true);
       } finally { collectionShelf = null; await context.close(); }
     });
     await run('media watchlist honors the displayed action while a cross-tab update is queued', async () => {

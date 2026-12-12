@@ -152,7 +152,7 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
       if (!current()) return;
       const active = preserveFocus ? document.activeElement : null;
       const focusedRow = active?.closest("li");
-      const focusedIndex = focusedRow?.parentElement === list ? [...list.children].indexOf(focusedRow) : -1;
+      const focusedKey = focusedRow?.parentElement === list ? focusedRow.dataset.watchlistItemKey : "";
       const scrollTop = preserveFocus ? list.scrollTop : 0;
       let items;
       try { items = [...read(scope).values()].reverse(); }
@@ -160,7 +160,7 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
         list.replaceChildren();
         pager.hidden = true;
         status.textContent = "待看清单无法读取，请检查浏览器存储。";
-        if (focusedIndex >= 0 || pager.contains(active)) input.focus({ preventScroll: true });
+        if (focusedKey || pager.contains(active)) input.focus({ preventScroll: true });
         return;
       }
       const kind = select.value;
@@ -175,12 +175,12 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
       list.replaceChildren(...matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(row));
       if (!preserveFocus) return;
       list.scrollTop = scrollTop;
-      if (focusedIndex >= 0) {
-        const replacement = [...list.children].find(entry => entry.dataset.watchlistItemKey === focusedRow.dataset.watchlistItemKey)
-          || list.children[Math.min(focusedIndex, list.children.length - 1)];
-        (replacement?.querySelector(active.matches("a") ? "a" : "button") || input).focus({ preventScroll: true });
+      if (focusedKey) {
+        // A storage event must never redirect Enter to a different title.
+        const replacement = [...list.children].find(entry => entry.dataset.watchlistItemKey === focusedKey);
+        (replacement?.querySelector(active.matches("a") ? "a" : "button") || input).focus();
       } else if (pager.contains(active) && (pager.hidden || active.disabled)) {
-        (pager.hidden ? input : active === previous ? next : previous).focus({ preventScroll: true });
+        input.focus({ preventScroll: true });
       }
     }
 
