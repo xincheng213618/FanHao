@@ -2546,6 +2546,8 @@ function setupGalleryMoreAutoload(button) {
       return;
     }
     if (!photoList && (touchScrolling || Date.now() > userScrollIntentUntil)) return;
+    // A scrollbar debounce may fire while the selected archive is still opening.
+    if (photoList && getGalleryPage().isPhotoSetOpening?.()) return;
     if (photoList && state.gallery.listError && state.gallery.listErrorKey === getGalleryPage().imageLibraryListKey?.()) return;
     const rect = button.getBoundingClientRect();
     if (rect.top > window.innerHeight + GALLERY_MORE_AUTO_LOAD_DISTANCE || rect.bottom < -GALLERY_MORE_AUTO_LOAD_DISTANCE) return;

@@ -5209,7 +5209,8 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
         return { items: albums.slice(offset, offset + limit), total: albums.length, listRevision: "adjacent-list", facets: {} };
       };
-      const page = await newPage({ real: true, route: "/photo/albums?site=Fixture&sort=title&dir=asc" });
+      const page = await newPage({ real: true, route: "/photo/albums?site=Fixture&sort=title&dir=asc", clock: true });
+      const opening = hold(url => url.pathname === "/api/photo-sets/P80");
       const isNextList = url => url.pathname === "/api/image-library/items" && url.searchParams.get("offset") === "80";
       const previousPageReads = countRequests(isNextList);
       const failure = hold(isNextList, "下一页暂时不可用");
@@ -5218,12 +5219,20 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await page.setViewportSize({ width: 320, height: 720 });
         const origin = page.url();
         const card = page.locator('[data-gallery-album-id="P80"]');
-        await card.evaluate(node => {
+        // Enter before the scrollbar debounce, then let it expire during the album read.
+        await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
+        const cardTop = await card.evaluate(node => new Promise(resolve => {
+          const before = window.scrollY;
+          window.addEventListener("scroll", () => resolve(node.getBoundingClientRect().top), { once: true });
           node.scrollIntoView({ block: "center", behavior: "instant" });
+          if (window.scrollY <= before) throw new Error("the last album must require a downward scroll");
           node.focus({ preventScroll: true });
-        });
-        const cardTop = await card.evaluate(node => node.getBoundingClientRect().top);
+        }));
         await page.keyboard.press("Enter");
+        await requested(opening);
+        await page.clock.runFor(240);
+        await page.clock.resume();
+        await settle(page, opening);
         await readerTitle(page, "Album P80");
         const next = page.getByRole("button", { name: "下一套", exact: true });
         const previous = page.getByRole("button", { name: "上一套", exact: true });
@@ -5268,7 +5277,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await readerTitle(page, "Album P81");
         assert.equal(await previous.isEnabled(), true);
         assert.equal(countRequests(isNextList) - previousPageReads, 2, "the reader fetches only on boundary and retry");
-      } finally { failure.release(); continuation.release(); collectionShelf = null; await page.close(); }
+      } finally { releaseSummaryGates(opening, failure, continuation); collectionShelf = null; await page.close(); }
     });
     await run("photo reader adjacent failure leaves the active album usable and late success cannot reopen it", async () => {
       const first = hold(url => url.pathname === "/api/photo-sets/A", "", { album: { ...album("A", 0, 2), imageCount: 6 } });

@@ -162,6 +162,10 @@ export function createGalleryPage(deps) {
       || readerStatusRequest && readerRequestCurrent(readerOwner));
   }
 
+  function isPhotoSetOpening() {
+    return readerOwner?.type === "photo" && Boolean(readerOwner.openRead?.pending) && readerRequestCurrent(readerOwner);
+  }
+
   function setListRefreshHandler(handler) {
     listRefreshHandler = typeof handler === "function" ? handler : null;
   }
@@ -1042,6 +1046,7 @@ export function createGalleryPage(deps) {
     imageLibraryListKey,
     imageLibraryListNeedsLoad,
     isImageLibraryListLoading,
+    isPhotoSetOpening,
     getSummaryReadFailure,
     retrySummaryRead,
     loadImageLibrary,
