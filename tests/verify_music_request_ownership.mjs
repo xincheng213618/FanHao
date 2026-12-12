@@ -175,11 +175,12 @@ for (const field of ["rating", "favorite"]) test(`track metadata ${field} refuse
     assert.equal(f.requests.length, 1);
     const retry = save();
     assert.deepEqual(f.requests[1].args, ["A", valid]);
-    f.requests[1].resolve({ track: { id: "A", title: "Stale snapshot", rating: 0, favorite: false, [field]: valid } });
+    f.requests[1].resolve({ track: { id: "A", title: "Updated title", rating: 0, favorite: false, positionMs: 900, [field]: valid } });
     await retry;
     assert.equal(feedback(), null);
     assert.equal(f.state.music.current[field], valid);
-    assert.equal(f.state.music.current.title, "Current A metadata");
+    assert.equal(f.state.music.current.title, field === "favorite" ? "Updated title" : "Current A metadata");
+    assert.equal(f.state.music.current.positionMs, undefined);
     if (field === "favorite") assert.equal(f.state.music.current.rating, 5);
     else assert.equal(f.state.music.current.favorite, true);
   });

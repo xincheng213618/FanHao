@@ -1328,9 +1328,7 @@ export function createMusicActions({ state, api, player, view, router, showError
           else {
             const { track } = await api.setFavorite(id, job.favorite) || {};
             if (track?.id !== id || typeof track.favorite !== "boolean") throw new Error("无法确认歌曲收藏结果，请刷新后重试");
-            // The response also includes a snapshot of unrelated fields.
-            // Keep the current title, progress and score.
-            job.resolve({ id, favorite: track.favorite });
+            job.resolve(track);
           }
         } catch (error) { job.reject(error); }
         job = slot.next;
@@ -1349,11 +1347,11 @@ export function createMusicActions({ state, api, player, view, router, showError
     const owner = { account, navigation: navigationGeneration, foreground: foregroundGeneration,
       selection: listSelectionKey(), generation: musicLoadGeneration, pendingRead: Boolean(musicLoadRequest),
       feedbackId: ++favoriteFeedbackSequence };
-    const favorite = !Boolean(favoriteTrackSource(id)?.favorite);
-    let confirmed;
+    const source = favoriteTrackSource(id);
+    let receipt;
     try {
-      confirmed = await writeFavorite(id, favorite, account);
-      if (!confirmed || !isTrackAccountCurrent(account)) return;
+      receipt = await writeFavorite(id, !Boolean(source?.favorite), account);
+      if (!receipt || !isTrackAccountCurrent(account)) return;
     } catch (error) {
       if (canReportFavoriteFailure(owner) && owner.generation === musicLoadGeneration) {
         publishFavoriteFailure(owner, error, owner.generation, false);
@@ -1361,10 +1359,24 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       return;
     }
+    const confirmed = { id, favorite: receipt.favorite };
     recordTrackConfirmation(confirmed, account.owner, account.revision);
-    applyTrackUpdate(confirmed);
+    // A current receipt may refresh catalogue text used by the queue search.
+    // A new view, a pending read or a newer score owns its own metadata.
+    const updated = { ...confirmed };
+    let textChanged = false;
+    if (source && isFavoriteContextCurrent(owner) && owner.generation === musicLoadGeneration
+        && !owner.pendingRead && favoriteTrackSource(id) === source) {
+      for (const field of ["title", "artist", "album", "artistId", "albumId", "fileName"]) {
+        if (typeof receipt[field] === "string" && receipt[field] !== source[field]) {
+          updated[field] = receipt[field];
+          textChanged = true;
+        }
+      }
+    }
+    applyTrackUpdate(updated);
     const surfaced = music().current || music().queue[0];
-    if (state.activeView === "music" && surfaced?.id === id) view.refreshTrackMetadata(surfaced, { favoriteOnly: true });
+    if (state.activeView === "music" && surfaced?.id === id) view.refreshTrackMetadata(surfaced, { favoriteOnly: !textChanged });
     if (!isFavoriteContextCurrent(owner)) return;
     clearFavoriteFailure(owner);
 
