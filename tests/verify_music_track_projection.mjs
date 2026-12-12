@@ -65,8 +65,16 @@ for (const [projected, wide] of wideChanges) {
 let restoredKernel = wideKernel;
 for (const [projected, wide] of wideChanges.toReversed()) restoredKernel = restoredKernel.replace(wide, projected);
 assert.equal(restoredKernel, currentKernel, "page adapter preserves every current SQL predicate, binding and snapshot byte outside the adapted slots");
-const historicalStore = snapshots[0].replace(historicalKernel, wideKernel);
-assert.equal(historicalStore.replace(wideKernel, historicalKernel), snapshots[0], "the adapted owner round-trips to the complete pinned historical snapshot");
+// Add the publication reads to the former smart page inside the fixture's
+// outer snapshot. Its count, full-row query and existing fields stay pinned.
+const smartCondition = "    const condition = smartMixCondition(mix);";
+const smartField = "      smartPlaylist: publicSmartPlaylist(mix, total),";
+const smartScope = `    const scanRevision = ${historicalPublication};\n${smartCondition}`;
+const smartFields = `${smartField}\n      catalogueRevision: trackPageRevision(database, scanRevision, total, mix),`;
+const historicalStore = snapshots[0].replace(historicalKernel, wideKernel)
+  .replace(smartCondition, smartScope).replace(smartField, smartFields);
+assert.equal(historicalStore.replace(smartFields, smartField).replace(smartScope, smartCondition).replace(wideKernel, historicalKernel),
+  snapshots[0], "the adapted owner round-trips to the complete pinned historical snapshot");
 const historicalCount = `SELECT COUNT(*) AS count FROM music_search
        JOIN music_tracks t ON t.id = music_search.track_id
        JOIN music_lyrics l ON l.track_id = t.id
@@ -81,7 +89,7 @@ assert.equal(snapshots[1].split(historicalCount).length, 2, "adapt only the inde
 const historicalLyrics = snapshots[1].replace(historicalCount, currentCount);
 assert.equal(historicalLyrics.replace(currentCount, historicalCount), snapshots[1], "keep the captured wide lyrics page byte-identical");
 const oldLyricUrl = moduleUrl(absolute(historicalLyrics, lyricPath));
-const historicalImports = `import { readSparseFavoriteAlbumRows } from ${JSON.stringify(new URL("track-query.js", storePath).href)};
+const historicalImports = `import { readSparseFavoriteAlbumRows, trackPageRevision } from ${JSON.stringify(new URL("track-query.js", storePath).href)};
 import { readSparseStatePage } from ${JSON.stringify(new URL("played-track-page.js", storePath).href)};
 `;
 const oldStoreUrl = moduleUrl(absolute(historicalImports + historicalStore

@@ -5,6 +5,19 @@ import { trackOrderSql } from "./helpers.js";
 export const TRACK_LIST_COLUMNS = "t.id,t.artist_id,t.album_id,t.title,t.display_artist,t.album_title,t.track_no,t.disc_no,t.genre,t.language,t.duration_ms,t.codec,t.sample_rate,t.bit_depth,t.channels,t.has_lrc,t.file_name,t.size_bytes";
 const listColumns = TRACK_LIST_COLUMNS.split(",");
 
+export function trackPageRevision(database, scanRevision, total, mix, sort, filter) {
+  // A smart playlist determines its own order even when a client sends sort.
+  let key = mix?.pageState;
+  if (!mix && sort === "played") key = "tracks_played";
+  if (!mix && (sort === "rating" || sort === "favorite")) key = "tracks_priority";
+  if (!key && (filter?.favorite || filter?.minRating)) key = "tracks_filtered";
+  const state = key && database.prepare("SELECT value FROM main.music_meta WHERE key = ?").get(key)?.value;
+  const revision = state ? `${scanRevision}:${state}` : scanRevision;
+  // The cutoff moves even without a write. Compare membership counts, not
+  // the clock value, so a multi-page read can still finish.
+  return mix?.id === "rediscover" ? `${revision}:${total}` : revision;
+}
+
 export function prepareTrackList(db, sql) {
   // The former query remains the authority for prepare errors and the actual
   // schema. Inspect statement metadata without executing it or reading rows.
@@ -24,7 +37,8 @@ const DURATION_RANK_INDEX = "idx_music_tracks_duration_sort";
 const NEWEST_JOIN_TABLES = "'music_tracks','music_artists','music_albums','music_track_state'";
 
 export function readDenseNewestMixPage(db, where, order, limit, offset, preparePage, hasUniqueJoins) {
-  if (db.isTransaction !== false || offset + limit > NEWEST_MIX_MAX_PREFIX) return null;
+  // The smart page owner pins one snapshot for the revision, count and rows.
+  if (db.isTransaction !== true || offset + limit > NEWEST_MIX_MAX_PREFIX) return null;
   let original;
   let preparingOriginal = false;
   try {
@@ -32,33 +46,28 @@ export function readDenseNewestMixPage(db, where, order, limit, offset, prepareP
     // an older index definition. Later predicates use the verified keys only.
     if (!db.prepare(`SELECT 1 FROM main.music_tracks INDEXED BY ${DURATION_RANK_INDEX}
       LIMIT 1 OFFSET ${NEWEST_MIX_MIN_TRACKS - 1}`).get()) return null;
-    db.exec("BEGIN");
-    try {
-      if (!hasUniqueJoins(db) || !hasCanonicalNewestTrackOrder(db)) return null;
-      const population = db.prepare("SELECT COUNT(*) AS population FROM main.music_tracks").get()?.population;
-      if (!db.prepare(`SELECT 1 FROM main.music_tracks INDEXED BY ${DURATION_RANK_INDEX}
-        WHERE status = 'ok' LIMIT 1 OFFSET ?`).get(Math.max(NEWEST_MIX_MIN_TRACKS, Math.ceil(population / 2)) - 1)) return null;
+    if (!hasUniqueJoins(db) || !hasCanonicalNewestTrackOrder(db)) return null;
+    const population = db.prepare("SELECT COUNT(*) AS population FROM main.music_tracks").get()?.population;
+    if (!db.prepare(`SELECT 1 FROM main.music_tracks INDEXED BY ${DURATION_RANK_INDEX}
+      WHERE status = 'ok' LIMIT 1 OFFSET ?`).get(Math.max(NEWEST_MIX_MIN_TRACKS, Math.ceil(population / 2)) - 1)) return null;
 
-      preparingOriginal = true;
-      original = preparePage();
-      preparingOriginal = false;
-      const rankOrder = newestMixRankOrder(db, original.sourceSQL, order, limit, offset);
-      if (!rankOrder) return { original };
-      const [projectionAndJoins, remainder, ...extra] = original.sourceSQL.split(where);
-      if (!remainder || extra.length || !projectionAndJoins.includes("FROM music_tracks t")) return { original };
-      const hydration = projectionAndJoins.replace("FROM music_tracks t",
-        "FROM picked CROSS JOIN music_tracks t ON t._rowid_ = picked.track_rowid");
-      const total = db.prepare(`SELECT COUNT(*) AS count FROM music_tracks t NOT INDEXED ${where}`).get()?.count || 0;
-      const rows = db.prepare(`
-        WITH picked AS MATERIALIZED (
-          SELECT t._rowid_ AS track_rowid FROM music_tracks t NOT INDEXED
-          ${where} ORDER BY ${rankOrder} LIMIT ? OFFSET ?
-        ) ${hydration} ORDER BY ${rankOrder}
-      `).all(limit, offset);
-      return { total, rows };
-    } finally {
-      db.exec("ROLLBACK");
-    }
+    preparingOriginal = true;
+    original = preparePage();
+    preparingOriginal = false;
+    const rankOrder = newestMixRankOrder(db, original.sourceSQL, order, limit, offset);
+    if (!rankOrder) return { original };
+    const [projectionAndJoins, remainder, ...extra] = original.sourceSQL.split(where);
+    if (!remainder || extra.length || !projectionAndJoins.includes("FROM music_tracks t")) return { original };
+    const hydration = projectionAndJoins.replace("FROM music_tracks t",
+      "FROM picked CROSS JOIN music_tracks t ON t._rowid_ = picked.track_rowid");
+    const total = db.prepare(`SELECT COUNT(*) AS count FROM music_tracks t NOT INDEXED ${where}`).get()?.count || 0;
+    const rows = db.prepare(`
+      WITH picked AS MATERIALIZED (
+        SELECT t._rowid_ AS track_rowid FROM music_tracks t NOT INDEXED
+        ${where} ORDER BY ${rankOrder} LIMIT ? OFFSET ?
+      ) ${hydration} ORDER BY ${rankOrder}
+    `).all(limit, offset);
+    return { total, rows };
   } catch (error) {
     if (preparingOriginal) throw error;
     return original ? { original } : null;

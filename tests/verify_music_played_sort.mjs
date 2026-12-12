@@ -168,6 +168,40 @@ function verifyPlayedTies(db, store) {
   console.log(JSON.stringify({ check: "played-ties-between-pages", checked }));
 }
 
+function verifySmartVersions(db, reader, writer) {
+  const link = (id, extra = "") => ({ searchParams: new URLSearchParams("limit=2&smart=" + id + extra) });
+  const read = id => reader.smartPlaylistDetail(id, link(id));
+  const versions = id => {
+    const direct = read(id);
+    assert.ok(direct.catalogueRevision);
+    for (const order of ["", "&sort=played", "&sort=rating"]) {
+      const tracks = reader.listTracks(link(id, order));
+      assert.equal(tracks.catalogueRevision, direct.catalogueRevision, id + " version must use the actual smart order");
+      assert.equal(tracks.total, direct.total);
+    }
+    return direct.catalogueRevision;
+  };
+  const check = (mixes, write) => {
+    const before = mixes.map(versions);
+    const fixed = versions("newest");
+    write();
+    for (const [index, id] of mixes.entries()) assert.notEqual(versions(id), before[index], id + " cannot append a displaced page");
+    assert.equal(versions("newest"), fixed, "metadata-only mixes keep the scan version");
+  };
+  db.exec(`DELETE FROM music_track_state;
+    INSERT INTO music_track_state(track_id, favorite, rating, play_count, last_played_at, updated_at) VALUES
+      ('track-00001', 1, 4, 1, '2000', '2001'), ('track-00002', 1, 4, 1, '2000', '2002'),
+      ('track-00003', 0, 0, 1, '2000', '1999')`);
+  assert.equal(read("rediscover").tracks[0].id, "track-00002");
+  check(["rediscover"], () => writer.saveProgress("track-00003", { positionMs: 1200 }));
+  assert.equal(read("rediscover").tracks[0].id, "track-00003", "rediscover ties span favorite and rating groups");
+  check(["favorites", "toprated"], () => writer.saveProgress("track-00001", { positionMs: 1500 }));
+  check(["recent", "topplayed", "unplayed"], () => writer.saveProgress("track-00004", { played: true, positionMs: 1000 }));
+  check(["unrated"], () => writer.setRating("track-00004", { rating: 2 }));
+  check(["rediscover", "recent", "topplayed"], () => writer.clearHistory());
+  console.log("PASS smart playlist page versions across seven state-based mixes and the metadata-only control");
+}
+
 async function verifyStatePublications(db, dbPath, reader) {
   const writer = createMusicStore({ dbPath, roots: [] });
   const page = (query, limit = 1, offset = 0) => reader.listTracks({
@@ -222,6 +256,7 @@ async function verifyStatePublications(db, dbPath, reader) {
     assert.notEqual(page("favorite=1").tracks[0].id, selected.tracks[0].id);
     assert.deepEqual(staticPages(), stable, "ordinary album and artist browsing depends only on scan publication");
     console.log(JSON.stringify({ check: "state-publication-between-pages", repeatedProgress: 12 }));
+    verifySmartVersions(db, reader, writer);
   } finally {
     await writer.stop();
     db.exec("DELETE FROM music_track_state");

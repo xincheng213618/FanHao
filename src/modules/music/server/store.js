@@ -34,7 +34,7 @@ import { isMusicDatabaseBusyError, musicSchemaBusyError, runMusicWriteTransactio
 import { acceptMusicProgress, musicProgressClock, musicProgressIdentity, musicProgressPreviousSession, reserveMusicProgressSession } from "./progress-receipts.js";
 import { artistNameForSort, buildLetterCondition, clampInt, escapeLike, hashText, httpError, metaValue, normalizeAlbumSort, normalizeTrackSort, trackOrderSql } from "./helpers.js";
 import { playedTrackPageIds, readSparseStatePage } from "./played-track-page.js";
-import { TRACK_LIST_COLUMNS, prepareTrackList, readDenseNewestMixPage, readSparseFavoriteAlbumRows } from "./track-query.js";
+import { TRACK_LIST_COLUMNS, prepareTrackList, readDenseNewestMixPage, readSparseFavoriteAlbumRows, trackPageRevision } from "./track-query.js";
 import { sparseMusicReportRankings } from "./report-rankings.js";
 
 const artistNameCollator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
@@ -328,13 +328,14 @@ export function createMusicStore(options = {}) {
   // State changes can move songs across a page boundary without a new scan.
   // Keep these tokens in the writer's transaction so other connections and
   // existing WAL snapshots observe the same order as the rows they return.
-  function publishTrackPages(database, { filtered = true, played = true, priority = true } = {}) {
-    if (!filtered && !played && !priority) return;
+  function publishTrackPages(database, { filtered = true, played = true, priority = true, rediscover = true } = {}) {
+    if (!filtered && !played && !priority && !rediscover) return;
     const stamp = crypto.randomUUID();
     const publish = database.prepare("INSERT OR REPLACE INTO music_meta (key, value) VALUES (?, ?)");
     if (filtered) publish.run("tracks_filtered", stamp);
     if (played) publish.run("tracks_played", stamp);
     if (priority) publish.run("tracks_priority", stamp);
+    if (rediscover) publish.run("tracks_rediscover", stamp);
   }
 
   function pageCatalogueRevision(database, ownsSnapshot) {
@@ -883,11 +884,7 @@ export function createMusicStore(options = {}) {
         ? (filter.searchKind ? musicSearchIndexRank(filter.searchKind, filter.searchTerm) : searchRankSql(filter.q))
         : { sql: "", args: [] };
       const order = smartMix ? smartMix.order : rank.sql || trackOrderSql(sort);
-      const stateKey = sort === "played" ? "tracks_played"
-        : sort === "rating" || sort === "favorite" ? "tracks_priority"
-          : filter.favorite || filter.minRating ? "tracks_filtered" : "";
-      const stateRevision = stateKey && database.prepare("SELECT value FROM main.music_meta WHERE key = ?").get(stateKey)?.value;
-      const catalogueRevision = stateRevision ? `${scanRevision}:${stateRevision}` : scanRevision;
+      const catalogueRevision = trackPageRevision(database, scanRevision, resolvedSearch.total, smartMix, sort, filter);
       const stateJoin = filter.needsState ? "LEFT JOIN music_track_state s ON s.track_id = t.id" : "";
       const searchJoin = musicSearchIndexJoin(filter.searchKind);
       const total = resolvedSearch.total;
@@ -1119,8 +1116,12 @@ export function createMusicStore(options = {}) {
       // strictly newest in both groups cannot move on another forward update.
       // Probe the two existing (priority, updated_at) indexes, including NULLs
       // because both priority sorts treat a missing value as zero.
+      // Rediscover breaks equal last-play timestamps by updated_at, including
+      // tracks with different ratings and favorite flags.
+      const rediscover = smartMixCondition("rediscover");
       progressStateStatement ||= database.prepare(`
         SELECT play_count, position_ms, duration_ms, last_played_at IS NULL AS no_history,
+               (${rediscover.where}) AS rediscover,
                updated_at IS NULL OR updated_at > ? OR EXISTS (
                  SELECT 1 FROM music_track_state p
                  WHERE (p.favorite = COALESCE(s.favorite, 0) OR p.favorite IS NULL)
@@ -1132,7 +1133,7 @@ export function createMusicStore(options = {}) {
                ) AS can_move
         FROM music_track_state s WHERE track_id = ?
       `);
-      const current = progressStateStatement.get(now, row.id);
+      const current = progressStateStatement.get(...rediscover.args, now, row.id);
       database
         .prepare(
           `
@@ -1150,7 +1151,8 @@ export function createMusicStore(options = {}) {
           Number(current?.play_count || 0) + (playedApplied ? 1 : 0), playedApplied ? now : "", now,
           progressApplied ? 1 : 0, progressApplied ? 1 : 0, playedApplied ? 1 : 0, playedApplied ? 1 : 0);
       publishTrackPages(database, {
-        filtered: false, played: playedApplied || !current || current.no_history, priority: !current || current.can_move
+        filtered: false, played: playedApplied || !current || current.no_history, priority: !current || current.can_move,
+        rediscover: playedApplied || Boolean(current?.rediscover)
       });
       return { track: publicTrack(trackRow(database, row.id), { detail: true }), progressApplied, playedApplied };
     }, result => Boolean(result?.track && (result.progressApplied || result.playedApplied)));
@@ -1270,13 +1272,14 @@ export function createMusicStore(options = {}) {
     const params = urlOrOptions?.searchParams || new URLSearchParams();
     const limit = clampInt(params.get("limit"), mix.limit || DEFAULT_LIMIT, 1, MAX_LIMIT);
     const offset = clampInt(params.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
-    const database = catalogueDatabase();
-    if (!mix.uniqueStateOrder || database.isTransaction) return readSmartPlaylistDetail(database, mix, limit, offset);
-    database.exec("SAVEPOINT music_smart_playlist_page");
+    const database = dbOrOpen();
+    const ownsSnapshot = !database.isTransaction;
+    if (ownsSnapshot) database.exec("SAVEPOINT music_smart_playlist_page");
     try {
-      return readSmartPlaylistDetail(database, mix, limit, offset, true);
+      const scanRevision = pageCatalogueRevision(database, ownsSnapshot);
+      return readSmartPlaylistDetail(database, mix, limit, offset, scanRevision, ownsSnapshot);
     } finally {
-      database.exec("RELEASE music_smart_playlist_page");
+      if (ownsSnapshot) database.exec("RELEASE music_smart_playlist_page");
     }
   }
 
@@ -1296,7 +1299,7 @@ export function createMusicStore(options = {}) {
     }
   }
 
-  function readSmartPlaylistDetail(database, mix, limit, offset, qualifyState = false) {
+  function readSmartPlaylistDetail(database, mix, limit, offset, scanRevision, ownsSnapshot) {
     const condition = smartMixCondition(mix);
     const where = `WHERE t.status = 'ok' AND ${condition.where}`;
     const countFrom = smartMixRequiresState(mix)
@@ -1305,15 +1308,17 @@ export function createMusicStore(options = {}) {
         ? "music_tracks t"
         : "music_tracks t LEFT JOIN music_track_state s ON s.track_id = t.id";
     const newestPage = mix.id === "newest" && countFrom === "music_tracks t" && !condition.args.length
-      ? readDenseNewestMixPage(database, where, mix.order, limit, offset,
+      && ownsSnapshot ? readDenseNewestMixPage(database, where, mix.order, limit, offset,
         () => prepareSmartPlaylistPage(database, where, mix.order, false), trackCountBoundsPageRows)
       : null;
     const total = newestPage?.total ?? (database.prepare(`SELECT COUNT(*) AS count FROM ${countFrom} ${where}`).get(...condition.args)?.count || 0);
+    const qualifyState = ownsSnapshot && Boolean(mix.uniqueStateOrder);
     const sparseState = qualifyState && canDriveSmartPlaylistFromState(database, mix, condition);
     const rows = newestPage?.rows ?? (newestPage?.original ?? prepareSmartPlaylistPage(database, where, mix.order, sparseState))
       .all(...condition.args, limit, offset);
     return {
       smartPlaylist: publicSmartPlaylist(mix, total),
+      catalogueRevision: trackPageRevision(database, scanRevision, total, mix),
       tracks: rows.map(publicTrack),
       total: Number(total || 0),
       limit,

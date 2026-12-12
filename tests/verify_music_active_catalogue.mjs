@@ -233,6 +233,13 @@ async function verifySmartDetailCounts() {
     assert.ok(!rediscover.result.tracks.some(track => ["t39980", "t39982"].includes(track.id)), "exact/after-cutoff rows are excluded");
     assert.ok(rediscover.result.tracks.some(track => track.id === "t39981"), "the one millisecond older row is included");
     Date.now = () => clock;
+    clock += 2;
+    const later = current.store.smartPlaylistDetail("rediscover", new URL("http://fixture?limit=1"));
+    assert.equal(later.total, rediscover.result.total + 2, "the moving cutoff admits both rows without a database write");
+    assert.notEqual(later.catalogueRevision, rediscover.result.catalogueRevision);
+    clock += 1;
+    assert.equal(current.store.listTracks(new URL("http://fixture?smart=rediscover&limit=1&offset=1")).catalogueRevision,
+      later.catalogueRevision, "moving the cutoff without changing eligibility must allow the next page");
     scenarios++;
 
     for (const sql of [

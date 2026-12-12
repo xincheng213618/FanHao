@@ -17,6 +17,7 @@ export function isMetadataOnlySmartMix(mix) {
 export const SMART_MIXES = [
   {
     id: "recent",
+    pageState: "tracks_played",
     name: "最近播放",
     description: "按最近播放时间自动更新，适合继续刚才的听歌顺序。",
     badge: "继续听",
@@ -26,6 +27,7 @@ export const SMART_MIXES = [
   },
   {
     id: "topplayed",
+    pageState: "tracks_played",
     name: "常听歌曲",
     description: "按播放次数自动整理，保留真正反复听过的歌曲。",
     badge: "常听",
@@ -35,6 +37,7 @@ export const SMART_MIXES = [
   },
   {
     id: "unplayed",
+    pageState: "tracks_played",
     name: "还没听过",
     description: "从未记录播放的歌曲，适合从本地库里继续发现。",
     badge: "未听",
@@ -51,6 +54,7 @@ export const SMART_MIXES = [
   },
   {
     id: "favorites",
+    pageState: "tracks_priority",
     name: "我喜欢",
     description: "所有已收藏歌曲，按最近收藏或更新靠前。",
     badge: "收藏",
@@ -60,6 +64,7 @@ export const SMART_MIXES = [
   },
   {
     id: "toprated",
+    pageState: "tracks_priority",
     name: "高分精选",
     description: "4 星及以上歌曲，按评分和更新时间排序。",
     badge: "4★+",
@@ -69,6 +74,7 @@ export const SMART_MIXES = [
   },
   {
     id: "unrated",
+    pageState: "tracks_filtered",
     name: "待评分",
     description: "还没有评分的歌曲，适合边听边整理。",
     badge: "待评",
@@ -101,6 +107,7 @@ export const SMART_MIXES = [
   },
   {
     id: "rediscover",
+    pageState: "tracks_rediscover",
     name: "重温收藏",
     description: "收藏或听过、但最近 30 天没有播放的歌曲。",
     badge: "重温",

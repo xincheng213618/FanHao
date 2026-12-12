@@ -166,8 +166,10 @@ function verifyHistoricalAndPolicy() {
   const filters = ["", "artist=a1", "album=al2", "language=中文", "genre=rock", "q=Needle", "favorite=1", "minRating=4", "lyrics=1", "quality=lossless"];
   for (const filter of filters) for (const page of ["limit=5", "limit=3&offset=2", "limit=5&offset=999"]) same(current, before, `sort=duration&${filter}&${page}`, "non-tie fixed complete historical DTO");
   for (const sort of ["album", "title", "artist", "played", "favorite", "rating"]) same(current, before, `sort=${sort}&limit=5`, "ordinary sorts retain historical DTO");
+  const { catalogueRevision, ...longform } = current.store.smartPlaylistDetail("longform", request("limit=5"));
+  assert.equal(catalogueRevision, read(current).catalogueRevision, "longform depends only on the scan");
   for (const [label, actual, expected] of [
-    ["non-tie historical longform", current.store.smartPlaylistDetail("longform", request("limit=5")), before.store.smartPlaylistDetail("longform", request("limit=5"))],
+    ["non-tie historical longform", longform, before.store.smartPlaylistDetail("longform", request("limit=5"))],
     ["non-tie historical detail/adjacent", current.store.trackDetail("t005", request("sort=duration")), before.store.trackDetail("t005", request("sort=duration"))]
   ]) { assert.deepEqual(actual, expected, label); assert.equal(JSON.stringify(actual), JSON.stringify(expected), label + " wire"); comparisons++; }
   const ties = [
