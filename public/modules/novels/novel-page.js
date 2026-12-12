@@ -1182,6 +1182,28 @@ export function createNovelPage(deps) {
     return recoveryWrites.has(JSON.stringify([book?.id, book?.sourceRealm, book?.catalogRevision, chapter?.id]));
   }
 
+  function catalogPosition(chapters, chapterIndex) {
+    const index = Number(chapterIndex);
+    if (!Number.isSafeInteger(index) || index < 1) return -1;
+    // Both catalog endpoints return ascending indexes. Most books are
+    // contiguous, but gaps in older imports make index - 1 only a hint.
+    if (index <= chapters.length && Number(chapters[index - 1].index) === index) return index - 1;
+    let low = 0, high = chapters.length - 1;
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      const value = Number(chapters[middle].index);
+      if (value === index) return middle;
+      if (value < index) low = middle + 1;
+      else high = middle - 1;
+    }
+    return -1;
+  }
+
+  function catalogChapter(chapters, index) {
+    const position = catalogPosition(chapters, index);
+    return position >= 0 ? chapters[position] : null;
+  }
+
   function chapterCacheKey(bookId, chapterIndex, book) {
     return `${String(bookId || "")}::${JSON.stringify([book?.sourceRealm || "", book?.catalogRevision || "", String(chapterIndex || "")])}`;
   }
@@ -1214,8 +1236,10 @@ export function createNovelPage(deps) {
   function fetchChapterData(bookId, chapterIndex, options = {}) {
     const currentBook = state.novel.book?.id === bookId ? state.novel.book : null;
     const book = options.expectedBook || currentBook;
-    const target = sameBookSnapshot(book, currentBook) ? [state.novel.chapter, state.novel.prev, state.novel.next, ...(state.novel.chapters || [])]
-      .find(chapter => chapter && Number(chapter.index) === Number(chapterIndex)) : null;
+    const target = sameBookSnapshot(book, currentBook)
+      ? [state.novel.chapter, state.novel.prev, state.novel.next]
+        .find(chapter => chapter && Number(chapter.index) === Number(chapterIndex)) || catalogChapter(state.novel.chapters, chapterIndex)
+      : null;
     const requestedId = options.expectedChapterId || target?.id;
     if (options.allowCache) {
       const cached = cachedChapter(bookId, chapterIndex, book, target?.id);
@@ -2809,7 +2833,7 @@ export function createNovelPage(deps) {
       side.append(progress);
     }
     const progressChapter = book.progress
-      ? chapters.find((chapter) => Number(chapter.index) === Number(book.progress.chapterIndex)) || {
+      ? catalogChapter(chapters, book.progress.chapterIndex) || {
           index: Number(book.progress.chapterIndex),
           title: state.novel.progressChapterTitle || `第 ${formatNumber(book.progress.chapterIndex)} 章`
         }
@@ -2914,7 +2938,7 @@ export function createNovelPage(deps) {
     view.catalog = catalog;
     const progressIndex = Number(state.novel.book.progress?.chapterIndex || 0);
     if (view.progressTitle?.isConnected && detail.contains(view.progressTitle) && progressIndex === view.progressIndex) {
-      const chapter = chapters.find(chapter => Number(chapter.index) === progressIndex);
+      const chapter = catalogChapter(chapters, progressIndex);
       if (chapter) view.progressTitle.textContent = `${formatNumber(chapter.index)} · ${chapter.title}`;
     }
     return true;
@@ -3667,7 +3691,7 @@ export function createNovelPage(deps) {
     locate.className = "novel-catalog-locate";
     locate.textContent = state.novel.chapter ? "当前章节" : "阅读进度";
     const anchorIndex = Number(state.novel.chapter?.index || state.novel.book?.progress?.chapterIndex || 0);
-    const sourceAnchor = source.findIndex(chapter => Number(chapter.index) === anchorIndex);
+    const sourceAnchor = catalogPosition(source, anchorIndex);
     locate.hidden = sourceAnchor < 0;
     pagination.hidden = source.length <= NOVEL_CATALOG_PAGE_SIZE;
     pagination.append(previous, pageInput, pageCountLabel, next, locate);
@@ -4531,7 +4555,7 @@ export function createNovelPage(deps) {
       state.novel.chapters = data.chapters;
       const progressIndex = Number(state.novel.book?.progress?.chapterIndex || 0);
       const progressChapter = progressIndex
-        ? state.novel.chapters.find((chapter) => Number(chapter.index) === progressIndex)
+        ? catalogChapter(state.novel.chapters, progressIndex)
         : null;
       if (progressChapter?.title) state.novel.progressChapterTitle = progressChapter.title;
       state.novel.catalogRemotePaged = false;

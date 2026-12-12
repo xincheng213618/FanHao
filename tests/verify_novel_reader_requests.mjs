@@ -6627,6 +6627,55 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         });
       }
 
+      await run(`novel sparse catalog navigation resolves deep chapter identities without walking the directory ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const data = longCatalog();
+        for (const [i, row] of data.chapters.entries()) {
+          row.index = i * 2 + 1;
+          row.id = `A-sparse-${row.index}`;
+        }
+        const current = data.chapters[8999], following = data.chapters[9000];
+        const metadata = { ...book("A"), chapterCount: data.total };
+        const chapterData = (target, prev, next) => ({
+          ...chapterResponse("A", target.index), book: metadata, chapterTotal: data.total,
+          chapter: { ...chapter("A", target.index), id: target.id }, prev, next
+        });
+        const detail = hold(url => url.pathname === "/api/novels/A", "", { book: metadata });
+        const catalog = hold(url => url.pathname === "/api/novels/A/catalog", "", data);
+        const active = hold(url => url.pathname === `/api/novels/A/chapters/${current.index}`, "", chapterData(current, data.chapters[8998], following));
+        const prefetch = hold(url => url.pathname === `/api/novels/A/chapters/${following.index}`, "", chapterData(following, current, null));
+        try {
+          await page.evaluate(() => { fixture.pending.push(fixture.page.openBook("A")); });
+          await requested(detail); await settle(page, detail); await requested(catalog); await settle(page, catalog);
+          const detailRows = await page.locator(".novel-catalog-grid button").count();
+          assert.equal(detailRows, 120);
+          await page.evaluate(() => {
+            fixture.catalogReads = 0;
+            fixture.state.novel.chapters = new Proxy(fixture.state.novel.chapters, {
+              get(target, key, receiver) {
+                if (typeof key === "string" && /^\d+$/.test(key)) fixture.catalogReads++;
+                return Reflect.get(target, key, receiver);
+              }
+            });
+          });
+          await launchChapter(page, "A", current.index); await requested(active);
+          assert.equal(new URL(active.url, base).searchParams.get("chapterId"), current.id);
+          await settle(page, active); await readerTitle(page, "A", current.index);
+          await requested(prefetch);
+          assert.equal(new URL(prefetch.url, base).searchParams.get("chapterId"), following.id);
+          await settle(page, prefetch);
+          const reads = await page.evaluate(() => fixture.catalogReads);
+          await page.locator('[data-reader-focus="toolbar-目录"]').click();
+          assert.equal(await page.getByRole("spinbutton", { name: "目录页码", exact: true }).inputValue(), "75");
+          assert.equal(await page.locator('.novel-reader-catalog-list [aria-current="page"]').getAttribute("data-chapter-index"), String(current.index));
+          const opened = await page.evaluate(() => fixture.catalogReads);
+          console.log(`MEASURE sparse directory: ${reads} reads for navigation and prefetch, ${opened - reads} for page 75`);
+          // The busy detail view may repaint its one visible page while the reader opens.
+          assert(reads < detailRows + 64, "opening and prefetching deep chapters must not copy a 10000-entry catalog");
+          assert(opened - reads < 200, "locating chapter 17999 should read the displayed page and a bounded lookup");
+        } finally { for (const gate of [detail, catalog, active, prefetch]) gate.release(); await page.close(); }
+      });
+
       await run(`novel chapter cache respects an updated adjacent identity ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const middle = url => url.pathname === "/api/novels/A/chapters/2";
