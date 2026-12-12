@@ -655,15 +655,10 @@ export function createNovelPage(deps) {
     state.novel.book = data.book;
     if (bookRecovery) bookRecovery.message = "";
     state.novel.chapters = [];
-    state.novel.progressChapterTitle = "";
     state.novel.catalogLoading = false;
     state.novel.catalogError = "";
     state.novel.catalogNeedsReopen = false;
-    state.novel.catalogRemotePaged = false;
-    state.novel.catalogTotal = Number(data.chapterTotal || data.book?.chapterCount || 0);
-    state.novel.catalogFilteredTotal = state.novel.catalogTotal;
-    state.novel.catalogOffset = 0;
-    resetCatalogState(data.book, state.novel.chapters, data.book?.progress?.chapterIndex || 1);
+    resetCatalogState(data);
     finishNavigation(navigation);
     state.novel.loading = false;
     state.novel.status = "";
@@ -836,13 +831,9 @@ export function createNovelPage(deps) {
     state.novel.chapters = incomingChapters.length
       ? incomingChapters
       : sameSnapshot ? previousChapters : [];
-    if (!sameSnapshot && !incomingChapters.length) {
-      state.novel.catalogRemotePaged = false;
-      state.novel.catalogBookId = "";
-      state.novel.catalogTotal = Number(data.chapterTotal || data.book?.chapterCount || 0);
-      state.novel.catalogFilteredTotal = state.novel.catalogTotal;
-      state.novel.catalogOffset = 0;
-    }
+    // Direct reading can bypass the detail page. Keep filters only when
+    // moving between chapters of the same accepted catalog.
+    if (!sameSnapshot) resetCatalogState(data);
     state.novel.catalogLoading = false;
     state.novel.catalogError = "";
     state.novel.catalogNeedsReopen = false;
@@ -3822,13 +3813,14 @@ export function createNovelPage(deps) {
     return shell;
   }
 
-  function resetCatalogState(book, chapters, chapterIndex) {
-    state.novel.catalogBookId = book?.id || "";
+  function resetCatalogState(data) {
+    state.novel.progressChapterTitle = "";
+    state.novel.catalogBookId = "";
     state.novel.catalogQuery = "";
     state.novel.catalogDescending = false;
     state.novel.catalogPage = 0;
     state.novel.catalogRemotePaged = false;
-    state.novel.catalogTotal = Number(chapters.length || book?.chapterCount || 0);
+    state.novel.catalogTotal = Number(data.chapterTotal || data.book?.chapterCount || 0);
     state.novel.catalogFilteredTotal = state.novel.catalogTotal;
     state.novel.catalogOffset = 0;
   }

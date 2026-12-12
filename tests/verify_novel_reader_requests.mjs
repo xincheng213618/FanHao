@@ -5473,6 +5473,34 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
+      await run(`catalog filters stay within the accepted book snapshot ${transport}`, async () => {
+        const page = await newPage({ real: true, ignoreAbort });
+        try {
+          await page.locator(".novel-book-title").filter({ hasText: /^Book A$/ }).click();
+          await detailTitle(page, "Book A");
+          const search = page.getByRole("searchbox", { name: "搜索章节", exact: true });
+          const order = page.locator(".novel-catalog-order");
+          const chapters = page.locator(".novel-chapter-button");
+          await search.fill("A Chapter 2"); await order.click();
+          assert.deepEqual(await chapters.allTextContents(), ["2 · A Chapter 2"]);
+
+          await page.goBack();
+          const row = page.locator(".novel-book-row").filter({ has: page.getByRole("button", { name: "Book B", exact: true }) });
+          await row.locator(".novel-book-read").click(); await readerTitle(page, "B", 1);
+          const drawer = page.locator('[data-reader-focus="toolbar-目录"]');
+          await drawer.click(); await search.waitFor();
+          assert.equal(await search.inputValue(), "", "starting another book from the list must not reuse the old catalog query");
+          assert.equal(await order.textContent(), "正序");
+          assert.deepEqual(await chapters.allTextContents(), ["1 · B Chapter 1", "2 · B Chapter 2", "3 · B Chapter 3"]);
+
+          await search.fill("B Chapter 2"); await order.click(); await chapters.click();
+          await readerTitle(page, "B", 2);
+          await drawer.click(); await search.waitFor();
+          assert.equal(await search.inputValue(), "B Chapter 2", "a same-snapshot chapter change must retain the catalog filter");
+          assert.equal(await order.textContent(), "倒序");
+          assert.deepEqual(await chapters.allTextContents(), ["2 · B Chapter 2"]);
+        } finally { await page.close(); }
+      });
       await run(`small catalog keyboard skips hidden pagination even with no matches ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
