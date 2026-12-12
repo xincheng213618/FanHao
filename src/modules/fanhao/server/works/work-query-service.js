@@ -357,16 +357,25 @@ export function createWorkQueryService({
     const stamp = `${currentStamp()}:${userStateStamp()}`;
     const cached = dynamicFacetCache.get(works);
     if (cached?.stamp === stamp) return cached.facets;
-    const facets = { ...staticWorkFacets(works), favorite: 0, progress: 0 };
-    for (const work of works) {
-      if (favoriteStateService.isFavoriteWork(work.id)) facets.favorite += 1;
-      if (playbackProgressService.getWorkProgress(work)) facets.progress += 1;
-    }
+    const facets = withUserFacets(works, staticWorkFacets(works));
     if (workInfoReadCacheable()) dynamicFacetCache.set(works, { stamp, facets });
     return facets;
   }
 
+  function withUserFacets(works, base) {
+    const facets = { ...base, favorite: 0, progress: 0 };
+    for (const work of works) {
+      if (favoriteStateService.isFavoriteWork(work.id)) facets.favorite += 1;
+      if (playbackProgressService.getWorkProgress(work)) facets.progress += 1;
+    }
+    return facets;
+  }
+
   function lightweightWorkFacets(works = []) {
+    return withUserFacets(works, lightweightStaticFacets(works));
+  }
+
+  function lightweightStaticFacets(works) {
     const facets = {
       all: works.length,
       playable: 0,
@@ -386,8 +395,6 @@ export function createWorkQueryService({
       const missingLocal = Boolean(work.missingLocal);
       const rating = numericSummaryRating(work);
       if (Number(work.playableCount || 0) > 0) facets.playable += 1;
-      if (favoriteStateService.isFavoriteWork(work.id)) facets.favorite += 1;
-      if (playbackProgressService.getWorkProgress(work)) facets.progress += 1;
       if (work.infoSummary || Number(work.infoCount || 0) > 0) facets.info += 1;
       if (missingLocal) facets.missingLocal += 1;
       else facets.localOnly += 1;
@@ -1037,12 +1044,11 @@ export function createWorkQueryService({
   }
 
   function makeSearchSource(works, people, cacheable) {
-    const stamp = userStateStamp();
     return {
       works, people, cacheable, categories: null,
-      categoryWorks: new Map(),
-      facetsByCategory: new Map(), facetsStamp: stamp,
-      filteredByMode: new Map(), filteredByModeStamp: stamp
+      categoryWorks: new Map(), staticFacetsByCategory: new Map(),
+      facetsByCategory: new Map(), facetsStamp: userStateStamp(),
+      filteredByMode: new Map()
     };
   }
 
@@ -1062,8 +1068,12 @@ export function createWorkQueryService({
       source.facetsByCategory.clear();
     }
     if (source.facetsByCategory.has(category)) return source.facetsByCategory.get(category);
-    const facets = lightweightWorkFacets(categoryWorks);
-    if (workInfoReadCacheable() && workSearchReadCacheable()) source.facetsByCategory.set(category, facets);
+    const base = source.staticFacetsByCategory.get(category) ?? lightweightStaticFacets(categoryWorks);
+    const facets = withUserFacets(categoryWorks, base);
+    if (workInfoReadCacheable() && workSearchReadCacheable()) {
+      source.staticFacetsByCategory.set(category, base);
+      source.facetsByCategory.set(category, facets);
+    }
     return facets;
   }
 
@@ -1079,15 +1089,15 @@ export function createWorkQueryService({
     const matchesFilters = (work) => conditions.every(({ key, excluded, known }) =>
       !known || Boolean(lightweightWorkMatchesFilter(work, key, workStamp)) !== excluded);
     if (!conditions.every(({ known }) => known)) return categoryWorks.filter(matchesFilters);
-    const stamp = userStateStamp();
-    if (source.filteredByModeStamp !== stamp) {
-      source.filteredByModeStamp = stamp;
-      derivedBudget.clear(source.filteredByMode);
-    }
+    // Catalogue changes replace the source. Only personal conditions (including
+    // exclusions) need a revision here, so static arrays retain their sort cache.
+    const stamp = conditions.some(({ key }) => userStateFilters.has(key)) ? userStateStamp() : null;
     const cached = readFilterCache(source.filteredByMode, filterKey);
-    if (cached) return cached;
+    if (cached && cached.stamp === stamp) return cached.works;
     const filtered = measure("filter", () => categoryWorks.filter(matchesFilters));
-    if (workInfoReadCacheable() && workSearchReadCacheable()) writeFilterCache(source.filteredByMode, filterKey, filtered);
+    if (workInfoReadCacheable() && workSearchReadCacheable()) {
+      writeFilterCache(source.filteredByMode, filterKey, { stamp, works: filtered });
+    }
     return filtered;
   }
 
@@ -1096,7 +1106,7 @@ export function createWorkQueryService({
   }
 
   function writeFilterCache(cache, key, value) {
-    return derivedBudget.write(cache, key, value, (value.works || value).length, FILTER_SOURCE_CACHE_LIMIT);
+    return derivedBudget.write(cache, key, value, value.works.length, FILTER_SOURCE_CACHE_LIMIT);
   }
 
   function ensureDerivedCacheStamp() {

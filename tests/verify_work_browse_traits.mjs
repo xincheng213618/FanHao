@@ -44,7 +44,10 @@ function fixture(count = 50, workHasCoreCover = () => true, reads = null, people
     rows.set(work.id, { trait_tags: index % 2 ? ["美少女電影", "戀愛"] : ["單體作品", "眼鏡", "制服,眼镜"] });
     return work;
   });
-  const state = { stamp: 0, stampReads: 0, reads: 0, fail: false, cacheable: true, depth: 0 };
+  const state = {
+    stamp: 0, stampReads: 0, reads: 0, fail: false, cacheable: true, depth: 0,
+    userStamp: "user", markerReads: 0, sorts: 0
+  };
   function scoped(callback) {
     if (!state.depth) state.cacheable = true;
     state.depth += 1;
@@ -57,11 +60,15 @@ function fixture(count = 50, workHasCoreCover = () => true, reads = null, people
     if (state.fail) { state.cacheable = false; return null; }
     return rows.get(id) || null;
   };
-  const favoriteStateService = { isFavoriteWork: (id) => Number(id.split("-").pop()) % 5 === 0, publicFavoriteForWork: () => null };
+  const favoriteStateService = {
+    isFavoriteWork: (id) => state.favorites?.has(id) ?? (Number(id.split("-").pop()) % 5 === 0),
+    publicFavoriteForWork: (id) => state.favorites?.get(id) || null
+  };
   const common = {
-    favoriteStateService, playbackProgressService: { getWorkProgress: () => null },
+    favoriteStateService, playbackProgressService: { getWorkProgress: work => state.progress?.get(work.id) || null },
     publicWorkAvailability: (work) => ({ hasMagnet: work.infoSummary?.hasMagnet }), isVrWork: () => false,
-    workHasCoreCover, workHasLocalMarker: (work, marker) => work.localMarkers?.includes(marker) === true, workInfoFacetRow
+    workHasCoreCover, workInfoFacetRow,
+    workHasLocalMarker(work, marker) { state.markerReads++; return work.localMarkers?.includes(marker) === true; }
   };
   const library = {
     worksById: new Map(works.map(work => [work.id, work])),
@@ -90,7 +97,8 @@ function fixture(count = 50, workHasCoreCover = () => true, reads = null, people
     ...common,
     actorMovieStamp: () => `fixture:${state.stamp}`,
     workQueryStamp: () => { state.stampReads += 1; return `fixture:${state.stamp}`; },
-    userStateStamp: () => "user", peoplePayloadStamp: () => "people",
+    userStateStamp: () => state.userStamp, peoplePayloadStamp: () => "people",
+    recordPerformanceSpan(name) { if (name === "sort") state.sorts++; },
     actorMissingSearchWorks: () => [], rankingMissingSearchWorks: () => [],
     searchPeople: () => ({ exact: [], people: [] }),
     createWorkSearchMatcher: (query) => (work) => work.title.toLowerCase().includes(query),
@@ -357,6 +365,77 @@ check("classification combines A and 4K with LTX exclusion before pagination", (
   assert.deepEqual(search("quality4k,not:ltx,not:localMarkedA").works.map(({ id }) => id), ["work-3"]);
   assert.equal(search(`quality4k,not:${tagFilter("制服,眼镜")}`).total, 3);
   assert.equal(search("ltx,not:ltx").total, 0);
+});
+
+check("static search filters reuse membership and order across personal revisions", () => {
+  let coverReads = 0, missingCover = "";
+  const { works, state, service } = fixture(12_000, id => { coverReads++; return id !== missingCover; });
+  for (const [index, work] of works.entries()) work.localMarkers = index % 2 ? [] : ["A"];
+  const page = offset => service.searchPayload(request("localMarkedA,not:ltx", { q: "class:all", limit: 48, offset }));
+  const first = page(0);
+  assert.equal(first.total, 6_000);
+  assert.equal(first.facets.missingCover, 0);
+  assert.equal(coverReads, works.length);
+  assert.equal(state.markerReads, works.length);
+  assert.equal(state.sorts, 1);
+  coverReads = state.markerReads = state.sorts = 0;
+  for (let revision = 1; revision <= 10; revision++) {
+    state.userStamp = `alice:${revision}`;
+    const next = page(revision * 48);
+    assert.equal(next.works[0].id, `work-${revision * 96}`);
+    assert.equal(next.total, first.total);
+    assert.deepEqual(next.facets, first.facets);
+    assert.equal(next.traitFacets, first.traitFacets);
+  }
+  console.log(`static search (12,000 works, 10 personal revisions): ${state.markerReads} marker reads, ${coverReads} cover checks, ${state.sorts} sorts`);
+  assert.equal(state.markerReads, 0);
+  assert.equal(coverReads, 0);
+  assert.equal(state.sorts, 0);
+  works[0].localMarkers = [];
+  missingCover = works[0].id;
+  state.stamp++;
+  const changed = page(0);
+  assert.equal(changed.total, 5_999);
+  assert.equal(changed.facets.missingCover, 1, "updated counts include works outside the filter");
+  assert.equal(coverReads, works.length);
+  assert.equal(changed.works[0].id, "work-2");
+  assert.equal(state.markerReads, works.length);
+  assert.equal(state.sorts, 1);
+});
+
+check("search membership, facets, cards and progress order follow the current account and revision", () => {
+  const { works, state, service } = fixture(5, () => true, { card: 0, prewarm: 0, presenterFacets: 0 });
+  const marked = works.slice(0, 4);
+  for (const work of marked) work.localMarkers = ["A"];
+  const page = (extra = "", sort = "title") => service.searchPayload(request(
+    extra ? `localMarkedA,${extra}` : "localMarkedA", { q: "class:all", limit: 5, sort }));
+  const ids = extra => page(extra).works.map(work => work.id);
+  for (const [stamp, favorite, playing] of [["alice:1", 0, 1], ["alice:2", 2, 3], ["bob:2", 1, 0]]) {
+    state.userStamp = stamp;
+    state.favorites = new Map([[works[favorite].id, { folderId: stamp }]]);
+    state.progress = new Map([[works[playing].id, { updatedAt: stamp }]]);
+    if (stamp === "bob:2") state.favorites.set(works[4].id, { folderId: stamp });
+    const current = page();
+    assert.equal(current.facets.favorite, state.favorites.size);
+    assert.equal(current.facets.progress, state.progress.size);
+    assert.deepEqual(current.works.map(work => work.favoriteFolderId), marked.map((_, i) => i === favorite ? stamp : ""));
+    assert.deepEqual(current.works.map(work => work.progress), marked.map(work => state.progress.get(work.id) || null));
+    assert.equal(page("", "progress").works[0].id, works[playing].id);
+    for (const [filter, index] of [["favorite", favorite], ["progress", playing]]) {
+      assert.deepEqual(ids(filter), [works[index].id]);
+      assert.deepEqual(ids(`not:${filter}`), marked.filter((_, i) => i !== index).map(work => work.id));
+    }
+  }
+  const previous = page();
+  state.userStamp = "bob:3";
+  state.favorites.clear();
+  state.progress.clear();
+  const cleared = page();
+  assert.deepEqual(cleared.facets, { ...previous.facets, favorite: 0, progress: 0 });
+  assert.equal(previous.facets.progress, 1, "a refresh cannot mutate a previous response");
+  assert(cleared.works.every(work => !work.favorite && !work.progress));
+  assert.deepEqual(ids("favorite"), []);
+  assert.deepEqual(ids("progress"), []);
 });
 
 check("LTX pagination identifies equal-total local index replacements", () => {
