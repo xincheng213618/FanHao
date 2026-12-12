@@ -138,8 +138,14 @@ export function createPlaybackProgressService({
     const observedAt = days > 0 || timed ? Date.now() : 0;
     const windowMs = days * 24 * 60 * 60 * 1000;
     const cutoff = days > 0 ? observedAt - windowMs : 0;
-    const entries = cachedHistoryEntries();
-    const matched = cutoff ? entries.filter((entry) => entry.updatedTime >= cutoff) : entries;
+    const cache = cachedHistory();
+    const { entries } = cache;
+    if (!cache.ordered) {
+      entries.sort(compareHistoryEntries);
+      cache.ordered = true;
+    }
+    // In newest-first order the entire time window is a contiguous prefix.
+    const count = countRecentHistory(cache, cutoff);
     const limit = Number(options.limit || 0);
     // The source is ordered newest first. Expire on the first source member
     // leaving, even if a later filter or limit hides it. The legacy zero-cutoff
@@ -147,21 +153,12 @@ export function createPlaybackProgressService({
     let expiresAt = Infinity;
     if (days > 0) {
       if (cutoff === 0) expiresAt = observedAt;
-      else if (matched.length) expiresAt = matched.at(-1).updatedTime + windowMs;
+      else if (count) expiresAt = entries[count - 1].updatedTime + windowMs;
       // Approaching the zero-cutoff tick can temporarily re-include older rows.
       // Date.now uses integer milliseconds; never reuse across that special tick.
       if (observedAt < windowMs) expiresAt = Math.min(expiresAt, Math.ceil(windowMs) - 1);
     }
-    return { entries: limit > 0 ? matched.slice(0, limit) : matched.slice(), observedAt, expiresAt };
-  }
-
-  function cachedHistoryEntries() {
-    const cache = cachedHistory();
-    if (!cache.ordered) {
-      cache.entries.sort(compareHistoryEntries);
-      cache.ordered = true;
-    }
-    return cache.entries;
+    return { entries: entries.slice(0, limit > 0 ? Math.min(count, limit) : count), observedAt, expiresAt };
   }
 
   function compareHistoryEntries(left, right) {

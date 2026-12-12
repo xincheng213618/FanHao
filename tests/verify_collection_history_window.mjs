@@ -221,11 +221,19 @@ function verifyRecentCountReuse() {
       assert.equal(progress.userStateSummary().recentWatchedCount, expected());
     }
     assert.equal(timeReads, 0, "unchanged summary windows must not revisit history rows, including the exact expiry boundary");
+    const limited = progress.historySnapshot({ days: 7, limit: 2 });
+    assert.equal(limited.entries.length, 2);
+    assert.equal(limited.expiresAt, fixedNow + 10, "rows beyond the limit still determine the inclusive expiry");
+    assert(timeReads < 20, `a limited snapshot must reuse the ordered window, read ${timeReads} timestamps`);
     for (const time of [fixedNow + 11, fixedNow - 100, fixedNow - 101]) {
       clock = time;
       const before = timeReads;
+      const entries = progress.historyEntries({ days: 7 });
+      assert.equal(entries.length, expected(), "the ordered range follows expiry and clock rollback");
+      entries.length = 0;
       assert.equal(progress.userStateSummary().recentWatchedCount, expected());
-      assert(timeReads - before < 20, "an ordered history must find a new boundary without scanning all rows");
+      assert.equal(progress.historyEntries({ days: 7, limit: 3 }).length, 3, "results cannot truncate the cached history");
+      assert(timeReads - before < 20, "ordered history and summary must share one boundary lookup");
     }
     clock = fixedNow;
     assert.equal(progress.userStateSummary().recentWatchedCount, expected());
@@ -236,6 +244,7 @@ function verifyRecentCountReuse() {
     for (const [time, expectedCount] of [[7 * DAY - 1, 4], [7 * DAY, 5], [7 * DAY + 1, 1], [7 * DAY - 1, 4]]) {
       clock = time;
       assert.equal(aroundZero.userStateSummary().recentWatchedCount, expectedCount);
+      assert.equal(aroundZero.historySnapshot({ days: 7 }).entries.length, expectedCount);
     }
   } finally {
     clock = previousClock;
