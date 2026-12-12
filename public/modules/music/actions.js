@@ -917,8 +917,10 @@ export function createMusicActions({ state, api, player, view, router, showError
     request.rollbackQueue = previousQueue;
     persistPlaylistQueueOrder(queue, request).catch((error) => {
       if (!isQueueOrderCurrent(request)) return;
-      music().queue = request.rollbackQueue;
+      music().queue = music().queue === request.queue ? request.rollbackQueue
+        : restoreConfirmedQueueOrder(request.rollbackQueue, music().queue);
       savePlaybackQueueEdit();
+      applyConfirmedPlaylistOrder(request.confirmedPlaylist);
       view.refreshQueueSurface();
       showError(error);
     });
@@ -972,15 +974,20 @@ export function createMusicActions({ state, api, player, view, router, showError
 
   function queueOrderOwner(queue) {
     const account = captureWebAccount();
-    return { queue, navigation: navigationGeneration, foreground: foregroundGeneration,
+    return { queue, editRevision: queueEditRevision, navigation: navigationGeneration, foreground: foregroundGeneration,
+      list: music().data, activePlaylist: music().activePlaylist,
       mode: music().mode, playlistId: music().activePlaylistId,
       webAccountOwner: account.owner, webAccountRevision: account.revision };
   }
 
   function isQueueOrderCurrent(request) {
-    if (!isQueueOrderAccountCurrent(request)) return false;
-    return isForegroundCurrent(request) && state.activeView === "music" && music().queue === request.queue
-      && music().mode === request.mode && music().activePlaylistId === request.playlistId;
+    if (!isQueueOrderAccountCurrent(request) || !isForegroundCurrent(request) || state.activeView !== "music"
+        || music().mode !== request.mode || music().activePlaylistId !== request.playlistId
+        || queueEditRevision !== request.editRevision) return false;
+    // Rating and favorite receipts replace the row objects without editing the queue.
+    const queue = music().queue;
+    return queue === request.queue || (queue.length === request.queue.length
+      && queue.every((track, index) => track.id === request.queue[index].id));
   }
 
   function isQueueOrderAccountCurrent(request) {
@@ -998,6 +1005,47 @@ export function createMusicActions({ state, api, player, view, router, showError
     // Only undo ordering. Later membership edits and their new-track slots
     // belong to the user, even when an earlier full-order write has settled.
     return members.map(track => known.has(track.id) ? ordered[index++] : track);
+  }
+
+  function completePlaylist(list) {
+    return Array.isArray(list.tracks) && !list.hasMore && (list.total == null || list.total === list.tracks.length);
+  }
+
+  function orderedPlaylistRows(rows, ids) {
+    if (!Array.isArray(rows) || rows.length !== ids.length) return null;
+    if (rows.every((track, index) => track.id === ids[index])) return rows;
+    const byId = new Map();
+    for (const row of rows) byId.set(row.id, row);
+    const ordered = [];
+    for (const id of ids) {
+      const row = byId.get(id);
+      if (!row) return null;
+      ordered.push(row);
+      byId.delete(id);
+    }
+    return ordered;
+  }
+
+  function applyConfirmedPlaylistOrder(receipt) {
+    if (!receipt || receipt.list !== music().data || receipt.activePlaylist !== music().activePlaylist) return;
+    const { list, playlist, ids } = receipt;
+    let changed = false;
+    if (list?.playlist?.id === playlist.id) {
+      // The saved playlist can differ from the playback queue. Only reorder
+      // complete, matching rows and retain any newer local song metadata.
+      if (ids) {
+        if (!completePlaylist(list)) return;
+        const tracks = orderedPlaylistRows(list.tracks, ids);
+        const raw = list.rawTracks === list.tracks ? tracks : list.rawTracks && orderedPlaylistRows(list.rawTracks, ids);
+        if (!tracks || (list.rawTracks && !raw)) return;
+        changed = tracks !== list.tracks;
+        list.tracks = tracks;
+        if (raw) list.rawTracks = raw;
+      }
+      list.playlist = playlist;
+    }
+    music().activePlaylist = playlist;
+    if (changed) view.refreshMusicLibraryContent();
   }
 
   function writePlaylistQueueOrder(playlistId, queue, trackIds, owner) {
@@ -1026,9 +1074,17 @@ export function createMusicActions({ state, api, player, view, router, showError
         if (!isQueueOrderAccountCurrent(job.owner)) throw Object.assign(new Error("账号已切换，请重新操作"), { code: "ACCOUNT_CHANGED" });
         const data = await api.reorderPlaylist(playlistId, { trackIds: job.trackIds });
         writes.confirmedQueue = job.queue;
+        // If a subsequent move fails, the list needs the last confirmed
+        // order too. Retain only the summary and IDs from the response.
+        writes.confirmedPlaylist = data?.playlist?.id === playlistId ? {
+          playlist: data.playlist, list: job.owner.list, activePlaylist: job.owner.activePlaylist,
+          ids: completePlaylist(data) ? data.tracks.map(track => track?.id) : null
+        } : null;
+        job.owner.confirmedPlaylist = writes.confirmedPlaylist;
         job.resolve(data);
       } catch (error) {
         job.owner.rollbackQueue = restoreConfirmedQueueOrder(writes.confirmedQueue, job.owner.rollbackQueue || job.queue);
+        job.owner.confirmedPlaylist = writes.confirmedPlaylist;
         job.reject(error);
       } finally {
         const next = writes.pending;
@@ -1048,10 +1104,9 @@ export function createMusicActions({ state, api, player, view, router, showError
     if (!data) return null;
     if (!isQueueOrderAccountCurrent(request)) return data;
     invalidatePlaylistCache();
-    if (!isQueueOrderCurrent(request)) return data;
-    music().activePlaylist = data.playlist || music().activePlaylist;
-    if (music().data?.playlist?.id === playlistId) music().data.playlist = data.playlist || music().data.playlist;
+    if (!isQueueOrderCurrent(request) || request.list !== music().data || request.activePlaylist !== music().activePlaylist) return data;
     music().status = "歌单顺序已保存";
+    applyConfirmedPlaylistOrder(request.confirmedPlaylist);
     return data;
   }
 

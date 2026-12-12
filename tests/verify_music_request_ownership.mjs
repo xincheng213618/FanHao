@@ -526,6 +526,139 @@ test("queue reorder current success updates its playlist without replacing playb
   assert.deepEqual(f.errors, []);
 });
 
+for (const laterFailure of [false, true]) {
+  test("queue reorder keeps the saved playlist when selecting a row" + (laterFailure ? " after the next move fails" : ""), async t => {
+    const f = queueOrderFixture(t), m = f.state.music;
+    m.data.rawTracks = m.data.tracks;
+    f.actions.moveQueueTrack("C", -1);
+    if (laterFailure) f.actions.moveQueueTrack("C", -1);
+    const queue = m.queue;
+    f.requests[0].resolve({ ...listData("A", "C", "B"), playlist: m.activePlaylist });
+    await tick();
+    if (laterFailure) {
+      assert.equal(m.queue, queue, "an intermediate receipt must not replace the latest move");
+      assert.deepEqual(m.data.tracks.map(row => row.id), ["A", "B", "C"]);
+      const failure = new Error("second order failed");
+      f.requests[1].reject(failure);
+      await tick();
+      assert.deepEqual(f.errors, [failure]);
+    } else {
+      assert.equal(m.queue, queue);
+      assert(f.events.some(event => event.name === "refreshMusicLibraryContent"));
+    }
+    assert.deepEqual(m.data.tracks.map(row => row.id), ["A", "C", "B"]);
+    assert.equal(m.data.rawTracks, m.data.tracks);
+    assert.equal(f.requests.length, laterFailure ? 2 : 1, "a complete order receipt needs no extra read");
+    assert.equal(f.audio.currentTime, 12);
+    assert.equal(f.audio.paused, false);
+    await f.actions.openTrackFromList(m.data.tracks[0], m.data.tracks, { autoplay: true });
+    assert.deepEqual(m.queue.map(row => row.id), ["A", "C", "B"]);
+    const next = f.actions.playAdjacent(1);
+    const read = f.requests.find(request => request.method === "getTrack");
+    assert.equal(read.args[0], "C");
+    read.resolve(trackData("C"));
+    await next;
+    assert.equal(m.current.id, "C");
+  });
+}
+
+test("queue reorder uses the server playlist order while keeping local search, metadata and custom membership", async t => {
+  const f = queueOrderFixture(t), m = f.state.music;
+  m.data.rawTracks = m.data.tracks;
+  f.actions.removeTrackFromQueue("B");
+  f.actions.appendTrackToQueue(track("D"));
+  f.actions.moveQueueTrack("C", -1);
+  assert.deepEqual(f.requests[0].args[1].trackIds, ["C", "A", "D"]);
+  m.query = "A";
+  const pending = f.actions.setTrackRating("A", 4);
+  f.requests[1].resolve({ track: { ...track("A"), rating: 4 } });
+  await pending;
+  const queue = m.queue, current = m.current;
+  const listed = m.data.tracks[0], raw = m.data.rawTracks[0];
+  f.requests[0].resolve({ ...listData("C", "A", "B"), playlist: m.activePlaylist });
+  await tick();
+  assert.equal(m.queue, queue);
+  assert.deepEqual(m.queue.map(row => row.id), ["C", "A", "D"]);
+  assert.equal(m.current, current);
+  assert.equal(m.query, "A");
+  assert.deepEqual(m.data.tracks.map(row => row.id), ["C", "A", "B"]);
+  assert.deepEqual(m.data.rawTracks.map(row => row.id), ["C", "A", "B"]);
+  assert.equal(m.data.tracks[1], listed);
+  assert.equal(m.data.rawTracks[1], raw);
+  assert.equal(m.data.tracks[1].rating, 4);
+});
+
+for (const field of ["rating", "favorite"]) test("queue reorder failure survives a concurrent " + field + " receipt", async t => {
+  const account = globalThis.__fanhaoWebAccountContext;
+  const original = { ...account };
+  t.after(() => Object.assign(account, original));
+  account.owner = "synthetic";
+  const f = queueOrderFixture(t), m = f.state.music;
+  f.actions.moveQueueTrack("C", -1);
+  const change = field === "rating" ? f.actions.setTrackRating("A", 4) : f.actions.toggleFavorite("A");
+  const expected = field === "rating" ? 4 : true;
+  f.requests[1].resolve({ track: { ...track("A"), [field]: expected } });
+  await change;
+  const failure = new Error("delayed playlist order failure");
+  f.requests[0].reject(failure);
+  await tick();
+  assert.deepEqual(f.errors, [failure]);
+  assert.deepEqual(m.queue.map(row => row.id), ["A", "B", "C"]);
+  const restored = JSON.parse(f.preferences.get("fanhao.music.queue.v1:synthetic"));
+  assert.deepEqual(restored.tracks.map(row => row.id), ["A", "B", "C"]);
+  for (const row of [m.current, m.queue[0], m.data.tracks[0], restored.tracks[0]]) assert.equal(row[field], expected);
+  assert.equal(f.audio.currentTime, 12);
+  assert.equal(f.audio.paused, false);
+});
+
+test("queue reorder ignores a failure after explicit membership edits restore the same IDs", async t => {
+  const f = queueOrderFixture(t), m = f.state.music;
+  f.actions.moveQueueTrack("C", -1);
+  f.actions.removeTrackFromQueue("B");
+  f.actions.appendTrackToQueue(track("B"));
+  const queue = m.queue;
+  f.requests[0].reject(new Error("old move"));
+  await tick();
+  assert.equal(m.queue, queue);
+  assert.deepEqual(f.errors, []);
+});
+
+test("queue reorder cannot overwrite a newer read of the same playlist", async t => {
+  const f = queueOrderFixture(t), m = f.state.music;
+  f.actions.moveQueueTrack("C", -1);
+  const pending = f.actions.loadMusic({ keepCurrent: true });
+  const fresh = { ...m.activePlaylist, name: "Reopened playlist" };
+  f.requests[1].resolve({ ...listData("C", "B", "A"), playlist: fresh });
+  await pending;
+  const tracks = m.data.tracks;
+  f.requests[0].resolve({ ...listData("A", "C", "B"), playlist: { id: "target", name: "Older playlist" } });
+  await tick();
+  assert.equal(m.activePlaylist, fresh);
+  assert.equal(m.data.playlist, fresh);
+  assert.equal(m.data.tracks, tracks);
+});
+
+test("queue reorder does not expand partial lists or import stale members from a receipt", async t => {
+  const f = queueOrderFixture(t), m = f.state.music;
+  for (const reply of [
+    listData("C", "A", "B", "D"), listData("C", "A", "D"), listData("C", "A", "A"), listData("A"),
+    { ...listData("C", "A", "B"), total: 4 }, { ...listData("C", "A", "B"), hasMore: true }
+  ]) {
+    const tracks = m.data.tracks;
+    f.actions.moveQueueTrack("C", m.queue[2].id === "C" ? -1 : 1);
+    f.requests.at(-1).resolve({ ...reply, playlist: m.activePlaylist });
+    await tick();
+    assert.equal(m.data.tracks, tracks);
+    assert.deepEqual(m.data.tracks.map(row => row.id), ["A", "B", "C"]);
+  }
+  m.data.hasMore = true;
+  const partial = m.data.tracks;
+  f.actions.moveQueueTrack("C", -1);
+  f.requests.at(-1).resolve({ ...listData("C", "A", "B"), playlist: m.activePlaylist });
+  await tick();
+  assert.equal(m.data.tracks, partial);
+});
+
 test("queue reorder current failure rolls back its own optimistic order and remains visible", async t => {
   const f = queueOrderFixture(t);
   f.actions.moveQueueTrack("B", -1);
