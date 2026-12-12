@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 import { createSubtitlecatProvider } from "../src/modules/fanhao/server/playback/subtitlecat-provider.js";
 
 // No network, application database or media files participate in this fixture.
@@ -139,9 +140,11 @@ try {
     const bad = make(async () => html("<html><h1>Network challenge</h1></html>"));
     await assert.rejects(kind === "search" ? bad.search("Fixture") : bad.files(id), failure("PAGE", true));
   }
-  for (const [status, code, retryable] of [[429, "RATE_LIMIT", true], [503, "HTTP", true], [404, "HTTP", false]]) {
-    const bad = make(async () => new Response("failure", { status }));
+  for (const [status, code, retryable] of [[429, "RATE_LIMIT", true], [403, "HTTP", false], [503, "HTTP", true], [404, "HTTP", false]]) {
+    let calls = 0;
+    const bad = make(async () => { calls++; return new Response("failure", { status }); });
     await assert.rejects(bad.search("Fixture"), failure(code, retryable));
+    assert.equal(calls, 1, "an HTTP response is not a transport timeout");
   }
   const disconnected = make(async () => { throw new TypeError("private connection details"); });
   await assert.rejects(disconnected.search("Fixture"), error => { assert.ok(!error.message.includes("private")); return failure("NETWORK", true)(error); });
@@ -180,10 +183,59 @@ try {
     await assert.rejects(badFile.download(id, options.files[0].id), failure(mode === "html" ? "CONTENT" : "TOO_LARGE", mode === "html"));
   }
 
-  const timeout = make((_url, { signal }) => new Promise((_resolve, reject) => {
+  const hang = signal => new Promise((_resolve, reject) => {
     signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-  }), { timeoutMs: 15 });
-  await assert.rejects(timeout.search("Fixture"), failure("TIMEOUT", true)); await timeout.stop();
+  });
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const attempts = [];
+    const slow = make(standardFetch(attempts, (_url, { signal }) => attempts.length === 1 ? hang(signal) : null),
+      { concurrency: 1, maxQueued: 0 });
+    const listing = slow.files(id);
+    await tick(); mock.timers.tick(29_999); await tick();
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].options.signal.aborted, false);
+    mock.timers.tick(1);
+    assert.equal((await listing).files.length, 3);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].options.signal.aborted, true);
+    assert.equal(attempts[1].options.signal.aborted, false);
+
+    const signals = [];
+    const timeout = make((_url, { signal }) => { signals.push(signal); return hang(signal); });
+    const pendingSearch = timeout.search("Fixture");
+    await tick(); mock.timers.tick(30_000); await tick();
+    assert.equal(signals.length, 2);
+    mock.timers.tick(29_999);
+    assert.equal(signals[1].aborted, false);
+    mock.timers.tick(1);
+    await assert.rejects(pendingSearch, failure("TIMEOUT", true));
+    assert.equal(signals.length, 2);
+    assert.ok(signals.every(signal => signal.aborted));
+    await timeout.stop();
+
+    const owner = new AbortController();
+    let calls = 0;
+    const duringRetry = make((_url, { signal }) => { calls++; return hang(signal); });
+    const directRequest = duringRetry.downloadDirect(direct.sourceUrl, { signal: owner.signal });
+    await tick(); mock.timers.tick(30_000); await tick();
+    owner.abort();
+    await assert.rejects(directRequest, failure("ABORTED", false));
+    assert.equal(calls, 2);
+    await duringRetry.stop();
+  } finally { mock.timers.reset(); }
+
+  let bodyCancels = 0, downloads = 0;
+  const stalledBody = make(standardFetch([], url => {
+    if (url.endsWith(".srt") && ++downloads === 1) {
+      return new Response(new ReadableStream({ cancel() { bodyCancels++; } }));
+    }
+    return null;
+  }), { timeoutMs: 25 });
+  await stalledBody.files(id);
+  assert.deepEqual((await stalledBody.download(id, file.id)).bytes, subtitle);
+  assert.equal(downloads, 2);
+  assert.equal(bodyCancels, 1);
   const controlled = [], pending = [];
   let count = 0, peak = 0;
   const bounded = make((_url, { signal }) => new Promise((resolve, reject) => {
@@ -218,7 +270,7 @@ try {
   await assert.rejects(stopped, failure("STOPPED", true)); await abortable.stop();
   console.log(JSON.stringify({ ok: true, checks, searchAndLanguageDownload: true, exactReleaseBeforeResultLimit: true, freeTitleSearch: true, fixedHttpsOrigin: true,
     rejectsUnsafeIdsRedirectsAndSelections: true, responseAndQueueBounds: true, physicalConcurrency: peak,
-    timeoutAbortAndStop: true, liveNetworkRequests: 0 }));
+    timeoutAbortAndStop: true, timeoutRetryOnce: true, liveNetworkRequests: 0 }));
 } finally {
   for (const instance of instances) await instance.stop();
 }

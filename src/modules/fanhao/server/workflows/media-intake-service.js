@@ -1155,13 +1155,16 @@ export function createMediaIntakeService({ getDb, sourceRoots, libraryRoots, rel
     if (!entry?.subtitleUrl || workCodeKey(entry.code) !== workCodeKey(target.code)) {
       return { available: false, reason: "no-direct-link" };
     }
-    const download = () => subtitleProvider.downloadDirect(entry.subtitleUrl, { signal });
+    // Automatic downloads already retry once below, after checking for a new sidecar.
+    const download = () => subtitleProvider.downloadDirect(entry.subtitleUrl, { signal, retryOnTimeout: !automatic });
     try {
       let file;
       try { file = await download(); }
       catch (error) {
-        if (!automatic || !error.retryable || error.code === "SUBTITLECAT_RATE_LIMIT" || unusableSubtitle.has(error.code)) throw error;
+        if (!automatic || !error.retryable || error.code === "SUBTITLECAT_RATE_LIMIT" || error.code === "SUBTITLECAT_STOPPED"
+          || unusableSubtitle.has(error.code)) throw error;
         await delay(800, undefined, { signal });
+        checkOpen();
         if (hasSourceSubtitle(target.source)) return { available: false, reason: "existing-subtitle" };
         file = await download();
       }

@@ -373,6 +373,23 @@ async function verifySubtitleIndexRefresh() {
 
 try {
   await verifyPrepareReplay();
+  {
+    const videoPath = write(path.join(root, "subtitle-retry", "ABC-943.mp4"), "fixture video");
+    let attempts = 0;
+    const subtitleProvider = createSubtitlecatProvider({ fetchImpl: async () => {
+      attempts++;
+      throw new TypeError("fetch failed", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+    } });
+    const intake = createMediaIntakeService({ ...serviceOptions, subtitleProvider });
+    try {
+      for (const automatic of [true, false]) {
+        attempts = 0;
+        await assert.rejects(intake["subtitle-download-direct"]({ path: videoPath, code: "ABC-943", automatic }),
+          { code: "SUBTITLECAT_TIMEOUT", statusCode: 504 });
+        assert.equal(attempts, 2, "the provider and automatic intake must not stack their retries");
+      }
+    } finally { await intake.close(); }
+  }
   const fallbackVideo = source(`${fallbackCode}-1.mp4`, "duration=20");
   const fallbackSubtitle = await service["subtitle-download-direct"]({ path: fallbackVideo, code: fallbackCode, automatic: true });
   assert.equal(fallbackSubtitle.name, `${fallbackCode}-1.en.ass`);

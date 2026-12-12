@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { extractWorkCodes, normalizeWorkCode, workCodeKey } from "../../../../../lib/code-parser.js";
 
 const ORIGIN = "https://www.subtitlecat.com";
+const REQUEST_TIMEOUT_MS = 30_000;
+const NETWORK_TIMEOUT_CODES = new Set(["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
 const LANGUAGE_LABELS = { "zh-CN": "简体中文", "zh-TW": "繁体中文", ja: "日语", en: "英语" };
 const LANGUAGE_ORDER = ["zh-CN", "zh-TW", "ja", "en"];
 const SUBTITLE_EXTENSIONS = "(?:srt|ass|ssa|vtt)";
@@ -11,6 +13,12 @@ const NONE_AVAILABLE = "此结果暂无可直接下载的字幕；仅提供在�
 
 function issue(code, message, statusCode = 502, retryable = false) {
   return Object.assign(new Error(message), { code: `SUBTITLECAT_${code}`, statusCode, retryable });
+}
+function timeoutError() {
+  return issue("TIMEOUT", "SubtitleCat 连接超时，请稍后重试", 504, true);
+}
+function isNetworkTimeout(error) {
+  return NETWORK_TIMEOUT_CODES.has(error?.code) || NETWORK_TIMEOUT_CODES.has(error?.cause?.code);
 }
 function bounded(value, fallback, min, max) {
   return Number.isFinite(Number(value)) ? Math.max(min, Math.min(max, Math.trunc(Number(value)))) : fallback;
@@ -92,10 +100,10 @@ function exactQueryCode(query) {
   return "";
 }
 
-export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeoutMs = 8000, maxHtmlBytes = 1024 * 1024,
+export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeoutMs = REQUEST_TIMEOUT_MS, maxHtmlBytes = 1024 * 1024,
   maxDownloadBytes = 4 * 1024 * 1024, maxResults = 12, maxFiles = 24, concurrency = 2,
   maxQueued = 8, cacheTtlMs = 300000, maxCacheEntries = 64, stopWaitMs = 2000, now = Date.now } = {}) {
-  const limits = { timeout: bounded(timeoutMs, 8000, 1, 30000), html: bounded(maxHtmlBytes, 1024 * 1024, 1, 1024 * 1024),
+  const limits = { timeout: bounded(timeoutMs, REQUEST_TIMEOUT_MS, 1, REQUEST_TIMEOUT_MS), html: bounded(maxHtmlBytes, 1024 * 1024, 1, 1024 * 1024),
     download: bounded(maxDownloadBytes, 4 * 1024 * 1024, 1, 4 * 1024 * 1024), results: bounded(maxResults, 12, 1, 30),
     files: bounded(maxFiles, 24, 1, 40), concurrency: bounded(concurrency, 2, 1, 4), queued: bounded(maxQueued, 8, 0, 32),
     ttl: bounded(cacheTtlMs, 300000, 1, 1800000), cache: bounded(maxCacheEntries, 64, 1, 128),
@@ -103,14 +111,43 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
   const selections = new Map(), owners = new Set(), queue = [];
   let accepting = true, active = 0;
 
-  function enqueue(task, callerSignal) {
+  function enqueue(task, callerSignal, retryOnTimeout = true) {
     if (!accepting) return Promise.reject(issue("STOPPED", "字幕服务正在停止，请稍后重试", 503, true));
     if (callerSignal?.aborted) return Promise.reject(issue("ABORTED", "字幕请求已取消", 499));
     if (active >= limits.concurrency && queue.length >= limits.queued) return Promise.reject(issue("BUSY", "字幕请求较多，请稍后重试", 503, true));
     return new Promise((resolve, reject) => {
       const controller = new AbortController();
       let complete;
-      const entry = { task, controller, started: false, settled: false, timer: null, done: new Promise(done => { complete = done; }) };
+      const entry = { controller, started: false, settled: false, timer: null, done: new Promise(done => { complete = done; }) };
+      const expire = () => controller.abort(timeoutError());
+      const armFinalTimeout = () => {
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(expire, limits.timeout);
+      };
+      async function run() {
+        cancelled(controller.signal);
+        if (!retryOnTimeout) {
+          armFinalTimeout();
+          return task(controller.signal);
+        }
+        // Keep the same slot until the first GET settles, even if it ignores abort.
+        const first = new AbortController();
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+          armFinalTimeout();
+          first.abort(timeoutError());
+        }, limits.timeout);
+        try {
+          return await task(AbortSignal.any([controller.signal, first.signal]));
+        } catch (error) {
+          cancelled(controller.signal);
+          if (!first.signal.aborted) {
+            if (!isNetworkTimeout(error)) throw error;
+            armFinalTimeout();
+          }
+          return task(controller.signal);
+        }
+      }
       const reply = (error, value) => {
         if (entry.settled) return;
         entry.settled = true;
@@ -129,17 +166,18 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
       callerSignal?.addEventListener("abort", callerAbort, { once: true });
       entry.start = () => {
         entry.started = true; active++;
-        Promise.resolve().then(() => { cancelled(controller.signal); return task(controller.signal); }).then(
+        Promise.resolve().then(run).then(
           value => { cancelled(controller.signal); reply(null, value); },
-          error => reply(error?.code?.startsWith("SUBTITLECAT_") ? error : issue("NETWORK", "SubtitleCat 暂时无法连接，请稍后重试", 502, true))
+          error => reply(isNetworkTimeout(error) ? timeoutError() : error?.code?.startsWith("SUBTITLECAT_")
+            ? error : issue("NETWORK", "SubtitleCat 暂时无法连接，请稍后重试", 502, true))
         ).catch(error => reply(error)).finally(() => {
           active--; finish();
           while (accepting && active < limits.concurrency && queue.length) queue.shift().start();
         });
       };
       owners.add(entry);
-      entry.timer = setTimeout(() => controller.abort(issue("TIMEOUT", "SubtitleCat 连接超时，请稍后重试", 504, true)), limits.timeout);
-      if (active < limits.concurrency) entry.start(); else queue.push(entry);
+      if (active < limits.concurrency) entry.start();
+      else { entry.timer = setTimeout(expire, limits.timeout); queue.push(entry); }
     });
   }
 
@@ -268,20 +306,20 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
     return downloadSubtitle(resourceUrl(file.url, SUBTITLE_EXTENSIONS), file.language, signal);
   }
 
-  async function downloadDirect(value, { signal } = {}) {
+  async function downloadDirect(value, { signal, retryOnTimeout = true } = {}) {
     let url;
     try { url = new URL(value); } catch { throw issue("INVALID_URL", "字幕来源地址无效", 400); }
     if (url.origin === "https://subtitlecat.com") url.hostname = new URL(ORIGIN).hostname;
     url = resourceUrl(url.href, SUBTITLE_EXTENSIONS);
     const language = languageCode(LANGUAGE_SUFFIX.exec(decodeURIComponent(url.pathname))?.[1] || "") || "und";
-    const file = await downloadSubtitle(url, language, signal);
+    const file = await downloadSubtitle(url, language, signal, retryOnTimeout);
     if (safeName(new URL(file.sourceUrl)) !== file.name) {
       throw issue("REDIRECT", "字幕直链已跳转到其他文件，请手动选择版本", 422);
     }
     return file;
   }
 
-  function downloadSubtitle(url, language, signal) {
+  function downloadSubtitle(url, language, signal, retryOnTimeout) {
     return enqueue(async operationSignal => {
       const result = await request(url, "subtitle", operationSignal);
       if (!result.content.length || /(?:text\/html|application\/xhtml)/i.test(result.type)
@@ -290,7 +328,7 @@ export function createSubtitlecatProvider({ fetchImpl = globalThis.fetch, timeou
       }
       return { bytes: result.content, name: safeName(url), language, languageCode: language,
         label: LANGUAGE_LABELS[language] || language, source: "SubtitleCat", sourceUrl: result.url.href };
-    }, signal);
+    }, signal, retryOnTimeout);
   }
 
   function beginStop() {
