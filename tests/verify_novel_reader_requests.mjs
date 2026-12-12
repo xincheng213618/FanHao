@@ -6622,6 +6622,55 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         });
       }
 
+      await run(`novel chapter integrity preserves mounted text and progress during a bad read ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const target = url => url.pathname === "/api/novels/A/chapters/3";
+        const retry = page.getByRole("button", { name: "重试章节", exact: true });
+        try {
+          await openChapter(page, "A", 1);
+          const before = await rememberReader(page), initialWrites = progressWrites.length;
+          const response = chapterResponse("A", 3);
+          const bookChapter = fields => ({ chapter: { ...response.chapter, ...fields } });
+          const invalid = [
+            bookChapter({ bookId: "B" }), bookChapter({ id: "" }), bookChapter({ content: undefined }),
+            bookChapter({ content: {} }), { prev: chapter("B", 2) }, { next: chapter("A", 2) },
+            { prev: { ...response.prev, id: response.chapter.id } }
+          ];
+          for (const [index, fields] of invalid.entries()) {
+            const bad = hold(target, "", { ...response, ...fields });
+            if (index) await retry.click();
+            else await launchChapter(page, "A", 3);
+            await requested(bad); await settle(page, bad);
+            assert.equal((await snapshot(page)).chapter, 1, `chapter response ${index} must not replace readable text`);
+            await assertReaderPreserved(page, before);
+            assert.equal(await retry.isVisible(), true);
+          }
+          assert(!progressWrites.slice(initialWrites).some(write => write.chapterIndex === 3),
+            "an invalid chapter must never become a progress target");
+          const current = hold(target);
+          await retry.click(); await requested(current); await settle(page, current); await readerTitle(page, "A", 3);
+          await until(() => progressWrites.slice(initialWrites).some(write => write.chapterId === "A-3"),
+            "the verified retry can publish its own progress");
+        } finally { await page.close(); }
+      });
+
+      await run(`novel chapter integrity keeps incomplete prefetches out of the cache ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const next = url => url.pathname === "/api/novels/A/chapters/2";
+        const malformed = chapterResponse("A", 2);
+        delete malformed.chapter.content;
+        const prefetch = hold(next, "", malformed), fresh = hold(next);
+        try {
+          await openChapter(page, "A", 1); await requested(prefetch); await settle(page, prefetch);
+          const before = await rememberReader(page);
+          await page.evaluate(() => fixture.page.openAdjacent(1)); await tick(page);
+          assert.equal((await snapshot(page)).chapter, 1, "an empty prefetch must not turn into a cached blank chapter");
+          await requested(fresh); await assertReaderPreserved(page, before);
+          await settle(page, fresh); await readerTitle(page, "A", 2);
+          assert.match(await page.locator(".novel-reader-content p").first().textContent(), /Synthetic A chapter 2/);
+        } finally { prefetch.release(); fresh.release(); await page.close(); }
+      });
+
       await run(`novel response identity keeps foreign metadata out of detail ${transport}`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         try {

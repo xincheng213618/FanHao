@@ -1161,6 +1161,23 @@ export function createNovelPage(deps) {
     return hasNovelId(chapter?.id) && (chapter.bookId == null || String(chapter.bookId) === String(bookId));
   }
 
+  function isReadableChapter(data, bookId) {
+    const { chapter, prev, next } = data;
+    const index = pageNumber(chapter?.index);
+    if (!matchesChapterBook(chapter, bookId) || typeof chapter.content !== "string"
+        || !Number.isSafeInteger(index) || index < 1) return false;
+    // An adjacent target can be prefetched immediately. Verify its identity
+    // and direction here, before publishing or caching any of this response.
+    function validNeighbor(entry, previous) {
+      if (entry == null) return true;
+      const position = pageNumber(entry.index);
+      return matchesChapterBook(entry, bookId) && String(entry.id) !== String(chapter.id)
+        && Number.isSafeInteger(position) && position > 0 && (previous ? position < index : position > index);
+    }
+    return validNeighbor(prev, true) && validNeighbor(next, false)
+      && !(prev && next && String(prev.id) === String(next.id));
+  }
+
   function hasPendingRecoveryWrite(book, chapter) {
     return recoveryWrites.has(JSON.stringify([book?.id, book?.sourceRealm, book?.catalogRevision, chapter?.id]));
   }
@@ -1227,7 +1244,8 @@ export function createNovelPage(deps) {
         if (state.activeView !== "novels" || request.controller.signal.aborted || request.navigation !== navigationId || chapterRequests.get(key) !== request) {
           throw new Error("章节读取已取消");
         }
-        if (String(data.book?.id || "") !== String(bookId) || Number(data.chapter?.index) !== Number(chapterIndex)
+        if (!data?.chapter || !isReadableChapter(data, bookId)) throw new Error("章节数据不完整，请重试。");
+        if (!matchesBookResponse(data, bookId) || Number(data.chapter.index) !== Number(chapterIndex)
             || (book?.sourceRealm && data.book?.sourceRealm !== book.sourceRealm)
             || (book?.catalogRevision && (data.book?.catalogRevision !== book.catalogRevision || data.catalogRevision !== book.catalogRevision))
             || (book?.catalogRevision && target?.id && data.chapter?.id !== target.id)
