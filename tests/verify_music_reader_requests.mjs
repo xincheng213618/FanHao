@@ -673,6 +673,68 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
     });
     for (const ignoreAbort of [true, false]) {
       const transport = ignoreAbort ? "ignore-abort" : "normal";
+      await run(`music read deadline releases a stalled search and preserves the retry ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const match = url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === "Stalled";
+        const stale = hold(match, "", { tracks: [], total: 0, hasMore: false });
+        const fresh = hold(match, "", { tracks: [track("recovered")], total: 1, hasMore: false });
+        try {
+          await page.clock.install();
+          await page.locator('[data-music-search="library"]').fill("Stalled");
+          await requested(stale);
+          await page.clock.fastForward(15001);
+          assert.equal((await listState(page)).loading, false, "a stalled music query must release the busy state");
+          assert.match(await page.locator(".music-list-read-error").textContent(), /超时/);
+          assert.ok(await page.evaluate(url => __transport.aborted.includes(url), stale.url));
+          await page.locator(".music-list-retry").click();
+          await requested(fresh); await settle(page, fresh);
+          await finishOld(page, stale, ignoreAbort);
+          assert.equal(await page.locator(".music-list-retry").count(), 0);
+          assert.deepEqual(await page.evaluate(() => fixture.state.music.data.tracks.map(track => track.id)), ["recovered"]);
+        } finally { stale.release(); fresh.release(); await page.close(); }
+      });
+      if (ignoreAbort) await run("music read deadline restores the real load-more button before the old response", async () => {
+        const { page, endpoint, rows, firstCount } = await newMoreKeyboardPage("library");
+        const match = url => url.pathname === endpoint && url.searchParams.get("offset") === String(firstCount);
+        const stale = hold(match, "", moreKeyboardData("library", firstCount, 5, true));
+        const fresh = hold(match, "", moreKeyboardData("library", firstCount, 2, false));
+        try {
+          const playing = await playlistPlaybackState(page);
+          await page.clock.install();
+          await page.locator(".music-load-more").focus(); await page.keyboard.press("Space");
+          await requested(stale); await page.clock.fastForward(15001);
+          assert.equal(await page.locator(".music-load-more").getAttribute("aria-disabled"), "false");
+          assert.match(await page.locator(".music-list-append-error").textContent(), /超时/);
+          assert.equal(await page.locator(rows).count(), firstCount);
+          await page.keyboard.press("Space"); await requested(fresh); await settle(page, fresh);
+          await settle(page, stale);
+          assert.equal(await page.locator(rows).count(), firstCount + 2);
+          assert.equal(await page.locator(".music-load-more").count(), 0);
+          assert.deepEqual(await playlistPlaybackState(page), playing);
+        } finally { stale.release(); fresh.release(); await page.close(); }
+      });
+      await run(`music read deadline releases a stalled song without losing playback ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const match = url => url.pathname === "/api/music/tracks/B";
+        const stale = hold(match, "Late song failure"), fresh = hold(match);
+        try {
+          await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+          await page.waitForFunction(() => fixture.state.music.current?.id === "P" && !__audios[0].paused);
+          await page.evaluate(() => { __audios[0].currentTime = 42; });
+          const playing = await playbackState(page);
+          await page.clock.install();
+          await launchTrack(page, "B"); await requested(stale);
+          await page.clock.fastForward(15001);
+          const failed = await trackState(page);
+          assert.equal(failed.opening, "", "a stalled song must release the opening controls");
+          assert.match(failed.status, /超时/);
+          assert.deepEqual(await playbackState(page), playing);
+          await launchTrack(page, "B"); await requested(fresh); await settle(page, fresh);
+          await finishOld(page, stale, ignoreAbort);
+          assert.equal((await trackState(page)).current, "B");
+          assert.doesNotMatch((await trackState(page)).status, /超时|Late song failure/);
+        } finally { stale.release(); fresh.release(); await page.close(); }
+      });
       if (ignoreAbort) for (const mode of ["library", "artists", "albums"]) await run(`list more keyboard ${mode} preserves Space and advances to new results`, async () => {
         const { page, endpoint, rows, firstCount } = await newMoreKeyboardPage(mode, { width: mode === "library" ? 320 : 1440 });
         try {

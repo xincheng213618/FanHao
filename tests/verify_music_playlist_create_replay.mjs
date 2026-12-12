@@ -17,7 +17,10 @@ const openStore = () => createMusicStore({ dbPath, roots: [], scanWorker: {
   start() { assert.fail("fixture must not start the music scanner"); }, async stop() {}
 } });
 let store = openStore();
-const browserApi = fs.readFileSync(new URL("../public/modules/music/api.js", import.meta.url), "utf8");
+const browserModules = new Map([
+  ["/music-api.js", fs.readFileSync(new URL("../public/modules/music/api.js", import.meta.url), "utf8")],
+  ["/js/read-timeout.js", fs.readFileSync(new URL("../public/js/read-timeout.js", import.meta.url), "utf8")]
+]);
 const browserWrites = [];
 let dropReceipt = true;
 let dropImportReceipt = false;
@@ -27,9 +30,9 @@ const requestHandler = createRequestHandler({
   requestCorsOrigin(req) { return req.headers.origin === `http://${req.headers.host}` ? req.headers.origin : ""; },
   requestAuthState(req) { return { allowed: true, user: req.headers["x-fixture-user"] ? { id: req.headers["x-fixture-user"] } : null }; },
   serveStatic(req, res, pathname) {
-    if (pathname === "/music-api.js") {
+    if (browserModules.has(pathname)) {
       res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
-      res.end(browserApi);
+      res.end(browserModules.get(pathname));
       return;
     }
     if (pathname !== "/") { sendText(res, 404, "Fixture route absent"); return; }

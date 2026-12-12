@@ -1340,7 +1340,13 @@ assert.deepEqual(selectScripts(['public/modules/music/actions.js']).scripts, ['v
 for (const name of ['music-progress-writer', 'progress-session']) {
   assert.deepEqual(selectScripts([`public/modules/music/${name}.js`]).scripts, ['verify:music-progress', 'verify:music-progress-browser', 'verify:music-rescan-worker', 'verify:music-scale', 'verify:imports']);
 }
+const readTimeoutPlan = selectScripts(['public/js/read-timeout.js']);
+assert.deepEqual(readTimeoutPlan.unknownSourceFiles, []);
+for (const script of ['verify:fanhao-requests', 'verify:fanhao-collection-recovery-browser', 'verify:fanhao-startup-recovery-browser', 'verify:web-player-browser', 'verify:music-requests', 'verify:music-reader-browser']) {
+  assert(readTimeoutPlan.scripts.includes(script), 'shared read timeouts must exercise ' + script);
+}
 const musicApiPlan = selectScripts(['public/modules/music/api.js']);
+assert(musicApiPlan.scripts.includes('verify:music-requests'));
 for (const script of ['verify:music-progress', 'verify:music-progress-browser', 'verify:music-rescan-worker', 'verify:music-scale', 'verify:imports']) assert(musicApiPlan.scripts.includes(script), 'music API changes must retain existing verification');
 assert.equal(expandCommands(musicApiPlan.scripts, actualScripts).filter(command => command === 'node tests/verify_music_reader_requests.mjs').length, 1, 'music API changes must exercise playlist mutation HTTP contracts');
 assert.deepEqual(selectScripts(['tests/verify_api_error_boundary.mjs']).scripts, ['verify:mutation-auth', 'verify:imports']);

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createMusicActions } from "../public/modules/music/actions.js";
+import { createMusicApi } from "../public/modules/music/api.js";
 import { ensureMusicState } from "../public/modules/music/state.js";
 
 // Real actions source with controlled API, player and browser globals only.
@@ -57,6 +58,35 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const track = id => ({ id, title: id, streamUrl: `/fixture/${id}`, durationMs: 180000 });
 const trackData = id => ({ track: track(id), lyrics: { lines: [{ text: id }] } });
 const listData = (...ids) => ({ tracks: ids.map(track), total: ids.length, hasMore: false });
+
+test("music read deadlines retire only their transport and leave outstanding writes alone", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [];
+  const api = createMusicApi((path, { signal }) => new Promise((resolve, reject) => {
+    calls.push({ path, signal, resolve, reject });
+  }));
+  const owner = new AbortController();
+  const read = api.getTracks("", owner.signal);
+  const save = api.setFavorite("A", true, owner.signal);
+  const sidebar = api.getPlaylists(owner.signal);
+  calls[2].resolve({ playlists: [] });
+  await sidebar;
+  t.mock.timers.tick(15000);
+  await assert.rejects(read, { name: "TimeoutError" });
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(owner.signal.aborted, false);
+  assert.equal(calls[1].signal, owner.signal);
+  assert.equal(calls[2].signal.aborted, false, "settled reads must clear their timer");
+  calls[0].reject(new Error("late transport failure"));
+  calls[1].resolve({ favorite: true });
+  assert.deepEqual(await save, { favorite: true });
+  const suggestion = api.suggest("sample", owner.signal);
+  owner.abort();
+  await assert.rejects(suggestion, error => error === owner.signal.reason);
+  assert.equal(calls[3].signal.aborted, true);
+  await assert.rejects(api.getHistory(10, owner.signal), error => error === owner.signal.reason);
+  assert.equal(calls.length, 4, "an already cancelled read never reaches the transport");
+});
 
 test("an incomplete playlist sidebar keeps the last good lists eligible for refresh", async t => {
   const f = fixture(t);

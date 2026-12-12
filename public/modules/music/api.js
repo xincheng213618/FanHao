@@ -2,6 +2,8 @@
 // 把 music-page.js 里散落的 api(...) 调用集中为命名方法，便于复用与单测。
 // 不触碰 DOM、不持有状态；只依赖宿主注入的 api(path, options) 包装器。
 
+import { readWithTimeout } from "../../js/read-timeout.js";
+
 export function newPlaylistCreationKey() {
   return crypto.getRandomValues(new Uint32Array(4)).join("-");
 }
@@ -11,7 +13,10 @@ export function newPlaylistCreationKey() {
  * @returns 命名 API 方法集合
  */
 export function createMusicApi(api) {
-  const get = (path, signal) => api(path, signal ? { signal } : undefined);
+  // A timed-out read still belongs to the current selection. Abort only
+  // its transport so the owning list or song can present its retry state.
+  const get = (path, parentSignal, options) => readWithTimeout(new AbortController(),
+    signal => api(path, { ...options, signal }), { parentSignal, timeoutMessage: "音乐读取超时，请重试" });
   const send = (path, method, body, signal) =>
     api(path, { method, body, ...(signal ? { signal } : {}) });
 
@@ -82,7 +87,7 @@ export function createMusicApi(api) {
       return send("/api/music/playlists", "POST", { ...body, idempotencyKey: body.idempotencyKey || newPlaylistCreationKey() }, signal);
     },
     getPlaylistCreationReceipt(key, signal) {
-      return api(`/api/music/playlists/creation-receipts/${encodeURIComponent(key)}`, { cache: "no-store", signal });
+      return get(`/api/music/playlists/creation-receipts/${encodeURIComponent(key)}`, signal, { cache: "no-store" });
     },
     addTrackToPlaylist(id, body, signal) {
       return send(`/api/music/playlists/${encodeURIComponent(id)}/tracks?return=receipt`, "POST", body, signal);
