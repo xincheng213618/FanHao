@@ -211,7 +211,12 @@ function fileCard(group, file, matched, job) {
     const state = node("div", "", "file-hash-state"); state.append(node("span", fileStates[jobState.status] || "状态待确认"));
     if (jobState.status === "same_file" && jobState.sameAs) state.append(node("p", `对应文件 ${jobState.sameAs}，不计为可回收副本。`));
     if (jobState.error) state.append(node("p", String(jobState.error)));
-    if (/^[a-f0-9]{64}$/i.test(jobState.sha256 || "")) { const detail = node("details"); detail.append(node("summary", "查看 SHA256"), node("code", jobState.sha256)); state.append(detail); }
+    if (/^[a-f0-9]{64}$/i.test(jobState.sha256 || "")) {
+      const detail = node("details"), summary = node("summary", "查看 SHA256");
+      summary.dataset.focusKey = key(`hash-${jobState.sha256}`, group.id, id);
+      detail.append(summary, node("code", jobState.sha256));
+      state.append(detail);
+    }
     card.append(state);
   }
   const controls = node("div", "", "file-controls");
@@ -274,6 +279,17 @@ function renderGroup(id) {
   const visibleLimit = Math.max(FILE_BATCH_SIZE, fileLimits.get(id) || FILE_BATCH_SIZE), visible = ordered.slice(0, visibleLimit);
   const files = node("div", "", "file-comparison"); files.setAttribute("role", "group"); files.setAttribute("aria-label", `${group.code || "候选"}文件并排比较，可横向滚动`);
   for (const file of visible) files.append(fileCard(group, file, matches, catalogJob));
+  // Status polls and review marks redraw the group. Keep the viewport unless
+  // the cards moved (e.g. the user brought a comparison pair to the front).
+  const previousFiles = previous?.querySelector(".file-comparison");
+  const left = previousFiles?.scrollLeft;
+  const sameOrder = left && [...previousFiles.children].every((card, index) => card.dataset.fileId === files.children[index]?.dataset.fileId);
+  if (previousFiles) {
+    const open = new Set([...previousFiles.querySelectorAll("details[open] summary")].map(summary => summary.dataset.focusKey));
+    for (const summary of files.querySelectorAll("details summary")) {
+      if (open.has(summary.dataset.focusKey)) summary.parentElement.open = true;
+    }
+  }
   article.append(header, context);
   if (folderMenus.has(id) && folders.length > 1) {
     const picker = node("section", "", "folder-picker"); picker.setAttribute("aria-label", "本组文件夹");
@@ -308,6 +324,7 @@ function renderGroup(id) {
   if (errors.has(id)) article.append(node("p", errors.get(id), "group-error"));
   if (previous?.isConnected) previous.replaceWith(article); else $("groups").append(article);
   elements.set(id, article);
+  if (sameOrder) files.scrollLeft = left;
   if (focused) [...article.querySelectorAll("[data-focus-key]")].find((element) => element.dataset.focusKey === focused && !element.disabled)?.focus({ preventScroll: true });
 }
 

@@ -85,7 +85,7 @@ async function verifyCatalogRecovery(browser, address) {
 }
 
 async function verifyProgressRecovery(browser, address) {
-  const tab = await browser.newPage();
+  const tab = await browser.newPage({ viewport: { width: 390, height: 844 } });
   try {
     await tab.clock.install();
     await tab.addInitScript(group => {
@@ -101,6 +101,7 @@ async function verifyProgressRecovery(browser, address) {
         if (index === 2) job.id = "different-job";
         if (index === 3) job.groupId = "different-group";
         if (index === 4) job.status = "running";
+        job.files = [{ id: "0-c", status: "hashed", sha256: "d".repeat(64) }];
         return { ok: true, status: 200, headers: new Headers(), async json() {
           if (index === 1 || index === 5) {
             await new Promise(resolve => { read.release = resolve; });
@@ -112,9 +113,24 @@ async function verifyProgressRecovery(browser, address) {
     }, sourceGroups[0]);
     await tab.goto(address + "?q=TEST-001");
     const retry = tab.getByRole("button", { name: "重试读取进度" });
+    const strip = tab.locator(".file-comparison");
+    const lastCard = strip.locator('[data-file-id="0-c"]');
     for (const count of [1, 5]) {
       await tab.waitForFunction(n => polls.length === n && Boolean(polls.at(-1).release), count);
+      if (count === 5) {
+        await lastCard.locator("summary").click();
+        await lastCard.locator("summary").focus();
+      }
+      const left = await strip.evaluate(el => el.scrollLeft);
       await tab.clock.fastForward(15_001);
+      if (count === 5) {
+        assert.ok(left > 400, "last file must be horizontally scrolled into view");
+        assert.equal(await strip.evaluate(el => el.scrollLeft), left, "polling cannot reset the comparison strip");
+        assert.equal(await lastCard.locator("details[open] summary:focus").count(), 1);
+        await lastCard.getByRole("button", { name: "保留", exact: true }).click();
+        assert.equal(await strip.evaluate(el => el.scrollLeft), left, "marking a file keeps the same card visible");
+        assert.equal(await lastCard.locator("details[open]").count(), 1);
+      }
       assert.equal(await retry.isVisible(), true, "a stalled saved or active progress read must offer a read-only retry");
       assert.match(await tab.locator(".group-error").textContent(), /超时/);
       assert.equal(await tab.evaluate(() => polls.at(-1).signal.aborted), true);
@@ -136,6 +152,10 @@ async function verifyProgressRecovery(browser, address) {
       Array(6).fill(["/api/fanhao/duplicates/checks/saved", "GET"]));
     assert.equal(await tab.getByText("本次校验已完成", { exact: true }).isVisible(), true);
     assert.equal(await retry.count(), 0);
+    assert.equal(await lastCard.locator("details[open]").count(), 1);
+    await lastCard.getByRole("button", { name: "加入重点对比" }).click();
+    assert.equal(await strip.locator(".file-card").first().getAttribute("data-file-id"), "0-c");
+    assert.equal(await strip.evaluate(el => el.scrollLeft), 0, "explicit comparison brings the chosen card to the front");
     console.log("PASS duplicate check progress recovery for saved and active jobs, mismatched replies and late failure");
   } finally { await tab.close(); }
 }
