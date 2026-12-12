@@ -258,8 +258,18 @@ async function verifyDiskReadRecovery(browser, href) {
     assert.equal(await page.evaluate(() => diskReads.every(row => row.method === "GET")), true);
     const file = page.locator("#entryList .entry-row").filter({ hasText: "D.txt" });
     for (let attempt = 1; attempt <= 4; attempt++) {
+      // The first three failures have identical text. Wait for a fresh
+      // status update, since advancing the clock cannot finish Response.json().
+      await status.evaluate(node => {
+        window.receiptReady = false;
+        const observer = new MutationObserver(() => {
+          observer.disconnect();
+          window.receiptReady = true;
+        });
+        observer.observe(node, { childList: true, characterData: true, subtree: true });
+      });
       await file.click();
-      await page.clock.runFor(10);
+      await page.waitForFunction(() => window.receiptReady);
       assert.match(await status.textContent(), attempt < 4 ? /未能确认/ : /已请求打开：D\.txt/);
       assert.equal(await status.getByRole("button").count(), 0, "a system action has no read retry");
       assert.equal(await page.evaluate(() => diskReads.filter(row => row.method === "POST").length), attempt,
