@@ -1,3 +1,3 @@
-export { createDetailViews } from "./detail-views.js?v=assets-df10f9332e82";
-export { createPeopleViews } from "./people-views.js?v=assets-df10f9332e82";
-export { createWorkViews } from "./work-views.js?v=assets-df10f9332e82";
+export { createDetailViews } from "./detail-views.js?v=assets-f9a8ab69ea93";
+export { createPeopleViews } from "./people-views.js?v=assets-f9a8ab69ea93";
+export { createWorkViews } from "./work-views.js?v=assets-f9a8ab69ea93";

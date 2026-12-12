@@ -1,4 +1,4 @@
-import { getTrackVersionInfo } from "./track-versions.js?v=assets-df10f9332e82";
+import { getTrackVersionInfo } from "./track-versions.js?v=assets-f9a8ab69ea93";
 
 export const DEFAULT_MODE = "library";
 export const DEFAULT_SORT = "album";
