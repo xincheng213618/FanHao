@@ -2254,6 +2254,66 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         assert(work.all.indicator <= 13 && work.all.save <= 13, 'distant jumps must retain bounded figure measurement');
       } finally { readerImageCount = 3; readerImageDimensions = null; readerImageIntrinsic = { width: 800, height: 1400 }; await page.close(); }
     });
+    await run('reader position: live viewport changes retain the visible page through resize and reload', async () => {
+      readerImageCount = 40; readerImageDimensions = { width: 800, height: 1400 };
+      const page = await newPage({ real: true, route: '/manga/C/read/1' });
+      try {
+        await readerTitle(page, 'Comic C', 'Chapter 1'); await prepareFitReadingAnchor(page, 12, .62);
+        const before = await fitReadingAnchor(page);
+        const check = async () => {
+          await tick(page); await tick(page);
+          await assertFitReadingAnchor(page, before);
+          assert.equal(await page.locator('.manga-page-indicator').getAttribute('data-page'), '13');
+          assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('fanhao.manga.positions:guest')).C.page), 12);
+        };
+        await page.setViewportSize({ width: 390, height: 844 }); await check();
+        await page.reload(); await ready(page); await readerTitle(page, 'Comic C', 'Chapter 1'); await check();
+        await page.setViewportSize({ width: 844, height: 390 }); await check();
+        for (const width of [390, 960, 420, 1280]) await page.setViewportSize({ width, height: 900 });
+        await check();
+        await page.locator('.manga-reader-bar [data-action="detail"]').click(); await detailTitle(page, 'Comic C');
+        await page.locator('.manga-detail [data-action="read"]').click(); await readerTitle(page, 'Comic C', 'Chapter 1');
+        await check();
+      } finally { readerImageCount = 3; readerImageDimensions = null; await page.close(); }
+    });
+    for (const intent of ['complete', 'wheel', 'navigation']) await run(`reader position: live viewport resize during image decode respects ${intent}`, async () => {
+      readerImageCount = 40;
+      readerImageDimensions = Array.from({ length: 40 }, (_, index) => index === 12 ? {} : { width: 800, height: 1400 });
+      const image = hold(url => url.pathname === '/synthetic/C/1/13.svg');
+      const page = await newPage({ real: true, route: '/manga/C/read/1' });
+      try {
+        await readerTitle(page, 'Comic C', 'Chapter 1'); await fitImagesReady(page);
+        await scrollFitReadingAnchor(page, 12, .45); await requested(image);
+        if (intent === 'complete') await scrollFitReadingAnchor(page, 12, .55);
+        const before = await fitReadingAnchor(page);
+        assert.equal(before.index, 12);
+        await page.setViewportSize({ width: 390, height: 844 }); await tick(page); await tick(page);
+        await assertFitReadingAnchor(page, before);
+        if (intent === 'complete') {
+          // Cross the pending scroll-save interval before the target decodes.
+          await page.waitForTimeout(350);
+        } else if (intent === 'wheel') {
+          const start = await page.evaluate(() => scrollY);
+          await page.mouse.move(185, 400); await page.mouse.wheel(0, -1100);
+          await page.waitForFunction(start => scrollY < start - 700, start, { timeout: 5000 });
+        } else if (intent === 'navigation') {
+          await navigateRoute(page, '/manga/D/read/2'); await readerTitle(page, 'Comic D', 'Chapter 2');
+          await scrollFitReadingAnchor(page, 4, .35);
+        }
+        const expected = intent === 'complete' ? before : await fitReadingAnchor(page);
+        if (intent !== 'complete') assert.notEqual(expected.index, 12);
+        image.release();
+        if (intent !== 'navigation') await page.locator('.manga-reader-image img').nth(12).evaluate(image => image.decode());
+        await page.waitForLoadState('networkidle'); await tick(page); await tick(page);
+        await assertFitReadingAnchor(page, expected);
+        if (intent === 'navigation') {
+          await page.goBack({ waitUntil: 'commit' }); await readerTitle(page, 'Comic C', 'Chapter 1'); await tick(page); await tick(page);
+          await assertFitReadingAnchor(page, before);
+          await page.goForward({ waitUntil: 'commit' }); await readerTitle(page, 'Comic D', 'Chapter 2'); await tick(page); await tick(page);
+          await assertFitReadingAnchor(page, expected);
+        }
+      } finally { image.release(); readerImageCount = 3; readerImageDimensions = null; await page.close(); }
+    });
     await run('reader position: document reload and narrow viewport retain the page-relative position', async () => {
       readerImageCount = 40; readerImageDimensions = { width: 800, height: 1400 };
       const page = await newPage({ real: true, route: '/manga/C/read/1' });

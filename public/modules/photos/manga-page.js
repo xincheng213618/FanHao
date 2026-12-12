@@ -1853,11 +1853,16 @@ export function createMangaPage(deps) {
     const positionKey = mangaHistoryKey(POSITION_KEY);
     const figures = [...page.querySelectorAll(".manga-reader-image")];
     if (!figures.length || position?.atStart) position = null;
-    const events = new AbortController(), restoreEvents = new AbortController();
+    const events = new AbortController();
+    let restoreEvents, target, viewportAnchor;
     let restoring = Boolean(position), canSave = !position, stopped = false, timer = null, frame = null, settleFrame = null, indicatorFrame = null, observer = null;
     let indicatorIndex = 0, savedIndex = 0;
     const current = () => !stopped && view?.page === page && currentReaderView(view);
     const indicator = page.querySelector(".manga-page-indicator");
+    const anchorFor = ({ index, rect }, inset) => rect.height ? {
+      page: index, ratio: Math.max(0, Math.min(1, (inset - rect.top) / rect.height)),
+      atStart: window.scrollY < 1 || index === 0 && rect.top > inset
+    } : null;
     const updateIndicator = () => {
       if (!current() || !indicator || !figures.length) return;
       const { scrollHeight, clientHeight, scrollTop } = document.scrollingElement;
@@ -1867,9 +1872,12 @@ export function createMangaPage(deps) {
       const readingLine = readerTopInset(page) + 1;
       const lastPage = atEnd && figures.at(-1).getBoundingClientRect();
       const lastVisible = lastPage && lastPage.top < clientHeight && lastPage.bottom > readingLine;
-      const index = lastVisible ? figures.length - 1 : readerPageAt(figures, readingLine, indicatorIndex).index;
-      indicatorIndex = index;
-      const number = index + 1;
+      const visible = lastVisible ? { index: figures.length - 1, rect: lastPage } : readerPageAt(figures, readingLine, indicatorIndex);
+      // resize fires after layout. Keep the last visible page and ratio using
+      // the indicator's existing geometry, even when its number hasn't changed.
+      viewportAnchor = anchorFor(visible, readingLine - 1);
+      indicatorIndex = visible.index;
+      const number = indicatorIndex + 1;
       if (indicator.dataset.page === String(number)) return;
       indicator.dataset.page = String(number);
       indicator.textContent = `第 ${number} / ${figures.length} 页`;
@@ -1881,10 +1889,7 @@ export function createMangaPage(deps) {
     };
     const capture = (inset = 0) => {
       if (!current() || !figures.length) return null;
-      const { index, rect } = readerPageAt(figures, inset + 1, indicatorIndex);
-      if (!rect.height) return null;
-      return { page: index, ratio: Math.max(0, Math.min(1, (inset - rect.top) / rect.height)),
-        atStart: window.scrollY < 1 || index === 0 && rect.top > inset };
+      return anchorFor(readerPageAt(figures, inset + 1, indicatorIndex), inset);
     };
     const save = () => {
       if (position?.fitChange && restoring) finishRestore(true);
@@ -1900,7 +1905,7 @@ export function createMangaPage(deps) {
     const finishRestore = (completed = false) => {
       restoring = false;
       if (completed || position?.fitChange) canSave = true;
-      restoreEvents.abort(); observer?.disconnect();
+      restoreEvents?.abort(); observer?.disconnect();
       if (frame != null) window.cancelAnimationFrame(frame);
       if (settleFrame != null) window.cancelAnimationFrame(settleFrame);
       frame = settleFrame = null;
@@ -1915,16 +1920,8 @@ export function createMangaPage(deps) {
     }, { passive: true, signal: events.signal });
     window.addEventListener("pagehide", () => { save(); finishRestore(); }, { signal: events.signal });
     document.addEventListener("visibilitychange", () => { if (document.hidden) save(); }, { signal: events.signal });
-    window.addEventListener("resize", queueIndicator, { signal: events.signal });
     page.addEventListener("load", queueIndicator, { capture: true, signal: events.signal });
     page.addEventListener("error", queueIndicator, { capture: true, signal: events.signal });
-    updateIndicator();
-    if (!position) {
-      if (!keepScroll) window.scrollTo({ top: 0, left: 0, behavior: "auto" });
-      save();
-      return { save, stop, capture, retain };
-    }
-    const index = Math.min(position.page, figures.length - 1), target = figures[index];
     const apply = () => {
       if (!current() || !restoring || state.activeView !== "manga") return false;
       const rect = target?.getBoundingClientRect();
@@ -1948,20 +1945,43 @@ export function createMangaPage(deps) {
       if (event.type === "focusin" && event.target === document.body) return;
       finishRestore();
     };
-    for (const type of ["pointerdown", "keydown", "wheel", "touchstart", "focusin"]) {
-      document.addEventListener(type, cancelForIntent, { capture: true, passive: true, signal: restoreEvents.signal });
+    const startRestore = anchor => {
+      // A save queued before the resize would settle an unmeasured page early.
+      window.clearTimeout(timer);
+      timer = null;
+      position = anchor;
+      target = figures[Math.min(position.page, figures.length - 1)];
+      restoring = true;
+      restoreEvents = new AbortController();
+      for (const type of ["pointerdown", "keydown", "wheel", "touchstart", "focusin"]) {
+        document.addEventListener(type, cancelForIntent, { capture: true, passive: true, signal: restoreEvents.signal });
+      }
+      page.addEventListener("load", queueRestore, { capture: true, signal: restoreEvents.signal });
+      page.addEventListener("error", queueRestore, { capture: true, signal: restoreEvents.signal });
+      if (typeof ResizeObserver === "function") {
+        observer ||= new ResizeObserver(queueRestore);
+        observer.observe(page.querySelector(".manga-reader-pages"));
+      }
+      if (position.fitChange) apply();
+      queueRestore();
+    };
+    const resize = () => {
+      if (!current()) return;
+      // A sequence of width changes must use one anchor until the target
+      // settles. Reuse the cancellable fit adjustment, including late decode.
+      if (restoring) {
+        if (position.fitChange) apply();
+        queueRestore();
+      } else if (viewportAnchor && !viewportAnchor.atStart) startRestore({ ...viewportAnchor, fitChange: true });
+      queueIndicator();
+    };
+    window.addEventListener("resize", resize, { signal: events.signal });
+    if (position) startRestore(position);
+    else {
+      if (!keepScroll) window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+      save();
     }
-    page.addEventListener("load", queueRestore, { capture: true, signal: restoreEvents.signal });
-    page.addEventListener("error", queueRestore, { capture: true, signal: restoreEvents.signal });
-    window.addEventListener("resize", queueRestore, { signal: restoreEvents.signal });
-    if (typeof ResizeObserver === "function") {
-      observer = new ResizeObserver(queueRestore);
-      observer.observe(page.querySelector(".manga-reader-pages"));
-    }
-    // Correct a width change before the next paint can expose distant pages at
-    // the old document offset; later geometry uses the same cancellable session.
-    if (position.fitChange) apply();
-    queueRestore();
+    updateIndicator();
     return { save, stop, capture, retain };
   }
 

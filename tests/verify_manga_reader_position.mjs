@@ -5,7 +5,7 @@ import { runMangaReaderFixture } from "./verify_manga_reader_requests.mjs";
 // Actual standalone manga host, document scrolling and native image decoding.
 // Chapters, local progress and success/error responses are all synthetic.
 const current = await runMangaReaderFixture({ casePattern: "reader position:" });
-assert.equal(current.checks, 12);
+assert.equal(current.checks, 16);
 const source = fs.readFileSync(new URL("../public/modules/photos/manga-page.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 for (const negative of [
   {
@@ -14,6 +14,13 @@ for (const negative of [
     replacement: "renderView({ position: null });",
     casePattern: "reader position: continue reading",
     failure: /continue reading must restore the saved page position inside a long chapter instead of restarting at page one/
+  },
+  {
+    name: "live viewport compensation",
+    marker: 'window.addEventListener("resize", resize, { signal: events.signal });',
+    replacement: 'window.addEventListener("resize", queueIndicator, { signal: events.signal });',
+    casePattern: "reader position: live viewport changes",
+    failure: /changing manga width must retain the current reading page/
   },
   {
     name: "image geometry settling",
@@ -43,4 +50,4 @@ for (const negative of [
   }), { name: "AssertionError", message: negative.failure });
   console.log(`PASS negative control detects missing ${negative.name}`);
 }
-console.log("Manga reader position passed (12 private Chromium scenarios + 4 independent negative controls)");
+console.log("Manga reader position passed (16 private Chromium scenarios + 5 independent negative controls)");
