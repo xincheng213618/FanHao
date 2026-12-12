@@ -19,6 +19,7 @@ function localDay(date = new Date()) {
 }
 
 function clampInteger(value, fallback, min, max) {
+  if (!value?.trim()) return fallback;
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(max, Math.max(min, Math.trunc(parsed)));
@@ -660,7 +661,8 @@ function buildWhere(filters) {
     params.push(filters.province);
   }
   if (filters.query) {
-    const like = `%${filters.query.replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
+    const escaped = filters.query.replace(/[\\%_]/g, (item) => `\\${item}`);
+    const like = `%${escaped}%`;
     conditions.push("(d.ip LIKE ? ESCAPE '\\' OR g.province LIKE ? ESCAPE '\\' OR g.city LIKE ? ESCAPE '\\' OR g.isp LIKE ? ESCAPE '\\')");
     params.push(like, like, like, like);
   }

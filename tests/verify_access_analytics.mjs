@@ -503,6 +503,49 @@ async function verifyProvinceOptionCompatibility(activeFactory, previousFactory,
   return comparisons;
 }
 
+async function verifyVisitorFilters() {
+  const fixture = createStatsProbe(createAccessAnalyticsService);
+  try {
+    const daily = fixture.db.prepare("INSERT INTO access_daily(day,ip,auth_reason,access_mode,request_count,first_seen,last_seen) VALUES(?,?,'password','remote',1,?,?)");
+    const geo = fixture.db.prepare("INSERT INTO access_ip_geo(ip,city,updated_at) VALUES(?,?,'fixture')");
+    const cities = ["A\\B", "C%", "D_", "E\\%", "F\\_"];
+    cities.forEach((city, index) => {
+      const date = new Date();
+      date.setDate(date.getDate() - index);
+      const ip = "192.0.2." + (index + 1);
+      daily.run(analyticsDay(date), ip, date.toISOString(), date.toISOString());
+      geo.run(ip, city);
+    });
+    const read = params => fixture.service.statsPayload(new URL("http://fixture.invalid/api/admin/access-stats?" + new URLSearchParams(params)));
+    // The historical SQL oracles also call today's parseFilters and buildWhere.
+    // Check the public results against fixed expectations, not just each other.
+    for (const [params, days, limit, total, visible] of [
+      [{}, 30, 50, 5, 5],
+      [{ days: "2" }, 2, 50, 2, 2],
+      [{ limit: "3" }, 30, 3, 5, 3],
+      [{ days: " ", limit: "" }, 30, 50, 5, 5],
+      [{ days: "bad", limit: "bad" }, 30, 50, 5, 5],
+      [{ days: "0", limit: "0" }, 1, 1, 1, 1],
+      [{ days: "5000", limit: "500" }, 3650, 200, 5, 5]
+    ]) {
+      const result = await read(params);
+      assert.deepEqual([result.filters.days, result.pagination.limit, result.pagination.total, result.visitors.length],
+        [days, limit, total, visible], "visitor filter bounds: " + JSON.stringify(params));
+    }
+    for (const [q, expected] of [
+      ["\\", ["A\\B", "E\\%", "F\\_"]], ["A\\B", ["A\\B"]],
+      ["%", ["C%", "E\\%"]], ["_", ["D_", "F\\_"]],
+      ["\\%", ["E\\%"]], ["\\_", ["F\\_"]]
+    ]) {
+      const result = await read({ days: "30", limit: "50", q });
+      assert.deepEqual(result.visitors.map(row => row.city).sort(), expected, "literal visitor search: " + q);
+      assert.equal(result.summary.requests, expected.length);
+    }
+  } finally {
+    await fixture.service.close();
+  }
+}
+
 async function verifyStatsGeoJoins() {
   const sourcePath = path.join(projectRoot, "src/modules/system/server/access-analytics-service.js");
   const source = fs.readFileSync(sourcePath, "utf8").replaceAll("\r\n", "\n");
@@ -528,6 +571,7 @@ async function verifyStatsGeoJoins() {
   const fixtures = [];
   let comparisons = 0;
   try {
+    await verifyVisitorFilters();
     fixtures.push(createStatsProbe(activeFactory));
     fixtures.push(createStatsProbe(legacyFactory));
     for (const fixture of fixtures) {
