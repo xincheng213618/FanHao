@@ -759,14 +759,28 @@ export function createGalleryPage(deps) {
     return /^[a-f0-9]{24}$/u.test(album?.imageRevision || "") ? album.imageRevision : "";
   }
 
-  function photoReaderAlbum(data, id) {
+  function photoReaderAlbum(data, id, offset = 0) {
     const album = data?.album;
-    if (album?.id !== id || !Array.isArray(album.images)) throw new Error("套图读取响应无效");
+    if (album?.id !== id || !Array.isArray(album.images)) throw new Error("套图读取响应无效，请重试");
+    const length = album.images.length;
+    const count = Number(album.imageCount ?? offset + length);
+    const limit = Number(album.imageLimit ?? length);
+    const remaining = Math.max(0, count - offset);
+    // Older responses can omit paging metadata and use irregular member
+    // indexes. A declared range must match the archive before we publish it.
+    if (!matchesPageValue(album.imageOffset, offset) || !matchesPageValue(album.imageCount, count)
+        || !Number.isSafeInteger(count) || count < 0
+        || !matchesPageValue(album.imageLimit, limit) || !Number.isSafeInteger(limit) || limit < 0
+        || (remaining > 0 && !length) || length !== Math.min(limit, remaining)
+        || (album.imagesTruncated != null && album.imagesTruncated !== (length < remaining))
+        || album.images.some((image, index) => typeof image?.url !== "string" || !image.url.trim()
+          || (album.imageLimit != null && Number(image.index) !== offset + index + 1))) {
+      throw new Error("套图图片数据不完整，请重试");
+    }
     const revision = photoImageRevision(album);
     const previewThreshold = Number(album.previewThresholdBytes) || 0;
     if (!revision && !previewThreshold) return album;
     return { ...album, images: album.images.map(image => {
-      if (typeof image?.url !== "string" || !image.url) return image;
       const url = revision ? addQueryParam(image.url, "archive", revision) : image.url;
       const preview = previewThreshold > 0 && Number(image.bytes) > previewThreshold;
       return { ...image, url, ...(preview ? { previewUrl: addQueryParam(url, "preview", "1") } : {}) };
@@ -799,7 +813,6 @@ export function createGalleryPage(deps) {
         const album = photoReaderAlbum(data, albumId);
         const nextRevision = photoImageRevision(album);
         if (!nextRevision || nextRevision === revision) return null;
-        if (Number(album.imageOffset || 0) !== 0) throw new Error("套图首页响应无效");
         const mounted = state.gallery.album.images.length;
         const total = Number(album.imageCount ?? album.images.length);
         // The old reader can finish appending while the refresh is in flight.
@@ -878,7 +891,7 @@ export function createGalleryPage(deps) {
           }
           const data = await readGallery(photoSetPath(album.id, { imageLimit: nextLimit, imageOffset: currentImages.length }), options);
           if (!readerRequestCurrent(owner, album.id)) return null;
-          const nextAlbum = photoReaderAlbum(data, album.id);
+          const nextAlbum = photoReaderAlbum(data, album.id, currentImages.length);
           if (samePhotoArchive(album, nextAlbum) && Number(nextAlbum.imageCount ?? totalCount) === totalCount) {
             const images = mergePhotoReaderImages(currentImages, nextAlbum.images);
             if (images.length <= currentImages.length) throw new Error("没有读到更多图片，点一下重试");
@@ -895,7 +908,6 @@ export function createGalleryPage(deps) {
         const fresh = await readGallery(photoSetPath(album.id, { imageLimit: batchSize }), options);
         if (!readerRequestCurrent(owner, album.id)) return null;
         const firstPage = photoReaderAlbum(fresh, album.id);
-        if (Number(firstPage.imageOffset || 0) !== 0) throw new Error("套图首页响应无效");
         return replacePhotoReaderArchive(owner, firstPage, fresh.cache);
       } catch (error) {
         if (!readerRequestCurrent(owner, album.id)) return null;

@@ -4558,6 +4558,72 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await page.evaluate(() => fixture.state.gallery.album.id), "B"); assert.equal(await page.evaluate(() => Boolean(fixture.state.gallery.album.fullImages)), false); assert.equal(await page.locator(".gallery-image-pager").count(), 0);
       } finally { await page.close(); }
     });
+    await run("photo image integrity rejects a shifted first page before opening the reader", async () => {
+      const page = await newPage({ real: true });
+      const first = url => url.pathname === "/api/photo-sets/A" && !url.searchParams.has("imageOffset");
+      const wrong = hold(first, "", { album: { ...album("A", 160, 160), imageOffset: 160 } }), valid = hold(first);
+      try {
+        await clickAlbum(page, "A"); await requested(wrong); await settle(page, wrong);
+        assert.equal(await page.locator(".gallery-reader-figure").count(), 0, "a later range must not become the start of the reader");
+        const retry = page.getByRole("button", { name: "重试读取套图", exact: true });
+        assert(await retry.isVisible());
+        await retry.press("Enter"); await requested(valid); await settle(page, valid);
+        await readerTitle(page, "Album A");
+        assert.equal(await page.locator(".gallery-reader-figure").count(), 160);
+      } finally { wrong.release(); valid.release(); await page.close(); }
+    });
+    await run("photo image integrity retries a malformed continuation at the same offset", async () => {
+      const page = await newPage();
+      const tail = url => url.pathname === "/api/photo-sets/A" && url.searchParams.get("imageOffset") === "160";
+      try {
+        await open(page, "A");
+        await page.evaluate(() => { fixture.earlier = fixture.state.gallery.album; fixture.first = document.querySelector(".gallery-reader-figure"); });
+        const button = page.locator(".gallery-more");
+        for (const corrupt of [
+          data => { data.imageOffset = 161; },
+          data => { data.images[60].index = 350; },
+          data => { data.images[60] = null; },
+          data => { data.images[60].url = " "; },
+          data => { data.imageCount = "unknown"; },
+          data => { data.images.pop(); },
+          data => { data.imagesTruncated = false; }
+        ]) {
+          const data = { ...album("A", 160, 160), imageOffset: 160, imageLimit: 160, imagesTruncated: true };
+          corrupt(data);
+          const broken = hold(tail, "", { album: data });
+          try {
+            await more(page); await requested(broken); await settle(page, broken);
+            assert(await page.evaluate(() => fixture.earlier === fixture.state.gallery.album && fixture.first.isConnected),
+              "an invalid continuation must leave accepted images and metadata intact");
+            assert.equal(await page.locator(".gallery-reader-figure").count(), 160);
+            assert(await button.isEnabled()); assert.match(await button.textContent(), /重试/);
+          } finally { broken.release(); }
+        }
+        const fixed = hold(tail);
+        try {
+          await more(page); await requested(fixed); await settle(page, fixed);
+          assert(await page.evaluate(() => fixture.first.isConnected && fixture.state.gallery.album.images.length === 320
+            && fixture.state.gallery.album.images.every((image, index) => image.index === index + 1)));
+        } finally { fixed.release(); }
+      } finally { await page.close(); }
+    });
+    await run("photo image integrity keeps a malformed complete directory out of the pager cache", async () => {
+      const page = await newPage();
+      const all = url => url.pathname === "/api/photo-sets/A" && url.searchParams.get("imageLimit") === "all";
+      const directory = { ...album("A", 0, 10000), imageOffset: 0, imageLimit: 10000, imagesTruncated: false };
+      directory.images[9500] = directory.images[4500];
+      const wrong = hold(all, "", { album: directory }), fixed = hold(all);
+      try {
+        await open(page, "A"); await page.locator(".gallery-reader-open").click(); await requested(wrong); await settle(page, wrong);
+        assert.equal(await page.evaluate(() => Boolean(fixture.state.gallery.album.fullImages)), false, "a duplicate cannot displace a missing image");
+        const retry = page.locator(".gallery-image-pager-catalog-retry");
+        assert(await retry.isVisible());
+        await retry.press("Enter"); await requested(fixed); await settle(page, fixed);
+        assert.equal(await page.locator(".gallery-image-pager-range").getAttribute("max"), "10000");
+        assert.equal(await page.evaluate(() => fixture.state.gallery.album.fullImages[9500].index), 9501);
+      } finally { wrong.release(); fixed.release(); await page.close(); }
+    });
+
     await run("photo inline append avoids reindexing previously accepted pages", async () => {
       const page = await newPage();
       try {
