@@ -106,6 +106,7 @@ export function createNovelPage(deps) {
   const chapterCache = new Map();
   const chapterRequests = new Map();
   const catalogSearchIndexes = new WeakMap();
+  const novelBookPositions = new WeakMap();
   const readLater = createNovelReadLater({ formatNumber, isOpening: isReadLaterOpening,
     openBook: (book, membership) => openBook(book.id, { readingLaterBook: book, readingLaterMembership: membership }) });
   const bookmarkShelf = createNovelBookmarkShelf({ api, formatNumber,
@@ -457,7 +458,7 @@ export function createNovelPage(deps) {
                 ? "没有找到匹配的小说。"
                 : "这里还没有小说，请到“管理”页面刷新书库。";
     renderStats();
-    if (append && !rebased && libraryList) updateLibraryTail(merged.added, merged.updated);
+    if (append && !rebased && libraryList) updateLibraryTail(merged);
     else renderView();
     if (query.mode === "manage" && request.mutationRevision !== libraryMutationRevision) {
       const job = currentUploadJob();
@@ -516,27 +517,36 @@ export function createNovelPage(deps) {
   }
 
   function mergeNovelBooks(previous, incoming, previousRealm, incomingRealm) {
-    const books = [];
-    const indexes = new Map();
-    const added = new Map();
-    const updated = new Map();
-    for (const book of previous) {
+    // A rebuilt prefix has already been merged page by page.
+    const prefix = !previous.length && novelBookPositions.get(incoming);
+    if (prefix && prefix.realm === incomingRealm) return { books: incoming, start: 0, updated: new Map() };
+    const cached = novelBookPositions.get(previous);
+    const reuse = cached && cached.realm === previousRealm && cached.positions.size === previous.length;
+    const books = reuse ? previous.slice() : [];
+    const positions = reuse ? cached.positions : new Map();
+    // Transfer only the index. Back navigation can still own the old array.
+    if (reuse) novelBookPositions.delete(previous);
+    else for (const book of previous) {
       const key = novelBookKey(book, previousRealm);
-      if (!indexes.has(key)) { indexes.set(key, books.length); books.push(book); }
+      if (!positions.has(key)) { positions.set(key, books.length); books.push(book); }
     }
+    const start = books.length;
+    const updated = new Map();
     for (const book of incoming) {
       const key = novelBookKey(book, incomingRealm);
-      if (indexes.has(key)) {
-        books[indexes.get(key)] = book;
-        if (added.has(key)) added.set(key, book);
-        else updated.set(key, book);
-      } else {
-        indexes.set(key, books.length);
+      const position = positions.get(key);
+      if (position === undefined) {
+        positions.set(key, books.length);
         books.push(book);
-        added.set(key, book);
+      } else {
+        books[position] = book;
+        if (position < start) updated.set(position, key);
       }
     }
-    return { books, added: [...added.values()], updated: [...updated.values()] };
+    // Legacy pages may omit the fallback realm. A mixed index cannot
+    // describe that prefix under the next page's single fallback.
+    if (!previous.length || previousRealm === incomingRealm) novelBookPositions.set(books, { realm: incomingRealm, positions });
+    return { books, start, updated };
   }
 
   async function reloadNovelPrefix(endpoint, initialParams, request, targetOffset) {
@@ -1920,16 +1930,19 @@ export function createNovelPage(deps) {
     updateLibraryTail();
   }
 
-  function updateLibraryTail(newBooks = [], updatedBooks = []) {
+  function updateLibraryTail(merged) {
     if (!libraryList || !libraryFooter) return;
-    if (updatedBooks.length) {
-      const rows = new Map([...libraryList.children].map(row => [row.dataset.novelBookKey, row]));
-      for (const book of updatedBooks) {
-        const row = rows.get(novelBookKey(book, state.novel.data?.sourceRealm));
-        if (row) row.replaceWith(state.novel.mode === "mine" ? renderRecentItem(book) : renderBookRow(book));
+    if (merged) {
+      const { books, start, updated } = merged;
+      const render = state.novel.mode === "mine" ? renderRecentItem : renderBookRow;
+      if (libraryList.children.length !== start) return renderView();
+      for (const [position, key] of updated) {
+        const row = libraryList.children[position];
+        if (row.dataset.novelBookKey !== key) return renderView();
+        row.replaceWith(render(books[position]));
       }
+      for (let index = start; index < books.length; index++) libraryList.append(render(books[index]));
     }
-    for (const book of newBooks) libraryList.append(state.novel.mode === "mine" ? renderRecentItem(book) : renderBookRow(book));
     const loaded = state.novel.data?.books?.length || 0;
     const count = libraryFooter.firstElementChild;
     count.textContent = state.novel.loading ? "正在读取小说书库…" : state.novel.loadingMore ? "正在继续加载…" : state.novel.libraryError ? `加载中断：${state.novel.libraryError}` : loaded ? `已显示 ${formatNumber(loaded)} / ${formatNumber(state.novel.data?.total || loaded)} 本` : "";

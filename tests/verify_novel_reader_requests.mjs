@@ -6590,6 +6590,50 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
+      await run(`library pagination reuses a restored prefix across overlapping pages ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort, manualObservers: true });
+        const prefix = 1200, total = prefix + 48 * 5;
+        const identity = { sourceRealm: "server:fixture", listRevision: "stable-list" };
+        const initial = { ...libraryPage(prefix, "Fixture", 0, total), ...identity };
+        delete initial.books[47].sourceRealm;
+        const expected = new Map(initial.books.map(entry => [novelFixtureBookKey(entry, identity.sourceRealm), entry.title]));
+        try {
+          await readLibraryPage(page, initial, { restoreCount: prefix });
+          await page.evaluate(() => {
+            fixture.originalPrefix = fixture.state.novel.data.books;
+            fixture.prefixReads = { ids: 0, cards: 0 };
+            for (const book of fixture.originalPrefix) {
+              const id = book.id;
+              Object.defineProperty(book, "id", { configurable: true, get() { fixture.prefixReads.ids++; return id; } });
+            }
+            for (const row of document.querySelectorAll(".novel-book-row")) {
+              const dataset = row.dataset;
+              Object.defineProperty(row, "dataset", { configurable: true, get() { fixture.prefixReads.cards++; return dataset; } });
+            }
+          });
+          for (let offset = prefix; offset < total; offset += 48) {
+            const batch = { ...libraryPage(48, "Fixture", offset, total), ...identity };
+            batch.books[0] = { ...initial.books[47], title: "Updated " + offset };
+            batch.books[1] = { ...initial.books[47], sourceRealm: "another-source", title: "Other library " + offset };
+            batch.books[2] = { ...batch.books[3], title: "Superseded within the page" };
+            for (const entry of batch.books) expected.set(novelFixtureBookKey(entry, identity.sourceRealm), entry.title);
+            const read = await readLibraryPage(page, batch, { append: true });
+            assert.equal(new URL(read.url, base).searchParams.get("offset"), String(offset));
+          }
+          const result = await page.evaluate(() => ({
+            reads: fixture.prefixReads,
+            titles: [...document.querySelectorAll(".novel-book-title")].map(node => node.textContent),
+            previous: [fixture.originalPrefix.length, fixture.originalPrefix[47].title],
+            nextOffset: fixture.state.novel.data.nextOffset, hasMore: fixture.state.novel.hasMore
+          }));
+          assert.deepEqual(result.previous, [prefix, initial.books[47].title], "a later append cannot mutate a retained return snapshot");
+          assert.deepEqual(result.titles, [...expected.values()]);
+          assert.equal(result.nextOffset, total); assert.equal(result.hasMore, false);
+          console.log("MEASURE novel append prefix", JSON.stringify({ prefix, total, ...result.reads }));
+          assert(result.reads.ids <= 48 && result.reads.cards <= 48, "small overlapping pages must not reindex the displayed prefix");
+        } finally { await page.close(); }
+      });
+
       await run(`library pagination stable duplicates use raw offsets ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
