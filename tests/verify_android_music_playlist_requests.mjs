@@ -70,6 +70,7 @@ async function importFactory(source = viewSource) {
   const instrumented = source.replace(hook, `
   globalThis.__musicPlaylistFixture = { state, renderShell, openTrack, appendTrackToQueue, moveQueueTrack, removeTrackFromQueue,
     removeTrackFromCurrentPlaylist, editCurrentPlaylist, deleteCurrentPlaylist,
+    toggleFavorite, setTrackRating, readPlaybackQueuePreference, loadPlaylists,
     createPlaylistFromPrompt, saveQueueAsPlaylist, addTrackToPlaylist,
     activate() { moduleActive = true; } };
   installLifecycle();`);
@@ -100,6 +101,7 @@ function fixture(createMusicViews) {
       else { assert.equal(reference.parentNode, this); reference.before(node); }
       return node;
     };
+    prototype.prepend = function(node) { this.insertBefore(node, this.firstElementChild); };
     prototype.blur = function() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null; };
     const queryAll = prototype.querySelectorAll;
     prototype.querySelectorAll = function(selector) {
@@ -303,6 +305,60 @@ function queueOrderFixture(createMusicViews) {
 
 const queueIds = f => f.state.queue.map(track => track.id);
 
+const playlistTrack = id => ({ id, title: "Track " + id, artist: "Synthetic", durationMs: 120000, favorite: false, rating: 0 });
+const playlistRows = f => [...f.document.querySelectorAll(".music-mobile-collection-results .music-mobile-track")];
+const playlistIds = f => playlistRows(f).map(row => row.dataset.trackId);
+const savedQueueIds = f => f.audit.readPlaybackQueuePreference()?.queue.map(track => track.id);
+
+async function loadedPlaylistFixture(createMusicViews, count = 3) {
+  const f = fixture(createMusicViews);
+  window.localStorage = globalThis.localStorage;
+  const playlist = { ...f.playlist, trackCount: count, updatedAt: "2026-01-01" };
+  const tracks = Array.from({ length: count }, (_, i) => playlistTrack(["P", "A", "B"][i] || "L" + i));
+  const load = async (playlistId = playlist.id) => {
+    const selected = { ...playlist, id: playlistId };
+    const before = f.requests.length;
+    const pending = f.music.renderMusicList({ mode: "playlist", playlistId, dashboard: "0" });
+    await settle();
+    const reads = f.requests.slice(before); assert.equal(reads.length, 3);
+    for (const request of reads) {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/music/smart-playlists") request.resolve({ smartPlaylists: [] });
+      else if (path === "/api/music/playlists") request.resolve({ playlists: [copy(selected)] });
+      else {
+        assert.equal(path, "/api/music/playlists/" + playlistId);
+        request.resolve({ playlist: selected, tracks: copy(tracks), total: count, hasMore: false });
+      }
+    }
+    await pending; await settle();
+  };
+  await load();
+  Object.assign(f.state, { current: f.state.data.tracks[0], resumeQueue: true, queueOpen: true, queueManageOpen: true, fullscreen: true });
+  f.audit.renderShell();
+  const up = async () => {
+    const row = [...f.document.querySelectorAll(".music-mobile-queue-item")].find(item => item.dataset.trackId === "B");
+    row.querySelector('[aria-label="上移"]').click(); await settle();
+    return f.requests.at(-1);
+  };
+  const back = () => {
+    for (let i = 0; i < 4 && f.state.fullscreen; i++) assert(f.music.handleBack());
+    assert(!f.state.fullscreen);
+  };
+  const receipt = (order = ["P", "B", "A"]) => ({
+    playlist: { ...playlist, updatedAt: "2026-01-02" }, trackIds: order, total: order.length
+  });
+  return { ...f, up, back, receipt, load };
+}
+
+function assertConfirmedPlaylist(f, expected, queue = expected) {
+  assert.deepEqual(f.state.data.tracks.map(track => track.id), expected, "the current detail must reflect the confirmed playlist order");
+  assert.deepEqual(f.state.data.rawTracks.map(track => track.id), expected);
+  assert.deepEqual(queueIds(f), queue);
+  assert.deepEqual(savedQueueIds(f), queue);
+  assert.equal(f.state.current.id, "P");
+  assert.equal(f.state.playing, true);
+}
+
 async function assertCoalescedQueueOrder(createMusicViews) {
   const f = queueOrderFixture(createMusicViews);
   f.audit.moveQueueTrack(f.other.id, -1);
@@ -486,6 +542,171 @@ async function assertQueueRemovalDomBudget(createMusicViews, count, removes) {
 
 try {
   const createMusicViews = await importFactory();
+  for (const legacy of [false, true]) await runCase("playlist order receipt: mounted rows and playback " + (legacy ? "legacy" : "compact"), async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    const previous = playlistRows(f), tracks = [...f.state.data.tracks], queue = f.document.querySelector(".music-mobile-queue-list");
+    const request = await f.up(), receipt = f.receipt();
+    assert.deepEqual(JSON.parse(request.options.body).trackIds, receipt.trackIds);
+    assert.equal(request.options.method, "PUT");
+    const focus = queue.children[1].querySelector('[aria-label="下移"]');
+    focus.focus(); queue.scrollTop = 123;
+    const shell = f.els.viewContent.children[0], current = f.state.current, pending = f.requests.length;
+    request.resolve(legacy ? { playlist: receipt.playlist, total: 3, tracks: receipt.trackIds.map(playlistTrack) } : receipt);
+    await settle();
+    assertConfirmedPlaylist(f, receipt.trackIds);
+    assert.equal(new URL(request.url).searchParams.get("return"), "receipt");
+    assert.equal(f.requests.length, pending, "a complete order requires no extra read");
+    assert.equal(f.state.data.tracks, f.state.data.rawTracks);
+    assert.equal(f.state.data.tracks[1], tracks[2]);
+    assert.equal(f.state.current, current);
+    assert.equal(f.state.playlists[0].updatedAt, receipt.playlist.updatedAt);
+    assert.equal(f.els.viewContent.children[0], shell); assert.equal(f.document.activeElement, focus); assert.equal(queue.scrollTop, 123);
+    assert.deepEqual(playlistRows(f), [previous[0], previous[2], previous[1]], "move existing playlist rows");
+    assert.deepEqual(playlistRows(f).map(row => row.dataset.trackIndex), ["0", "1", "2"]);
+    assert.equal(previous[1].querySelector(".music-mobile-track-index").textContent, "03");
+    assert(previous[0].querySelector(".music-mobile-playing-bars"));
+    f.back();
+    assert.deepEqual(playlistIds(f), receipt.trackIds);
+    f.document.querySelector(".music-mobile-playlist-primary-actions .primary").click(); await settle();
+    assert.deepEqual(queueIds(f), receipt.trackIds, "play all cannot restore a stale order");
+    assert.deepEqual(savedQueueIds(f), receipt.trackIds);
+  });
+  for (const failure of [false, true]) await runCase("playlist order receipt: same-list filter during " + (failure ? "failure" : "success"), async () => {
+    const f = await loadedPlaylistFixture(createMusicViews), request = await f.up();
+    f.back();
+    const input = f.document.querySelector(".music-mobile-collection-search input");
+    input.focus(); input.value = "Track A"; input.dispatchEvent({ type: "input", bubbles: true });
+    const row = playlistRows(f)[0];
+    assert.deepEqual(playlistIds(f), ["A"]);
+    input.dispatchEvent({ type: "compositionstart" }); input.value = "Track A候选";
+    if (failure) request.reject(new Error("Synthetic sort failure")); else request.resolve(f.receipt());
+    await settle();
+    const expected = failure ? ["P", "A", "B"] : ["P", "B", "A"];
+    assertConfirmedPlaylist(f, expected);
+    assert.equal(f.state.status, failure ? "Synthetic sort failure" : "歌单顺序已保存");
+    assert.equal(f.document.activeElement, input);
+    assert.equal(f.document.querySelector(".music-mobile-collection-search input"), input);
+    assert.equal(input.value, "Track A候选");
+    assert.equal(playlistRows(f)[0], row);
+    assert.equal(row.dataset.trackIndex, failure ? "1" : "2");
+    row.click(); await settle();
+    assert.deepEqual(queueIds(f), expected, "a filtered selection must reopen the confirmed list");
+  });
+  for (const field of ["rating", "favorite"]) await runCase("playlist order receipt: last move fails after " + field, async () => {
+    const f = await loadedPlaylistFixture(createMusicViews), first = await f.up();
+    await f.up(); assert.equal(f.requests.at(-1), first);
+    const receipt = f.receipt();
+    first.resolve(receipt); await settle();
+    const last = f.requests.at(-1); assert.notEqual(last, first);
+    assert.deepEqual(queueIds(f), ["B", "P", "A"]);
+    assert.deepEqual(playlistIds(f), ["P", "A", "B"]);
+    const value = field === "rating" ? 5 : true;
+    const change = field === "rating" ? f.audit.setTrackRating(f.state.current, value) : f.audit.toggleFavorite(f.state.current);
+    await settle();
+    const write = f.requests.at(-1);
+    assert.equal(new URL(write.url).pathname, "/api/music/tracks/P/" + field);
+    write.resolve({ track: { ...playlistTrack("P"), [field]: value } });
+    await change;
+    last.reject(new Error("Second move failed")); await settle();
+    assertConfirmedPlaylist(f, receipt.trackIds);
+    assert.deepEqual(playlistIds(f), receipt.trackIds);
+    assert.equal(f.state.status, "Second move failed");
+    assert.equal(f.state.playlists[0].updatedAt, receipt.playlist.updatedAt);
+    for (const track of [f.state.current, f.state.queue[0], f.state.data.tracks[0], f.audit.readPlaybackQueuePreference().queue[0]]) {
+      assert.equal(track[field], value, "rollback retains newer metadata");
+    }
+  });
+  await runCase("playlist order receipt: explicit queue membership differs from the saved list", async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    f.audit.removeTrackFromQueue("A"); await settle();
+    const request = await f.up(), receipt = f.receipt(["B", "P", "A"]);
+    assert.deepEqual(JSON.parse(request.options.body).trackIds, ["B", "P"]);
+    request.resolve(receipt); await settle();
+    assertConfirmedPlaylist(f, receipt.trackIds, ["B", "P"]);
+    assert.deepEqual(playlistIds(f), receipt.trackIds);
+  });
+  await runCase("playlist order receipt: older catalogue read cannot undo the update, distinct raw rows retain metadata", async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    f.state.data.rawTracks = copy(f.state.data.tracks);
+    const rawB = f.state.data.rawTracks[2], rowB = f.state.data.tracks[2];
+    const pending = f.audit.loadPlaylists(); await settle();
+    const read = f.requests.at(-1), old = copy(f.state.playlists);
+    const request = await f.up(), receipt = f.receipt();
+    rawB.title = "new raw title"; rowB.title = "new visible title";
+    request.resolve({ playlist: receipt.playlist, tracks: receipt.trackIds.map(playlistTrack), total: 3 }); await settle();
+    read.resolve({ playlists: old }); await pending; await settle();
+    assertConfirmedPlaylist(f, receipt.trackIds);
+    assert.equal(f.state.playlists[0].updatedAt, receipt.playlist.updatedAt);
+    assert.equal(f.state.data.rawTracks[1], rawB); assert.equal(rawB.title, "new raw title");
+    assert.equal(f.state.data.tracks[1], rowB); assert.equal(rowB.title, "new visible title");
+  });
+  await runCase("playlist order receipt: large list moves one row and retains focus and playback", async () => {
+    const f = await loadedPlaylistFixture(createMusicViews, 1000);
+    const request = await f.up(), order = queueIds(f);
+    f.back();
+    const rows = playlistRows(f), list = rows[0].parentElement;
+    rows[1].focus(); list.scrollTop = 812;
+    let moves = 0, created = 0;
+    const insert = list.insertBefore, create = f.document.createElement;
+    list.insertBefore = function(...args) { moves++; return insert.apply(this, args); };
+    f.document.createElement = (...args) => { created++; return create(...args); };
+    request.resolve(f.receipt(order)); await settle();
+    assert.deepEqual(playlistIds(f), order);
+    assert.deepEqual(savedQueueIds(f), order.slice(0, 300), "keep the existing resume queue limit");
+    assert.equal(f.document.activeElement, rows[1]); assert.equal(list.scrollTop, 812);
+    assert.equal(moves, 1); assert.equal(created, 0);
+    assert(rows.every(row => row.isConnected));
+  });
+  await runCase("playlist order receipt: mismatched mounted rows rebuild only the visible results", async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    const request = await f.up(), receipt = f.receipt();
+    f.back();
+    const rows = playlistRows(f), list = rows[0].parentElement, shell = f.els.viewContent.children[0];
+    rows[1].dataset.trackId = "mismatched";
+    rows[1].focus(); list.scrollTop = 82;
+    request.resolve(receipt); await settle();
+    assert.deepEqual(playlistIds(f), receipt.trackIds);
+    assert.equal(f.els.viewContent.children[0], shell);
+    assert.equal(f.document.activeElement, playlistRows(f)[2]);
+    assert.equal(f.document.activeElement.parentElement.scrollTop, 82);
+  });
+  await runCase("playlist order receipt: a batch queue from another playlist is local", async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    f.back();
+    for (const action of ["open", "all", "add"]) f.document.querySelector('[data-music-batch-action="' + action + '"]').click();
+    await f.load("second-playlist");
+    const before = f.requests.length;
+    f.audit.moveQueueTrack("B", -1); await settle();
+    assert.equal(f.requests.length, before, "never write the first playlist's custom queue to another playlist");
+    assert.deepEqual(queueIds(f), ["P", "B", "A"]);
+    assert.deepEqual(playlistIds(f), ["P", "A", "B"]);
+  });
+  await runCase("playlist order receipt: a custom queue from a retired account revision stays local", async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    const previous = f.state.queue;
+    f.switchAccount("account round trip");
+    await f.load();
+    Object.assign(f.state, { current: f.state.data.tracks[0], queue: previous, queueOpen: true, queueManageOpen: true, fullscreen: true });
+    f.audit.renderShell();
+    const before = f.requests.length;
+    await f.up();
+    assert.equal(f.requests.length, before, "the old account's queue must not become a write under the new revision");
+    assert.deepEqual(playlistIds(f), ["P", "A", "B"]);
+  });
+  for (const variant of ["summary", "partial", "duplicate", "count", "raw", "reloaded"]) await runCase("playlist order receipt: reject unsafe row replacement " + variant, async () => {
+    const f = await loadedPlaylistFixture(createMusicViews), request = await f.up(), receipt = f.receipt();
+    if (variant === "summary") delete receipt.trackIds;
+    if (variant === "partial") f.state.data.hasMore = true;
+    if (variant === "duplicate") receipt.trackIds = ["P", "P", "B"];
+    if (variant === "count") receipt.total++;
+    if (variant === "raw") f.state.data.rawTracks = f.state.data.rawTracks.slice(1);
+    if (variant === "reloaded") f.state.data = { ...f.state.data };
+    const tracks = f.state.data.tracks, raw = f.state.data.rawTracks;
+    request.resolve(receipt); await settle();
+    assert.equal(f.state.data.tracks, tracks); assert.equal(f.state.data.rawTracks, raw);
+    assert.deepEqual(playlistIds(f), ["P", "A", "B"]);
+    assert.deepEqual(queueIds(f), ["P", "B", "A"]);
+  });
   await runCase("queue order: rapid adjustments coalesce writes", () => assertCoalescedQueueOrder(createMusicViews));
   for (const count of [300, 1000]) await runCase(`queue order: ${count} mounted songs move with constant DOM work`,
     () => assertLocalQueueMove(createMusicViews, count));

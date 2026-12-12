@@ -3414,6 +3414,64 @@ export function createMusicViews(deps) {
     updatePlaybackUi();
   }
 
+  function refreshPlaylistOrderRows(previousTracks) {
+    if (!ownsMusicShell(mountedMusicShell)) return;
+    const list = mountedMusicShell.shell.querySelector(".music-mobile-collection-results");
+    const mounted = mountedTrackLists.get(list);
+    if (!mounted) return;
+    const { tracks, indices, current } = collectionSearchSnapshot();
+    if (!current) return;
+    const visible = indices ? indices.map(index => tracks[index]) : tracks;
+    const previous = previousTracks === mounted.tracks ? null : new Set(mounted.tracks);
+    const top = list.scrollTop;
+    const focused = document.activeElement;
+    const offset = list.firstElementChild?.classList.contains("music-mobile-batch-queue") ? 1 : 0;
+    // Row handlers and batch selection retain the original track objects.
+    // Validate all bindings before moving a row or changing its number.
+    if (mounted.tracks.length !== visible.length || list.children.length !== visible.length + offset || visible.some((track, index) => {
+      const row = mounted.rows.get(track.id);
+      return (previous && !previous.has(track)) || row?.parentElement !== list || row.dataset.trackId !== track.id
+        || ((indices || track !== mounted.tracks[index]) && !row.querySelector(".music-mobile-track-index"));
+    })) {
+      const focus = batchQueue.captureFocus(list);
+      const activeRow = focused?.closest(".music-mobile-track");
+      const track = activeRow && mounted.tracks.find(item => mounted.rows.get(item.id) === activeRow);
+      refreshCollectionSearchResults();
+      const next = mountedMusicShell.shell.querySelector(".music-mobile-collection-results");
+      if (focus) batchQueue.restoreFocus(els.viewContent, focus);
+      else if (track) {
+        const row = mountedTrackLists.get(next)?.rows.get(track.id);
+        const target = focused === activeRow ? row : [...(row?.querySelectorAll("button") || [])]
+          .find(button => button.getAttribute("aria-label") === focused.getAttribute("aria-label"));
+        (target || row)?.focus({ preventScroll: true });
+      }
+      if (next) next.scrollTop = top;
+      return;
+    }
+    // A single forward move should not detach every row it passed.
+    const first = visible.findIndex((track, index) => track !== mounted.tracks[index]);
+    const reverse = first >= 0 && visible[first] === mounted.tracks[first + 1];
+    let cursor = reverse ? null : list.children[offset];
+    for (let i = 0; i < visible.length; i++) {
+      const position = reverse ? visible.length - 1 - i : i;
+      const row = mounted.rows.get(visible[position].id);
+      if (reverse ? row.nextElementSibling !== cursor : row !== cursor) {
+        if (list.moveBefore) list.moveBefore(row, cursor);
+        else list.insertBefore(row, cursor);
+      }
+      cursor = reverse ? row : row.nextElementSibling;
+      const index = indices?.[position] ?? position;
+      if (row.dataset.trackIndex !== String(index)) {
+        row.dataset.trackIndex = String(index);
+        const number = row.querySelector(".music-mobile-track-index");
+        if (!number.querySelector(".music-mobile-playing-bars")) number.textContent = String(index + 1).padStart(2, "0");
+      }
+    }
+    mounted.tracks = visible;
+    if (document.activeElement === document.body && list.contains(focused)) focused.focus({ preventScroll: true });
+    if (list.scrollTop !== top) list.scrollTop = top;
+  }
+
   function renderTrackList(options = {}) {
     playbackRowsGeneration += 1;
     const wrap = document.createElement("div");
@@ -5620,6 +5678,7 @@ export function createMusicViews(deps) {
     const tracks = (Array.isArray(state.data?.tracks) ? state.data.tracks : []).filter((track) => track?.id);
     const queue = shuffle ? shuffleTrackQueue(tracks) : tracks.map((track) => trackPreferences.clone(track));
     if (!queue.length) return;
+    batchQueueOwner = null;
     state.queue = queue;
     rememberPlaybackQueue();
     openTrack(queue[0].id, { autoplay: true }).catch(() => {});
@@ -6038,8 +6097,8 @@ export function createMusicViews(deps) {
       scheduleGaplessPreload();
       rememberPlaybackQueue();
       state.status = error?.message || "歌单顺序保存失败";
-      if (!replaceMountedQueueOrder(queue)) renderShell();
-      refreshQueueOrderStatus();
+      if ((state.queueOpen || !state.current) && !replaceMountedQueueOrder(queue)) renderShell();
+      applyConfirmedPlaylistOrder(request.confirmedPlaylist);
     });
     return true;
   }
@@ -6213,14 +6272,17 @@ export function createMusicViews(deps) {
     const sourceUrl = getActiveUrl(), accountOwner = captureAccountOwner(sourceUrl);
     const generation = musicRenderGeneration, mutation = playlistMutationGeneration;
     const selection = openTrackGeneration, session = playReportSession;
-    const route = JSON.stringify(musicRouteParams());
-    return { queue, rollbackQueue, sourceUrl, accountOwner,
+    const list = state.data, playlist = list?.playlist;
+    // Local filtering changes the URL but keeps the same complete playlist.
+    const routeKey = () => JSON.stringify({ ...musicRouteParams(), query: state.query || undefined });
+    const route = routeKey();
+    return { queue, rollbackQueue, sourceUrl, accountOwner, list, playlist,
       canSend: () => moduleActive && getActiveUrl() === sourceUrl
         && musicRenderGeneration === generation && isAccountOwnerCurrent(accountOwner),
       isCurrent: () => moduleActive && state.queue === queue && getActiveUrl() === sourceUrl
         && isAccountOwnerCurrent(accountOwner) && musicRenderGeneration === generation
         && playlistMutationGeneration === mutation && openTrackGeneration === selection
-        && playReportSession === session && JSON.stringify(musicRouteParams()) === route };
+        && playReportSession === session && state.data === list && list?.playlist === playlist && routeKey() === route };
   }
 
   function restoreQueueOrder(confirmed, members) {
@@ -6230,6 +6292,58 @@ export function createMusicViews(deps) {
     let index = 0;
     // Restore ordering only: retain current track objects and new members' slots.
     return members.map(track => known.has(track.id) ? ordered[index++] : track);
+  }
+
+  function confirmedPlaylistOrder(data, playlistId, request) {
+    if (data?.playlist?.id !== playlistId) return null;
+    // Servers predating return=receipt still send full detail or just a summary.
+    let ids = null;
+    if (!data.hasMore && Array.isArray(data.tracks) && (data.total == null || data.total === data.tracks.length)) {
+      ids = data.tracks.map(track => track?.id);
+    } else if (!data.hasMore && Array.isArray(data.trackIds) && data.total === data.trackIds.length
+      && data.playlist.trackCount === data.total) {
+      ids = data.trackIds;
+    }
+    return { list: request.list, previous: request.playlist, playlist: data.playlist, ids };
+  }
+
+  function orderedPlaylistRows(rows, ids) {
+    if (!Array.isArray(rows) || rows.length !== ids.length) return null;
+    const byId = new Map();
+    for (const track of rows) {
+      if (!track?.id) return null;
+      byId.set(track.id, track);
+    }
+    const ordered = [];
+    for (const id of ids) {
+      const track = byId.get(id);
+      if (!track) return null;
+      ordered.push(track);
+      byId.delete(id);
+    }
+    return rows.every((track, index) => track === ordered[index]) ? rows : ordered;
+  }
+
+  function applyConfirmedPlaylistOrder(receipt) {
+    const { list, playlist, previous, ids } = receipt || {};
+    if (!playlist || playlist.id !== state.playlistId || previous?.id !== playlist.id
+      || list !== state.data || list.playlist !== previous) return refreshQueueOrderStatus();
+    // An edited playback queue can omit songs or contain unrelated ones.
+    // Reorder only matching complete rows, preserving their preference owners.
+    if (ids && !list.hasMore && !state.hasMore && (list.total == null || list.total === ids.length)
+      && (list.rawLoaded == null || list.rawLoaded === ids.length)) {
+      const tracks = orderedPlaylistRows(list.tracks, ids);
+      const raw = list.rawTracks === list.tracks ? tracks : list.rawTracks && orderedPlaylistRows(list.rawTracks, ids);
+      if (tracks && (!list.rawTracks || raw)) {
+        const previousTracks = list.tracks;
+        list.tracks = tracks;
+        if (raw) list.rawTracks = raw;
+        if (previousTracks !== tracks) refreshPlaylistOrderRows(previousTracks);
+      }
+    }
+    state.playlist = list.playlist = playlist;
+    if (playlist.updatedAt) publishPlaylistReceipts([playlist]);
+    refreshQueueOrderStatus({ playlistChanged: true });
   }
 
   function writePlaylistQueueOrder(playlistId, trackIds, request) {
@@ -6254,13 +6368,16 @@ export function createMusicViews(deps) {
       writes.active = job;
       try {
         if (!job.request.canSend()) throw new Error("页面或账号已切换，请重新操作");
-        const data = await fetchJson(sourceUrl, `/api/music/playlists/${encodeURIComponent(playlistId)}/tracks/order`, {
+        const data = await fetchJson(sourceUrl, `/api/music/playlists/${encodeURIComponent(playlistId)}/tracks/order?return=receipt`, {
           method: "PUT", body: { trackIds: job.trackIds }, timeoutMs: 0, accountScope: accountOwner
         });
         writes.confirmed = job.request.queue;
+        writes.confirmedPlaylist = confirmedPlaylistOrder(data, playlistId, job.request);
+        job.request.confirmedPlaylist = writes.confirmedPlaylist;
         job.resolve(data);
       } catch (error) {
         job.request.rollbackQueue = restoreQueueOrder(writes.confirmed, job.request.rollbackQueue);
+        job.request.confirmedPlaylist = writes.confirmedPlaylist;
         job.reject(error);
       } finally {
         const next = writes.pending;
@@ -6274,14 +6391,20 @@ export function createMusicViews(deps) {
   async function persistPlaylistQueueOrder(request) {
     const playlistId = state.mode === "playlist" ? String(state.playlistId || "").trim() : "";
     if (!playlistId) return null;
+    // A user-built batch queue survives navigation and belongs to its source.
+    if (batchQueueOwner && (batchQueueOwner.key !== batchListKey() || batchQueueOwner.sourceUrl !== request.sourceUrl
+      || !isAccountOwnerCurrent(batchQueueOwner.account))) return null;
+    const owner = trackPreferences.owner(request.sourceUrl, request.accountOwner);
+    if (request.queue.some(track => {
+      const source = trackPreferences.ownerOf(track);
+      return source && !trackPreferences.sameOwner(source, owner);
+    })) return null;
     const trackIds = uniqueTrackIds(request.queue);
     if (!trackIds.length) return null;
     const data = await writePlaylistQueueOrder(playlistId, trackIds, request);
     if (!data || !request.isCurrent()) return data;
-    state.playlist = data.playlist || state.playlist;
-    if (state.data?.playlist?.id === playlistId) state.data.playlist = data.playlist || state.data.playlist;
     state.status = "歌单顺序已保存";
-    refreshQueueOrderStatus({ playlistChanged: true });
+    applyConfirmedPlaylistOrder(request.confirmedPlaylist);
     return data;
   }
 
