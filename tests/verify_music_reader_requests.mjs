@@ -3692,6 +3692,77 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         } finally { await page.close(); }
       });
 
+      for (const destination of ["sort", "stage", "current"]) await run(`favorite button keeps focus and reflects the confirmed song in ${destination} ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const write = hold((url, method) => url.pathname === "/api/music/tracks/A/favorite" && method === "POST", "", { track: { id: "A", favorite: true } });
+        try {
+          await page.locator('.music-track-table [data-music-track-id="A"] .music-track-title').click();
+          await page.waitForFunction(() => fixture.state.music.current?.id === "A");
+          const button = page.locator(".music-now-panel").getByRole("button", { name: "收藏", exact: true });
+          await button.click();
+          await requested(write);
+          if (destination === "sort") {
+            await page.locator(".music-sort").selectOption("title");
+            await page.waitForFunction(() => fixture.state.music.sort === "title" && !fixture.state.music.loading);
+          } else if (destination === "stage") {
+            await page.getByRole("button", { name: "展开播放页", exact: true }).click();
+            await page.locator(".music-stage-player").waitFor();
+          }
+          const controls = destination === "stage"
+            ? [".music-stage-player .music-control-button.text[aria-label='收藏']"]
+            : [".music-now-panel .music-secondary-button", ".music-player-bar .music-control-button.text[aria-label='收藏']"];
+          await page.evaluate(controls => {
+            window.__favoriteButtons = controls.map(selector => document.querySelector(selector));
+            __favoriteButtons[0].focus();
+          }, controls);
+          const audio = await audioState(page);
+          await settle(page, write);
+          assert.deepEqual(await page.evaluate(() => __favoriteButtons.map(node =>
+            [node.isConnected, node.textContent.endsWith("已收藏"), node.classList.contains("active"), node.getAttribute("aria-pressed")])),
+            controls.map(() => [true, true, true, "true"]));
+          assert.equal(await page.evaluate(() => document.activeElement === __favoriteButtons[0]), true);
+          assert.deepEqual(await audioState(page), audio);
+        } finally { write.release(); held.delete(write); await page.close(); }
+      });
+      for (const target of ["detail", "sort"]) await run(`metadata overlap protects a slow ${target} after leaving the original view ${transport}`, async () => {
+        ratingValues.set("A", 0);
+        const page = await newPage({ ignoreAbort });
+        const select = id => page.locator(`.music-track-table [data-music-track-id="${id}"] .music-track-title`).click();
+        const favorite = hold((url, method) => url.pathname === "/api/music/tracks/A/favorite" && method === "POST", "", { track: { id: "A", favorite: true } });
+        const rating = hold((url, method) => url.pathname === "/api/music/tracks/A/rating" && method === "POST");
+        let read;
+        try {
+          await select("A");
+          await page.waitForFunction(() => fixture.state.music.current?.id === "A");
+          const panel = page.locator(".music-now-panel");
+          await panel.getByRole("button", { name: "收藏", exact: true }).click(); await requested(favorite);
+          await clickRating(page, 5); await requested(rating);
+          const old = { ...track("A"), favorite: false, rating: 0 };
+          if (target === "detail") {
+            await select("B");
+            await page.waitForFunction(() => fixture.state.music.current?.id === "B");
+            read = hold(url => url.pathname === "/api/music/tracks/A", "", { track: old, lyrics: lyrics("A") });
+            await select("A");
+          } else {
+            const list = trackList();
+            list.tracks[1] = old;
+            read = hold(url => url.pathname === "/api/music/tracks" && url.searchParams.get("sort") === "title", "", list);
+            await page.locator(".music-sort").selectOption("title");
+          }
+          await requested(read);
+          await settle(page, favorite); await settle(page, rating);
+          await settle(page, read);
+          const copies = await favoriteKnownMetadata(page, "A");
+          assert.deepEqual([...new Set(copies.map(item => item.location))], target === "detail" ? ["current", "queue", "tracks"] : ["current", "queue", "tracks", "raw"]);
+          assert(copies.every(item => item.rating === 5 && item.favorite === true), "a delayed GET must keep both confirmed fields");
+          assert.equal(await panel.getByRole("button", { name: "已收藏", exact: true }).count(), 1);
+          assert.equal(await page.locator(".music-rating.now button.active").count(), 5);
+        } finally {
+          for (const gate of [read, favorite, rating]) if (gate) { gate.release(); held.delete(gate); }
+          ratingValues.delete("A");
+          await page.close();
+        }
+      });
       await run(`favorite ownership late writes preserve native playback and filter intentions ${transport}`, async () => {
         for (const destination of ["playback", "filter"]) for (const outcome of ["success", "failure"]) {
           const page = await newPage({ ignoreAbort });

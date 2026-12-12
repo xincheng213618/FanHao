@@ -198,6 +198,50 @@ test("track metadata retains the last confirmed score when a queued response bel
   assert.equal(f.state.music.queue[0].rating, 2);
 });
 
+for (const destination of ["detail", "sort", "search", "playlist"]) test(`in-flight music ${destination} accepts only confirmed fields from the older view`, async t => {
+  const f = favoriteOwnershipFixture(t);
+  const m = f.state.music;
+  const favorite = f.actions.toggleFavorite("A");
+  const rating = f.actions.setTrackRating("A", 3);
+  const detail = destination === "detail";
+  if (detail) {
+    const opening = f.actions.openTrack("B");
+    f.requests.at(-1).resolve(trackData("B"));
+    await opening;
+  } else if (destination === "search") m.query = "search";
+  else if (destination === "playlist") { m.mode = "playlist"; m.activePlaylistId = "list"; }
+  else m.sort = "title";
+  const load = () => detail ? f.actions.openTrack("A", { forceReload: true }) : f.actions.loadMusic({ keepCurrent: true, restoreLast: false });
+  const pending = load();
+  const read = f.requests.at(-1);
+  const fresh = { ...track("A"), title: "Fresh title", rating: 1, favorite: true, positionMs: 1234 };
+  const reply = detail ? { ...trackData("A"), track: fresh } : {
+    ...listData("A", "B"), tracks: [fresh, track("B")], ...(destination === "playlist" ? { playlist: { id: "list" } } : {})
+  };
+  f.requests[0].resolve({ track: { id: "A", favorite: false } });
+  f.requests[1].resolve({ track: { id: "A", rating: 3 } });
+  await Promise.all([favorite, rating]);
+  assert.equal(f.requests.at(-1), read);
+  read.resolve(reply);
+  await pending;
+  const installed = () => detail ? m.current : m.data.tracks[0];
+  assert.equal(installed().title, "Fresh title");
+  assert.equal(installed().positionMs, detail ? 12000 : 1234, "local resume progress is independent of metadata");
+  assert.equal(installed().rating, 3);
+  assert.equal(installed().favorite, false);
+  if (!detail) {
+    assert.equal(m.data.rawTracks[0].rating, 3);
+    assert.equal(m.data.rawTracks[0].favorite, false);
+    assert.equal(m.data.rawTracks[1].rating, undefined);
+  }
+  assert.equal(fresh.rating, 1, "the API response must not be mutated");
+  const next = load();
+  f.requests.at(-1).resolve(reply);
+  await next;
+  assert.equal(installed().rating, 1, "later reads must honour independent changes");
+  assert.equal(installed().favorite, true);
+});
+
 test("favorite ownership late success and failure preserve newer navigation, playback and controller leave", async t => {
   for (const outcome of ["success", "failure"]) for (const destination of ["navigation", "playback", "leave"]) await t.test(`${outcome} to ${destination}`, async sub => {
     const f = favoriteOwnershipFixture(sub);
@@ -220,7 +264,10 @@ test("favorite ownership late success and failure preserve newer navigation, pla
     if (outcome === "success") write.resolve({ track: { ...track("A"), favorite: false, title: "Obsolete title", rating: 0 } });
     else write.reject(new Error("Obsolete favorite failure"));
     assert.equal(await saving, null, "obsolete errors must not reach a newer page's showError callback");
-    assert.equal(f.events.length, events); assert.equal(f.requests.length, reads); assert.equal(f.routes.length, routes);
+    const allowed = outcome === "success" && destination === "navigation"
+      ? [{ name: "refreshTrackMetadata", args: [f.state.music.current, { favoriteOnly: true }] }] : [];
+    assert.deepEqual(f.events.slice(events), allowed, "only an in-place update to the same song's buttons may reach the new view");
+    assert.equal(f.requests.length, reads); assert.equal(f.routes.length, routes);
     assert.equal(f.state.music.status, "New destination status");
     if (destination === "playback") assert.equal(f.state.music.current, current);
     for (const item of [f.state.music.queue[0], f.state.music.data.tracks[0], ...f.state.music.data.rawTracks.filter(item => item?.id === "A")]) {

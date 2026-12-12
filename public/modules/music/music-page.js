@@ -2245,11 +2245,7 @@ export function createMusicPage(deps) {
     play.textContent = state.music.playing ? "暂停" : "播放";
     play.addEventListener("click", () => actions.togglePlayback());
     registerPlaybackButton(play, "text");
-    const fav = document.createElement("button");
-    fav.type = "button";
-    fav.className = `music-secondary-button${track.favorite ? " active" : ""}`;
-    fav.textContent = track.favorite ? "已收藏" : "收藏";
-    fav.addEventListener("click", () => actions.toggleFavorite(track.id).catch(showError));
+    const fav = renderFavoriteButton(track, "now");
     const playlist = document.createElement("button");
     playlist.type = "button";
     playlist.className = "music-secondary-button";
@@ -2913,7 +2909,7 @@ export function createMusicPage(deps) {
     const options = document.createElement("div");
     options.className = "music-player-options";
     options.append(h.renderRatingControl(track, "bar"));
-    options.append(h.controlButton(track?.favorite ? "已收藏" : "收藏", () => actions.toggleFavorite(track.id).catch(showError), !track, `text${track?.favorite ? " active heart" : ""}`, track?.favorite ? "取消收藏" : "收藏"));
+    options.append(renderFavoriteButton(track, "bar"));
     options.append(h.controlButton("歌单", () => actions.openPlaylistDialog(track.id).catch(showError), !track, "text", "加入歌单"));
     options.append(h.iconControlButton("download", () => actions.downloadTrack(track), !track?.downloadUrl, "", "下载原文件"));
     options.append(renderSleepTimerControl(track));
@@ -3278,7 +3274,7 @@ export function createMusicPage(deps) {
     progressWrap.append(current, progress, total);
     const options = document.createElement("div");
     options.className = "music-stage-options";
-    options.append(h.controlButton(track?.favorite ? "已收藏" : "收藏", () => actions.toggleFavorite(track.id).catch(showError), !track, `text${track?.favorite ? " active" : ""}`, track?.favorite ? "取消收藏" : "收藏"));
+    options.append(renderFavoriteButton(track, "stage"));
     options.append(renderSleepTimerControl(track));
     options.append(renderPlaybackSpeedControl(track));
     options.append(renderVolumeControl());
@@ -3704,8 +3700,36 @@ export function createMusicPage(deps) {
     }
   }
 
-  function refreshTrackMetadata(updated, { allowStage = true } = {}) {
+  function renderFavoriteButton(track, kind) {
+    const toggle = () => track && actions.toggleFavorite(track.id).catch(showError);
+    const button = h.controlButton("", toggle, !track, "text");
+    if (kind === "now") button.className = "music-secondary-button";
+    button.dataset.musicFavoriteId = track?.id || "";
+    button.dataset.favoriteKind = kind;
+    syncFavoriteButton(button, Boolean(track?.favorite));
+    return button;
+  }
+
+  function syncFavoriteButton(button, active) {
+    const kind = button.dataset.favoriteKind;
+    button.textContent = active ? "已收藏" : "收藏";
+    button.classList.toggle("active", active);
+    button.classList.toggle("heart", active && kind === "bar");
+    button.setAttribute("aria-pressed", String(active));
+    if (kind === "bar" || kind === "stage") {
+      button.title = active ? "取消收藏" : "收藏";
+      button.setAttribute("aria-label", button.title);
+    }
+  }
+
+  function refreshTrackMetadata(updated, { allowStage = true, favoriteOnly = false } = {}) {
     if (state.activeView !== "music" || !updated?.id) return;
+    if (favoriteOnly) {
+      for (const button of els.workGrid.querySelectorAll("[data-music-favorite-id]")) {
+        if (button.dataset.musicFavoriteId === updated.id) syncFavoriteButton(button, Boolean(updated.favorite));
+      }
+      return;
+    }
     if (state.music.trackPageOpen || state.music.playerStageOpen) {
       if (allowStage) renderView();
       return;

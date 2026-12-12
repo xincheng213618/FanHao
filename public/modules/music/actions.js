@@ -80,7 +80,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   let trackOpenController = null;
   let trackOpenAutoplay = false;
   let trackOpenRestoreOwner = null;
-  let trackOpenQueueSelection = null;
+  let trackOpenRequest = null;
   let navigationGeneration = 0;
   let foregroundGeneration = 0;
   let requestStatusOwner = null;
@@ -267,7 +267,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     trackOpenController = null;
     trackOpenAutoplay = false;
     trackOpenRestoreOwner = null;
-    trackOpenQueueSelection = null;
+    trackOpenRequest = null;
   }
 
   function cancelTrackRequest() {
@@ -510,7 +510,9 @@ export function createMusicActions({ state, api, player, view, router, showError
       finishMusicLoad(request);
       return;
     }
-    const incomingTracks = data.tracks || [];
+    const incomingTracks = request.confirmedTracks && isFavoriteAccountCurrent(request.account)
+      ? (data.tracks || []).map(track => mergeReadConfirmation(request, track))
+      : data.tracks || [];
     const followsListQueue = music().queue === music().data?.tracks;
     const repairFocus = rebased ? { appendStart: music().data?.[artistMode ? "artists" : albumMode ? "albums" : "tracks"]?.length || 0 } : undefined;
     const extend = append && !rebased;
@@ -708,7 +710,9 @@ export function createMusicActions({ state, api, player, view, router, showError
     trackOpenController = controller;
     trackOpenAutoplay = options.autoplay !== false;
     trackOpenRestoreOwner = restoring ? restoreOwner || request : null;
-    trackOpenQueueSelection = options.queueSelection || null;
+    request.trackId = trackId;
+    request.queueSelection = options.queueSelection;
+    trackOpenRequest = request;
     const isCurrent = () => {
       if (controller.signal.aborted || generation !== trackOpenGeneration) return false;
       return isForegroundCurrent(request) && restoreIsCurrent();
@@ -728,11 +732,15 @@ export function createMusicActions({ state, api, player, view, router, showError
     let data;
     let trackAccount;
     try {
-      const resumeRead = resumePositions.atRead(trackId, captureWebAccount());
+      request.account = captureWebAccount();
+      const resumeRead = resumePositions.atRead(trackId, request.account);
       data = await api.getTrack(trackId, musicListParams(), controller.signal);
       if (isCurrent()) {
         if (!validTrackDetail(data?.track, trackId)) throw new Error("歌曲资料不完整或与所选歌曲不符，请重试");
         trackAccount = captureWebAccount();
+        if (request.confirmedTracks && trackAccount.owner === request.account.owner && trackAccount.revision === request.account.revision) {
+          data = { ...data, track: mergeReadConfirmation(request, data.track) };
+        }
         const resumeMs = resumePositions.positionFor(resumeRead, data.track.id, trackAccount);
         if (resumeMs !== null) data = { ...data, track: { ...data.track, positionMs: resumeMs } };
       }
@@ -1007,7 +1015,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     if (!ok) return;
     const openingTrackId = music().openingTrackId;
     if (openingTrackId && openingTrackId !== current?.id
-        && (trackOpenQueueSelection || music().queue.some((track) => track.id === openingTrackId))) {
+        && (trackOpenRequest?.queueSelection || music().queue.some((track) => track.id === openingTrackId))) {
       cancelTrackRequest();
     }
     if (!current) {
@@ -1257,12 +1265,29 @@ export function createMusicActions({ state, api, player, view, router, showError
   }
 
   // ---------- 收藏 / 评分 ----------
+  // Reads can hold a pre-commit response even after the user leaves the view
+  // that initiated the write. Only patch those reads, never a future refresh.
+  function recordTrackConfirmation(confirmed, owner, revision) {
+    for (const read of [musicLoadRequest, trackOpenRequest]) {
+      if (!read?.account || read.account.owner !== owner || read.account.revision !== revision
+          || (read.trackId && read.trackId !== confirmed.id)) continue;
+      const byTrack = read.confirmedTracks ||= new Map();
+      byTrack.set(confirmed.id, { ...byTrack.get(confirmed.id), ...confirmed });
+    }
+  }
+
+  function mergeReadConfirmation(read, track) {
+    const confirmed = read.confirmedTracks.get(track?.id);
+    return confirmed ? { ...track, ...confirmed } : track;
+  }
+
   function applyTrackUpdate(updated) {
     searchDuplicateSession = null;
     const patchTrack = track => track?.id === updated.id ? { ...track, ...updated } : track;
     music().current = patchTrack(music().current);
     music().queue = (music().queue || []).map(patchTrack);
-    if (trackOpenQueueSelection) trackOpenQueueSelection.tracks = trackOpenQueueSelection.tracks.map(patchTrack);
+    const selection = trackOpenRequest?.queueSelection;
+    if (selection) selection.tracks = selection.tracks.map(patchTrack);
     if (music().data?.tracks) {
       music().data.tracks = music().data.tracks.map(patchTrack);
     }
@@ -1302,7 +1327,10 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       return;
     }
+    recordTrackConfirmation(confirmed, account.owner, account.revision);
     applyTrackUpdate(confirmed);
+    const surfaced = music().current || music().queue[0];
+    if (state.activeView === "music" && surfaced?.id === id) view.refreshTrackMetadata(surfaced, { favoriteOnly: true });
     if (!isFavoriteContextCurrent(owner)) return;
     clearFavoriteFailure(owner);
 
@@ -1313,8 +1341,6 @@ export function createMusicActions({ state, api, player, view, router, showError
           || reading.account.revision !== account.revision) return;
       try { await reading.promise; } catch { return; }
       if (!isFavoriteContextCurrent(owner) || reading.generation !== musicLoadGeneration) return;
-      // The read may have captured its body before the POST was confirmed.
-      applyTrackUpdate(confirmed);
     }
     if (!isFavoriteContextCurrent(owner)) return;
     if (owner.pendingRead || owner.generation !== musicLoadGeneration) {
@@ -1325,12 +1351,7 @@ export function createMusicActions({ state, api, player, view, router, showError
           || accepted.selection !== owner.selection || accepted.account.owner !== account.owner
           || accepted.account.revision !== account.revision) return;
     }
-    const known = music().current?.id === id ? music().current
-      : (music().queue || []).find(track => track.id === id)
-        || (music().data?.tracks || []).find(track => track.id === id)
-        || (music().data?.rawTracks || []).find(track => track?.id === id);
-    if (known) view.refreshTrackMetadata(known);
-    if (!isFavoriteContextCurrent(owner) || !trackMetadataRequiresReload("favorite")) return;
+    if (!trackMetadataRequiresReload("favorite")) return;
     let refreshed;
     try {
       const feedback = getFavoriteFailure();
@@ -1579,6 +1600,7 @@ export function createMusicActions({ state, api, player, view, router, showError
           throw new Error("无法确认歌曲评分结果，请刷新后重试");
         }
         writes.confirmed = { id: trackId, rating };
+        recordTrackConfirmation(writes.confirmed, job.owner.webAccountOwner, job.owner.webAccountRevision);
       } catch (failure) { error = failure; }
       finally {
         const next = writes.pending;
