@@ -80,13 +80,15 @@ try {
   assert.equal((await service.list({ q: "not-found" })).total, 0);
   await assert.rejects(service.list({ limit: 100 }), { statusCode: 400 }); checks += 3;
   await verifyListProjection();
+  await verifyPageIndex();
   await verifyCatalogRevision(snapshot);
   const preview = await service.resolve(group.id, "1");
   assert.equal(new URL(preview.url, "http://fixture").searchParams.get("videoId"), "video-1");
   await assert.rejects(service.resolve(group.id, "../../other-file"), { statusCode: 404 }); checks += 2;
   const loaded = await service.probe(group.id);
   assert.equal(loaded.group.files.find(file => file.id === "1").duration, 180);
-  assert(loaded.group.files.find(file => file.id === "5").probeError); checks += 2;
+  assert(loaded.group.files.find(file => file.id === "5").probeError);
+  assert.equal((await service.list()).groups[0].files.find(file => file.id === "1").duration, 180); checks += 3;
   const { job } = await service.startCheck(group.id);
   const completed = await wait(service, job.id);
   assert.equal(completed.status, "complete");
@@ -300,6 +302,47 @@ async function verifySnapshotDeadline(snapshot) {
   assert.equal(workerStarts, 2);
 }
 
+async function verifyPageIndex() {
+  const file = id => ({ id, name: id, path: path.join(directory, id), size: 1, editionLabels: [] });
+  const skipped = [file("skip-a"), file("skip-b")];
+  let visits = 0, reads = 0, probe = { duration: 9 };
+  const groups = [
+    { id: "other", code: "OTHER", get files() { visits++; return skipped; } },
+    { id: "first", code: "TEST-101", files: [file("first-a"), file("first-b")] },
+    { id: "last", code: "TEST-102", files: [{ ...file("last-a"), get probe() { reads++; return probe; } }, file("last-b")] }
+  ];
+  const summary = { indexedFiles: 6, candidateGroups: 3, candidateFiles: 6, potentialExtraBytes: 3 };
+  const service = serviceFor({ snapshotLoader: async () => ({ groups, summary }) });
+  const first = await service.list({ q: " ＴＥＳＴ ", limit: 1 });
+  assert.equal(first.groups[0].id, "first");
+  assert.equal(first.total, 2);
+  assert.equal(reads, 0, "indexing must not project probes on later pages");
+  const indexed = visits;
+  const next = { q: "test", offset: 1, limit: 1 };
+  const second = await service.list(next);
+  assert.equal(second.groups[0].id, "last");
+  assert.equal(visits, indexed, "paging one normalized query must not rescan unrelated groups");
+  second.summary.candidateGroups = 0;
+  second.groups[0].files[0].probe.duration = 0;
+  second.groups[0].files[0].editionLabels.push("changed");
+  second.groups.length = 0;
+  const again = await service.list(next);
+  assert.equal(again.summary.candidateGroups, 3);
+  assert.equal(again.groups[0].files[0].duration, 9);
+  assert.deepEqual(again.groups[0].files[0].editionLabels, []);
+  probe = { duration: 19 };
+  assert.equal((await service.list(next)).groups[0].files[0].duration, 19);
+  assert.equal(visits, indexed);
+  assert.equal((await service.list({ q: "other" })).total, 1);
+  const replaced = visits;
+  await service.list(next);
+  assert(visits > replaced, "retain only the latest query index for this snapshot");
+  const rebuilt = visits;
+  await service.list({ ...next, refresh: true });
+  assert(visits > rebuilt, "a fresh snapshot must not reuse the previous query index");
+  checks += 13;
+}
+
 async function verifyListProjection() {
   const makeFile = (id, size, status, folder = "") => ({
     id, size, availabilityStatus: status, name: `${id}.mp4`, path: path.join(directory, folder, `${id}.mp4`)
@@ -361,11 +404,12 @@ async function verifyCatalogRevision(snapshot) {
     const excluded = await service.list();
     assert.equal(snapshots, 1, "availability can change before the cached index is replaced");
     assert.equal(excluded.total, first.total);
+    assert.equal(excluded.summary.candidateFiles, first.summary.candidateFiles - 1, "manual exclusions must rebuild the page index");
     assert.equal(excluded.groups[0].files.length, first.groups[0].files.length - 1);
     assert.notEqual(excluded.catalogRevision, first.catalogRevision);
   } finally { release.resolve(); await pending; }
   const refreshed = await service.list({ refresh: true });
   assert.notEqual((await service.list({ refresh: true })).catalogRevision, refreshed.catalogRevision,
     "replacing a snapshot must retire its revision even when the group count is unchanged");
-  checks += 8;
+  checks += 9;
 }

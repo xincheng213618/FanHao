@@ -33,6 +33,7 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
   workerFactory = options => new Worker(new URL("./worker.js", import.meta.url), options), snapshotLoader = null } = {}) {
   let closing = false, cached = null, pending = null, workerOwner = null, checkOwner = null, probeTask = null, recheckTask = null;
   const jobs = new Map(), probes = new Map(), targets = new WeakMap(), missing = new Map();
+  const pageIndexes = new WeakMap();
   let missingRevision = 0;
   const unavailable = () => failure("重复文件索引暂时不可用，请重试。", 503, "DUPLICATE_UNAVAILABLE");
   const accepting = () => { if (closing) throw unavailable(); };
@@ -132,9 +133,10 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
   }
   async function restoreMissing(value) {
     if (!missing.size) return;
-    const current = new Set(value.groups.flatMap(group => group.files.map(signature)));
+    const current = pageIndexes.get(value)?.missingRevision === missingRevision
+      ? null : new Set(value.groups.flatMap(group => group.files.map(signature)));
     for (const [key, record] of missing) {
-      if (!current.has(key)) { removeMissing(key); continue; }
+      if (current && !current.has(key)) { removeMissing(key); continue; }
       if (Date.now() - record.at < cacheMs) continue;
       try { await fs.lstat(record.row.path); removeMissing(key); }
       catch (error) { if (error.code !== "ENOENT" || !await rootOnline(record.row)) removeMissing(key); else record.at = Date.now(); }
@@ -146,9 +148,21 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     const value = await snapshot({ refresh });
     await restoreMissing(value);
     const catalogRevision = `${value.revision}:${missingRevision}`;
+    // Keep only the latest query per snapshot. Probes can change without a
+    // new revision, so project and detach only the requested page.
+    let index = pageIndexes.get(value);
+    if (index?.missingRevision !== missingRevision || index.query !== query) {
+      index = buildPageIndex(value, query);
+      pageIndexes.set(value, index);
+    }
+    const total = index.groups.length;
+    return structuredClone({ summary: index.summary, total, offset, hasMore: offset + limit < total, catalogRevision,
+      groups: index.groups.slice(offset, offset + limit).map(present) });
+  }
+  function buildPageIndex(value, query) {
     const absent = new Set(missing.keys());
     const groups = [];
-    let candidateGroups = 0, candidateFiles = 0, potentialExtraBytes = 0, total = 0;
+    let candidateGroups = 0, candidateFiles = 0, potentialExtraBytes = 0;
     for (const group of value.groups) {
       const files = visibleFiles(group, absent);
       if (files.length < 2) continue;
@@ -157,12 +171,11 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
       candidateFiles += files.length;
       potentialExtraBytes += totals.potentialExtraBytes;
       if (query && !matchesGroup(group, files, query)) continue;
-      if (total >= offset && groups.length < limit) groups.push(withFiles(group, files, totals));
-      total += 1;
+      groups.push(group);
     }
     const summary = absent.size ? { ...value.summary, indexedFiles: Math.max(0, value.summary.indexedFiles - absent.size),
       candidateGroups, candidateFiles, potentialExtraBytes } : value.summary;
-    return { summary, total, offset, hasMore: offset + limit < total, catalogRevision, groups };
+    return { summary, groups, query, missingRevision };
   }
   async function groupFor(id, includeMissing = false) {
     if (!/^[a-f0-9]{64}$/.test(String(id || ""))) throw failure("比对组标识无效。", 400);
