@@ -10,6 +10,45 @@ export function showBrowseReadError(els, { error, subject, hintText, isCurrent, 
   }));
 }
 
+async function readWithFocus(button, read, isCurrent, getFocusTarget) {
+  const hadFocus = document.activeElement === button;
+  let newerFocusIntent = false;
+  const events = new AbortController();
+  const noteIntent = event => {
+    if (event.type !== "focusin" || event.target !== document.body) newerFocusIntent = true;
+  };
+  for (const type of ["pointerdown", "keydown", "wheel", "touchmove", "focusin"]) {
+    document.addEventListener(type, noteIntent, { capture: true, passive: true, signal: events.signal });
+  }
+  try {
+    await read();
+    if (!hadFocus || newerFocusIntent || !isCurrent()) return;
+    const target = getFocusTarget();
+    if (target?.isConnected) {
+      if (!target.matches("button, input, a, select, textarea")) target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "nearest" });
+    }
+  } finally {
+    events.abort();
+  }
+}
+
+export function loadMoreWithKeyboardFocus(button, grid, loadNext, isCurrent) {
+  if (document.activeElement !== button) return loadNext();
+  // A sorted append may insert before the existing cards. Follow the first
+  // new card in reading order, without moving focus for automatic scrolling.
+  const existing = new Set(grid.querySelectorAll(".work-card"));
+  return readWithFocus(button, loadNext, isCurrent, () => {
+    if (button.isConnected) return button;
+    const cards = grid.querySelectorAll(".work-card");
+    for (const card of cards) {
+      if (!existing.has(card)) return card.querySelector(".work-card-main");
+    }
+    return grid.querySelector(".load-more-row button") || cards[cards.length - 1]?.querySelector(".work-card-main");
+  });
+}
+
 export function createReadRecoveryPanel({ message, isCurrent, retry, clear, getFocusTarget,
   heading = "搜索暂时失败", hintText = "重试将保留当前搜索条件。", retryLabel = "重试搜索",
   className = "search-error-state", retryClass = "search-retry-button" }) {
@@ -36,28 +75,13 @@ export function createReadRecoveryPanel({ message, isCurrent, retry, clear, getF
   button.addEventListener("click", async () => {
     if (busy || !panel.isConnected || !isCurrent()) return;
     busy = true;
-    const hadFocus = document.activeElement === button;
-    let newerFocusIntent = false;
-    const events = new AbortController();
-    const noteIntent = event => {
-      if (event.type !== "focusin" || event.target !== document.body) newerFocusIntent = true;
-    };
-    for (const type of ["pointerdown", "keydown", "wheel", "touchmove", "focusin"]) {
-      document.addEventListener(type, noteIntent, { capture: true, passive: true, signal: events.signal });
-    }
-    button.disabled = true;
-    button.textContent = "正在重试…";
     try {
-      await retry();
-      if (!hadFocus || newerFocusIntent || !isCurrent()) return;
-      const target = getFocusTarget();
-      if (target?.isConnected) {
-        if (!target.matches("button, input, a, select, textarea")) target.tabIndex = -1;
-        target.focus({ preventScroll: true });
-        target.scrollIntoView({ block: "nearest" });
-      }
+      await readWithFocus(button, () => {
+        button.disabled = true;
+        button.textContent = "正在重试…";
+        return retry();
+      }, isCurrent, getFocusTarget);
     } finally {
-      events.abort();
       busy = false;
       if (panel.isConnected && isCurrent()) { button.disabled = false; button.textContent = retryLabel; }
     }

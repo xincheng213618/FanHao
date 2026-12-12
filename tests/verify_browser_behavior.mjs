@@ -1887,16 +1887,81 @@ async function verifyFanhaoRequestLifecycle(browser) {
     assert.equal(favoriteReads.requests[1].search, favoriteReads.requests[0].search);
     assert.equal(await page.locator('.work-card[data-work-id="outdated-favorite"]').count(), 0);
     console.log("PASS FanHao stalled favorites boot releases its cached read for explicit retry");
+    await verifyKeyboardWorkPages();
     assert.deepEqual(pageErrors, [], "FanHao request fixtures must not emit browser script errors");
   } finally {
     for (const pending of delayedRequests) pending.release();
     await page.close();
   }
 
+  async function verifyKeyboardWorkPages() {
+    await page.addInitScript(() => {
+      // Deliver a viewport intersection after focus lands, as happens on Tab.
+      window.IntersectionObserver = class extends IntersectionObserver {
+        constructor(callback, options) { super(callback, options); this.notify = callback; }
+        observe(target) {
+          if (!target.matches("#workGrid .load-more-row")) return super.observe(target);
+          window.intersectContinuation = () => this.notify([{ target, isIntersecting: true }], this);
+        }
+      };
+    });
+    const next = (id, offset) => ({ ...recoveryResults(id), total: 6, offset, count: 1 });
+    const wheel = delayed(), refocus = delayed();
+    const pages = recoveryScenario("keyboard-pages", [
+      { data: next("first", 0) }, { data: next("first", 0) },
+      { data: next("second", 1) }, { data: next("first", 2) },
+      { gate: wheel, data: next("third", 3) }, { gate: refocus, data: next("fourth", 4) },
+      { data: next("last", 5) }
+    ]);
+    await page.goto(`${baseUrl}/fanhao?q=keyboard-pages`);
+    const more = page.locator("#workGrid .load-more-row button");
+    const cover = id => page.locator(`#workGrid [data-work-id="${id}"] .work-card-main`);
+    const focused = control => control.evaluate(node => document.activeElement === node);
+    await cover("first").waitFor();
+    await more.focus();
+    assert(await more.evaluate(button => {
+      window.intersectContinuation();
+      return !button.disabled && document.activeElement === button;
+    }), "scrolling a focused continuation into view must not disable it before keyboard activation");
+    await page.keyboard.press("Enter");
+    await more.filter({ hasText: "重试" }).waitFor({ timeout: 3000 });
+    assert(await focused(more), "a rejected slice must leave the same button ready for keyboard retry");
+    await page.keyboard.press("Space");
+    await cover("second").waitFor();
+    assert(await focused(cover("second")), "keyboard retry must focus the first new work");
+    await more.evaluate(button => { window.__previousMore = button; });
+    await more.press("Enter");
+    await page.waitForFunction(() => !__previousMore.isConnected);
+    assert(await focused(more), "a duplicate-only page must hand focus to the next continuation");
+    await page.keyboard.press("Space");
+    await waitForRead(wheel);
+    await page.evaluate(() => { document.addEventListener("wheel", () => { window.__pagingWheel = true; }, { once: true, capture: true }); });
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => window.__pagingWheel);
+    wheel.release();
+    await cover("third").waitFor();
+    assert(!await focused(cover("third")), "a later wheel gesture cancels automatic focus");
+    await more.press("Enter");
+    await waitForRead(refocus);
+    const input = page.locator("#workSearch");
+    await input.focus();
+    refocus.release();
+    await cover("fourth").waitFor();
+    assert(await focused(input), "an append must not take back focus from the search field");
+    await more.press("Space");
+    await cover("last").waitFor();
+    assert(await focused(cover("last")), "the final page must leave an operable work focused");
+    assert.deepEqual(pages.requests.map(url => Number(url.searchParams.get("offset"))), [0, 1, 1, 2, 3, 4, 5]);
+    console.log("PASS FanHao keyboard paging retains retry, follows new cards and yields to later wheel and focus input");
+  }
+
   function recoveryScenario(query, responses) { const scenario = { requests: [], responses }; recoveryScenarios.set(query, scenario); return scenario; }
-  async function expireRead(held) {
+  async function waitForRead(held) {
     for (let attempt = 0; attempt < 60 && !held.isRequested(); attempt++) await page.waitForTimeout(50);
     assert(held.isRequested(), "expected the held catalog read to start");
+  }
+  async function expireRead(held) {
+    await waitForRead(held);
     await page.clock.fastForward(15001);
     await page.getByRole("alert").filter({ hasText: "读取超时" }).waitFor({ timeout: 3000 });
   }

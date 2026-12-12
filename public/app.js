@@ -21,7 +21,7 @@ import { createBrowseNavigation } from "./modules/fanhao/browse-navigation.js?v=
 import { createWorkBrowsePreferences, isWorkBrowseRoute } from "./modules/fanhao/work-browse-preferences.js";
 import { installWorkSearchShortcut } from "./modules/fanhao/search-shortcut.js?v=20261028-search-shortcut-01";
 import { createWorkSearchSuggestions } from "./modules/fanhao/search-suggestions.js";
-import { createReadRecoveryPanel, createSearchRecoveryPanel } from "./modules/fanhao/search-recovery.js";
+import { createReadRecoveryPanel, createSearchRecoveryPanel, loadMoreWithKeyboardFocus } from "./modules/fanhao/search-recovery.js";
 import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261210-quick-filters";
 import { baseWorkFilter, excludedWorkFilter, hasWorkSummaryOrFiles } from "./modules/fanhao/work-filter-condition.js";
 import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, QUICK_EDITION_FILTERS, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261210-quick-filters";
@@ -2875,13 +2875,18 @@ function appendLoadMore(visibleCount, totalCount, options = {}) {
       return studioPage.loadMoreStudioWorks(button);
     }
   };
-  button.addEventListener("click", () => {
+  button.addEventListener("click", (event) => {
+    if (!button.isConnected || button.disabled) return;
     const restore = currentWorkListRestore();
     if (restore?.retryButton === button) {
       if (!restore.running) updateWorkListContinuation(restore.continuation);
       return;
     }
-    loadNext();
+    wrap.dataset.autoConsumed = "1";
+    if (event.detail !== 0) return loadNext();
+    const owner = navigationSequence, works = state.works;
+    return loadMoreWithKeyboardFocus(button, els.workGrid, loadNext,
+      () => navigationSequence === owner && state.works === works);
   });
 
   wrap.append(button);
@@ -2914,6 +2919,8 @@ function setupWorkLoadMoreAutoload(trigger, button, loadNext) {
 
   const run = () => {
     if (!trigger.isConnected || !button.isConnected || button.disabled || trigger.dataset.autoConsumed === "1") return;
+    // Tab can scroll the button into view before the activation keystroke.
+    if (button === document.activeElement) return;
     trigger.dataset.autoConsumed = "1";
     observer?.disconnect();
     button.dataset.autoloading = "1";
