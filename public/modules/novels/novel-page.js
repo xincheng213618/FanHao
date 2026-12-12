@@ -118,7 +118,15 @@ export function createNovelPage(deps) {
       return opened ? "" : state.novel.status || "书签打开失败，请重试。";
     }
   });
-  const bookTextSearch = createNovelBookTextSearch({ api, formatNumber });
+  const bookTextSearch = createNovelBookTextSearch({
+    api, formatNumber,
+    onCatalogConflict(book, message) {
+      if (!sameBookSnapshot(book, state.novel.book)) return;
+      invalidateCatalogRequest();
+      markCatalogObsolete(book, message);
+      if (!state.novel.chapter) updateCurrentBookDetailCatalog(navigationId, book);
+    }
+  });
   const readerAutoScroll = createNovelAutoScroll(syncReaderAutoScroll);
   const readerFullscreen = createNovelReaderFullscreen({
     isReader: () => state.activeView === "novels" && Boolean(state.novel?.chapter),
@@ -728,7 +736,7 @@ export function createNovelPage(deps) {
     state.novel.loading = true;
     state.novel.status = "正在翻开章节";
     if (!options.bookmarkShelfKey && !setReaderNavigationStatus("正在翻开章节…")) renderView();
-    let data, progress;
+    let data, progress, requestedBook;
     try {
       let expectedBook = options.bookmark;
       let expectedChapterId = options.bookmark?.chapterId || options.textMatch?.chapterId;
@@ -744,21 +752,21 @@ export function createNovelPage(deps) {
       }
       let checkedReplacement = false;
       for (let reads = 1; ; reads += 1) {
+        requestedBook = expectedBook || (previousBookId === String(bookId) ? previousBook : null);
         try {
           data = await fetchChapterData(bookId, chapterIndex, {
             allowCache, expectedBook, expectedChapterId, signal: navigation.controller.signal
           });
         } catch (error) {
           if (!isCurrentNavigation(navigation)) return false;
-          const oldBook = expectedBook || (previousBookId === String(bookId) ? previousBook : null);
           if (!options.followSavedProgress || checkedReplacement || reads >= NOVEL_RESUME_CHAPTER_READ_LIMIT
-              || error?.status !== 409 || error.code === "ACCOUNT_CHANGED" || !oldBook?.catalogRevision || !oldBook.sourceRealm) throw error;
+              || error?.status !== 409 || error.code === "ACCOUNT_CHANGED" || !requestedBook?.catalogRevision || !requestedBook.sourceRealm) throw error;
           checkedReplacement = true;
           const book = await readResumeBook(bookId, navigation);
           if (!book) return false;
           const saved = resumableBookProgress(book, navigationProgressRead?.receipt);
           const savedIndex = verifiedSavedChapterIndex(book, saved);
-          if (book.sourceRealm !== oldBook.sourceRealm || !book.catalogRevision || book.catalogRevision === oldBook.catalogRevision || !savedIndex) throw error;
+          if (book.sourceRealm !== requestedBook.sourceRealm || !book.catalogRevision || book.catalogRevision === requestedBook.catalogRevision || !savedIndex) throw error;
           chapterIndex = savedIndex;
           expectedBook = book;
           expectedChapterId = saved.chapterId;
@@ -797,9 +805,9 @@ export function createNovelPage(deps) {
           bookmark: options.bookmark, bookmarkStorage, textMatch: options.textMatch, confirmResumeTarget: options.confirmResumeTarget,
           followSavedProgress: options.followSavedProgress }
       } : null;
-      if (!state.novel.chapter && needsReopen && String(state.novel.book?.id || "") === String(bookId)) {
-        state.novel.catalogNeedsReopen = true;
-        state.novel.catalogError = state.novel.status;
+      if (needsReopen && error.code !== "ACCOUNT_CHANGED" && sameBookSnapshot(requestedBook, previousBook)) {
+        markCatalogObsolete(previousBook, state.novel.status);
+        bookTextSearch.catalogChanged(previousBook, state.novel.status);
       }
       if (!options.bookmarkShelfKey && (!readerVisible || !setReaderNavigationStatus(state.novel.status, "error", failedChapterNavigation))) renderView();
       resumePendingReaderScroll();
@@ -1133,6 +1141,15 @@ export function createNovelPage(deps) {
     return message;
   }
 
+  function markCatalogObsolete(book, message) {
+    state.novel.catalogNeedsReopen = true;
+    state.novel.catalogError = message;
+    cancelChapterRequests();
+    for (const [key, entry] of chapterCache) {
+      if (sameBookSnapshot(book, entry.book)) chapterCache.delete(key);
+    }
+  }
+
   function chapterVersionConflict(message = "书籍或章节版本已变化，请重新打开书籍") {
     return Object.assign(new Error(message), { status: 409 });
   }
@@ -1227,6 +1244,9 @@ export function createNovelPage(deps) {
   function fetchChapterData(bookId, chapterIndex, options = {}) {
     const currentBook = state.novel.book?.id === bookId ? state.novel.book : null;
     const book = options.expectedBook || currentBook;
+    if (state.novel.catalogNeedsReopen && sameBookSnapshot(book, currentBook)) {
+      return Promise.reject(chapterVersionConflict(state.novel.catalogError));
+    }
     const target = sameBookSnapshot(book, currentBook)
       ? [state.novel.chapter, state.novel.prev, state.novel.next]
         .find(chapter => chapter && Number(chapter.index) === Number(chapterIndex)) || catalogChapter(state.novel.chapters, chapterIndex)
@@ -4559,10 +4579,13 @@ export function createNovelPage(deps) {
       state.novel.catalogError = "";
     } catch (error) {
       if (!isCurrent()) return;
-      if (error.status === 409) state.novel.catalogNeedsReopen = true;
+      if (error.status === 409 && error.code !== "ACCOUNT_CHANGED") state.novel.catalogNeedsReopen = true;
       state.novel.catalogError = state.novel.catalogNeedsReopen ? "目录版本或书库来源已变化，请重新打开书籍"
         : error.message || "章节目录读取失败";
-      if (state.novel.catalogNeedsReopen) bookTextSearch.catalogChanged(book, state.novel.catalogError);
+      if (state.novel.catalogNeedsReopen) {
+        markCatalogObsolete(book, state.novel.catalogError);
+        bookTextSearch.catalogChanged(book, state.novel.catalogError);
+      }
     } finally {
       if (!isCurrent()) return;
       catalogController = null;

@@ -1,6 +1,6 @@
 import { captureWebAccount } from "../../platform/accounts/session-context.js";
 
-export function createNovelBookTextSearch({ api, formatNumber }) {
+export function createNovelBookTextSearch({ api, formatNumber, onCatalogConflict }) {
   let session = null;
   let active = null;
 
@@ -113,8 +113,10 @@ export function createNovelBookTextSearch({ api, formatNumber }) {
       if (!owns(view) || view.request !== request) return;
       session.error = error.status === 404 ? "服务暂不支持全书正文搜索，或书籍已移除。" : error.message || "全书正文搜索失败";
       session.retryAfter = after;
-      if (error.status === 409) requireCatalogReopen(session.error);
-      else if (error.status === 404) {
+      if (error.status === 409 && error.code !== "ACCOUNT_CHANGED") {
+        requireCatalogReopen(session.error);
+        onCatalogConflict(view.book, session.error);
+      } else if (error.status === 404) {
         session.items = [];
         session.nextAfter = null;
         session.retryAfter = null;
@@ -140,7 +142,9 @@ export function createNovelBookTextSearch({ api, formatNumber }) {
     try { account = captureWebAccount(); } catch { return; }
     close();
     const bookKey = bookSearchKey(book, account);
-    if (session?.bookKey !== bookKey || session.catalogRevision !== book.catalogRevision) {
+    // A fresh book read may confirm the same revision after a chapter
+    // conflict. Restore the draft, never the rejected results.
+    if (session?.bookKey !== bookKey || session.catalogRevision !== book.catalogRevision || (session.needsReopen && !catalogError)) {
       const reopenDraft = session?.bookKey === bookKey && session.needsReopen ? session.reopenDraft ?? session.query : null;
       session = { bookKey, catalogRevision: book.catalogRevision, reopenDraft, query: "", items: [], nextAfter: null,
         complete: false, error: "", retryAfter: null, needsReopen: false };

@@ -4729,6 +4729,58 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
+      for (const conflictOnHit of [true, false]) {
+        await run(`whole-book text search invalidates ${conflictOnHit ? "cached chapters on match" : "pending prefetch on search"} HTTP 409 ${transport}`, async () => {
+          const query = "chapter 3";
+          const nextPath = url => url.pathname === "/api/novels/A/chapters/2";
+          const search = url => url.pathname === "/api/novels/A/search-text";
+          const prefetch = hold(nextPath);
+          const conflict = hold(conflictOnHit ? url => url.pathname === "/api/novels/A/chapters/3" : search, "目录版本已变化，请刷新目录");
+          conflict.status = 409;
+          const gates = [prefetch, conflict];
+          const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
+          try {
+            await readerTitle(page, "A", 1); await requested(prefetch);
+            const route = page.url();
+            const dialog = page.getByRole("dialog", { name: "搜索全书正文" });
+            const input = dialog.getByRole("searchbox");
+            const openSearch = async () => {
+              await page.getByRole("button", { name: "查找", exact: true }).click();
+              await page.getByRole("button", { name: "搜索全书正文", exact: true }).press("Enter");
+            };
+            await openSearch();
+            await input.fill(query);
+            if (conflictOnHit) {
+              await settle(page, prefetch);
+              const results = hold(search, "", { bookId: "A", sourceRealm: "server:fixture", catalogRevision: "rev-A", query,
+                matches: [{ id: "A-3", index: 3, title: "A Chapter 3", before: "Synthetic A ", match: query, after: " paragraph 1." }], nextAfter: null });
+              gates.push(results);
+              await input.press("Enter"); await requested(results); await settle(page, results);
+              await dialog.getByRole("button", { name: /A Chapter 3/ }).press("Enter");
+            } else await input.press("Enter");
+            await requested(conflict); await settle(page, conflict);
+            assert.equal(new URL(conflict.url, base).searchParams.get("catalogRevision"), "rev-A");
+            if (conflictOnHit) await openSearch();
+            else {
+              assert(await page.evaluate(url => __transport.aborted.includes(url), prefetch.url), "a search conflict must cancel an obsolete prefetch");
+              await finishOld(page, prefetch, ignoreAbort);
+            }
+            assert.equal(await dialog.locator("li").count(), 0, "a rejected match must not reappear on reopening search");
+            assert.equal(await dialog.getByRole("button", { name: "重新打开书籍", exact: true }).count(), 1);
+            await page.keyboard.press("Escape"); await tick(page);
+            const reads = countRequests(nextPath);
+            await page.getByRole("button", { name: "下一章", exact: true }).click(); await tick(page);
+            assert.equal(page.url(), route, "a known obsolete chapter must not replace the current chapter");
+            assert.equal(await page.locator(".novel-reader-paper h1").textContent(), "A Chapter 1");
+            assert.equal(countRequests(nextPath), reads, "navigation must not retry a known obsolete revision");
+            assert.equal(await page.getByRole("button", { name: "重新打开书籍", exact: true }).count(), 1);
+          } finally {
+            for (const gate of gates) { gate.release(); held.delete(gate); }
+            await page.close();
+          }
+        });
+      }
+
       await run(`whole-book text search pages results and jumps to the matched paragraph ${transport}`, async () => {
         const query = "[Needle]+";
         const search = url => url.pathname === "/api/novels/A/search-text" && url.searchParams.get("q") === query;
@@ -4904,7 +4956,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         }
       });
 
-      await run(`whole-book text search recovers an obsolete catalogue after HTTP 409 ${transport}`, async () => {
+      for (const revision of ["rev-A-reimported", "rev-A"]) await run(`whole-book text search recovers an obsolete catalogue after HTTP 409 ${transport} ${revision}`, async () => {
         const query = "Needle";
         const editedQuery = "New needle";
         const search = url => url.pathname === "/api/novels/A/search-text";
@@ -4913,11 +4965,11 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         const first = hold(search, "", result("rev-A"));
         const conflict = hold(url => search(url) && url.searchParams.get("after") === "1", "目录版本已变化，请刷新目录");
         conflict.status = 409;
-        const nextBook = { ...book("A"), title: "Book A reimported", catalogRevision: "rev-A-reimported" };
+        const nextBook = { ...book("A"), title: "Book A reimported", catalogRevision: revision };
         const bookRead = hold(url => url.pathname === "/api/novels/A", "", { book: nextBook, chapterTotal: 3 });
         const catalog = hold(url => url.pathname === "/api/novels/A/catalog", "", { sourceRealm: nextBook.sourceRealm,
           catalogRevision: nextBook.catalogRevision, total: 3, chapters: [1, 2, 3].map(index => chapter("A", index)) });
-        const fresh = hold(url => search(url) && url.searchParams.get("catalogRevision") === nextBook.catalogRevision,
+        const fresh = hold(url => search(url) && url.searchParams.get("q") === editedQuery && url.searchParams.get("catalogRevision") === nextBook.catalogRevision,
           "", result(nextBook.catalogRevision, editedQuery));
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
@@ -4949,6 +5001,8 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await dialog.locator("li").count(), 0, "a restored draft cannot show matches from another catalog revision");
           await tick(page);
           assert.equal(countRequests(search), searchReads, "opening a restored draft must wait for explicit submission");
+          assert(await dialog.getByRole("button", { name: "搜索", exact: true }).isEnabled(),
+            "confirmed book metadata must unblock a fresh search even when the revision string is unchanged");
           await input.press("Enter"); await requested(fresh); await settle(page, fresh);
           assert.equal(await dialog.locator("li").count(), 1, "reopening must permit another search against the current catalogue");
         } finally { for (const gate of [first, conflict, bookRead, catalog, fresh]) { gate.release(); held.delete(gate); } await page.close(); }
