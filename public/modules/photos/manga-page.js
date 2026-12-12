@@ -8,6 +8,7 @@ const FAVORITES_KEY = "fanhao.manga.favorites";
 const PROGRESS_KEY = "fanhao.manga.progress";
 const POSITION_KEY = "fanhao.manga.positions";
 const RECENT_KEY = "fanhao.manga.recent";
+const CHAPTER_VISIT_LIMIT = 32;
 const JOB_STATUS_POLL_INTERVAL_MS = 1200;
 
 export function createMangaPage(deps) {
@@ -65,6 +66,7 @@ export function createMangaPage(deps) {
 
   const updatePolls = new Map();
   const comicRefreshes = new Map();
+  const chapterVisits = new Map();
   let readerOwner = null;
   let readerGeneration = 0;
   let readerView = null;
@@ -211,6 +213,47 @@ export function createMangaPage(deps) {
     if (entry?.standaloneRoute && entry.view === "manga" && entry.mangaComicId === comicId) {
       window.history.replaceState({ ...entry, mangaDirectory: directory }, "");
     }
+  }
+
+  function chapterHistoryEntry(id, chapterIndex) {
+    const entry = window.history.state;
+    return entry?.standaloneRoute && entry.view === "manga" && entry.mangaComicId === id
+      && Number(entry.mangaChapterIndex) === Number(chapterIndex) ? entry : null;
+  }
+
+  function chapterVisitSource() {
+    const { owner, revision } = captureWebAccount();
+    const { comic, chapter } = state.manga;
+    return JSON.stringify([owner, revision, comic.id, comic.site, comic.sourceUrl, comic.createdAt, comic.updatedAt,
+      chapter.index, chapter.slug, chapter.title, chapter.images.length]);
+  }
+
+  function bindChapterVisit() {
+    const entry = chapterHistoryEntry(readerView.comicId, readerView.chapter.index);
+    if (!entry) return;
+    // Popstate already points at the destination when the outgoing reader saves.
+    // Bind the visit once, keeping only an opaque reference in browser history.
+    const key = entry.mangaVisit || globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+    if (!entry.mangaVisit) {
+      try { window.history.replaceState({ ...entry, mangaVisit: key }, ""); }
+      catch { return; }
+    }
+    const source = chapterVisitSource(), previous = chapterVisits.get(key);
+    readerView.visit = previous?.source === source ? previous : { comicId: readerView.comicId, source };
+    chapterVisits.delete(key);
+    chapterVisits.set(key, readerView.visit);
+    if (chapterVisits.size > CHAPTER_VISIT_LIMIT) chapterVisits.delete(chapterVisits.keys().next().value);
+  }
+
+  function readingPositionFor(id, chapterIndex) {
+    const saved = readJsonStorage(mangaHistoryKey(POSITION_KEY), {})?.[id];
+    if (!validChapterIndex(saved?.chapter) || !Number.isInteger(saved.page) || saved.page < 0
+        || !Number.isFinite(saved.ratio) || saved.ratio < 0 || saved.ratio > 1) return null;
+    if (Number(saved.chapter) === Number(chapterIndex)) return saved;
+    // Only fill in a visit displaced by another chapter. Do not revive cleared history.
+    const visit = chapterVisits.get(chapterHistoryEntry(id, chapterIndex)?.mangaVisit);
+    return visit?.position && visit.source === chapterVisitSource()
+      && visit.image === state.manga.chapter.images[visit.position.page]?.url ? visit.position : null;
   }
 
   function revealDirectoryChapter(chapterIndex, focus, fallbackIndex) {
@@ -790,6 +833,7 @@ export function createMangaPage(deps) {
       delete state.manga.updates[comic.id];
       comicRefreshes.delete(comic.id);
       forgetComicState(comic.id);
+      for (const [key, visit] of chapterVisits) if (visit.comicId === comic.id) chapterVisits.delete(key);
       if (state.manga.comic?.id === comic.id || readerOwner?.comicId === comic.id) {
         resetReader();
         state.manga.status = `《${comic.title}》已移入回收区`;
@@ -868,6 +912,7 @@ export function createMangaPage(deps) {
         saveProgress(comic.id, chapter.index);
         renderView({ position: options.restorePosition ? readingPositionFor(comic.id, chapter.index) : null });
         syncRouteAfterNavigation(options);
+        bindChapterVisit();
         if (!options.skipRoute && directory) rememberMangaDirectory(comic.id, directory);
         return state.manga.chapter;
       } catch (error) {
@@ -1898,9 +1943,14 @@ export function createMangaPage(deps) {
       const { index, rect } = readerPageAt(figures, 0, savedIndex);
       savedIndex = index;
       if (!rect.height) return;
-      writeReadingPosition(positionKey, comicId, { chapter: Number(chapter.index), page: index,
+      const saved = { chapter: Number(chapter.index), page: index,
         ratio: Math.round(Math.max(0, Math.min(1, -rect.top / rect.height)) * 1e6) / 1e6,
-        atStart: window.scrollY < 1 || index === 0 && rect.top > 0 });
+        atStart: window.scrollY < 1 || index === 0 && rect.top > 0 };
+      writeReadingPosition(positionKey, comicId, saved);
+      if (view.visit) {
+        view.visit.position = saved;
+        view.visit.image = chapter.images[index].url;
+      }
     };
     const finishRestore = (completed = false) => {
       restoring = false;
@@ -2291,12 +2341,6 @@ function mangaHistoryKey(key) {
 function recentComicIds(key) {
   const values = readJsonStorage(key, []);
   return Array.isArray(values) ? values.filter(id => typeof id === "string") : [];
-}
-
-function readingPositionFor(id, chapterIndex) {
-  const value = readJsonStorage(mangaHistoryKey(POSITION_KEY), {})[id];
-  return value && Number(value.chapter) === Number(chapterIndex) && Number.isInteger(value.page) && value.page >= 0
-    && Number.isFinite(value.ratio) && value.ratio >= 0 && value.ratio <= 1 ? value : null;
 }
 
 function writeReadingPosition(key, id, position) {

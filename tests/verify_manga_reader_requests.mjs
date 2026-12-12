@@ -2074,6 +2074,8 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         await page.getByRole("button", { name: "继续阅读", exact: true }).click();
         await readerTitle(page, "Comic D", "Chapter 2");
         await ready(page);
+        // The title mounts before the next frame restores the saved offset.
+        await tick(page);
         await assertReadingAnchor(page, 7, .35);
         assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fanhao.manga.recent:account%3Amanga-a"))), ["D"]);
         await page.setExtraHTTPHeaders({ "X-Fixture-Owner": "account:manga-b" });
@@ -2112,6 +2114,7 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         await history.getByRole("link", { name: /Comic D.*第 2 话/ }).click();
         await readerTitle(page, "Comic D", "Chapter 2");
         await ready(page);
+        await tick(page);
         await assertReadingAnchor(page, 7, .35);
         await page.goBack();
         await history.getByRole("link", { name: /Comic D/ }).waitFor();
@@ -2253,6 +2256,58 @@ export async function runMangaReaderFixture({ legacyManga = false, legacyHost = 
         assert(work.local.indicator <= 2 && work.local.save <= 2, 'same-page scrolling must reuse the current figure for live measurement');
         assert(work.all.indicator <= 13 && work.all.save <= 13, 'distant jumps must retain bounded figure measurement');
       } finally { readerImageCount = 3; readerImageDimensions = null; readerImageIntrinsic = { width: 800, height: 1400 }; await page.close(); }
+    });
+    await run('reader history: Back and Forward restore distinct visits to chapters of one comic', async () => {
+      readerImageCount = 24; readerImageDimensions = { width: 800, height: 1400 };
+      const page = await newPage({ real: true, route: '/manga/C/read/1' });
+      try {
+        const visit = async (chapter, index, ratio) => {
+          await readerTitle(page, 'Comic C', `Chapter ${chapter}`); await tick(page);
+          assert.equal(await page.evaluate(() => scrollY), 0, 'manual chapter changes start at the beginning');
+          await prepareFitReadingAnchor(page, index, ratio);
+        };
+        const check = async (chapter, index, ratio) => {
+          await readerTitle(page, 'Comic C', `Chapter ${chapter}`); await fitImagesReady(page); await tick(page); await tick(page);
+          const visible = await fitReadingAnchor(page);
+          assert.equal(visible.index, index, 'browser history must return to the page visible in this chapter visit');
+          assert(Math.abs(visible.ratio - ratio) < .005, 'browser history must retain the within-page reading offset');
+          assert.equal(await page.locator('.manga-page-indicator').getAttribute('data-page'), String(index + 1));
+          const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('fanhao.manga.positions:guest')).C);
+          assert.deepEqual([saved.chapter, saved.page], [chapter, index], 'the single persistent position follows the actual reader');
+        };
+        await visit(1, 12, .62);
+        await page.locator('.manga-reader-bar [data-action="next"]').click(); await visit(2, 8, .45);
+        await page.locator('.manga-reader-bar [data-action="previous"]').click(); await visit(1, 4, .28);
+        await page.goBack(); await check(2, 8, .45);
+        await page.goBack(); await check(1, 12, .62);
+        await page.goForward(); await check(2, 8, .45);
+        await page.goForward(); await check(1, 4, .28);
+      } finally { readerImageCount = 3; readerImageDimensions = null; await page.close(); }
+    });
+    for (const change of ['newer saved position', 'cleared progress', 'account revision', 'comic source', 'page image']) await run(`reader history: Back rechecks the ${change}`, async () => {
+      readerImageCount = 16; readerImageDimensions = { width: 800, height: 1400 };
+      const page = await newPage({ real: true, route: '/manga/C/read/1' });
+      let returning;
+      try {
+        await readerTitle(page, 'Comic C', 'Chapter 1'); await prepareFitReadingAnchor(page, 7, .4);
+        await page.locator('.manga-reader-bar [data-action="next"]').click(); await readerTitle(page, 'Comic C', 'Chapter 2');
+        const data = { comic: comic('C'), chapter: chapter('C', 1, readerImageCount, readerImageDimensions) };
+        if (change === 'account revision') await page.evaluate(async () => {
+          const { publishWebAccountChange } = await import('/platform/accounts/session-context.js');
+          publishWebAccountChange('guest');
+        });
+        if (change === 'comic source') data.comic.sourceUrl = 'https://example.invalid/replaced';
+        if (change === 'page image') data.chapter.images[7].url = '/synthetic/C/1/107.svg';
+        returning = hold(url => url.pathname === '/api/manga/C/chapters/1', '', data);
+        await page.goBack(); await requested(returning);
+        if (change === 'cleared progress') await page.evaluate(() => localStorage.removeItem('fanhao.manga.positions:guest'));
+        if (change === 'newer saved position') await page.evaluate(() => {
+          localStorage.setItem('fanhao.manga.positions:guest', JSON.stringify({ C: { chapter: 1, page: 3, ratio: .25, atStart: false } }));
+        });
+        returning.release(); await readerTitle(page, 'Comic C', 'Chapter 1'); await fitImagesReady(page); await tick(page); await tick(page);
+        if (change === 'newer saved position') await assertReadingAnchor(page, 3, .25);
+        else assert.equal(await page.evaluate(() => scrollY), 0, 'an obsolete in-page history position must not move the new reader');
+      } finally { returning?.release(); readerImageCount = 3; readerImageDimensions = null; await page.close(); }
     });
     await run('reader position: live viewport changes retain the visible page through resize and reload', async () => {
       readerImageCount = 40; readerImageDimensions = { width: 800, height: 1400 };
