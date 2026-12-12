@@ -39,6 +39,32 @@ function deferredApi({ ignoreAbort = false } = {}) {
   return { api, calls, peak: () => peak };
 }
 
+async function verifyLatestSearchWarmup() {
+  const transport = deferredApi({ ignoreAbort: true });
+  const search = createSearchRequestService({ api: transport.api, filter: () => "all", pageSize: () => 48, sort: () => "releaseDesc" });
+  const reads = Array.from({ length: 18 }, (_, i) => search.prefetch("query-" + (i + 1)));
+  assert.equal(transport.calls.length, 2);
+  const second = { works: [{ id: "second" }] };
+  transport.calls[1].resolve(second);
+  await flush();
+  const latest = transport.calls[2];
+  assert.equal(new URL(latest.path, "http://fixture").searchParams.get("q"), "query-18",
+    "the next free slot must serve the final input instead of discarded prefixes");
+  assert.equal(await search.prefetch("query-2"), second, "backspacing can still reuse a completed suggestion");
+  assert.equal(transport.calls[0].signal.aborted, false, "each active transport keeps its slot");
+  const result = { works: [{ id: "last" }] };
+  latest.resolve(result);
+  transport.calls[0].resolve({ works: [] });
+  await flush();
+  assert.equal(transport.calls.length, 3, "no queued intermediate query should reach the server");
+  assert.equal(transport.peak(), 2);
+  const settled = await Promise.all(reads);
+  assert.ok(settled.slice(2, -1).every(value => value === null), "discarded queries release their listeners");
+  assert.equal(await search.fetchPage("query-18"), result);
+  assert.equal(transport.calls.length, 3, "submitting the latest warmed input must reuse the same response");
+  search.cancel();
+}
+
 async function verifySearchDeadlines() {
   const original = { setTimeout, clearTimeout };
   const timers = new Map();
@@ -952,6 +978,7 @@ async function verifyCatalogRequests() {
 await verifyPrefetchBudget();
 await verifyPlaybackPrefetch();
 await verifySearchRequests();
+await verifyLatestSearchWarmup();
 await verifySearchDeadlines();
 verifyWorkSearchComposition();
 await verifySearchPaginationOwnership();

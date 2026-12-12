@@ -27,7 +27,7 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
     const normalized = String(query || "").trim();
     if (!normalized) return Promise.resolve(null);
     const request = requestFor(normalized, 0, overrides);
-    return prefetchCache.prefetch(request.key, (signal) => api(request.path, { signal }))
+    return prefetchCache.prefetch(request.key, (signal) => api(request.path, { signal }), { latestOnly: true })
       .then((result) => result.data);
   }
 
