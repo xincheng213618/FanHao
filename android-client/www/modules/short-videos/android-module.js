@@ -1,5 +1,5 @@
-import { createShortVideoViews } from "./index.js?v=assets-3f73b03c298d";
-import { DEFAULT_SORT, FOLLOWING_AUTHOR_SORT_OPTIONS, SHORT_VIDEO_SORT_OPTIONS, normalizeFollowingAuthorFilter, normalizeFollowingAuthorSort, normalizeSearchTab, normalizeSortForSource, normalizeSource } from "./shared.js?v=assets-3f73b03c298d";
+import { createShortVideoViews } from "./index.js?v=assets-96f7718b4c88";
+import { DEFAULT_SORT, FOLLOWING_AUTHOR_SORT_OPTIONS, SHORT_VIDEO_SORT_OPTIONS, normalizeFollowingAuthorFilter, normalizeFollowingAuthorSort, normalizeSearchTab, normalizeSortForSource, normalizeSource } from "./shared.js?v=assets-96f7718b4c88";
 
 const sortDialogClosers = new WeakMap();
 

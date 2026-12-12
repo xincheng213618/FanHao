@@ -1,5 +1,5 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-3f73b03c298d";
-import { clearCachedJsonByPrefixes } from "../../../../js/cache.js?v=assets-3f73b03c298d";
+import { fetchJson } from "../../../../js/api.js?v=assets-96f7718b4c88";
+import { clearCachedJsonByPrefixes } from "../../../../js/cache.js?v=assets-96f7718b4c88";
 import { accountChangedError, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
 
 export const FAVORITE_FOLDER_RETRY_DELAYS_MS = Object.freeze([180]);
