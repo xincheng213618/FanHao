@@ -7,7 +7,9 @@ sources:
   - public/modules/music/actions.js
   - public/modules/music/format.js
   - public/modules/music/music-page.js
+  - android-client/www/modules/music/music-list-pagination.js
   - src/modules/music/server/store.js
+  - src/modules/music/server/track-query.js
   - src/modules/music/server/played-track-page.js
   - src/modules/music/server/schema.js
   - src/modules/music/server/helpers.js
@@ -23,6 +25,7 @@ sources:
   - tests/verify_music_track_projection.mjs
   - tests/verify_music_search_deduplication.mjs
   - tests/verify_music_reader_requests.mjs
+  - tests/verify_android_music_requests.mjs
   - tests/verify_music_active_catalogue.mjs
   - tests/verify_music_facet_cache.mjs
   - tests/verify_music_summary_reuse.mjs
@@ -57,6 +60,21 @@ sources:
 | 收藏或评分 | 至少 4,096 首歌，页末位置和状态表行数均不超过 1,024。取开头一段按标题排列的歌曲，合并有状态的歌曲，按行号去重，再用原排序规则选出当前页。 |
 
 标题范围在页末位置上再多取状态表行数和 64 条，防止有状态的曲目与标题结果重叠。该范围加上状态表行数超过总数的四分之一时，沿用原查询。索引计划不符、无法确认专辑或标题的并列边界时也回到原查询。检查覆盖缺失关联、同名、空时间、跨页和页内状态更新。
+
+## 翻页期间歌曲顺序变化
+
+假如首屏已有 120 首歌，此时第 121 首因评分提高移到第一位，直接从第 121 首继续取就会重复原来的第 120 首，并漏掉刚被提升的歌。
+
+服务端在同一个 SQLite 快照中读取列表版本 `catalogueRevision`、总数和当前页。客户端只比较版本是否相同。影响顺序或筛选的状态版本与对应写入在一个事务中提交。普通歌手、专辑和无状态筛选的标题列表仍沿用扫描版本。
+
+| 列表 | 影响分页的状态 |
+| --- | --- |
+| 最近播放、常听歌曲、还没听过 | 播放次数和历史时间。清空历史也会改变版本。 |
+| 我喜欢、高分精选、按收藏或评分排序 | 收藏、评分和用于并列排序的更新时间。保存进度也可能改变顺序。 |
+| 待评分、普通收藏或最低分筛选 | 收藏或评分。纯位置上报不会改变筛选成员。 |
+| 重温收藏 | 播放与收藏状态、同一播放时间下的更新时间，以及符合 30 天规则的歌曲总数。跨过时间边界后，即使没有新写入也能发现歌曲加入。 |
+
+智能歌单详情与带 `smart` 的曲目查询都按歌单规则选择版本。追加时若发现版本变化，Web 和 Android 会沿用原歌单和搜索词，从第一页重新读取到本次请求的范围或末页。重读过程中再遇变化，最多尝试三轮。只有同一版本的结果才会一起显示。失败时保留原列表，已经在播放的队列不随重读替换。
 
 ## 时长排序
 

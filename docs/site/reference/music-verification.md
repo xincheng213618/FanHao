@@ -7,6 +7,7 @@ sources:
   - package.json
   - android-client/scripts/sync-cache-version.mjs
   - src/modules/music/server/store.js
+  - src/modules/music/server/track-query.js
   - src/modules/music/server/runtime.js
   - src/modules/music/server/scan-service.js
   - src/modules/music/server/scan-worker-client.js
@@ -19,6 +20,7 @@ sources:
   - tests/verify_music_track_projection.mjs
   - tests/verify_music_state_filter.mjs
   - android-client/www/modules/music/music-views.js
+  - android-client/www/modules/music/music-list-pagination.js
   - tests/verify_android_music_playlist_requests.mjs
   - public/modules/music/music-page.js
   - public/modules/music/actions.js
@@ -115,6 +117,15 @@ Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多
 | `npm run verify:music-track-projection` | 核对曲目列表的字段、关联、兼容回退及不同排序下的完整结果。 |
 
 歌词、状态筛选、空页和时长排序都在 `verify:music-scale` 中。汇总和筛选缓存另有独立入口。查询检查使用私有 SQLite 与合成元数据，计时只用于诊断。恢复宽记录读取应超出分页或简介字节预算，恢复逐项查找应超出关联次数预算。排序测试也对比同一明确顺序下无索引的完整响应和原生错误，停用新索引应超出访问预算。
+
+### 翻页与状态写入交错
+
+对照[翻页期间歌曲顺序变化](../architecture/music-search.md#翻页期间歌曲顺序变化)检查以下场景。
+
+- `node tests/verify_music_played_sort.mjs` 通过两个连接在分页之间写入状态，核对第 121 首提前、原末行重复、移除收藏后空尾页，以及七类智能歌单的版本。
+- `node tests/verify_music_active_catalogue.mjs` 让时间越过重温收藏的 30 天边界。成员变化才需要刷新，单纯推进时钟仍可续页。
+- `node tests/verify_music_reader_requests.mjs --case="list more smart playlist refresh"` 覆盖直接进入歌单和带搜索词的歌单。重读期间再次换版、错歌单或错关键词时，原队列仍可播放。
+- `node tests/verify_android_music_requests.mjs` 核对换版重读、旧服务的扫描时间、搜索词与页起点，以及切换歌单或账号后的迟到响应。
 
 ## Android 界面和播放
 
