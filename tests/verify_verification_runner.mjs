@@ -1244,6 +1244,14 @@ for (const file of ['verify_web_player_lifecycle', 'verify_web_player_plyr', 've
   assert.equal(fullCommands.filter(command => command === `node tests/${file}.mjs`).length, 1, 'focused Web browser checks must run once in full verification');
 }
 assert.deepEqual(selectScripts(['tests/verify_manga_lookup_performance.mjs']).scripts, ['verify:manga-lookup', 'verify:manga', 'verify:imports']);
+const collectorPlan = selectScripts(['tests/fixtures/manga-collector-schema.mjs']);
+assert.deepEqual(collectorPlan.unknownSourceFiles, []);
+const collectorCommands = expandCommands(collectorPlan.scripts, webPackageScripts);
+for (const name of ['manga_download_metadata', 'manga_lookup_performance', 'manga_metadata_file_cache', 'manga_comic_statement_cache',
+  'manga_summary_read_budget', 'manga_detail_first_images', 'manga_list_worker', 'image_query_correctness']) {
+  assert(collectorCommands.includes('node tests/verify_' + name + '.mjs'), 'collector fixture must cover ' + name);
+}
+assert.deepEqual(selectScripts(['tests/verify_manga_list_worker.mjs']).scripts, ['verify:manga-list-worker', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_manga_metadata_file_cache.mjs']).scripts, ['verify:manga-metadata-cache', 'verify:manga', 'verify:imports']);
 assert.equal(webPackageScripts['verify:manga-metadata-cache'], 'node tests/verify_manga_metadata_file_cache.mjs');
 assert(expandCommands(['verify:manga-lookup'], webPackageScripts).includes('node tests/verify_manga_metadata_file_cache.mjs'), 'manga lookup retains its file metadata cache gate');

@@ -259,6 +259,8 @@ const RULES = [
   [/^tests\/verify_music_progress_(?:writer|clients|order)\.mjs$/, ['verify:music-progress', 'verify:imports']],
   [/^tests\/verify_music_progress_requests\.mjs$/, ['verify:music-progress-browser', 'verify:music-progress', 'verify:imports']],
   [/^tests\/verify_manga_lookup_performance\.mjs$/, ['verify:manga-lookup', 'verify:manga', 'verify:imports']],
+  [/^tests\/fixtures\/manga-collector-schema\.mjs$/, ['verify:manga-download', 'verify:manga-lookup', 'verify:manga-list-worker', 'verify:image-query', 'verify:imports']],
+  [/^tests\/verify_manga_list_worker\.mjs$/, ['verify:manga-list-worker', 'verify:imports']],
   [/^tests\/verify_manga_metadata_file_cache\.mjs$/, ['verify:manga-metadata-cache', 'verify:manga', 'verify:imports']],
   [/^tests\/(?:verify_manga_comic_statement_cache\.mjs|fixtures\/manga-comic-reader-before-cache\.txt)$/, ['verify:manga-comic-statements', 'verify:manga-summary-reads', 'verify:imports']],
   [/^tests\/verify_manga_summary_read_budget\.mjs$/, ['verify:manga-summary-reads', 'verify:manga', 'verify:imports']],

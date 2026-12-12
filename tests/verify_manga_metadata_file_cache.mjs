@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mangaCollectorSchema } from "./fixtures/manga-collector-schema.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -91,9 +92,7 @@ for (const method of ["get", "all"]) StatementSync.prototype[method] = function 
 let writer;
 try {
   writer = new DatabaseSync(dbPath); handles.add(writer);
-  const collector = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8");
-  const schema = /    schema = """([\s\S]*?)    """/u.exec(collector)?.[1];
-  assert(schema?.includes("CREATE TABLE IF NOT EXISTS manga_comics"));
+  const schema = mangaCollectorSchema();
   writer.exec("PRAGMA journal_mode=WAL"); writer.exec(schema);
   const current = service(factory), previous = service(previousFactory);
   const first = addBook("smtt6_cache_contract", 1);

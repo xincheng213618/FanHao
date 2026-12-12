@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mangaCollectorSchema } from "./fixtures/manga-collector-schema.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,9 +14,7 @@ assert.equal(createHash("sha256").update(baseline).digest("hex"), "9048fedabc06e
 const previousFactory = (await import("data:text/javascript;base64," + Buffer.from(baseline).toString("base64"))).createMangaDatabaseReader;
 assert(process.argv.slice(2).every(value => value === "--legacy-comic-statements"));
 const factory = process.argv.includes("--legacy-comic-statements") ? previousFactory : createMangaDatabaseReader;
-const collector = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8");
-const schema = /    schema = """([\s\S]*?)    """/u.exec(collector)?.[1];
-assert(schema?.includes("CREATE TABLE IF NOT EXISTS manga_comics"), "use the actual collector schema");
+const schema = mangaCollectorSchema();
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-manga-comic-statements-"));
 const files = new Set(), handles = new Set(), statementSql = new WeakMap(), stats = new Map();
 const originals = { prepare: DatabaseSync.prototype.prepare, get: StatementSync.prototype.get, stat: fs.statSync };

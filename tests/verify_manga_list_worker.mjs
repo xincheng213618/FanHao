@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mangaCollectorSchema } from "./fixtures/manga-collector-schema.mjs";
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
@@ -60,9 +61,7 @@ async function verifyWorkerRoute() {
   const writer = new DatabaseSync(databasePath);
   databases.add(writer);
   writer.exec("PRAGMA journal_mode=WAL");
-  const collector = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8");
-  const schema = /    schema = """([\s\S]*?)"""/u.exec(collector)?.[1];
-  assert.ok(schema?.includes("CREATE TABLE IF NOT EXISTS manga_comics"));
+  const schema = mangaCollectorSchema();
   writer.exec(schema);
 
   function addBook(name, title, { managed = false, manifest = true, source = name, downloaded = 1 } = {}) {

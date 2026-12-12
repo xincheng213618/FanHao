@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mangaCollectorSchema } from "./fixtures/manga-collector-schema.mjs";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -39,9 +40,7 @@ assert.equal(disabledSource.replace("      const covers = null;", bulkCall), cur
 const disabledFactory = await serviceFactory(disabledSource);
 assert(process.argv.slice(2).every(value => ["--legacy-detail-first-images", "--detail-cover-benchmark"].includes(value)));
 const testedFactory = process.argv.includes("--legacy-detail-first-images") ? disabledFactory : createMangaService;
-const collector = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-const schema = /    schema = """([\s\S]*?)    """/u.exec(collector)?.[1];
-assert(schema?.includes("CREATE TABLE IF NOT EXISTS manga_images"));
+const schema = mangaCollectorSchema();
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-manga-detail-first-"));
 const files = new Set(), directories = new Set([root]), handles = new Set(), statements = new WeakMap();

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mangaCollectorSchema } from "./fixtures/manga-collector-schema.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
@@ -40,9 +41,7 @@ const diagnose = process.argv.includes("--diagnose");
 const legacyRef = "1f6ddf213f0fbab4d417fdf61636b957d1909338";
 const factory = legacy ? await legacyFactory() : forceUncachedFirstImages ? (await uncachedFirstImageModules()).factory : currentFactory;
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-manga-lookups-"));
-const collector = fs.readFileSync(path.resolve(import.meta.dirname, "../tools/manga_collector.py"), "utf8");
-const schema = /    schema = """([\s\S]*?)    """/.exec(collector)?.[1];
-assert.ok(schema?.includes("CREATE TABLE IF NOT EXISTS manga_comics"), "use the actual collector schema");
+const schema = mangaCollectorSchema();
 const ownedDirectories = [];
 const handles = new Set();
 const originalPrepare = DatabaseSync.prototype.prepare;

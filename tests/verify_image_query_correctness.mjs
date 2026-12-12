@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mangaCollectorSchema } from "./fixtures/manga-collector-schema.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1004,9 +1005,7 @@ function verifyImagePaginationContract() {
     duringMangaRead = () => { mangaGeneration++; };
     const mangaRace = request(mangaRaceLibrary, "mode=manga");
     assert.notEqual(request(mangaRaceLibrary, "mode=manga").listRevision, mangaRace.listRevision, "manga invalidation during publication yields an unstable token");
-    const collectorSource = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8");
-    const mangaSchema = /    schema = """([\s\S]*?)    """/u.exec(collectorSource)?.[1];
-    assert.ok(mangaSchema?.includes("CREATE TABLE IF NOT EXISTS manga_comics"));
+    const mangaSchema = mangaCollectorSchema();
     const mangaDbPath = path.join(temporary, "manga-collector.sqlite");
     const mangaWriter = new DatabaseSync(mangaDbPath); mangaWriter.exec("PRAGMA journal_mode=WAL"); mangaWriter.exec(mangaSchema);
     mangaWriter.prepare("INSERT INTO manga_comics(cache_key,dir_name,site,title,source_url,updated_at) VALUES(?,?,?,?,?,?)")

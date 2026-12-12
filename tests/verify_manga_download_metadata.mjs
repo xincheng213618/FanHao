@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mangaCollectorSchema } from "./fixtures/manga-collector-schema.mjs";
 import { execFileSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
@@ -24,9 +25,10 @@ const originalRealpathSync = fs.realpathSync;
 const originalStatSync = fs.statSync;
 const { realpath: originalRealpath, stat: originalStat } = fs.promises;
 const originalPrepare = DatabaseSync.prototype.prepare;
-const collector = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8");
-const schema = /    schema = """([\s\S]*?)    """/.exec(collector)?.[1];
-assert.ok(schema?.includes("CREATE TABLE IF NOT EXISTS manga_comics"));
+const schema = mangaCollectorSchema();
+const windowsSource = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8").replace(/\r?\n/g, "\r\n");
+assert.equal(mangaCollectorSchema(windowsSource), schema, "Windows checkouts must produce the same Python SQL");
+assert.ok(!schema.includes("\r"), "the collector feeds Python-normalized SQL to SQLite");
 let measurement = null;
 const metrics = [];
 
