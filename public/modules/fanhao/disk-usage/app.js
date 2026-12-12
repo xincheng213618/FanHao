@@ -48,6 +48,7 @@ const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bm
 const MIN_TREEMAP_TILE_AREA = 72;
 const TREE_LIMIT = 1400;
 const DIRECTORY_PAGE_SIZE = 600;
+const DIRECTORY_VISIT_LIMIT = 32;
 const SEARCH_LIMIT = 120;
 const SEARCH_PARALLEL_DRIVES = 3;
 const SCAN_RECEIPT_TIMEOUT_MS = 15_000;
@@ -57,6 +58,8 @@ let summaryRequest = null;
 let treeRequest = null;
 let directoryRequest = null;
 let directoryPage = null;
+let directoryVisitKey = "";
+const directoryVisits = new Map();
 let searchResult = null;
 let pathActionVersion = 0;
 let startingScanDriveId = "";
@@ -194,6 +197,41 @@ function restoreLocation() {
   });
 }
 
+// Keep only coordinates in this document. A history entry carries an
+// opaque key, never the directory contents or additional filesystem paths.
+function rememberDirectoryPosition() {
+  if (!directoryVisitKey) return;
+  directoryVisits.delete(directoryVisitKey);
+  if (state.contentView !== "list" || els.pathSearch.value.trim() || !state.cacheScanId || !directoryPage?.items.length) return;
+  const focused = document.activeElement;
+  const index = Array.prototype.indexOf.call(els.entryList.children, focused);
+  const list = els.entryList.getBoundingClientRect();
+  const row = index < 0 ? null : focused.getBoundingClientRect();
+  const visible = row && row.top < list.bottom && row.bottom > list.top;
+  directoryVisits.set(directoryVisitKey, {
+    drive: state.selectedDriveId, path: state.tree.path, scanId: state.cacheScanId,
+    offset: directoryPage.offset, total: directoryPage.total, scrollTop: els.entryList.scrollTop,
+    index: visible ? index : -1, relativeTop: visible ? row.top - list.top : 0,
+    keyboard: visible && focused.matches(":focus-visible")
+  });
+  if (directoryVisits.size > DIRECTORY_VISIT_LIMIT) directoryVisits.delete(directoryVisits.keys().next().value);
+}
+
+function directoryReturn(drive, path, historyMode) {
+  if (historyMode === "replace") return directoryVisits.get(history.state?.diskUsageVisit);
+  if (state.selectedDriveId !== drive.id || state.tree?.node?.parentPath !== path) return;
+  return [...directoryVisits.values()].findLast(visit => visit.drive === drive.id && visit.path === path);
+}
+
+function restoreDirectoryPosition(visit, focus) {
+  const row = els.entryList.children[visit.index];
+  els.entryList.scrollTop = visit.scrollTop;
+  if (!row) return;
+  // Long names can wrap differently after a change in viewport width.
+  els.entryList.scrollTop += row.getBoundingClientRect().top - els.entryList.getBoundingClientRect().top - visit.relativeTop;
+  if (focus && visit.keyboard) row.focus({ preventScroll: true });
+}
+
 function writeLocation(drive, path, historyMode) {
   const url = new URL(window.location.href);
   const params = new URLSearchParams({ drive: drive.id });
@@ -202,9 +240,14 @@ function writeLocation(drive, path, historyMode) {
   const query = els.pathSearch.value.trim();
   if (query) params.set("q", query);
   url.hash = params.toString();
-  if (url.href === window.location.href) return;
-  if (historyMode === "replace") history.replaceState(history.state, "", url);
-  else history.pushState(history.state, "", url);
+  const same = url.href === window.location.href;
+  const replace = same || historyMode === "replace";
+  const saved = replace && history.state?.diskUsageVisit;
+  directoryVisitKey = typeof saved === "string" && saved ? saved : Math.random().toString(36).slice(2);
+  if (same && saved === directoryVisitKey) return;
+  const entry = { ...history.state, diskUsageVisit: directoryVisitKey };
+  if (replace) history.replaceState(entry, "", url);
+  else history.pushState(entry, "", url);
 }
 
 function reloadTree(drive) {
@@ -220,6 +263,10 @@ function treeLocationKey(background) {
 
 async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "push", fallbackToRoot = false, background = false, message = "", search = null } = {}) {
   if (!drive) return;
+  if (!background) rememberDirectoryPosition();
+  const visit = !background && !search?.query && directoryReturn(drive, targetPath, historyMode);
+  const originalFocus = document.activeElement;
+  const originalView = state.contentView;
   treeRequest?.abort();
   const request = new AbortController();
   const initialLocation = treeLocationKey(background);
@@ -270,6 +317,14 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
             && (fromLink || tree.path.replaceAll("\\", "/") === requested.replaceAll("\\", "/"))));
     }
     if (!isCurrent()) return;
+    const restore = visit && visit.drive === drive.id && visit.path === tree.path
+      && visit.scanId === tree.cache?.scanId && visit.total === (tree.childCount ?? tree.children.length);
+    const page = directorySlice(tree, restore ? visit.offset : 0);
+    if (restore) {
+      await completeDirectoryPage(tree, drive, page, request.signal);
+      if (!isCurrent()) return;
+    }
+    const restoreFocus = document.activeElement === originalFocus;
     settled = true;
     if (state.selectedDriveId !== drive.id) {
       state.selectedDriveId = drive.id;
@@ -284,7 +339,11 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
       resetSearch();
     }
     writeLocation(drive, tree.path || drive.root, historyMode);
-    renderCurrentView();
+    renderCurrentView(page);
+    if (restore && state.contentView === originalView) {
+      setContentView("list");
+      restoreDirectoryPosition(visit, restoreFocus);
+    }
     if (message) showStatus(message);
     const query = els.pathSearch.value.trim();
     if (query && !background) {
@@ -330,15 +389,11 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
   }
 }
 
-function renderCurrentView() {
+function renderCurrentView(page = directorySlice(state.tree)) {
   renderBreadcrumb();
   renderFolderSummary();
   renderTreemap();
-  const { children = [], childCount, cache } = state.tree || {};
-  directoryPage = {
-    items: children.slice(0, DIRECTORY_PAGE_SIZE), offset: 0,
-    total: cache?.scanId && childCount != null ? childCount : children.length
-  };
+  directoryPage = page;
   if (!els.pathSearch.value.trim()) renderDirectoryPage();
   renderScanStatus(selectedDrive());
 }
@@ -537,42 +592,52 @@ function renderDirectoryPage() {
   renderEntries(directoryPage?.items || [], "当前目录", "", directoryPage);
 }
 
+function directorySlice(tree, offset = 0) {
+  const { children, childCount, cache } = tree;
+  const total = cache?.scanId && childCount != null ? childCount : children.length;
+  return { items: children.slice(offset, offset + DIRECTORY_PAGE_SIZE), offset, total };
+}
+
+// The map owns a prefix. Read only the missing part of a page, including
+// when returning from a child folder, without expanding the map again.
+async function completeDirectoryPage(tree, drive, page, parentSignal, previous = []) {
+  const { children, path, cache } = tree;
+  const start = page.offset + page.items.length;
+  const end = Math.min(page.total, page.offset + DIRECTORY_PAGE_SIZE);
+  if (start >= end) return;
+  const params = new URLSearchParams({
+    drive: drive.id, path, scanId: cache.scanId, depth: "1",
+    offset: String(start), limit: String(end - start)
+  });
+  const result = await readCache(signal => api(`/api/disk-usage/tree?${params}`, { signal, cache: "no-store" }), parentSignal);
+  requireCacheData(result?.drive?.id === drive.id && result.path === path && result.node?.path === path
+    && result.cache?.scanId === cache.scanId && result.offset === start && result.childCount === page.total
+    && validEntries(result.children) && result.children.length === end - start);
+  const seen = new Set([...children, ...previous].map(item => item.path));
+  for (const item of result.children) {
+    requireCacheData(item.parentPath === path && !item.aggregate && !seen.has(item.path));
+    seen.add(item.path);
+    page.items.push(item);
+  }
+}
+
 async function changeDirectoryPage(direction) {
   if (!directoryPage || treeRequest || directoryRequest || els.pathSearch.value.trim()) return;
   const { total } = directoryPage;
   const offset = directoryPage.offset + direction * DIRECTORY_PAGE_SIZE;
   if (offset < 0 || offset >= total) return;
-  const end = Math.min(total, offset + DIRECTORY_PAGE_SIZE);
-  const drive = selectedDrive();
-  const { children, path, cache } = state.tree;
-  const items = children.slice(offset, end);
+  const page = directorySlice(state.tree, offset);
   const trigger = direction > 0 ? els.entryNext : els.entryPrevious;
   hideContextMenu();
   directoryStatus();
-  // The map already owns a prefix. Fetch only the part of this page
-  // outside it, without re-expanding the tree or accumulating old pages.
-  const start = offset + items.length;
-  if (start < end) {
+  if (page.items.length < Math.min(total - offset, DIRECTORY_PAGE_SIZE)) {
     const request = directoryRequest = new AbortController();
-    const params = new URLSearchParams({
-      drive: drive.id, path, scanId: cache.scanId, depth: "1",
-      offset: String(start), limit: String(end - start)
-    });
     directoryStatus("正在读取目录…");
     els.entryList.setAttribute("aria-busy", "true");
     updateDirectoryControls();
     try {
-      const page = await readCache(signal => api(`/api/disk-usage/tree?${params}`, { signal, cache: "no-store" }), request.signal);
+      await completeDirectoryPage(state.tree, selectedDrive(), page, request.signal, directoryPage.items);
       if (request !== directoryRequest) return;
-      requireCacheData(page?.drive?.id === drive.id && page.path === path && page.node?.path === path
-        && page.cache?.scanId === cache.scanId && page.offset === start && page.childCount === total
-        && validEntries(page.children) && page.children.length === end - start);
-      const seen = new Set([...children, ...directoryPage.items].map(item => item.path));
-      for (const item of page.children) {
-        requireCacheData(item.parentPath === path && !item.aggregate && !seen.has(item.path));
-        seen.add(item.path);
-        items.push(item);
-      }
       directoryStatus();
     } catch (error) {
       if (request !== directoryRequest) return;
@@ -588,7 +653,7 @@ async function changeDirectoryPage(direction) {
     }
   }
   const focusRows = document.activeElement === trigger;
-  directoryPage = { items, offset, total };
+  directoryPage = page;
   renderDirectoryPage();
   if (focusRows) els.entryList.querySelector(".entry-row")?.focus({ preventScroll: true });
 }

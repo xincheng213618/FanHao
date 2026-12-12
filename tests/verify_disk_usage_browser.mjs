@@ -186,7 +186,7 @@ async function verifyDirectoryPages(browser) {
       const childCount = path === drive.root ? 2003 : 0;
       const children = Array.from({ length: Math.min(limit, childCount - offset) }, (_, index) => item(offset + index + 1));
       const result = {
-        cache: drive.cache, drive, offset, childCount, path, children,
+        cache: window.replacementCache || drive.cache, drive, offset, childCount, path, children,
         hiddenCount: childCount - offset - children.length,
         node: { path, parentPath: path === drive.root ? "" : drive.root, isDirectory: true, size: childCount }
       };
@@ -281,12 +281,53 @@ async function verifyDirectoryPages(browser) {
     await query.fill("");
     await checkPage(1801, 2003);
     await previous.click();
-    await rows.first().click();
+    const chosen = rows.nth(87);
+    await chosen.focus();
+    const originalTop = await page.locator("#entryList").evaluate(list => list.scrollTop);
+    assert(originalTop > 0);
+    await page.keyboard.press("Enter");
     await page.waitForFunction(() => !document.querySelector("#entryList .entry-row"));
     assert.equal(await page.evaluate(() => folderReads.at(-2).signal.aborted), true);
     await page.evaluate(() => folderReads.at(-2).release());
     assert.equal(await rows.count(), 0);
     assert.equal(await next.isHidden(), true);
+    const resume = async () => {
+      await page.waitForFunction(() => folderReads.at(-1).offset === 1800 || Boolean(document.querySelector(".entry-name")));
+      assert.equal(await page.evaluate(() => folderReads.at(-1).offset), 1800, "return to the saved page outside the map prefix");
+      await page.evaluate(() => folderReads.at(-1).release());
+      await page.waitForFunction(() => document.querySelector(".entry-name")?.textContent === "folder-1801");
+      await checkPage(1801, 2003);
+      assert.equal(await chosen.evaluate(row => row === document.activeElement), true);
+      assert.equal(await page.locator("#entryList").evaluate(list => list.scrollTop), originalTop);
+    };
+    await page.goBack();
+    await resume();
+    await page.goForward();
+    await page.waitForFunction(() => !document.querySelector(".entry-name"));
+    await page.goBack();
+    await page.waitForFunction(() => folderReads.at(-1).offset === 1800);
+    await page.evaluate(() => { window.staleVisit = folderReads.at(-1); });
+    await page.goForward();
+    await page.waitForFunction(() => staleVisit.signal.aborted && !document.querySelector("#treemap").hasAttribute("aria-busy"));
+    await page.evaluate(() => staleVisit.release());
+    assert.equal(await rows.count(), 0, "a late page cannot restore a previous history entry");
+    await page.locator("#upButton").click();
+    await resume();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => !document.querySelector(".entry-name"));
+    await page.goBack();
+    await page.waitForFunction(() => folderReads.at(-1).offset === 1800);
+    await page.locator("#listViewTab").focus();
+    await page.evaluate(() => folderReads.at(-1).release());
+    await page.waitForFunction(() => document.querySelector(".entry-name")?.textContent === "folder-1801");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "listViewTab", "a later focus choice wins");
+    await chosen.click();
+    await page.waitForFunction(() => !document.querySelector(".entry-name"));
+    await page.evaluate(() => { window.replacementCache = { scanId: "replacement" }; });
+    await page.goBack();
+    await page.waitForFunction(() => Boolean(document.querySelector(".entry-name")));
+    await checkPage(1, 600);
+    assert.equal(await page.evaluate(() => folderReads.at(-1).offset), 0, "do not reuse ranks after a new scan");
     console.log("PASS disk directory paging: 2003 entries, 600 mounted, partial reads, timeout, scan ownership, search and navigation");
   } finally { await page.close(); }
 }
