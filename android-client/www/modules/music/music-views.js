@@ -621,6 +621,7 @@ export function createMusicViews(deps) {
     routeControlFocus = null;
     controlFocus.retain(focusIntent);
     let routeCurrent = () => false;
+    const previousList = batchListOwner;
     try {
       retireBatchList();
       ownsBatchPlaybackQueue();
@@ -640,7 +641,18 @@ export function createMusicViews(deps) {
         && playReportSession === initialPlaybackSession;
       isListCurrent.signal = renderGuard?.signal;
       ensureAudio();
+      const wasLibrary = state.mode === "library" && !state.query;
       applyRouteParams(params);
+      // A new list cannot inherit the last page's rows or pagination cursor.
+      const sameSource = previousList?.sourceUrl === activeUrl && isAccountOwnerCurrent(previousList.account);
+      if (!sameSource || previousList.key !== batchListKey()) {
+        state.data = null;
+        state.hasMore = false;
+        state.loading = true;
+        state.status = "正在读取音乐库";
+        collectionDataOwner = null;
+        if (!sameSource || !wasLibrary || state.mode !== "library" || state.query) clearIdlePreview();
+      }
       routeCurrent = () => isCurrent() && !isCurrent.signal?.aborted;
       controlFocus.bind(focusIntent, routeCurrent);
       setActiveBottom("music");
@@ -743,6 +755,7 @@ export function createMusicViews(deps) {
       ? { ...emptyLyricSearch(), loading: true }
       : emptyLyricSearch();
     if (lyricOnlySearch) {
+      state.loading = false;
       state.status = "";
       state.data = { ...(state.data || {}), query: state.query, tracks: [], rawTracks: [], rawLoaded: 0, total: 0, hasMore: false };
       renderShell();
@@ -787,6 +800,7 @@ export function createMusicViews(deps) {
       if (!isSearchCurrent()) return;
       state.loading = false;
       state.status = error?.message || "音乐库读取失败";
+      if (!state.data) clearIdlePreview();
       if (collectionQuery && mode === "smart") collectionSearchError = state.status;
       renderShell();
     } finally {
@@ -3387,20 +3401,25 @@ export function createMusicViews(deps) {
   function renderCollectionSearchResults({ tracks, current, indices }) {
     const playlist = state.mode === "playlist";
     let content;
-    if (collectionSearchRequest || collectionSearchError || !current) {
+    const failedFirstPage = !state.data && !state.loading && !collectionSearchRequest && !collectionSearchError;
+    if (collectionSearchRequest || collectionSearchError || !current || failedFirstPage) {
       content = document.createElement("div");
       content.className = "music-mobile-list";
-      const message = messageBox(collectionSearchError || (collectionSearchRequest ? "正在搜索歌单" : state.status || "正在读取音乐库"));
+      const message = messageBox(collectionSearchError || (collectionSearchRequest ? "正在搜索歌单" : state.status || (failedFirstPage ? "音乐库读取失败" : "正在读取音乐库")));
       content.append(message);
-      if (collectionSearchError) {
+      if (collectionSearchError || failedFirstPage) {
         message.className = "message-box error";
         message.setAttribute("role", "alert");
         const retry = document.createElement("button");
         retry.className = "music-mobile-load-more";
         retry.type = "button";
-        retry.textContent = "重试搜索";
+        retry.textContent = failedFirstPage ? "重新加载" : "重试搜索";
         retry.addEventListener("click", () => {
           if (!retry.isConnected) return;
+          if (failedFirstPage) {
+            showView("music", musicRouteParams(), { skipHistory: true, replaceHistory: true, restoreScrollY: window.scrollY });
+            return;
+          }
           els.viewContent.querySelector(".music-mobile-collection-search input")?.focus({ preventScroll: true });
           applyCollectionSearch(state.collectionQuery, true);
         });
@@ -3427,6 +3446,10 @@ export function createMusicViews(deps) {
     form.querySelector("button").disabled = input.disabled || !state.collectionQuery;
     const search = collectionSearchSnapshot();
     form.querySelector("small").textContent = search.status;
+    if (state.mode === "smart" && !collectionSearchRequest && !collectionSearchError && collectionDataCurrent()) {
+      owner.shell.querySelector(".music-mobile-auto-hero")?.replaceWith(renderAutoCollectionHero());
+      owner.shell.querySelector(".music-mobile-playlist-list-head")?.replaceWith(renderAutoCollectionListHeader());
+    }
     previous.replaceWith(renderCollectionSearchResults(search));
     els.viewMeta.textContent = state.status || musicMeta(state.data);
     updatePlaybackUi();
@@ -3494,7 +3517,13 @@ export function createMusicViews(deps) {
     playbackRowsGeneration += 1;
     const wrap = document.createElement("div");
     wrap.className = "music-mobile-list";
-    const tracks = Array.isArray(options.tracks) ? options.tracks : state.data?.tracks || [];
+    // Keep idle library songs selectable while switching filters. They
+    // belong to the old queue, never to the pending result or its actions.
+    const preview = !state.data && state.loading && !state.current && state.mode === "library" && !state.query
+      && state.queue === previewQueue && previewQueue?.length && playbackQueueOwner?.sourceUrl === getActiveUrl()
+      && isAccountOwnerCurrent(playbackQueueOwner.account);
+    if (preview) wrap.append(messageBox("正在加载，以下为上次浏览的歌曲"));
+    const tracks = Array.isArray(options.tracks) ? options.tracks : preview ? previewQueue : state.data?.tracks || [];
     const versionGroups = Array.isArray(options.versionGroups) ? options.versionGroups : null;
     const showLoadMore = options.showLoadMore !== false;
     if (state.loading && !tracks.length) {
@@ -6067,6 +6096,12 @@ export function createMusicViews(deps) {
   function ownsQueueEdit() {
     return Boolean(queueEditOwner) && queueEditOwner.sourceUrl === getActiveUrl() && queueEditOwner.key === batchListKey()
       && isAccountOwnerCurrent(queueEditOwner.account);
+  }
+
+  function clearIdlePreview() {
+    if (state.current || state.queue !== previewQueue) return;
+    state.queue = [];
+    playbackQueueOwner = previewQueue = null;
   }
 
   function replacePreviewQueue(tracks, previous = null) {

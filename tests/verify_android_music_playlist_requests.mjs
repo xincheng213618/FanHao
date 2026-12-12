@@ -655,6 +655,107 @@ async function assertQueueRemovalDomBudget(createMusicViews, count, removes) {
 
 try {
   const createMusicViews = await importFactory();
+  await runCase("library filter preview can play but cannot supply the next page", async () => {
+    const f = fixture(createMusicViews, {});
+    const load = async favorite => {
+      const before = f.requests.length;
+      const pending = f.music.renderMusicList({ mode: "library", dashboard: "0", favorite });
+      await settle();
+      const reads = f.requests.slice(before);
+      for (const request of reads) {
+        const path = new URL(request.url).pathname;
+        if (path === "/api/music/smart-playlists") request.resolve({ smartPlaylists: [] });
+        else if (path === "/api/music/playlists") request.resolve({ playlists: [] });
+      }
+      return { pending, request: reads.find(item => new URL(item.url).pathname === "/api/music/tracks") };
+    };
+    const first = await load("0");
+    first.request.resolve({ tracks: [playlistTrack("A")], total: 2, hasMore: true });
+    await first.pending;
+    const next = await load("1");
+    assert.equal(f.state.data, null);
+    assert.equal(f.state.hasMore, false);
+    assert.equal(f.document.querySelector(".music-mobile-list .music-mobile-load-more"), null);
+    assert.deepEqual(queueIds(f), ["A"]);
+    assert.equal(f.document.querySelector(".music-mobile-list .music-mobile-track")?.dataset.trackId, "A");
+    next.request.reject(new Error("Synthetic failure")); await next.pending;
+    assert.equal(f.state.data, null);
+    assert.equal(f.document.querySelector(".music-mobile-list .music-mobile-track"), null);
+    assert.deepEqual(queueIds(f), []);
+  });
+  for (const change of ["smart", "playlist", "history", "account", "server", "lyrics", "smart query"]) await runCase("first page switch: " + change, async () => {
+    const f = fixture(createMusicViews, {});
+    const open = async params => {
+      const before = f.requests.length;
+      const pending = f.music.renderMusicList(params);
+      await settle();
+      const rows = [];
+      for (const request of f.requests.slice(before)) {
+        const path = new URL(request.url).pathname;
+        if (path === "/api/music/smart-playlists") request.resolve({ smartPlaylists: [] });
+        else if (path === "/api/music/playlists") request.resolve({ playlists: [] });
+        else rows.push(request);
+      }
+      assert.equal(rows.length, 1);
+      return { request: rows[0], pending };
+    };
+    const source = { mode: "smart", smartId: "favorites", dashboard: "0" };
+    const first = await open(source);
+    first.request.resolve({ smartPlaylist: { id: "favorites", name: "Favorites" }, tracks: [playlistTrack("A")], total: 2, hasMore: true });
+    await first.pending;
+    assert.deepEqual(playlistIds(f), ["A"]);
+    if (change === "lyrics") {
+      const lyrics = await open({ mode: "library", query: "Track", searchScope: "lyrics" });
+      assert.equal(new URL(lyrics.request.url).pathname, "/api/music/lyrics/search");
+      lyrics.request.resolve({ matches: [], total: 0, hasMore: false });
+      await lyrics.pending;
+      assert.equal(f.state.lyricSearch.loading, false);
+      assert.equal(f.state.loading, false, "lyric-only results must not leave catalogue loading");
+      return;
+    }
+    if (change === "account") f.switchAccount("account round trip");
+    if (change === "server") f.setSource();
+    const target = change === "smart" ? { ...source, smartId: "recent" }
+      : change === "playlist" ? { mode: "playlist", playlistId: "new-list", query: "Track", dashboard: "0" }
+        : change === "history" ? { mode: "history", dashboard: "0" }
+          : change === "smart query" ? { ...source, query: "Track B" } : source;
+    const next = await open(target);
+    const assertRetired = () => {
+      assert.deepEqual(playlistIds(f), [], "previous songs must not appear under the new selection");
+      assert.equal(f.state.hasMore, false);
+      assert.equal(f.document.querySelector(".music-mobile-playlist-primary-actions .primary")?.disabled ?? true, true);
+      assert.deepEqual(queueIds(f), [], "an idle preview cannot outlive its list");
+    };
+    assertRetired();
+    next.request.reject(new Error("Synthetic failure")); await next.pending; await settle();
+    assertRetired();
+    const retry = f.document.querySelector(".music-mobile-collection-results .music-mobile-load-more");
+    if (change === "smart query") {
+      const input = f.document.querySelector(".music-mobile-collection-search input");
+      assert.equal(retry?.textContent, "重试搜索");
+      retry.click(); await settle();
+      const retryRequest = f.requests.at(-1);
+      assert.equal(retryRequest.url, next.request.url);
+      retryRequest.resolve({ tracks: [playlistTrack("B")], total: 1, hasMore: false, smartPlaylist: { id: "favorites" } });
+      await settle();
+      assert.deepEqual(playlistIds(f), ["B"]);
+      assert.equal(f.document.querySelector(".music-mobile-collection-search input"), input);
+      assert.equal(f.document.querySelector(".music-mobile-playlist-primary-actions .primary").disabled, false);
+      assert.equal(f.document.querySelector(".music-mobile-playlist-primary-actions .secondary").disabled, false);
+      return;
+    }
+    assert.equal(retry?.textContent, "重新加载");
+    retry.click();
+    const [view, params] = f.calls.at(-1);
+    assert.equal(view, "music"); assert.deepEqual(params, target);
+    const fresh = await open(params);
+    assert.equal(fresh.request.url, next.request.url, "retry starts at page zero on the same route");
+    fresh.request.resolve({ tracks: [playlistTrack("B")], total: 1, hasMore: false,
+      ...(params.smartId ? { smartPlaylist: { id: params.smartId } } : {}),
+      ...(params.playlistId ? { playlist: { id: params.playlistId, name: "New list" } } : {}) });
+    await fresh.pending;
+    assert.deepEqual(playlistIds(f), ["B"]);
+  });
   for (const legacy of [false, true]) await runCase("playlist order receipt: mounted rows and playback " + (legacy ? "legacy" : "compact"), async () => {
     const f = await loadedPlaylistFixture(createMusicViews);
     const previous = playlistRows(f), tracks = [...f.state.data.tracks], queue = f.document.querySelector(".music-mobile-queue-list");
