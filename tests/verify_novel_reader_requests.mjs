@@ -6622,6 +6622,72 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         });
       }
 
+      await run(`novel response identity keeps foreign metadata out of detail ${transport}`, async () => {
+        const page = await newPage({ real: true, ignoreAbort });
+        try {
+          const detail = url => url.pathname === "/api/novels/A" && url.searchParams.get("catalog") === "0";
+          const catalog = url => url.pathname.endsWith("/catalog");
+          const reads = countRequests(catalog);
+          const retry = page.getByRole("button", { name: "重试打开书籍", exact: true });
+          const source = page.locator(".novel-book-title").filter({ hasText: /^Book A$/ });
+          for (const reply of [{ book: book("B") }, { book: null }, { book: book("A"), sourceRealm: "other" },
+            { book: book("A"), catalogRevision: "other" }]) {
+            const invalid = hold(detail, "", reply);
+            await (await retry.isVisible() ? retry : source).click();
+            await requested(invalid); await settle(page, invalid);
+            assert.equal(await retry.isVisible(), true, "the requested book must stay retryable after foreign metadata");
+            assert.equal(await page.locator(".novel-detail-title").count(), 0);
+            assert.equal(countRequests(catalog), reads, "a mismatched response cannot select a different directory");
+          }
+          await retry.press("Enter"); await detailTitle(page, "Book A");
+          await page.locator(".novel-catalog-grid button").nth(2).waitFor();
+          assert.equal(new URL(page.url()).pathname, "/novels/A");
+          assert.equal(countRequests(catalog), reads + 1);
+        } finally { await page.close(); }
+      });
+
+      await run(`novel response identity rejects mixed or truncated directories without discarding detail ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        try {
+          const catalog = url => url.pathname === "/api/novels/A/catalog";
+          const entries = [1, 3, 7].map(index => chapter("A", index));
+          const valid = { bookId: "A", sourceRealm: "server:fixture", catalogRevision: "rev-A",
+            total: 3, filteredTotal: 3, offset: 0, chapters: entries };
+          const retry = page.getByRole("button", { name: "重试目录", exact: true });
+          const invalid = [
+            { bookId: "B" }, { chapters: [entries[0], chapter("B", 3), entries[2]] },
+            { chapters: [entries[0], null, entries[2]] }, { chapters: null },
+            { chapters: entries.slice(0, 2) }, { offset: 1 }, { filteredTotal: 4 },
+            { chapters: [entries[0], { ...entries[1], index: 1 }, entries[2]] },
+            { chapters: [entries[0], { ...entries[1], id: entries[0].id }, entries[2]] }
+          ];
+          for (const [index, fields] of invalid.entries()) {
+            const broken = hold(catalog, "", { ...valid, ...fields });
+            if (!index) {
+              await page.evaluate(() => fixture.page.openBook("A"));
+              await detailTitle(page, "Book A");
+              await page.evaluate(() => { fixture.hero = document.querySelector(".novel-detail-hero"); });
+            } else await retry.press("Enter");
+            await requested(broken); await settle(page, broken);
+            assert.equal(await retry.isVisible(), true, `directory case ${index} must keep the original retry`);
+            assert.equal(await page.evaluate(() => fixture.state.novel.chapters.length), 0);
+            assert.equal(await page.locator(".novel-catalog-grid button").count(), 0);
+          }
+          const complete = hold(catalog, "", { ...valid, total: 5 });
+          await retry.press("Enter"); await requested(complete); await settle(page, complete);
+          assert.deepEqual(await page.evaluate(() => fixture.state.novel.chapters.map(chapter => chapter.index)), [1, 3, 7],
+            "a complete legacy catalog may have gaps between chapter indexes");
+          assert.equal(await page.locator(".novel-catalog-grid button").count(), 3);
+          assert.equal(await page.evaluate(() => fixture.hero === document.querySelector(".novel-detail-hero")), true);
+          const stale = hold(url => url.pathname === "/api/novels/A", "", { book: { ...book("A"), chapterCount: 5 }, chapterTotal: 5 });
+          const sparse = hold(catalog, "", { ...valid, total: 5 });
+          await page.evaluate(() => { fixture.pending.push(fixture.page.openBook("A")); });
+          await requested(stale); await settle(page, stale); await requested(sparse); await settle(page, sparse);
+          assert.equal(await page.locator(".novel-catalog-grid button").count(), 3, "the complete row count wins over stale book totals");
+          assert.equal(await page.locator(".novel-detail-catalog-head span").textContent(), "共 3 章");
+        } finally { await page.close(); }
+      });
+
       await run(`novel read deadline releases a stalled continuation for the same offset ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         const tail = url => url.pathname === "/api/novels" && url.searchParams.get("offset") === "48";

@@ -464,6 +464,10 @@ export function createNovelPage(deps) {
     return typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
   }
 
+  function hasNovelId(value) {
+    return Number.isSafeInteger(value) || (typeof value === "string" && value.trim() !== "");
+  }
+
   async function readNovelListPage(endpoint, params, request) {
     const page = await api(`${endpoint}?${params}`, { signal: request.controller.signal });
     if (!isCurrentLibraryRequest(request)) return null;
@@ -476,7 +480,7 @@ export function createNovelPage(deps) {
     const offset = Number(params.get("offset"));
     const total = pageNumber(page?.total);
     if (!Array.isArray(page?.books)
-        || page.books.some(book => !Number.isSafeInteger(book?.id) && (typeof book?.id !== "string" || !book.id.trim()))
+        || page.books.some(book => !hasNovelId(book?.id))
         || !Number.isSafeInteger(total) || total < 0
         || (page.offset != null && pageNumber(page.offset) !== offset)
         || (page.nextOffset != null && pageNumber(page.nextOffset) !== offset + page.books.length)
@@ -626,9 +630,10 @@ export function createNovelPage(deps) {
       data = await api(`/api/novels/${encodeURIComponent(bookId)}?catalog=0`, {
         signal: navigation.controller.signal
       });
-      if (saved && (String(data.book?.id || "") !== saved.id || data.book?.sourceRealm !== saved.sourceRealm)) {
+      if (saved && (String(data?.book?.id || "") !== saved.id || data.book?.sourceRealm !== saved.sourceRealm)) {
         throw new Error(options.bookmarkShelfBook ? "书签与当前书库中的书籍不一致。" : "待读记录与当前书库中的书籍不一致。");
       }
+      if (!matchesBookResponse(data, bookId)) throw new Error("书籍信息与当前请求不符，请重试。");
     } catch (error) {
       if (!isCurrentNavigation(navigation) || retireRemovedEntry()) return false;
       finishNavigation(navigation);
@@ -864,10 +869,10 @@ export function createNovelPage(deps) {
   }
 
   async function readResumeBook(bookId, navigation) {
-    const { book } = await api(`/api/novels/${encodeURIComponent(bookId)}?catalog=0`, { signal: navigation.controller.signal });
+    const data = await api(`/api/novels/${encodeURIComponent(bookId)}?catalog=0`, { signal: navigation.controller.signal });
     if (!isCurrentNavigation(navigation)) return null;
-    if (String(book?.id || "") !== String(bookId)) throw chapterVersionConflict("书籍已变化，请重新打开书籍");
-    return book;
+    if (!matchesBookResponse(data, bookId)) throw chapterVersionConflict("书籍已变化，请重新打开书籍");
+    return data.book;
   }
 
   function verifiedSavedChapterIndex(book, progress) {
@@ -1143,6 +1148,17 @@ export function createNovelPage(deps) {
 
   function sameBookSnapshot(left, right) {
     return Boolean(left && right && left.id === right.id && left.sourceRealm === right.sourceRealm && left.catalogRevision === right.catalogRevision);
+  }
+
+  function matchesBookResponse(data, bookId) {
+    const book = data?.book;
+    return hasNovelId(book?.id) && String(book.id) === String(bookId)
+      && (data.sourceRealm == null || data.sourceRealm === book.sourceRealm)
+      && (data.catalogRevision == null || data.catalogRevision === book.catalogRevision);
+  }
+
+  function matchesChapterBook(chapter, bookId) {
+    return hasNovelId(chapter?.id) && (chapter.bookId == null || String(chapter.bookId) === String(bookId));
   }
 
   function hasPendingRecoveryWrite(book, chapter) {
@@ -2824,7 +2840,7 @@ export function createNovelPage(deps) {
     const catalogTitle = document.createElement("h3");
     catalogTitle.textContent = "目录";
     const catalogMeta = document.createElement("span");
-    catalogMeta.textContent = `共 ${formatNumber(book.chapterCount || state.novel.catalogTotal || 0)} 章`;
+    catalogMeta.textContent = `共 ${formatNumber(currentCatalogSize())} 章`;
     catalogHead.append(catalogTitle, catalogMeta);
     const grid = document.createElement("div");
     grid.className = "novel-catalog-browser";
@@ -3521,7 +3537,7 @@ export function createNovelPage(deps) {
     const head = document.createElement("div");
     head.className = "novel-reader-drawer-head";
     const title = document.createElement("strong");
-    title.textContent = `章节目录 · ${formatNumber(state.novel.book?.chapterCount || state.novel.chapters?.length || 0)} 章`;
+    title.textContent = `章节目录 · ${formatNumber(currentCatalogSize())} 章`;
     const close = document.createElement("button");
     close.type = "button";
     close.textContent = "关闭";
@@ -4415,14 +4431,37 @@ export function createNovelPage(deps) {
       retryFocusRevision: readerFocusRevision, retryScrollRevision: scrollInputRevision });
   }
 
+  function currentCatalogSize() {
+    return hasCatalogForCurrentChapter() ? state.novel.chapters.length
+      : Number(state.novel.book?.chapterCount || state.novel.catalogTotal || 0);
+  }
+
   function hasCatalogForCurrentChapter() {
-    const total = Number(state.novel.book?.chapterCount || 0);
-    if (state.novel.catalogBookId !== state.novel.book?.id) return false;
-    return total === 0 || Number(state.novel.chapters?.length || 0) >= total;
+    return state.novel.book && String(state.novel.catalogBookId) === String(state.novel.book.id)
+      && state.novel.chapters.length >= state.novel.catalogTotal;
   }
 
   async function loadReaderCatalog() {
     return loadRemoteCatalogPage();
+  }
+
+  function isCompleteCatalog(data, book) {
+    // all=1 returns the actual row count in filteredTotal, even if an
+    // older book's summary is stale. Chapter indexes may have gaps.
+    const count = pageNumber(data?.filteredTotal ?? data?.total ?? book.chapterCount);
+    if (!Array.isArray(data?.chapters) || (count != null && data.chapters.length !== count)
+        || (data.bookId != null && String(data.bookId) !== String(book.id))
+        || (data.offset != null && pageNumber(data.offset) !== 0)) return false;
+    const ids = new Set();
+    let previousIndex = 0;
+    for (const chapter of data.chapters) {
+      const index = pageNumber(chapter?.index);
+      if (!matchesChapterBook(chapter, book.id) || !Number.isSafeInteger(index) || index <= previousIndex
+          || ids.has(String(chapter.id))) return false;
+      previousIndex = index;
+      ids.add(String(chapter.id));
+    }
+    return true;
   }
 
   async function loadRemoteCatalogPage(options = {}) {
@@ -4462,11 +4501,12 @@ export function createNovelPage(deps) {
     try {
       const data = await api(`/api/novels/${encodeURIComponent(bookId)}/catalog?${params}`, { signal: controller.signal });
       if (!isCurrent()) return;
-      if ((book.catalogRevision && data.catalogRevision !== book.catalogRevision) || (book.sourceRealm && data.sourceRealm !== book.sourceRealm)) {
+      if (data && ((book.catalogRevision && data.catalogRevision !== book.catalogRevision) || (book.sourceRealm && data.sourceRealm !== book.sourceRealm))) {
         state.novel.catalogNeedsReopen = true;
         throw new Error("目录版本或书库来源已变化，请重新打开书籍");
       }
-      state.novel.chapters = Array.isArray(data.chapters) ? data.chapters : [];
+      if (!isCompleteCatalog(data, book)) throw new Error("章节目录数据不完整，请重试。");
+      state.novel.chapters = data.chapters;
       const progressIndex = Number(state.novel.book?.progress?.chapterIndex || 0);
       const progressChapter = progressIndex
         ? state.novel.chapters.find((chapter) => Number(chapter.index) === progressIndex)
@@ -4474,7 +4514,7 @@ export function createNovelPage(deps) {
       if (progressChapter?.title) state.novel.progressChapterTitle = progressChapter.title;
       state.novel.catalogRemotePaged = false;
       state.novel.catalogBookId = bookId;
-      state.novel.catalogTotal = Number(data.total || state.novel.book?.chapterCount || 0);
+      state.novel.catalogTotal = data.chapters.length;
       state.novel.catalogFilteredTotal = state.novel.chapters.length;
       state.novel.catalogOffset = 0;
       state.novel.catalogPage = 0;
@@ -4870,7 +4910,7 @@ export function createNovelPage(deps) {
     progressClockRefresh = refresh;
     void api(`/api/novels/${encodeURIComponent(record.bookId)}?catalog=0`, { signal: refresh.controller.signal }).then(data => {
       if (refresh.controller.signal.aborted || progressClockRefresh !== refresh || record.owner !== navigationId
-          || !matchesProgressReader(record) || !sameBookSnapshot(data.book, state.novel.book)) return;
+          || !matchesProgressReader(record) || !matchesBookResponse(data, record.bookId) || !sameBookSnapshot(data.book, state.novel.book)) return;
       noteProgressClock(data);
       if (!record.explicit && !state.novel.book.progressRecovery) scheduleProgressSave(0);
     }).catch(() => {}).finally(() => {
