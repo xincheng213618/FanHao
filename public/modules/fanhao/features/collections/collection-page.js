@@ -171,12 +171,15 @@ export function createCollectionPage(deps) {
     for (const id of removed) loadedFavoriteIds.delete(id);
     // A confirmed removal shifts the server's consumed prefix left. Any read
     // sent with the earlier offset must not overwrite this corrected cursor.
+    const reconciling = pendingRead?.reconcilingFavorites;
     collectionRequests.cancel();
     pendingRead = null;
     resetAppendOwners();
     state.collectionRawLoaded = Math.max(0, state.collectionRawLoaded - removedCount);
     state.collectionTotal = Math.max(0, state.collectionTotal - removedCount);
     state.collectionHasMore = Boolean(state.collectionHasMore) && state.collectionRawLoaded < state.collectionTotal;
+    // A canceled refresh still owes the page an earlier confirmed insertion.
+    if (reconciling) void loadFavorites({ reconcile: true });
   }
 
   function refreshMovedFavorite(workId, folderId, { includeAll = false } = {}) {
@@ -190,6 +193,29 @@ export function createCollectionPage(deps) {
     if ((!loaded && !pending) || (loaded && state.works.some(work => String(work.id) === String(workId)))) return false;
     invalidatePrefetches();
     void loadFavorites();
+    return true;
+  }
+
+  function refreshToggledFavorite(workId, favorite, folderId, removedWorkIds) {
+    const shape = requestShape(favoritesPath());
+    const loaded = loadedShapes.collection === shape;
+    const reading = pendingRead?.favoriteShape === shape;
+    // A failed read keeps its retry. A removal from a committed page already
+    // adjusted the raw cursor and can update the surviving cards in place.
+    if (!loaded && !reading) return true;
+    if (loaded && !favorite && removedWorkIds.includes(String(workId))) return false;
+    const selected = state.selectedFavoriteFolderId || "all";
+    const unrelated = folderId && selected !== "all" && selected !== folderId;
+    const confirmed = loaded && (favorite ? loadedFavoriteIds.has(String(workId)) : !reading && !state.collectionHasMore);
+    if (unrelated || confirmed) {
+      // An unrelated list remains valid, but its folder counts can predate the write.
+      if (reading) pendingRead.favoriteFolders = state.favoriteFolders;
+      if (loaded) refreshFavoriteFolderCounts();
+      return true;
+    }
+    // A first read can still be holding the previous view's works in state.
+    // Only the server knows where an added item belongs in this sort/filter.
+    void loadFavorites({ reconcile: loaded });
     return true;
   }
 
@@ -207,13 +233,13 @@ export function createCollectionPage(deps) {
     return "";
   }
 
-  function favoritesPath(offset = 0) {
+  function favoritesPath(offset = 0, limit = collectionPageSize()) {
     const params = new URLSearchParams();
     params.set("filter", state.filterMode || "all");
     params.set("sort", state.sortMode || "releaseDesc");
     if (state.selectedFavoriteFolderId && state.selectedFavoriteFolderId !== "all") params.set("folder", state.selectedFavoriteFolderId);
     if (state.favoriteQuery) params.set("q", state.favoriteQuery);
-    params.set("limit", String(collectionPageSize()));
+    params.set("limit", String(limit));
     params.set("offset", String(offset || 0));
     return `/api/favorites?${params}`;
   }
@@ -338,36 +364,59 @@ export function createCollectionPage(deps) {
   async function loadFavorites(options = {}) {
     if (state.activeView !== "favorites") return;
     const append = Boolean(options.append);
+    const reconcile = Boolean(options.reconcile);
+    const navigation = getNavigationIntent();
     const offset = append ? pageOffset("collection") : 0;
-    const request = beginRead("collection", append);
-    if (!append) {
+    // Include room for an insertion before the last mounted card, even when
+    // a stale next-page request was in progress at the time of the receipt.
+    const limit = reconcile ? Math.max(collectionPageSize(), pageOffset("collection") + 1
+      + (state.collectionLoadingMore ? collectionPageSize() : 0)) : undefined;
+    const request = beginRead("collection", append || reconcile);
+    if (!append && !reconcile) {
       els.workGrid.innerHTML = `<div class="empty-state">正在加载收藏</div>`;
       renderCollectionSearchControl("favorites");
     }
-    const path = favoritesPath(offset);
+    const path = favoritesPath(offset, limit);
     const query = state.favoriteQuery || "";
     request.favoriteShape = requestShape(path);
-    const finishWorkRead = onWorkRead(path, () => isCurrentRead(request, "favorites", path));
+    request.reconcilingFavorites = reconcile;
+    const ownsRead = () => navigation === getNavigationIntent() && isCurrentRead(request, "favorites", path);
+    const finishWorkRead = onWorkRead(path, ownsRead);
     try {
-      const data = await fetchCollectionPage("favorites", path, request);
-      if (!isCurrentRead(request, "favorites", path)) return;
+      let data = reconcile ? await request.read(() => api(path, { signal: request.signal, cache: "no-store" }))
+        : await fetchCollectionPage("favorites", path, request);
+      if (!ownsRead()) return;
       if (query && data.query !== query) throw new Error("当前服务未返回收藏搜索结果，清除搜索可继续浏览。");
+      if (reconcile) {
+        // Retained cards have handlers bound to their original work objects.
+        const retained = new Map(state.works.map(work => [String(work.id), work]));
+        const works = requireWorkPage(data).works.map(work => retained.get(String(work?.id)) || work);
+        data = { ...data, works };
+      }
       applyCollectionWorks(data, append, offset, "collection");
       state.collectionTraitFacets = data.traitFacets || null;
-      state.favoriteFolders = data.folders || [];
+      state.favoriteFolders = request.favoriteFolders || data.folders || [];
       if (data.selectedFolderId && data.selectedFolderId !== state.selectedFavoriteFolderId) {
         state.selectedFavoriteFolderId = data.selectedFolderId;
         onFavoriteFilterChange({ replace: true });
       }
       loadedShapes.collection = requestShape(favoritesPath());
-      if (!append) resetWorkPaging();
+      if (reconcile) state.workVisibleLimit = Math.max(state.workVisibleLimit, state.works.length);
+      else if (!append) resetWorkPaging();
+      const focusedFolder = reconcile && document.activeElement?.dataset.favoriteFolder;
       renderStatsForWorks(state.works);
       renderFavoriteFolderControls();
-      if (append) appendLoadedWorkPage();
+      if (focusedFolder && document.activeElement === document.body) {
+        [...els.statsRow.querySelectorAll("[data-favorite-folder]")].find(button => button.dataset.favoriteFolder === focusedFolder)
+          ?.focus({ preventScroll: true });
+      }
+      if (reconcile) deps.cancelScheduledWorkRendering?.();
+      if (append || (reconcile && state.works.length && els.workGrid.querySelector(".work-card"))) appendLoadedWorkPage();
       else renderWorks("还没有收藏。");
     } catch (error) {
-      if (!isCurrentRead(request, "favorites", path)) return;
+      if (!ownsRead()) return;
       if (append) throw error;
+      if (reconcile) loadedShapes.collection = null;
       showReadRecovery("favorites", path, error, loadFavorites);
     } finally {
       finishWorkRead?.();
@@ -1099,5 +1148,5 @@ export function createCollectionPage(deps) {
 
   return { cancelPendingRequests, createFavoriteBatchSelection, invalidatePrefetches, invalidateHistoryProgress, onCollectionStateChanged,
     loadFavorites, loadHistory, loadMoreCollectionWorks, loadMoreVrWorks, loadVrWorks, prefetch, refreshChangedHistory,
-    refreshFavoriteFolderCounts, refreshMovedFavorite, renderFavoriteFolderControls };
+    refreshFavoriteFolderCounts, refreshMovedFavorite, refreshToggledFavorite, renderFavoriteFolderControls };
 }

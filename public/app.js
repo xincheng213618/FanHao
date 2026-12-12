@@ -300,7 +300,7 @@ function beginWorkFavoriteUi({ workId, control, syncControl, showError, kind = "
   const ownsOrigin = () => owner === navigationSequence && view === state.activeView
     && control.isConnected && grid === els.workGrid && grid.contains(control);
   return {
-    settle({ error, removedWorkIds = [], favoriteFolderId = "" }) {
+    settle({ error, removedWorkIds = [], favorite, favoriteFolderId = "" }) {
       const current = ownsOrigin();
       const work = state.works.find(item => String(item.id) === String(workId));
       const cards = [...grid.querySelectorAll(".work-card")].filter(card => card.dataset.workId === String(workId));
@@ -329,13 +329,16 @@ function beginWorkFavoriteUi({ workId, control, syncControl, showError, kind = "
       }
       if (kind === "folder") clearFavoriteFolderError(control, ownsOrigin, !newerRecoveryViewportGesture);
       else clearFavoriteError(control, ownsOrigin, !newerFavoriteRecoveryViewportGesture);
+      if (!current && kind === "favorite" && state.activeView === "favorites" && typeof favorite === "boolean"
+        && normalizeRoute(routeFromUrl()).view === "favorites"
+        && collectionPage.refreshToggledFavorite(workId, favorite, favoriteFolderId, removedWorkIds)) return true;
       if (kind === "folder" && favoriteFolderId) {
         const destinationRoute = normalizeRoute(routeFromUrl());
         if (destinationRoute.view === "favorites" && collectionPage.refreshMovedFavorite(workId, favoriteFolderId)) return true;
       }
       const foldersSynced = kind === "folder" && state.activeView === "favorites" && cards.length
         && collectionPage.refreshFavoriteFolderCounts();
-      if (!current) {
+      if (!current || (kind === "favorite" && removedWorkIds.length)) {
         // A confirmed removal can affect a newer favorites page containing the
         // same work. Reconcile membership without rebuilding its other cards.
         if (state.activeView === "favorites" && !work && removedWorkIds.includes(String(workId)) && grid.querySelector(".work-card")) {
@@ -531,6 +534,7 @@ const collectionPage = createCollectionPage({
   canRefreshHistory: () => !document.hidden && document.hasFocus() && routeFromUrl().view === "history",
   onWorkRead: beginWorkLocalMarkerForegroundRead,
   appendLoadedWorkPage,
+  cancelScheduledWorkRendering,
   els,
   formatNumber,
   getNavigationIntent: () => navigationSequence,

@@ -38,6 +38,7 @@ export function createWorkActions({
       try {
         const operationId = Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join("");
         const data = await api(`/api/favorites/${encodeURIComponent(workId)}`, { method: "POST", body: { operationId } });
+        if (typeof data?.favorite !== "boolean") throw new Error("服务未返回收藏状态，请刷新确认。");
         state.favoriteFolders = data.folders || state.favoriteFolders;
         updateWorkFavorite(workId, data.favorite, data.favoriteFolder);
         if (control) syncFavoriteControl(control, data.favorite, false);
@@ -50,7 +51,9 @@ export function createWorkActions({
         }
         releaseOnce();
         onCollectionStateChanged({ removedWorkIds });
-        if (ui?.settle({ error: null, removedWorkIds }) !== true) {
+        const favoriteFolderId = data.favorite ? data.favoriteFolder?.folderId
+          : write.confirmedFolder?.folderId || snapshot.works[0]?.favoriteFolderId;
+        if (ui?.settle({ error: null, removedWorkIds, favorite: data.favorite, favoriteFolderId }) !== true) {
           if (state.activeView === "favorites") {
             renderStatsForWorks(state.works);
             renderFavoriteFolderControls();

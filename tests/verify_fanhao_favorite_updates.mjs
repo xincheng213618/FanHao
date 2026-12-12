@@ -174,7 +174,8 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         if (plan?.error) { json(res, { error: plan.error }, 503); return; }
         const favorite = !current.favorites.has(id);
         if (favorite) current.favorites.add(id); else current.favorites.delete(id);
-        json(res, { favorite, favoriteFolder: { folderId: current.folderIds.get(id) || "default", folderName: "默认" }, folders: folderDtos(current), user: { favoriteCount: current.favorites.size } }); return;
+        const favoriteFolder = favorite ? { folderId: current.folderIds.get(id) || "default", folderName: "默认" } : null;
+        json(res, { favorite, favoriteFolder, folders: folderDtos(current), user: { favoriteCount: current.favorites.size } }); return;
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
       if (overrides.has(url.pathname)) { respond(res, overrides.get(url.pathname), "text/javascript"); return; }
@@ -326,7 +327,9 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         try {
           await page.goto(`${base}/fanhao/favorites`); await star(page, "f0000").waitFor();
           assert(runtime.reads.some(read => read.path === "/api/favorites" && read.limit === 48 && !read.offset));
+          const removedCards = await observeRemovedCards(page);
           await postClick(page, star(page, "f0000")); await page.locator('[data-work-id="f0000"]').waitFor({ state: "detached" });
+          assert.deepEqual(await removedCards(), ["f0000"], "an in-page removal must leave the other cards mounted");
           await loadAll(page, 59);
           assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites" && read.offset > 0).map(read => read.offset), [47], "membership removal must adjust the raw cursor before continuing");
           assert.equal(await page.locator('[data-work-id="f0048"]').count(), 1);
@@ -351,6 +354,140 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           assert.equal(await page.locator('[data-work-id="f0048"]').count(), 1);
         } finally { pending.release(); await page.close(); }
       });
+      for (const remove of [false, true]) for (const held of [false, true]) {
+        await run(`favorite membership receipt ${remove ? "remove" : "add"} with ${held ? "pending" : "loaded"} mobile favorites`, async () => {
+          const page = await newPage(3, false, 390, true), pending = deferred(), read = deferred();
+          runtime.favorites.add("f0001");
+          if (remove) runtime.favorites.add("f0000");
+          try {
+            if (held) runtime.favoriteRead = { ...read, folder: "all" };
+            await switchToFavoritesWithToggle(page, pending);
+            if (held) await read.requested;
+            else {
+              await star(page, "f0001").focus();
+              await page.evaluate(() => { window.__retainedStar = document.activeElement; });
+            }
+            await releaseMutation(page, pending);
+            if (held) {
+              assert.equal(await page.evaluate(() => __favoriteReadAborts.length), 1, "a confirmed toggle must supersede the pre-write favorites read");
+              const before = await page.evaluate(() => __favoriteReadSettled.length);
+              read.release(); await page.waitForFunction(before => __favoriteReadSettled.length > before, before);
+              await pendingResponse(page);
+            } else {
+              assert(await page.evaluate(() => __retainedStar.isConnected && __retainedStar === document.activeElement),
+                "a confirmed toggle must preserve the surviving card and its focus");
+            }
+            assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(cards => cards.map(card => card.dataset.workId)),
+              remove ? ["f0001"] : ["f0000", "f0001"], "newer favorites membership must match the confirmed toggle in server order");
+            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, remove && !held ? 1 : 2);
+            assert.equal(runtime.posts, 1);
+          } finally { read.release(); pending.release(); await page.close(); }
+        });
+      }
+      await run("favorite membership receipt preserves the loaded prefix and next mobile cursor", async () => {
+        const page = await newPage(120, true, 390), pending = deferred();
+        runtime.favorites.delete("f0000");
+        try {
+          await switchToFavoritesWithToggle(page, pending);
+          await star(page, "f0001").waitFor();
+          await scrollToCardCount(page, 96);
+          await star(page, "f0051").scrollIntoViewIfNeeded();
+          await star(page, "f0051").focus();
+          await page.evaluate(() => { window.__retainedStar = document.activeElement; });
+          const removed = await observeRemovedCards(page);
+          await releaseMutation(page, pending);
+          await star(page, "f0000").waitFor();
+          assert.deepEqual(await removed(), [], "a server-ordered insertion must keep the loaded cards mounted");
+          assert(await page.evaluate(() => __retainedStar.isConnected && __retainedStar === document.activeElement && window.scrollY > 0));
+          await loadAll(page, 120);
+          assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(cards => cards.map(card => card.dataset.workId)),
+            runtime.works.map(work => work.id), "the first page after a receipt must neither skip nor duplicate favorites");
+          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites").map(read => read.offset), [0, 48, 0, 97]);
+          assert.equal(runtime.posts, 1);
+        } finally { pending.release(); await page.close(); }
+      });
+      for (const held of [false, true]) await run(`favorite membership receipt leaves ${held ? "pending" : "loaded"} unrelated folder and draft intact`, async () => {
+        const page = await newPage(3, false, 390), pending = deferred(), read = deferred();
+        runtime.favorites.add("f0001"); runtime.folderIds.set("f0001", "later");
+        try {
+          await switchToFavoritesWithToggle(page, pending);
+          if (held) runtime.favoriteRead = { ...read, folder: "later" };
+          await page.locator('.favorite-folder-controls [data-favorite-folder="later"]').click();
+          if (held) await read.requested;
+          else await star(page, "f0001").waitFor();
+          const draft = page.locator(".favorite-search-form input");
+          await draft.fill("draft");
+          const before = await querySurface(page), reads = runtime.reads.length;
+          await releaseMutation(page, pending);
+          assert.deepEqual(await querySurface(page), before);
+          if (held) { read.release(); await star(page, "f0001").waitFor(); }
+          assert.deepEqual(await draft.evaluate(input => [input.value, input === document.activeElement]), ["draft", true]);
+          assert.equal(runtime.reads.length, reads, "a different folder must not be reloaded");
+          assert.equal(await page.locator('[data-favorite-folder="all"]').textContent(), "全部 2");
+          assert.equal(runtime.posts, 1);
+        } finally { read.release(); pending.release(); await page.close(); }
+      });
+      for (const failure of ["POST", "initial", "refresh"]) {
+        await run(`favorite membership receipt preserves recovery after ${failure} failure`, async () => {
+          const page = await newPage(3, false, 390), pending = deferred();
+          runtime.favorites.add("f0001");
+          const failedRead = { folder: "all", error: "Synthetic favorites read failure" };
+          const retry = page.locator("#workGrid .collection-retry-button");
+          try {
+            if (failure === "initial") runtime.favoriteRead = failedRead;
+            await switchToFavoritesWithToggle(page, failure === "POST" ? { ...pending, error: "Synthetic toggle failure" } : pending);
+            if (failure === "initial") await retry.focus();
+            else await star(page, "f0001").waitFor();
+            if (failure === "refresh") runtime.favoriteRead = failedRead;
+            await releaseMutation(page, pending);
+            if (failure === "POST") {
+              assert.equal(await star(page, "f0000").count(), 0);
+              assert.equal(await star(page, "f0001").count(), 1);
+              assert.deepEqual(await page.evaluate(() => __alerts), []);
+            } else {
+              await retry.waitFor();
+              if (failure === "initial") assert(await retry.evaluate(button => button === document.activeElement));
+              await retry.click();
+              await star(page, "f0000").waitFor();
+            }
+            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length,
+              failure === "POST" ? 1 : failure === "initial" ? 2 : 3);
+            assert.equal(runtime.posts, 1, "retry must only repeat the failed read");
+          } finally { pending.release(); await page.close(); }
+        });
+      }
+      for (const change of ["filter", "remove"]) {
+        await run(`favorite membership receipt followed by another ${change} supersedes the old refresh`, async () => {
+          const page = await newPage(4, false, 390, true), pending = deferred(), read = deferred();
+          runtime.favorites.add("f0001"); runtime.favorites.add("f0002");
+          const input = page.locator(".favorite-search-form input");
+          try {
+            await switchToFavoritesWithToggle(page, pending);
+            await star(page, "f0001").waitFor();
+            runtime.favoriteRead = { ...read, folder: "all" };
+            await releaseMutation(page, pending);
+            assert(runtime.favoriteRead.used, "the added favorite must launch a fresh read");
+            if (change === "filter") {
+              await input.fill("0002"); await input.press("Enter");
+              await star(page, "f0002").waitFor();
+              await input.fill("still typing");
+            } else {
+              runtime.mutation = null;
+              await postClick(page, star(page, "f0001"));
+            }
+            await star(page, "f0001").waitFor({ state: "detached" });
+            assert.equal(await page.evaluate(() => __favoriteReadAborts.length), 1);
+            const before = await page.evaluate(() => __favoriteReadSettled.length);
+            read.release(); await page.waitForFunction(before => __favoriteReadSettled.length > before, before);
+            await pendingResponse(page);
+            assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(cards => cards.map(card => card.dataset.workId)),
+              change === "filter" ? ["f0002"] : ["f0000", "f0002"], "an old refresh must not lose a confirmed change or undo a newer filter");
+            if (change === "filter") assert.deepEqual(await input.evaluate(node => [node.value, node === document.activeElement]), ["still typing", true]);
+            assert.equal(runtime.posts, change === "filter" ? 1 : 2);
+            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, 3);
+          } finally { pending.release(); read.release(); await page.close(); }
+        });
+      }
       await run("unfavoriting a server-filtered person reloads current membership", async () => {
         const page = await newPage(3, true);
         try {
@@ -938,6 +1075,11 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
     await page.locator(`.work-card[data-work-id="${id}"] .work-cover`).hover();
     await star(page, id).click();
   }
+  async function switchToFavoritesWithToggle(page, pending) {
+    runtime.mutation = pending;
+    await openSearch(page, "small"); await clickStar(page, "f0000"); await pending.requested;
+    await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
+  }
   async function openSearch(page, query) {
     if (page.url() === "about:blank") { await page.goto(`${base}/fanhao`); await page.locator(".person-index-card").waitFor(); }
     await page.locator("#workSearch").fill(query); await page.locator("#workSearch").press("Enter");
@@ -950,10 +1092,13 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
     await page.evaluate(() => history.go(-2));
     await returning;
   }
-  async function loadAll(page, count) {
+  async function scrollToCardCount(page, count) {
     for (let attempt = 0; attempt < 220 && await page.locator("#workGrid .work-card").count() < count; attempt++) {
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(20);
     }
+  }
+  async function loadAll(page, count) {
+    await scrollToCardCount(page, count);
     assert.equal(await page.locator("#workGrid .work-card").count(), count, "actual progressive/server pagination must expose the entire synthetic list");
     assert.equal(await page.locator("#workGrid .load-more-row").count(), 0);
   }

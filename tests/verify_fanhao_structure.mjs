@@ -1425,9 +1425,11 @@ assert(webRankingPage.includes("loadMoreRankingWorks"), "Web rankings must keep 
 assert(!webRankingPage.includes('limit: "1000"'), "Web rankings must not fetch the entire list before first render");
 assert(webApp.includes("hasRankingServerMore"), "Web work rendering must expose ranking continuation");
 const webCollectionPage = read("public/modules/fanhao/features/collections/collection-page.js");
-assert(webCollectionPage.includes('params.set("limit", String(collectionPageSize()))'), "Web collections must request a bounded first page");
 assert(webCollectionPage.includes("loadMoreCollectionWorks"), "Web collections must preserve server-side continuation");
-assert((webCollectionPage.match(/if \(append\) appendLoadedWorkPage\(\);/g) || []).length === 3, "favorite, history, and VR pagination must append without replacing the work grid");
+for (const loader of ["loadFavorites", "loadHistory", "loadVrWorks"]) {
+  const body = webCollectionPage.split(`async function ${loader}(`)[1]?.split(/\n  (?:async )?function /)[0];
+  assert.match(body || "", /if \(append(?: \|\| .+)?\) appendLoadedWorkPage\(\);/, `${loader} must append without replacing the work grid`);
+}
 assert(webApp.includes("hasCollectionServerMore"), "Web work rendering must expose collection continuation");
 assert(webCollectionPage.includes("loadMoreVrWorks"), "Web VR lists must preserve server-side continuation");
 assert(!webCollectionPage.includes('limit: "2000"'), "Web VR lists must not fetch thousands of works before first render");
@@ -1480,6 +1482,15 @@ assert.equal(prefetchedCollectionCalls.length, 1, "prefetched VR activation must
 assert(prefetchedCollectionCalls[0].includes("limit=64"), "desktop VR prefetch must request only one compact first page");
 assert(prefetchedCollectionCalls[0].includes("sort=releaseDesc"), "VR prefetch must normalize ranking state to the sort used after navigation");
 assert.equal(prefetchedCollectionState.works.length, 64, "prefetched VR data must render as the active collection page");
+for (const view of ["favorites", "history"]) {
+  const before = prefetchedCollectionCalls.length;
+  await prefetchedCollectionPage.prefetch(view);
+  assert.equal(prefetchedCollectionCalls.length, before + 1);
+  const first = new URL(prefetchedCollectionCalls[before], "http://fixture.invalid");
+  assert.equal(first.pathname, `/api/${view}`);
+  assert.equal(first.searchParams.get("offset"), "0");
+  assert.equal(first.searchParams.get("limit"), "64", `${view} must request a bounded first page`);
+}
 const webStudioPage = read("public/modules/fanhao/features/studios/studio-page.js");
 const studioSeriesControlStyles = /\.studio-series-controls \.stat-filter-group\s*\{([\s\S]*?)\n\}/.exec(fanhaoStyles)?.[1] || "";
 assert(webStudioPage.includes("limit: String(studioPageSize())"), "Web studio details must request a bounded first page");
