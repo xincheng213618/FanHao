@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import test from "node:test";
 import { createMusicActions } from "../public/modules/music/actions.js";
 import { createMusicApi } from "../public/modules/music/api.js";
@@ -59,7 +60,12 @@ const track = id => ({ id, title: id, streamUrl: `/fixture/${id}`, durationMs: 1
 const trackData = id => ({ track: track(id), lyrics: { lines: [{ text: id }] } });
 const listData = (...ids) => ({ tracks: ids.map(track), total: ids.length, hasMore: false });
 
-test("music read deadlines retire only their transport and leave outstanding writes alone", async t => {
+for (const combine of ["native", "without AbortSignal.any"]) test(`music read deadlines retire only their transport and leave outstanding writes alone (${combine})`, async t => {
+  if (combine !== "native") {
+    const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    t.after(() => Object.defineProperty(AbortSignal, "any", descriptor));
+    Object.defineProperty(AbortSignal, "any", { value: undefined });
+  }
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const calls = [];
   const api = createMusicApi((path, { signal }) => new Promise((resolve, reject) => {
@@ -77,6 +83,7 @@ test("music read deadlines retire only their transport and leave outstanding wri
   assert.equal(owner.signal.aborted, false);
   assert.equal(calls[1].signal, owner.signal);
   assert.equal(calls[2].signal.aborted, false, "settled reads must clear their timer");
+  assert.equal(getEventListeners(owner.signal, "abort").length, 0, "a reusable owner must not retain settled or timed-out reads");
   calls[0].reject(new Error("late transport failure"));
   calls[1].resolve({ favorite: true });
   assert.deepEqual(await save, { favorite: true });
