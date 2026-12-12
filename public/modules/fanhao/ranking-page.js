@@ -1,4 +1,5 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
+import { showBrowseReadError } from "./search-recovery.js";
 import { resolveWorkPage } from "./features/works/work-page-state.js";
 import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
 
@@ -26,8 +27,8 @@ export function createRankingPage(deps) {
     els,
     formatDate,
     formatNumber,
+    getNavigationIntent = () => null,
     hidePersonProfile,
-    renderEmpty,
     renderWorks,
     resetWorkPaging,
     setMainHeader,
@@ -70,6 +71,7 @@ export function createRankingPage(deps) {
       state.rankingHasMore = false;
     }
     const request = existing || rankingRequests.begin();
+    request.navigation = getNavigationIntent();
     pendingRead = request;
     return request;
   }
@@ -79,8 +81,20 @@ export function createRankingPage(deps) {
     request.finish();
   }
 
+  function ownsSelection(request, key, scope) {
+    return request.navigation === getNavigationIntent() && state.activeView === "rankings"
+      && key === (state.selectedRankingKey || "") && scope === selectedScope;
+  }
+
   function isCurrentRead(request, key, scope) {
-    return request.isCurrent() && state.activeView === "rankings" && key === (state.selectedRankingKey || "") && scope === selectedScope;
+    return request.isCurrent() && ownsSelection(request, key, scope);
+  }
+
+  function showRankingError(request, key, scope, error, retry) {
+    showBrowseReadError(els, {
+      error, subject: "排行榜", hintText: "重新读取会保留当前榜单和馆藏范围。",
+      isCurrent: () => ownsSelection(request, key, scope), retryClass: "ranking-retry", retry
+    });
   }
 
   function enter(options = {}) {
@@ -97,15 +111,20 @@ export function createRankingPage(deps) {
     syncRouteAfterNavigation(options);
   }
 
-  function prefetchEntry() {
-    const request = rankingRequests.begin();
-    const key = state.selectedRankingKey || "y2025", limit = rankingPageSize();
-    const scope = selectedScope;
+  function startEntry(request, key, scope, limit) {
+    const anticipated = new AbortController();
     const summary = api("/api/rankings", { signal: request.signal });
-    const page = fetchRankingPage(key, 0, { signal: request.signal, scope });
+    const signal = AbortSignal.any([request.signal, anticipated.signal]);
+    const page = fetchRankingPage(key, 0, { signal, scope });
+    // Either can fail while the library or the summary is still loading.
     summary.catch(() => {});
     page.catch(() => {});
-    const entry = { request, key, scope, limit, summary, page };
+    return { request, key, scope, limit, summary, page, anticipated };
+  }
+
+  function prefetchEntry() {
+    const request = rankingRequests.begin();
+    const entry = startEntry(request, state.selectedRankingKey || "y2025", selectedScope, rankingPageSize());
     entryRead = entry;
     return () => {
       if (entryRead !== entry) return;
@@ -123,6 +142,7 @@ export function createRankingPage(deps) {
       ? entryRead : null;
     entryRead = null;
     const request = beginRead(false, prefetched?.request);
+    const entry = prefetched || startEntry(request, anticipatedKey, scope, limit);
     hidePersonProfile();
     els.statsRow.replaceChildren();
     els.workGrid.innerHTML = `<div class="empty-state">正在加载排行榜</div>`;
@@ -131,26 +151,28 @@ export function createRankingPage(deps) {
     setMainHeader("排行榜", "JavDB TOP250 缓存");
 
     try {
-      const [summary, anticipatedData] = await Promise.all([
-        prefetched?.summary || api("/api/rankings", { signal: request.signal }),
-        prefetched?.page || fetchRankingPage(anticipatedKey, 0, { signal: request.signal, scope })
-      ]);
-      if (!isCurrentRead(request, key, scope)) return;
+      const summary = await request.read(() => entry.summary);
+      if (!isCurrentRead(request, key, scope)) {
+        entry.anticipated.abort();
+        return;
+      }
       state.rankingLists = summary.lists || [];
       if (state.rankingLists.length && !state.rankingLists.some((item) => item.key === state.selectedRankingKey)) {
         state.selectedRankingKey = state.rankingLists.find((item) => item.key === "y2025")?.key || state.rankingLists[0].key || "";
       }
       key = state.selectedRankingKey || "";
-      const data = key === anticipatedKey
-        ? anticipatedData
-        : await fetchRankingPage(key, 0, { signal: request.signal, scope });
+      // A removed board must not delay or fail the first page of its replacement.
+      if (key !== anticipatedKey) entry.anticipated.abort();
+      const data = await request.read(() => key === anticipatedKey
+        ? entry.page : fetchRankingPage(key, 0, { signal: request.signal, scope }));
       if (!isCurrentRead(request, key, scope)) return;
       // Library metadata can lower the initial page size after a cold read starts.
       applyRankingPage(prefetched && key === anticipatedKey ? trimRankingEntry(data, limit) : data);
     } catch (error) {
+      entry.anticipated.abort();
       if (!isCurrentRead(request, key, scope)) return;
       hidePersonProfile();
-      renderEmpty(error.message || "排行榜读取失败");
+      showRankingError(request, key, scope, error, loadRankings);
     } finally {
       finishRead(request);
     }
@@ -190,13 +212,13 @@ export function createRankingPage(deps) {
     const request = beginRead(append);
     if (!append) els.workGrid.innerHTML = `<div class="empty-state">正在加载榜单作品</div>`;
     try {
-      const data = await fetchRankingPage(key, offset, { signal: request.signal, scope });
+      const data = await request.read(() => fetchRankingPage(key, offset, { signal: request.signal, scope }));
       if (!isCurrentRead(request, key, scope)) return;
       applyRankingPage(data, { append, offset });
     } catch (error) {
       if (!isCurrentRead(request, key, scope)) return;
       if (append) throw error;
-      renderEmpty(error.message || "排行榜读取失败");
+      showRankingError(request, key, scope, error, loadRankingWorks);
     } finally {
       finishRead(request);
     }

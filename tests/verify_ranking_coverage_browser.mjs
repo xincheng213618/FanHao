@@ -23,13 +23,21 @@ const summaries = [...boards].map(([key, rows]) => ({
 }));
 const reads = [];
 const oldAppend = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+const stalledSummary = Promise.withResolvers();
+let holdSummary = false;
 let holdMissingAppend = false, localFailures = 0;
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, "http://fixture");
   if (url.pathname.startsWith("/api/")) {
     let payload = {}, status = 200;
     if (url.pathname === "/api/library") payload = { people: [], works: [], totals: {}, user: {}, access: { mode: "local" } };
-    if (url.pathname === "/api/rankings") payload = { lists: summaries };
+    if (url.pathname === "/api/rankings") {
+      if (holdSummary) {
+        holdSummary = false;
+        await stalledSummary.promise;
+      }
+      payload = { lists: summaries };
+    }
     if (url.pathname === "/api/rankings/top") {
       const key = url.searchParams.get("key"), scope = url.searchParams.get("scope") || "all";
       const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
@@ -141,18 +149,36 @@ try {
   await card("y2025-61").waitFor();
   await scope("全部 160").click();
   await card("y2025-1").waitFor();
-  localFailures = 1;
+  localFailures = 2;
   await scope("本地 60").click();
   await page.getByText("测试榜单读取失败").waitFor();
+  const retry = page.locator(".ranking-retry");
+  await retry.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.activeElement.matches(".ranking-retry:enabled"));
+  assert.equal(reads.at(-1).scope, "local");
   await scope("本地 60").click();
   await card("y2025-61").waitFor();
   assert.equal(reads.at(-1).offset, 0);
   const bounds = await group.boundingBox();
   assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
+  holdSummary = true;
+  await page.clock.install();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByText("正在加载排行榜", { exact: true }).waitFor();
+  await page.clock.fastForward(15001);
+  await page.getByRole("alert").filter({ hasText: "读取超时" }).waitFor();
+  const historyLength = await page.evaluate(() => history.length);
+  await retry.click();
+  await card("y2025-1").waitFor();
+  stalledSummary.resolve();
+  assert.equal(await page.evaluate(() => history.length), historyLength);
+  assert.equal(await retry.count(), 0);
   assert.ok(reads.every(({ method }) => method === "GET"));
   assert.deepEqual(errors, []);
   console.log("Ranking coverage browser verification passed.");
 } finally {
+  stalledSummary.resolve();
   oldAppend.release.resolve();
   await browser?.close();
   server.closeAllConnections();

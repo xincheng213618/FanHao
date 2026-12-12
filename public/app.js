@@ -617,6 +617,7 @@ const studioPage = createStudioPage({
 const rankingPage = createRankingPage({
   adminRefreshRankings: refreshRankingsFromLibrary,
   api,
+  getNavigationIntent: () => navigationSequence,
   appendLoadedWorkPage,
   clearPersonSelection: () => {
     state.selectedPersonId = null;
@@ -630,7 +631,6 @@ const rankingPage = createRankingPage({
   formatDate,
   formatNumber,
   hidePersonProfile,
-  renderEmpty,
   renderWorks,
   resetWorkPaging,
   setMainHeader,

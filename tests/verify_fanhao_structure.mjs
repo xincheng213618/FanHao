@@ -330,7 +330,6 @@ assert.deepEqual(await searchRequestService.fetchPage("SSIS"), { q: "SSIS", work
 assert.equal(searchRequestPaths.length, 2, "completed search prefetches must also be reused once");
 assert(rankingPageSource.includes("const rankingRequests = createLatestRequestGate()"), "ranking navigation must own a cancellable latest request");
 assert(rankingPageSource.includes('state.activeView !== "rankings"'), "stale ranking responses must not overwrite newer navigation");
-assert(rankingPageSource.includes("const [summary, anticipatedData] = await Promise.all(["), "Web ranking activation must overlap summary and first-page requests");
 assert(webApp.includes('if (view !== "rankings") rankingPage.cancelPendingRequests()'), "leaving rankings must cancel pending requests");
 assert(studioPageSource.includes("const studioRequests = createLatestRequestGate()"), "studio navigation must own a cancellable latest request");
 assert(studioPageSource.includes('state.activeView !== "studios"'), "stale studio responses must not overwrite newer navigation");

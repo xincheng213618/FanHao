@@ -530,21 +530,70 @@ try {
     assert.equal(f.state.rankingHasMore, false);
     assert.equal(f.requests.length, 2);
   });
-  await test("rankings: summary-selected fallback list owns its first page", async () => {
-    const f = fixture("rankings");
-    f.state.selectedRankingKey = "removed";
-    const loading = f.page.loadRankings();
-    f.requests[0].resolve({ lists: [{ key: "y2025", label: "TOP250 2025" }] });
-    f.requests[1].resolve(payload(["wrong-list"], 999));
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(f.requests.length, 3);
-    assert.equal(f.requests[2].url.searchParams.get("key"), "y2025");
-    f.requests[2].resolve(payload(["a", "a", "b"], 3, { rankingTotal: 3 }));
-    await loading;
-    assert.deepEqual(f.state.works.map(work => work.id), ["a", "b"]);
-    assert.equal(f.state.rankingRawLoaded, 3);
-    assert.equal(f.state.rankingHasMore, false);
-  });
+  for (const prepared of [false, true]) {
+    await test(`rankings: ${prepared ? "cold" : "direct"} entry starts in parallel and retires a missing board without waiting`, async () => {
+      const f = fixture("rankings");
+      f.state.selectedRankingKey = "removed";
+      if (prepared) f.page.prefetchEntry();
+      const loading = f.page.loadRankings();
+      assert.deepEqual(f.requests.map(read => read.url.pathname), ["/api/rankings", "/api/rankings/top"],
+        "summary and anticipated page must start before either response");
+      f.requests[0].resolve({ lists: [{ key: "y2025", label: "TOP250 2025" }] });
+      await new Promise(setImmediate);
+      assert.equal(f.requests.length, 3, "the valid list should load before the obsolete one settles");
+      assert.equal(f.requests[1].options.signal.aborted, true);
+      assert.equal(f.requests[2].url.searchParams.get("key"), "y2025");
+      f.requests[2].resolve(payload(["a", "a", "b"], 3, { rankingTotal: 3 }));
+      await loading;
+      if (prepared) f.requests[1].reject(new Error("expired board"));
+      else f.requests[1].resolve(payload(["wrong-list"], 999));
+      await new Promise(setImmediate);
+      assert.deepEqual(f.state.works.map(work => work.id), ["a", "b"]);
+      assert.equal(f.state.rankingRawLoaded, 3);
+      assert.equal(f.state.rankingHasMore, false);
+      assert.deepEqual(f.errors, []);
+    });
+  }
+  for (const phase of ["summary", "board", "append"]) {
+    await test(`rankings: timeout during ${phase} releases the active read for retry`, () => withReadClock(async expire => {
+      const f = fixture("rankings");
+      const summary = { lists: [{ key: "y2025" }] };
+      f.page.prefetchEntry();
+      const boot = f.page.loadRankings();
+      if (phase !== "summary") {
+        f.requests[0].resolve(summary);
+        await new Promise(setImmediate);
+      }
+      if (phase === "append") {
+        f.requests[1].resolve(payload(["current"], 2));
+        await boot;
+        const button = new Element("button");
+        const pending = f.more(button);
+        expire();
+        await pending;
+        assert.equal(f.requests[2].options.signal.aborted, true);
+        assert.equal(button.disabled, false);
+        assert.match(button.textContent, /读取超时/);
+        await reply(f, f.more(), payload(["tail"], 2));
+        assert.equal(f.requests[3].path, f.requests[2].path);
+        f.requests[2].resolve(payload(["late"], 2));
+        await new Promise(setImmediate);
+        assert.deepEqual(f.state.works.map(work => work.id), ["current", "tail"]);
+      } else {
+        expire();
+        await boot;
+        assert.equal(f.requests[1].options.signal.aborted, true);
+        assert.equal(f.rendered.length, 0);
+        const retry = f.page.loadRankings();
+        f.requests[0].resolve(summary);
+        f.requests[1].reject(new Error("late board"));
+        f.requests[2].resolve(summary);
+        f.requests[3].resolve(payload(["fresh"], 1));
+        await retry;
+        assert.deepEqual(f.state.works.map(work => work.id), ["fresh"]);
+      }
+    }));
+  }
   await test("rankings: local sorting retains the consumed server cursor", async () => {
     const f = fixture("rankings");
     await reply(f, f.load(), payload(["a", "a", "b"], 7));
