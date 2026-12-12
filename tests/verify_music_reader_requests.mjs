@@ -4621,6 +4621,47 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         assert.equal(reads(), originalReads);
       } finally { await page.close(); playlistState = null; }
     });
+    await run("mixed queue stays local after revisiting its original playlist", async () => {
+      playlistState = new Map([
+        ["new", { id: "new", name: "New playlist", trackIds: ["A", "P", "B"] }],
+        ["other", { id: "other", name: "Other playlist", trackIds: ["P", "X", "Y"] }]
+      ]);
+      const page = await newPage({ real: true, route: "/music/playlist/new", accountOwner: owner });
+      const playCurrent = () => page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+      const up = id => page.locator(row(id)).getByRole("button", { name: "上移", exact: true }).click();
+      const orderPath = "/api/music/playlists/new/tracks/order";
+      const writes = methodRequests.length;
+      try {
+        await playCurrent();
+        await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/P") && !__audios[0].paused);
+        await page.evaluate(() => { __audios[0].currentTime = 42; });
+        const { audio } = await playlistPlaybackState(page);
+        page.once("dialog", dialog => dialog.accept());
+        await page.locator(clear).click();
+        await navigateRoute(page, "/music/playlist/other");
+        await page.locator('.music-track-table [data-music-track-id="X"]').waitFor();
+        await page.getByRole("button", { name: "多选", exact: true }).click();
+        for (const id of ["X", "Y"]) await page.getByRole("checkbox", { name: "选择 Track " + id, exact: true }).check();
+        await page.locator('[data-music-select-control="add"]').click();
+        await up("Y");
+        assert.deepEqual(await queueSearchRowIds(page), ["P", "Y", "X"]);
+        assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).playlistId, key), undefined,
+          "a mixed queue must not retain a playlist in the saved playback preference");
+        await navigateRoute(page, "/music/playlist/new");
+        await page.locator('.music-track-table [data-music-track-id="A"]').waitFor();
+        await up("X"); await tick(page);
+        assert.deepEqual(await playlistPlaybackState(page), { current: "P", audio, queue: ["P", "X", "Y"] });
+        assert.deepEqual(await visiblePlaylistTracks(page), ["A", "P", "B"]);
+        assert.equal(methodRequests.slice(writes).some(request => request.method === "PUT" && request.path.endsWith("/tracks/order")), false);
+
+        await playCurrent();
+        assert.deepEqual(await queueSearchRowIds(page), ["A", "P", "B"]);
+        const order = page.waitForResponse(response => new URL(response.url()).pathname === orderPath && response.ok());
+        await up("B"); await order;
+        assert.deepEqual(playlistState.get("new").trackIds, ["A", "B", "P"], "explicitly playing the list must restore its order ownership");
+        assert.deepEqual((await playlistPlaybackState(page)).audio, audio);
+      } finally { await page.close(); playlistState = null; }
+    });
     await run("playback queue resume keeps playlist sorting scoped to its source playlist", async () => {
       playlistState = new Map([["new", { id: "new", name: "New playlist", description: "", trackIds: ["P", "A", "B"] }]]);
       const page = await newPage({ real: true, route: "/music/playlist/new", accountOwner: owner });

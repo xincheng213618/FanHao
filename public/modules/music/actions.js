@@ -810,7 +810,10 @@ export function createMusicActions({ state, api, player, view, router, showError
   function acceptTrackQueueSelection(selection, track) {
     if (selection.editRevision !== queueEditRevision) {
       // Explicit edits to the active queue take precedence over the pending list selection.
-      if (!music().queue.some(item => item.id === track.id)) music().queue = [track, ...music().queue];
+      if (!music().queue.some(item => item.id === track.id)) {
+        noteQueueAddition(selection.playlistId);
+        music().queue = [track, ...music().queue];
+      }
       return;
     }
     idleQueueAccount = null;
@@ -846,11 +849,24 @@ export function createMusicActions({ state, api, player, view, router, showError
   }
 
   // ---------- 队列操作 ----------
+  function noteQueueAddition(playlistId = music().activePlaylist?.id) {
+    // A track from another list turns the queue into a local mix. Returning
+    // to its old playlist must not write that mix back as a partial order.
+    if (queuePlaylistId && queuePlaylistId !== playlistId) queuePlaylistId = "";
+  }
+
+  function queueForInsertion(trackId) {
+    const current = music().queue || [];
+    const queue = withoutQueueTrack(current, trackId);
+    if (queue.length === current.length) noteQueueAddition();
+    return queue;
+  }
+
   function queueTrackNext(track) {
     const item = normalizeQueueTrack(track);
     if (!item) return;
     const currentId = music().current?.id || "";
-    const queue = withoutQueueTrack(music().queue || [], item.id);
+    const queue = queueForInsertion(item.id);
     const currentIndex = currentId ? queue.findIndex((entry) => entry.id === currentId) : -1;
     queue.splice(currentIndex >= 0 ? currentIndex + 1 : 0, 0, item);
     music().queue = queue;
@@ -862,7 +878,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   function appendTrackToQueue(track) {
     const item = normalizeQueueTrack(track);
     if (!item) return;
-    const queue = withoutQueueTrack(music().queue || [], item.id);
+    const queue = queueForInsertion(item.id);
     queue.push(item);
     music().queue = queue;
     savePlaybackQueueEdit();
@@ -896,6 +912,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     // A confirmed batch owns the idle queue even while the user browses for
     // more songs before starting playback.
     if (additions.length) {
+      noteQueueAddition();
       music().queue = [...queue, ...additions];
       view.refreshQueueSurface();
     }

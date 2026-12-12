@@ -507,6 +507,100 @@ function queueOrderFixture(t) {
   return f;
 }
 
+async function browseQueuePlaylist(f, id, ...ids) {
+  f.actions.selectMusicMode("playlist", { playlistId: id });
+  const read = f.requests.at(-1);
+  assert.equal(read.method, "getPlaylist");
+  assert.equal(read.args[0], id);
+  read.resolve({ ...listData(...ids), playlist: { id, name: id } });
+  await tick();
+}
+
+for (const action of ["batch", "append", "next", "pending selection"]) {
+  test(`queue reorder keeps cross-playlist additions local after ${action}`, async t => {
+    const f = queueOrderFixture(t), m = f.state.music;
+    await f.actions.openTrackFromList(m.current, m.data.tracks);
+    await browseQueuePlaylist(f, "other", "A", "D");
+    if (action === "batch") {
+      assert.deepEqual(f.actions.appendSelectedTracksToQueue(["A", "D"]), { added: 1, alreadyQueued: 1 });
+    } else if (action === "append") f.actions.appendTrackToQueue(track("D"));
+    else if (action === "next") f.actions.queueTrackNext(track("D"));
+    else {
+      const opening = f.actions.openTrackFromList(m.data.tracks[1], m.data.tracks);
+      const read = f.requests.at(-1);
+      f.actions.moveQueueTrack("C", -1);
+      read.resolve(trackData("D"));
+      await opening;
+    }
+    await browseQueuePlaylist(f, "target", "A", "B", "C");
+    const before = m.queue.map(item => item.id);
+    f.actions.moveQueueTrack("D", before[0] === "D" ? 1 : -1);
+    assert.notDeepEqual(m.queue.map(item => item.id), before);
+    assert.equal(f.requests.some(request => request.method === "reorderPlaylist"), false,
+      "moving a mixed queue after returning to the original playlist must not reorder it");
+    assert.equal(m.current.id, action === "pending selection" ? "D" : "A");
+    assert.equal(f.audio.paused, false);
+  });
+}
+
+for (const action of ["same playlist subset", "duplicate batch", "duplicate append", "duplicate next"]) {
+  test(`queue reorder retains playlist ownership after ${action}`, async t => {
+    const f = queueOrderFixture(t), m = f.state.music;
+    await f.actions.openTrackFromList(m.current, m.data.tracks);
+    if (action === "same playlist subset") {
+      f.actions.clearQueueAfterCurrent();
+      f.actions.appendTrackToQueue(track("C"));
+    } else {
+      await browseQueuePlaylist(f, "other", "A", "B");
+      if (action === "duplicate batch") {
+        assert.deepEqual(f.actions.appendSelectedTracksToQueue(["B"]), { added: 0, alreadyQueued: 1 });
+      } else if (action === "duplicate append") f.actions.appendTrackToQueue(track("B"));
+      else f.actions.queueTrackNext(track("B"));
+      await browseQueuePlaylist(f, "target", "A", "B", "C");
+    }
+    f.actions.moveQueueTrack("A", 1);
+    const write = f.requests.at(-1);
+    assert.equal(write.method, "reorderPlaylist");
+    assert.deepEqual(write.args, ["target", { trackIds: m.queue.map(item => item.id) }]);
+    write.resolve({ playlist: m.activePlaylist }); await tick();
+  });
+}
+
+test("queue reorder keeps a rebuilt empty queue local until a playlist is explicitly selected", async t => {
+  const f = fixture(t);
+  await browseQueuePlaylist(f, "target", "A", "B", "C");
+  f.actions.clearQueueAfterCurrent();
+  assert.deepEqual(f.state.music.queue, []);
+  assert.deepEqual(f.actions.appendSelectedTracksToQueue(["A", "C"]), { added: 2, alreadyQueued: 0 });
+  f.actions.moveQueueTrack("C", -1);
+  assert.deepEqual(f.state.music.queue.map(item => item.id), ["C", "A"]);
+  assert.equal(f.requests.some(request => request.method === "reorderPlaylist"), false);
+});
+
+for (const outcome of ["success", "failure"]) {
+  test(`queue reorder late ${outcome} cannot reclaim a mixed queue after metadata changes`, async t => {
+    const f = queueOrderFixture(t), m = f.state.music;
+    await f.actions.openTrackFromList(m.current, m.data.tracks);
+    f.actions.moveQueueTrack("B", -1);
+    const write = f.requests.at(-1);
+    await browseQueuePlaylist(f, "other", "D");
+    f.actions.appendSelectedTracksToQueue(["D"]);
+    await browseQueuePlaylist(f, "target", "A", "B", "C");
+    const rating = f.actions.setTrackRating("A", 4);
+    f.requests.at(-1).resolve({ track: { ...track("A"), rating: 4 } });
+    await rating;
+    if (outcome === "success") write.resolve({ ...listData("B", "A", "C"), playlist: { id: "target", name: "Old" } });
+    else write.reject(new Error("Obsolete order failure"));
+    await tick();
+    f.actions.moveQueueTrack("D", -1);
+    assert.equal(f.requests.filter(request => request.method === "reorderPlaylist").length, 1);
+    assert.deepEqual(m.queue.map(item => item.id), ["B", "A", "D", "C"]);
+    assert.equal(m.queue[1].rating, 4);
+    assert.equal(m.activePlaylist.name, "target");
+    assert.deepEqual(f.errors, []);
+  });
+}
+
 test("queue reorder current success updates its playlist without replacing playback or queue", async t => {
   const f = queueOrderFixture(t);
   f.actions.moveQueueTrack("B", -1);
