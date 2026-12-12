@@ -4846,6 +4846,79 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
+      for (const surface of ["reader", "catalog", "search"]) await run(`novel background conflict invalidates the current ${surface} ${transport}`, async () => {
+        const path = index => url => url.pathname === `/api/novels/A/chapters/${index}`;
+        const second = hold(path(2)), conflict = hold(path(3), "目录版本已变化，请刷新目录");
+        conflict.status = 409;
+        const gates = [second, conflict];
+        const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
+        try {
+          await readerTitle(page, "A", 1); await requested(second); await settle(page, second);
+          await page.getByRole("button", { name: "下一章", exact: true }).click();
+          await readerTitle(page, "A", 2); await requested(conflict);
+          const route = page.url(), reopen = page.getByRole("button", { name: "重新打开书籍", exact: true });
+          const dialog = page.getByRole("dialog", { name: "搜索全书正文" });
+          let pending;
+          if (surface === "catalog") {
+            pending = hold(url => url.pathname === "/api/novels/A/catalog"); gates.push(pending);
+            await page.locator('[data-reader-focus="toolbar-目录"]').click();
+          } else if (surface === "search") {
+            pending = hold(url => url.pathname === "/api/novels/A/search-text", "", {
+              bookId: "A", sourceRealm: "server:fixture", catalogRevision: "rev-A", query: "chapter 1",
+              matches: [{ id: "A-1", index: 1, title: "Old chapter", before: "", match: "chapter 1", after: "" }], nextAfter: null
+            });
+            gates.push(pending);
+            await page.getByRole("button", { name: "查找", exact: true }).click();
+            await page.getByRole("button", { name: "搜索全书正文", exact: true }).press("Enter");
+            const input = dialog.getByRole("searchbox");
+            await input.fill("chapter 1"); await input.press("Enter");
+          }
+          if (pending) await requested(pending);
+          await settle(page, conflict);
+          assert.equal(page.url(), route);
+          assert.equal(await page.locator(".novel-reader-paper h1").textContent(), "A Chapter 2");
+          if (pending) {
+            assert.equal(await reopen.count(), 1, "an open panel must retire a superseded book version");
+            assert(await page.evaluate(url => __transport.aborted.includes(url), pending.url));
+            await finishOld(page, pending, ignoreAbort);
+            assert.equal(await reopen.count(), 1, "a late response must not republish an obsolete catalog");
+            if (surface === "catalog") assert(await reopen.evaluate(button => button === document.activeElement));
+            await page.keyboard.press("Escape"); await tick(page);
+          } else {
+            assert.equal(await reopen.count(), 0, "a background conflict should leave the mounted chapter in place");
+          }
+          const reads = countRequests(path(1));
+          await page.getByRole("button", { name: "上一章", exact: true }).click(); await tick(page);
+          assert.equal(page.url(), route, "a background 409 must prevent reading a previously cached chapter");
+          assert.equal(countRequests(path(1)), reads, "the old catalog must not be retried");
+          assert.equal(await reopen.count(), 1);
+        } finally {
+          for (const gate of gates) { gate.release(); held.delete(gate); }
+          await page.close();
+        }
+      });
+      for (const variant of ["obsolete request", "mismatched success", "account change"]) await run(`novel background conflict ignores ${variant} ${transport}`, async () => {
+        const next = url => url.pathname === "/api/novels/A/chapters/2";
+        const malformed = chapterResponse("A", 2);
+        malformed.chapter.id = "different";
+        const pending = variant === "mismatched success" ? hold(next, "", malformed) : hold(next, "Other context");
+        pending.status = variant === "mismatched success" ? 200 : 409;
+        if (variant === "account change") pending.errorCode = "ACCOUNT_CHANGED";
+        const retry = hold(next);
+        const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
+        try {
+          await readerTitle(page, "A", 1); await requested(pending);
+          if (variant === "obsolete request") {
+            await navigateRoute(page, "/novels/A/3"); await readerTitle(page, "A", 3);
+            await finishOld(page, pending, ignoreAbort);
+          } else await settle(page, pending);
+          await page.getByRole("button", { name: variant === "obsolete request" ? "上一章" : "下一章", exact: true }).click();
+          await requested(retry); await settle(page, retry); await readerTitle(page, "A", 2);
+        } finally {
+          for (const gate of [pending, retry]) { gate.release(); held.delete(gate); }
+          await page.close();
+        }
+      });
       for (const conflictOnHit of [true, false]) {
         await run(`whole-book text search invalidates ${conflictOnHit ? "cached chapters on match" : "pending prefetch on search"} HTTP 409 ${transport}`, async () => {
           const query = "chapter 3";

@@ -123,12 +123,7 @@ export function createNovelPage(deps) {
   });
   const bookTextSearch = createNovelBookTextSearch({
     api, formatNumber,
-    onCatalogConflict(book, message) {
-      if (!sameBookSnapshot(book, state.novel.book)) return;
-      invalidateCatalogRequest();
-      markCatalogObsolete(book, message);
-      if (!state.novel.chapter) updateCurrentBookDetailCatalog(navigationId, book);
-    }
+    onCatalogConflict: retireOpenCatalog
   });
   const readerAutoScroll = createNovelAutoScroll(syncReaderAutoScroll);
   const readerFullscreen = createNovelReaderFullscreen({
@@ -1154,6 +1149,17 @@ export function createNovelPage(deps) {
     return message;
   }
 
+  function retireOpenCatalog(book, message) {
+    if (!sameBookSnapshot(book, state.novel.book)) return;
+    invalidateCatalogRequest();
+    markCatalogObsolete(book, message);
+    if (!state.novel.chapter) updateCurrentBookDetailCatalog(navigationId, book);
+    else if (state.novel.catalogOpen) {
+      const hadFocus = document.activeElement?.closest(".novel-reader-drawer");
+      if (updateReaderPanels() && hadFocus) focusReaderControl("catalog-retry");
+    }
+  }
+
   function markCatalogObsolete(book, message) {
     state.novel.catalogNeedsReopen = true;
     state.novel.catalogError = message;
@@ -1289,13 +1295,13 @@ export function createNovelPage(deps) {
     const request = { controller: new AbortController(), requestedId, navigation: navigationId, prefetch: Boolean(options.prefetch), detach: null };
     attachChapterSignal(request, options.signal);
     chapterRequests.set(key, request);
+    const current = () => state.activeView === "novels" && !request.controller.signal.aborted
+      && request.navigation === navigationId && chapterRequests.get(key) === request;
     request.promise = api(`/api/novels/${encodeURIComponent(bookId)}/chapters/${encodeURIComponent(chapterIndex)}${params.size ? `?${params}` : ""}`, {
       signal: request.controller.signal
     })
       .then((data) => {
-        if (state.activeView !== "novels" || request.controller.signal.aborted || request.navigation !== navigationId || chapterRequests.get(key) !== request) {
-          throw new Error("章节读取已取消");
-        }
+        if (!current()) throw new Error("章节读取已取消");
         if (!data?.chapter || !isReadableChapter(data, bookId)) throw new Error("章节数据不完整，请重试。");
         if (!matchesBookResponse(data, bookId) || Number(data.chapter.index) !== Number(chapterIndex)
             || (book?.sourceRealm && data.book?.sourceRealm !== book.sourceRealm)
@@ -1304,6 +1310,16 @@ export function createNovelPage(deps) {
             || (options.expectedChapterId && data.chapter?.id !== options.expectedChapterId)) throw chapterVersionConflict();
         storeChapterCache(bookId, chapterIndex, data);
         return data;
+      }, error => {
+        // Only a server conflict on a still-background read retires this
+        // catalog. Adopted reads report through the foreground navigation.
+        if (request.prefetch && current() && error?.status === 409 && error.code !== "ACCOUNT_CHANGED"
+            && sameBookSnapshot(book, state.novel.book)) {
+          const message = error.message || "目录版本或书库来源已变化，请重新打开书籍";
+          retireOpenCatalog(book, message);
+          bookTextSearch.catalogChanged(book, message);
+        }
+        throw error;
       })
       .finally(() => {
         request.detach?.();
