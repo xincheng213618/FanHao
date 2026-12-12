@@ -159,7 +159,7 @@ function favoriteOwnershipFixture(t) {
 for (const field of ["rating", "favorite"]) test(`track metadata ${field} refuses unrelated or malformed receipts and retains retry`, async t => {
   const valid = field === "rating" ? 3 : false;
   const malformed = field === "rating" ? [undefined, "3", 2.5, 6, -1] : [undefined, "false", 0];
-  const replies = [{}, { track: { id: "B", [field]: valid } }, ...malformed.map(value => ({ track: { id: "A", [field]: value } }))];
+  const replies = [null, {}, { track: { id: "B", [field]: valid } }, ...malformed.map(value => ({ track: { id: "A", [field]: value } }))];
   for (const [index, reply] of replies.entries()) await t.test(String(index), async sub => {
     const f = favoriteOwnershipFixture(sub);
     const save = () => field === "rating" ? f.actions.setTrackRating("A", valid) : f.actions.toggleFavorite("A");
@@ -403,6 +403,87 @@ test("favorite feedback retirement does not hide an ordinary replacement read fa
   assert.equal(f.actions.getFavoriteFailure()?.saved, false);
 });
 
+test("favorite writes serialize a reopened song, keep the clicked target and allow other songs to proceed", async t => {
+  const f = favoriteOwnershipFixture(t);
+  const first = f.actions.toggleFavorite("A");
+  assert.deepEqual(f.requests[0].args, ["A", false]);
+  const reopened = f.actions.openTrack("A", { forceReload: true });
+  f.requests[1].resolve({ track: { ...track("A"), favorite: false, rating: 5 } });
+  await reopened;
+  const undo = f.actions.toggleFavorite("A");
+  assert.equal(f.requests.length, 2, "the undo must not race the first physical POST");
+  const other = f.actions.toggleFavorite("B");
+  assert.deepEqual(f.requests[2].args, ["B", true]);
+  f.requests[2].resolve({ track: { id: "B", favorite: true } });
+  await other;
+  assert.equal(f.state.music.queue[1].favorite, true);
+  f.requests[0].resolve({ track: { id: "A", favorite: false } });
+  await first;
+  assert.deepEqual(f.requests[3].args, ["A", true]);
+  f.requests[3].resolve({ track: { id: "A", favorite: true } });
+  await undo;
+  for (const item of [f.state.music.current, f.state.music.queue[0], f.state.music.data.tracks[0], f.state.music.data.rawTracks[0]]) {
+    assert.equal(item.favorite, true);
+    assert.equal(item.rating, 5);
+  }
+});
+
+test("favorite writes bound rapid repeat clicks and release a failed write for the latest choice", async t => {
+  const f = favoriteOwnershipFixture(t);
+  const first = f.actions.toggleFavorite("A").catch(error => error);
+  const repeated = Array.from({ length: 40 }, () => f.actions.toggleFavorite("A"));
+  assert.equal(f.requests.length, 1);
+  f.requests[0].reject(new Error("first write failed"));
+  assert.equal((await first).message, "first write failed");
+  assert.deepEqual(f.requests[1].args, ["A", false]);
+  f.requests[1].resolve({ track: { id: "A", favorite: false } });
+  await Promise.all(repeated);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.state.music.current.favorite, false);
+  assert.equal(f.actions.getFavoriteFailure(), null);
+});
+
+test("favorite writes retain confirmed state when a queued undo fails, then allow retry", async t => {
+  const f = favoriteOwnershipFixture(t);
+  const first = f.actions.toggleFavorite("A");
+  f.state.music.current = { ...f.state.music.current, favorite: false };
+  const undo = f.actions.toggleFavorite("A");
+  assert.equal(f.requests.length, 1);
+  f.requests[0].resolve({ track: { id: "A", favorite: false } });
+  await first;
+  assert.deepEqual(f.requests[1].args, ["A", true]);
+  f.requests[1].reject(new Error("undo failed"));
+  await assert.rejects(undo, /undo failed/);
+  assert.equal(f.state.music.current.favorite, false);
+  assert.equal(f.actions.getFavoriteFailure().message, "undo failed");
+  const retry = f.actions.toggleFavorite("A");
+  assert.deepEqual(f.requests[2].args, ["A", true]);
+  f.requests[2].resolve({ track: { id: "A", favorite: true } });
+  await retry;
+  assert.equal(f.state.music.current.favorite, true);
+  assert.equal(f.actions.getFavoriteFailure(), null);
+});
+
+test("favorite writes discard queued work after an account revision change", async t => {
+  const account = globalThis.__fanhaoWebAccountContext, original = { ...account };
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  t.after(() => { Object.assign(account, original); if (storage) Object.defineProperty(globalThis, "localStorage", storage); else delete globalThis.localStorage; });
+  Object.assign(account, { owner: "same", revision: "before", invalid: false });
+  globalThis.localStorage = { getItem: () => account.revision };
+  const f = favoriteOwnershipFixture(t);
+  const first = f.actions.toggleFavorite("A"), stale = f.actions.toggleFavorite("A");
+  account.revision = "after";
+  const fresh = f.actions.toggleFavorite("A");
+  assert.equal(f.requests.length, 2, "a new login has a separate write queue");
+  f.requests[1].resolve({ track: { id: "A", favorite: false } });
+  await fresh;
+  f.requests[0].reject(new Error("old account offline"));
+  await Promise.all([first, stale]);
+  assert.equal(f.requests.length, 2, "old unsent writes must not use a new login");
+  assert.equal(f.state.music.current.favorite, false);
+  assert.equal(f.actions.getFavoriteFailure(), null);
+});
+
 test("favorite feedback keeps a shared refresh failure after newer success and permits a fresh undo", async t => {
   const f = favoriteOwnershipFixture(t); f.state.music.favorite = true;
   const first = f.actions.toggleFavorite("A").then(() => null, error => error);
@@ -429,7 +510,8 @@ test("favorite feedback keeps a shared refresh failure after newer success and p
   assert.equal(f.actions.getListReadFailure(), null); assert.equal(f.state.music.status, "");
   assert.equal(f.actions.getFavoriteFailure(), null, "a confirmed fresh undo must retire old favorite feedback");
   const older = f.actions.toggleFavorite("A").then(() => null, error => error);
-  const failed = f.actions.toggleFavorite("A").then(() => null, error => { f.state.music.status = error.message; return error; });
+  // Different songs can still finish out of order and share the list feedback.
+  const failed = f.actions.toggleFavorite("B").then(() => null, error => { f.state.music.status = error.message; return error; });
   f.requests[6].reject(new Error("Newer favorite failure to carry"));
   assert.equal((await failed)?.message, "Newer favorite failure to carry");
   assert.equal(f.actions.getFavoriteFailure()?.message, "Newer favorite failure to carry");

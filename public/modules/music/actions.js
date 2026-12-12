@@ -106,6 +106,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   let ratingErrorStatus = null;
   let latestRatingUiIntent = null;
   let ratingFeedbackSequence = 0;
+  const favoriteWrites = new Map();
   let favoriteFeedbackSequence = 0;
   let latestFavoriteFailureId = 0;
   let favoriteFailure = null;
@@ -510,7 +511,7 @@ export function createMusicActions({ state, api, player, view, router, showError
       finishMusicLoad(request);
       return;
     }
-    const incomingTracks = request.confirmedTracks && isFavoriteAccountCurrent(request.account)
+    const incomingTracks = request.confirmedTracks && isTrackAccountCurrent(request.account)
       ? (data.tracks || []).map(track => mergeReadConfirmation(request, track))
       : data.tracks || [];
     const followsListQueue = music().queue === music().data?.tracks;
@@ -1303,6 +1304,43 @@ export function createMusicActions({ state, api, player, view, router, showError
     return false;
   }
 
+  function writeFavorite(id, favorite, account) {
+    const key = JSON.stringify([account.owner, account.revision, id]);
+    return new Promise((resolve, reject) => {
+      const job = { favorite, resolve, reject };
+      const active = favoriteWrites.get(key);
+      if (active) {
+        // Only the last unsent choice matters. Keep the target from the click,
+        // even if a detail read changes the visible state before dispatch.
+        active.next?.resolve(null);
+        active.next = job;
+        return;
+      }
+      const slot = { next: null };
+      favoriteWrites.set(key, slot);
+      void send(job, slot);
+    });
+
+    async function send(job, slot) {
+      while (job) {
+        try {
+          if (!isTrackAccountCurrent(account)) job.resolve(null);
+          else {
+            const { track } = await api.setFavorite(id, job.favorite) || {};
+            if (track?.id !== id || typeof track.favorite !== "boolean") throw new Error("无法确认歌曲收藏结果，请刷新后重试");
+            // The response also includes a snapshot of unrelated fields.
+            // Keep the current title, progress and score.
+            job.resolve({ id, favorite: track.favorite });
+          }
+        } catch (error) { job.reject(error); }
+        job = slot.next;
+        slot.next = null;
+      }
+      // List maintenance and UI feedback must never hold up the next POST.
+      favoriteWrites.delete(key);
+    }
+  }
+
   async function toggleFavorite(trackId) {
     const id = String(trackId || "").trim();
     if (!id) return;
@@ -1314,12 +1352,8 @@ export function createMusicActions({ state, api, player, view, router, showError
     const favorite = !Boolean(favoriteTrackSource(id)?.favorite);
     let confirmed;
     try {
-      const { track } = await api.setFavorite(id, favorite) || {};
-      if (!isFavoriteAccountCurrent(account)) return;
-      if (track?.id !== id || typeof track.favorite !== "boolean") throw new Error("无法确认歌曲收藏结果，请刷新后重试");
-      // A favorite response also includes a snapshot of unrelated fields.
-      // Keep the current title, progress and score even for a prompt response.
-      confirmed = { id, favorite: track.favorite };
+      confirmed = await writeFavorite(id, favorite, account);
+      if (!confirmed || !isTrackAccountCurrent(account)) return;
     } catch (error) {
       if (canReportFavoriteFailure(owner) && owner.generation === musicLoadGeneration) {
         publishFavoriteFailure(owner, error, owner.generation, false);
@@ -1404,7 +1438,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     view.syncFavoriteFeedback?.();
   }
 
-  function isFavoriteAccountCurrent(expected) {
+  function isTrackAccountCurrent(expected) {
     try {
       const account = captureWebAccount();
       return account.owner === expected.owner && account.revision === expected.revision;
@@ -1413,7 +1447,7 @@ export function createMusicActions({ state, api, player, view, router, showError
 
   function isFavoriteContextCurrent(owner) {
     return state.activeView === "music" && isForegroundCurrent(owner) && owner.selection === listSelectionKey()
-      && isFavoriteAccountCurrent(owner.account);
+      && isTrackAccountCurrent(owner.account);
   }
 
   async function setTrackRating(trackId, rating) {

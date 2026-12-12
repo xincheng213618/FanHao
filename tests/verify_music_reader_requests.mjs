@@ -3692,6 +3692,43 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         } finally { await page.close(); }
       });
 
+      await run(`favorite writes wait for a delayed first response before undo on the reopened song ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const writesA = (url, method) => url.pathname === "/api/music/tracks/A/favorite" && method === "POST";
+        const first = hold(writesA, "", { track: { id: "A", favorite: true } });
+        const undo = hold(writesA, "", { track: { id: "A", favorite: false } });
+        let detail;
+        try {
+          await page.evaluate(() => {
+            window.__favoriteIntents = [];
+            const send = window.fetch;
+            window.fetch = (url, options) => {
+              if (String(url).endsWith("/tracks/A/favorite")) __favoriteIntents.push(JSON.parse(options.body).favorite);
+              return send(url, options);
+            };
+          });
+          const select = id => page.locator(`.music-track-table [data-music-track-id="${id}"] .music-track-title`).click();
+          const panel = page.locator(".music-now-panel");
+          await select("A");
+          await page.waitForFunction(() => fixture.state.music.current?.id === "A");
+          await panel.getByRole("button", { name: "收藏", exact: true }).click(); await requested(first);
+          await select("B");
+          await page.waitForFunction(() => fixture.state.music.current?.id === "B");
+          // The database already changed, only delivery of the first POST is delayed.
+          detail = hold(url => url.pathname === "/api/music/tracks/A", "", { track: { ...track("A"), favorite: true }, lyrics: lyrics("A") });
+          await select("A"); await requested(detail); await settle(page, detail);
+          await panel.getByRole("button", { name: "已收藏", exact: true }).click();
+          assert.deepEqual(await page.evaluate(() => __favoriteIntents), [true]);
+          await settle(page, first); await requested(undo);
+          assert.deepEqual(await page.evaluate(() => __favoriteIntents), [true, false]);
+          await settle(page, undo);
+          assert((await favoriteKnownMetadata(page, "A")).every(item => item.favorite === false));
+          assert.equal(await panel.getByRole("button", { name: "收藏", exact: true }).count(), 1);
+        } finally {
+          for (const gate of [first, undo, detail]) if (gate) { gate.release(); held.delete(gate); }
+          await page.close();
+        }
+      });
       for (const destination of ["sort", "stage", "current"]) await run(`favorite button keeps focus and reflects the confirmed song in ${destination} ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const write = hold((url, method) => url.pathname === "/api/music/tracks/A/favorite" && method === "POST", "", { track: { id: "A", favorite: true } });
