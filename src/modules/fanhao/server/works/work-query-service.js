@@ -3,6 +3,7 @@ import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, W
 import { createPersonWorkMatcher, isVrWork as isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../../../../../public/modules/fanhao/file-workflows/intake-work-matches.js";
 import { baseWorkFilter } from "../../../../../public/modules/fanhao/work-filter-condition.js";
 import { createWorkSorter } from "./work-sorter.js";
+import { createWorkSortMetadata } from "./work-sort-metadata.js";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "./work-cache-budget.js";
 import { createWorkTitleMatcher } from "./work-title-search.js";
 import { deriveWorkTraits, isWorkTraitFilter as isTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
@@ -126,7 +127,11 @@ export function createWorkQueryService({
   const searchPageBudget = createWeightedCacheBudget(SEARCH_PAGE_WORK_BUDGET);
   const sharedWorkSorter = createWorkSorter({
     displayWorkTitle,
-    metadataForWork: workSortMetadata,
+    metadataForWork: createWorkSortMetadata({
+      infoForWork: (work, options) => options.lightweightInfo ? null : compactFacetRow(work, options.workStamp),
+      firstNumber: optionalNumber,
+      releaseDateFor: (row, work) => String(row?.release_date || work.infoSummary?.releaseDate || "")
+    }),
     progressForWork: (work) => playbackProgressService.getWorkProgress(work)
   });
   const currentActorMovieInfoStamp = actorMovieInfoStamp || actorMovieStamp;
@@ -278,19 +283,6 @@ export function createWorkQueryService({
 
   function workListRating(work, stamp) {
     return optionalNumber(compactFacetRow(work, stamp)?.rating, work.infoSummary?.rating);
-  }
-
-  function workSortMetadata(work, options, sort) {
-    const infoRow = options.lightweightInfo ? null : compactFacetRow(work, options.workStamp);
-    const releaseDate = String(infoRow?.release_date || work.infoSummary?.releaseDate || "");
-    if (sort === "releaseDesc" || sort === "releaseAsc") return { releaseDate };
-    return {
-      releaseDate,
-      rating: optionalNumber(infoRow?.rating, work.infoSummary?.rating),
-      ratingCount: optionalNumber(infoRow?.rating_count, work.infoSummary?.ratingCount) || 0,
-      duration: optionalNumber(infoRow?.duration_minutes, work.infoSummary?.durationMinutes) || 0,
-      code: infoRow?.code || work.infoSummary?.code || work.title || work.directoryName || ""
-    };
   }
 
   function lightweightWorkMatchesFilter(work, filter, stamp) {

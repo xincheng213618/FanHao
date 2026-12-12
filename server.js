@@ -54,6 +54,7 @@ import { createWorkLocalMutationService } from "./src/modules/fanhao/server/work
 import { createWorkMoveJobService } from "./src/modules/fanhao/server/works/work-move-job-service.js";
 import { createWorkSearchIndexService } from "./src/modules/fanhao/server/works/work-search-index-service.js";
 import { createWorkSorter } from "./src/modules/fanhao/server/works/work-sorter.js";
+import { createWorkSortMetadata } from "./src/modules/fanhao/server/works/work-sort-metadata.js";
 import { isAnimeWork } from "./src/modules/fanhao/server/works/work-category.js";
 import { createAdminScriptService } from "./src/modules/system/server/admin-script-service.js";
 import { createAdminSettingsService } from "./src/modules/system/server/admin-settings-service.js";
@@ -87,18 +88,11 @@ const withGallery = product.id === "suite";
 const sharedWorkSorter = createWorkSorter({
   displayWorkTitle,
   progressForWork: (work) => playbackProgressService.getWorkProgress(work),
-  metadataForWork: (work, _options, sort) => {
-    const infoRow = workInfoFacetRow(work.id);
-    const releaseDate = firstPresentText(infoRow?.release_date, work.infoSummary?.releaseDate);
-    if (sort === "releaseDesc" || sort === "releaseAsc") return { releaseDate };
-    return {
-      releaseDate,
-      rating: firstPresentNumber(infoRow?.rating, work.infoSummary?.rating),
-      ratingCount: firstPresentNumber(infoRow?.rating_count, work.infoSummary?.ratingCount) || 0,
-      duration: firstPresentNumber(infoRow?.duration_minutes, work.infoSummary?.durationMinutes) || 0,
-      code: infoRow?.code || work.infoSummary?.code || work.title || work.directoryName || ""
-    };
-  }
+  metadataForWork: createWorkSortMetadata({
+    infoForWork: work => workInfoFacetRow(work.id),
+    firstNumber: firstPresentNumber,
+    releaseDateFor: (row, work) => firstPresentText(row?.release_date, work.infoSummary?.releaseDate)
+  })
 });
 // Disabled products are not imported: a FanHao-only installation does not need
 // the photos/media/content-index source trees or their runtime state.

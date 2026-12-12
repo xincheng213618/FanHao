@@ -132,21 +132,22 @@ sorter(works, "title");
 assert.ok(titleReads <= works.length, "display titles are prepared at most once per work");
 
 for (const lightweightInfo of [false, true]) {
-  let unrelatedReads = 0;
+  const reads = new Set();
   let readsAtSort;
+  const field = (key, value) => { reads.add(key); return value; };
   const source = works.map(work => ({ ...work, infoSummary: {
-    get releaseDate() { return work.releaseDate; },
-    get rating() { unrelatedReads++; return work.rating; },
-    get ratingCount() { unrelatedReads++; return work.ratingCount; },
-    get durationMinutes() { unrelatedReads++; return work.duration; },
-    get code() { unrelatedReads++; return work.code; }
+    get releaseDate() { return field("releaseDate", work.releaseDate); },
+    get rating() { return field("rating", work.rating); },
+    get ratingCount() { return field("ratingCount", work.ratingCount); },
+    get durationMinutes() { return field("duration", work.duration); },
+    get code() { return field("code", work.code); }
   } }));
   const rows = new Map(works.map(work => [work.id, {
-    release_date: work.releaseDate,
-    get rating() { unrelatedReads++; return work.rating; },
-    get rating_count() { unrelatedReads++; return work.ratingCount; },
-    get duration_minutes() { unrelatedReads++; return work.duration; },
-    get code() { unrelatedReads++; return work.code; }
+    get release_date() { return field("releaseDate", work.releaseDate); },
+    get rating() { return field("rating", work.rating); },
+    get rating_count() { return field("ratingCount", work.ratingCount); },
+    get duration_minutes() { return field("duration", work.duration); },
+    get code() { return field("code", work.code); }
   }]));
   const query = createWorkQueryService({
     library: { worksById: new Map(source.map(work => [work.id, work])) },
@@ -155,15 +156,23 @@ for (const lightweightInfo of [false, true]) {
     defaultWorkLimit: source.length, maxWorkLimit: source.length,
     publicWork: work => ({ id: work.id }), workInfoFacetRow: id => rows.get(id),
     prewarmRemoteImagesForWorks: () => {},
-    recordPerformanceSpan(label) { if (label === "sort") readsAtSort = unrelatedReads; }
+    recordPerformanceSpan(label) { if (label === "sort") readsAtSort = [...reads].sort(); }
   });
-  for (const [sort, expected] of [["releaseDesc", "badc"], ["releaseAsc", "adbc"], ["ratingDesc", "badc"]]) {
-    unrelatedReads = 0;
+  const ratings = ["rating", "ratingCount"];
+  for (const [sort, expected, fields] of [
+    ["releaseDesc", "badc", ["releaseDate"]], ["releaseAsc", "adbc", ["releaseDate"]],
+    ["ratingDesc", "badc", ratings], ["ratingAsc", "adbc", ratings],
+    ["ratingCountDesc", "cadb", ratings], ["popularityDesc", "adbc", ratings],
+    ["durationDesc", "dabc", ["duration"]], ["durationAsc", "cbad", ["duration"]],
+    ["codeAsc", "cbad", ["code"]], ["codeDesc", "dabc", ["code"]],
+    ["sizeAsc", "cbad", []], ["videos", "cadb", []]
+  ]) {
+    reads.clear();
+    readsAtSort = undefined;
     const url = new URL(`http://fixture/api/people/sort?sort=${sort}`);
     const response = query.listFromWorksPayload(source, url, { facets: { all: source.length } }, { lightweightInfo });
     assert.equal(response.works.map(work => work.id).join(""), expected);
-    if (sort === "ratingDesc") assert(readsAtSort > 0, "rating-based modes still read their metadata");
-    else assert.equal(readsAtSort, 0, "release sorting reads only the release date before building the page");
+    assert.deepEqual(readsAtSort, fields, `${sort} projects its own sort fields before page hydration (lightweight=${lightweightInfo})`);
   }
 }
-console.log(`work-sorting: ok (19 orders, missing values/ties, immutable input, release-only metadata, 10000 rows: ${samples.map((ms) => ms.toFixed(1)).join("/")}ms)`);
+console.log(`work-sorting: ok (19 orders, missing values/ties, immutable input, sort-specific metadata, 10000 rows: ${samples.map((ms) => ms.toFixed(1)).join("/")}ms)`);

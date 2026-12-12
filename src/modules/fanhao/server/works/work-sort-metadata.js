@@ -1,3 +1,28 @@
+// The query and collection adapters have different fallback rules for
+// missing or invalid values. Share the projection, retaining those rules.
+export function createWorkSortMetadata({ infoForWork, firstNumber, releaseDateFor }) {
+  function numberField(value, work, field) {
+    return Number.isFinite(value) ? value : firstNumber(value, work.infoSummary?.[field]);
+  }
+
+  return (work, options, sort) => {
+    const row = infoForWork(work, options);
+    if (sort === "releaseDesc" || sort === "releaseAsc") {
+      return { releaseDate: releaseDateFor(row, work) };
+    }
+    if (sort === "codeAsc" || sort === "codeDesc") {
+      return { code: row?.code || work.infoSummary?.code || work.title || work.directoryName || "" };
+    }
+    if (sort === "duration" || sort === "durationAsc" || sort === "durationDesc") {
+      return { duration: numberField(row?.duration_minutes, work, "durationMinutes") || 0 };
+    }
+    return {
+      rating: numberField(row?.rating, work, "rating"),
+      ratingCount: numberField(row?.rating_count, work, "ratingCount") || 0
+    };
+  };
+}
+
 export function compareRatingCountMetadata(a, b) {
   const countResult = ratingCount(b) - ratingCount(a);
   if (countResult) return countResult;
