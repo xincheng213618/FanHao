@@ -252,21 +252,15 @@ $process = Start-Process -FilePath "node" `
 
 Write-Host "Starting FanHao on port $Port (PID $($process.Id))..."
 
-if ($process.HasExited) {
-  Write-Host "FanHao failed to start before opening its port (PID $($process.Id))."
-  Write-FanhaoLogTail
-  exit 1
-}
-
 $ready = $false
+$exitedEarly = $false
 $listenerObserved = $false
 $startupTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $startupBudgetMilliseconds = [double]$StartupTimeoutSeconds * 1000
 while ($startupTimer.Elapsed.TotalMilliseconds -lt $startupBudgetMilliseconds) {
   if ($process.HasExited) {
-    Write-Host "FanHao failed to start before opening its port (PID $($process.Id))."
-    Write-FanhaoLogTail
-    exit 1
+    $exitedEarly = $true
+    break
   }
 
   $readyProcessId = Get-ListeningProcessId -LocalPort $Port
@@ -288,6 +282,13 @@ while ($startupTimer.Elapsed.TotalMilliseconds -lt $startupBudgetMilliseconds) {
   Start-Sleep -Milliseconds $sleepMilliseconds
 }
 $startupTimer.Stop()
+Write-Host "Waited $($startupTimer.ElapsedMilliseconds) ms for FanHao readiness."
+
+if ($exitedEarly) {
+  Write-Host "FanHao failed to start before opening its port (PID $($process.Id))."
+  Write-FanhaoLogTail
+  exit 1
+}
 
 if (-not $ready) {
   Stop-FanhaoStartupProcess -Process $process

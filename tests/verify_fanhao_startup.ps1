@@ -120,14 +120,21 @@ function Invoke-StartupFixture {
     $outputParts.Add((Read-TextFileWithRetry -Path $stderrPath))
     $output = $outputParts -join "`n"
     $startedMatch = [regex]::Match($output, 'Starting FanHao on port \d+ \(PID (\d+)\)')
+    $readinessMs = $null
     if ($startedMatch.Success) {
       $startedProcessId = [int]$startedMatch.Groups[1].Value
       if (-not $fixtureChildIds.Contains($startedProcessId)) { $fixtureChildIds.Add($startedProcessId) }
+      # Start-Process -Wait also times the shell, asset build and child shutdown.
+      $wait = [regex]::Match($output, '(?m)^Waited (\d+) ms for FanHao readiness\.\r?$')
+      Assert-True -Condition $wait.Success -Message "missing readiness duration for $Mode ($output)"
+      $readinessMs = [long]$wait.Groups[1].Value
+      Assert-True -Condition ($readinessMs -le $timer.ElapsedMilliseconds) -Message "readiness cannot exceed the entire launcher run"
+      Write-Host "$Mode waited $readinessMs ms for readiness and took $($timer.ElapsedMilliseconds) ms overall"
     }
     return [pscustomobject]@{
       ExitCode = $exitCode
       Output = $output
-      ElapsedMilliseconds = $timer.ElapsedMilliseconds
+      ReadinessElapsedMilliseconds = $readinessMs
     }
   } finally {
     $env:FANHAO_STARTUP_FIXTURE_MODE = $oldMode
@@ -236,7 +243,7 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   $healthEvidence = ConvertFrom-Json ([System.IO.File]::ReadAllText($healthEvidencePath))
   Assert-True -Condition ([bool]$healthEvidence.ok) -Message "successful startup must observe true health"
   Assert-True -Condition ([int]$healthEvidence.pid -eq $successProcessId) -Message "the healthy listener PID must be the process started by the launcher"
-  Assert-True -Condition ($success.ElapsedMilliseconds -ge 650 -and $success.ElapsedMilliseconds -lt 5000) -Message "delayed health must succeed within the five-second deadline"
+  Assert-True -Condition ($success.ReadinessElapsedMilliseconds -ge 650 -and $success.ReadinessElapsedMilliseconds -lt 5000) -Message "delayed health must succeed within the five-second deadline"
   Assert-True -Condition (Wait-ProcessExit -ProcessId $successProcessId) -Message "self-closing successful fixture must release its process after proving readiness"
 
   $unhealthyPort = Get-DynamicPort
@@ -245,7 +252,7 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   Assert-Match -Value $unhealthy.Output -Pattern 'health endpoint did not become healthy' -Message "unhealthy startup must explain the failed health contract"
   $unhealthyProcessId = Get-StartedProcessId -Output $unhealthy.Output
   Assert-True -Condition (Wait-ProcessExit -ProcessId $unhealthyProcessId) -Message "unhealthy startup must stop the process created by the launcher"
-  Assert-True -Condition ($unhealthy.ElapsedMilliseconds -lt 7500) -Message "health probing must not overrun the five-second startup budget"
+  Assert-True -Condition ($unhealthy.ReadinessElapsedMilliseconds -ge 4500 -and $unhealthy.ReadinessElapsedMilliseconds -lt 7500) -Message "health probing must honor the five-second startup budget"
 
   $dripPort = Get-DynamicPort
   $drip = Invoke-StartupFixture -Mode "drip" -Port $dripPort -TimeoutSeconds 5
@@ -253,7 +260,7 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   Assert-Match -Value $drip.Output -Pattern 'health endpoint did not become healthy' -Message "drip-fed health timeout must report the failed health contract"
   $dripProcessId = Get-StartedProcessId -Output $drip.Output
   Assert-True -Condition (Wait-ProcessExit -ProcessId $dripProcessId) -Message "drip-fed health timeout must stop the process created by the launcher"
-  Assert-True -Condition ($drip.ElapsedMilliseconds -ge 4500 -and $drip.ElapsedMilliseconds -lt 7500) -Message "drip-fed health must honor the five-second hard startup deadline (elapsed $($drip.ElapsedMilliseconds) ms)"
+  Assert-True -Condition ($drip.ReadinessElapsedMilliseconds -ge 4500 -and $drip.ReadinessElapsedMilliseconds -lt 7500) -Message "drip-fed health must honor the five-second hard startup deadline"
 
   $exitPort = Get-DynamicPort
   $earlyExit = Invoke-StartupFixture -Mode "exit" -Port $exitPort -TimeoutSeconds 5
@@ -261,7 +268,7 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   Assert-Match -Value $earlyExit.Output -Pattern 'failed to start before opening its port \(PID \d+\)' -Message "early exit must report the child PID"
   Assert-Match -Value $earlyExit.Output -Pattern 'fixture-stdout:exit' -Message "early exit must include the stdout tail"
   Assert-Match -Value $earlyExit.Output -Pattern 'fixture-stderr:exit' -Message "early exit must include the stderr tail"
-  Assert-True -Condition ($earlyExit.ElapsedMilliseconds -lt 3000) -Message "early exit must not wait for the startup deadline"
+  Assert-True -Condition ($earlyExit.ReadinessElapsedMilliseconds -lt 3000) -Message "early exit must not wait for the startup deadline"
 
   $sentinelPort = Get-DynamicPort
   $oldSentinelPort = $env:FANHAO_STARTUP_SENTINEL_PORT
@@ -286,7 +293,7 @@ server.listen(Number(process.env.FANHAO_STARTUP_SENTINEL_PORT), "127.0.0.1");
   Assert-True -Condition (Wait-ProcessExit -ProcessId $neverProcessId) -Message "never-listening startup must stop its own child"
   Assert-True -Condition (-not $sentinel.HasExited) -Message "startup timeout must not stop an unrelated process"
   Assert-True -Condition (Test-PortListening -Port $sentinelPort) -Message "startup timeout must leave an unrelated listener intact"
-  Assert-True -Condition ($never.ElapsedMilliseconds -lt 7500) -Message "never-listening startup must honor the hard five-second budget"
+  Assert-True -Condition ($never.ReadinessElapsedMilliseconds -ge 4500 -and $never.ReadinessElapsedMilliseconds -lt 7500) -Message "never-listening startup must honor the hard five-second budget"
 
   foreach ($invalidTimeout in @(4, 601)) {
     $invalidPort = Get-DynamicPort
