@@ -11,6 +11,9 @@ const els = {
   diskContent: document.querySelector("#diskContent"),
   driveGrid: document.querySelector("#driveGrid"),
   entryCount: document.querySelector("#entryCount"),
+  entryPrevious: document.querySelector("#entryPrevious"),
+  entryNext: document.querySelector("#entryNext"),
+  entryPageStatus: document.querySelector("#entryPageStatus"),
   entryList: document.querySelector("#entryList"),
   entryTitle: document.querySelector("#entryTitle"),
   folderDirectories: document.querySelector("#folderDirectories"),
@@ -43,6 +46,8 @@ const DIRECT_VIDEO_EXTENSIONS = new Set([".mp4", ".m4v", ".mov", ".webm"]);
 const AUDIO_EXTENSIONS = new Set([".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus"]);
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"]);
 const MIN_TREEMAP_TILE_AREA = 72;
+const TREE_LIMIT = 1400;
+const DIRECTORY_PAGE_SIZE = 600;
 const SEARCH_LIMIT = 120;
 const SEARCH_PARALLEL_DRIVES = 3;
 const SCAN_RECEIPT_TIMEOUT_MS = 15_000;
@@ -50,6 +55,8 @@ const formatter = new Intl.NumberFormat("zh-CN");
 let treemapPresentation = null;
 let summaryRequest = null;
 let treeRequest = null;
+let directoryRequest = null;
+let directoryPage = null;
 let searchResult = null;
 let pathActionVersion = 0;
 let startingScanDriveId = "";
@@ -219,6 +226,7 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
   const isCurrent = () => treeRequest === request && treeLocationKey(background) === initialLocation;
   let settled = false;
   treeRequest = request;
+  cancelDirectoryRead();
   hideContextMenu();
   els.treemap.setAttribute("aria-busy", "true");
   if (!background) {
@@ -236,7 +244,7 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
       tree = { cache: null, children: [], drive, node: null, path: drive.root };
       if (targetPath !== drive.root) message = "此磁盘尚无缓存，暂时无法打开链接中的文件夹。";
     } else {
-      const params = new URLSearchParams({ drive: drive.id, path: targetPath, limit: "1400", depth: "7", t: String(Date.now()) });
+      const params = new URLSearchParams({ drive: drive.id, path: targetPath, limit: String(TREE_LIMIT), depth: "7", t: String(Date.now()) });
       tree = await readCache(async signal => {
         try {
           return await api(`/api/disk-usage/tree?${params}`, { signal });
@@ -252,6 +260,9 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
       // selected from the cache, including root fallback, are exact.
       const fromLink = fallbackToRoot && !background && requested !== drive.root;
       requireCacheData((!tree?.drive || tree.drive.id === drive.id) && validEntries(tree?.children)
+        && (tree.offset == null || tree.offset === 0)
+        && (tree.childCount == null || (Number.isSafeInteger(tree.childCount)
+          && tree.children.length === Math.min(TREE_LIMIT, tree.childCount)))
         && (!tree.treemapRemainder || (tree.treemapRemainder.aggregate === true
           && tree.treemapRemainder.path === tree.path && validEntries([tree.treemapRemainder])))
         && (tree.node === null ? tree.cache === null && !tree.children.length
@@ -306,6 +317,7 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
   } finally {
     if (treeRequest === request) {
       treeRequest = null;
+      updateDirectoryControls();
       els.treemap.removeAttribute("aria-busy");
       const current = selectedDrive();
       updateSearchAvailability();
@@ -322,7 +334,12 @@ function renderCurrentView() {
   renderBreadcrumb();
   renderFolderSummary();
   renderTreemap();
-  if (!els.pathSearch.value.trim()) renderEntries(state.tree?.children || [], "当前目录");
+  const { children = [], childCount, cache } = state.tree || {};
+  directoryPage = {
+    items: children.slice(0, DIRECTORY_PAGE_SIZE), offset: 0,
+    total: cache?.scanId && childCount != null ? childCount : children.length
+  };
+  if (!els.pathSearch.value.trim()) renderDirectoryPage();
   renderScanStatus(selectedDrive());
 }
 
@@ -490,9 +507,98 @@ function renderTreemapEmpty(title, detail) {
   els.treemap.append(empty);
 }
 
-function renderEntries(items, title, emptyMessage = "") {
+function updateDirectoryControls() {
+  const paged = directoryPage?.total > DIRECTORY_PAGE_SIZE && !els.pathSearch.value.trim();
+  for (const button of [els.entryPrevious, els.entryNext]) {
+    button.hidden = !paged;
+    if (directoryRequest) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+  }
+  els.entryPrevious.disabled = !paged || Boolean(treeRequest) || !directoryPage.offset;
+  els.entryNext.disabled = !paged || Boolean(treeRequest) || directoryPage.offset + DIRECTORY_PAGE_SIZE >= directoryPage.total;
+}
+
+function directoryStatus(message = "", error = false) {
+  els.entryPageStatus.hidden = !message;
+  els.entryPageStatus.textContent = message;
+  els.entryPageStatus.classList.toggle("is-error", error);
+}
+
+function cancelDirectoryRead() {
+  directoryRequest?.abort();
+  directoryRequest = null;
+  els.entryList.removeAttribute("aria-busy");
+  directoryStatus();
+  updateDirectoryControls();
+}
+
+function renderDirectoryPage() {
+  renderEntries(directoryPage?.items || [], "当前目录", "", directoryPage);
+}
+
+async function changeDirectoryPage(direction) {
+  if (!directoryPage || treeRequest || directoryRequest || els.pathSearch.value.trim()) return;
+  const { total } = directoryPage;
+  const offset = directoryPage.offset + direction * DIRECTORY_PAGE_SIZE;
+  if (offset < 0 || offset >= total) return;
+  const end = Math.min(total, offset + DIRECTORY_PAGE_SIZE);
+  const drive = selectedDrive();
+  const { children, path, cache } = state.tree;
+  const items = children.slice(offset, end);
+  const trigger = direction > 0 ? els.entryNext : els.entryPrevious;
+  hideContextMenu();
+  directoryStatus();
+  // The map already owns a prefix. Fetch only the part of this page
+  // outside it, without re-expanding the tree or accumulating old pages.
+  const start = offset + items.length;
+  if (start < end) {
+    const request = directoryRequest = new AbortController();
+    const params = new URLSearchParams({
+      drive: drive.id, path, scanId: cache.scanId, depth: "1",
+      offset: String(start), limit: String(end - start)
+    });
+    directoryStatus("正在读取目录…");
+    els.entryList.setAttribute("aria-busy", "true");
+    updateDirectoryControls();
+    try {
+      const page = await readCache(signal => api(`/api/disk-usage/tree?${params}`, { signal, cache: "no-store" }), request.signal);
+      if (request !== directoryRequest) return;
+      requireCacheData(page?.drive?.id === drive.id && page.path === path && page.node?.path === path
+        && page.cache?.scanId === cache.scanId && page.offset === start && page.childCount === total
+        && validEntries(page.children) && page.children.length === end - start);
+      const seen = new Set([...children, ...directoryPage.items].map(item => item.path));
+      for (const item of page.children) {
+        requireCacheData(item.parentPath === path && !item.aggregate && !seen.has(item.path));
+        seen.add(item.path);
+        items.push(item);
+      }
+      directoryStatus();
+    } catch (error) {
+      if (request !== directoryRequest) return;
+      directoryStatus(error.message || "目录读取失败，请重试。", true);
+      if (error.status === 409) await loadSummary({ reloadChangedCache: true });
+      return;
+    } finally {
+      if (request === directoryRequest) {
+        directoryRequest = null;
+        els.entryList.removeAttribute("aria-busy");
+        updateDirectoryControls();
+      }
+    }
+  }
+  const focusRows = document.activeElement === trigger;
+  directoryPage = { items, offset, total };
+  renderDirectoryPage();
+  if (focusRows) els.entryList.querySelector(".entry-row")?.focus({ preventScroll: true });
+}
+
+function renderEntries(items, title, emptyMessage = "", page = null) {
+  updateDirectoryControls();
+  const offset = page?.offset || 0;
   els.entryTitle.textContent = title;
-  els.entryCount.textContent = `${formatter.format(items.length)} 项`;
+  els.entryCount.textContent = page?.total > DIRECTORY_PAGE_SIZE
+    ? `${formatter.format(offset + 1)}–${formatter.format(offset + items.length)} / ${formatter.format(page.total)} 项`
+    : `${formatter.format(items.length)} 项`;
   els.listViewTab.textContent = title === "搜索结果" ? `搜索结果 ${formatter.format(items.length)}` : "目录列表";
   const focused = els.entryList.contains(document.activeElement) ? document.activeElement.dataset.searchKey : "";
   const scrollTop = els.entryList.scrollTop;
@@ -506,20 +612,21 @@ function renderEntries(items, title, emptyMessage = "") {
     els.entryList.append(empty);
     return;
   }
-  const maxSize = Math.max(1, ...items.map((item) => Number(item.size || 0)));
+  const maxSize = Math.max(1, page ? state.tree.children[0]?.size || 0 : 0, ...items.map((item) => Number(item.size || 0)));
   const fragment = document.createDocumentFragment();
-  for (const [index, item] of items.slice(0, 600).entries()) {
+  for (const [index, item] of items.entries()) {
+    const rank = offset + index + 1;
     const row = document.createElement("button");
     row.type = "button";
     row.className = "entry-row";
     const sourceName = els.searchScope.value === "all" ? item.searchDrive?.name : "";
     const sourceLabel = sourceName ? `，${sourceName}` : "";
-    row.setAttribute("aria-label", `第 ${index + 1} 位，${item.name}${sourceLabel}，${formatBytes(item.size)}`);
+    row.setAttribute("aria-label", `第 ${rank} 位，${item.name}${sourceLabel}，${formatBytes(item.size)}`);
     const countLabel = item.isDirectory ? `${formatter.format(item.fileCount || 0)} 文件 · ${formatter.format(item.directoryCount || 0)} 文件夹` : (item.extension || "文件").slice(1).toUpperCase() || "文件";
     const details = sourceName ? `${sourceName} · ${countLabel}` : countLabel;
     row.innerHTML = `
       <span class="entry-bar" style="width:${Math.max(1, Number(item.size || 0) / maxSize * 100).toFixed(2)}%"></span>
-      <span class="entry-rank" aria-hidden="true">${index + 1}</span>
+      <span class="entry-rank" aria-hidden="true">${rank}</span>
       <span class="entry-main"><span class="entry-name">${escapeHtml(item.name)}</span><span class="entry-meta">${escapeHtml(details)}</span></span>
       <span class="entry-size">${formatBytes(item.size)}</span>`;
     row.title = item.path;
@@ -837,6 +944,8 @@ function installEvents() {
   els.refreshButton.addEventListener("click", refreshSelectedDrive);
   els.mapViewTab.addEventListener("click", () => setContentView("map"));
   els.listViewTab.addEventListener("click", () => setContentView("list"));
+  els.entryPrevious.addEventListener("click", () => changeDirectoryPage(-1));
+  els.entryNext.addEventListener("click", () => changeDirectoryPage(1));
   els.openCurrentButton.addEventListener("click", () => {
     const node = state.tree?.node || { isDirectory: true, name: selectedDrive()?.name || "磁盘", path: state.tree?.path || selectedDrive()?.root };
     if (node.path) openSystemPath(node, "open");
@@ -917,6 +1026,7 @@ function resetSearch(result = null) {
 }
 
 function updateSearch({ debounce = false } = {}) {
+  cancelDirectoryRead();
   clearReadRetry();
   cancelSearch();
   resetSearch();
@@ -926,7 +1036,7 @@ function updateSearch({ debounce = false } = {}) {
   if (drive) writeLocation(drive, state.tree?.path || drive.root, "replace");
   const query = els.pathSearch.value.trim();
   if (!query) {
-    renderEntries(state.tree?.children || [], "当前目录");
+    renderDirectoryPage();
     return;
   }
   setContentView("list");

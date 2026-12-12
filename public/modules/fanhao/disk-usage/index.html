@@ -8,7 +8,7 @@
     <style>html.app-module-loading body { visibility: hidden; }</style>
     <link rel="stylesheet" href="/css/foundation.css?v=20260710-web-css-modules-01" />
     <link rel="stylesheet" href="/css/shell.css?v=20260713-search-index-02" />
-    <link rel="stylesheet" href="/modules/fanhao/disk-usage/styles.css?v=20261213-disk-map-totals" />
+    <link rel="stylesheet" href="/modules/fanhao/disk-usage/styles.css?v=20261213-disk-paging" />
   </head>
   <body class="disk-usage-page">
     <header class="product-topbar" aria-label="资料库模块">
@@ -118,8 +118,13 @@
                 <p class="section-kicker">ENTRIES</p>
                 <h2 id="entryTitle">当前目录</h2>
               </div>
-              <span id="entryCount">0 项</span>
+              <div class="entry-navigation">
+                <button class="secondary-button" id="entryPrevious" type="button" aria-controls="entryList" hidden>上一页</button>
+                <span id="entryCount" role="status">0 项</span>
+                <button class="secondary-button" id="entryNext" type="button" aria-controls="entryList" hidden>下一页</button>
+              </div>
             </div>
+            <div class="entry-page-status" id="entryPageStatus" role="status" hidden></div>
             <div class="disk-search-feedback" id="searchFeedback" hidden>
               <span id="searchStatus" role="status"></span>
               <button id="searchRetry" type="button" class="secondary-button" hidden>重试失败磁盘</button>
@@ -153,7 +158,7 @@
 
     <script type="module">
       try {
-        await import("/modules/fanhao/disk-usage/app.js?v=20261213-disk-map-totals");
+        await import("/modules/fanhao/disk-usage/app.js?v=20261213-disk-paging");
       } finally {
         document.documentElement.classList.remove("app-module-loading");
       }

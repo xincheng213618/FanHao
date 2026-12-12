@@ -244,6 +244,12 @@ button:disabled { cursor: wait; opacity: .55; }
 .section-heading h2 { margin: 0; font-size: 16px; }
 .section-heading > span { color: var(--disk-muted); font-size: 11px; }
 .entry-heading { padding: 0 14px; }
+.entry-navigation { display: flex; align-items: center; gap: 12px; color: var(--disk-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.entry-navigation button { min-height: 44px; }
+.entry-navigation button:disabled { cursor: default; }
+.entry-navigation button[aria-disabled="true"] { cursor: wait; opacity: .55; }
+.entry-page-status { padding: 6px 14px; color: var(--disk-muted); font-size: 12px; }
+.entry-page-status.is-error { color: #a53c2f; }
 
 .treemap {
   position: relative;

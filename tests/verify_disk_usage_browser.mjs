@@ -164,6 +164,110 @@ async function verifyScanPublication(browser, mode) {
   } finally { await page.close(); }
 }
 
+async function verifyDirectoryPages(browser) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 920 } });
+  page.on("pageerror", error => faults.push(error.message));
+  const epoch = Date.parse("2026-12-13T00:00:00Z");
+  await page.clock.install({ time: epoch });
+  await page.clock.pauseAt(epoch + 60_000);
+  await page.addInitScript(drive => {
+    const originalFetch = window.fetch.bind(window);
+    const calls = window.folderReads = [];
+    const item = rank => ({
+      path: drive.root + "folder-" + rank, parentPath: drive.root,
+      name: "folder-" + rank, size: 1, isDirectory: true
+    });
+    window.fetch = async (input, options = {}) => {
+      const url = new URL(input, location.href);
+      if (url.pathname === "/api/disk-usage/search") return Response.json({ items: [item(88)] });
+      if (url.pathname !== "/api/disk-usage/tree") return originalFetch(input, options);
+      const params = url.searchParams, path = params.get("path");
+      const offset = Number(params.get("offset")), limit = Number(params.get("limit"));
+      const childCount = path === drive.root ? 2003 : 0;
+      const children = Array.from({ length: Math.min(limit, childCount - offset) }, (_, index) => item(offset + index + 1));
+      const result = {
+        cache: drive.cache, drive, offset, childCount, path, children,
+        hiddenCount: childCount - offset - children.length,
+        node: { path, parentPath: path === drive.root ? "" : drive.root, isDirectory: true, size: childCount }
+      };
+      const pending = Promise.withResolvers();
+      const call = { path, limit, offset, scanId: params.get("scanId"), signal: options.signal,
+        release: (changes = {}) => pending.resolve(Response.json({ ...result, ...changes })) };
+      calls.push(call);
+      if (!offset) call.release();
+      return pending.promise;
+    };
+  }, drive);
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/disk-usage`);
+    await page.locator("#listViewTab").click();
+    const next = page.locator("#entryNext"), previous = page.locator("#entryPrevious");
+    const rows = page.locator("#entryList .entry-row"), count = page.locator("#entryCount");
+    const checkPage = async (first, last) => {
+      assert.equal(await rows.count(), last - first + 1);
+      assert.deepEqual(await rows.locator(".entry-name").allTextContents(),
+        Array.from({ length: last - first + 1 }, (_, i) => "folder-" + (first + i)));
+      assert.match(await rows.first().getAttribute("aria-label"), new RegExp("^第 " + first + " 位"));
+      assert.equal(await previous.isDisabled(), first === 1);
+      assert.equal(await next.isDisabled(), last === 2003);
+      assert.equal(await page.evaluate(() => __diskLinkCounts().detached), 0);
+    };
+    await rows.first().waitFor();
+    assert.match(await count.textContent(), /1[–-]600.*2,003/);
+    await checkPage(1, 600);
+    await next.focus();
+    await page.keyboard.press("Enter");
+    await checkPage(601, 1200);
+    assert.equal(await rows.first().evaluate(el => el === document.activeElement), true);
+    assert.equal(await page.evaluate(() => folderReads.length), 1, "the second page is already in memory");
+
+    await next.click();
+    await page.evaluate(() => document.querySelector("#entryNext").click());
+    assert.deepEqual(await page.evaluate(() => folderReads.map(r => [r.offset, r.limit, r.scanId])),
+      [[0, 1400, null], [1400, 400, drive.cache.scanId]], "read only the missing suffix once");
+    await page.evaluate(() => folderReads.at(-1).release({ children: [] }));
+    const error = page.locator("#entryPageStatus");
+    await error.waitFor();
+    assert.match(await error.textContent(), /不完整/);
+    await checkPage(601, 1200);
+    await next.click();
+    await page.evaluate(() => folderReads.at(-1).release({ cache: { scanId: "wrong" } }));
+    await page.waitForFunction(() => !document.querySelector("#entryList").hasAttribute("aria-busy"));
+    await checkPage(601, 1200);
+    await next.click();
+    await page.clock.fastForward(15001);
+    assert.equal(await page.evaluate(() => folderReads.at(-1).signal.aborted), true);
+    assert.match(await error.textContent(), /超时/);
+    await checkPage(601, 1200);
+    await next.click();
+    await page.evaluate(() => folderReads.at(-1).release());
+    await page.waitForFunction(() => document.querySelector(".entry-name").textContent === "folder-1201");
+    await checkPage(1201, 1800);
+    await next.click();
+    await page.evaluate(() => { folderReads.at(-1).release(); folderReads.at(-3).release(); });
+    await page.waitForFunction(() => document.querySelector(".entry-name").textContent === "folder-1801");
+    await checkPage(1801, 2003);
+    await previous.click();
+    const query = page.locator("#pathSearch");
+    await query.fill("88");
+    await page.clock.fastForward(281);
+    await page.evaluate(() => folderReads.at(-1).release());
+    assert.equal(await page.evaluate(() => folderReads.at(-1).signal.aborted), true);
+    assert.deepEqual(await rows.locator(".entry-name").allTextContents(), ["folder-88"]);
+    assert.equal(await next.isHidden(), true);
+    await query.fill("");
+    await checkPage(1801, 2003);
+    await previous.click();
+    await rows.first().click();
+    await page.waitForFunction(() => !document.querySelector("#entryList .entry-row"));
+    assert.equal(await page.evaluate(() => folderReads.at(-2).signal.aborted), true);
+    await page.evaluate(() => folderReads.at(-2).release());
+    assert.equal(await rows.count(), 0);
+    assert.equal(await next.isHidden(), true);
+    console.log("PASS disk directory paging: 2003 entries, 600 mounted, partial reads, timeout, scan ownership, search and navigation");
+  } finally { await page.close(); }
+}
+
 async function verifyTreemapRemainder(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.on("pageerror", error => faults.push(error.message));
@@ -204,6 +308,7 @@ let browser;
 try {
   browser = await chromium.launch({ executablePath, headless: true });
   await verifyTreemapRemainder(browser);
+  await verifyDirectoryPages(browser);
   for (const mode of ["older-summary", "link", "stall"]) await verifyScanPublication(browser, mode);
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.on("pageerror", error => faults.push(error.message));
