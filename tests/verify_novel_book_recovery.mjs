@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { runNovelReaderFixture } from "./verify_novel_reader_requests.mjs";
+import { runNovelReaderFixture, verifyNovelReaderControl } from "./verify_novel_reader_requests.mjs";
 
 // Actual standalone host and metadata recovery controls; synthetic reads only.
 const caseOption = process.argv.find(value => value.startsWith("--case="));
@@ -17,7 +17,7 @@ if (!caseOption) {
     { name: "visible target metadata failure", pattern: "book metadata recovery exposes a failed direct link and retries its target ignore-abort",
       marker: "bookRecovery = { owner: navigation.id, bookId: String(bookId), message: state.novel.status,", replacement: "if (false) bookRecovery = { owner: navigation.id, bookId: String(bookId), message: state.novel.status,",
       failure: /a failed direct book link must expose its metadata error instead of claiming that the library is empty/ },
-    { name: "obsolete retry failure ownership", pattern: "book metadata recovery retires late retry failure after newer navigation ignore-abort",
+    { name: "obsolete retry failure ownership", lateResponse: true, pattern: "book metadata recovery retires late retry failure after newer navigation ignore-abort",
       marker: catchOwner, replacement: catchOwner.replace("!isCurrentNavigation(navigation) || ", ""),
       failure: /late metadata retry completion must preserve the newer reader DOM and status/ },
     { name: "new composing search preservation", pattern: "book metadata recovery keeps newer composing search and focus on retry success ignore-abort",
@@ -27,10 +27,6 @@ if (!caseOption) {
       marker: "const unopenedSource = !currentBook && currentBookRecovery()?.bookId === context.bookId;", replacement: "const unopenedSource = false;",
       failure: /a failed book open must return to its unchanged source without refetching or losing the loaded prefix/ }
   ]) {
-    assert.equal(source.split(control.marker).length - 1, 1, `negative must modify one current behavior: ${control.name}`);
-    await assert.rejects(() => runNovelReaderFixture({ casePattern: control.pattern,
-      sourceOverrides: { "/modules/novels/novel-page.js": source.replace(control.marker, control.replacement) }
-    }), { name: "AssertionError", message: control.failure });
-    console.log(`PASS negative control detects missing ${control.name}`);
+    await verifyNovelReaderControl(control, source);
   }
 }

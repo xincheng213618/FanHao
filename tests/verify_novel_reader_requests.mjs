@@ -12,6 +12,25 @@ import { chromium } from "playwright-core";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
 
+// Cancellation normally rejects before the page can observe a late result.
+// Also exercise the publication guard alone, with the same uncancellable
+// transport for both the intact module and the negative control.
+export async function verifyNovelReaderControl(control, source, path = "/modules/novels/novel-page.js") {
+  const { name, pattern: casePattern, marker, replacement, failure, lateResponse } = control;
+  assert.equal(source.split(marker).length - 1, 1, `negative must modify one current behavior: ${name}`);
+  const sourceOverrides = {};
+  if (lateResponse) {
+    sourceOverrides["/js/read-timeout.js"] = `export function readWithTimeout(controller, load, { parentSignal }) {
+      return load(parentSignal || controller.signal);
+    }`;
+    await runNovelReaderFixture({ casePattern, sourceOverrides });
+  }
+  sourceOverrides[path] = source.replace(marker, replacement);
+  await assert.rejects(() => runNovelReaderFixture({ casePattern, sourceOverrides }),
+    { name: "AssertionError", message: failure });
+  console.log(`PASS negative control detects missing ${name}`);
+}
+
 export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = false, sourceOverrides = {}, casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"]
@@ -6602,6 +6621,88 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           } finally { await page.close(); }
         });
       }
+
+      await run(`novel read deadline releases a stalled continuation for the same offset ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort, manualObservers: true });
+        const tail = url => url.pathname === "/api/novels" && url.searchParams.get("offset") === "48";
+        const stale = hold(tail, "", libraryPage(1, "Obsolete", 48, 49));
+        const fresh = hold(tail, "", libraryPage(2, "New", 48, 50));
+        try {
+          await readLibraryPage(page, libraryPage(48, "Fixture", 0, 50));
+          await page.evaluate(() => { fixture.cards = [...document.querySelectorAll(".novel-book-row")]; });
+          await page.clock.install();
+          const button = page.locator(".novel-library-autoload button");
+          await button.click(); await requested(stale);
+          await page.clock.fastForward(15001);
+          assert.equal(await page.evaluate(() => fixture.state.novel.loadingMore), false, "a stalled page must release its loading state");
+          assert.match(await page.locator(".novel-library-autoload").textContent(), /超时/);
+          assert.equal(await button.textContent(), "重试加载");
+          assert(await page.evaluate(url => __transport.aborted.includes(url) && fixture.cards.every(card => card.isConnected), stale.url));
+          await button.click(); await requested(fresh); await settle(page, fresh);
+          await finishOld(page, stale, ignoreAbort);
+          assert.equal(await page.locator(".novel-book-row").count(), 50);
+          assert.equal(await page.locator(".novel-book-title").last().textContent(), "Book New-49");
+          assert.equal(await page.evaluate(() => fixture.state.novel.libraryError), "");
+        } finally { stale.release(); fresh.release(); await page.close(); }
+      });
+
+      await run(`novel read deadline retries metadata and directory independently in the host ${transport}`, async () => {
+        const page = await newPage({ real: true, ignoreAbort });
+        const detail = url => url.pathname === "/api/novels/A" && url.searchParams.get("catalog") === "0";
+        const catalog = url => url.pathname === "/api/novels/A/catalog";
+        const stale = hold(detail, "", { book: { ...book("A"), title: "Obsolete detail" } });
+        const fresh = hold(detail), oldCatalog = hold(catalog, "Obsolete directory"), newCatalog = hold(catalog);
+        try {
+          await page.clock.install();
+          await page.locator(".novel-book-title").filter({ hasText: /^Book A$/ }).click();
+          await requested(stale); await page.clock.fastForward(15001);
+          const retry = page.getByRole("button", { name: "重试打开书籍", exact: true });
+          assert.equal(await retry.isVisible(), true, "the host must release a timed-out book read");
+          await retry.press("Enter"); await requested(fresh); await settle(page, fresh);
+          await requested(oldCatalog); await detailTitle(page, "Book A");
+          await page.evaluate(() => { window.openedHero = document.querySelector(".novel-detail-hero"); });
+          await page.clock.fastForward(15001);
+          assert.match(await page.locator(".novel-catalog-loading.error").textContent(), /超时/);
+          await page.getByRole("button", { name: "重试目录", exact: true }).press("Enter");
+          await requested(newCatalog); await settle(page, newCatalog);
+          await finishOld(page, stale, ignoreAbort); await finishOld(page, oldCatalog, ignoreAbort);
+          assert.equal(await page.locator(".novel-detail-title").textContent(), "Book A");
+          assert.equal(await page.locator(".novel-catalog-grid button").count(), 3);
+          assert.equal(await page.evaluate(() => openedHero === document.querySelector(".novel-detail-hero")), true);
+          assert.equal(new URL(page.url()).pathname, "/novels/A");
+        } finally { stale.release(); fresh.release(); oldCatalog.release(); newCatalog.release(); await page.close(); }
+      });
+
+      await run(`novel read deadline releases an adopted prefetch without interrupting progress ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const next = url => url.pathname === "/api/novels/A/chapters/2";
+        const obsolete = chapterResponse("A", 2);
+        obsolete.chapter.title = "Obsolete chapter";
+        const stale = hold(next, "", obsolete), fresh = hold(next);
+        const write = hold((url, req) => req.method === "POST" && url.pathname === "/api/novels/A/progress");
+        try {
+          await page.clock.install();
+          await openChapter(page, "A", 1); await requested(stale); await requested(write);
+          const before = await rememberReader(page), initialReads = countRequests(next);
+          await page.evaluate(() => { fixture.pending.push(fixture.page.openAdjacent(1)); }); await tick(page);
+          assert.equal(countRequests(next), initialReads);
+          assert.equal((await snapshot(page)).loading, true);
+          await page.clock.fastForward(15001);
+          const timedOut = await snapshot(page);
+          assert.equal(timedOut.loading, false, "an adopted prefetch must release the foreground chapter");
+          assert.match(timedOut.status, /超时/);
+          assert.equal(timedOut.chapter, 1);
+          await assertReaderPreserved(page, before);
+          assert(await page.evaluate(url => __transport.aborted.includes(url), stale.url));
+          assert.equal(write.closed, false, "the read deadline must leave progress writes alone");
+          await settle(page, write);
+          await page.getByRole("button", { name: "重试章节", exact: true }).click();
+          await requested(fresh); await settle(page, fresh); await readerTitle(page, "A", 2);
+          await finishOld(page, stale, ignoreAbort);
+          assert.deepEqual(await snapshot(page), { book: "A", chapter: 2, loading: false, status: "" });
+          assert.equal(await page.locator(".novel-reader-paper h1").textContent(), "A Chapter 2");
+        } finally { stale.release(); fresh.release(); write.release(); await page.close(); }
+      });
 
       await run(`adjacent chapter adopts prefetch single flight and cancellation ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });

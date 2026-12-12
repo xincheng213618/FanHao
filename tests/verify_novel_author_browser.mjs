@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { runNovelReaderFixture } from "./verify_novel_reader_requests.mjs";
+import { runNovelReaderFixture, verifyNovelReaderControl } from "./verify_novel_reader_requests.mjs";
 
 // Real library/native dialog, isolated Chromium and synthetic authors only.
 const caseOption = process.argv.find(value => value.startsWith("--case="));
@@ -21,10 +21,10 @@ if (!caseOption) {
     { name: "delivered author cursor", pattern: "author discovery paginates delivered authors and resets sorted searches ignore-abort",
       marker: "nextOffset: offset + data.authors.length", replacement: "nextOffset: offset + NOVEL_AUTHOR_PAGE_SIZE",
       failure: /the next author page must continue after delivered rows rather than the requested page size/ },
-    { name: "replaced author response ownership", pattern: "author discovery ignores replaced-query success and failure ignore-abort",
+    { name: "replaced author response ownership", lateResponse: true, pattern: "author discovery ignores replaced-query success and failure ignore-abort",
       marker: responseGuard, replacement: responseGuard.replace("!current() || id !== requestId", "!current()"),
       failure: /a superseded author read must not populate a newer query while it is pending/ },
-    { name: "latest author finalizer ownership", pattern: "author discovery ignores replaced-query success and failure ignore-abort",
+    { name: "latest author finalizer ownership", lateResponse: true, pattern: "author discovery ignores replaced-query success and failure ignore-abort",
       marker: "if (current() && id === requestId) {", replacement: "if (current()) {",
       failure: /an old author finalizer must not release the newer read's busy state/ },
     { name: "closed author request cancellation", pattern: "author discovery closes and reopens without old callbacks taking ownership ignore-abort",
@@ -38,11 +38,6 @@ if (!caseOption) {
       marker: "allowUnknownAuthor: true", replacement: "allowUnknownAuthor: false",
       failure: /an explicit unknown-author directory group must open its author route instead of silently closing the dialog/ }
   ]) {
-    const currentSource = control.source || source;
-    assert.equal(currentSource.split(control.marker).length - 1, 1, `negative must modify one current behavior: ${control.name}`);
-    await assert.rejects(() => runNovelReaderFixture({ casePattern: control.pattern,
-      sourceOverrides: { [control.path || "/modules/novels/author-browser.js"]: currentSource.replace(control.marker, control.replacement) }
-    }), { name: "AssertionError", message: control.failure });
-    console.log(`PASS negative control detects missing ${control.name}`);
+    await verifyNovelReaderControl(control, control.source || source, control.path || "/modules/novels/author-browser.js");
   }
 }

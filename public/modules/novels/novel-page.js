@@ -10,6 +10,7 @@ import { createNovelBookTextSearch } from "./book-text-search.js";
 import { createNovelReadLater, readingLaterBookKey } from "./read-later.js";
 import { createNovelAutoScroll, NOVEL_AUTO_SCROLL_SPEEDS } from "./reader-auto-scroll.js";
 import { canManageWebLibrary, captureWebAccount } from "../../platform/accounts/session-context.js";
+import { readWithTimeout } from "../../js/read-timeout.js";
 
 const NOVEL_BOOK_PAGE_SIZE = 48;
 const NOVEL_RANKING_PAGE_SIZE = 48;
@@ -28,7 +29,7 @@ const NOVEL_DATE_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
 
 export function createNovelPage(deps) {
   const {
-    api,
+    api: hostApi,
     cancelScheduledWorkRendering,
     disconnectPeopleIndexAutoload,
     els,
@@ -44,6 +45,15 @@ export function createNovelPage(deps) {
     state,
     syncRouteAfterNavigation
   } = deps;
+
+  // Keep the navigation alive to show its retry action. Only the read's
+  // transport expires, never a progress write or other mutation.
+  function api(path, options = {}) {
+    if (options.method && options.method !== "GET") return hostApi(path, options);
+    return readWithTimeout(new AbortController(), signal => hostApi(path, { ...options, signal }), {
+      parentSignal: options.signal, timeoutMessage: "小说读取超时，请重试"
+    });
+  }
 
   let catalogRequestId = 0;
   let catalogController = null;

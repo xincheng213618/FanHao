@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import { readWithTimeout } from "../public/js/read-timeout.js";
 
 const source = fs.readFileSync(new URL("../public/modules/novels/novel-page.js", import.meta.url), "utf8");
 const writerSource = fs.readFileSync(new URL("../public/modules/novels/progress-writer.js", import.meta.url), "utf8");
@@ -71,7 +72,7 @@ function harness({production=source,initial=detail(),respond}={}){
     if(parsed.pathname.includes("/chapters/"))return Promise.resolve(detail(current.catalogRevision,Boolean(current.book.progressRecovery),Number(parsed.pathname.split("/").at(-1))));
     return Promise.resolve({book:current.book,chapters:[],chapterTotal:2});};
   window.fetch=(url,options)=>api(url,options);
-  const context=vm.createContext({document,window,Element,URL,URLSearchParams,AbortController,console,Intl,Map,Set,Date,Promise,
+  const context=vm.createContext({document,window,Element,URL,URLSearchParams,AbortController,readWithTimeout,console,Intl,Map,Set,Date,Promise,
     __fanhaoWebAccountContext:{owner:"vm",revision:"",libraryAdmin:false},
     localStorage:{getItem(){return null;},setItem(){}},createNovelCollectionAdmin:()=>({ensureState(){},stopPolling(){}})});
   vm.runInContext(accountSessionSource.replace(/^export /gm, ""), context, { filename: "production-session-context.js" });

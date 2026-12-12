@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { runNovelReaderFixture } from "./verify_novel_reader_requests.mjs";
+import { runNovelReaderFixture, verifyNovelReaderControl } from "./verify_novel_reader_requests.mjs";
 
 // Real novel host, dialogs and navigation; PATCH/DELETE are private synthetic
 // receipts only. No production library, file or database is read or mutated.
@@ -31,6 +31,7 @@ for (const control of [
   },
   {
     name: "post-delete library refresh ownership",
+    lateResponse: true,
     marker: 'if (refreshed === false || reloadOwner !== navigationId || state.activeView !== "novels") return;',
     replacement: "",
     pattern: "book correction DELETE refresh yields to another reader",
@@ -51,11 +52,6 @@ for (const control of [
     failure: /a saved receipt must not discard newer correction edits/
   }
 ]) {
-  assert.equal(source.split(control.marker).length, 2, `${control.name} source marker must be unique`);
-  await assert.rejects(() => runNovelReaderFixture({
-    casePattern: control.pattern,
-    sourceOverrides: { "/modules/novels/novel-page.js": source.replace(control.marker, control.replacement) }
-  }), { name: "AssertionError", message: control.failure });
-  console.log(`PASS negative control detects missing ${control.name}`);
+  await verifyNovelReaderControl(control, source);
 }
 console.log(`Novel book mutation passed (${result.checks} private Chromium cases and 6 behavior negative controls; synthetic PATCH/DELETE receipts only)`);
