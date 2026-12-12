@@ -2,12 +2,16 @@
 title: 个人收藏与观看记录
 description: 番号收藏夹、收藏及播放进度的账号归属、访客兼容和网页与 Android 切号边界。
 status: maintained
-verified_at: 2026-09-02
+verified_at: 2026-12-13
 sources:
   - server.js
   - src/platform/server/http-app.js
   - src/modules/fanhao/server/collections/account-user-state-service.js
   - src/modules/fanhao/server/collections/favorite-state-service.js
+  - src/modules/fanhao/server/collections/user-state-service.js
+  - src/modules/media/server/gallery-media-service.js
+  - public/js/player-page.js
+  - tests/verify_web_player_lifecycle.mjs
   - src/modules/fanhao/server/user-state/routes.js
   - public/modules/fanhao/features/collections/collection-page.js
   - android-client/www/modules/fanhao/features/works/favorite-folders.js
@@ -62,7 +66,9 @@ Android 首页「最近打开」目前记录照片、漫画及影视等内容，
 
 原 `data/user-state.json` 继续保存访客记录和公共手动封面。个人数据使用独立的 `data/account-user-state.sqlite`，首次访问自动初始化，schema 版本为 1。账号及会话仍在 `data/accounts.sqlite`，不修改其 schema。
 
-`account_user_state` 以后台验证过的账号 ID 为主键，保存 revision 和仅包含 favoriteFolders、favorites、progress 的 JSON。它不保存密码、会话、个人媒体副本或 manualCovers。个人状态保存使用事务和 revision 条件更新，写入失败还原内存状态并返回错误；遇到不支持的新 schema 或损坏数据时停止读取，不回退到访客记录。
+`account_user_state` 以后台验证过的账号 ID 为主键，保存 revision 和个人状态 JSON。个人状态包括收藏夹、收藏和进度。带操作标识的收藏切换还会保留最多 256 条 `favoriteToggleReceipts`，用于识别重复请求。密码、登录会话、媒体副本和公共手动封面不存入该表。
+
+个人状态用事务和 revision 条件更新。写入失败时还原内存状态并返回错误。遇到不支持的新 schema 或损坏数据时停止读取，避免切到访客记录。
 
 服务器使用请求级异步上下文传递账号 ID，跨请求正文读取等 await 保持身份。不会切换全局 userState 引用。个人服务按当前身份读取状态，响应缓存的版本同时包含账号、个人 revision 和全局封面状态 revision，避免两个新账号版本相同导致串缓存。
 
@@ -75,6 +81,22 @@ Android 首页「最近打开」目前记录照片、漫画及影视等内容，
 受保护 API 响应提供 `X-FanHao-Account-Owner`，值为 guest 或 account 加账号 ID。更新后的客户端可在请求中携带同名头，表示发起操作时预期的身份。若它与后台认证结果不一致，返回 409 和 `code: ACCOUNT_CHANGED`，提示刷新重试。
 
 这个头只是旧页面检测条件，不能授权访问或指定账号。用户资料、密码修改、退出、设备及管理接口同样核对它；公开状态、主动登录、注册、初始化和重置密码不受该条件限制。API 响应仍使用 no-store，跨源客户端的允许头和可读取响应头包含该字段。
+
+## 网页视频的保存顺序
+
+暂停时保存当前帧，切换文件时先保存原文件的位置。页面进入后台或关闭时，可以用 `keepalive` 补交还没确认的位置。已经收到有效回执的暂停帧不会因定时器或离开页面反复提交。视频只恢复了画面、尚未播放时，也不会把旧位置重新写回。
+
+| 情况 | 如何处理 |
+| --- | --- |
+| 同一页面乱序到达 | `progressOrder` 标识页面会话和递增序号。当前记录仍属同一会话时，服务端忽略不大于已保存序号的请求。 |
+| 两个页面的请求正文交错 | 同一服务实例按已认证的账号和视频记录请求到达顺序。后到的有序请求已成功保存时，同一作品、相同时长的旧页面不能再用迟到正文覆盖它。 |
+| 暂停帧的定时重试和退出补交 | 网页用 `X-FanHao-Progress-Checkpoint` 携带页面会话和这次保存的首个序号。仍有副本在读正文时，匹配的副本沿用首次到达顺序。用户主动跳到同一秒会取得新的标识。 |
+| 用户回看或从头重播 | 允许较小的位置覆盖较大位置。明确重播或跳到起点时才随有序请求发送 `resetAtStart`。加载过程中读到的临时零值不能清除已有进度。 |
+| 影视分集 | 服务端先用索引确认影视文件。请求的作品 ID 必须与该视频 ID 完全一致。公开进度的 `workId` 仍为 `null`，其他未知作品不共享这个判断。 |
+
+服务端用 `progressSuperseded` 表示较新的记录已取代这一帧。网页核对视频、作品、时长和位置范围后，停止这一次保存的重试，也不会发出多余的观看历史更新。新跳转和保存失败后的重试仍然有效。
+
+跨页面保护只覆盖请求正文读取重叠的时间段。所有副本都结束后才到达的请求、缺少顺序标识的旧版客户端、不同服务进程之间的写入，无法靠这个标识判断操作先后。浏览器关闭时也无法保证最后一次提交一定送达。
 
 ## 网页与 Android
 
@@ -95,6 +117,8 @@ npm run verify:accounts
 npm run verify:account-folders
 npm run verify:auth
 npm run verify:fanhao
+node tests/verify_account_personal_state.mjs
+npm run verify:web-player-browser
 ```
 
 上述验证使用合成媒体元数据，不连接真实媒体库，不替代真机验收。运行实例需要按既有流程更新服务及 Android APK；代码和测试完成不表示已部署。

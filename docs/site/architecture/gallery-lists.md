@@ -23,10 +23,12 @@ sources:
   - src/modules/photos/server/manga-database.js
   - src/modules/photos/server/photo-set-service.js
   - src/platform/server/archive-image-service.js
+  - public/js/standalone-host.js
   - public/modules/content-index/gallery-page.js
   - public/modules/content-index/gallery-renderer.js
   - public/modules/media/watchlist.js
   - tests/verify_web_gallery_requests.mjs
+  - tests/verify_gallery_reader_width.mjs
   - android-client/www/platform/content-index/channel-views.js
   - android-client/www/js/cache.js
   - android-client/www/js/image.js
@@ -147,6 +149,14 @@ Android 普通列表追加保留旧条目引用，相同引用的已挂载项跳
 
 Android 相册瀑布流沿用条目索引与列数分配，追加到既有列。列数变化、重排、删除、缺少稳定 ID 或客户端分组时仍使用完整重建。漫画分组与相册集合展开保留原有完整渲染规则，不把展开后的集合数用作服务端 offset。
 
+## Web 套图返回与旋转
+
+从列表进入相册时，浏览器历史保存来源列表的筛选条件和已读取范围。连按前进跳过列表时，阅读器仍能补齐相邻相册的导航。直接打开没有来源列表的相册链接，不会为此加载整页目录。
+
+页内切到下一本也可能扩展目录。例如，列表原来只读了 80 项，阅读器又取得后面的 38 项。返回后再次前进，若目录版本仍一致，客户端保留前 80 项，只从偏移量 80 补读 38 项。偏移量按服务端行数计算，重复卡片不改变读取起点。版本变化时按原流程重建对应范围。
+
+长页阅读器在屏幕尺寸变化时保留阅读线所在图片和图内比例。若先前排队的滚动回调先看到了新尺寸，它会等待调整布局后再记录页码，避免把旋转中的临时位置写成阅读进度。用户再次滚动或离开相册时，以新操作为准。
+
 ## 影视待看清单
 
 Web 端将待看清单按账号保存在当前站点的 `localStorage` 中。同一电影按影片 ID 去重，电视剧和动漫各按整部剧集的标识去重。每个账号最多保存 200 项。搜索和类型筛选作用于全部已保存项目，每页显示 20 项。
@@ -184,6 +194,8 @@ Web 端将待看清单按账号保存在当前站点的 `localStorage` 中。同
 预览和预缓存图片在第一次异步读取前捕获服务与清空代次。清空指定服务仅使该服务的旧写入失效，全局清空使所有旧写入失效；旧下载仍可显示到原页面，但不能回填已清空的图片缓存。访问时间更新重新读取当前记录，避免恢复被删除的图片或覆盖较新的内容。图片写入等待 IndexedDB 事务完成后才返回成功；图片仍跨账号共享，JSON 响应仍按账号隔离。
 
 ## 验证与适用范围
+
+复测套图快速前进、跳过列表和补齐相邻导航时，运行 `node tests/verify_web_gallery_requests.mjs --case="photo collection history"`。验证屏幕旋转、图片晚到与阅读位置时，运行 `npm run verify:gallery-reader-width`。
 
 ```powershell
 npm run verify:image-library

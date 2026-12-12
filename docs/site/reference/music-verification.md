@@ -77,7 +77,7 @@ sources:
 
 | 客户端检查 | 重点 |
 | --- | --- |
-| `npm run verify:music-requests` | 检查列表、单曲、旁栏与恢复请求的归属。覆盖歌单编辑、扫描和清空历史与导航交错，同曲连续收藏、评分、确认后的迟到读取，以及不同账号或歌曲互不阻塞。 |
+| `npm run verify:music-requests` | 检查列表、单曲、旁栏与恢复请求的归属。覆盖歌单编辑、扫描和清空历史与导航交错，同曲连续收藏和评分，以及不同账号或歌曲互不阻塞。切换筛选时分别验证[首屏重读](../architecture/music-playlists.md#筛选结果仍在加载时)、成员增减、排序、重读上限与手动重试。 |
 | `npm run verify:music-reader-browser` | 在实际音乐页检查部分队列、旧详情与精简回执，跨标签页重排或清空后的恢复，以及错误歌曲回执。混合队列回到原歌单后仍只在本地移动，当前音频位置和焦点不被重置。 |
 | `npm run verify:music-queue-move-browser` | 完整队列中相邻移动应复用原行。核对首尾按钮、滚动、焦点、后续播放与删除目标，并覆盖分页未完和回滚。 |
 | `npm run verify:music-queue-search-browser` | 本地查找覆盖整个已加载队列，验证分批追加、键盘定位、操作对象和输入保留。 |
