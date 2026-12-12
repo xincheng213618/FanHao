@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createVerificationAdvisories } from "./verification_advisories.mjs";
+import { createApiClient } from "../public/js/api.js";
+import { retryShortVideoCollectionRequest } from "../public/modules/short-videos/collection-request.js";
 import { normalizeRoute as normalizeWebShortVideoRoute, routeFromUrl as webShortVideoRouteFromUrl, routeUrl as webShortVideoRouteUrl, shortVideoDeleteApiPath, shortVideoDetailApiPath } from "../public/modules/short-videos/router.js";
 import {
   AUTHOR_INDEX_WINDOW_MAX_AUTHORS,
@@ -928,6 +930,31 @@ function verifySharedImports() {
   }
 }
 
+async function verifyWebCollectionRetry() {
+  const api = createApiClient();
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const [status, payload, retry] of [
+      [503, { error: "busy", retryable: true }, true],
+      [503, { retryable: false }, false],
+      [503, { retryable: "true" }, false],
+      [503, null, false],
+      [500, { retryable: true }, false]
+    ]) {
+      let attempts = 0;
+      globalThis.fetch = async () => ++attempts === 1
+        ? Response.json(payload, { status })
+        : Response.json({ collections: [] });
+      const read = retryShortVideoCollectionRequest(() => api("/api/short-videos/collections"), { delaysMs: [0] });
+      if (retry) assert.deepEqual(await read, { collections: [] });
+      else await assert.rejects(read, { status, retryable: false });
+      assert.equal(attempts, retry ? 2 : 1, "only a 503 with an explicit boolean retry hint can repeat a collection read");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
 function verifyWebDedicatedEntry() {
   const indexSource = readNormalized(path.join(root, "public", "index.html"));
   const entryPath = path.join(root, "public", "short-video-app.js");
@@ -947,7 +974,6 @@ function verifyWebDedicatedEntry() {
   const watchWriteControllerSource = readNormalized(path.join(root, "public", "modules", "short-videos", "watch-write-controller.js"));
   const collectionsControllerSource = readNormalized(path.join(root, "public", "modules", "short-videos", "collections-controller.js"));
   const collectionRequestSource = readNormalized(path.join(root, "public", "modules", "short-videos", "collection-request.js"));
-  const webApiSource = readNormalized(path.join(root, "public", "js", "api.js"));
   const collectionNavigationSource = readNormalized(path.join(root, "public", "modules", "short-videos", "collection-navigation.js"));
   const playbackRenditionPolicySource = readNormalized(path.join(root, "public", "modules", "short-videos", "playback-rendition-policy.js"));
   const authorPagesSource = readNormalized(path.join(root, "public", "modules", "short-videos", "author-pages.js"));
@@ -1004,7 +1030,6 @@ function verifyWebDedicatedEntry() {
   assert(playerSource.includes("createShortVideoCollectionsController") && playbackSettingsSource.includes('playbackSettingsAction("加入清单"') && collectionsControllerSource.includes('className = "short-video-collection-sidebar"') && collectionsControllerSource.includes('method: "PATCH"') && collectionsControllerSource.includes('method: "DELETE"'), "Web collections must stay in a dedicated controller while exposing sidebar, picker, rename, and removal behavior");
   assert(collectionsControllerSource.includes("retryShortVideoCollectionRequest") && collectionsControllerSource.includes("const collectionApi ="), "Web collection requests must use the bounded BUSY retry helper");
   assert(collectionRequestSource.includes("Number(error?.status) === 503") && collectionRequestSource.includes("error?.retryable === true") && collectionRequestSource.includes("3100"), "Web collection retries must be finite and limited to explicitly retryable 503 responses");
-  assert(webApiSource.includes("error.status = response.status") && webApiSource.includes("payload.retryable === true"), "Web API errors must retain sanitized collection retry metadata");
   assert(collectionsControllerSource.includes("loadCollectionVideoDetail") && collectionsControllerSource.includes("detailData: detail") && playerSource.includes("options.detailData"), "Web collection deep links must resolve membership-scoped detail instead of global video stubs");
   assert(collectionsControllerSource.includes("mergeUniqueVideos(request.previous?.videos, data.videos)") && collectionsControllerSource.includes('params.set("cursor", cursor)') && collectionsControllerSource.includes("state.shortVideo.collectionData === request.previous"), "Web collection pagination must retain its cursor and page owner while de-duplicating video ids");
   assert(collectionNavigationSource.includes("collectionFeedRouteSignature") && collectionsControllerSource.includes("restoreCollectionFeedWindow(state.shortVideo, collectionFeedReturnWindow, render, route, positionRestoreOptions())"), "Web feed restoration must keep the canonical route and current view owner instead of consuming a stale snapshot on another source");
@@ -1458,6 +1483,7 @@ function relative(filePath) {
 
 if (!webOnly) await verifyAndroidParts();
 verifyWebDedicatedEntry();
+await verifyWebCollectionRetry();
 verifyWebShortVideoRouter();
 verifyWebAuthorRouteLifecycle();
 await verifyWebShortVideoLoadContract();
