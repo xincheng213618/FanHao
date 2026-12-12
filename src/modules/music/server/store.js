@@ -217,6 +217,7 @@ export function createMusicStore(options = {}) {
   const roots = normalizeRoots(options.roots || []);
   const ffprobePath = options.ffprobePath || "ffprobe";
   if (!dbPath) throw new Error("music dbPath is required");
+  let scanStop = null;
   const scanService = createMusicScanService({
     dbPath,
     roots,
@@ -229,7 +230,11 @@ export function createMusicStore(options = {}) {
     scanWorkerUrl: options.scanWorkerUrl,
     scanWorkerReadyTimeoutMs: options.scanWorkerReadyTimeoutMs,
     scanWorkerData: options.scanWorkerData,
-    onPublished: invalidate
+    onPublished() {
+      // A cancelled scan can also report publication uncertainty. During
+      // shutdown the final stop owns invalidation after cover I/O drains.
+      if (!scanStop) invalidate();
+    }
   });
 
   let db = null;
@@ -1722,16 +1727,25 @@ export function createMusicStore(options = {}) {
   }
 
   async function start() {
+    if (scanStop) throw httpError(503, "音乐服务正在停止");
     database();
     await scanService.start();
   }
 
+  function beginStop() {
+    return scanStop ??= scanService.stop();
+  }
+
   async function stop() {
-    await scanService.stop();
-    invalidate();
+    try { await beginStop(); }
+    finally {
+      scanStop = null;
+      invalidate();
+    }
   }
 
   return {
+    beginStop,
     coverFile,
     coverFileAsync,
     dbPath,

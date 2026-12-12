@@ -44,6 +44,7 @@ async function verifyRescanWorker(baseDir) {
   await verifyCheckpointDoesNotDelaySuccess(fixture);
   await verifyLockedSchemaStartup(fixture);
   await verifySingleFlightAndStop(fixture);
+  await verifyScanStopDuringCoverRead(baseDir);
   await verifyAllMainThreadWritesFailFast(fixture);
   await verifyClientWriteRecovery("Web", createWebMusicProgressWriter);
   await verifyClientWriteRecovery("Android", createAndroidMusicProgressWriter);
@@ -805,6 +806,52 @@ async function verifySingleFlightAndStop(fixture) {
   await stopped;
   assert.deepEqual(dumpCatalog(stopDbPath), beforeStop, "stopping an active worker must leave the old snapshot intact");
   await assert.rejects(client.scan({ roots: fixture.roots }), (error) => error.code === "MUSIC_SCAN_WORKER_STOPPED");
+}
+
+async function verifyScanStopDuringCoverRead(baseDir) {
+  const dbPath = path.join(baseDir, "cover-stop.sqlite");
+  const root = path.join(baseDir, "cover-stop-library");
+  const coverPath = path.join(baseDir, "cover-stop.jpg");
+  fs.mkdirSync(root);
+  writeMedia(coverPath, 1);
+  seedOldSnapshot(dbPath, "old-track");
+  const database = new DatabaseSync(dbPath);
+  try { database.prepare("UPDATE music_albums SET cover_path = ? WHERE id = 'old-album'").run(coverPath); }
+  finally { database.close(); }
+  const before = dumpCatalog(dbPath);
+  const stat = Promise.withResolvers();
+  const runtime = createMusicRuntime({
+    dbPath, roots: [root],
+    scanWorkerOptions: { coverStatFile: () => stat.promise, scanWorkerData: { publishDelayMs: 500 } }
+  });
+  let cover;
+  try {
+    await runtime.start();
+    const response = { destroy() { this.destroyed = true; } };
+    cover = runtime.routeMedia({ method: "GET" }, response, { pathname: "/media/music-cover/old-album" });
+    const metadata = runtime.store.coverFileAsync("old-album");
+    const scan = runtime.store.scan().catch(error => error);
+    await waitFor(() => runtime.store.scanDiagnostics().activePhase === "publishing");
+    let stopped = false;
+    const stopping = runtime.beginStop().then(() => { stopped = true; });
+    assert.equal(runtime.store.scanDiagnostics().closed, true, "cover I/O cannot delay scan cancellation");
+    await assert.rejects(runtime.store.scan(), { code: "MUSIC_SCAN_WORKER_STOPPED", statusCode: 503 });
+    assert.equal((await scan).code, "MUSIC_SCAN_WORKER_STOPPED");
+    assert.equal(response.destroyed, true);
+    assert.equal(stopped, false, "shutdown still waits for physical cover I/O");
+    assert.equal(runtime.store.coverFileAsync("old-album"), metadata, "keep the shared connection until the read settles");
+    stat.resolve(fs.statSync(coverPath));
+    await Promise.all([cover, stopping]);
+    assert.deepEqual(dumpCatalog(dbPath), before, "a cancelled publication must preserve the catalogue and playlist");
+
+    await runtime.start();
+    assert.equal((await runtime.store.scan()).totals.tracks, 0);
+    assert.deepEqual(dumpCatalog(dbPath).music_playlist_items, [], "a fresh worker can publish after restart");
+  } finally {
+    stat.resolve(null);
+    await cover;
+    await runtime.stop();
+  }
 }
 
 async function verifyAllMainThreadWritesFailFast(fixture) {

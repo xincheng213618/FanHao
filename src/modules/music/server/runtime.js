@@ -146,23 +146,18 @@ export function createMusicRuntime({
   function stopMusic() {
     lifecycleGeneration += 1;
     acceptingCovers = false;
-    // HTTP close may be emitted later than destroy(); revoke every consumer
-    // synchronously, retaining active physical I/O until its promise settles.
-    for (const job of coverJobs) job.cancel();
-    for (const response of coverResponses) if (!response.destroyed) response.destroy();
     if (!stopping) {
-      stopping = Promise.resolve()
-        .then(async () => {
-          // Keep the shared cache database alive until dispatched reads have
-          // completed. A disconnected response must not leave a late cache
-          // write running after the platform's database shutdown.
-          await Promise.allSettled([...coverTasks]);
-        })
+      // Cancel publication immediately. Keep shared databases alive until
+      // the scan worker exits and all dispatched cover reads have settled.
+      stopping = Promise.allSettled([store.beginStop(), ...coverTasks])
         .then(() => store.stop())
         .finally(() => {
           stopping = null;
         });
     }
+    // HTTP close may be emitted later than destroy().
+    for (const job of coverJobs) job.cancel();
+    for (const response of coverResponses) if (!response.destroyed) response.destroy();
     return stopping;
   }
 
