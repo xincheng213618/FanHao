@@ -2,9 +2,11 @@
 title: 图库列表与分页
 description: 图库版本变化后的分页补齐、原始偏移和两端卡片复用边界。
 status: maintained
-verified_at: 2026-11-05
+verified_at: 2026-12-13
 sources:
   - public/modules/photos/manga-page.js
+  - tests/verify_manga_reader_requests.mjs
+  - tests/verify_manga_reader_position.mjs
   - tests/verify_manga_cold_entry.mjs
   - android-client/www/app.js
   - android-client/www/js/auto-load.js
@@ -153,6 +155,14 @@ Web 端将待看清单按账号保存在当前站点的 `localStorage` 中。同
 
 浏览器提供 Web Locks 时，同账号的编辑依次执行。轮到本页时先确认账号与界面仍然有效，再重读清单并执行点击时显示的操作。部分局域网 HTTP 页面没有 Web Locks，仍使用同步读写。不同浏览器进程可能延迟看到彼此的 `localStorage` 更新。快速同时修改时，即使已取得锁，后写入的一页也可能覆盖先前的更改。
 
+## Web 漫画历史位置
+
+点上一话、下一话或从目录选章时，从章首开始。浏览器前进、后退时，优先读取这本漫画保存的同章位置。若另一章已占用这本书的进度，阅读器可以从本页最近 32 次访问中找回那次的图页和页内比例。
+
+例如，第一话读到第 13 页，第二话读到第 9 页，再次打开第一话读到第 5 页。连续后退两次应回到第二话第 9 页、第一话第 13 页。再前进两次，回到第二话第 9 页、第一话第 5 页。
+
+浏览器历史条目只增加一个访问标识。临时位置随当前文档释放，刷新后仍按每本书的一份持久进度恢复。找不到有效进度，或账号版本、漫画来源、章节信息、目标图地址发生变化时，不会采用旧的临时位置。
+
 ## Android 漫画详情续页
 
 漫画详情的“更多章节”仍按原接口重新读取完整书籍资料，沿用网络环境决定的首次与追加范围。同一详情挂载内，完整书籍、有效更新任务和当前漫画阅读进度保持时，仅追加新显示的章节卡，保留简介展开、封面与已有节点。资料或进度变化时完整重绘，异步等待期间用户移动后的当前滚动位置用于恢复。
@@ -184,6 +194,8 @@ npm run verify:gallery-rendering
 npm run verify:android-channel-rendering
 npm run verify:android-cache
 npm run verify:manga-lookup
+npm run verify:manga-reader-browser
+npm run verify:manga-reader-position
 npm run verify:archive-images
 ```
 

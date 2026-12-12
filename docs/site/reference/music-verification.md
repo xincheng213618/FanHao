@@ -2,15 +2,18 @@
 title: 音乐验证
 description: 按歌单、播放进度、曲库查询或 Android 界面改动选择验证入口，区分合成测试和真机检查。
 status: maintained
-verified_at: 2026-12-12
+verified_at: 2026-12-13
 sources:
   - package.json
   - android-client/scripts/sync-cache-version.mjs
   - src/modules/music/server/store.js
+  - src/modules/music/server/played-track-page.js
   - src/modules/music/server/schema.js
   - src/modules/music/server/helpers.js
   - src/modules/music/server/smart-mix.js
   - tests/verify_music_duration_sort.mjs
+  - tests/verify_music_played_sort.mjs
+  - tests/verify_music_track_projection.mjs
   - tests/verify_music_state_filter.mjs
   - android-client/www/modules/music/music-views.js
   - tests/verify_android_music_playlist_requests.mjs
@@ -74,11 +77,11 @@ sources:
 
 | 客户端检查 | 重点 |
 | --- | --- |
-| `npm run verify:music-requests` | 列表、单曲、旁栏与恢复请求的归属。覆盖清空历史、启动扫描、歌单创建、导入、编辑和增删与新导航或选歌交错。读取可以取消，已发写入保留。 |
-| `npm run verify:music-reader-browser` | 在实际音乐页检查排序请求、部分队列、旧详情与精简回执。混合队列回到原歌单后仍只在本地移动，当前音频位置和焦点不被重置。 |
+| `npm run verify:music-requests` | 检查列表、单曲、旁栏与恢复请求的归属。覆盖歌单编辑、扫描和清空历史与导航交错，同曲连续收藏、评分、确认后的迟到读取，以及不同账号或歌曲互不阻塞。 |
+| `npm run verify:music-reader-browser` | 在实际音乐页检查部分队列、旧详情与精简回执，跨标签页重排或清空后的恢复，以及错误歌曲回执。混合队列回到原歌单后仍只在本地移动，当前音频位置和焦点不被重置。 |
 | `npm run verify:music-queue-move-browser` | 完整队列中相邻移动应复用原行。核对首尾按钮、滚动、焦点、后续播放与删除目标，并覆盖分页未完和回滚。 |
 | `npm run verify:music-queue-search-browser` | 本地查找覆盖整个已加载队列，验证分批追加、键盘定位、操作对象和输入保留。 |
-| `npm run verify:music-search-dedup-browser` | 用独立的全量函数对照增量去重、完整分组、确认收藏或评分后的追加和会话归属。 |
+| `npm run verify:music-search-dedup-browser` | 用独立的全量函数对照增量去重和会话归属。收藏、评分确认后立即检查[展示版本](../architecture/music-search.md#web-搜索如何选择歌曲版本)、行内操作与播放队列，再检查后续追加。 |
 
 Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多保留一个在途请求和一个最新待办，最多八个活跃歌单。容量用尽、切换账号或保存失败时应释放正确的操作。回滚保留当前成员与已更新的对象。没有确认顺序的新成员保持末次调整前的局部位置。
 
@@ -90,7 +93,7 @@ Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多
 | --- | --- |
 | `npm run verify:music-playback` | 播放 Promise 成功或拒绝、换源、同源重载、失败重试、暂停、睡眠定时和迟到的媒体事件。使用实际播放器源码及受控 Audio、DOM 和时钟。 |
 | `npm run verify:music-progress` | 两端写入合并、普通与退出容量、账号归属、显式跳转及衔接切歌。实际 store 和路由配合临时 SQLite 验证持久顺序、播放去重、预留复用、过期、时钟回拨、竞争与迁移。 |
-| `npm run verify:music-progress-browser` | 在私有 Chromium 和动态本机端口核对迟到进度、最新 keepalive、真实文档离开、播放去重、会话续期、固定时钟下的两个页面及当前会话复用。 |
+| `npm run verify:music-progress-browser` | 在私有 Chromium 和动态本机端口核对迟到进度、最新 keepalive、真实文档离开、播放去重和会话续期。固定时钟核对两个页面争用同一首歌，后台继续播放不能重占新会话，离页后旧事件不能恢复发送。 |
 
 浏览器检查会触发页面离开。测试收到回执只能确认当次合成请求完成，无法保证设备断网或进程被系统结束时仍能送达。
 
@@ -105,6 +108,8 @@ Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多
 | `npm run verify:music-summary-cache` | 曲库汇总与有效目录、播放状态、报告字段、写入、回滚和扫描失效。单独修改歌单时应命中原汇总，不能延长五秒有效期。 |
 | `npm run verify:music-state-filter` 和 `npm run verify:music-empty-pages` | 智能歌单计数、稀疏状态、空页、越界访问、旧类型和关联回退、快照一致性。 |
 | `npm run verify:music-duration-sort` | 检查[时长排序](../architecture/music-search.md#时长排序)的末级 ID 顺序、索引、列表、相邻歌曲与长曲的一致性，以及缺列旧库和初始化边界。 |
+| `node tests/verify_music_played_sort.mjs` | 覆盖最近播放的同时间并列、单条分页、未播放补页，以及收藏和评分的候选范围。对照完整查询的排序、返回字段和快照。 |
+| `npm run verify:music-track-projection` | 核对曲目列表的字段、关联、兼容回退及不同排序下的完整结果。 |
 
 歌词、状态筛选、空页和时长排序都在 `verify:music-scale` 中。汇总和筛选缓存另有独立入口。查询检查使用私有 SQLite 与合成元数据，计时只用于诊断。恢复宽记录读取应超出分页或简介字节预算，恢复逐项查找应超出关联次数预算。排序测试也对比同一明确顺序下无索引的完整响应和原生错误，停用新索引应超出访问预算。
 

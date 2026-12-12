@@ -2,9 +2,13 @@
 title: 音乐查询与分页
 description: 音乐联想、歌词分页、歌手缓存、专辑列表与播放汇总的查询边界。
 status: maintained
-verified_at: 2026-11-05
+verified_at: 2026-12-13
 sources:
+  - public/modules/music/actions.js
+  - public/modules/music/format.js
+  - public/modules/music/music-page.js
   - src/modules/music/server/store.js
+  - src/modules/music/server/played-track-page.js
   - src/modules/music/server/schema.js
   - src/modules/music/server/helpers.js
   - src/modules/music/server/lyrics-search.js
@@ -15,6 +19,10 @@ sources:
   - src/modules/music/server/serializers.js
   - tests/verify_music_lyric_search.mjs
   - tests/verify_music_duration_sort.mjs
+  - tests/verify_music_played_sort.mjs
+  - tests/verify_music_track_projection.mjs
+  - tests/verify_music_search_deduplication.mjs
+  - tests/verify_music_reader_requests.mjs
   - tests/verify_music_active_catalogue.mjs
   - tests/verify_music_facet_cache.mjs
   - tests/verify_music_summary_reuse.mjs
@@ -28,6 +36,27 @@ sources:
 直接命中的最多五张专辑，以及候选歌曲关联的专辑，复用普通列表的九字段投影与旧库缺列回退。联想卡片省去未使用的简介和来源路径读取；歌曲选择、歌手查询、直接匹配、合并顺序、拼音回退与公开数量限制保持，专辑详情仍返回完整简介。
 
 正常表结构的私有样本中，八张关联专辑和五张直接命中专辑各有 512 KiB 简介时，冷、暖联想请求的简介读取均从 6.5 MiB 减至零，语句准备与执行次数保持。零简介、8 KiB 简介、重复关联、缺项、旧列类型与缺列回退另有完整响应、SQL 参数及查询计划对照；旧库回退仍读取简介，不承诺所有资料分布都更快。
+
+## Web 搜索如何选择歌曲版本
+
+曲库搜索按服务端返回的原始条数继续翻页。列表按组首次出现的顺序展示。标题和歌手名经 NFKC 规范化、转小写并去掉空白、间隔号及圆点后相同的歌曲，还要看时长除以两秒后四舍五入的结果是否相同。缺少标题或歌手、时长不足十秒的条目按曲目 ID 分组。
+
+每组按各个文件自己的收藏、评分、无损格式、歌词、位深、采样率和大小计算分数。最高分的版本负责播放和操作，平分时选先出现的版本。列表显示组内是否有收藏、最高评分和最大播放次数，三项可能来自不同文件。
+
+收藏或评分确认后，客户端先更新对应的原始曲目，再重新比较同组文件。展示版本变化时，行内按钮也要指向新版本。标题或歌手变化可能合并或拆开多个组，需要重新分组。正在播放的文件及已有队列成员保留各自的 ID。
+
+## 最近播放、收藏和评分分页
+
+按最近播放排序时，服务端先从播放状态索引查找有时间戳的歌曲。检查范围包括当前页及前后各一条可用记录。若播放时间、专辑名和曲序同时并列，或者需要补入没有播放时间的歌曲，就不能直接按这批 ID 返回。这样即使每页只有一首歌，翻页时也不会因两种查询的并列顺序不同而漏歌。
+
+无筛选的有效曲目列表还有两条优化路径。它们要求同一个读事务、关联表每首歌至多命中一行，并能确认原查询在并列时的索引遍历顺序。下表中的页末位置等于 `offset + limit`。
+
+| 排序 | 适用条件与读取方式 |
+| --- | --- |
+| 最近播放 | 页末位置最多 512。优先读有时间戳的歌曲，数量不足时从专辑索引补入其余歌曲。 |
+| 收藏或评分 | 至少 4,096 首歌，页末位置和状态表行数均不超过 1,024。取开头一段按标题排列的歌曲，合并有状态的歌曲，按行号去重，再用原排序规则选出当前页。 |
+
+标题范围在页末位置上再多取状态表行数和 64 条，防止有状态的曲目与标题结果重叠。该范围加上状态表行数超过总数的四分之一时，沿用原查询。索引计划不符、无法确认专辑或标题的并列边界时也回到原查询。检查覆盖缺失关联、同名、空时间、跨页和页内状态更新。
 
 ## 时长排序
 
@@ -100,6 +129,10 @@ Web、Android 的时长排序按时长降序、标题 `NOCASE` 升序，完全�
 ## 验证
 
 ```powershell
+npm run verify:music-search-dedup-browser
+npm run verify:music-reader-browser
+node tests/verify_music_played_sort.mjs
+npm run verify:music-track-projection
 npm run verify:music-lyric-search
 npm run verify:music-summary-cache
 npm run verify:music-facet-cache

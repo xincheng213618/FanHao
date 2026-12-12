@@ -2,8 +2,12 @@
 title: 小说书架、进度与章节目录
 description: 区分 Android 离线导入与服务端章节目录，核对阅读状态、字数榜更新和稀疏章节的定位方式。
 status: maintained
-verified_at: 2026-12-12
+verified_at: 2026-12-13
 sources:
+  - public/modules/novels/bookmarks.js
+  - public/modules/novels/bookmark-shelf.js
+  - tests/verify_novel_bookmarks.mjs
+  - tests/verify_novel_reader_requests.mjs
   - android-client/www/modules/novels/novel-views.js
   - android-client/www/js/local-novels.js
   - src/modules/novels/server/store.js
@@ -62,12 +66,19 @@ Android 离线书架的「目录」用来从设备选择一个文件夹。书籍
 
 计数结果为零时，常规分页语句会加上恒假条件，保留参数校验和错误处理。符合条件的大目录搜索也可以一次收集匹配项并取得总数与分页。两条路径都在同一读快照中定位。
 
+## Web 书签和键盘焦点
+
+阅读器、书籍详情和书签列表按书签身份追踪焦点。其他标签页移除当前书签时，原来的删除按钮会消失，焦点回到书签摘要或筛选输入框。此时再按 Enter 不会误删相邻书签。只有在本页主动移除并保存成功后，才可以继续用键盘移除相邻项。
+
+例如，一章里有 20% 和 65% 两条书签。光标停在 65% 的移除按钮时，另一页先删掉这一条。即使旧按钮还没收到存储事件，点击时也会重新读取书签，保留 20% 的位置。
+
 ## 隔离验证
 
 以下命令使用合成书籍和独立测试环境，部分检查会写入临时 SQLite。移动端界面测试覆盖窄屏布局和按钮交互。系统文件选择器、设备授权和实际读取速度仍需在 Android 设备上确认。
 
 ~~~powershell
 npm run verify:android-novel-ui
+npm run verify:novel-bookmarks-browser
 npm run verify:novel-summary-cache
 npm run verify:novel-catalog
 ~~~
