@@ -2,6 +2,7 @@ import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-
 
 export function createMusicPlaylistView(deps) {
   const {
+    currentPlaylistForAction,
     deleteCurrentPlaylist,
     editCurrentPlaylist,
     formatNumber,
@@ -19,7 +20,7 @@ export function createMusicPlaylistView(deps) {
   }
 
   function renderPlaylistHero() {
-    const playlist = selectedPlaylist() || state.playlist || {};
+    const playlist = selectedPlaylist() || {};
     const tracks = playlistTracks();
     const hero = document.createElement("section");
     hero.className = "music-mobile-playlist-hero";
@@ -113,13 +114,16 @@ export function createMusicPlaylistView(deps) {
 
   function renderPlaylistManagement() {
     const management = document.createElement("button");
+    const playlist = currentPlaylistForAction();
+    const isCurrent = () => playlist && playlist === currentPlaylistForAction();
     management.type = "button";
+    management.disabled = !playlist;
     management.className = "music-mobile-playlist-management";
     management.setAttribute("aria-label", "管理歌单");
     management.setAttribute("aria-haspopup", "dialog");
     setMusicSymbol(management, "more");
     management.addEventListener("click", () => {
-      if (!management.isConnected) return;
+      if (!management.isConnected || !isCurrent()) return;
       const sheet = openMobileActionSheet({
         title: "管理歌单",
         trigger: management,
@@ -132,7 +136,7 @@ export function createMusicPlaylistView(deps) {
             closeOnSelect: false,
             select: (_value, _button, close) => {
               close();
-              editCurrentPlaylist().catch(() => {});
+              if (isCurrent()) editCurrentPlaylist().catch(() => {});
             }
           },
           {
@@ -142,7 +146,7 @@ export function createMusicPlaylistView(deps) {
             closeOnSelect: false,
             select: (_value, _button, close) => {
               close();
-              deleteCurrentPlaylist().catch(() => {});
+              if (isCurrent()) deleteCurrentPlaylist().catch(() => {});
             }
           }
         ]

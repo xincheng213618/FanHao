@@ -178,7 +178,10 @@ function fixture(createMusicViews, boot = null) {
   if (!boot) Object.assign(audit.state, { mode: "playlist", playlistId: playlist.id, playlist, playlists: [playlist], dashboard: false,
     data: { playlist, tracks: [current, other], total: 2 }, current, queue: [current, other], playing: true,
     gapless: false, crossfadeSeconds: 0 });
-  if (!boot) audit.renderShell();
+  if (!boot) {
+    audit.applyLoadedMusicData(audit.state.data, { keepQueue: true });
+    audit.renderShell();
+  }
   return { music, audit, state: audit.state, document, els, requests, calls, storage, current, other, playlist,
     setSource() { sourceUrl = sourceUrl.replace(".fixture", "-other.fixture"); },
     restoreSource() { sourceUrl = originalSourceUrl; },
@@ -693,6 +696,71 @@ try {
     assert.equal(f.state.current.id, "X");
     assert.deepEqual(queueIds(f), ["X", "B"], "explicit playback follows the newly selected list");
   });
+  for (const outcome of ["failure", "wrong list", "missing tracks", "songs only", "account", "server", "success"]) {
+    await runCase("playlist management waits for the displayed detail: " + outcome, async () => {
+      const f = await loadedPlaylistFixture(createMusicViews);
+      f.back();
+      const previous = f.document.querySelector(".track-remove");
+      const management = () => f.document.querySelector(".music-mobile-playlist-management");
+      assert(previous && !management().disabled);
+      const dialogs = [];
+      window.prompt = (...args) => { dialogs.push(args); return null; };
+      window.confirm = message => { dialogs.push(message); return false; };
+      const assertBlocked = async () => {
+        await f.audit.editCurrentPlaylist();
+        await f.audit.deleteCurrentPlaylist();
+        await f.audit.removeTrackFromCurrentPlaylist("P");
+        assert.deepEqual(dialogs, []);
+      };
+      const before = f.requests.length;
+      const pending = f.music.renderMusicList({ mode: "playlist", dashboard: "0", playlistId: "destination" });
+      await settle();
+      assert.equal(management().disabled, true);
+      assert.notEqual(f.document.querySelector(".music-mobile-playlist-identity strong").textContent, f.playlist.name);
+      await assertBlocked();
+      const playlist = { id: "destination", name: "Target" };
+      const reads = f.requests.slice(before);
+      assert.equal(reads.length, 3);
+      for (const request of reads) {
+        const path = new URL(request.url).pathname;
+        if (path === "/api/music/smart-playlists") request.resolve({ smartPlaylists: [] });
+        else if (path === "/api/music/playlists") request.resolve({ playlists: [playlist] });
+        else if (outcome === "failure") request.reject(new Error("No detail"));
+        else if (outcome === "missing tracks") request.resolve({ playlist });
+        else if (outcome === "songs only") request.resolve({ tracks: [playlistTrack("P")] });
+        else request.resolve({ playlist: outcome === "wrong list" ? f.playlist : playlist, tracks: [playlistTrack("P")] });
+      }
+      await pending; await settle();
+      previous.click();
+      assert.deepEqual(dialogs, [], "even the same song cannot be removed by the old row");
+      if (["failure", "wrong list", "missing tracks"].includes(outcome)) {
+        assert.equal(management().disabled, true, "the side catalogue cannot authorize a write");
+        assert.equal(f.document.querySelector(".music-mobile-collection-results .music-mobile-load-more")?.textContent, "重新加载");
+        await assertBlocked();
+      } else if (outcome === "songs only") {
+        assert.deepEqual(playlistIds(f), ["P"]);
+        assert.equal(f.document.querySelector(".music-mobile-playlist-identity strong").textContent, "Target");
+        assert.equal(management().disabled, true);
+        assert.equal(Boolean(f.document.querySelector(".track-remove")), false, "read-only songs cannot offer removal");
+        await assertBlocked();
+      } else if (outcome === "success") {
+        assert.equal(management().disabled, false);
+        await f.audit.removeTrackFromCurrentPlaylist("B");
+        assert.deepEqual(dialogs, [], "queue membership alone is insufficient");
+        f.document.querySelector(".track-remove").click();
+        await f.audit.editCurrentPlaylist();
+        await f.audit.deleteCurrentPlaylist();
+        assert.equal(dialogs.length, 3);
+        assert(dialogs[0].includes("Target") && dialogs[0].includes("Track P"));
+        assert.equal(dialogs[1][1], "Target"); assert(dialogs[2].includes("Target"));
+      } else {
+        if (outcome === "account") f.switchAccount("account round trip");
+        else f.setSource();
+        await assertBlocked();
+      }
+      assert.equal(f.requests.length, before + 3, "cancelled or invalid choices never send a write");
+    });
+  }
   await runCase("library filter preview can play but cannot supply the next page", async () => {
     const f = fixture(createMusicViews, {});
     const load = async favorite => {

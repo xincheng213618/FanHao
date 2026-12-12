@@ -71,7 +71,7 @@ async function importFactory(source = viewSource, sheetsCode = null, focusCode =
   const hook = "  installLifecycle();";
   assert.equal(source.split(hook).length, 2, "one actual factory lifecycle boundary");
   const exposed = source.replace(hook, `
-  globalThis.__musicBackFixture = { state, openMusicSearch, openTrackActions, renderShell, closeSearch,
+  globalThis.__musicBackFixture = { state, openMusicSearch, openTrackActions, renderShell, closeSearch, applyLoadedMusicData,
     commitMusicSearch, refreshMountedSearchResults, loadPlaylists, loadSmartPlaylists,
     activate() { moduleActive = true; },
     setAudio(value) { audio = value; }, getAudio() { return audio; } };
@@ -277,7 +277,8 @@ function trackActionFixture(createMusicViews) {
     artistId: "fixture-artist", albumId: "fixture-album", downloadUrl: "/fixture/download", favorite: false };
   const other = { ...candidate, id: "fixture-B", title: "Other fixture" };
   Object.assign(s, { dashboard: false, current, playing: true, queue: [current], mode: "playlist", playlistId: "fixture-playlist",
-    data: { tracks: [candidate, other], total: 2 }, gapless: false, crossfadeSeconds: 0 });
+    gapless: false, crossfadeSeconds: 0 });
+  f.audit.applyLoadedMusicData({ playlist: { id: s.playlistId }, tracks: [candidate, other], total: 2 }, { keepQueue: true });
   f.audit.openTrackActions(candidate.id);
   const sheet = f.document.querySelector(".music-mobile-track-actions-sheet"); assert(sheet);
   const actions = sheet.querySelectorAll(".music-mobile-track-action-choice");
@@ -300,6 +301,7 @@ function playlistManagementFixture(createMusicViews, { playing = false } = {}) {
     Object.assign(s, { current: track, queue: [track], playing: true });
     f.audit.setAudio(audio);
   }
+  f.audit.applyLoadedMusicData(s.data, { keepQueue: true });
   f.audit.renderShell();
   const trigger = f.document.querySelector(".music-mobile-playlist-management");
   assert(trigger, "the whole factory renders the real playlist management entry");
@@ -1373,6 +1375,21 @@ try {
       assert.equal(f.document.activeElement, focus); assert.deepEqual(copy(f.s), state);
       assert.equal(f.dialogs.length, 0); assert.equal(f.requests.length, 0); assert.equal(f.calls.length, 0);
       assert.equal(f.back(), true); assert.equal(f.document.activeElement, currentTrigger);
+    }
+  });
+  await runCase("an open management sheet cannot edit or delete a replacement playlist", async () => {
+    for (const index of [0, 1]) {
+      const f = playlistManagementFixture(createMusicViews);
+      const { options, sheet } = f.open();
+      const playlist = { id: "replacement", name: "Other playlist" };
+      f.s.playlistId = playlist.id;
+      f.audit.applyLoadedMusicData({ playlist, tracks: [] });
+      f.audit.renderShell();
+      assert(sheet.isConnected, "exercise a choice that outlived the original panel");
+      options[index].click(); await settle();
+      assert.equal(sheet.isConnected, false);
+      assert.deepEqual(f.dialogs, []); assert.deepEqual(f.requests, []);
+      assert.equal(f.s.data.playlist, playlist);
     }
   });
   await runCase("playlist management edit and delete restore focus before their original action prompts", async () => {

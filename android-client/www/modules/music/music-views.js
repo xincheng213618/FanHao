@@ -378,6 +378,7 @@ export function createMusicViews(deps) {
     openTrack,
     queueTrackNext,
     rememberPlaybackQueue,
+    currentPlaylistForAction,
     removeTrackFromCurrentPlaylist,
     renderCover,
     renderPlaylistReceiptPanel,
@@ -471,6 +472,7 @@ export function createMusicViews(deps) {
     renderPlaylistHero,
     renderPlaylistListHeader
   } = createMusicPlaylistView({
+    currentPlaylistForAction,
     deleteCurrentPlaylist,
     editCurrentPlaylist,
     formatNumber,
@@ -641,7 +643,6 @@ export function createMusicViews(deps) {
         && playReportSession === initialPlaybackSession;
       isListCurrent.signal = renderGuard?.signal;
       ensureAudio();
-      const wasLibrary = state.mode === "library" && !state.query;
       applyRouteParams(params);
       // A new list cannot inherit the last page's rows or pagination cursor.
       const sameSource = previousList?.sourceUrl === activeUrl && isAccountOwnerCurrent(previousList.account);
@@ -651,7 +652,9 @@ export function createMusicViews(deps) {
         state.loading = true;
         state.status = "正在读取音乐库";
         collectionDataOwner = null;
-        if (!sameSource || !wasLibrary || state.mode !== "library" || state.query) clearIdlePreview();
+        state.trackActionId = "";
+        state.playlist = null;
+        if (!sameSource || !previousList.library || state.mode !== "library" || state.query) clearIdlePreview();
       }
       routeCurrent = () => isCurrent() && !isCurrent.signal?.aborted;
       controlFocus.bind(focusIntent, routeCurrent);
@@ -819,7 +822,8 @@ export function createMusicViews(deps) {
     state.playlist = data.playlist || selectedPlaylist();
     const sourceUrl = getActiveUrl();
     const account = accountPayloadOwner(data) || captureAccountOwner(sourceUrl);
-    batchListOwner = { sourceUrl, account, key: batchListKey(), playlist: state.mode === "playlist" && Boolean(state.playlistId) };
+    batchListOwner = { sourceUrl, account, key: batchListKey(), library: state.mode === "library" && !state.query,
+      playlist: state.mode === "playlist" && Boolean(state.playlistId) };
     if (!keepQueue && !["artists", "albums"].includes(state.mode) && !state.query
       && !(state.mode === "smart" && state.collectionQuery)) replacePreviewQueue(visibleTracks);
     const scope = collectionScope();
@@ -3265,6 +3269,11 @@ export function createMusicViews(deps) {
   }
 
   function validateCollectionSearch(data) {
+    // Older responses may supply the songs first and the title separately.
+    if (state.mode === "playlist" && (!Array.isArray(data?.tracks)
+        || (data.playlist != null && data.playlist.id !== state.playlistId))) {
+      throw new Error("无法确认当前歌单，请重试");
+    }
     if (state.mode === "smart" && state.collectionQuery && data?.smartPlaylist?.id !== state.smartId) {
       throw new Error("无法确认当前智能歌单，请重试");
     }
@@ -3831,10 +3840,10 @@ export function createMusicViews(deps) {
       appendTrackToQueue(track);
     }, false, "track-queue", "加入队列");
     inlineActions.append(enqueue);
-    if (state.mode === "playlist" && state.playlistId) {
+    if (state.mode === "playlist" && state.playlistId && state.data?.playlist?.id === state.playlistId) {
       const remove = iconButton("−", (event) => {
         event.stopPropagation();
-        removeTrackFromCurrentPlaylist(track.id).catch(() => {});
+        if (row.isConnected) removeTrackFromCurrentPlaylist(track.id).catch(() => {});
       }, false, "track-remove", "移出歌单");
       inlineActions.append(remove);
     }
@@ -6732,8 +6741,18 @@ export function createMusicViews(deps) {
     }
   }
 
-  function beginPlaylistMutation(playlistId) {
-    if (!moduleActive || state.mode !== "playlist" || state.playlistId !== playlistId) return null;
+  function currentPlaylistForAction() {
+    // A catalogue hint can supply a title before the detail read completes.
+    // Only the accepted detail can authorize an edit or a removal.
+    if (!moduleActive || state.mode !== "playlist" || !batchListOwner?.playlist || !collectionDataCurrent()
+        || state.data?.playlist?.id !== state.playlistId || !Array.isArray(state.data.tracks)
+        || (musicRenderGuard && !musicRenderGuard()) || musicRenderGuard?.signal?.aborted) return null;
+    return state.data.playlist;
+  }
+
+  function beginPlaylistMutation(playlist) {
+    if (!playlist || currentPlaylistForAction() !== playlist) return null;
+    const playlistId = playlist.id;
     const sourceUrl = getActiveUrl();
     const generation = musicRenderGeneration;
     const mutation = ++playlistMutationGeneration;
@@ -6753,14 +6772,15 @@ export function createMusicViews(deps) {
   }
 
   async function removeTrackFromCurrentPlaylist(trackId) {
-    const playlistId = String(state.playlistId || "").trim();
+    const playlist = currentPlaylistForAction();
     const id = String(trackId || "").trim();
-    if (!playlistId || !id) return;
-    const playlistName = selectedPlaylist()?.name || state.playlist?.name || "当前歌单";
-    const track = (state.queue || []).find((item) => item.id === id);
+    if (!playlist || !id) return;
+    const track = state.data.tracks.find(item => item.id === id);
+    if (!track) return;
+    const { id: playlistId, name: playlistName = "当前歌单" } = playlist;
     const ok = window.confirm(`从「${playlistName}」移出${track?.title ? `《${track.title}》` : "这首歌"}？`);
     if (!ok) return;
-    const operation = beginPlaylistMutation(playlistId);
+    const operation = beginPlaylistMutation(playlist);
     if (!operation) return;
     try {
       const data = await deleteJson(operation.sourceUrl, `/api/music/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(id)}`);
@@ -6784,12 +6804,12 @@ export function createMusicViews(deps) {
   }
 
   async function deleteCurrentPlaylist() {
-    const playlistId = String(state.playlistId || "").trim();
-    if (!playlistId) return;
-    const playlistName = selectedPlaylist()?.name || state.playlist?.name || "当前歌单";
+    const playlist = currentPlaylistForAction();
+    if (!playlist) return;
+    const { id: playlistId, name: playlistName = "当前歌单" } = playlist;
     const ok = window.confirm(`删除歌单「${playlistName}」？不会删除本地歌曲文件。`);
     if (!ok) return;
-    const operation = beginPlaylistMutation(playlistId);
+    const operation = beginPlaylistMutation(playlist);
     if (!operation) return;
     try {
       await deleteJson(operation.sourceUrl, `/api/music/playlists/${encodeURIComponent(playlistId)}`);
@@ -6818,16 +6838,16 @@ export function createMusicViews(deps) {
   }
 
   async function editCurrentPlaylist() {
-    const playlist = selectedPlaylist() || state.playlist;
-    const playlistId = String(playlist?.id || state.playlistId || "").trim();
-    if (!playlistId) return;
+    const playlist = currentPlaylistForAction();
+    if (!playlist) return;
+    const playlistId = playlist.id;
     const name = window.prompt("歌单名称", playlist?.name || "");
     if (name === null) return;
     const cleanName = String(name || "").trim();
     if (!cleanName) return;
     const description = window.prompt("歌单说明", playlist?.description || "");
     if (description === null) return;
-    const operation = beginPlaylistMutation(playlistId);
+    const operation = beginPlaylistMutation(playlist);
     if (!operation) return;
     try {
       const data = await putJson(operation.sourceUrl, `/api/music/playlists/${encodeURIComponent(playlistId)}`, {

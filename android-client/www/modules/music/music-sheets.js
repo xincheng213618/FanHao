@@ -35,6 +35,7 @@ export function createMusicSheets(deps) {
     openTrack,
     queueTrackNext,
     rememberPlaybackQueue,
+    currentPlaylistForAction,
     removeTrackFromCurrentPlaylist,
     renderCover,
     renderPlaylistReceiptPanel,
@@ -230,10 +231,12 @@ export function createMusicSheets(deps) {
         downloadTrack(track);
         renderShell();
       }, { icon: "download" }));
-      if (state.mode === "playlist" && state.playlistId) actions.append(trackActionChoice("移出当前歌单", "不会删除本地音乐文件。", () => {
-        state.trackActionId = "";
-        removeTrackFromCurrentPlaylist(track.id).catch(() => {});
-      }, { danger: true, icon: "delete" }));
+      if (currentPlaylistForAction() && state.data.tracks.some(item => item.id === track.id)) {
+        actions.append(trackActionChoice("移出当前歌单", "不会删除本地音乐文件。", () => {
+          state.trackActionId = "";
+          removeTrackFromCurrentPlaylist(track.id).catch(() => {});
+        }, { danger: true, icon: "delete" }));
+      }
     }
     sheet.append(renderSheetHandle(), head, actions);
     return sheet;
