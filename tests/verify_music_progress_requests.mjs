@@ -133,6 +133,52 @@ export async function runMusicProgressFixture({ legacy = false, sourceOverrides 
       } finally { await page.close(); }
     });
 
+    await run("a paused preview cannot take progress from the playing document after metadata", async test => {
+      test.serverNow = Date.now();
+      const active = await newPage(test);
+      let preview;
+      try {
+        await open(active, "A"); await play(active, 15);
+        await until(() => saved(test, "A").positionMs === 15000 && saved(test, "A").playCount === 1, "the playing document must save its first position");
+        await stable(test);
+        test.serverNow += 5000;
+        preview = await newPage(test, { real: true, deferMetadata: true });
+        await active.evaluate(() => { __holdWriteTimers = true; });
+        await position(active, 90); await releaseTimers(active);
+        await until(() => saved(test, "A").positionMs === 90000, "playback must advance while preview metadata is pending");
+        const before = test.received.length;
+        await preview.evaluate(() => {
+          __holdWriteTimers = true;
+          __audios[0].metadata();
+          __audios[0].dispatchEvent(new Event("timeupdate"));
+        });
+        const restored = await audioState(preview);
+        assert.deepEqual([restored.paused, restored.currentTime], [true, 15], "the preview restores its snapshot for display only");
+        await releaseTimers(preview);
+        await preview.goto(`${base}/left`);
+        await stable(test);
+        assert.equal(saved(test, "A").positionMs, 90000, "passive restore and leave cannot rewind the playing document");
+        assert.equal(test.received.length, before, "a preview must not publish an untouched position");
+        await position(active, 120, true);
+        await until(() => saved(test, "A").positionMs === 120000, "the original document must retain its right to save on pause");
+        assert.equal(saved(test, "A").playCount, 1);
+      } finally { await active.close(); await preview?.close(); }
+    });
+
+    await run("a paused preview can explicitly seek to its displayed position", async test => {
+      test.store.saveProgress("A", { positionMs: 10000, durationMs: 180000 });
+      const page = await newPage(test, { real: true });
+      try {
+        assert.equal((await audioState(page)).currentTime, 10);
+        const owner = test.store.claimProgressSession("A");
+        test.store.saveProgressOutcome("A", { ...owner, progressSequence: 1, positionMs: 61000, durationMs: 180000 });
+        assert.equal(saved(test, "A").positionMs, 61000);
+        await page.locator('.music-lyric-lines button[data-time-ms="10000"]').click();
+        await until(() => saved(test, "A").positionMs === 10000, "explicit lyric selection must reclaim the position even without a time change");
+        assert.equal(saved(test, "A").playCount, 0);
+      } finally { await page.close(); }
+    });
+
     await run("explicit zero before initial metadata persists on real document exit", async test => {
       test.store.saveProgress("A", { positionMs: 56000, durationMs: 180000 });
       const page = await newPage(test, { real: true, deferMetadata: true });

@@ -22,6 +22,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
   let playGeneration = 0;
   let metadataLoaded = false;
   let restoreSavedPosition = false;
+  let previewPositionMs = null;
   let retryPosition = null;
   let sourceDiscarded = false;
   let audioContext = null;
@@ -56,6 +57,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     audioEventsInstalled = true;
     audio.addEventListener("play", () => {
       if (discardStaleRetry() || sourceDiscarded || audio.paused || audio.error) return;
+      previewPositionMs = null;
       music().playing = true;
       startVisualizer();
       callbacks.onPlay && callbacks.onPlay();
@@ -79,6 +81,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
       if (restore && position > 0 && Number.isFinite(audio.duration) && position < resumeLimit) {
         audio.currentTime = position;
       }
+      if (restore && !pending && audio.paused) previewPositionMs = Math.round(audio.currentTime * 1000);
       if (!audio.paused) callbacks.onPositionReady?.();
       callbacks.onTimeUpdate && callbacks.onTimeUpdate();
     });
@@ -184,6 +187,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     if (needsLoad) metadataLoaded = false;
     retryPosition = null;
     restoreSavedPosition = !metadataLoaded;
+    previewPositionMs = !needsLoad && audio.paused ? Math.round(audio.currentTime * 1000) : null;
     if (sleepTrack && (!ownsPlaybackSource(sleepTrack) || target !== sleepTrack.source || track.id !== sleepTrack.trackId)) {
       clearSleepTimer();
       callbacks.onSleepTimerChange && callbacks.onSleepTimerChange();
@@ -204,6 +208,7 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     // A user seek owns this load's start point, including an explicit zero.
     // Native Audio retains that default start until metadata becomes ready.
     restoreSavedPosition = false;
+    previewPositionMs = null;
     const position = Number(seconds || 0);
     if (retryPosition && ownsPlaybackSource(retryPosition)) retryPosition.position = position;
     audio.currentTime = position;
@@ -218,6 +223,12 @@ export function createMusicPlayer({ getState, callbacks = {} }) {
     // An unloaded element's zero does not represent a listening position.
     if (!audio || sourceDiscarded || (restoreSavedPosition && !retryPosition)) return null;
     if (retryPosition && !ownsPlaybackSource(retryPosition)) return null;
+    // Restoring a paused preview can fire timeupdate. Publishing that snapshot
+    // would displace a playing tab. Play, explicit seeks and native moves count.
+    if (previewPositionMs !== null) {
+      if (audio.paused && Math.round(audio.currentTime * 1000) === previewPositionMs) return null;
+      previewPositionMs = null;
+    }
     return audio.currentTime;
   }
 
