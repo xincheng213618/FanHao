@@ -1164,11 +1164,19 @@ async function verifyOverlayReuse() {
   try {
     await page.getByRole('button', { name: '目录', exact: true }).click();
     await page.locator('.novel-reader-catalog-drawer input').waitFor(); await stable(page);
-    await page.locator('.novel-reader-catalog-drawer input').evaluate(input => { input.value = '129'; input.dispatchEvent(new Event('input', { bubbles: true })); });
-    await page.evaluate(() => { window.__expiredSearch = __catalogSearchCallbacks.at(-1); });
+    await page.locator('.novel-reader-catalog-drawer .novel-mobile-chapter').first().waitFor();
+    const readsBeforeInput = requests.length;
+    await page.locator('.novel-reader-catalog-drawer input').evaluate(input => {
+      __holdCatalogSearch = true;
+      input.value = '129';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await page.getByRole('button', { name: '关闭', exact: true }).evaluate(button => button.click());
     await stable(page); const before = requests.length;
-    await page.evaluate(() => __expiredSearch()); await page.waitForTimeout(300);
+    assert(!requests.slice(readsBeforeInput).some(item => item.path === `/api/novels/${catalogBook.id}/catalog`),
+      'the pending search must still be unsent at close');
+    // Fire the retired timer even if the browser successfully canceled it.
+    await page.evaluate(() => __releaseCatalogSearch()); await page.waitForTimeout(300);
     assert.equal(requests.length, before, 'the canceled old search callback stays inactive after close');
     const gate = holdCatalog();
     try {
