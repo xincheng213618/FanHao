@@ -686,7 +686,8 @@ async function verifyDetailRawPagination() {
     const failed = more(button);
     assert.equal(offset(f.calls[2]), 8);
     f.calls[2].reject(new Error("current page failed"));
-    if (kind === "prefix") await assert.rejects(failed, /current page failed/); else await failed;
+    await failed;
+    if (kind === "prefix") assert.match(button.textContent, /current page failed.*重试/);
     assert.equal(f.state[rawKey], 8, `${kind} failures must preserve the retry offset`);
     assert.equal(f.state[moreKey], true); assert.equal(f.state[totalKey], 12); assert.equal(button.disabled, false);
     const retry = more();

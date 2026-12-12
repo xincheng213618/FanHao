@@ -1789,6 +1789,23 @@ async function verifyFanhaoRequestLifecycle(browser) {
     assert.equal(await page.locator('.work-card[data-work-id="late-person"]').count(), 0);
     assert.equal(await page.locator('.work-card[data-work-id="person-filter-retry"]').count(), 1);
     console.log("PASS FanHao person sort failure and stalled filter offer retry under the same conditions");
+    const prefixData = id => ({ ...recoveryResults(id), codePrefix: { prefix: "ABC", localCount: 2 }, total: 2 });
+    const prefixPages = recoveryScenario("/api/code-prefixes/ABC", [
+      { data: prefixData("prefix-first") }, { error: "合成番号翻页失败" }, { data: prefixData("prefix-tail") }
+    ]);
+    await openPagingView("codes");
+    const prefixFirst = page.locator('.work-card[data-work-id="prefix-first"]');
+    await prefixFirst.waitFor();
+    const retryPage = page.locator("#workGrid .load-more-row button");
+    await retryPage.filter({ hasText: "合成番号翻页失败" }).waitFor({ timeout: 3000 });
+    assert.equal(await retryPage.isEnabled(), true);
+    assert.equal(await prefixFirst.count(), 1);
+    await retryPage.click();
+    await page.locator('.work-card[data-work-id="prefix-tail"]').waitFor();
+    assert.deepEqual(prefixPages.requests.map(url => url.searchParams.get("offset")), ["0", "1", "1"]);
+    assert.equal(await prefixFirst.count(), 1);
+    assert.equal(await retryPage.count(), 0);
+    console.log("PASS FanHao prefix autoload failure keeps the first page and retries the same slice");
     assert.deepEqual(pageErrors, [], "FanHao request fixtures must not emit browser script errors");
   } finally {
     for (const pending of delayedRequests) pending.release();

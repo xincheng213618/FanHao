@@ -522,7 +522,7 @@ export function createCodePrefixPage(deps) {
     const offset = Number.isSafeInteger(state.codePrefixRawLoaded) ? state.codePrefixRawLoaded : state.works.length;
     const path = detailPath(prefix, offset, family);
     state.codePrefixLoadingMore = true;
-    const originalText = button?.textContent || "";
+    let buttonText = button?.textContent || "";
     if (button) {
       button.disabled = true;
       button.textContent = "正在加载";
@@ -537,7 +537,8 @@ export function createCodePrefixPage(deps) {
       renderDetailStats();
       appendLoadedWorkPage();
     } catch (error) {
-      if (detailIsCurrent(request, query) && detailPageOwner === request) throw error;
+      // Both scroll autoload and list restoration reuse this button on failure.
+      buttonText = `${error?.message || "加载失败"} · 点击重试`;
     } finally {
       finishWorkRead?.();
       if (detailPageOwner === request) {
@@ -545,7 +546,7 @@ export function createCodePrefixPage(deps) {
         state.codePrefixLoadingMore = false;
         if (detailIsCurrent(request, query) && button?.isConnected) {
           button.disabled = false;
-          button.textContent = originalText || button.textContent;
+          button.textContent = buttonText || button.textContent;
         }
       }
       request.finish();
