@@ -1737,6 +1737,26 @@ async function verifyFanhaoRequestLifecycle(browser) {
       assert.equal(obsolete.requests.length, destination === "same query" ? 3 : 2);
       console.log(`PASS FanHao old search recovery is inert after ${destination}`);
     }
+    await page.clock.install();
+    const stalled = delayed(), timed = recoveryScenario("recovery-timeout", [
+      { gate: stalled, data: recoveryResults("timed-out-result") },
+      { data: recoveryResults("after-timeout") }
+    ]);
+    await submitRecoverySearch("recovery-timeout"); await stalled.requested;
+    await page.clock.fastForward(15001);
+    await panel.getByRole("alert").filter({ hasText: "搜索超时" }).waitFor({ timeout: 3000 });
+    assert.equal(await page.locator("#workSearch").inputValue(), "recovery-timeout");
+    const timeoutHistory = await page.evaluate(() => history.length);
+    await retrySearch.click();
+    await page.locator('.work-card[data-work-id="after-timeout"]').waitFor();
+    stalled.release();
+    await page.waitForTimeout(80);
+    assert.equal(timed.requests.length, 2);
+    assert.equal(timed.requests[1].search, timed.requests[0].search, "timeout retry preserves the search conditions");
+    assert.equal(await page.evaluate(() => history.length), timeoutHistory);
+    assert.equal(await page.locator('.work-card[data-work-id="timed-out-result"]').count(), 0);
+    assert.equal(await page.locator('.work-card[data-work-id="after-timeout"]').count(), 1);
+    console.log("PASS FanHao search timeout exposes retry and ignores late success");
     assert.deepEqual(pageErrors, [], "FanHao request fixtures must not emit browser script errors");
   } finally {
     for (const pending of delayedRequests) pending.release();

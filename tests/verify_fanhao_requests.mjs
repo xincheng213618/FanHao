@@ -39,6 +39,66 @@ function deferredApi({ ignoreAbort = false } = {}) {
   return { api, calls, peak: () => peak };
 }
 
+async function verifySearchDeadlines() {
+  const original = { setTimeout, clearTimeout };
+  const timers = new Map();
+  let next = 0;
+  try {
+    globalThis.setTimeout = (callback, delay) => {
+      const id = next++;
+      timers.set(id, { callback, delay });
+      return id;
+    };
+    globalThis.clearTimeout = id => timers.delete(id);
+    for (const kind of ["direct", "warmed", "page", "revision"]) {
+      const transport = deferredApi({ ignoreAbort: true });
+      let finished = 0;
+      const service = createSearchRequestService({
+        api: transport.api, filter: () => "all", pageSize: () => 48, sort: () => "releaseDesc",
+        onWorkRead: () => () => { finished++; }
+      });
+      const offset = kind === "page" ? 48 : 0;
+      const warm = kind === "warmed" ? service.prefetch("blocked") : null;
+      const reading = service.fetchPage("blocked", offset);
+      if (kind === "revision") {
+        service.invalidateFavoriteSnapshots();
+        transport.calls[0].resolve({ works: [] });
+        await flush();
+      }
+      assert.equal(transport.calls.length, kind === "revision" ? 2 : 1);
+      const call = transport.calls.at(-1);
+      assert.equal(new URL(call.path, "http://fixture").searchParams.get("offset"), String(offset));
+      const deadline = [...timers.values()].find(item => item.delay > 0 && item.delay <= 15000);
+      assert.ok(deadline, kind + " search needs a foreground deadline");
+      const rejected = assert.rejects(reading, error => error.name === "TimeoutError" && /搜索超时/.test(error.message));
+      deadline.callback();
+      await rejected;
+      assert.equal(call.signal.aborted, true);
+      assert.equal(finished, 1, "deadline must retire the work read even if transport ignores abort");
+      assert.equal(await warm, null);
+      assert.equal(timers.size, 0, "the foreground deadline and any consumed warmup timer must be cleared");
+      const retry = service.fetchPage("blocked", offset);
+      const fresh = transport.calls.at(-1);
+      assert.notEqual(fresh, call);
+      call.resolve({ works: [{ id: "late" }] });
+      await flush();
+      assert.equal(fresh.signal.aborted, false, "the expired read cannot cancel a retry");
+      fresh.resolve({ works: [{ id: "fresh" }] });
+      assert.deepEqual(await retry, { works: [{ id: "fresh" }] });
+      assert.equal(finished, 2);
+      assert.equal(timers.size, 0);
+      const cancelled = service.fetchPage("cancelled");
+      service.cancel();
+      await flush();
+      assert.equal(finished, 3, "navigation must release an unresponsive read without waiting for the network");
+      assert.equal(await cancelled, null);
+      transport.calls.at(-1).reject(new Error("late cancellation"));
+      await flush();
+      assert.equal(timers.size, 0);
+    }
+  } finally { Object.assign(globalThis, original); }
+}
+
 async function verifyPrefetchBudget() {
   const transport = deferredApi();
   const cache = createPrefetchCache({ limit: 3, ttlMs: 1000 });
@@ -892,6 +952,7 @@ async function verifyCatalogRequests() {
 await verifyPrefetchBudget();
 await verifyPlaybackPrefetch();
 await verifySearchRequests();
+await verifySearchDeadlines();
 verifyWorkSearchComposition();
 await verifySearchPaginationOwnership();
 await verifyPersonPaging();

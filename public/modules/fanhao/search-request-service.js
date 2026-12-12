@@ -4,6 +4,7 @@ import { baseWorkFilter } from "./work-filter-condition.js";
 
 const PREFETCH_TTL_MS = 60 * 1000;
 const PREFETCH_LIMIT = 8;
+const SEARCH_TIMEOUT_MS = 15_000;
 
 export function createSearchRequestService({ api, filter, pageSize, sort, onWorkRead = () => null }) {
   const requests = createLatestRequestGate();
@@ -38,15 +39,23 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
     const request = requests.begin();
     const target = requestFor(query, offset);
     const finishWorkRead = onWorkRead(target.path, () => request.isCurrent(), refresh);
+    // A consumed warmup and any refresh after a favorite change share one
+    // foreground deadline. The speculative cache can still live for a minute.
+    const deadline = Date.now() + SEARCH_TIMEOUT_MS;
+    const read = (load) => request.read(load, {
+      timeoutMs: Math.max(1, deadline - Date.now()),
+      timeoutMessage: "搜索超时，请重试"
+    });
+    const loadPage = () => api(target.path, { signal: request.signal });
     try {
       let readRevision = favoriteRevision;
       const warmed = Number(offset || 0) === 0 ? consumePrefetch(target.key, request.signal) : null;
       prefetchCache.clear();
-      let data = warmed ? (await warmed).data : null;
+      let data = warmed ? (await read(() => warmed)).data : null;
       if (!request.isCurrent()) return null;
       if (data == null) {
         readRevision = favoriteRevision;
-        data = await api(target.path, { signal: request.signal });
+        data = await read(loadPage);
       }
       while (request.isCurrent() && readRevision !== favoriteRevision) {
         if (offset > 0 && target.favoriteFiltered && refresh) {
@@ -55,7 +64,7 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
           return null;
         }
         readRevision = favoriteRevision;
-        data = await api(target.path, { signal: request.signal });
+        data = await read(loadPage);
       }
       return request.isCurrent() ? data : null;
     } catch (error) {

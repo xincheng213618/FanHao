@@ -1,3 +1,22 @@
+// Only use this for cancellable reads. A transport may ignore abort, so
+// release the caller independently and consume any late result or rejection.
+async function runRead(controller, load, { timeoutMs, timeoutMessage }) {
+  const { signal } = controller;
+  if (signal.aborted) throw signal.reason;
+  let onAbort;
+  const timer = setTimeout(() => controller.abort(new DOMException(timeoutMessage, "TimeoutError")), timeoutMs);
+  try {
+    return await new Promise((resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve(load()).then(resolve, reject);
+    });
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export function createLatestRequestGate() {
   let controller = null;
   let sequence = 0;
@@ -9,6 +28,7 @@ export function createLatestRequestGate() {
     controller = requestController;
     return {
       signal: requestController.signal,
+      read: (load, options) => runRead(requestController, load, options),
       isCurrent: () => controller === requestController && sequence === requestSequence,
       finish: () => {
         if (controller === requestController) controller = null;
