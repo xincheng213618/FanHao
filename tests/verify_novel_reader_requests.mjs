@@ -2297,33 +2297,48 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.close();
         }
       });
-      await run(`novel reading status refreshes after a late progress receipt ${transport}`, async () => {
+      for (const pendingOpen of [false, true]) await run(`novel reading status refreshes after a late progress receipt ${transport} ${pendingOpen ? "queued final position" : "stale list first"}`, async () => {
         const isUnread = url => url.pathname === "/api/novels" && url.searchParams.get("readingStatus") === "unread";
+        const before = countRequests(isUnread);
         const listing = { ...libraryData(), sourceRealm: "server:fixture", readingStatus: "unread", books: [book("A")], total: 1 };
         const initial = hold(isUnread, "", listing);
         const stale = hold(isUnread, "", listing);
         const fresh = hold(isUnread, "", { ...listing, books: [], total: 0 });
-        const progress = hold((url, req) => req.method === "POST" && url.pathname === "/api/novels/A/progress");
+        const isProgress = (url, req) => req.method === "POST" && url.pathname === "/api/novels/A/progress";
+        const opening = hold(isProgress), progress = hold(isProgress);
         let page;
         try {
           page = await newPage({ real: true, ignoreAbort, route: "/novels?readingStatus=unread", waitReady: false });
           await requested(initial); await settle(page, initial); await ready(page);
           await navigateRoute(page, "/novels/A/3?readingStatus=unread");
           await readerTitle(page, "A", 3);
-          await tick(page);
-          await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+          // The reader also saves its restored position. Do not race that timer
+          // against the browser's round trips to scroll and return.
+          await requested(opening);
+          assert.deepEqual([opening.body.chapterIndex, opening.body.scrollRatio], [3, 0]);
+          if (!pendingOpen) await settle(page, opening);
+          await page.evaluate(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" }));
           await page.locator(".novel-list-return").evaluate(node => node.click());
-          await requested(progress); await requested(stale);
+          await requested(stale);
+          if (pendingOpen) {
+            assert.equal(progress.used, false, "the final write waits for its predecessor");
+            await settle(page, opening);
+          }
+          await requested(progress);
           assert.deepEqual([progress.body.chapterIndex, progress.body.scrollRatio], [3, 1]);
+          if (pendingOpen) await settle(page, progress);
           await settle(page, stale);
-          assert.equal(await page.locator(".novel-book-title").textContent(), "Book A");
-          progress.release();
+          if (!pendingOpen) {
+            assert.equal(await page.locator(".novel-book-title").textContent(), "Book A");
+            progress.release();
+          }
           await requested(fresh); await settle(page, fresh);
           await page.getByRole("heading", { name: "没有符合筛选的小说" }).waitFor();
+          assert.equal(countRequests(isUnread) - before, 3, "a stale return needs only one refresh");
           assert.equal(new URL(page.url()).searchParams.get("readingStatus"), "unread");
           assert.equal(await page.getByRole("combobox", { name: "阅读状态", exact: true }).inputValue(), "unread");
         } finally {
-          for (const gate of [initial, stale, fresh, progress]) { gate.release(); held.delete(gate); }
+          for (const gate of [initial, stale, fresh, opening, progress]) { gate.release(); held.delete(gate); }
           await page?.close();
         }
       });
