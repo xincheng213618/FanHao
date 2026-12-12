@@ -2250,6 +2250,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await page.locator('.gallery-image-pager-stage').evaluate(stage => { stage.scrollLeft = (stage.scrollWidth - stage.clientWidth) * .5; stage.scrollTop = (stage.scrollHeight - stage.clientHeight) * .5; });
         const before = await zoomRegion(page);
         assert(before.imagePoint && before.left > 30 && before.top > 30, 'zoom anchor fixture must inspect an actually visible magnified image region');
+        assert(Math.abs(before.u - .5) < .005 && Math.abs(before.v - .5) < .005, 'the initial zoom must settle before positioning the image at its midpoint');
         await page.getByRole('button', { name: '缩小图片', exact: true }).click(); await pagerZoomReady(page);
         const after = await zoomRegion(page);
         console.log(JSON.stringify({ mode: 'gallery-zoom-region', before, after }));
@@ -5783,8 +5784,12 @@ async function pagerZoomReady(page) {
     const image = document.querySelector('.gallery-image-pager-stage img');
     const rect = image?.getBoundingClientRect();
     return image?.complete && image.naturalWidth && Math.abs(rect.width - parseFloat(image.style.width)) < 1
-      && Math.abs(rect.height - parseFloat(image.style.height)) < 1;
+      && Math.abs(rect.height - parseFloat(image.style.height)) < 1
+      && !image.getAnimations().some(animation => ['width', 'height'].includes(animation.transitionProperty)
+        && (animation.pending || animation.playState === 'running'));
   });
+  // Easing reaches subpixel accuracy early. Let the pager finish its last scroll correction.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
 }
 async function dragPager(page, input, x1, y1, x2, y2, selector = '.gallery-image-pager-stage') {
   const box = await page.locator(selector).boundingBox();
