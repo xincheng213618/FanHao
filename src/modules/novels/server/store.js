@@ -12,6 +12,7 @@ const MAX_CHAPTER_CHARS = 12000;
 const MAX_UPLOAD_TEXT_CHARS = 50 * 1024 * 1024;
 const MAX_CATALOG_SEARCH_MATCHES = 20000;
 const MAX_SPARSE_REVIEW_ROWS = 1024;
+const MAX_CHAR_RANK_ROWS = 1024;
 const MAX_AUTHOR_CHARS = 80;
 const DEFAULT_CATEGORY = "全部";
 const UPLOAD_SOURCE_ROOT = "上传";
@@ -138,6 +139,44 @@ function hasUniqueReviewOrder(database, where, params, order) {
   } catch {
     return false;
   }
+}
+
+function readCharacterRankPage(database, pageSql, summary, limit, offset) {
+  if (!database.isTransaction || !hasStandardIndexedBookSchema(database)) return null;
+  try {
+    // The native table scan breaks equal count/NOCASE title ties by rowid.
+    // A standard one-to-one state join neither adds nor removes books.
+    const scan = database.prepare(`EXPLAIN QUERY PLAN ${pageSql}`).get(limit, offset);
+    if (scan?.detail !== "SCAN b") return null;
+    const order = `${bookOrderSql("chars")}, b.rowid ASC`;
+    let prefix = summary.charRankRows;
+    if (!prefix) {
+      const rank = database.prepare(`
+        SELECT b.rowid AS book_rowid FROM novel_books b NOT INDEXED
+        WHERE b.status = 'ok' ${order} LIMIT ?
+      `);
+      rank.setReadBigInts(true);
+      prefix = BigInt64Array.from(rank.all(MAX_CHAR_RANK_ROWS), row => row.book_rowid);
+      if (prefix.length !== MAX_CHAR_RANK_ROWS) return null;
+    }
+    const ids = prefix.subarray(offset, offset + limit);
+    const rows = database.prepare(`
+      SELECT b.*, ${PROGRESS_COLUMNS}
+      FROM novel_books b LEFT JOIN novel_reading_state s ON s.book_id = b.id
+      WHERE b.status = 'ok' AND b.rowid IN (${Array.from(ids, () => "?").join(",")})
+      ${order}
+    `).all(...ids);
+    if (rows.length === limit) {
+      // Only 8 KiB of signed rowids share the validated static summary's
+      // lifetime. Book data and progress always come from this read snapshot.
+      summary.charRankRows = prefix;
+      return rows;
+    }
+  } catch {
+    // Let the original page query report any underlying database error.
+  }
+  summary.charRankRows = null;
+  return null;
 }
 
 function prepareRecentBookPage(database, pageSql, limit, offset, search = null) {
@@ -525,7 +564,11 @@ export function createNovelStore(options = {}) {
       const searchTail = sort === "updated" && query && !author && !readingOnly && !readingCondition
         && total <= 4096 && total > offset && total - offset < limit && limit <= 256
         ? prepareRecentBookPage(database, pageSql, limit, offset, { where, params }) : null;
-      const rows = (rankedPage ?? searchTail ?? page).all(...params, limit, offset);
+      // cachedSummary excludes searches, author and reading filters.
+      const charPage = cachedSummary && category === "all" && sort === "chars"
+        && total >= 4096 && limit <= 256 && offset + limit <= MAX_CHAR_RANK_ROWS
+        ? readCharacterRankPage(database, pageSql, cachedSummary, limit, offset) : null;
+      const rows = charPage ?? (rankedPage ?? searchTail ?? page).all(...params, limit, offset);
       const summary = summaryFromDb(database, cachedSummary);
       return {
         sourceRealm,

@@ -280,6 +280,111 @@ async function verifyPaginationRevision() {
   }
 }
 
+function verifyCharacterRanking(baselineFactory) {
+  // The uncached-total oracle runs the original full page query too.
+  const file = path.join(temporary, "character-ranking.sqlite");
+  const actual = createNovelStore({ dbPath: file });
+  const baseline = baselineFactory({ dbPath: file });
+  actual.bookMeta("missing");
+  const writer = new DatabaseSync(file);
+  const inheritedPrepare = DatabaseSync.prototype.prepare;
+  let probe;
+  DatabaseSync.prototype.prepare = function (sql) {
+    if (!probe) return inheritedPrepare.call(this, sql);
+    if (sql.startsWith("SELECT COUNT(*) AS count FROM novel_books b ")) probe.counts++;
+    if (sql.startsWith("EXPLAIN QUERY PLAN") && probe.fault === "plan") throw new Error("plan unavailable");
+    if (/^\s*SELECT b\.(?:\*|rowid)/u.test(sql) && sql.includes("FROM novel_books b")) {
+      if (probe.fault === "lookup" && sql.includes("b.rowid IN (")) throw new Error("lookup unavailable");
+      // Observe actual candidates and state lookups without changing the query plan.
+      this.function("rank_visit", value => { probe.visits++; return value; });
+      this.function("rank_progress", value => { probe.joins++; return value; });
+      const original = sql;
+      sql = sql.replace("b.status = 'ok'", "rank_visit(b.status) = 'ok' AND b.status = 'ok'")
+        .replace("s.book_id = b.id", "s.book_id = rank_progress(b.id)");
+      const plan = text => originalPrepare.call(this, `EXPLAIN QUERY PLAN ${text}`).all().map(row => row.detail);
+      assert.deepEqual(plan(sql), plan(original));
+    }
+    return inheritedPrepare.call(this, sql);
+  };
+  function read(owner, url, fault) {
+    const initialAggregates = aggregates;
+    probe = { visits: 0, joins: 0, counts: 0, fault };
+    try {
+      const body = owner.listBooks(url);
+      return { body, ...probe, aggregates: aggregates - initialAggregates };
+    } finally { probe = null; }
+  }
+  function compare(params = {}, fault) {
+    const url = new URL("http://fixture/api/novels?" + new URLSearchParams({ sort: "chars", limit: 48, ...params }));
+    const old = read(baseline, url);
+    const next = read(actual, url, fault);
+    assert.equal(JSON.stringify(next.body), JSON.stringify(old.body), `complete character ranking ${url.search}`);
+    return { old, next };
+  }
+  try {
+    writer.exec(`WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<5000)
+      INSERT INTO novel_books(rowid,id,title,author,category,source_root,source_path,relative_path,file_name,
+        char_count,chapter_count,status,updated_at,catalog_revision)
+      SELECT CASE i WHEN 1 THEN -9223372036854775808 WHEN 2 THEN 9007199254740993 WHEN 3 THEN 9223372036854775807 ELSE i END,
+        'id-'||i,CASE i%2 WHEN 0 THEN 'tie' ELSE 'Tie' END,'Author','Main','fixture','fixture/'||i,'x','x.txt',
+        CASE WHEN i<=3 THEN 201 WHEN i<5000 THEN 200 END,1,CASE WHEN i%17=0 THEN 'error' ELSE 'ok' END,'2026','rev' FROM rows;
+      INSERT INTO novel_chapters(id,book_id,chapter_index,title,content,char_count,updated_at)
+        VALUES('c1','id-1',1,'fixture','text',4,'2026')`);
+    const cold = compare();
+    assert.equal(cold.next.visits, cold.old.visits);
+    const build = compare();
+    assert.equal(build.old.visits, 5000);
+    assert.equal(build.old.joins, build.old.body.total);
+    assert.deepEqual(build.next.body.books.slice(0, 3).map(book => book.id), ["id-1", "id-2", "id-3"]);
+    assert.equal(build.next.joins, 48, "the prefix build fetches progress only for the requested page");
+    assert.equal(build.next.visits, 5000 + 48);
+    build.next.body.books.reverse();
+    build.next.body.summary.totals.books = 0;
+    for (const offset of [0, 48, 96, 976]) {
+      const { next } = compare({ offset });
+      assert.deepEqual([next.visits, next.joins, next.counts, next.aggregates], [48, 48, 0, 0]);
+    }
+    for (const params of [{ offset: 977 }, { limit: 257 }, { q: "Tie" }, { author: "Author" }, { category: "Main" }, { sort: "title" }]) {
+      const { old, next } = compare(params);
+      assert.deepEqual([next.visits, next.joins], [old.visits, old.joins]);
+    }
+    for (const fault of ["plan", "lookup"]) {
+      const { old, next } = compare({}, fault);
+      assert.equal(next.joins, old.joins);
+    }
+    assert.equal(compare().next.visits, 5048, "discard a failed lookup and rebuild on retry");
+    actual.saveProgress("id-1", { chapterIndex: 1, scrollRatio: 0.7 });
+    assert.equal(compare().next.body.books[0].progress.scrollRatio, 0.7);
+    assert.equal(compare({ readingStatus: "unread" }).next.body.books[0].id, "id-2");
+    assert.equal(compare().next.visits, 5048);
+    // Move a book from outside the entire cached prefix onto the first page.
+    actual.updateBookMetadata("id-4700", { title: "AAA" });
+    assert.equal(compare().next.body.books[3].id, "id-4700");
+    const previous = compare().next.body;
+    beforeBookPage = () => writer.exec("UPDATE novel_books SET char_count=500 WHERE id='id-100'");
+    const pinned = actual.listBooks(new URL("http://fixture/api/novels?sort=chars&limit=48"));
+    assert.equal(beforeBookPage, null);
+    assert.notEqual(pinned.listRevision, previous.listRevision);
+    assert.deepEqual({ ...pinned, listRevision: previous.listRevision }, previous);
+    assert.equal(compare().next.body.books[0].id, "id-100");
+    writer.exec("CREATE INDEX custom_rank_fixture ON novel_books(size_bytes)");
+    actual.summary();
+    assert.equal(compare().next.visits, 5000, "unknown index layouts retain the original query");
+    writer.exec("DROP INDEX custom_rank_fixture; ALTER TABLE novel_books ADD COLUMN legacy_tag TEXT");
+    actual.summary();
+    assert.equal(compare().next.visits, 5000, "legacy book projections retain the original query");
+    writer.exec("ALTER TABLE novel_reading_state RENAME COLUMN chapter_id TO legacy_chapter_id");
+    const url = new URL("http://fixture/api/novels?sort=chars&limit=48");
+    for (const owner of [actual, baseline]) assert.throws(() => owner.listBooks(url), /no such column: s.chapter_id/u);
+  } finally {
+    beforeBookPage = null;
+    DatabaseSync.prototype.prepare = inheritedPrepare;
+    actual.invalidate();
+    baseline.invalidate();
+    writer.close();
+  }
+}
+
 async function verifyBookListSummaryCount() {
   const sourceUrl = new URL("../src/modules/novels/server/store.js", import.meta.url);
   const source = fs.readFileSync(sourceUrl, "utf8");
@@ -291,6 +396,7 @@ async function verifyBookListSummaryCount() {
   const { createNovelStore: baselineFactory } = await import("data:text/javascript;base64," + Buffer.from(
     baselineSource.replace(/from "(\.\/[^"]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, sourceUrl).href))
   ).toString("base64"));
+  verifyCharacterRanking(baselineFactory);
   const fixturePath = path.join(temporary, "book-list-count.sqlite");
   const baseline = baselineFactory({ dbPath: fixturePath });
   const actual = createNovelStore({ dbPath: fixturePath });
