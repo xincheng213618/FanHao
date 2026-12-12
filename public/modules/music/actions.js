@@ -70,6 +70,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   let musicLoadController = null;
   let musicLoadRequest = null;
   let lastAcceptedListRead = null;
+  let displayedListSelection = "";
   let musicListFailure = null;
   let searchDuplicateSession = null;
   let idleQueueAccount = null;
@@ -310,11 +311,18 @@ export function createMusicActions({ state, api, player, view, router, showError
     ensureMusicState(state);
     const artistMode = music().mode === "artists";
     const albumMode = music().mode === "albums";
-    const append = Boolean(options.append && (music().mode === "library" || music().mode === "smart" || artistMode || albumMode));
-    if (!append) searchDuplicateSession = null;
-    if (append && getListReadFailure()) return Promise.resolve(null);
-    if (!append) musicListFailure = null;
     const selection = listSelectionKey();
+    const more = options.append && (music().mode === "library" || music().mode === "smart" || artistMode || albumMode);
+    // A song error can redraw the old rows under the new controls. Their
+    // offset must never interrupt the first page or carry into another query.
+    if (more && (getListReadFailure() || (musicLoadRequest && !musicLoadRequest.append && isMusicLoadCurrent(musicLoadRequest)))) {
+      return Promise.resolve(null);
+    }
+    const append = Boolean(more && (!displayedListSelection || displayedListSelection === selection));
+    if (!append) {
+      searchDuplicateSession = null;
+      musicListFailure = null;
+    }
     const offset = append ? listOffset(artistMode, albumMode) : 0;
     if (append && musicLoadRequest?.append && isMusicLoadCurrent(musicLoadRequest)
       && musicLoadRequest.selection === selection && musicLoadRequest.offset === offset) {
@@ -499,24 +507,27 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       const preservedFavoriteFailure = request.preservedFavoriteFailure && options.canReportFailure?.();
       const preservedRatingFailure = request.preservedRatingFailure && options.canReportFailure?.();
-      if (!isMusicLoadCurrent(request) || !isForegroundCurrent(request)
-          || (requestStatusOwner !== request && !preservedFavoriteFailure && !preservedRatingFailure)) {
-        // A new song can take foreground ownership while this same list is
-        // retrying. Keep its previous recovery usable without reporting the
-        // background rejection over the newly chosen song.
-        if (isMusicLoadCurrent(request) && options.retryFailure && !append && !background) {
-          musicListFailure = Object.assign(options.retryFailure, { navigation: request.navigation, generation: request.generation,
-            selection: request.selection, account: request.account });
-        }
+      const current = isMusicLoadCurrent(request);
+      const foreground = current && isForegroundCurrent(request)
+        && (requestStatusOwner === request || preservedFavoriteFailure || preservedRatingFailure);
+      const recoverable = current && !append && !background
+        && ["library", "artists", "albums", "playlist", "history", "smart"].includes(music().mode);
+      if (recoverable) {
+        // An existing retry stays usable while a song owns the status. A new
+        // retry is needed only if the song selection also fails, in either order.
+        const previous = !foreground && options.retryFailure;
+        const failure = Object.assign(previous || { message: error?.message || "音乐列表读取失败", restoreLast: options.restoreLast === true },
+          { navigation: request.navigation, generation: request.generation, selection: request.selection, account: request.account });
+        if (foreground || previous || request.failedSelection === foregroundGeneration) musicListFailure = failure;
+        else if (trackOpenRequest && isForegroundCurrent(trackOpenRequest)) trackOpenRequest.listFailure = failure;
+      }
+      if (!foreground) {
         finishMusicLoad(request);
+        if (recoverable && request.failedSelection === foregroundGeneration && state.activeView === "music") view.refreshMusicLibraryContent();
         return;
       }
       music().loading = false;
       music().loadingMore = false;
-      if (!append && !background && ["library", "artists", "albums", "playlist", "history", "smart"].includes(music().mode)) {
-        musicListFailure = { navigation: request.navigation, generation: request.generation, selection: request.selection,
-          account: request.account, message: error?.message || "音乐列表读取失败", restoreLast: options.restoreLast === true };
-      }
       // A carried favorite hint kept its status while this read was pending.
       // Once it is cleared, the still-current read owns its failure again.
       if (preservedFavoriteFailure || preservedRatingFailure) setRequestStatus(request, music().status);
@@ -548,6 +559,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     const mergedArtists = artistMode ? (extend ? [...previousArtists, ...(data.artists || [])] : data.artists || []) : data.artists;
     const previousAlbums = extend && albumMode ? music().data?.albums || [] : [];
     const mergedAlbums = albumMode ? (extend ? [...previousAlbums, ...(data.albums || [])] : data.albums || []) : data.albums;
+    displayedListSelection = request.selection;
     music().data = artistMode
       ? { ...data, artists: mergedArtists, tracks: [] }
       : albumMode
@@ -771,6 +783,10 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       music().openingTrackId = "";
       settleRequestStatus(request, error?.message || "歌曲打开失败");
+      if (!restoring) {
+        if (musicLoadRequest) musicLoadRequest.failedSelection = request.foreground;
+        if (request.listFailure?.generation === musicLoadGeneration) musicListFailure = request.listFailure;
+      }
       releaseTrackOpen();
       view.setTrackOpeningState("");
       if (!restoring && [404, 410].includes(error?.status) && playbackAccount()?.owner) removeTrackFromQueue(trackId);

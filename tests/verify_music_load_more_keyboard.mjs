@@ -22,7 +22,7 @@ if (!caseOption) {
     { name: "first new result handoff", casePattern: "list more keyboard library preserves Space", edits: [['if (focus?.more) {', 'if (false && focus?.more) {']], failure: /keyboard continuation must focus its first new result, visible and unobstructed/ },
     { name: "duplicate group identity", casePattern: "list more keyboard focuses a new song group", edits: [['![result.id, ...(result.duplicateIds || [])].some', '![result.id].some']], failure: /keyboard continuation must focus its first new result, visible and unobstructed/ },
     { name: "pending wheel position", casePattern: "list more keyboard query fallback retains a wheel", edits: [[wheelMarker, ""], ['if (pending?.newerIntent) return { more: more.owner, keepViewport: true };', 'if (pending?.newerIntent) return null;']], failure: /fallback continuation must retain the real wheel position accepted while pending/ },
-    { name: "detached continuation ownership", casePattern: "list more keyboard old success", edits: [['if (!more.isConnected || !isListOwnerCurrent(record.owner) || state.music.loadingMore) return;\n      more.closest', 'if (state.music.loadingMore) return;\n      more.closest']], failure: /a detached continuation must never read another catalog's page/ }
+    { name: "detached continuation ownership", casePattern: "list more keyboard old success", edits: [['if (!more.isConnected || !isListOwnerCurrent(record.owner) || state.music.loading || state.music.loadingMore) return;\n      more.closest', 'if (state.music.loading || state.music.loadingMore) return;\n      more.closest']], failure: /a detached continuation must never read another catalog's page/ }
   ]) {
     let changed = source;
     for (const [marker, replacement] of control.edits) {

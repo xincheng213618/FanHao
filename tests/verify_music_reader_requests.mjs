@@ -839,6 +839,62 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.deepEqual(await playlistPlaybackState(page), playing);
         } finally { stale.release(); fresh.release(); await page.close(); }
       });
+      for (const trackFails of [true, false]) await run(`changing music query fails before the song ${trackFails ? "fails" : "opens"} ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const search = url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === "Newest";
+        const first = hold(search, "Search unavailable");
+        const detail = hold(url => url.pathname === "/api/music/tracks/B", trackFails ? "Track unavailable" : "");
+        try {
+          await page.locator('[data-music-search="library"]').fill("Newest");
+          await requested(first);
+          await page.locator('.music-track-table [data-music-track-id="B"] .music-track-title').click();
+          await requested(detail); await settle(page, first);
+          assert.equal(await page.locator(".music-list-retry").count(), 0, "a background failure must not replace a song in progress");
+          await settle(page, detail);
+          assert.equal(await page.locator(".music-list-retry").count(), trackFails ? 1 : 0);
+          if (trackFails) assert.match((await trackState(page)).status, /Track unavailable/);
+          else assert.equal((await trackState(page)).current, "B");
+        } finally { first.release(); detail.release(); await page.close(); }
+      });
+      for (const fail of [false, true]) await run(`changing music query survives song failure and ${fail ? "retry" : "load"} ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const search = url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === "Fresh";
+        const first = hold(search, fail ? "Search unavailable" : "");
+        const detail = hold(url => url.pathname === "/api/music/tracks/B", "Track unavailable");
+        const retry = fail ? hold(search) : null;
+        const next = hold(search);
+        try {
+          const play = id => page.locator(`.music-track-table [data-music-track-id="${id}"] .music-track-title`).click();
+          await play("P");
+          await page.waitForFunction(() => fixture.state.music.current?.id === "P" && !__audios[0].paused);
+          await page.evaluate(() => { __audios[0].currentTime = 42; });
+          const playing = await playbackState(page);
+          await page.locator('[data-music-search="library"]').fill("Fresh");
+          await requested(first);
+          await play("B"); await requested(detail); await settle(page, detail);
+          const more = page.locator(".music-load-more");
+          assert.equal(await more.getAttribute("aria-disabled"), "true", "a redraw cannot offer the previous offset for a pending search");
+          await more.evaluate(button => button.click());
+          assert.equal((await listState(page)).loading, true);
+          await settle(page, first);
+          if (retry) {
+            await page.locator(".music-list-retry").click();
+            await requested(retry);
+            assert.equal(retry.url, first.url, "retry the first page of the search");
+            await settle(page, retry);
+          }
+          const ids = () => page.evaluate(() => fixture.state.music.data.tracks.map(item => item.id));
+          assert.deepEqual(await ids(), Array.from({ length: 120 }, (_, i) => "Fresh-" + (i + 1)));
+          await more.click(); await requested(next);
+          assert.equal(new URL(next.url, "http://fixture").searchParams.get("offset"), "120");
+          await settle(page, next);
+          assert.deepEqual(await ids(), Array.from({ length: 240 }, (_, i) => "Fresh-" + (i + 1)));
+          assert.deepEqual(await playbackState(page), playing);
+        } finally {
+          for (const gate of [first, detail, retry, next]) gate?.release();
+          await page.close();
+        }
+      });
       await run(`music song identity rejects foreign details and unreadable streams before switching ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const match = url => url.pathname === "/api/music/tracks/B";

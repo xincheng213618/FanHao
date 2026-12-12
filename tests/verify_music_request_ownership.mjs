@@ -2173,10 +2173,61 @@ test("duplicate append coalesces only the same selection and offset", async t =>
   assert.equal(f.requests[1].signal.aborted, true);
   f.requests[1].resolve(listData("obsolete"));
   await next;
-  assert.equal(f.state.music.loadingMore, true);
+  assert.equal(f.state.music.loading, true);
+  assert.equal(f.state.music.loadingMore, false);
+  assert.equal(f.requests[2].args[0].has("offset"), false, "new filters need their own first page");
   f.requests[2].resolve(listData("changed"));
   await changed;
-  assert.deepEqual(f.state.music.data.tracks.map(item => item.id), ["first", "second", "changed"]);
+  assert.deepEqual(f.state.music.data.tracks.map(item => item.id), ["changed"]);
+});
+
+for (const outcome of ["success", "failure"]) test("a failed track cannot expose the old list offset while a filtered page is pending: " + outcome, async t => {
+  const f = fixture(t), m = f.state.music;
+  const initial = f.actions.loadMusic({ restoreLast: false });
+  f.requests[0].resolve({ ...listData("A", "B"), total: 5, hasMore: true });
+  await initial;
+  const playing = f.actions.openTrackFromList(m.data.tracks[0], m.data.tracks);
+  f.requests.at(-1).resolve(trackData("A")); await playing;
+  const { current, queue } = m;
+  f.audio.currentTime = 37;
+  f.actions.beginNavigation();
+  m.query = "New";
+  const reading = f.actions.loadMusic({ keepCurrent: true }), first = f.requests.at(-1);
+  const opening = f.actions.openTrackFromList(m.data.tracks[1], m.data.tracks);
+  f.requests.at(-1).reject(new Error("Detail offline"));
+  await assert.rejects(opening, /Detail offline/);
+  const count = f.requests.length;
+  const extra = f.actions.loadMusic({ append: true, keepCurrent: true });
+  assert.equal(f.requests.length, count);
+  assert.equal(first.signal.aborted, false);
+  const page = { ...listData("New-1"), total: 2, hasMore: true };
+  if (outcome === "failure") {
+    first.reject(new Error("Search offline"));
+    await reading;
+    assert.equal(m.status, "Detail offline");
+    const failure = f.actions.getListReadFailure();
+    assert.equal(failure.message, "Search offline");
+    const retry = f.actions.retryListRead(failure), delayed = f.requests.at(-1);
+    const chosen = f.actions.openTrack("B");
+    f.requests.at(-1).reject(new Error("Queue selection offline"));
+    await assert.rejects(chosen, /Queue selection offline/);
+    const lastRender = f.events.length;
+    delayed.reject(new Error("Discarded retry failure")); await retry.pending;
+    assert.equal(m.status, "Queue selection offline");
+    assert.equal(f.actions.getListReadFailure(), failure);
+    assert.ok(f.events.slice(lastRender).some(event => event.name === "refreshMusicLibraryContent"),
+      "a song failure can have replaced the previous retry button");
+    const recovered = f.actions.retryListRead(failure);
+    assert.equal(f.requests.at(-1).args[0].has("offset"), false);
+    f.requests.at(-1).resolve(page); await recovered.pending;
+  } else first.resolve(page);
+  await Promise.all([reading, extra]);
+  const next = f.actions.loadMusic({ append: true, keepCurrent: true });
+  assert.equal(f.requests.at(-1).args[0].get("offset"), "1");
+  f.requests.at(-1).resolve({ ...listData("New-2"), offset: 1 }); await next;
+  assert.deepEqual(m.data.tracks.map(track => track.id), ["New-1", "New-2"]);
+  assert.equal(m.current, current); assert.equal(m.queue, queue);
+  assert.equal(f.audio.currentTime, 37); assert.equal(f.audio.paused, false);
 });
 
 test("a list finishing after foreground selection cannot replace its status or route", async t => {
