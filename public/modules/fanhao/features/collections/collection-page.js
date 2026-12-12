@@ -1,5 +1,6 @@
 import { createLatestRequestGate, readWithTimeout } from "../../latest-request.js?v=20260717-fanhao-latest-request-01";
 import { applyWorkPage, requireWorkPage } from "../works/work-page-state.js";
+import { showWorkPageFailure } from "../../search-recovery.js";
 import { createFavoriteFolderMergeDialog } from "./favorite-folder-merge.js?v=20261113-favorite-folder-merge-01";
 
 const HISTORY_RANGES = [
@@ -863,7 +864,7 @@ export function createCollectionPage(deps) {
     try {
       await loader({ append: true });
     } catch (error) {
-      if (ownsButton() && button?.isConnected) button.textContent = error.message || "加载失败";
+      if (ownsButton()) showWorkPageFailure(button, error);
     } finally {
       if (appendOwners[prefix] !== owner) return;
       const updateButton = ownsButton();

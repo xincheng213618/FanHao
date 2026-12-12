@@ -21,7 +21,7 @@ import { createBrowseNavigation } from "./modules/fanhao/browse-navigation.js?v=
 import { createWorkBrowsePreferences, isWorkBrowseRoute } from "./modules/fanhao/work-browse-preferences.js";
 import { installWorkSearchShortcut } from "./modules/fanhao/search-shortcut.js?v=20261028-search-shortcut-01";
 import { createWorkSearchSuggestions } from "./modules/fanhao/search-suggestions.js";
-import { createReadRecoveryPanel, createSearchRecoveryPanel, loadMoreWithKeyboardFocus } from "./modules/fanhao/search-recovery.js";
+import { createReadRecoveryPanel, createSearchRecoveryPanel, loadMoreWithKeyboardFocus, showWorkPageFailure } from "./modules/fanhao/search-recovery.js";
 import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261210-quick-filters";
 import { baseWorkFilter, excludedWorkFilter, hasWorkSummaryOrFiles } from "./modules/fanhao/work-filter-condition.js";
 import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, QUICK_EDITION_FILTERS, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261210-quick-filters";
@@ -864,7 +864,7 @@ async function restoreWorkListPosition(restore) {
         const { button } = continuation;
         restore.running = false;
         restore.retryButton = button;
-        button.title = button.textContent;
+        button.title ||= button.textContent;
         button.textContent = "重试加载作品列表";
         window.requestAnimationFrame(() => {
           if (isCurrent() && restore.retryButton === button && button.isConnected) {
@@ -2716,7 +2716,8 @@ async function loadMoreSearchResults(button) {
     appendLoadedWorkPage(visible);
   } catch (error) {
     if (searchLoadMoreOwner !== owner || state.activeView !== "search" || state.searchQuery !== query) return;
-    toastInline(button, error.message || "加载失败", originalText);
+    if (button) showWorkPageFailure(button, error);
+    else toastInline(null, error.message || "加载失败");
     restoreInFinally = false;
   } finally {
     if (searchLoadMoreOwner === owner) {

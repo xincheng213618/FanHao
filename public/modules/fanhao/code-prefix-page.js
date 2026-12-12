@@ -1,5 +1,5 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
-import { showBrowseReadError } from "./search-recovery.js";
+import { showBrowseReadError, showWorkPageFailure } from "./search-recovery.js";
 import { applyWorkPage } from "./features/works/work-page-state.js";
 import { createCodeBatchLookup } from "./code-batch-lookup.js?v=20261113-code-batch-lookup-01";
 
@@ -532,7 +532,7 @@ export function createCodePrefixPage(deps) {
     const offset = Number.isSafeInteger(state.codePrefixRawLoaded) ? state.codePrefixRawLoaded : state.works.length;
     const path = detailPath(prefix, offset, family);
     state.codePrefixLoadingMore = true;
-    let buttonText = button?.textContent || "";
+    const originalText = button?.textContent || "";
     if (button) {
       button.disabled = true;
       button.textContent = "正在加载";
@@ -547,8 +547,7 @@ export function createCodePrefixPage(deps) {
       renderDetailStats();
       appendLoadedWorkPage();
     } catch (error) {
-      // Both scroll autoload and list restoration reuse this button on failure.
-      buttonText = error?.name === "TimeoutError" ? error.message : `${error?.message || "加载失败"} · 点击重试`;
+      if (detailIsCurrent(request, query) && detailPageOwner === request) showWorkPageFailure(button, error);
     } finally {
       finishWorkRead?.();
       if (detailPageOwner === request) {
@@ -556,7 +555,7 @@ export function createCodePrefixPage(deps) {
         state.codePrefixLoadingMore = false;
         if (detailIsCurrent(request, query) && button?.isConnected) {
           button.disabled = false;
-          button.textContent = buttonText || button.textContent;
+          if (button.textContent === "正在加载") button.textContent = originalText;
         }
       }
       request.finish();

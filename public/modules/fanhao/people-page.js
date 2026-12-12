@@ -2,7 +2,7 @@ import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-l
 import { createPrefetchCache } from "./prefetch-cache.js?v=20261004-fanhao-requests-01";
 import { applyWorkPage, requireWorkPage } from "./features/works/work-page-state.js";
 import { createPersonShortcutStore, resolvePinnedPeople } from "./person-shortcuts.js?v=20261113-people-shortcuts-01";
-import { createReadRecoveryPanel } from "./search-recovery.js";
+import { createReadRecoveryPanel, showWorkPageFailure } from "./search-recovery.js";
 
 const PERSON_DETAIL_DESKTOP_PAGE_SIZE = 64;
 const PERSON_DETAIL_MOBILE_PAGE_SIZE = 48;
@@ -504,7 +504,8 @@ async function loadMoreWorks(button) {
     appendLoadedWorkPage();
   } catch (error) {
     if (!isCurrent()) return;
-    toastInline(button, error.message || "加载失败", originalText);
+    if (button) showWorkPageFailure(button, error);
+    else toastInline(null, error.message || "加载失败");
     restoreText = false;
   } finally {
     finishWorkRead?.();

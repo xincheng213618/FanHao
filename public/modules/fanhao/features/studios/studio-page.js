@@ -2,7 +2,7 @@ import { createLatestRequestGate } from "../../latest-request.js?v=20260717-fanh
 import { createPrefetchCache } from "../../prefetch-cache.js?v=20261004-fanhao-requests-01";
 import { applyWorkPage, requireWorkPage } from "../works/work-page-state.js";
 import { compareSeriesByLocalCount, createStudioSeriesPicker } from "./series-picker.js?v=20261113-studio-series-picker-01";
-import { showBrowseReadError } from "../../search-recovery.js";
+import { showBrowseReadError, showWorkPageFailure } from "../../search-recovery.js";
 
 const STUDIO_DESKTOP_PAGE_SIZE = 48;
 const STUDIO_MOBILE_PAGE_SIZE = 32;
@@ -203,7 +203,7 @@ export function createStudioPage(deps) {
     try {
       await loadStudioDetail(state.selectedStudio.id, state.selectedStudioSeriesId, { append: true });
     } catch (error) {
-      if (studioPageOwner === owner && button?.isConnected) button.textContent = error.message || "加载失败";
+      if (studioPageOwner === owner) showWorkPageFailure(button, error);
     } finally {
       if (studioPageOwner === owner) {
         studioPageOwner = null;

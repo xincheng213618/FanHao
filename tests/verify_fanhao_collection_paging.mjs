@@ -348,7 +348,8 @@ try {
       f.requests.at(-1).reject(new Error("synthetic read failure"));
       await failed;
       assert.equal(button.disabled, false);
-      assert.equal(button.textContent, "synthetic read failure");
+      assert.equal(button.title, "synthetic read failure");
+      assert.match(button.textContent, /synthetic read failure.*重试/);
       assert.equal(f.state[`${f.prefix}RawLoaded`], 2);
       await reply(f, f.more(button), payload(["c"], 5));
       assert.deepEqual(f.requests.slice(1).map(offset), [2, 2]);

@@ -7,6 +7,7 @@ import { createPeoplePage } from "../public/modules/fanhao/people-page.js";
 import { createPlaybackPrefetch } from "../public/modules/fanhao/playback-prefetch.js";
 import { createPrefetchCache } from "../public/modules/fanhao/prefetch-cache.js";
 import { createSearchRequestService } from "../public/modules/fanhao/search-request-service.js";
+import { showWorkPageFailure } from "../public/modules/fanhao/search-recovery.js";
 import { createCodePrefixPage } from "../public/modules/fanhao/code-prefix-page.js";
 import { createStudioPage } from "../public/modules/fanhao/features/studios/studio-page.js";
 import { workServerMoreState } from "../public/modules/fanhao/features/works/work-page-appender.js";
@@ -493,7 +494,7 @@ async function verifySearchPaginationOwnership() {
       parseClassificationQuery: () => null, normalizeFanhaoSearchSort,
       syncNavigationState() {}, hidePersonProfile() {}, setMainHeader() {}, selectedWorkFilters: () => [],
       visibleWorks: () => state.works,
-      renderSearchStats() {}, renderWorks() {}, syncRouteAfterNavigation() {}, appendLoadedWorkPage() {}, applyWorkPage,
+      renderSearchStats() {}, renderWorks() {}, syncRouteAfterNavigation() {}, appendLoadedWorkPage() {}, applyWorkPage, showWorkPageFailure,
       resetWorkPaging() { state.workVisibleLimit = 48; },
       renderEmpty(message) { errors.push(message); }, toastInline(_button, message) { errors.push(message); }
     });
@@ -750,7 +751,7 @@ async function verifyDetailRawPagination() {
     assert.equal(offset(f.calls[2]), 8);
     f.calls[2].reject(new Error("current page failed"));
     await failed;
-    if (kind === "prefix") assert.match(button.textContent, /current page failed.*重试/);
+    assert.match(button.textContent, /current page failed.*重试/, `${kind} must keep a retry action with the failure`);
     assert.equal(f.state[rawKey], 8, `${kind} failures must preserve the retry offset`);
     assert.equal(f.state[moreKey], true); assert.equal(f.state[totalKey], 12); assert.equal(button.disabled, false);
     const retry = more();

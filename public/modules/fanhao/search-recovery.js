@@ -10,6 +10,15 @@ export function showBrowseReadError(els, { error, subject, hintText, isCurrent, 
   }));
 }
 
+// A failed continuation stays mounted for an explicit retry. Restoring the
+// previous label with a timer could overwrite the next attempt's busy state.
+export function showWorkPageFailure(button, error) {
+  if (!button?.isConnected) return;
+  const cause = String(error?.message || "").trim() || "加载失败";
+  button.title = cause;
+  button.textContent = cause.includes("重试") ? cause : `${cause} · 重试加载`;
+}
+
 async function readWithFocus(button, read, isCurrent, getFocusTarget) {
   const hadFocus = document.activeElement === button;
   let newerFocusIntent = false;

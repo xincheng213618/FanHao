@@ -1895,6 +1895,7 @@ async function verifyFanhaoRequestLifecycle(browser) {
   }
 
   async function verifyKeyboardWorkPages() {
+    await page.setViewportSize({ width: 320, height: 800 });
     await page.addInitScript(() => {
       // Deliver a viewport intersection after focus lands, as happens on Tab.
       window.IntersectionObserver = class extends IntersectionObserver {
@@ -1907,8 +1908,9 @@ async function verifyFanhaoRequestLifecycle(browser) {
     });
     const next = (id, offset) => ({ ...recoveryResults(id), total: 6, offset, count: 1 });
     const wheel = delayed(), refocus = delayed();
+    const longFailure = "Synthetic-" + "unbroken".repeat(40);
     const pages = recoveryScenario("keyboard-pages", [
-      { data: next("first", 0) }, { data: next("first", 0) },
+      { data: next("first", 0) }, { data: next("first", 0) }, { error: longFailure },
       { data: next("second", 1) }, { data: next("first", 2) },
       { gate: wheel, data: next("third", 3) }, { gate: refocus, data: next("fourth", 4) },
       { data: next("last", 5) }
@@ -1926,6 +1928,15 @@ async function verifyFanhaoRequestLifecycle(browser) {
     await page.keyboard.press("Enter");
     await more.filter({ hasText: "重试" }).waitFor({ timeout: 3000 });
     assert(await focused(more), "a rejected slice must leave the same button ready for keyboard retry");
+    await page.clock.fastForward(2000);
+    assert.match(await more.textContent(), /重试/, "a page error must remain actionable after transient toasts expire");
+    await page.keyboard.press("Enter");
+    await more.filter({ hasText: "Synthetic-" }).waitFor({ timeout: 3000 });
+    assert.equal(await more.getAttribute("title"), longFailure);
+    assert.match(await more.textContent(), /重试/);
+    assert(await more.evaluate(button => button.getBoundingClientRect().right <= innerWidth + 1
+      && button.getBoundingClientRect().left >= -1 && button.scrollWidth <= button.clientWidth + 1),
+      "an unbroken error message must leave the retry control within the phone viewport");
     await page.keyboard.press("Space");
     await cover("second").waitFor();
     assert(await focused(cover("second")), "keyboard retry must focus the first new work");
@@ -1935,6 +1946,7 @@ async function verifyFanhaoRequestLifecycle(browser) {
     assert(await focused(more), "a duplicate-only page must hand focus to the next continuation");
     await page.keyboard.press("Space");
     await waitForRead(wheel);
+    await page.mouse.move(150, 450);
     await page.evaluate(() => { document.addEventListener("wheel", () => { window.__pagingWheel = true; }, { once: true, capture: true }); });
     await page.mouse.wheel(0, -120);
     await page.waitForFunction(() => window.__pagingWheel);
@@ -1951,7 +1963,7 @@ async function verifyFanhaoRequestLifecycle(browser) {
     await more.press("Space");
     await cover("last").waitFor();
     assert(await focused(cover("last")), "the final page must leave an operable work focused");
-    assert.deepEqual(pages.requests.map(url => Number(url.searchParams.get("offset"))), [0, 1, 1, 2, 3, 4, 5]);
+    assert.deepEqual(pages.requests.map(url => Number(url.searchParams.get("offset"))), [0, 1, 1, 1, 2, 3, 4, 5]);
     console.log("PASS FanHao keyboard paging retains retry, follows new cards and yields to later wheel and focus input");
   }
 

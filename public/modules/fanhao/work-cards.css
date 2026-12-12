@@ -741,6 +741,13 @@
   padding: 8px 0 18px;
 }
 
+.load-more-row .text-button {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .work-render-sentinel {
   grid-column: 1 / -1;
   block-size: 1px;

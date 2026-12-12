@@ -1,5 +1,5 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
-import { showBrowseReadError } from "./search-recovery.js";
+import { showBrowseReadError, showWorkPageFailure } from "./search-recovery.js";
 import { applyWorkPage, requireWorkPage } from "./features/works/work-page-state.js";
 import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
 
@@ -267,7 +267,7 @@ export function createRankingPage(deps) {
     try {
       await loadRankingWorks({ append: true });
     } catch (error) {
-      if (ownsButton() && button?.isConnected) button.textContent = error.message || "加载失败";
+      if (ownsButton()) showWorkPageFailure(button, error);
     } finally {
       if (appendOwner !== owner) return;
       const updateButton = ownsButton();
