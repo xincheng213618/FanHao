@@ -445,6 +445,52 @@ function verifyEpisodicMovieFacets() {
   errors += 4;
 }
 
+function verifyMovieHeadColumns() {
+  const env = environment({ count: 3 });
+  const { db } = env;
+  const metadata = env.after.metadata;
+  const facets = () => metadata.movieRowsMap({ facetsOnly: true });
+  db.exec("ALTER TABLE movie_metadata DROP COLUMN cover_blob");
+  const legacy = measure(facets);
+  assert.equal(legacy.movieReads, 1);
+  assert.equal(legacy.queries[0].columns.length, 39, "a missing column keeps the complete legacy projection");
+  assert.equal(metadata.publicMovie(legacy.result.get("M0")).coverUrl, "");
+  db.exec("ALTER TABLE movie_metadata ADD COLUMN cover_blob BLOB; UPDATE movie_metadata SET cover_blob=X'' WHERE media_id='M0'");
+  db.prepare("UPDATE movie_metadata SET cover_blob=? WHERE media_id='M1'").run("\0tail");
+  const reordered = measure(facets);
+  assert.equal(reordered.movieReads, 1);
+  assert.deepEqual(reordered.queries[0].columns.slice(-3), ["updated_at", "cover_blob", "__movie_list_rowid"]);
+  assert.deepEqual([...reordered.result.values()].map(row => row.cover_blob), [1, 0, null]);
+  compare(env, {}, "cover at the end of the schema preserves publication");
+
+  // INSERT normally applies TEXT affinity. Supply INTEGER cells through a
+  // SQLite expression so typeof() and native integer decoding both run.
+  for (const [column, value] of [["category", "0"], ["fetched_at", "41"], ["summary", "9007199254740993"]]) {
+    const sample = environment({ count: 3, initialize(db) {
+      const projection = db.prepare("PRAGMA table_info(movie_metadata)").all().map(({ name }) => name === column
+        ? `CASE WHEN media_id='M2' THEN ${value} ELSE "${name}" END AS "${name}"` : `"${name}"`);
+      const prepare = db.prepare.bind(db);
+      db.prepare = sql => prepare(sql.replace('FROM "movie_metadata"',
+        `FROM (SELECT _rowid_ AS _rowid_, ${projection.join(", ")} FROM movie_metadata)`));
+    } });
+    const owner = sample.after.metadata;
+    const stamp = owner.listRevision("movie");
+    const { result, warnings } = quiet(() => owner.movieRowsMap({ facetsOnly: true }));
+    if (Number.isSafeInteger(Number(value))) {
+      assert.equal(result.get("M2")[column], Number(value));
+      assert.equal(result.get("M2").directors_json, '["Director"]', "a legacy INTEGER selects complete rows");
+      assert.equal(warnings.length, 0);
+      assert.equal(owner.listRevision("movie"), stamp);
+    } else {
+      assert.equal(result.size, 0, "an unsafe integer outside the list projection still invalidates the whole bulk read");
+      assert.equal(warnings.length, 1);
+      assert.notEqual(owner.listRevision("movie"), stamp);
+    }
+    assert.equal(sample.db.isTransaction, false);
+    errors++;
+  }
+}
+
 function verifyCopyAndParseBudget() {
   const env = environment({ count: 13000, heavyBytes: 4096, cache: true });
   const measurements = [];
@@ -460,6 +506,12 @@ function verifyCopyAndParseBudget() {
     assert(after.parses < before.parses / 2, "only head fields and selected complete metadata are parsed");
     assert.equal(before.movieReads, 1); assert.equal(after.movieReads, 2, "one complete head and one selected native read");
     assert.equal(after.queries[0].rows, 13000); assert.equal(after.queries[1].rows, limit);
+    const expectedHead = new Set(("media_id movie_title douban_title aka_json year rating rating_count genres_json "
+      + "season_count episode_count episode_duration info_json json_ld_json cover_blob cover_bytes status updated_at").split(" "));
+    const full = before.queries[0].columns;
+    assert.deepEqual(after.queries[0].columns, [...full.filter(name => expectedHead.has(name)), "__movie_list_rowid"],
+      "head rows must not materialize one placeholder per omitted text column");
+    assert.deepEqual(after.queries[1].columns, [...full, "__movie_list_rowid"], "only selected rows restore the full column order");
     assert(after.queries[0].plan.some(line => /SCAN movie_metadata/u.test(line)), "the native head is a real full table traversal");
     assert(after.queries[1].plan.some(line => /SEARCH movie_metadata USING INTEGER PRIMARY KEY/u.test(line)), "native selected hydration uses bounded row-address seeks");
     assert.equal(env.db.isTransaction, false);
@@ -477,6 +529,7 @@ try {
     env.db.prepare("UPDATE movie_metadata SET cover_blob=?").run(value); compare(env, {}, "native cover truth conversion");
   }
   verifyJsonAndPublication(); verifyNativeFailures(); verifyLegacySchemas(); verifyTransactions(); verifyPreparedPlanBudgets(); verifyOpaqueProvidersAndHiddenColumns(); verifyOptionalFailuresAndSynchronousErrors(); verifyFastFieldsAndKeys(); verifyEpisodicMovieFacets();
+  verifyMovieHeadColumns();
   console.log(`movie-cold-projection contracts: ${comparisons} complete DTO/wire comparisons, ${errors} error/fallback contracts PASS`);
   const measurements = verifyCopyAndParseBudget();
   console.log(JSON.stringify({ fixture: "movie-cold-projection", comparisons, errors, measurements }, null, 2));

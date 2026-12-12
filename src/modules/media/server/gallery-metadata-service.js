@@ -311,17 +311,27 @@ export function createGalleryMetadataService({
       if (table.columns.some((name, index) => name !== columnInfo[index].name)) { release(); return null; }
       const quote = name => `"${name.replaceAll('"', '""')}"`;
       const cover = `CASE typeof("cover_blob") WHEN 'blob' THEN 1 WHEN 'text' THEN length("cover_blob") > 0 WHEN 'integer' THEN "cover_blob" != 0 WHEN 'real' THEN "cover_blob" != 0 ELSE NULL END AS "cover_blob"`;
-      const projection = table.columns.map(name => name === "cover_blob" ? cover
-        : movieListHeadColumns.has(name) || !movieListTextColumns.has(name) ? quote(name)
-          // Preserve native INTEGER decoding even for dynamically typed TEXT
-          // cells. An unsafe unused value must still invalidate the whole map.
-          : `CASE typeof(${quote(name)}) WHEN 'integer' THEN ${quote(name)} ELSE NULL END AS ${quote(name)}`);
-      const locator = `CAST(_rowid_ AS TEXT) AS "__movie_list_rowid"`;
-      table.movieListHead ||= db.prepare(`SELECT ${projection.join(", ")}, ${locator} FROM "movie_metadata"`);
-      const rows = table.movieListHead.all(), byId = new Map(rows.map(row => [row.media_id, row]));
-      // Native TEXT decoding can collapse distinct keys (NUL/invalid UTF-8).
-      // Keep the original bulk traversal's last-wins behavior in that case.
-      if (byId.size !== rows.length) { release(); return null; }
+      const locator = expression => `CAST(${expression} AS TEXT) AS "__movie_list_rowid"`;
+      if (!table.movieListHead) {
+        const projection = [], integerChecks = [];
+        for (const name of table.columns) {
+          if (name === "cover_blob") projection.push(cover);
+          else if (movieListHeadColumns.has(name) || !movieListTextColumns.has(name)) projection.push(quote(name));
+          else integerChecks.push(`typeof(${quote(name)}) = 'integer'`);
+        }
+        // Check omitted TEXT columns inside SQLite instead of copying a NULL
+        // placeholder for each. A NULL address requests the full bulk path,
+        // retaining native integer decoding (including unsafe-value errors).
+        const address = integerChecks.length ? `CASE WHEN ${integerChecks.join(" OR ")} THEN NULL ELSE _rowid_ END` : "_rowid_";
+        table.movieListHead = db.prepare(`SELECT ${projection.join(", ")}, ${locator(address)} FROM "movie_metadata"`);
+      }
+      const byId = new Map();
+      for (const row of table.movieListHead.all()) {
+        // Native TEXT decoding can collapse distinct keys (NUL/invalid UTF-8).
+        // Use the full traversal's last-wins behavior in that case.
+        if (row.__movie_list_rowid === null || byId.has(row.media_id)) { release(); return null; }
+        byId.set(row.media_id, row);
+      }
       const addresses = new WeakMap();
       return {
         rows: byId,
@@ -341,7 +351,7 @@ export function createGalleryMetadataService({
           const ids = [...new Set(items.map(item => addresses.get(item.movieMetadata)).filter(value => value !== undefined))];
           if (!ids.length) return;
           const fullProjection = table.columns.map(name => name === "cover_blob" ? cover : quote(name));
-          const fullRows = db.prepare(`SELECT ${fullProjection.join(", ")}, ${locator} FROM "movie_metadata" WHERE _rowid_ IN (${ids.map(() => "?").join(", ")})`)
+          const fullRows = db.prepare(`SELECT ${fullProjection.join(", ")}, ${locator("_rowid_")} FROM "movie_metadata" WHERE _rowid_ IN (${ids.map(() => "?").join(", ")})`)
             .all(...ids.map(value => BigInt(value)));
           const byAddress = new Map(fullRows.map(row => [row.__movie_list_rowid, row]));
           if (byAddress.size !== ids.length) throw new Error("Movie list snapshot changed before hydration");
