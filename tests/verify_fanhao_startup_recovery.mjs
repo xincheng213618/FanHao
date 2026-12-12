@@ -198,6 +198,43 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
         assert.equal(new URL(page.url()).pathname, "/western");
       } finally { await page.close(); }
     });
+    await run("interactive scope failure and timeout retain the requested people tab for retry", async () => {
+      const stalled = gate();
+      const page = await open("/fanhao/favorites", [{}, { error: "Synthetic switch failure" }, stalled, {}], true);
+      try {
+        page.setDefaultTimeout(4000);
+        await page.locator(".work-card").first().waitFor();
+        await page.clock.install();
+        await page.locator("#fanhaoNavigationButton").click();
+        const western = page.locator('[data-view="people"][data-people-scope="western"]');
+        await western.click();
+        await errorVisible(page, "Synthetic switch failure");
+        assert.equal(new URL(page.url()).pathname, "/western");
+        assert.equal(await western.getAttribute("aria-current"), "page");
+        const retry = page.locator(".library-retry-button");
+        const length = await page.evaluate(() => history.length);
+        const loading = page.waitForRequest(request => new URL(request.url()).pathname === "/api/library");
+        await retry.click();
+        await loading;
+        await page.clock.fastForward(30001);
+        await errorVisible(page, "资料库读取超时");
+        assert.equal(await retry.isEnabled(), true);
+        await retry.click();
+        await page.locator(".person-index-card", { hasText: "Synthetic western person 0" }).waitFor();
+        const late = page.waitForResponse(response => new URL(response.url()).pathname === "/api/library");
+        stalled.error = "Synthetic expired request";
+        stalled.release();
+        await (await late).finished();
+        await frames(page);
+        assert.equal(await retry.count(), 0);
+        assert.equal(await page.locator("#currentTitle").textContent(), "欧美人物");
+        assert.equal(await page.evaluate(() => history.length), length, "neither retry may grow history");
+        assert.deepEqual(runtime.reads, ["?peopleRevision=", ...Array(3).fill("?scope=western&peopleRevision=")]);
+        await page.goBack();
+        await page.locator(".work-card").first().waitFor();
+        assert.equal(new URL(page.url()).pathname, "/fanhao/favorites");
+      } finally { stalled.release(); await page.close(); }
+    });
     await run("independent search stays usable when background library metadata fails", async () => {
       const page = await open("/fanhao?q=needle", [{ error: "Synthetic background library failure" }]);
       try {

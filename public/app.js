@@ -1131,9 +1131,14 @@ async function loadLibrary(options = {}) {
   const isCurrent = () => request.isCurrent() && state.peopleScope === scope;
   const params = new URLSearchParams();
   if (scope !== "main") params.set("scope", scope);
+  const deadline = Date.now() + 30_000;
   const read = (revision = "") => {
     params.set("peopleRevision", revision);
-    return api(`/api/library?${params}`, { signal: request.signal });
+    // Share one budget with a revision fallback. Bypass the HTTP cache so a
+    // retry isn't serialized behind an expired read of the same URL.
+    return request.read(() => api(`/api/library?${params}`, { signal: request.signal, cache: "no-store" }), {
+      timeoutMs: Math.max(1, deadline - Date.now()), timeoutMessage: "资料库读取超时，请重试"
+    });
   };
   const isFull = (data) => Array.isArray(data?.people) && data.peopleUnchanged !== true
     && (!data.scope || data.scope === scope);
@@ -1260,7 +1265,16 @@ async function setPeopleScope(scope, options = {}) {
 
 async function navigatePeopleScope(scope) {
   const navigationIntent = beginNavigation();
-  if (!await setPeopleScope(scope) || navigationIntent !== navigationSequence) return false;
+  try {
+    if (!await setPeopleScope(scope) || navigationIntent !== navigationSequence) return false;
+  } catch (error) {
+    if (navigationIntent !== navigationSequence || error?.code === "ACCOUNT_CHANGED") return false;
+    const route = { view: "people", peopleScope: state.peopleScope };
+    prepareBrowseView("people");
+    writeRoute(route);
+    renderLibraryReadError(route, error, navigationIntent);
+    return false;
+  }
   setActiveView("people", { navigationIntent });
   return true;
 }
@@ -1371,13 +1385,7 @@ function syncNavigationState(view = state.activeView) {
   browseNavigation.sync();
 }
 
-function setActiveView(view, options = {}) {
-  options = { ...options, navigationIntent: beginNavigation(options) };
-  view = URL_VIEW_NAMES.has(view) ? view : "people";
-  if (["gallery", "novels", "music", "shortVideos"].includes(view)) {
-    window.location.assign(routeUrl({ view }, { initialParams }));
-    return;
-  }
+function prepareBrowseView(view) {
   if (view !== "people") peoplePage.cancelPendingSelection();
   if (view !== "codes") codePrefixPage.cancelPendingRequests();
   if (view !== "search") {
@@ -1403,7 +1411,17 @@ function setActiveView(view, options = {}) {
     state.searchTotal = 0;
   }
   syncNavigationState(view);
+  return previousView;
+}
 
+function setActiveView(view, options = {}) {
+  options = { ...options, navigationIntent: beginNavigation(options) };
+  view = URL_VIEW_NAMES.has(view) ? view : "people";
+  if (["gallery", "novels", "music", "shortVideos"].includes(view)) {
+    window.location.assign(routeUrl({ view }, { initialParams }));
+    return;
+  }
+  const previousView = prepareBrowseView(view);
   if (view === "codes") {
     codePrefixPage.enter(options);
     return;
