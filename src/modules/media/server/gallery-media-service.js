@@ -71,31 +71,34 @@ export function createGalleryMediaService({
     const count = Number(limit);
     const maximum = Number.isSafeInteger(count) && count > 0 ? Math.min(count, MAX_CONTINUE_LIMIT) : CONTINUE_LIMIT;
     let media;
-    const progress = playbackProgressService.recentUnfinishedVideoProgress(id => {
-      media ||= indexedMedia();
-      const mediaKind = media.get(id)?.mediaKind;
-      return kind === "all" ? CONTINUE_KINDS.has(mediaKind) : mediaKind === kind;
-    }, kind === "movie" ? maximum : 0);
-    const items = [], series = new Set(), seriesMetadata = new Map();
-    for (const entry of progress) {
-      const item = publicGalleryMediaItem(media.get(entry.videoId), null, null, seriesMetadata);
+    const getCatalog = () => media ||= indexedMedia();
+    const selected = new Map(), series = new Set(), seriesMetadata = new Map();
+    function acceptDistinctSeries(id) {
+      const item = publicGalleryMediaItem(getCatalog().get(id), null, null, seriesMetadata);
       if (item.seriesKey && item.mediaKind !== "movie") {
         const seriesKey = `${item.mediaKind}\n${item.seriesKey}`;
-        if (series.has(seriesKey)) continue;
+        if (series.has(seriesKey)) return false;
         series.add(seriesKey);
       }
+      selected.set(id, item);
+      return true;
+    }
+    const progress = playbackProgressService.recentUnfinishedVideoProgress(id => {
+      const mediaKind = getCatalog().get(id)?.mediaKind;
+      return kind === "all" ? CONTINUE_KINDS.has(mediaKind) : mediaKind === kind;
+    }, maximum, { getCatalog, filterKey: kind, acceptInOrder: kind === "movie" ? null : acceptDistinctSeries });
+    return progress.map(entry => {
+      const item = selected.get(entry.videoId) || publicGalleryMediaItem(getCatalog().get(entry.videoId), null, null, seriesMetadata);
       const title = item.movieMetadata?.title || item.tvSeries?.title || item.seriesName || item.title || "未命名视频";
-      items.push({
+      return {
         id: item.id,
         title,
         episodeTitle: item.mediaKind !== "movie" && item.title !== title ? item.title : "",
         coverUrl: item.movieMetadata?.coverUrl || item.tvSeries?.coverUrl || "",
         percent: entry.percent,
         ...(includeProgressRevision ? { progressRevision: JSON.stringify([entry.updatedAt, entry.position, entry.duration]) } : {})
-      });
-      if (items.length === maximum) break;
-    }
-    return items;
+      };
+    });
   }
 
   function mediaPath(item) {

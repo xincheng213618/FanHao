@@ -118,10 +118,11 @@ try {
   assert.deepEqual(JSON.parse(legacyTimestamps[1].progressRevision), [null, 30, 200]);
   assert.deepEqual(JSON.parse(legacyTimestamps[2].progressRevision), ["not a date", 40, 200]);
 
-  let conversions = 0;
+  let conversions = 0, timestampReads = 0;
   const bulk = Array.from({ length: 2048 }, (_, i) => {
     const id = `bulk-${i}`;
-    return [id, { position: 100, duration: 200, updatedAt: new Date(1700000000000 + i * 103 % 400 * 1000).toISOString(),
+    const at = new Date(1700000000000 + i * 103 % 400 * 1000).toISOString();
+    return [id, { position: 100, duration: 200, get updatedAt() { timestampReads++; return at; },
       get workId() { conversions++; return null; } }];
   });
   guest.progress = Object.assign(Object.create({ inherited: record(120, 30) }), Object.fromEntries(bulk));
@@ -132,16 +133,64 @@ try {
     const movies = (await read("", "movie", undefined, `&limit=${limit}`)).body.items;
     assert.deepEqual(movies.map(item => item.id), expected.slice(0, limit).map(([id]) => id), "movie shelf preserves stable timestamp ties");
     assert.equal(conversions, limit, "only returned movie progress is converted into response objects");
+    conversions = 0;
+    const mixed = (await read("", "all", undefined, `&limit=${limit}`)).body.items;
+    assert.deepEqual(mixed, movies, "the combined shelf must preserve the same movie ordering and response fields");
+    assert.equal(conversions, limit, "only displayed mixed shelf progress should be converted");
   }
+  for (const kind of ["movie", "all"]) {
+    timestampReads = 0;
+    const hot = (await read("", kind, undefined, "&limit=6&includeProgressRevision=1")).body.items;
+    assert.deepEqual(hot.map(item => item.id), expected.slice(0, 6).map(([id]) => id));
+    assert.equal(timestampReads, 6, "an unchanged shelf should not parse every progress timestamp again");
+  }
+  const newest = expected[0][0];
+  index.mediaItems = index.mediaItems.filter(item => item.id !== newest);
+  assert.equal((await read("", "movie")).body.items[0].id, expected[1][0], "a replacement catalogue array retires old movie order");
+  assert.equal((await read("", "all")).body.items[0].id, expected[1][0], "a replacement catalogue array retires old mixed order");
+  assert.deepEqual((await read("new-account")).body.items, [], "the previous account's ordering cannot populate a new account");
 
   const singleSeries = Array.from({ length: 30 }, (_, i) => media(`episode-${i}`, "tv", "Newest series"));
   index = { mediaItems: [...singleSeries, media("older-series", "tv", "Older series")] };
-  guest.progress = Object.fromEntries([...singleSeries.map((item, i) => [item.id, record(100, i + 1)]),
-    ["older-series", { ...record(75, 1), updatedAt: "2026-10-01" }]]);
+  guest.progress = Object.fromEntries([...singleSeries.map((item, i) => [item.id, {
+    ...record(100, i + 1), get workId() { conversions++; return null; }
+  }]), ["older-series", { ...record(75, 1), updatedAt: "2026-10-01", get workId() { conversions++; return null; } }]]);
   for (const kind of ["tv", "all"]) {
+    conversions = 0;
     const items = (await read("", kind, undefined, "&limit=2")).body.items;
     assert.deepEqual(items.map(item => item.id), ["episode-29", "older-series"], "episodic shelves find distinct series beyond the first candidates");
+    assert.equal(conversions, 2, "skipped episodes should not materialize progress objects");
   }
+  singleSeries.at(-1).seriesName = "Split series";
+  singleSeries.at(-1).title = "Revised episode";
+  const regrouped = (await read("", "tv", undefined, "&limit=2")).body.items;
+  assert.deepEqual(regrouped.map(item => item.id), ["episode-29", "episode-28"], "live series grouping is not part of the order cache");
+  assert.equal(regrouped[0].episodeTitle, "Revised episode");
+
+  let revision = 0, indexReads = 0;
+  const state = { progress: {} };
+  const localProgress = createPlaybackProgressService({
+    getLibrary: () => ({ worksById: new Map() }), userState: state, userStateService: { revision: () => revision, save() {} }
+  });
+  const localGallery = createGalleryMediaService({
+    getImageLibraryIndex() { indexReads++; return index; },
+    playbackProgressService: localProgress, publicGalleryMediaItem: library.publicGalleryMediaItem
+  });
+  const current = () => localGallery.continueWatching("tv").map(item => item.id);
+  assert.deepEqual(current(), []);
+  assert.equal(indexReads, 0, "empty progress should not load the media catalogue");
+  localProgress.saveVideoProgress("episode-27", { position: 96, duration: 200 });
+  assert.deepEqual(current(), ["episode-27"]);
+  localProgress.saveVideoProgress("episode-27", { position: 200, duration: 200 });
+  assert.deepEqual(current(), [], "an in-place guest write must retire a cached unfinished entry");
+  state.progress["episode-28"] = record(24, 6);
+  revision++;
+  assert.deepEqual(current(), ["episode-28"]);
+  state.progress["episode-29"] = record(81, 8);
+  revision++;
+  assert.deepEqual(current(), ["episode-29", "episode-28"], "a new state revision must invalidate the order with the same source object");
+  state.progress = { "episode-28": record(95, 3) };
+  assert.deepEqual(current(), ["episode-28"], "a replacement state object must invalidate the order even with the same revision");
   console.log("media continue watching: accounts, content scope, recent ordering, bounded results and index changes passed");
 } finally {
   scoped.close();

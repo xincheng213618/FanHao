@@ -1,3 +1,5 @@
+const MAX_CACHED_UNFINISHED_IDS = 65_536;
+
 export function normalizeVideoProgressOrder(value) {
   if (typeof value?.sessionId !== "string" || !/^[a-f0-9]{32}$/i.test(value.sessionId)
     || !Number.isSafeInteger(value.sequence) || value.sequence < 1) return null;
@@ -15,6 +17,7 @@ export function createPlaybackProgressService({
   userStateService
 }) {
   let historyCache = null;
+  let unfinishedOrderCache = null;
   let progressRevision = 0;
   let workProgressCache = new WeakMap();
   let workProgressCacheProgress = null;
@@ -71,7 +74,7 @@ export function createPlaybackProgressService({
   }
 
   function currentProgressRevision() {
-    return `${userStateService.revision?.() || ""}:${progressRevision}`;
+    return `${userStateService?.revision?.() || ""}:${progressRevision}`;
   }
 
   function progressUpdatedTime(progress) {
@@ -79,25 +82,50 @@ export function createPlaybackProgressService({
     return Number.isFinite(timestamp) ? timestamp : 0;
   }
 
-  function recentUnfinishedVideoProgress(matchesVideo, limit = 0) {
+  function recentUnfinishedVideoProgress(matchesVideo, limit = 0, options = {}) {
     const source = getUserState().progress || {};
-    if (Number.isSafeInteger(limit) && limit > 0) return limitedUnfinishedVideoProgress(source, matchesVideo, limit);
-    const rows = [];
-    for (const [videoId, row] of Object.entries(source)) {
-      if (!(row?.position > 5 && row.position < row.duration) || !matchesVideo(videoId)) continue;
-      const progress = publicVideoProgress(videoId, row);
-      if (progress) rows.push({ progress, time: progressUpdatedTime(row) });
+    const bounded = Number.isSafeInteger(limit) && limit > 0;
+    const orderLimit = bounded && !options.acceptInOrder ? limit : 0;
+    const ids = unfinishedVideoOrder(source, matchesVideo, orderLimit, options);
+    // Multiple recent episodes can occupy a single shelf slot. Select in
+    // timestamp order before projecting progress or applying the display cap.
+    const selected = [];
+    for (const videoId of ids) {
+      if (options.acceptInOrder && !options.acceptInOrder(videoId)) continue;
+      selected.push(publicVideoProgress(videoId, source[videoId]));
+      if (bounded && selected.length === limit) break;
     }
-    rows.sort((left, right) => right.time - left.time);
-    return rows.map(row => row.progress);
+    return selected;
   }
 
-  function limitedUnfinishedVideoProgress(source, matchesVideo, limit) {
+  function unfinishedVideoOrder(source, matchesVideo, limit, { getCatalog, filterKey }) {
+    if (!getCatalog) return orderedUnfinishedVideoIds(source, matchesVideo, limit);
+    const revision = currentProgressRevision();
+    if (unfinishedOrderCache && (unfinishedOrderCache.source !== source || unfinishedOrderCache.revision !== revision
+        || unfinishedOrderCache.catalog !== getCatalog())) unfinishedOrderCache = null;
+    const cached = unfinishedOrderCache?.orders.get(filterKey);
+    if (cached && (!cached.limit || (limit && cached.limit >= limit))) return cached.ids;
+
+    // Cache only IDs under the current account and catalogue snapshots.
+    // Live metadata can change series grouping independently of either.
+    const ids = orderedUnfinishedVideoIds(source, matchesVideo, limit);
+    if (ids.length && ids.length <= MAX_CACHED_UNFINISHED_IDS) {
+      unfinishedOrderCache ||= { source, revision, catalog: getCatalog(), orders: new Map() };
+      unfinishedOrderCache.orders.set(filterKey, { ids, limit });
+    }
+    return ids;
+  }
+
+  function orderedUnfinishedVideoIds(source, matchesVideo, limit) {
     const rows = [];
     for (const videoId of Object.keys(source)) {
       const row = source[videoId];
       if (!(row?.position > 5 && row.position < row.duration) || !matchesVideo(videoId) || !validVideoProgress(row)) continue;
       const time = progressUpdatedTime(row);
+      if (!limit) {
+        rows.push({ videoId, time });
+        continue;
+      }
       if (rows.length === limit && rows.at(-1).time >= time) continue;
 
       // Equal timestamps retain their original enumeration order.
@@ -109,9 +137,10 @@ export function createPlaybackProgressService({
         else end = middle;
       }
       if (rows.length === limit) rows.pop();
-      rows.splice(first, 0, { videoId, row, time });
+      rows.splice(first, 0, { videoId, time });
     }
-    return rows.map(({ videoId, row }) => publicVideoProgress(videoId, row));
+    if (!limit) rows.sort((left, right) => right.time - left.time);
+    return rows.map(({ videoId }) => videoId);
   }
 
   function progressWork(videoId, progress, firstWorkForVideo) {
