@@ -12,9 +12,7 @@ export function selectVisibleWorks(works, options = {}) {
   const matchesFilter = options.matchesFilter;
   const compareTitle = options.compareTitle || compareWorkTitle;
 
-  // Pagination revisits the loaded prefix. Build only the array we sort and
-  // defer assembling titles, cast and aliases until a card is eligible.
-  const visible = (works || []).filter((work) => {
+  function selected(work) {
     if (hideMissing && work?.missingLocal) return false;
     if (hideCompilation && hideCompilation(work)) return false;
     if (matchesFilter) {
@@ -24,46 +22,55 @@ export function selectVisibleWorks(works, options = {}) {
       || includesText(work?.directoryName, query)
       || includesText(work?.relativePath, query)
       || includesText(workSearchText(work), query);
-  });
+  }
+
+  // Build only the array we sort. Compute derived keys once per visible
+  // card, then return the same card objects, in their new order.
+  const source = works || [];
+  function sortPrepared(project, compare) {
+    const rows = [];
+    source.forEach(work => {
+      if (selected(work)) rows.push(work === undefined ? undefined : project(work));
+    });
+    rows.sort(compare);
+    for (let index = 0; index < rows.length; index++) rows[index] = rows[index]?.work;
+    return rows;
+  }
 
   const sortMode = options.sortMode || "title";
   const compareTies = (a, b) => compareModified(a, b) || compareTitle(a, b);
   if (sortMode === "progress") {
-    const progress = new Map();
-    for (const work of visible) progress.set(work, progressUpdatedTime(work?.progress));
-    return visible.sort((a, b) => progress.get(b) - progress.get(a));
+    return sortPrepared(work => ({ work, time: progressUpdatedTime(work?.progress) }), (a, b) => b.time - a.time);
   }
-  visible.sort((a, b) => {
-    if (sortMode === "ranking") return compareWorkRanking(a, b) || compareTitle(a, b);
-    if (sortMode === "releaseDesc") return compareWorkReleaseDate(a, b, "desc") || compareTitle(a, b);
-    if (sortMode === "releaseAsc") return compareWorkReleaseDate(a, b, "asc") || compareTitle(a, b);
-    if (sortMode === "updated") return compareModified(a, b);
-    if (sortMode === "ratingDesc") return compareWorkRating(a, b, "desc") || compareTitle(a, b);
-    if (sortMode === "ratingAsc") return compareWorkRating(a, b, "asc") || compareTitle(a, b);
-    if (sortMode === "ratingCountDesc") return compareWorkRatingCount(a, b) || compareTitle(a, b);
-    if (sortMode === "popularityDesc") return compareWorkPopularity(a, b) || compareTitle(a, b);
-    if (sortMode === "sizeAsc" || sortMode === "sizeDesc") {
-      const delta = Number(a?.videoSize || 0) - Number(b?.videoSize || 0);
-      return (sortMode === "sizeAsc" ? delta : -delta) || compareTies(a, b);
-    }
-    if (sortMode === "durationAsc" || sortMode === "durationDesc") {
-      const delta = Number(a?.infoSummary?.durationMinutes || 0) - Number(b?.infoSummary?.durationMinutes || 0);
-      return (sortMode === "durationAsc" ? delta : -delta) || compareTies(a, b);
-    }
-    if (sortMode === "codeAsc" || sortMode === "codeDesc") {
-      const order = workTitleCollator.compare(workCode(a), workCode(b));
-      return (sortMode === "codeAsc" ? order : -order) || compareTies(a, b);
-    }
-    if (sortMode === "videos") {
-      return Number(b?.videoCount || 0) - Number(a?.videoCount || 0) || compareTitle(a, b);
-    }
-    return compareTitle(a, b);
-  });
-  return visible;
+  if (sortMode === "releaseDesc" || sortMode === "releaseAsc") {
+    const direction = sortMode === "releaseAsc" ? "asc" : "desc";
+    return sortPrepared(releaseKey, (a, b) => compareReleaseKeys(a, b, direction) || compareTitle(a.work, b.work));
+  }
+  if (sortMode === "ratingDesc" || sortMode === "ratingAsc" || sortMode === "ratingCountDesc" || sortMode === "popularityDesc") {
+    return sortPrepared(ratingKey, (a, b) => compareRatingKeys(a, b, sortMode) || compareTitle(a.work, b.work));
+  }
+  const visible = source.filter(selected);
+  if (sortMode === "ranking") return visible.sort((a, b) => compareWorkRanking(a, b) || compareTitle(a, b));
+  if (sortMode === "updated") return visible.sort(compareModified);
+  if (sortMode === "sizeAsc" || sortMode === "sizeDesc") {
+    const direction = sortMode === "sizeAsc" ? 1 : -1;
+    return visible.sort((a, b) => direction * (Number(a?.videoSize || 0) - Number(b?.videoSize || 0)) || compareTies(a, b));
+  }
+  if (sortMode === "durationAsc" || sortMode === "durationDesc") {
+    const direction = sortMode === "durationAsc" ? 1 : -1;
+    return visible.sort((a, b) => direction * (Number(a?.infoSummary?.durationMinutes || 0) - Number(b?.infoSummary?.durationMinutes || 0)) || compareTies(a, b));
+  }
+  if (sortMode === "codeAsc" || sortMode === "codeDesc") {
+    const direction = sortMode === "codeAsc" ? 1 : -1;
+    return visible.sort((a, b) => direction * workTitleCollator.compare(workCode(a), workCode(b)) || compareTies(a, b));
+  }
+  if (sortMode === "videos") return visible.sort((a, b) => Number(b?.videoCount || 0) - Number(a?.videoCount || 0) || compareTitle(a, b));
+  return visible.sort(compareTitle);
 }
 
 function compareModified(a, b) {
-  return String(b?.modifiedAt || "").localeCompare(String(a?.modifiedAt || ""));
+  const left = String(a?.modifiedAt || ""), right = String(b?.modifiedAt || "");
+  return left === right ? 0 : right.localeCompare(left);
 }
 
 function workCode(work) {
@@ -80,47 +87,59 @@ export function compareWorkRanking(a, b) {
   return 0;
 }
 
+function ratingKey(work) {
+  const summary = work?.infoSummary;
+  return { work, rating: numericRating(summary?.rating), count: Number(summary?.ratingCount || 0) };
+}
+
+function compareRatingKeys(a, b, mode) {
+  if (mode === "popularityDesc" || mode === "ratingCountDesc") {
+    const leftCount = positiveCount(a.count), rightCount = positiveCount(b.count);
+    if (mode === "popularityDesc") {
+      const delta = (b.rating ?? 0) * rightCount - (a.rating ?? 0) * leftCount;
+      if (delta) return delta;
+    }
+    if (leftCount !== rightCount) return rightCount - leftCount;
+  }
+  if ((a.rating === null) !== (b.rating === null)) return a.rating === null ? 1 : -1;
+  if (a.rating !== b.rating) return mode === "ratingAsc" ? a.rating - b.rating : b.rating - a.rating;
+  if (a.count !== b.count) return b.count - a.count;
+  return compareModified(a.work, b.work);
+}
+
 export function compareWorkRating(a, b, direction = "desc") {
-  const aRating = numericRating(a?.infoSummary?.rating);
-  const bRating = numericRating(b?.infoSummary?.rating);
-  const aHas = aRating !== null;
-  const bHas = bRating !== null;
-  if (aHas !== bHas) return aHas ? -1 : 1;
-  if (aRating !== bRating) return direction === "asc" ? aRating - bRating : bRating - aRating;
-  const aCount = Number(a?.infoSummary?.ratingCount || 0);
-  const bCount = Number(b?.infoSummary?.ratingCount || 0);
-  if (aCount !== bCount) return bCount - aCount;
-  return compareModified(a, b);
+  return compareRatingKeys(ratingKey(a), ratingKey(b), direction === "asc" ? "ratingAsc" : "ratingDesc");
 }
 
 export function compareWorkRatingCount(a, b) {
-  const countResult = workRatingCount(b) - workRatingCount(a);
-  if (countResult) return countResult;
-  return compareWorkRating(a, b, "desc");
+  return compareRatingKeys(ratingKey(a), ratingKey(b), "ratingCountDesc");
 }
 
 export function compareWorkPopularity(a, b) {
-  const popularityResult = workPopularity(b) - workPopularity(a);
-  if (popularityResult) return popularityResult;
-  return compareWorkRatingCount(a, b);
+  return compareRatingKeys(ratingKey(a), ratingKey(b), "popularityDesc");
 }
 
-export function workPopularity(work) {
-  const rating = numericRating(work?.infoSummary?.rating);
-  return rating === null ? 0 : rating * workRatingCount(work);
-}
-
-function workRatingCount(work) {
-  const count = Number(work?.infoSummary?.ratingCount);
+function positiveCount(count) {
   return Number.isFinite(count) && count > 0 ? count : 0;
 }
 
+export function workPopularity(work) {
+  const { rating, count } = ratingKey(work);
+  return rating === null ? 0 : rating * positiveCount(count);
+}
+
+function releaseKey(work) {
+  return { work, date: String(work?.infoSummary?.releaseDate || "").trim() };
+}
+
+function compareReleaseKeys(a, b, direction) {
+  if (a.date === b.date) return compareModified(a.work, b.work);
+  if (!a.date || !b.date) return a.date ? -1 : 1;
+  return direction === "asc" ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date);
+}
+
 export function compareWorkReleaseDate(a, b, direction = "desc") {
-  const aDate = String(a?.infoSummary?.releaseDate || "").trim();
-  const bDate = String(b?.infoSummary?.releaseDate || "").trim();
-  if (Boolean(aDate) !== Boolean(bDate)) return aDate ? -1 : 1;
-  if (aDate !== bDate) return direction === "asc" ? aDate.localeCompare(bDate) : bDate.localeCompare(aDate);
-  return compareModified(a, b);
+  return compareReleaseKeys(releaseKey(a), releaseKey(b), direction);
 }
 
 export function numericRating(value) {

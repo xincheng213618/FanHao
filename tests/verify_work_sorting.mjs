@@ -75,6 +75,23 @@ for (const [mode, field] of [["releaseAsc", "releaseDate"], ["durationDesc", "du
   assert.notEqual(all, cards, "sorting a visible subset must not mutate the loaded page");
 }
 {
+  let reads = 0;
+  const cards = works.map(work => Object.freeze({
+    id: work.id, title: work.title, modifiedAt: work.modifiedAt,
+    get infoSummary() { reads++; return work; }
+  }));
+  const source = Object.freeze([...cards, {
+    missingLocal: true, get infoSummary() { throw new Error("a hidden card must not prepare a sort key"); }
+  }]);
+  for (const sortMode of ["releaseDesc", "releaseAsc", "ratingAsc", "ratingDesc", "ratingCountDesc", "popularityDesc"]) {
+    reads = 0;
+    const result = selectVisibleWorks(source, { sortMode });
+    assert.deepEqual(result.map(work => work.id), sorter(works, sortMode).map(work => work.id));
+    assert(result.every(work => cards.includes(work)), "sorting must preserve the original visible card references");
+    assert(reads <= cards.length, `${sortMode} should read each visible summary at most once, got ${reads}`);
+  }
+}
+{
   // Classification cards are filtered and sorted again after each response.
   // Use different titles, codes, dates and ties on both sides of page boundaries.
   const source = Array.from({ length: 192 }, (_, index) => ({

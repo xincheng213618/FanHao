@@ -1281,7 +1281,8 @@ async function verifyFanhaoSearchPaginationWork(browser) {
       const sortedCounts = [];
       let created = 0;
       Array.prototype.sort = function (...args) {
-        if (this[0]?.id?.startsWith("append-perf-")) sortedCounts.push(this.length);
+        // Count full-list sorts independently of the shape of the sort key.
+        if (this.length >= cards.length) sortedCounts.push(this.length);
         return originalSort.apply(this, args);
       };
       Document.prototype.createElement = function (...args) { created++; return originalCreate.apply(this, args); };
@@ -1297,6 +1298,8 @@ async function verifyFanhaoSearchPaginationWork(browser) {
     console.log("SEARCH_APPEND_MEASUREMENT " + JSON.stringify(measured));
     assert.deepEqual(reads.at(-1), { offset: 1024, limit: 64 });
     assert.deepEqual(measured.sortedCounts, [1088], "the search stats and card grid must share one sorted result");
+    assert.deepEqual(await cards.evaluateAll(items => items.map(card => card.dataset.workId)),
+      works.slice(0, 1088).reverse().map(work => work.id), "new results must be inserted in title order across the whole page");
     assert.equal(measured.retainedCards, 1024);
     assert.equal(measured.retainedControls, measured.controls, "unchanged search filters and facets must retain their live controls");
     assert.equal(measured.focus, true, "an append must preserve focus on a stable search filter");
