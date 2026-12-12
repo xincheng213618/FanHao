@@ -3204,6 +3204,74 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         assert.equal(await page.evaluate(() => __progressSends.at(-1).path), "/api/progress/B");
       } finally { await page.close(); }
     });
+    await run("final progress leaves a newer device checkpoint intact after pause", async () => {
+      const fixture = { reads: [] };
+      historyFixture = fixture;
+      const page = await open(true, "", { beforeNavigate: page => page.clock.install() });
+      try {
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata");
+          const video = document.querySelector("#playerVideo");
+          video.currentTime = 72.5;
+          video.pause();
+        });
+        await page.clock.fastForward(5100);
+        await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith("fanhao.web.watchHistoryRevision.v1:")));
+        assert.equal(fixture.progress.position, 72.5, "the first paused checkpoint must reach the server");
+        const remote = await page.request.post(base + "/api/progress/A", {
+          data: { workId: work.id, position: 218, duration: 600 }
+        });
+        assert.equal(remote.ok(), true);
+        for (let tick = 0; tick < 3; tick++) await page.clock.fastForward(5100);
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event("beforeunload"));
+          window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        });
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(write => write.body.position)), [72.5],
+          "an acknowledged paused checkpoint must not be sent again by the timer or on exit");
+        assert.equal(fixture.progress.position, 218, "a paused player must not roll back another device's progress");
+      } finally { await page.close(); historyFixture = null; }
+    });
+    await run("final progress retries mismatched receipts and preserves a repeated explicit seek", async () => {
+      let calls = 0;
+      const page = await open(true, "", { beforeNavigate: async page => {
+        await page.clock.install();
+        await page.route("**/api/progress/A", route => {
+          const { position, duration } = route.request().postDataJSON();
+          calls++;
+          if (calls === 3) return route.fulfill({ status: 503, json: { error: "Retry this seek" } });
+          return route.fulfill({ json: { ok: true, progress: {
+            workId: work.id, videoId: "A", position: calls === 1 ? position - 1 : position, duration
+          } } });
+        });
+      } });
+      try {
+        const receive = async action => {
+          const received = page.waitForResponse(response => new URL(response.url()).pathname === "/api/progress/A");
+          await action();
+          const response = await received;
+          await response.finished();
+          return response.status();
+        };
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await receive(() => page.keyboard.press("ArrowRight")), 200);
+        assert.equal(await receive(() => page.clock.fastForward(5100)), 200);
+        await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith("fanhao.web.watchHistoryRevision.v1:")));
+        await page.evaluate(() => { document.querySelector("#playerVideo").currentTime = 31; });
+        assert.equal(await receive(() => page.keyboard.press("ArrowRight")), 503);
+        assert.equal(await receive(() => page.evaluate(() => window.dispatchEvent(new Event("beforeunload")))), 200);
+        await page.evaluate(() => {
+          __media.duration = 601;
+          window.dispatchEvent(new Event("beforeunload"));
+          document.querySelector("#playerVideo").currentTime = 42.75;
+          window.dispatchEvent(new Event("beforeunload"));
+        });
+        assert.deepEqual(await page.evaluate(() => __progressSends.map(({ body, keepalive }) =>
+          [body.position, body.duration, keepalive])), [
+          [41, 600, false], [41, 600, false], [41, 600, false], [41, 600, true], [41, 601, true], [42.75, 601, true]
+        ], "only an unchanged, acknowledged checkpoint can be skipped");
+      } finally { await page.close(); }
+    });
     await run("final progress bypasses throttle and uses teardown-safe delivery", async () => {
       const page = await open();
       try {
@@ -3597,6 +3665,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "direct terminal seek before metadata", marker: "if (bounded && appliedTarget >= directDuration) pauseVideoPlayback();", replacement: "", failure: /a pending seek to the end must apply the terminal position/ },
       { name: "direct terminal seek after metadata", marker: "&& Number.isFinite(elementDuration) && elementDuration > 0) return elementDuration;", replacement: "&& false) return elementDuration;", failure: /ready direct seeks must clamp to decoded duration/ },
       { name: "direct terminal seek after metadata", marker: "if (target >= els.video.duration) pauseVideoPlayback();", replacement: "", failure: /an explicit seek to the end must stop/ },
+      { name: "final progress leaves", marker: "else if (checkpoint.confirmed) return;", replacement: "", failure: /an acknowledged paused checkpoint must not be sent again/ },
       { name: "final progress bypasses", marker: "reportProgress(null, { force: true, keepalive: true });", replacement: "reportProgress(null, { keepalive: true });", failure: /final progress must bypass/ },
       { name: "final progress bypasses", marker: "...(options.keepalive ? { keepalive: true } : {}),", replacement: "", failure: /final progress must request delivery/ },
       { name: "final progress bypasses", marker: "if (options.keepalive && lastKeepaliveProgress?.source === playbackSourceController", replacement: "if (false && lastKeepaliveProgress?.source === playbackSourceController", failure: /paired exit events must not duplicate/ },

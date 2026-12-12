@@ -116,6 +116,7 @@ let currentPlayInfo = null;
 let playbackPreparationFailed = false;
 let progressTimer = null;
 let lastProgressReport = 0;
+let lastProgressCheckpoint = null;
 let lastKeepaliveProgress = null;
 let pendingSeekProgress = null;
 const sessionResumePositions = new Map();
@@ -930,7 +931,10 @@ function handlePlayerEnded() {
 
 async function playVideo(video, options = {}) {
   reportProgress(null, { force: true });
-  if (currentVideo?.id !== video.id) pendingSeekProgress = null;
+  if (currentVideo?.id !== video.id) {
+    pendingSeekProgress = null;
+    lastProgressCheckpoint = null;
+  }
   timeLinkControl.invalidate();
   timeJumpControl.invalidate();
   bookmarks.setAvailable(false);
@@ -2925,11 +2929,18 @@ function reportProgress(positionOverride = null, options = {}) {
   if (body.position > 0) pendingProgressResets.delete(progressScope);
   const reset = body.position === 0 ? pendingProgressResets.get(progressScope) : null;
   if (reset) body.resetAtStart = true;
-  const key = JSON.stringify([videoId, body]);
+  // A paused tab must not overwrite a newer device's progress. Retries and
+  // teardown copies share a receipt, but a new seek owns its own checkpoint.
+  let checkpoint = lastProgressCheckpoint;
+  if (options.explicitSeek || replaying || checkpoint?.scope !== progressScope || checkpoint.reset !== reset
+      || checkpoint.position !== body.position || checkpoint.duration !== body.duration) {
+    checkpoint = { scope: progressScope, position: body.position, duration: body.duration, reset, confirmed: false };
+    lastProgressCheckpoint = checkpoint;
+  } else if (checkpoint.confirmed) return;
   if (options.keepalive && lastKeepaliveProgress?.source === playbackSourceController
-      && lastKeepaliveProgress.key === key && now - lastKeepaliveProgress.at < 1000) return;
+      && lastKeepaliveProgress.checkpoint === checkpoint && now - lastKeepaliveProgress.at < 1000) return;
   lastProgressReport = now;
-  const attempt = options.keepalive ? { source: playbackSourceController, key, at: now } : null;
+  const attempt = options.keepalive ? { source: playbackSourceController, checkpoint, at: now } : null;
   if (attempt) lastKeepaliveProgress = attempt;
   // Use the same eligible checkpoint on an immediate return to this file.
   if (body.position > 0 || body.resetAtStart) sessionResumePositions.set(videoId, body.position);
@@ -2940,6 +2951,7 @@ function reportProgress(positionOverride = null, options = {}) {
     body
   }).then(({ ok, progress }) => {
     if (ok !== true || progress?.videoId !== videoId || progress.position !== body.position || progress.duration !== body.duration) return;
+    checkpoint.confirmed = true;
     if (pendingSeek && pendingSeekProgress === pendingSeek) pendingSeekProgress = null;
     if (reset && pendingProgressResets.get(progressScope) === reset) pendingProgressResets.delete(progressScope);
     if (workId && !mediaId && body.workId === workId && progress.workId === workId) {
