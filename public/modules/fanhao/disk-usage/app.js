@@ -1,4 +1,8 @@
 import { loadModuleCatalog, renderWebModuleNavigation } from "/js/module-navigation.js";
+import { createApiClient } from "/js/api.js";
+import { readWithTimeout } from "/js/read-timeout.js";
+
+const api = createApiClient();
 
 const els = {
   breadcrumb: document.querySelector("#breadcrumb"),
@@ -66,7 +70,7 @@ installEvents();
 await Promise.allSettled([loadNavigation(), loadSummary()]);
 
 async function loadNavigation() {
-  const modules = await loadModuleCatalog(() => fetchJson("/api/modules"));
+  const modules = await loadModuleCatalog(() => readCache(signal => api("/api/modules", { signal })));
   const links = renderWebModuleNavigation(els.productNav, modules);
   for (const link of links) {
     const active = link.dataset.moduleId === "disk-usage" || new URL(link.href, window.location.href).pathname === "/disk-usage";
@@ -78,9 +82,14 @@ async function loadNavigation() {
 
 async function loadSummary(options = {}) {
   try {
-    const payload = await fetchJson(`/api/disk-usage/summary?t=${Date.now()}`);
-    state.drives = Array.isArray(payload.drives) ? payload.drives : [];
+    const payload = await readCache(signal => api(`/api/disk-usage/summary?t=${Date.now()}`, { signal }));
+    requireCacheData(Array.isArray(payload?.drives) && payload.drives.every(drive =>
+      typeof drive?.id === "string" && drive.id && typeof drive.root === "string" && drive.root
+      && typeof drive.name === "string" && (drive.labels == null || Array.isArray(drive.labels))
+      && (drive.monitoredLinks == null || Array.isArray(drive.monitoredLinks))));
+    state.drives = payload.drives;
     renderDriveCards();
+    if (!state.drives.length) showStatus("当前没有监控的磁盘。");
     if (!state.selectedDriveId && state.drives.length) {
       await restoreLocation();
     } else if (state.selectedDriveId) {
@@ -95,7 +104,7 @@ async function loadSummary(options = {}) {
     syncPolling();
     return true;
   } catch (error) {
-    if (options.reportError !== false) showStatus(error.message, true);
+    if (options.reportError !== false) showReadError(error.message, state.drives.length ? null : () => loadSummary());
     return false;
   }
 }
@@ -205,6 +214,7 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
   els.treemap.setAttribute("aria-busy", "true");
   if (!background) {
     pathActionVersion++;
+    clearReadRetry();
     cancelSearch();
     els.pathSearch.disabled = true;
     els.searchScope.disabled = true;
@@ -218,14 +228,19 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
       if (targetPath !== drive.root) message = "此磁盘尚无缓存，暂时无法打开链接中的文件夹。";
     } else {
       const params = new URLSearchParams({ drive: drive.id, path: targetPath, limit: "1400", depth: "7", t: String(Date.now()) });
-      try {
-        tree = await fetchJson(`/api/disk-usage/tree?${params}`, { signal: request.signal });
-      } catch (error) {
-        if (request.signal.aborted || !fallbackToRoot || targetPath === drive.root || ![400, 403, 404].includes(error.status)) throw error;
-        params.set("path", drive.root);
-        tree = await fetchJson(`/api/disk-usage/tree?${params}`, { signal: request.signal });
-        message = "当前缓存中已无法打开该文件夹，已返回磁盘根目录。";
-      }
+      tree = await readCache(async signal => {
+        try {
+          return await api(`/api/disk-usage/tree?${params}`, { signal });
+        } catch (error) {
+          if (signal.aborted || !fallbackToRoot || targetPath === drive.root || ![400, 403, 404].includes(error.status)) throw error;
+          params.set("path", drive.root);
+          message = "当前缓存中已无法打开该文件夹，已返回磁盘根目录。";
+          return api(`/api/disk-usage/tree?${params}`, { signal });
+        }
+      }, request.signal);
+      requireCacheData((!tree?.drive || tree.drive.id === drive.id) && validEntries(tree?.children)
+        && (tree.node === null ? tree.cache === null && !tree.children.length
+          : typeof tree.node?.path === "string" && tree.node.path && tree.node.path === tree.path));
     }
     if (!isCurrent()) return;
     settled = true;
@@ -267,7 +282,11 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
       setContentView("list");
       void searchCache(els.pathSearch.value.trim());
     }
-    showStatus(error.message, true);
+    showReadError(error.message, background ? null : () => {
+      const current = state.drives.find(item => item.id === drive.id);
+      if (!current) return loadSummary({ reloadChangedCache: true });
+      return loadTree(targetPath, { drive: current, historyMode, fallbackToRoot, search });
+    });
   } finally {
     if (treeRequest === request) {
       treeRequest = null;
@@ -647,11 +666,11 @@ function closePreview() {
 async function openSystemPath(item, action, driveId = state.selectedDriveId) {
   const report = beginPathAction();
   try {
-    await fetchJson("/api/disk-usage/open", {
+    const result = await api("/api/disk-usage/open", {
       method: "POST",
-      body: JSON.stringify({ action, driveId, path: item.path }),
-      headers: { "Content-Type": "application/json" }
+      body: { action, driveId, path: item.path }
     });
+    if (result?.ok !== true) throw new Error("未收到操作回执，请先检查文件夹是否已打开。");
     report(action === "reveal" ? `已定位：${item.name}` : `已打开：${item.name}`);
   } catch (error) {
     report(error.message, true);
@@ -680,10 +699,9 @@ async function refreshSelectedDrive() {
   renderScanStatus(drive);
   let failure;
   try {
-    const payload = await fetchJson("/api/disk-usage/refresh", {
+    const payload = await api("/api/disk-usage/refresh", {
       method: "POST",
-      body: JSON.stringify({ driveId: drive.id }),
-      headers: { "Content-Type": "application/json" }
+      body: { driveId: drive.id }
     });
     const task = payload?.task;
     if (!task?.scanId || !["scanning", "publishing", "complete", "failed"].includes(task.state)) {
@@ -857,6 +875,7 @@ function resetSearch() {
 }
 
 function updateSearch({ debounce = false } = {}) {
+  clearReadRetry();
   cancelSearch();
   resetSearch();
   hideContextMenu();
@@ -889,7 +908,7 @@ function renderSearchResult(result) {
     || left.path.localeCompare(right.path, "zh-CN"));
   const capped = items.length > SEARCH_LIMIT || available.some((outcome) => outcome.items.length === SEARCH_LIMIT);
   const status = [pending ? `已读取 ${available.length}/${result.drives.length} 块磁盘缓存，搜索中…` : `已读取 ${available.length}/${result.drives.length} 块磁盘缓存`];
-  if (failed.length) status.push(`读取失败：${failed.map(({ drive }) => drive.name).join("、")}`);
+  if (failed.length) status.push(`读取失败：${failed.map(({ drive, timeout }) => drive.name + (timeout ? "（超时）" : "")).join("、")}`);
   if (capped) status.push(`最多显示 ${SEARCH_LIMIT} 项`);
   els.searchFeedback.hidden = false;
   els.searchStatus.textContent = status.join(" · ");
@@ -899,7 +918,7 @@ function renderSearchResult(result) {
   if (visible.length && previous?.length === visible.length && visible.every((item, index) => item === previous[index])) return;
   result.renderedItems = visible;
   renderEntries(visible, "搜索结果",
-    pending ? "正在搜索缓存…" : failed.length ? "已读取的缓存中没有匹配结果。" : "");
+    pending ? "正在搜索缓存…" : !available.length ? "缓存读取失败，请重试。" : failed.length ? "已读取的缓存中没有匹配结果。" : "");
 }
 
 function refreshSearchCaches() {
@@ -958,11 +977,13 @@ async function readSearchDrive(result, drive, read) {
   const params = new URLSearchParams({ drive: drive.id, q: result.query, limit: String(SEARCH_LIMIT), t: String(Date.now()) });
   let outcome;
   try {
-    const payload = await fetchJson(`/api/disk-usage/search?${params}`, { signal: read.signal });
-    const items = (payload.items || []).map((item) => ({ ...item, searchDrive: drive }));
+    const payload = await readCache(signal => api(`/api/disk-usage/search?${params}`, { signal }), read.signal);
+    requireCacheData(validEntries(payload?.items) && (!payload.drive || payload.drive.id === drive.id)
+      && (payload.query == null || payload.query === result.query));
+    const items = payload.items.map(item => ({ ...item, searchDrive: drive }));
     outcome = { drive, items };
-  } catch {
-    outcome = { drive, failed: true };
+  } catch (error) {
+    outcome = { drive, failed: true, timeout: error?.name === "TimeoutError" };
   }
   result.reads.delete(drive.id);
   if (searchResult !== result) return;
@@ -1085,11 +1106,44 @@ function showStatus(message, isError = false) {
   els.scanStatus.classList.toggle("is-error", isError);
 }
 
-async function fetchJson(url, options = {}) {
-  const response = await fetch(url, options);
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(payload.error || `请求失败：${response.status}`), { status: response.status });
-  return payload;
+function readCache(load, parentSignal) {
+  // A timeout fails one read. Its owner must remain live to offer retry
+  // and let waiting drives use the newly available search slot.
+  return readWithTimeout(new AbortController(), load, { parentSignal, timeoutMessage: "磁盘缓存读取超时，请重试。" });
+}
+
+function requireCacheData(valid) {
+  if (!valid) throw new Error("磁盘缓存返回的数据不完整，请重试。");
+}
+
+function validEntries(items) {
+  return Array.isArray(items) && items.every(item => typeof item?.path === "string" && item.path
+    && typeof item.name === "string" && Number.isFinite(item.size) && typeof item.isDirectory === "boolean"
+    && (item.extension == null || typeof item.extension === "string")
+    && (item.treemapChildren == null || validEntries(item.treemapChildren)));
+}
+
+function clearReadRetry() {
+  if (els.scanStatus.querySelector("button")) renderScanStatus(selectedDrive());
+}
+
+function showReadError(message, retry) {
+  showStatus(message, true);
+  if (!retry) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary-button";
+  button.textContent = "重试读取";
+  button.addEventListener("click", async () => {
+    if (!button.isConnected || button.disabled) return;
+    const focused = document.activeElement === button;
+    button.disabled = true;
+    await retry();
+    if (focused && document.activeElement === document.body) {
+      (els.scanStatus.querySelector("button") || els.driveGrid.querySelector('[aria-pressed="true"]'))?.focus({ preventScroll: true });
+    }
+  });
+  els.scanStatus.append(button);
 }
 
 function formatBytes(bytes) {

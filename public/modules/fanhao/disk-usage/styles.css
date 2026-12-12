@@ -198,6 +198,7 @@ button:disabled { cursor: wait; opacity: .55; }
 }
 .scan-status:not(:empty) { padding-top: 5px; padding-bottom: 5px; border-bottom: 1px solid #d9eae3; }
 .scan-status.is-error { background: #fff2ef; color: #a53c2f; }
+.scan-status .secondary-button { min-height: 32px; margin-inline-start: 8px; padding: 4px 10px; font-size: inherit; }
 
 .folder-summary {
   display: grid;

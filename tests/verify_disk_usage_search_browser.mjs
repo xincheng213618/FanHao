@@ -139,6 +139,115 @@ const server = createServer(async (request, response) => {
   createReadStream(target).pipe(response);
 });
 
+async function verifyDiskReadRecovery(browser, href) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const epoch = Date.parse("2026-12-13T00:00:00Z");
+  await page.clock.install({ time: epoch });
+  await page.clock.pauseAt(epoch + 60_000);
+  await page.addInitScript(() => {
+    const fetchOriginal = window.fetch.bind(window);
+    const reads = window.diskReads = [], holds = window.diskHolds = [];
+    window.fetch = async (input, options = {}) => {
+      const url = new URL(input, location.href);
+      if (!url.pathname.startsWith("/api/disk-usage/")) return fetchOriginal(input, options);
+      const action = url.pathname.split("/").at(-1), drive = url.searchParams.get("drive");
+      const method = options.method || "GET";
+      const attempt = 1 + reads.filter(row => row.action === action && row.drive === drive).length;
+      reads.push({ action, drive, method, attempt });
+      if (method !== "GET") throw new Error("cache retry must be read-only");
+      const stall = body => {
+        const pending = Promise.withResolvers();
+        holds.push({ signal: options.signal, release: () => pending.resolve(body) });
+        return pending.promise; // Simulate a transport ignoring cancellation.
+      };
+      if (action === "summary") {
+        if (attempt === 1) return stall(Response.json({ drives: [] }));
+        if (attempt === 2) return Response.json({ drives: [null] });
+      }
+      if (action === "tree" && drive === "B") {
+        if (attempt === 1) {
+          const response = Response.json({});
+          response.json = () => stall({ children: [], path: "B:/late", node: { path: "B:/late" } });
+          return response;
+        }
+        if (attempt === 2) return Response.json({ drive: { id: "A" }, children: [], path: "A:/", node: { path: "A:/" } });
+      }
+      if (action !== "search") return fetchOriginal(input, options);
+      const row = { name: drive + ".txt", path: drive + ":/result.txt", size: 123, isDirectory: false };
+      if (["A", "B", "C"].includes(drive)) {
+        if (attempt === 1) return stall(Response.json({ items: [{ ...row, name: "late.txt" }] }));
+        if (attempt === 2) {
+          if (drive === "A") return new Response('{"items":[');
+          if (drive === "B") return Response.json({ items: [null] });
+          return Response.json({ drive: { id: "D" }, query: "wrong", items: [row] });
+        }
+      }
+      return Response.json({ drive: { id: drive }, query: url.searchParams.get("q"), items: drive === "E" ? [] : [row] });
+    };
+  });
+  try {
+    await page.goto(href);
+    const status = page.locator("#scanStatus"), retry = status.getByRole("button");
+    const selected = () => page.locator('.drive-card[aria-pressed="true"]').getAttribute("data-drive-id");
+    const expire = async count => {
+      await page.waitForFunction(count => diskHolds.length === count, count);
+      await page.clock.fastForward(14_999);
+      assert.equal(await page.evaluate(() => diskHolds.at(-1).signal?.aborted), false);
+      await page.clock.fastForward(2);
+      assert.equal(await page.evaluate(() => diskHolds.every(hold => hold.signal?.aborted)), true,
+        "the deadline must retire stalled transports even if they ignore abort");
+    };
+    await expire(1);
+    assert.match(await status.textContent(), /超时/);
+    assert.equal(await retry.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth && rect.height >= 32;
+    }), true, "the read-only retry must fit on a narrow screen");
+    await retry.click();
+    await page.waitForFunction(() => document.querySelector("#scanStatus").textContent.includes("不完整"));
+    assert.equal(await retry.evaluate(button => document.activeElement === button), true);
+    await retry.click();
+    await page.locator(".drive-card[aria-pressed=true]").waitFor();
+    await page.locator('[data-drive-id="B"]').click();
+    await expire(2);
+    assert.equal(await selected(), "A");
+    assert.equal(await page.locator("#pathSearch").isEnabled(), true);
+    assert.equal(await page.locator("#treemap").getAttribute("aria-busy"), null);
+    await retry.click();
+    await page.waitForFunction(() => document.querySelector("#scanStatus").textContent.includes("不完整"));
+    assert.equal(await selected(), "A", "a foreign tree must not replace the working folder");
+    await retry.click();
+    await page.locator('[data-drive-id="B"][aria-pressed=true]').waitFor();
+    await page.locator("#searchScope").selectOption("all");
+    await page.locator("#pathSearch").fill("slots");
+    await page.clock.fastForward(281);
+    await expire(5);
+    const searchRetry = page.locator("#searchRetry");
+    await searchRetry.waitFor();
+    assert.match(await page.locator("#searchStatus").textContent(), /2\/5/);
+    assert.match(await page.locator("#searchStatus").textContent(), /超时/);
+    const names = () => page.locator("#entryList .entry-name").allTextContents();
+    assert.deepEqual(await names(), ["D.txt"], "waiting drives must get a slot after the first three time out");
+    await searchRetry.click();
+    await page.waitForFunction(() => diskReads.filter(read => read.action === "search").length === 8 && !document.querySelector("#searchRetry").hidden);
+    assert.deepEqual(await names(), ["D.txt"], "bad JSON, rows and foreign results must stay retryable");
+    await searchRetry.click();
+    await page.waitForFunction(() => document.querySelector("#searchStatus").textContent.includes("5/5"));
+    await page.evaluate(() => diskHolds.forEach(hold => hold.release()));
+    await page.clock.runFor(50);
+    assert.deepEqual(await names(), ["A.txt", "B.txt", "C.txt", "D.txt"]);
+    assert.equal(await selected(), "B");
+    assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("path"), null);
+    assert.deepEqual(await page.evaluate(() => diskReads.filter(row => row.action === "search").map(row => row.drive)),
+      ["A", "B", "C", "D", "E", "A", "B", "C", "A", "B", "C"]);
+    assert.equal(await page.evaluate(() => diskReads.every(row => row.method === "GET")), true);
+    assert.deepEqual(errors, []);
+    console.log("PASS disk reads: summary and folder retries, body timeout, three blocked slots, partial search and late transport");
+  } finally { await page.close(); }
+}
+
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
@@ -149,6 +258,7 @@ try {
   ].find(existsSync);
   assert.ok(executablePath, "Chrome or Chromium is required for the disk cache search fixture");
   browser = await chromium.launch({ executablePath });
+  await verifyDiskReadRecovery(browser, `http://127.0.0.1:${server.address().port}/disk-usage`);
   const page = await browser.newPage({ viewport: { width: 1150, height: 840 } });
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -327,5 +437,6 @@ try {
   releaseArchiveTail.resolve();
   releaseHealthyPublication.resolve();
   await browser?.close();
+  server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
 }
