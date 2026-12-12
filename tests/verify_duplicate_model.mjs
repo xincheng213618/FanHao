@@ -171,6 +171,17 @@ check("date-number releases with different explicit suppliers stay separate", ()
   assert.equal(result.groups.length, 0);
   group("1Pondo-010123-001.mp4", "1Pondo-010123_001.mkv", "1PONDO-010123-001");
 });
+check("numeric database ids break path aliases and tied files sort by numeric path", () => {
+  const input = [
+    row("ABC-123.mp4", { id: "10", path: "G:/row-2/ABC-123.mp4", size: 500 }),
+    row("ABC-123.mp4", { id: "3", path: "G:/row-10/ABC-123.mp4" }),
+    row("ABC-123.mp4", { id: "2", path: "g:/ROW-2/abc-123.mp4" })
+  ];
+  for (const rows of [input, input.toReversed()]) {
+    const files = buildDuplicateGroups(rows).groups[0].files;
+    assert.deepEqual(files.map(file => file.id), ["2", "3"]);
+  }
+});
 check("Windows logical paths are deduplicated before grouping", () => {
   const a = row("ABC-123.mp4", { id: "1", path: "G:\\Collection\\ABC-123.mp4", size: 200 });
   const same = row("ABC-123.mp4", { id: "2", path: "g:/collection/./ABC-123.mp4", size: 999 });
@@ -202,7 +213,7 @@ check("largest and longest are independent cached facts", () => {
   assert.equal(longest.probe.videoCodec, "hevc");
 });
 check("unprobed resolution labels explicitly identify filename evidence", () => {
-  for (const [name, label] of [["ABC-123-4K.mp4", "文件名 4K"], ["ABC-123-2160p.mp4", "文件名 4K"], ["ABC-123-1080p.mp4", "文件名 1080P"], ["ABC-123.mp4", "未知"]]) {
+  for (const [name, label] of [["ABC-123-4K.mp4", "文件名 4K"], ["ABC-123-2160p.mp4", "文件名 4K"], ["ABC-123-４Ｋ.mp4", "文件名 4K"], ["ABC-123-4K.mkv.mp4", "文件名 4K"], ["ABC-123-1080p.mp4", "文件名 1080P"], ["ABC-123.mp4", "未知"]]) {
     const found = group(name, name.replace(/\.mp4$/, ".mkv"), "ABC-123");
     assert(found.files.every(file => file.resolutionLabel === label && file.duration === null));
   }

@@ -6,7 +6,9 @@ import { deriveWorkTraits } from "../../../../../lib/work-traits.js";
 const MAX = Number.MAX_SAFE_INTEGER;
 const MEDIA_EXTENSION = /\.(?:mp4|mkv|avi|mov|wmv|m4v|ts|m2ts|webm|flv|mpg|mpeg|vob|iso)$/i;
 const PART_NAMES = { whole: "未标分卷", A: "A卷", B: "B卷", upper: "上部", middle: "中部", lower: "下部" };
-const stableCompare = (a, b) => String(a).localeCompare(String(b), "en", { numeric: true });
+const stableCompare = new Intl.Collator("en", { numeric: true }).compare;
+const resolutionPatterns = ["8K", "1440P", "1080P", "720P", "480P"].map(token =>
+  [token, new RegExp(`(?:^|[^A-Z0-9])${token}(?=$|[^A-Z0-9])`, "i")]);
 const sum = values => { const total = values.reduce((acc, value) => acc + BigInt(value), 0n); return Number(total > BigInt(MAX) ? BigInt(MAX) : total); };
 const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const basename = value => path.win32.basename(String(value || ""));
@@ -148,17 +150,18 @@ function releaseFor(row) {
   // Date-number releases are reused by different suppliers. An explicit
   // supplier is part of their identity; a bare date cannot prove equivalence.
   const supplier = /(?:^|[^A-Z0-9])(CARIBBEANCOMPR|CARIBBEANCOM|1PONDO|10MUSUME|PACOPACOMAMA)(?=$|[^A-Z0-9])/i.exec(`${basename(row.name || row.path)} ${row.code || ""}`);
-  return { code: /^\d{6}-\d{2,4}$/.test(code) && supplier ? `${supplier[1].toUpperCase()}-${code}` : code, part, parsed: filename, codeSource };
+  return { code: /^\d{6}-\d{2,4}$/.test(code) && supplier ? `${supplier[1].toUpperCase()}-${code}` : code, part, codeSource };
 }
 
-function resolution(row) {
+function resolution(row, name, nameTraits) {
   const width = Number(row.probe?.width), height = Number(row.probe?.height);
   if (Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0) return `${width}×${height}（缓存探测）`;
-  const stem = basename(row.name || row.path).normalize("NFKC").replace(MEDIA_EXTENSION, "");
-  const traits = deriveWorkTraits({ videos: [{ name: stem }] });
+  const normalized = name.normalize("NFKC"), stem = normalized.replace(MEDIA_EXTENSION, "");
+  // Trait detection strips one extension. Preserve the original normalized
+  // stem check for compatibility characters or a second media extension.
+  const traits = normalized === name && !MEDIA_EXTENSION.test(stem) ? nameTraits : deriveWorkTraits({ videos: [{ name: stem }] });
   if (traits.flags.quality4k) return "文件名 4K";
-  for (const token of ["8K", "1440P", "1080P", "720P", "480P"]) {
-    const pattern = new RegExp(`(?:^|[^A-Z0-9])${token}(?=$|[^A-Z0-9])`, "i");
+  for (const [token, pattern] of resolutionPatterns) {
     const match = pattern.exec(stem);
     if (match && !/[A-Z]{2,12}-$/.test(stem.slice(0, match.index + match[0].length - token.length).toUpperCase())) return `文件名 ${token}`;
   }
@@ -166,17 +169,18 @@ function resolution(row) {
 }
 
 function presentedFile(row) {
-  const traits = deriveWorkTraits({ videos: [{ name: basename(row.name || row.path) }] });
+  const name = basename(row.name || row.path);
+  const traits = deriveWorkTraits({ videos: [{ name }] });
   const editionLabels = traits.editions.filter(item => !/^(?:quality|format)/.test(item.key)).map(item => `${item.label}（名称/编号）`);
-  if (/(?:^|[^A-Z0-9])CENSORED(?=$|[^A-Z0-9])|有[码碼]/i.test(basename(row.name || row.path))) editionLabels.push("有码（文件名）");
+  if (/(?:^|[^A-Z0-9])CENSORED(?=$|[^A-Z0-9])|有[码碼]/i.test(name)) editionLabels.push("有码（文件名）");
   const number = Number(row.probe?.duration);
-  return { ...row, size: safeSize(row.size), editionLabels, resolutionLabel: resolution(row), duration: Number.isFinite(number) && number > 0 ? number : null };
+  return { ...row, size: safeSize(row.size), editionLabels, resolutionLabel: resolution(row, name, traits), duration: Number.isFinite(number) && number > 0 ? number : null };
 }
 
 export function buildDuplicateGroups(input = []) {
   const paths = new Map();
   const source = (Array.isArray(input) ? input : []).filter(row => row && typeof row === "object" && row.id != null && !isVrDuplicateFile(row))
-    .slice().sort((a, b) => stableCompare(a.id, b.id) || stableCompare(a.path, b.path));
+    .sort((a, b) => stableCompare(a.id, b.id) || stableCompare(a.path, b.path));
   for (const row of source) {
     const key = logicalPath(row.path);
     if (key && !paths.has(key)) paths.set(key, { ...row, size: safeSize(row.size) });
