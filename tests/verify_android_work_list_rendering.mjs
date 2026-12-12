@@ -208,6 +208,20 @@ async function more(fixture, count) {
   await fixture.page.bringToFront();
   await fixture.page.locator("#viewContent .load-more button").click(); await ready(fixture.page, count);
 }
+// Keep both pages at the top while comparing construction costs. Scrolling to
+// every button also reloads covers as the frozen renderer rebuilds the grid.
+// verifyNativeSurface exercises scrolling, cover activation and focus separately.
+async function moreAtTop({ page }, count) {
+  await page.bringToFront();
+  const focused = await page.locator("#viewContent .load-more button").evaluate(button => {
+    button.focus({ preventScroll: true });
+    return document.activeElement === button && !button.disabled;
+  });
+  assert(focused, "the next prefix requires an enabled, focused More button");
+  await page.keyboard.press("Enter");
+  await ready(page, count);
+  assert.equal(await page.evaluate(() => scrollY), 0, "prefix comparison must keep the viewport at the top");
+}
 function hold(fixture, match, error = "") {
   let requested, release;
   const result = { match, error, used: false, requested: null, gate: new Promise(resolve => { release = resolve; }) };
@@ -893,7 +907,7 @@ async function verifyWorkLists() {
     await verifyFilterModel(next.page);
     compare(await snapshot(next.page), await snapshot(old.page), "actual entry initial complete DTO/DOM/header/facets");
     for (let page = 2; page <= 20; page++) {
-      await more(old, page * 48); await more(next, page * 48);
+      await moreAtTop(old, page * 48); await moreAtTop(next, page * 48);
       compare(await snapshot(next.page), await snapshot(old.page), `actual entry page ${page}`);
     }
     const measured = async fixture => ({ ...(await fixture.page.evaluate(() => ({ createdCards: __worksAudit.createdCards, createElementCalls: __worksAudit.createElementCalls,
