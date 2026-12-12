@@ -641,7 +641,27 @@ try {
   assert(requests.some(({ url }) => url.pathname === "/api/fanhao/duplicates" && url.searchParams.get("offset") === "50"), "global ordering must load metadata beyond the first API batch");
   assert(requests.some(({ url }) => url.pathname === "/api/fanhao/duplicates" && url.searchParams.get("refresh") === "1"), "initial page loading must request current filesystem availability");
   await group("g0").getByRole("button", { name: "忽略本组", exact: true }).click();
-  for (const first of ["g21", "g41", "g0"]) { await page.getByRole("button", { name: "下一页", exact: true }).click(); await group(first).waitFor(); }
+  const listParams = () => new URL(page.url()).searchParams;
+  for (const [number, first] of [[2, "g21"], [3, "g41"], [4, "g0"]]) {
+    await page.getByRole("button", { name: "下一页", exact: true }).click();
+    const heading = group(first).locator("h2");
+    await heading.waitFor();
+    const { top, bottom, height, focused } = await heading.evaluate(element => {
+      const { top, bottom } = element.getBoundingClientRect();
+      return { top, bottom, height: innerHeight, focused: element === document.activeElement };
+    });
+    assert.ok(top >= 0 && bottom <= height && focused, `paging must reveal the first heading, got ${top}..${bottom} focus=${focused}`);
+    assert.equal(listParams().get("page"), String(number));
+    if (number === 2) {
+      await page.reload();
+      await group(first).waitFor();
+      assert.equal(await page.locator("#pageLabel").textContent(), "第 2 / 4 页");
+      await page.getByRole("button", { name: "上一页", exact: true }).click();
+      assert.equal(listParams().has("page"), false);
+      assert.equal(await group("g20").locator("h2:focus").count(), 1);
+      await page.getByRole("button", { name: "下一页", exact: true }).click();
+    }
+  }
   assert.equal(await page.locator(".duplicate-group").count(), 1, "ignored groups remain after every pending group across metadata batches");
   await group("g0").getByRole("button", { name: "恢复本组比对", exact: true }).click(); await group("g60").waitFor();
   await page.goto(address); await group("g0").waitFor();
@@ -659,7 +679,10 @@ try {
   assert.equal(await queryInput.inputValue(), "j", "review shortcuts do not capture typing");
   assert.equal(await group("g20").count(), 1);
 
-  await page.goto(`${address}?review=g18`); await group("g18").waitFor();
+  await page.goto(`${address}?page=999&sort=total`); await group("g60").waitFor();
+  assert.equal(listParams().get("page"), "4", "stale list links clamp to the last visible page");
+  await page.goto(`${address}?page=4&review=g18`); await group("g18").waitFor();
+  assert.equal(listParams().has("page"), false, "review links follow the group instead of a stale page number");
   assert.equal(await page.locator("#reviewPosition").innerText(), "第 20 / 61 组");
   const catalogReads = () => requests.filter(({ url, method }) => method === "GET" && url.pathname === "/api/fanhao/duplicates").length;
   const readsBeforeReview = catalogReads();
@@ -677,6 +700,7 @@ try {
   assert.match(await page.locator("#pageLabel").innerText(), /第 2 \/ 4 页/);
   assert.equal(await group("g21").locator("h2").evaluate(heading => document.activeElement === heading), true);
   assert.equal(new URL(page.url()).searchParams.has("review"), false);
+  assert.equal(listParams().get("page"), "2", "leaving review preserves the active list page on reload");
 
   await page.goto(`${address}?review=g20`); await group("g20").waitFor();
   await page.setViewportSize({ width: 320, height: 650 });

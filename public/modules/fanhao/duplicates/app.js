@@ -19,6 +19,7 @@ const JOBS_KEY = "fanhao.duplicates.jobs.v1";
 const terminal = new Set(["complete", "cancelled", "failed"]);
 const fileStates = { pending: "等待校验", hashing: "正在读取完整文件", hashed: "已计算完整 SHA256", size_distinct: "大小不同，无需完整哈希", unavailable: "文件不可用", changed: "校验时文件已变化", same_file: "同一物理文件的路径引用" };
 const initialParams = new URLSearchParams(location.search);
+const initialPage = Number(initialParams.get("page"));
 const groupCodes = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
 const groupOrders = new Map([
   ["total", (a, b) => (Number(b.totalBytes) || 0) - (Number(a.totalBytes) || 0)],
@@ -29,7 +30,8 @@ const groupOrders = new Map([
 const reviewFilters = new Set(["all", "open", "unmarked", "kept", "ignored"]);
 let groupSort = groupOrders.has(initialParams.get("sort")) ? initialParams.get("sort") : "total";
 let reviewFilter = reviewFilters.has(initialParams.get("status")) ? initialParams.get("status") : "all";
-let query = initialParams.get("q") || "", offset = 0, total = 0, hasMore = false, loading = false, view = 0, active = true, listRequest = null;
+let offset = Number.isSafeInteger(initialPage) && initialPage > 1 ? (initialPage - 1) * PAGE_SIZE : 0;
+let query = initialParams.get("q") || "", total = 0, hasMore = false, loading = false, view = 0, active = true, listRequest = null;
 let reviewCursor = initialParams.has("review") ? { groupId: initialParams.get("review"), index: 0 } : null;
 let orderedGroups = [];
 let catalog = null;
@@ -77,13 +79,12 @@ function renderAfterDecision(id) {
   const wasReviewing = reviewCursor && groups.has(id);
   const oldPosition = activeControl ? [...elements.keys()].indexOf(id) : 0;
   renderPage();
-  if (reviewCursor && wasReviewing) { revealReviewGroup(); return; }
+  if (reviewCursor && wasReviewing) { revealFirstGroup(); return; }
   if (!activeControl) return;
   const replacement = [...(elements.get(id)?.querySelectorAll("[data-focus-key]") || [])]
     .find(control => control.dataset.focusKey === activeControl.dataset.focusKey && !control.disabled);
   const next = $("groups").children[Math.min(oldPosition, elements.size - 1)];
   const heading = (elements.get(id) || next)?.querySelector("h2");
-  if (!replacement && heading) heading.tabIndex = -1;
   (replacement || heading || $("reviewFilter")).focus({ preventScroll: Boolean(replacement) });
 }
 
@@ -259,7 +260,8 @@ function renderGroup(id) {
   const article = node("article", "", `duplicate-group${ignored ? " group-ignored" : ""}`); article.dataset.groupId = id;
   const header = node("header", "", "group-header"), heading = node("div", "", "group-heading"), code = node("div", "", "group-code-row");
   const groupTitle = node("h2", group.code || "未识别番号");
-  if (reviewCursor) { groupTitle.tabIndex = -1; groupTitle.dataset.focusKey = key("heading", id); }
+  groupTitle.tabIndex = -1;
+  groupTitle.dataset.focusKey = key("heading", id);
   code.append(groupTitle, chip(group.partLabel || "未标分卷"), chip(ignored ? "已忽略本组" : matches.length ? "本次校验内容一致" : "疑似重复", ignored ? "" : matches.length ? "verified" : "warning"));
   heading.append(code, node("p", group.title || "比较文件版本与媒体参数", "group-title"));
   const actions = node("div", "", "group-actions");
@@ -485,8 +487,8 @@ function renderPage() {
     reviewCursor.groupId = group?.id || "";
     offset = Math.floor(reviewCursor.index / PAGE_SIZE) * PAGE_SIZE;
   }
-  syncBrowseAddress();
   offset = Math.min(offset, Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE);
+  syncBrowseAddress();
   hasMore = offset + PAGE_SIZE < total;
   const visible = reviewCursor ? orderedGroups.slice(reviewCursor.index, reviewCursor.index + 1)
     : orderedGroups.slice(offset, offset + PAGE_SIZE);
@@ -503,6 +505,8 @@ function renderPage() {
 }
 function syncBrowseAddress() {
   const url = new URL(location.href);
+  if (!reviewCursor && offset > 0) url.searchParams.set("page", String(offset / PAGE_SIZE + 1));
+  else url.searchParams.delete("page");
   if (reviewCursor) url.searchParams.set("review", reviewCursor.groupId);
   else url.searchParams.delete("review");
   if (query) url.searchParams.set("q", query);
@@ -513,7 +517,7 @@ function syncBrowseAddress() {
   else url.searchParams.delete("sort");
   if (url.href !== location.href) history.replaceState(history.state, "", url);
 }
-function revealReviewGroup() {
+function revealFirstGroup() {
   $("results").scrollIntoView({ block: "start", behavior: "instant" });
   $("groups").querySelector("h2")?.focus({ preventScroll: true });
 }
@@ -526,15 +530,13 @@ function toggleReview() {
     if (catalog?.query === query && total) renderPage();
     else updatePaging();
     const heading = elements.get(groupId)?.querySelector("h2");
-    if (heading) {
-      heading.tabIndex = -1;
-      heading.focus();
-    } else $("reviewToggle").focus();
+    if (heading) heading.focus();
+    else $("reviewToggle").focus();
     return;
   }
   reviewCursor = { groupId: orderedGroups[offset].id, index: offset };
   renderPage();
-  revealReviewGroup();
+  revealFirstGroup();
 }
 function stepReview(step) {
   if (!reviewCursor || loading) return false;
@@ -542,7 +544,7 @@ function stepReview(step) {
   if (!next) return false;
   reviewCursor.groupId = next.id;
   renderPage();
-  revealReviewGroup();
+  revealFirstGroup();
   return true;
 }
 function setSearch(value) {
@@ -651,8 +653,14 @@ $("cleanup").addEventListener("click", async () => {
   } catch (error) { status.textContent = error.message || "索引清理失败，请重试。"; status.classList.add("error"); }
   finally { $("cleanup").disabled = false; $("cleanup").textContent = "清理失效索引"; }
 });
-$("previous").addEventListener("click", () => { if (loading || !total || offset <= 0) return; offset = Math.max(0, offset - PAGE_SIZE); renderPage(); });
-$("next").addEventListener("click", () => { if (loading || !hasMore) return; offset += PAGE_SIZE; renderPage(); });
+function stepPage(step) {
+  if (loading || reviewCursor || !total || (step < 0 ? offset <= 0 : !hasMore)) return;
+  offset += step * PAGE_SIZE;
+  renderPage();
+  revealFirstGroup();
+}
+$("previous").addEventListener("click", () => stepPage(-1));
+$("next").addEventListener("click", () => stepPage(1));
 window.addEventListener("pagehide", () => { active = false; listRequest?.abort(); stopPolling(); if ($("reviewExport").open) $("reviewExport").close(); });
 window.addEventListener("pageshow", (event) => { if (event.persisted) { active = true; load(); } });
 load({ force: true });
