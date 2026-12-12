@@ -31,8 +31,7 @@ function snapshot(record) {
   if (record.groupId === "g1") return { ...job, status: "failed", error: "测试读取失败，请检查文件是否可用", files: [{ id: group.files[0].id, status: "unavailable", error: "测试文件不可用" }], finishedAt: new Date().toISOString() };
   if (record.groupId === "g3") return { ...job, status: "complete", progressBytes: job.totalBytes, files: group.files.map((file, at) => ({ id: file.id, status: "hashed", sha256: at ? differentHash : hash })), matches: [{ fileIds: group.files.slice(0, 2).map((file) => file.id), bytes: size }] };
   if (record.groupId === "g5") return { ...job, status: "complete", progressBytes: job.totalBytes, files: [{ id: group.files[0].id, status: "hashed", sha256: hash }, { id: group.files[1].id, status: "same_file", sameAs: group.files[0].id }, { id: group.files[2].id, status: "size_distinct" }], matches: [] };
-  if (record.groupId === "g4") return { ...job, progressBytes: size, files: jobFiles(group, "hashing") };
-  if (record.reads >= 2) return { ...job, status: "complete", progressBytes: job.totalBytes, files: jobFiles(group, "hashed"), matches: [{ fileIds: group.files.slice(0, 2).map((file) => file.id), bytes: size }], finishedAt: new Date().toISOString() };
+  if (record.reads >= 2 && !record.holdOpen) return { ...job, status: "complete", progressBytes: job.totalBytes, files: jobFiles(group, "hashed"), matches: [{ fileIds: group.files.slice(0, 2).map((file) => file.id), bytes: size }], finishedAt: new Date().toISOString() };
   return { ...job, progressBytes: size, files: jobFiles(group, "hashing") };
 }
 const server = createServer(async (req, res) => {
@@ -76,7 +75,7 @@ const server = createServer(async (req, res) => {
     } else if (url.pathname.endsWith("/check")) {
       const original = sourceGroups.find((item) => item.id === body.groupId), group = { ...original, files: body.fileIds ? original.files.filter((file) => body.fileIds.includes(file.id)) : original.files };
       const job = { id: `job-${++sequence}`, status: "running", progressBytes: 0, totalBytes: size * 2, files: jobFiles(group, "pending"), matches: [], startedAt: new Date().toISOString(), cancelRequested: false };
-      jobs.set(job.id, { groupId: group.id, files: group.files, reads: 0, job }); payload = { job };
+      jobs.set(job.id, { groupId: group.id, files: group.files, reads: 0, holdOpen: group.id === "g4", job }); payload = { job };
     } else if (url.pathname.includes("/checks/")) {
       const id = url.pathname.split("/")[5], record = jobs.get(id);
       if (!record) { status = 404; payload = { error: "校验任务已失效" }; }
@@ -123,6 +122,14 @@ try {
   const group = (id) => page.locator(`.duplicate-group[data-group-id="${id}"]`);
   const exportDialog = page.getByRole("dialog", { name: "导出审阅清单" });
   const openExport = () => page.getByRole("button", { name: "导出审阅清单", exact: true }).click();
+  async function waitForRestoredChecks() {
+    // Rows mount before their saved checks load. Count all export requests only after those checks are terminal.
+    const ids = await page.locator(".duplicate-group").evaluateAll(rows => {
+      const saved = JSON.parse(sessionStorage.getItem("fanhao.duplicates.jobs.v1") || "{}");
+      return rows.map(row => row.dataset.groupId).filter(id => saved[id]);
+    });
+    for (const id of ids) await group(id).getByRole("button", { name: "重新校验文件内容", exact: true }).waitFor();
+  }
   async function exportCsv(includePaths = false) {
     assert.equal(await exportDialog.getByLabel("包含完整路径").isChecked(), false);
     if (includePaths) await exportDialog.getByLabel("包含完整路径").check();
@@ -454,9 +461,11 @@ try {
   await page.waitForFunction(() => !document.querySelector('[data-group-id="g4"] .group-error'));
   const heldJobId = [...jobs.values()].find((record) => record.groupId === "g4").job.id;
   await search("TEST-001", "g0"); const pollsBefore = pollCount(heldJobId); await page.waitForTimeout(1250); assert.equal(pollCount(heldJobId), pollsBefore, "changing filters stops old progress polling");
-  await search("TEST-005", "g4"); await page.waitForFunction(() => document.querySelector('[data-group-id="g4"] .hash-panel'));
+  await search("TEST-005", "g4"); await group("g4").locator(".hash-panel").getByRole("button", { name: "取消校验", exact: true }).waitFor();
   await page.goto(`http://127.0.0.1:${server.address().port}/blank`); const pollsOnExit = pollCount(heldJobId); await page.waitForTimeout(1250); assert.equal(pollCount(heldJobId), pollsOnExit, "leaving the page stops progress polling");
   assert.equal(requests.filter(({ url }) => url.pathname === `/api/fanhao/duplicates/checks/${heldJobId}/cancel`).length, 0, "leaving does not cancel a user-started server job");
+  // Let the synthetic server job complete on the next read instead of polling throughout later scenarios.
+  jobs.get(heldJobId).holdOpen = false;
   failList = true; await page.goto(address); await page.getByRole("button", { name: "重新读取候选", exact: true }).waitFor(); assert.equal(await page.locator(".duplicate-group").count(), 0);
   failList = false; await page.getByRole("button", { name: "重新读取候选", exact: true }).click(); await group("g0").waitFor(); assert.equal(await page.locator("#status.error").count(), 0);
   await page.getByRole("searchbox", { name: "搜索候选" }).fill("NO-MATCH"); await page.getByRole("button", { name: "搜索", exact: true }).click(); await page.locator("#status.empty").waitFor(); assert.equal(await page.locator(".duplicate-group").count(), 0);
@@ -601,6 +610,7 @@ try {
   await page.reload(); await group("g60").waitFor();
   assert.equal(await page.getByRole("searchbox", { name: "搜索候选" }).inputValue(), "TEST-061");
   assert.equal(await filter.inputValue(), "kept");
+  await waitForRestoredChecks();
   const filteredBefore = requests.length;
   await openExport();
   const filteredReport = await exportCsv();
@@ -610,6 +620,7 @@ try {
   sourceGroups[60].files[0].name = '=1+2,"fixture"\nline.mp4';
   await page.goto(address); await group("g59").waitFor();
   assert.equal(await group("g58").count(), 0, "fixture must export a marked group outside the mounted page");
+  await waitForRestoredChecks();
   const allBefore = requests.length;
   await openExport();
   const bounds = await exportDialog.boundingBox();
