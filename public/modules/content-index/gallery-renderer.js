@@ -46,6 +46,7 @@ const GALLERY_READER_IMAGE_CONCURRENCY = 4;
 const GALLERY_READER_PRELOAD_ABOVE = 900;
 const GALLERY_READER_PRELOAD_BELOW = 1400;
 const GALLERY_READER_ROOT_MARGIN = "900px 0px 1400px 0px";
+const GALLERY_READER_SETTLE_FRAMES = 3;
 const GALLERY_PHOTO_COVER_CONCURRENCY = 4;
 const GALLERY_PHOTO_COUNT_BATCH_SIZE = 24;
 const PHOTO_CONTROL_ICONS = {
@@ -2619,23 +2620,27 @@ function setupGalleryMoreAutoload(button) {
   galleryMoreScrollCleanup = cleanup;
 }
 
-function firstGalleryReaderFigureIndexAtLine(figures, line, includeBoundary = true, hint = -1, afterFigure = null) {
+function galleryReaderPositionAtLine(figures, line, includeBoundary = true, hint = -1, afterFigure = null) {
   // Reader figures occupy consecutive rows. Live geometry accounts for image
   // loads, width changes and appends without retaining old measurements.
-  let start = 0, end = figures.length;
+  let start = 0, end = figures.length, rect = null;
   const beforeLine = (index) => {
     const figure = figures[index];
     if (afterFigure && !(afterFigure.compareDocumentPosition(figure) & Node.DOCUMENT_POSITION_FOLLOWING)) return true;
-    const bottom = figure.getBoundingClientRect().bottom;
-    return bottom < line || (!includeBoundary && bottom === line);
+    const bounds = figure.getBoundingClientRect();
+    if (bounds.bottom < line || (!includeBoundary && bounds.bottom === line)) return true;
+    // The last upper bound is the selected row. Reuse its measurement for
+    // the reading offset rather than forcing another read on every scroll.
+    rect = bounds;
+    return false;
   };
   if (hint >= 0 && hint < end) {
     if (beforeLine(hint)) {
       start = hint + 1;
-      if (start === end || !beforeLine(start)) return start;
+      if (start === end || !beforeLine(start)) return { index: start, rect };
       start++;
     } else {
-      if (hint === 0 || beforeLine(hint - 1)) return hint;
+      if (hint === 0 || beforeLine(hint - 1)) return { index: hint, rect };
       end = hint - 1;
     }
   }
@@ -2644,11 +2649,15 @@ function firstGalleryReaderFigureIndexAtLine(figures, line, includeBoundary = tr
     if (beforeLine(middle)) start = middle + 1;
     else end = middle;
   }
-  return start;
+  return { index: start, rect };
 }
 
 function firstGalleryReaderFigureAtLine(figures, line, includeBoundary = true) {
-  return figures[firstGalleryReaderFigureIndexAtLine(figures, line, includeBoundary)] || null;
+  return figures[galleryReaderPositionAtLine(figures, line, includeBoundary).index] || null;
+}
+
+function galleryReaderReadingLine() {
+  return Math.max(1, window.innerHeight * 0.46);
 }
 
 function activateGalleryReaderImages(root) {
@@ -2670,13 +2679,22 @@ function activateGalleryReaderImages(root) {
   let progressFigureIndex = 0;
   let lastScrollY = window.scrollY;
   let scrollIntentUntil = 0;
-  let saveScrolledPage = false;
+  let scrollSaveFrames = 0;
+  const stopSavingScroll = () => {
+    scrollIntentUntil = 0;
+    scrollSaveFrames = 0;
+  };
+  let viewportAnchor = null;
+  let viewportWidth = window.innerWidth, viewportHeight = window.innerHeight;
   let progressFrame = null;
   const reportProgress = () => {
     if (galleryReaderRegistration !== registration || !root.isConnected) return;
-    const readingLine = Math.max(1, window.innerHeight * 0.46);
-    progressFigureIndex = Math.min(firstGalleryReaderFigureIndexAtLine(figures, readingLine, true, progressFigureIndex), figures.length - 1);
+    const readingLine = galleryReaderReadingLine();
+    const { index, rect } = galleryReaderPositionAtLine(figures, readingLine, true, progressFigureIndex);
+    progressFigureIndex = Math.min(index, figures.length - 1);
     const current = figures[progressFigureIndex];
+    viewportAnchor = rect?.height && window.scrollY > 0 && (index > 0 || rect.top <= readingLine)
+      ? { target: current, ratio: Math.max(0, (readingLine - rect.top) / rect.height) } : null;
     const currentIndex = Math.max(1, Number(current?.dataset.imageIndex || 1));
     const totalCount = Math.max(currentIndex, Number(root.dataset.totalCount || figures.length));
     const toolbar = root.parentElement?.querySelector(".gallery-reader-toolbar");
@@ -2688,11 +2706,16 @@ function activateGalleryReaderImages(root) {
     if (progress.dataset.currentIndex !== indexValue) progress.dataset.currentIndex = indexValue;
     if (progress.textContent !== progressText) progress.textContent = progressText;
     if (toolbar.style.getPropertyValue("--reader-progress") !== progressValue) toolbar.style.setProperty("--reader-progress", progressValue);
-    if (saveScrolledPage && currentIndex !== previousPage && !galleryPagerCleanup && !galleryReaderWidthRestore && root.isConnected) {
+    if (scrollSaveFrames && currentIndex !== previousPage && !galleryPagerCleanup && !galleryReaderWidthRestore && root.isConnected) {
       rememberPosition?.(currentIndex);
     }
-    saveScrolledPage = false;
     previousPage = currentIndex;
+    // A slow image can change the visible page after the input window ends.
+    // Its settle callback wakes progress again, without polling the network.
+    if (scrollSaveFrames && !activeGalleryReaderImageLoads) {
+      scrollSaveFrames--;
+      if (scrollSaveFrames) requestProgress();
+    }
   };
   const requestProgress = () => {
     if (progressFrame !== null) return;
@@ -2701,7 +2724,8 @@ function activateGalleryReaderImages(root) {
       reportProgress();
     });
   };
-  const cancelWidthRestoreForInput = (event) => {
+  const handleReaderLayoutInput = (event) => {
+    if (event.type === "focusin" || event.type === "pointerdown" || event.type === "keydown") stopSavingScroll();
     if (galleryReaderWidthRestore?.viewer !== root) return;
     const target = event.target instanceof Element ? event.target : null;
     if (event.type === "keydown") {
@@ -2713,7 +2737,7 @@ function activateGalleryReaderImages(root) {
     galleryReaderWidthRestore = null;
   };
   const widthInputTypes = ["wheel", "touchmove", "pointerdown", "keydown", "focusin"];
-  for (const type of widthInputTypes) window.addEventListener(type, cancelWidthRestoreForInput, { passive: true });
+  for (const type of widthInputTypes) window.addEventListener(type, handleReaderLayoutInput, { passive: true });
   const captureScrollIntent = (event) => {
     if (!event.isTrusted || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || galleryPagerCleanup) return;
     if (event.type === "keydown") {
@@ -2728,14 +2752,42 @@ function activateGalleryReaderImages(root) {
   const progressInputTypes = ["wheel", "touchmove", "pointerdown", "keydown"];
   if (rememberPosition) for (const type of progressInputTypes) window.addEventListener(type, captureScrollIntent, { passive: true });
   const onScroll = () => {
-    if (rememberPosition && window.scrollY !== lastScrollY && performance.now() <= scrollIntentUntil) saveScrolledPage = true;
+    // Direct jumps can move beyond the preload window without a wheel or
+    // pointer event. A late decode must not pull the reader back to that row.
+    const pending = galleryReaderWidthRestore;
+    if (pending?.viewer === root && pending.anchor.ratio != null && window.scrollY !== lastScrollY
+        && viewportWidth === window.innerWidth && viewportHeight === window.innerHeight
+        && !galleryReaderFigureNearViewport(pending.anchor.target)) galleryReaderWidthRestore = null;
+    if (rememberPosition && window.scrollY !== lastScrollY) {
+      if (performance.now() <= scrollIntentUntil) scrollSaveFrames = GALLERY_READER_SETTLE_FRAMES;
+      else if (scrollSaveFrames && viewportAnchor && !galleryReaderFigureNearViewport(viewportAnchor.target)) stopSavingScroll();
+    }
     lastScrollY = window.scrollY;
+    requestProgress();
+  };
+  const onResize = () => {
+    if (viewportWidth !== window.innerWidth || viewportHeight !== window.innerHeight) {
+      viewportWidth = window.innerWidth;
+      viewportHeight = window.innerHeight;
+      // Layout may emit a scroll before the last wheel gesture has expired.
+      stopSavingScroll();
+      if (galleryReaderWidthRestore) galleryReaderWidthRestore.resize?.();
+      else if (!galleryPagerCleanup && viewportAnchor) restoreGalleryReaderScrollAnchor(viewportAnchor, root);
+    }
+    requestProgress();
+  };
+  const onImageSizeChange = () => {
+    // Placeholder heights can change the visible page without a scroll event.
+    if (scrollSaveFrames) scrollSaveFrames = GALLERY_READER_SETTLE_FRAMES;
+    galleryReaderWidthRestore?.geometryChanged?.();
     requestProgress();
   };
   let checkNewFigures = null;
   const registration = {
     root,
     figures,
+    stopSavingScroll,
+    onImageSizeChange,
     register(newFigures) {
       figures.push(...newFigures);
       if (galleryReaderObserver) for (const figure of newFigures) galleryReaderObserver.observe(figure);
@@ -2744,14 +2796,19 @@ function activateGalleryReaderImages(root) {
     }
   };
   galleryReaderRegistration = registration;
+  // content-visibility can resolve an intrinsic placeholder in a later layout,
+  // after the image's load event. Observe the grid, not every individual page.
+  const geometryObserver = typeof ResizeObserver === "function" ? new ResizeObserver(onImageSizeChange) : null;
+  geometryObserver?.observe(root);
   window.addEventListener("scroll", onScroll, { passive: true });
-  window.addEventListener("resize", requestProgress);
+  window.addEventListener("resize", onResize);
   galleryReaderScrollCleanup = () => {
+    geometryObserver?.disconnect();
     if (progressFrame !== null) window.cancelAnimationFrame(progressFrame);
     progressFrame = null;
     window.removeEventListener("scroll", onScroll);
-    window.removeEventListener("resize", requestProgress);
-    for (const type of widthInputTypes) window.removeEventListener(type, cancelWidthRestoreForInput);
+    window.removeEventListener("resize", onResize);
+    for (const type of widthInputTypes) window.removeEventListener(type, handleReaderLayoutInput);
     if (rememberPosition) for (const type of progressInputTypes) window.removeEventListener(type, captureScrollIntent);
   };
   reportProgress();
@@ -2798,7 +2855,7 @@ function activateGalleryReaderImages(root) {
       retire(figure);
       retiredAbove = figure;
     }
-    firstNearIndex = firstGalleryReaderFigureIndexAtLine(figures, upper, true, firstNearIndex, retiredAbove);
+    firstNearIndex = galleryReaderPositionAtLine(figures, upper, true, firstNearIndex, retiredAbove).index;
     const near = new Set();
     for (let index = firstNearIndex; index < figures.length; index++) {
       const figure = figures[index];
@@ -2898,6 +2955,7 @@ function drainGalleryReaderImageQueue() {
         if (retry) retry.hidden = false;
       }
       drainGalleryReaderImageQueue();
+      galleryReaderRegistration?.onImageSizeChange();
       onSettled?.(loaded);
     };
     const onLoad = () => settle(true);
@@ -2930,6 +2988,7 @@ function releaseGalleryReaderFigure(figure) {
   if (!img?.hasAttribute("src")) return;
   img.removeAttribute("src");
   figure.classList.remove("loaded");
+  galleryReaderRegistration?.onImageSizeChange();
 }
 
 function createGalleryCard(item, options = {}) {
@@ -4396,7 +4455,7 @@ async function loadPhotoReaderImages(limit) {
 }
 
 function captureGalleryReaderScrollAnchor(viewer) {
-  if (galleryReaderWidthRestore?.viewer === viewer) return galleryReaderWidthRestore.anchor;
+  if (galleryReaderWidthRestore?.viewer === viewer && galleryReaderWidthRestore.anchor.ratio == null) return galleryReaderWidthRestore.anchor;
   const figures = galleryReaderRegistration?.root === viewer ? galleryReaderRegistration.figures
     : [...viewer.querySelectorAll(".gallery-reader-figure[data-image-index]")];
   const first = figures[0], firstRect = first?.getBoundingClientRect();
@@ -4416,13 +4475,36 @@ function restoreGalleryReaderScrollAnchor(anchor, viewer, { waitForImage = false
     if (owner.generation !== galleryReaderImageGeneration || !viewer.isConnected || state.activeView !== "gallery"
         || els.workGrid.querySelector(".gallery-reader-images") !== viewer) return;
     if (target.parentElement !== viewer) return;
-    window.scrollBy({ top: target.getBoundingClientRect().top - Number(anchor.top || 0), behavior: "auto" });
+    const rect = target.getBoundingClientRect();
+    const top = anchor.ratio == null ? Number(anchor.top || 0) : galleryReaderReadingLine() - rect.height * anchor.ratio;
+    window.scrollBy({ top: rect.top - top, behavior: "auto" });
     // Native scroll anchoring may still adjust the viewport after the decode correction.
     if (verify) window.requestAnimationFrame(() => align(true, false));
+    return true;
   };
+  if (anchor.ratio != null) {
+    // Neighboring photos can be decoded or released after the target has
+    // settled. Allow the viewport loader and native scroll anchor to catch up.
+    // A slow network request wakes the adjustment on settlement, without polling.
+    let queued = false, quietFrames = 0;
+    const scheduleAlignment = () => {
+      if (queued) return;
+      queued = true;
+      window.requestAnimationFrame(() => {
+        queued = false;
+        if (!align(false)) return;
+        if (++quietFrames < GALLERY_READER_SETTLE_FRAMES) scheduleAlignment();
+        else if (!activeGalleryReaderImageLoads) galleryReaderWidthRestore = null;
+      });
+    };
+    owner.geometryChanged = () => { quietFrames = 0; scheduleAlignment(); };
+    owner.resize = () => { align(false); owner.geometryChanged(); };
+    owner.resize();
+    return;
+  }
   const schedule = finish => window.requestAnimationFrame(() => window.requestAnimationFrame(() => align(finish)));
   const image = waitForImage && target.querySelector("img");
-  if (image && !target.classList.contains("loaded")) {
+  if (image && !target.classList.contains("loaded") && !target.classList.contains("failed")) {
     // A fresh archive starts with placeholder geometry. Keep this anchor
     // through the target's decode unless newer input has retired it.
     const settle = () => {
@@ -4675,6 +4757,7 @@ function reopenPhotoArchivePager(album, { index, zoom, jump }, images = album.im
 function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "", options = {}) {
   let list = (images || []).filter((image) => image?.url);
   if (!list.length) return;
+  galleryReaderRegistration?.stopSavingScroll();
   galleryPagerGeneration += 1;
   closeGalleryImagePager();
   const opener = document.activeElement;

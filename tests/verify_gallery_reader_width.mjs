@@ -6,8 +6,9 @@ import { runGalleryReaderFixture } from "./verify_web_gallery_requests.mjs";
 // DOM work and node identity are deterministic; loaded first-image requests,
 // in-flight startup gating and later navigation/input ownership are observable.
 const source = fs.readFileSync(new URL("../public/modules/content-index/gallery-renderer.js", import.meta.url), "utf8");
-assert.equal((await runGalleryReaderFixture({ casePattern: "reader width" })).checks, 5);
+assert.equal((await runGalleryReaderFixture({ casePattern: "reader width" })).checks, 10);
 for (const control of [
+  { name: "live viewport correction", marker: "else if (!galleryPagerCleanup && viewportAnchor) restoreGalleryReaderScrollAnchor(viewportAnchor, root);", replacement: "", pattern: "reader width live viewport retains photo, ratio and stored position observer", failure: /changing the viewport must retain the current photo|rotation must keep the reading line/ },
   { name: "in-place width update", marker: '    viewer.classList.toggle("fit-width", fitWidth);', replacement: '    renderGalleryView();\n    viewer.classList.toggle("fit-width", fitWidth);', pattern: "reader width 1000", failure: /width switching must preserve mounted images/ },
   { name: "width anchor ownership", marker: "if (galleryReaderWidthRestore !== owner) return;", replacement: "", pattern: "reader width delayed anchors", failure: /new wheel intent must cancel the old width anchor/ },
   { name: "deep width anchor search", marker: "const target = firstGalleryReaderFigureAtLine(figures, 0, false);", replacement: "const target = figures.find(figure => figure.getBoundingClientRect().bottom > 0);", pattern: "reader width deep anchor", failure: /capturing a deep width anchor must not read the preceding figures/ }
@@ -16,4 +17,4 @@ for (const control of [
   await assert.rejects(() => runGalleryReaderFixture({ casePattern: control.pattern, sourceOverrides: { "/modules/content-index/gallery-renderer.js": source.replace(control.marker, control.replacement) } }), { name: "AssertionError", message: control.failure });
   console.log(`PASS negative control detects missing ${control.name}`);
 }
-console.log("Gallery reader width passed (5 browser cases and 3 behavior negative controls)");
+console.log("Gallery reader width passed (10 browser cases and 4 behavior negative controls)");

@@ -3411,6 +3411,106 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         }
       } finally { await page.close(); }
     });
+    for (const observer of [true, false]) await run(`reader width live viewport retains photo, ratio and stored position ${observer ? "observer" : "fallback"}`, async () => {
+      const page = await newPage({ real: true, observer, clock: true });
+      const delayed = Promise.withResolvers();
+      let waitForScroll = false;
+      // Network idle can precede an observer callback or a cached image's
+      // decode. Wait for the grid itself, independently of progress UI/storage.
+      const settleLayout = () => page.evaluate(async () => {
+        const root = document.querySelector(".gallery-reader-images");
+        let previous, stable = 0;
+        for (let frame = 0; frame < 240; frame++) {
+          await new Promise(requestAnimationFrame);
+          const layout = [scrollY, root.scrollHeight, ...Array.from(root.querySelectorAll(".loaded"), node => node.dataset.imageIndex)].join("/");
+          stable = layout === previous && !root.querySelector("[data-gallery-loading], [data-gallery-queued]") ? stable + 1 : 0;
+          if (stable >= 5) return;
+          previous = layout;
+        }
+        throw new Error("photo grid did not settle");
+      });
+      const position = () => page.evaluate(() => {
+        const line = innerHeight * .46;
+        const current = [...document.querySelectorAll(".gallery-reader-figure")].find(figure => figure.getBoundingClientRect().bottom >= line);
+        const rect = current.getBoundingClientRect();
+        const saved = JSON.parse(localStorage.getItem("fanhao.photo.readingPositions.v1:guest") || "[]")[0];
+        return { index: Number(current.dataset.imageIndex), ratio: (line - rect.top) / rect.height,
+          shown: Number(document.querySelector(".gallery-reader-progress").dataset.currentIndex), stored: saved?.page };
+      });
+      try {
+        await mockReadingArchive(page, { revision: "1".repeat(24), total: 40 });
+        await page.route(/\/synthetic\/A\/\d+\.svg(?:\?|$)/, async route => {
+          if (waitForScroll) await delayed.promise;
+          await route.continue();
+        });
+        await clickAlbum(page, "A"); await readerTitle(page, "Album A");
+        await settleLayout();
+        waitForScroll = true;
+        await page.mouse.move(290, 410); await page.mouse.wheel(0, 7500);
+        await page.waitForFunction(() => scrollY > 5000 && document.querySelector(".gallery-reader-figure[data-gallery-loading]"), null, { timeout: 5000 });
+        await tick(page); await page.clock.fastForward(1600);
+        delayed.resolve();
+        await settleLayout();
+        const before = await position();
+        assert(before.index > 2 && before.index < 35);
+        assert.equal(before.shown, before.index, "the toolbar must catch up after neighboring images settle");
+        assert.equal(before.stored, before.index, "the saved photo must match the end of the wheel gesture");
+        for (const [width, height] of [[390, 844], [844, 390], [390, 844], [1280, 900]]) {
+          await page.setViewportSize({ width, height }); await settleLayout();
+          const after = await position();
+          console.log("MEASURE photo viewport", JSON.stringify({ width, height, before, after }));
+          assert.equal(after.index, before.index, "changing the viewport must retain the current photo");
+          assert.equal(after.shown, before.index, "the toolbar must describe the visible photo after decode");
+          assert.equal(after.stored, before.stored, "rotation must not overwrite the user's reading position");
+          assert(Math.abs(after.ratio - before.ratio) < .015, "rotation must keep the reading line on the same part of the photo");
+        }
+        const start = await page.evaluate(() => scrollY);
+        await page.mouse.wheel(0, 2100);
+        await page.waitForFunction(start => scrollY > start + 500, start);
+        await page.waitForFunction(previous => {
+          const saved = JSON.parse(localStorage.getItem("fanhao.photo.readingPositions.v1:guest") || "[]")[0];
+          return saved?.page > previous;
+        }, before.stored);
+      } finally { delayed.resolve(); await page.close(); }
+    });
+    for (const intent of ["settle", "wheel", "navigation"]) await run(`reader width live viewport with a delayed image respects ${intent}`, async () => {
+      const page = await newPage();
+      const pending = hold(url => url.pathname === "/synthetic/A/20.svg");
+      const target = page.locator('.gallery-reader-figure[data-image-index="20"]');
+      const ratio = () => target.evaluate(node => {
+        const rect = node.getBoundingClientRect();
+        return (innerHeight * .46 - rect.top) / rect.height;
+      });
+      const center = () => target.evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
+      try {
+        await open(page, "A");
+        await center(); await requested(pending);
+        await page.waitForFunction(() => [...document.querySelectorAll('.gallery-reader-figure[data-gallery-loading="1"]')]
+          .every(node => node.dataset.imageIndex === "20"));
+        await center(); await tick(page); await tick(page);
+        const before = await ratio();
+        assert(before > 0 && before < 1);
+        await page.setViewportSize({ width: 390, height: 844 }); await tick(page); await tick(page);
+        if (intent === "wheel") {
+          const start = await page.evaluate(() => scrollY);
+          await page.mouse.move(190, 430); await page.mouse.wheel(0, -2500);
+          await page.waitForFunction(start => scrollY < start - 900, start);
+        } else if (intent === "navigation") {
+          await open(page, "B"); await tick(page);
+        }
+        pending.release();
+        if (intent === "settle") await target.locator("img").evaluate(image => image.decode());
+        await page.waitForLoadState("networkidle"); await tick(page); await tick(page);
+        if (intent === "settle") {
+          assert(Math.abs((await ratio()) - before) < .015, "late image dimensions must not move the reading line");
+          assert.equal(await page.locator(".gallery-reader-progress").getAttribute("data-current-index"), "20");
+        } else if (intent === "wheel") assert(await ratio() < 0, "new user scrolling must retire the viewport correction");
+        else {
+          assert.equal(await page.evaluate(() => fixture.state.gallery.album.id), "B");
+          assert.equal(await page.evaluate(() => scrollY), 0, "old decode must not reposition the next album");
+        }
+      } finally { releaseSummaryGates(pending); await page.close(); }
+    });
     await run("reader width deep anchor uses logarithmic geometry", async () => {
       const page = await newPage(), count = 2400, index = 2000;
       try {

@@ -18,13 +18,13 @@ const beforeSource = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13
 assert.equal(crypto.createHash("sha256").update(beforeSource).digest("hex"), "1e5c4b9cf39924d46ce2e036e4facd0bbe70bf1e7fd0778b7cd2ba58d1da2982", "fixed complete original renderer");
 let currentSource = fs.readFileSync(path.join(project, owner), "utf8").replace(/\r\n/g, "\n");
 if (args.includes("--linear-progress") || args.includes("--ignore-progress-hint")) {
-  const hinted = "firstGalleryReaderFigureIndexAtLine(figures, readingLine, true, progressFigureIndex)";
-  const selection = `progressFigureIndex = Math.min(${hinted}, figures.length - 1);`;
+  const hinted = "galleryReaderPositionAtLine(figures, readingLine, true, progressFigureIndex)";
+  const selection = `const { index, rect } = ${hinted};`;
   assert.equal(currentSource.split(selection).length, 2, "one hinted progress selection boundary");
   if (args.includes("--linear-progress")) {
-    currentSource = currentSource.replace(selection, "progressFigureIndex = figures.findIndex(figure => figure.getBoundingClientRect().bottom >= readingLine);\n    if (progressFigureIndex < 0) progressFigureIndex = figures.length - 1;");
+    currentSource = currentSource.replace(selection, "let index = figures.findIndex(figure => figure.getBoundingClientRect().bottom >= readingLine);\n    if (index < 0) index = figures.length;\n    const rect = figures[index]?.getBoundingClientRect();");
   } else {
-    currentSource = currentSource.replace(hinted, "firstGalleryReaderFigureIndexAtLine(figures, readingLine, true)");
+    currentSource = currentSource.replace(hinted, "galleryReaderPositionAtLine(figures, readingLine, true)");
   }
 }
 if (args.includes("--repeat-progress-writes")) for (const [checked, unconditional] of [
