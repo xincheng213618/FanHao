@@ -39,9 +39,12 @@ import { captureWebAccount } from "../../platform/accounts/session-context.js";
 
 const PLAYLIST_BATCH_TIMEOUT_MS = 25000;
 
-function validMusicRows(rows) {
-  return Array.isArray(rows) && rows.every(row =>
-    (typeof row?.id === "string" && row.id.length > 0) || Number.isFinite(row?.id));
+function validMusicRows(rows, rawSearch = false) {
+  if (!Array.isArray(rows)) return false;
+  // Search counts even null or unidentifiable entries toward the next
+  // offset. The duplicate accumulator omits those slots from visible rows.
+  if (rawSearch) return true;
+  return rows.every(row => (typeof row?.id === "string" && row.id.length > 0) || Number.isFinite(row?.id));
 }
 
 function sameCatalogueVersion(previous, current) {
@@ -313,6 +316,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     musicLoadController = controller;
     const request = {
       controller, generation, selection, offset, append, artistMode, albumMode,
+      searching: music().mode === "library" && Boolean(music().query),
       background: Boolean(options.background), account: captureWebAccount(),
       navigation: navigationGeneration, foreground: foregroundGeneration
     };
@@ -370,7 +374,7 @@ export function createMusicActions({ state, api, player, view, router, showError
         const sameVersion = sameCatalogueVersion(first || page, page);
         if (sameVersion === false) break;
         const items = page?.[catalogue.field];
-        if (sameVersion !== true || !validMusicRows(items) || items.length > limit || typeof page.hasMore !== "boolean"
+        if (sameVersion !== true || !validMusicRows(items, request.searching) || items.length > limit || typeof page.hasMore !== "boolean"
           || (page.offset != null && page.offset !== offset) || (!items.length && page.hasMore)) {
           throw new Error("无法完整刷新音乐库列表，请重试");
         }
@@ -445,7 +449,7 @@ export function createMusicActions({ state, api, player, view, router, showError
       // Validate the page before committing a selection, extending the queue
       // or retiring the original load-more button. Empty results are valid.
       const rows = data?.[catalogue?.field || "tracks"];
-      if (!rebased && (!validMusicRows(rows) || (!rows.length && data.hasMore)
+      if (!rebased && (!validMusicRows(rows, request.searching) || (!rows.length && data.hasMore)
           || (data.offset != null && data.offset !== request.offset))) {
         throw new Error("音乐列表数据不完整，请重试");
       }
@@ -497,7 +501,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     const extend = append && !rebased;
     const previousRawTracks = extend ? music().data?.rawTracks || music().data?.tracks || [] : [];
     const mergedRawTracks = extend ? [...previousRawTracks, ...incomingTracks] : incomingTracks;
-    const searching = music().mode === "library" && Boolean(music().query);
+    const { searching } = request;
     const previousSearchCount = searching && extend ? music().data?.tracks?.length || 0 : 0;
     if (!searching) searchDuplicateSession = null;
     const mergedTracks = searching
