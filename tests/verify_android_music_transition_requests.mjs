@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { createMusicListPagination } from "../android-client/www/modules/music/music-list-pagination.js";
 import { createMusicControlFocus } from "../android-client/www/modules/music/music-control-focus.js";
 import { createMusicTrackPreferences } from "../android-client/www/modules/music/music-track-preferences.js";
 import { createMusicResumePositions } from "../android-client/www/modules/music/progress-transport.js";
@@ -160,6 +161,7 @@ function fixture(source, { restore = false } = {}) {
     let audioPlayback=createAudioPlayback(audio,"P",currentPlaybackUrl,captureAccountOwner(currentPlaybackUrl));
     audioPlayback.source=audio.src;audioPlayback.metadataReady=true;
     function inspect() { return { audio, openTrackGeneration, pendingTrackSelection, playReportSession, gaplessHandoffPending }; }
+    function queueOwner() { return playbackQueueOwner; }
     function setEditedQueue(queue) { state.queue = queue; queueEditOwner = captureQueueEdit(); }
   `, context, { filename: fileURLToPath(sourcePath) });
   context.installAudioEvents(outgoing);
@@ -186,6 +188,43 @@ for (const failure of [false, true]) add(`primary:${failure ? "late-error" : "la
   assert.equal(f.state.loading, true); assert.equal(f.state.status, "正在打开歌曲");
   assert.deepEqual(Array.from(f.state.queue, track => track.id), ["P", "A"]);
   await f.finishTrack(1, "B"); await chosen; assert.equal(f.state.current.id, "B");
+});
+
+add("pagination:only-the-current-catalogue-queue-follows-an-unchanged-page", async source => {
+  for (const choice of ["restored", "selected", "shuffled", "edited", "catalogue"]) {
+    const restoring = choice === "restored";
+    const f = fixture(source, { restore: restoring });
+    const initial = f.context.renderMusicList({});
+    f.api[0].resolve({ tracks: [{ id: "A" }, { id: "C" }], hasMore: true, catalogueRevision: "same" });
+    if (restoring) { await ticks(); await f.finishTrack(1, "A"); }
+    await initial;
+    const more = deferred();
+    const pending = createMusicListPagination({
+      state: f.state, isActive: () => true, getActiveUrl: f.context.getActiveUrl,
+      musicListQuery: () => "limit=2", fetchJson: () => more.promise, render() {},
+      replaceQueue: f.context.replacePreviewQueue
+    }).loadMoreTracks();
+    if (!restoring) {
+      const selected = f.state.queue.slice();
+      if (choice === "edited") f.context.setEditedQueue(selected);
+      if (choice === "selected") f.context.replaceListQueue(selected);
+      if (choice === "shuffled") f.context.replaceListQueue(selected.reverse());
+      const id = f.state.queue[0].id;
+      const opened = f.context.openTrack(id, { autoplay: false });
+      await f.finishTrack(1, id); await opened;
+    }
+    const { current, queue } = f.state;
+    const owner = f.context.queueOwner();
+    more.resolve({ tracks: [{ id: "D" }], offset: 2, hasMore: false, catalogueRevision: "same" });
+    await pending;
+    assert.deepEqual(Array.from(f.state.data.tracks, row => row.id), ["A", "C", "D"]);
+    assert.equal(f.state.current, current);
+    if (choice === "catalogue") assert.deepEqual(Array.from(f.state.queue, row => row.id), ["A", "C", "D"]);
+    else {
+      assert.equal(f.state.queue, queue, choice + " queue must survive a late page");
+      assert.equal(f.context.queueOwner(), owner, choice + " queue keeps its source");
+    }
+  }
 });
 
 add("restore:normal-saved-queue-keeps-position-and-no-autoplay", async source => {

@@ -1227,6 +1227,7 @@ export function createMusicViews(deps) {
     if (index >= 0) {
       state.queue = queue.map((item) => (item.id === track.id
         ? trackPreferences.inherit({ ...item, ...track }, track) : item));
+      if (queue === previewQueue) previewQueue = state.queue;
       return;
     }
     markMixedQueue(track.id);
@@ -6068,7 +6069,12 @@ export function createMusicViews(deps) {
       && isAccountOwnerCurrent(queueEditOwner.account);
   }
 
-  function replacePreviewQueue(tracks) {
+  function replacePreviewQueue(tracks, previous = null) {
+    // A continuation may extend the preview, including a selected row whose
+    // details were merged into it. Explicit and restored queues can contain
+    // exactly the same IDs but have a different source or playback order.
+    if (previous && state.queue !== previous
+        && (state.queue !== previewQueue || playbackQueueOwner !== batchListOwner)) return;
     // The catalogue may extend or refresh while a user edits playback order.
     if (ownsBatchPlaybackQueue() || ownsQueueEdit()) return;
     queueEditOwner = null;

@@ -89,7 +89,7 @@ export function createMusicListPagination(deps) {
           ? collapseDuplicateTracks(rawTracks, rebased ? null : sourceData, incoming)
           : mergeById(baseRows, incoming);
         state.data = { ...data, tracks, rawTracks, rawLoaded, hasMore };
-        if (!query && !state.collectionQuery && (!rebased || !state.current)) replaceQueue(tracks);
+        if (!query && !state.collectionQuery && (!rebased || !state.current)) replaceQueue(tracks, previous);
       }
       state.summary = data.summary || state.summary;
       state.hasMore = hasMore;

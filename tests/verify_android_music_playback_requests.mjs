@@ -76,7 +76,7 @@ function fixture() {
     let selectedUrl=BASE,moduleActive=true,audio=null,audioPlayback=null,openTrackGeneration=0,pendingTrackSelection=0;
     let trackAudioPreparation=null,gaplessPreloadTrackId="",mountedSearchController=null;
     // The list and receipt lifecycles are covered through the full factory in the browser fixture.
-    let playbackQueueOwner=null, batchListOwner=null;
+    let playbackQueueOwner=null, batchListOwner=null, previewQueue=null;
     const retireBatchList=()=>{},ownsBatchPlaybackQueue=()=>false,cancelCollectionSearch=()=>{},closeQueuePosition=()=>{},closeQueueSearch=()=>{};
     const playlistReceipts={cancel(){},confirmAccount(){}},refreshPlaylistReceiptUi=()=>{};
     let playReportSession=7,currentPlaybackUrl=BASE,progressSession=createMusicProgressSession("P",BASE,CLOCK),
