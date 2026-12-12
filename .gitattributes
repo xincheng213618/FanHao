@@ -1,2 +1,9 @@
 public/short-video-app.js text eol=lf
 public/short-video-app.min.js text eol=lf
+
+# Historical fixtures are compared with frozen hashes and source fragments.
+tests/fixtures/*-before-*.json text eol=lf
+tests/fixtures/*-before-*.js text eol=lf
+tests/fixtures/*-before-*.mjs text eol=lf
+tests/fixtures/*-before-*.txt text eol=lf
+tests/fixtures/*-legacy.txt text eol=lf
