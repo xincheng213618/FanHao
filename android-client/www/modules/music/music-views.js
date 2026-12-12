@@ -90,6 +90,7 @@ export { selectTrackByVersionStrategy, shuffleTrackQueue } from "./music-state.j
 
 const DEFAULT_LIMIT = 80;
 const AUTO_COLLECTION_LIMIT = 300;
+const SAVED_QUEUE_LIMIT = 300;
 const LYRIC_PAGE_SIZE = 180;
 const DEFAULT_COVER_URL = "./assets/music/default-cover-v1.jpg?v=20260730-music-palette-ui-42";
 
@@ -4054,6 +4055,14 @@ export function createMusicViews(deps) {
     }, { passive: true });
   }
 
+  function cycleRepeatMode() {
+    state.repeat = nextRepeat(state.repeat);
+    writeRepeatPreference(state.repeat);
+    if (state.queue.length > SAVED_QUEUE_LIMIT) rememberPlaybackQueue();
+    scheduleGaplessPreload();
+    renderShell();
+  }
+
   function renderFullPlayer() {
     const track = state.current || state.queue[0] || null;
     const full = document.createElement("section");
@@ -4097,12 +4106,7 @@ export function createMusicViews(deps) {
     const prev = symbolButton("previous", () => playAdjacent(-1).catch(() => {}), !track, "ghost", "上一首");
     const play = symbolButton(track && !audio?.paused ? "pause" : "play", () => togglePlayback(), !track, "primary large", playLabel(Boolean(track && !audio?.paused)));
     const next = symbolButton("next", () => playAdjacent(1).catch(() => {}), !track, "ghost", "下一首");
-    const repeat = symbolButton(state.repeat === "one" ? "repeat-one" : "repeat", () => {
-      state.repeat = nextRepeat(state.repeat);
-      writeRepeatPreference(state.repeat);
-      scheduleGaplessPreload();
-      renderShell();
-    }, false, state.repeat === "none" ? "ghost" : "active", repeatLabel(state.repeat));
+    const repeat = symbolButton(state.repeat === "one" ? "repeat-one" : "repeat", cycleRepeatMode, false, state.repeat === "none" ? "ghost" : "active", repeatLabel(state.repeat));
     const queue = symbolButton("queue", () => {
       if (state.queueOpen) { closeQueueSheet(queue); return; }
       state.queueOpen = !state.queueOpen;
@@ -4498,12 +4502,7 @@ export function createMusicViews(deps) {
 
     const toolbar = document.createElement("div");
     toolbar.className = "music-mobile-queue-toolbar";
-    const mode = symbolButton(state.repeat === "one" ? "repeat-one" : "repeat", () => {
-      state.repeat = nextRepeat(state.repeat);
-      writeRepeatPreference(state.repeat);
-      scheduleGaplessPreload();
-      renderShell();
-    }, false, `music-mobile-queue-mode${state.repeat === "none" ? "" : " active"}`, repeatLabel(state.repeat));
+    const mode = symbolButton(state.repeat === "one" ? "repeat-one" : "repeat", cycleRepeatMode, false, `music-mobile-queue-mode${state.repeat === "none" ? "" : " active"}`, repeatLabel(state.repeat));
     const modeText = document.createElement("strong");
     modeText.textContent = repeatLabel(state.repeat);
     mode.append(modeText);
@@ -5907,7 +5906,7 @@ export function createMusicViews(deps) {
     const queue = (Array.isArray(saved.queue) ? saved.queue : [])
       .map(normalizeQueueTrack)
       .filter(Boolean)
-      .slice(0, 300);
+      .slice(0, SAVED_QUEUE_LIMIT);
     const trackId = String(saved.currentTrackId || "").trim();
     if (!queue.length || !trackId || !queue.some((track) => track.id === trackId)) return false;
     // Revisions are process-local. Only a known playlist can regain write access.
@@ -5950,28 +5949,39 @@ export function createMusicViews(deps) {
   function rememberPlaybackQueue() {
     if (!state.resumeQueue || !state.current?.id) return;
     const owner = trackPreferences.ownerOf(state.current);
+    const tracks = state.queue || [];
     if (!trackPreferences.current(owner)
-      || (state.queue || []).some(track => !trackPreferences.sameOwner(trackPreferences.ownerOf(track), owner))) return;
+      || tracks.some(track => !trackPreferences.sameOwner(trackPreferences.ownerOf(track), owner))) return;
+    // Keep both neighbours of the playing song. Only list repeat continues
+    // from the real end of a long queue back to its beginning.
+    let start = 0;
+    if (tracks.length > SAVED_QUEUE_LIMIT) {
+      const current = tracks.findIndex(track => track?.id === state.current.id);
+      start = Math.max(0, current - Math.floor(SAVED_QUEUE_LIMIT / 2));
+      if (state.repeat !== "all") start = Math.min(start, tracks.length - SAVED_QUEUE_LIMIT);
+    }
+    const end = state.repeat === "all" ? start + tracks.length : tracks.length;
     const queue = [];
     const seen = new Set();
-    for (const source of state.queue || []) {
-      const track = normalizeQueueTrack(source);
+    for (let i = start; i < end && queue.length < SAVED_QUEUE_LIMIT; i++) {
+      const track = normalizeQueueTrack(tracks[i % tracks.length]);
       if (!track || seen.has(track.id)) continue;
       seen.add(track.id);
       queue.push(compactTrack(track));
-      if (queue.length >= 300) break;
     }
     if (!seen.has(state.current.id)) queue.unshift(compactTrack(state.current));
     const source = playbackQueueOwner;
-    const playlistKey = source?.playlist && !source.mixedLists && source.sourceUrl === owner.sourceUrl
-      && isAccountOwnerCurrent(source.account) ? source.key : "";
+    // The server puts submitted IDs first. Never give an interior slice
+    // or an injected song permission to reorder the full playlist.
+    const playlistKey = start === 0 && seen.has(state.current.id) && source?.playlist && !source.mixedLists
+      && source.sourceUrl === owner.sourceUrl && isAccountOwnerCurrent(source.account) ? source.key : "";
     writePlaybackQueuePreference({
       activeUrl: owner.sourceUrl,
       accountOwner: owner.accountScope.owner,
       accountRevision: owner.accountScope.revision,
       currentTrackId: state.current.id,
       queueSource: { batch: source?.batch === true, playlistKey },
-      queue: queue.slice(0, 300),
+      queue: queue.slice(0, SAVED_QUEUE_LIMIT),
       updatedAt: new Date().toISOString()
     });
   }

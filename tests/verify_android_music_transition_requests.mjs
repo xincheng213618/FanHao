@@ -54,6 +54,7 @@ function actualFunctions(source) {
     ["  function cancelCrossfade(", "  function setVolume("],
     ["  function nextQueueCandidate(", "  function maybePromoteGaplessPreload("],
     ["  function tryPromoteGaplessPreload(", "  function playVisibleCollection("],
+    ["const SAVED_QUEUE_LIMIT =", "\n"],
     ["  async function restoreLastTrack(", "  function rememberLastTrack("],
     ["  function captureQueueEdit(", "  function appendBatchTracks("]
   ].map(([start, end]) => body(source, start, end)).join("\n");
@@ -167,6 +168,7 @@ function fixture(source, { restore = false } = {}) {
   context.installAudioEvents(outgoing);
   const trackBody = (id, overrides = {}) => ({ track: { id, streamUrl: `/${id}`, positionMs: 52000, ...overrides }, lyrics: { lines: [], raw: "" }, serverClockMs: 123 });
   async function finishTrack(index, id) {
+    assert(api[index], `expected detail request for ${id} (${state.status || "no playback error"})`);
     api[index].resolve(trackBody(id)); await ticks();
     const load = loads.at(-1); assert(load, "current track must reach the guarded source transport");
     load.resolve(load.options.guard()); await ticks();

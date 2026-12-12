@@ -68,7 +68,7 @@ async function importFactory(source = viewSource) {
   const hook = "  installLifecycle();";
   assert.equal(source.split(hook).length, 2);
   const instrumented = source.replace(hook, `
-  globalThis.__musicPlaylistFixture = { state, renderShell, applyLoadedMusicData, openTrack, appendTrackToQueue, queueTrackNext, moveQueueTrack, removeTrackFromQueue,
+  globalThis.__musicPlaylistFixture = { state, rememberPlaybackQueue, nextQueueCandidate, renderShell, applyLoadedMusicData, openTrack, appendTrackToQueue, queueTrackNext, moveQueueTrack, removeTrackFromQueue,
     removeTrackFromCurrentPlaylist, editCurrentPlaylist, deleteCurrentPlaylist,
     toggleFavorite, setTrackRating, readPlaybackQueuePreference, loadPlaylists,
     createPlaylistFromPrompt, saveQueueAsPlaylist, addTrackToPlaylist,
@@ -161,6 +161,7 @@ function fixture(createMusicViews, boot = null) {
   document.body.append(els.viewContent);
   if (boot) {
     window.localStorage = globalThis.localStorage;
+    if (boot.repeat) storage.set("fanhao.android.music.repeat", boot.repeat);
     if (boot.record) storage.set("fanhao.android.music.playbackQueue", JSON.stringify(boot.record));
     globalThis.Audio = class {
       constructor() { this.currentTime = 0; this.paused = true; }
@@ -1109,6 +1110,50 @@ try {
     f.audit.moveQueueTrack(f.other.id, -1); await settle();
     assert.deepEqual(queueIds(f), [f.other.id, f.current.id]);
     assert.equal(f.requests.length, 0);
+  });
+  for (const [index, repeat] of [[299, "all"], [401, "none"], [600, "all"], [600, "none"]]) {
+    await runCase(`restored long playlist: song ${index + 1} in ${repeat} mode keeps its neighbours and local order`, async () => {
+      const f = await loadedPlaylistFixture(createMusicViews, 601);
+      const [playing] = f.state.queue.splice(0, 1);
+      f.state.queue.splice(index, 0, playing);
+      f.state.repeat = repeat;
+      const order = queueIds(f);
+      const next = order[index + 1] || (repeat === "all" ? order[0] : null);
+      f.audit.rememberPlaybackQueue();
+      const record = f.audit.readPlaybackQueuePreference();
+      const restored = await loadedPlaylistFixture(createMusicViews, 3, { record, repeat });
+      const ids = queueIds(restored);
+      assert.equal(ids.length, 300);
+      assert.equal(new Set(ids).size, 300);
+      assert.equal(restored.state.current?.id, "P");
+      assert.equal(restored.state.playing, false);
+      assert.equal(ids[ids.indexOf("P") - 1], order[index - 1]);
+      assert.equal(restored.audit.nextQueueCandidate()?.id || null, next);
+      assert.equal(record.queueSource.playlistKey, "", "a middle slice cannot be promoted to the front of the full playlist");
+      const before = restored.requests.length;
+      restored.audit.moveQueueTrack("P", -1); await settle();
+      assert.equal(queueIds(restored).indexOf("P"), ids.indexOf("P") - 1);
+      assert.deepEqual(savedQueueIds(restored), queueIds(restored));
+      assert.equal(restored.requests.length, before, "reordering the restored slice remains local");
+    });
+  }
+  await runCase("long queue: both repeat controls refresh the saved end of the queue", async () => {
+    const f = await loadedPlaylistFixture(createMusicViews, 301);
+    f.state.queue.push(f.state.queue.shift());
+    f.audit.rememberPlaybackQueue();
+    const next = () => {
+      const ids = savedQueueIds(f);
+      return ids[ids.indexOf("P") + 1];
+    };
+    assert.equal(next(), "A");
+    f.document.querySelector(".music-mobile-queue-mode").click();
+    assert.equal(f.state.repeat, "one");
+    assert.equal(next(), undefined);
+    for (const label of ["单曲循环", "顺序播放"]) {
+      f.document.querySelector(`.music-mobile-full-controls [aria-label="${label}"]`).click();
+    }
+    assert.equal(f.state.repeat, "all");
+    assert.equal(next(), "A");
   });
   for (const kind of ["mixed", "batch", "preview", "legacy"]) {
     for (const other of [false, true]) await runCase(`restored ${kind} queue: ${other ? "other" : "original"} playlist`, async () => {
