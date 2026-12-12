@@ -33,7 +33,7 @@ import { ensureSchema } from "./schema.js";
 import { isMusicDatabaseBusyError, musicSchemaBusyError, runMusicWriteTransaction } from "./write-transaction.js";
 import { acceptMusicProgress, musicProgressClock, musicProgressIdentity, musicProgressPreviousSession, reserveMusicProgressSession } from "./progress-receipts.js";
 import { artistNameForSort, buildLetterCondition, clampInt, escapeLike, hashText, httpError, metaValue, normalizeAlbumSort, normalizeTrackSort, trackOrderSql } from "./helpers.js";
-import { playedTrackPageIds, readSparsePlayedFirstPage } from "./played-track-page.js";
+import { playedTrackPageIds, readSparseStatePage } from "./played-track-page.js";
 import { TRACK_LIST_COLUMNS, prepareTrackList, readDenseNewestMixPage, readSparseFavoriteAlbumRows } from "./track-query.js";
 import { sparseMusicReportRankings } from "./report-rankings.js";
 
@@ -887,8 +887,8 @@ export function createMusicStore(options = {}) {
         LIMIT ? OFFSET ?
       `;
       const pageArgs = [...(playedIds || [...filter.trackArgs, ...rank.args]), limit, playedIds ? 0 : offset];
-      if (indexedPlayedPage && !playedIds && !emptyPage && offset === 0 && filter.trackWhere === "t.status = 'ok'") {
-        rows = readSparsePlayedFirstPage(database, pageSql, limit, trackCountBoundsPageRows);
+      if (!playedIds && !emptyPage && !smartMix && !rank.sql && filter.trackWhere === "t.status = 'ok'") {
+        rows = readSparseStatePage(database, pageSql, { sort, order, total, limit, offset }, trackCountBoundsPageRows);
       }
       if (rows == null && offset < total && !playedIds) rows = readSparseFavoriteAlbumRows(database, filter, order, pageSql, pageArgs, prepareTrackList);
       if (rows == null) rows = prepareTrackList(database, pageSql).all(...pageArgs);

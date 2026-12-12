@@ -81,7 +81,9 @@ assert.equal(snapshots[1].split(historicalCount).length, 2, "adapt only the inde
 const historicalLyrics = snapshots[1].replace(historicalCount, currentCount);
 assert.equal(historicalLyrics.replace(currentCount, historicalCount), snapshots[1], "keep the captured wide lyrics page byte-identical");
 const oldLyricUrl = moduleUrl(absolute(historicalLyrics, lyricPath));
-const historicalImports = `import { readSparseFavoriteAlbumRows } from ${JSON.stringify(new URL("track-query.js", storePath).href)};\n`;
+const historicalImports = `import { readSparseFavoriteAlbumRows } from ${JSON.stringify(new URL("track-query.js", storePath).href)};
+import { readSparseStatePage } from ${JSON.stringify(new URL("played-track-page.js", storePath).href)};
+`;
 const oldStoreUrl = moduleUrl(absolute(historicalImports + historicalStore
   .replace("from " + JSON.stringify("./lyrics-search.js"), `from ${JSON.stringify(oldLyricUrl)}`), storePath));
 const { createMusicStore: previousStore } = await import(oldStoreUrl);
@@ -101,10 +103,14 @@ let summaryWork = null, afterSummaryProof = null;
 let responseOracles = 0, sqlOracles = 0, errorOracles = 0;
 const unused = ["sort_title", "source_root", "source_path", "relative_path", "ext", "mtime_ms", "lrc_path", "status", "error", "updated_at", "private_extra_blob"];
 const normalize = sql => sql.replace(/\s+/gu, " ").trim();
-const isTrackRow = sql => /^SELECT t\./u.test(normalize(sql)) && sql.includes(", a.name AS artist_name");
+const isTrackRow = sql => /^(?:WITH page\(position, track_rowid\) AS MATERIALIZED \(VALUES [\d(), ?]+\) )?SELECT t\./u.test(normalize(sql))
+  && sql.includes(", a.name AS artist_name");
 function comparableSql(sql) {
   const value = normalize(sql), suffix = value.indexOf(", a.name AS artist_name");
-  return isTrackRow(sql) ? "SELECT t.*" + value.slice(suffix) : value;
+  // Preserve the complete rowid page, plan, predicates and bindings. Only
+  // the projected columns differ. EXPLAIN rows are not track DTOs.
+  if (value.startsWith("EXPLAIN ")) return value.replace(`SELECT ${TRACK_LIST_COLUMNS}, a.name AS artist_name`, "SELECT t.*, a.name AS artist_name");
+  return isTrackRow(sql) ? value.slice(0, value.indexOf("SELECT t.")) + "SELECT t.*" + value.slice(suffix) : value;
 }
 Date.now = () => clock;
 DatabaseSync.prototype.prepare = function(sql, ...args) {
@@ -215,7 +221,7 @@ function compare(value, action, label) {
 const actions = [
   ["summary", store => store.summary()], ["report", store => store.report()], ["suggest Chinese", store => store.suggest("中文")],
   ["suggest FTS", store => store.suggest("TEST")], ["tracks default", store => store.listTracks(url({ limit: 13, offset: 7 }))],
-  ...["title", "played", "favorites", "rating", "duration"].map(sort => ["tracks " + sort, store => store.listTracks(url({ sort, limit: 13, offset: 3 }))]),
+  ...["title", "played", "favorite", "favorites", "rating", "duration"].map(sort => ["tracks " + sort, store => store.listTracks(url({ sort, limit: 13, offset: 3 }))]),
   ["tracks search", store => store.listTracks(url({ q: "测试", limit: 11 }))], ["tracks escaped", store => store.listTracks(url({ q: "%", limit: 11 }))],
   ["tracks filtered", store => store.listTracks(url({ artist: "a1", language: "中文", favorite: "1", minRating: "2", lyrics: "1" }))],
   ["history", store => store.listHistory(url({ limit: 19 }))], ["playlist", store => store.playlistDetail("fixture")],

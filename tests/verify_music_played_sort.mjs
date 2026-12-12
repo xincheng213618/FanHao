@@ -113,6 +113,7 @@ async function verifyFixture() {
     assert(plan.some((detail) => detail.includes("SEARCH t")), "recent pages must look up catalogue rows by ID");
     console.log(JSON.stringify({ ok: true, cases: cases.length, tracks: 30000, baselineMs: baseline.ms, optimizedMs: optimized.ms, plan }));
     verifyPlayedTies(db, store);
+    verifySparseStatePages(db, store);
     verifySparseFirstPage(db, store);
   } finally {
     await store?.stop();
@@ -164,6 +165,100 @@ function verifyPlayedTies(db, store) {
   }
   db.exec("DELETE FROM music_track_state; DELETE FROM music_tracks WHERE artist_id='tie-artist'");
   console.log(JSON.stringify({ check: "played-ties-between-pages", checked }));
+}
+
+function verifySparseStatePages(db, store) {
+  db.exec(`UPDATE music_tracks SET title = CASE WHEN rowid % 2 THEN 'Take' ELSE 'take' END,
+      duration_ms = (rowid % 4) * 100 WHERE rowid <= 32;
+    UPDATE music_tracks SET rowid = -9223372036854775808 WHERE id = 'track-00010';
+    INSERT INTO music_track_state(track_id,favorite,rating,last_played_at,updated_at)
+      SELECT id,rowid % 2,rowid % 6,'','same' FROM music_tracks WHERE rowid BETWEEN 1 AND 20;
+    INSERT INTO music_track_state(track_id,favorite,rating,updated_at) VALUES
+      ('missing',1,5,'2099'), ('track-00050',1,5,'2099'), ('track-00022',NULL,-1,'same'),
+      ('track-29801',1,5,'2026'), ('track-29802',-1,NULL,'2026'), ('track-29803',0,0,'');`);
+  const prepare = DatabaseSync.prototype.prepare;
+  let original = false, fullReads = 0, visits = 0, rankReads = 0, checks = 0, afterRank, reader;
+  DatabaseSync.prototype.prepare = function (sql) {
+    if (this === db) return prepare.call(this, sql);
+    reader = this;
+    if (original && sql.startsWith("EXPLAIN QUERY PLAN") && sql.includes("LEFT JOIN music_artists")) {
+      throw new Error("use original catalogue query");
+    }
+    const rank = sql.startsWith("WITH by_title AS MATERIALIZED");
+    const full = sql.trimStart().startsWith("SELECT t.id,") && sql.includes("LEFT JOIN music_artists") && sql.includes("LIMIT ? OFFSET ?");
+    if (rank) {
+      this.function("visit_candidate", () => { visits++; return 1; });
+      sql = sql.replace("WHERE t.status = 'ok'\n    ORDER BY", "WHERE t.status = 'ok' AND visit_candidate()\n    ORDER BY");
+    }
+    const statement = prepare.call(this, sql);
+    if (rank || full) {
+      const all = statement.all.bind(statement);
+      statement.all = (...args) => {
+        const rows = all(...args);
+        if (full) fullReads++;
+        if (rank) {
+          rankReads++;
+          const callback = afterRank;
+          afterRank = null;
+          callback?.();
+        }
+        return rows;
+      };
+    }
+    return statement;
+  };
+  const list = query => store.listTracks({ searchParams: new URLSearchParams(query) });
+  function compare(query, fast = true) {
+    original = true;
+    const expected = list(query);
+    original = false;
+    visits = fullReads = rankReads = 0;
+    const actual = list(query);
+    assert.deepEqual(actual, expected, query);
+    assert.equal(fullReads, fast ? 0 : 1, `catalogue reads: ${query}`);
+    if (!query.startsWith("sort=played")) {
+      assert.equal(rankReads, fast ? 1 : 0, query);
+      if (fast) assert(0 < visits && visits <= actual.offset + actual.limit + 2 * 26 + 64, `bounded visits: ${query}, ${visits}`);
+    }
+    checks++;
+    return actual;
+  }
+  try {
+    const work = [];
+    for (const sort of ["favorite", "rating"]) {
+      for (const page of ["limit=3", "limit=80", "limit=80&offset=80", "limit=300&offset=724"]) {
+        const result = compare(`sort=${sort}&${page}`);
+        work.push([sort, result.offset, result.limit, visits]);
+      }
+      compare(`sort=${sort}&artist=artist-1&limit=10`, false);
+      compare(`sort=${sort}&limit=300&offset=725`, false);
+    }
+    compare("sort=played&offset=80&limit=80");
+    compare("sort=played&offset=512&limit=1", false);
+    const query = "sort=rating&limit=3";
+    const prior = compare(query);
+    afterRank = () => db.exec("UPDATE music_track_state SET rating=0 WHERE track_id='track-29801'");
+    assert.deepEqual(list(query), prior, "rank and hydration use the same snapshot");
+    assert(!afterRank);
+    assert.notDeepEqual(compare(query).tracks, prior.tracks, "the next request observes the commit");
+    afterRank = () => { throw new Error("rank read failure"); };
+    assert.throws(() => list(query), /rank read failure/);
+    db.exec("UPDATE music_tracks SET title='Same' WHERE rowid BETWEEN 1 AND 180");
+    compare(query, false);
+    db.exec("UPDATE music_tracks SET title=id WHERE rowid BETWEEN 1 AND 180");
+    // Re-creating the index would change SQLite's traversal order for later tests.
+    reader.exec("BEGIN");
+    try {
+      reader.exec("DROP INDEX idx_music_tracks_title_sort");
+      compare(query, false);
+    } finally { reader.exec("ROLLBACK"); }
+    db.exec(`INSERT OR IGNORE INTO music_track_state(track_id,favorite,rating,updated_at)
+      SELECT id,1,3,'now' FROM music_tracks WHERE rowid BETWEEN 1 AND 1026`);
+    compare(query, false);
+    console.log(JSON.stringify({ check: "sparse-state-pages", checks, tracks: 30000, work }));
+  } finally {
+    DatabaseSync.prototype.prepare = prepare;
+  }
 }
 
 function verifySparseFirstPage(writer, store) {
