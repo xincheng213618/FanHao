@@ -123,11 +123,14 @@ const server = createServer(async (request, response) => {
     return;
   }
   if (url.pathname === "/api/disk-usage/open" && request.method === "POST") {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const { action, path } = JSON.parse(body);
     if (holdPreviewReveal) {
       holdPreviewReveal = false;
       await releasePreviewReveal.promise;
     }
-    return json(response, { ok: true });
+    return json(response, { ok: true, action, path });
   }
   const target = path.resolve(publicRoot, `.${url.pathname === "/disk-usage" ? diskPath : url.pathname}`);
   if (!target.startsWith(`${publicRoot}${path.sep}`) || !statSync(target, { throwIfNoEntry: false })?.isFile()) {
@@ -156,6 +159,13 @@ async function verifyDiskReadRecovery(browser, href) {
       const method = options.method || "GET";
       const attempt = 1 + reads.filter(row => row.action === action && row.drive === drive).length;
       reads.push({ action, drive, method, attempt });
+      if (action === "open" && method === "POST") {
+        const { action, path } = JSON.parse(options.body);
+        if (attempt === 1) return new Response('{"ok":');
+        if (attempt === 2) return Response.json({ ok: true, action: "reveal", path });
+        if (attempt === 3) return Response.json({ ok: true, action, path: "A:/other.txt" });
+        return Response.json({ ok: true, action, path });
+      }
       if (method !== "GET") throw new Error("cache retry must be read-only");
       const stall = body => {
         const pending = Promise.withResolvers();
@@ -173,6 +183,7 @@ async function verifyDiskReadRecovery(browser, href) {
           return response;
         }
         if (attempt === 2) return Response.json({ drive: { id: "A" }, children: [], path: "A:/", node: { path: "A:/" } });
+        if (attempt === 3) return Response.json({ drive: { id: drive }, children: [], path: "B:/other", node: { path: "B:/other" } });
       }
       if (action !== "search") return fetchOriginal(input, options);
       const row = { name: drive + ".txt", path: drive + ":/result.txt", size: 123, isDirectory: false };
@@ -219,6 +230,8 @@ async function verifyDiskReadRecovery(browser, href) {
     await page.waitForFunction(() => document.querySelector("#scanStatus").textContent.includes("不完整"));
     assert.equal(await selected(), "A", "a foreign tree must not replace the working folder");
     await retry.click();
+    assert.equal(await selected(), "A", "the same drive's other folder must not replace the requested root");
+    await retry.click();
     await page.locator('[data-drive-id="B"][aria-pressed=true]').waitFor();
     await page.locator("#searchScope").selectOption("all");
     await page.locator("#pathSearch").fill("slots");
@@ -243,6 +256,15 @@ async function verifyDiskReadRecovery(browser, href) {
     assert.deepEqual(await page.evaluate(() => diskReads.filter(row => row.action === "search").map(row => row.drive)),
       ["A", "B", "C", "D", "E", "A", "B", "C", "A", "B", "C"]);
     assert.equal(await page.evaluate(() => diskReads.every(row => row.method === "GET")), true);
+    const file = page.locator("#entryList .entry-row").filter({ hasText: "D.txt" });
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await file.click();
+      await page.clock.runFor(10);
+      assert.match(await status.textContent(), attempt < 4 ? /未能确认/ : /已请求打开：D\.txt/);
+      assert.equal(await status.getByRole("button").count(), 0, "a system action has no read retry");
+      assert.equal(await page.evaluate(() => diskReads.filter(row => row.method === "POST").length), attempt,
+        "never send another open request on receipt failure");
+    }
     assert.deepEqual(errors, []);
     console.log("PASS disk reads: summary and folder retries, body timeout, three blocked slots, partial search and late transport");
   } finally { await page.close(); }
@@ -361,7 +383,7 @@ try {
   const archiveOpenRequest = page.waitForRequest((request) => request.url().endsWith("/api/disk-usage/open"));
   await page.mouse.up();
   assert.deepEqual((await archiveOpenRequest).postDataJSON(), { action: "open", driveId: "B", path: "B:/archive-B-0.txt" });
-  await page.getByText("已打开：archive-B-0.txt", { exact: true }).waitFor();
+  await page.getByText("已请求打开：archive-B-0.txt", { exact: true }).waitFor();
 
   await page.getByRole("button", { name: /Fixture F/ }).click();
   await page.waitForFunction(() => new URLSearchParams(location.hash.slice(1)).get("drive") === "F");

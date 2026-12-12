@@ -238,9 +238,14 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
           return api(`/api/disk-usage/tree?${params}`, { signal });
         }
       }, request.signal);
+      const requested = params.get("path");
+      // A hand-edited link may be canonicalized by the server. Paths
+      // selected from the cache, including root fallback, are exact.
+      const fromLink = fallbackToRoot && !background && requested !== drive.root;
       requireCacheData((!tree?.drive || tree.drive.id === drive.id) && validEntries(tree?.children)
         && (tree.node === null ? tree.cache === null && !tree.children.length
-          : typeof tree.node?.path === "string" && tree.node.path && tree.node.path === tree.path));
+          : typeof tree.node?.path === "string" && tree.node.path && tree.node.path === tree.path
+            && (fromLink || tree.path.replaceAll("\\", "/") === requested.replaceAll("\\", "/"))));
     }
     if (!isCurrent()) return;
     settled = true;
@@ -670,8 +675,10 @@ async function openSystemPath(item, action, driveId = state.selectedDriveId) {
       method: "POST",
       body: { action, driveId, path: item.path }
     });
-    if (result?.ok !== true) throw new Error("未收到操作回执，请先检查文件夹是否已打开。");
-    report(action === "reveal" ? `已定位：${item.name}` : `已打开：${item.name}`);
+    if (result?.ok !== true || result.action !== action || result.path !== item.path) {
+      throw new Error("未能确认操作，请先检查系统是否已响应。");
+    }
+    report(action === "reveal" ? `已请求定位：${item.name}` : `已请求打开：${item.name}`);
   } catch (error) {
     report(error.message, true);
   }
