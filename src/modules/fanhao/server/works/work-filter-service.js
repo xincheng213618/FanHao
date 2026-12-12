@@ -18,9 +18,7 @@ export function createWorkFilterService({
   }
 
   function matches(work, filter) {
-    if (isWorkTraitFilter(filter)) {
-      return matchesWorkTraitFilter(traits(work), filter) === true;
-    }
+    if (isWorkTraitFilter(filter)) return matchesWorkTraitFilter(traits(work), filter) === true;
     switch (filter) {
       case "localOnly": return !work.missingLocal;
       case "missingLocal": return Boolean(work.missingLocal);
@@ -40,15 +38,19 @@ export function createWorkFilterService({
   }
 
   function filters(value) {
-    return [...new Set(String(value || "all")
-      .split(",")
-      .map((item) => item.trim())
-      .filter((item) => item && item !== "all"))];
+    const items = String(value || "all").split(",").map((item) => item.trim());
+    return [...new Set(items.filter((item) => item && item !== "all"))];
   }
 
   function filter(works = [], value = "all") {
     const requested = filters(value);
-    return requested.length ? works.filter((work) => requested.every((item) => matches(work, item))) : works;
+    if (!requested.length) return works;
+    if (requested.filter(isWorkTraitFilter).length < 2) return works.filter(work => requested.every((item) => matches(work, item)));
+    return works.filter((work) => {
+      let workTraits;
+      return requested.every((item) => !isWorkTraitFilter(item) ? matches(work, item)
+        : matchesWorkTraitFilter(workTraits ??= traits(work), item) === true);
+    });
   }
 
   function facets(works = []) {

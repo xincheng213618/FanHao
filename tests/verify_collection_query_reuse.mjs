@@ -87,6 +87,45 @@ function compare(owners, kind, values) {
 }
 function both(owners, callback) { callback(owners.current); callback(owners.previous); }
 
+{
+  let traitReads = 0;
+  const filters = createWorkFilterService({ workInfoFacetRow() { traitReads++; return null; } });
+  const owner = fixture(deps => createCollectionQueryService({ ...deps, filterWorkList: filters.filter }), 5000);
+  for (const work of owner.works) {
+    work.missingLocal = false;
+    work.videos = [{ name: `FIX-${work.id}-LTX-4K.mp4` }];
+  }
+  const filter = "ltx,quality4k,formatMp4";
+  const first = read(owner, "favorites", { filter });
+  assert.equal(first.total, 5000);
+  assert.equal(first.traitFacets.total, first.total);
+  assert.deepEqual(first.works.map(work => work.id), owner.works.slice(0, 48).map(work => work.id));
+  console.log(`favorites (5,000 works, three traits): ${traitReads} filter reads, ${owner.state.calls.trait} summary reads`);
+  assert.equal(traitReads, 5000, "each matching work needs one trait projection across all conditions");
+  assert.equal(read(owner, "favorites", { filter, offset: 48 }).works[0].id, "48");
+  assert.equal(traitReads, 5000, "paging reuses the filtered result");
+}
+
+{
+  const calls = [];
+  let tags = null;
+  const filters = createWorkFilterService({
+    workInfoFacetRow(id) { calls.push(`traits:${id}`); return tags && { trait_tags: tags }; },
+    favoriteStateService: { isFavoriteWork(id) { calls.push(`favorite:${id}`); return id !== "skip"; } }
+  });
+  const works = ["skip", "second", "first"].map(id => ({ id, videos: [{ name: "FIX-100-4K.mp4" }] }));
+  const selected = () => filters.filter(works, "favorite,quality4k,tag:sample").map(work => work.id);
+  assert.deepEqual(selected(), []);
+  assert.deepEqual(calls, ["favorite:skip", "favorite:second", "traits:second", "favorite:first", "traits:first"]);
+  tags = ["sample"];
+  assert.deepEqual(selected(), ["second", "first"], "retry a missing metadata read on the same work objects");
+  tags = ["changed"];
+  assert.deepEqual(selected(), [], "a later pass must see edited tags");
+  calls.length = 0;
+  assert.deepEqual(filters.filter(works, "ltx,favorite,quality4k"), []);
+  assert.deepEqual(calls, ["traits:skip", "traits:second", "traits:first"], "a failed trait still short-circuits later filters");
+}
+
 const scale = pair(5000);
 for (const kind of ["favorites", "history"]) for (let page = 0; page < 10; page++) {
   compare(scale, kind, { offset: String(page * 48), sort: "ratingDesc" });
