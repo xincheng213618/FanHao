@@ -544,8 +544,9 @@ for (const laterFailure of [false, true]) {
       assert.deepEqual(f.errors, [failure]);
     } else {
       assert.equal(m.queue, queue);
-      assert(f.events.some(event => event.name === "refreshMusicLibraryContent"));
     }
+    assert.deepEqual(f.events.filter(event => event.name === "refreshMusicLibraryContent").map(event => event.args),
+      [[{ playlistOrder: true }]], "only the confirmed list order needs to be reconciled");
     assert.deepEqual(m.data.tracks.map(row => row.id), ["A", "C", "B"]);
     assert.equal(m.data.rawTracks, m.data.tracks);
     assert.equal(f.requests.length, laterFailure ? 2 : 1, "a complete order receipt needs no extra read");
@@ -668,6 +669,28 @@ test("queue reorder current failure rolls back its own optimistic order and rema
   assert.deepEqual(f.errors, [failure]);
   assert.equal(f.state.music.current.id, "A");
   assert.equal(f.audio.paused, false);
+  assert.equal(f.actions.getQueueOrderFailure()?.error, failure);
+  f.state.music.status = "newer operation";
+  f.actions.dismissQueueOrderFailure();
+  assert.equal(f.actions.getQueueOrderFailure(), null);
+  assert.equal(f.state.music.status, "newer operation");
+});
+
+test("queue reorder feedback stays in its foreground playlist and account", async t => {
+  const account = globalThis.__fanhaoWebAccountContext, original = { ...account };
+  t.after(() => Object.assign(account, original));
+  account.owner = "first-account";
+  const f = queueOrderFixture(t);
+  f.actions.moveQueueTrack("B", -1);
+  f.requests[0].reject(new Error("synthetic order failure")); await tick();
+  assert.equal(f.actions.getQueueOrderFailure()?.message, "synthetic order failure");
+  account.owner = "other-account";
+  assert.equal(f.actions.getQueueOrderFailure(), null);
+  account.owner = "first-account";
+  f.state.music.status = "synthetic order failure";
+  f.actions.beginNavigation();
+  assert.equal(f.actions.getQueueOrderFailure(), null);
+  assert.equal(f.state.music.status, "");
 });
 
 for (const outcome of ["success", "failure"]) for (const next of ["append", "remove", "clear", "new order", "new playlist", "leave", "new track"]) {
@@ -706,6 +729,7 @@ for (const outcome of ["success", "failure"]) for (const next of ["append", "rem
     assert.equal(f.events.length, events, "old completion must not rerender the current destination");
     assert.equal(f.requests.length, requests + (next === "new order" ? 1 : 0), "only an already accepted pending order may start after the previous write settles");
     assert.deepEqual(f.errors, [], "old errors cannot enter the new page's error handler");
+    assert.equal(f.actions.getQueueOrderFailure(), null);
     assert.equal(write.signal, undefined);
     if (outcome === "success") assert.equal(f.state.music.playlistsLoadedAt, 0);
     if (next !== "new track") assert.equal(f.audio.paused, false);

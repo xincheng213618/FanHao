@@ -219,6 +219,12 @@ export function createMusicPage(deps) {
   };
 
   function showError(error) {
+    const queueFailure = actions.getQueueOrderFailure();
+    if (queueFailure && queueFailure.error === error) {
+      state.music.status = queueFailure.message;
+      syncFavoriteFeedback();
+      return;
+    }
     const ratingFailure = actions.getRatingFailure();
     if (ratingFailure && ratingFailure.error === error) {
       state.music.status = ratingFailure.message;
@@ -252,11 +258,12 @@ export function createMusicPage(deps) {
     const listFailure = actions.getListReadFailure();
     const recovery = shell.querySelector(".music-list-read-error");
     const banners = [];
-    for (const [kind, failure] of [["favorite", actions.getFavoriteFailure()], ["rating", actions.getRatingFailure()]]) {
+    for (const [kind, failure] of [["favorite", actions.getFavoriteFailure()], ["rating", actions.getRatingFailure()],
+      ["queue-order", actions.getQueueOrderFailure()]]) {
       const covered = failure?.saved && listFailure?.message === failure.message && recovery?.textContent.includes(failure.message);
       let banner = shell.querySelector(`:scope > .music-${kind}-feedback`);
       if (!failure || covered) { banner?.remove(); continue; }
-      const message = kind === "favorite"
+      const message = kind === "queue-order" ? `歌单排序未保存：${failure.message}` : kind === "favorite"
         ? `${failure.saved ? "收藏已保存，列表刷新失败" : "收藏保存失败"}：${failure.message}`
         : failure.saved ? `评分已保存，列表刷新失败：${failure.message}` : failure.message;
       if (!banner) {
@@ -267,7 +274,16 @@ export function createMusicPage(deps) {
         banner.setAttribute("aria-atomic", "true");
         shell.append(banner);
       }
-      if (banner.textContent !== message) banner.textContent = message;
+      if (kind === "queue-order") {
+        if (!banner.firstChild) {
+          const close = document.createElement("button");
+          close.className = "music-inline-button";
+          close.type = "button";
+          close.textContent = "关闭";
+          close.addEventListener("click", () => { if (close.isConnected) actions.dismissQueueOrderFailure(); });
+          banner.append(document.createTextNode(message + " "), close);
+        }
+      } else if (banner.textContent !== message) banner.textContent = message;
       banners.push(banner);
     }
     if (!banners.length) { clearFavoriteFeedbackPosition(); return; }
@@ -291,7 +307,7 @@ export function createMusicPage(deps) {
     if (favoriteFeedbackPosition !== position) return;
     const { banners, shell } = position;
     if (banners.some(banner => !banner.isConnected) || shell !== els.workGrid?.querySelector?.(".music-shell")
-        || (!actions.getFavoriteFailure() && !actions.getRatingFailure())) {
+        || (!actions.getFavoriteFailure() && !actions.getRatingFailure() && !actions.getQueueOrderFailure())) {
       clearFavoriteFeedbackPosition();
       return;
     }
@@ -513,12 +529,16 @@ export function createMusicPage(deps) {
     syncFavoriteFeedback();
   }
 
-  function refreshMusicLibraryContent({ localSearch = false, appendStart = 0 } = {}) {
+  function refreshMusicLibraryContent({ localSearch = false, appendStart = 0, playlistOrder = false } = {}) {
     const shell = els.workGrid?.querySelector?.(".music-shell.music-library-page");
     const currentPanel = shell?.querySelector?.(".music-track-panel");
     if (!shell || !currentPanel || state.music.trackPageOpen) return false;
-    const positions = localSearch ? localTrackPositions() : undefined;
+    const positions = localSearch || playlistOrder ? localTrackPositions() : undefined;
+    if (playlistOrder && retainPlaylistOrder(currentPanel, positions)) return true;
     if (localSearch && retainLocalTrackSearchRows(currentPanel, positions)) return true;
+    const focusedTrack = playlistOrder && listResultRecords.get(document.activeElement?.closest?.(".music-track-row"));
+    const focusedAction = focusedTrack && document.activeElement.closest(".music-track-action")?.textContent;
+    const scrollTop = playlistOrder && currentPanel.scrollTop;
     const mountedTrackId = shell.querySelector(".music-now-panel")?.dataset.musicTrackId || "";
     const inputFocus = captureMusicInputFocus();
     unregisterMusicTrackElements(currentPanel);
@@ -531,6 +551,15 @@ export function createMusicPage(deps) {
     setTrackOpeningState(state.music.openingTrackId);
     setMusicListLoadingState(Boolean(state.music.loading || state.music.loadingMore), { append: state.music.loadingMore });
     restoreMusicInputFocus(retained ? currentPanel : nextPanel, inputFocus, appendStart);
+    if (playlistOrder) {
+      const panel = retained ? currentPanel : nextPanel;
+      if (focusedTrack && document.activeElement === document.body) {
+        const row = musicTrackElementMap.get(focusedTrack.id)?.find(item => panel.contains(item));
+        const action = row && focusedAction && [...row.querySelectorAll(".music-track-action")].find(button => button.textContent === focusedAction);
+        (action || row)?.focus({ preventScroll: true });
+      }
+      panel.scrollTop = scrollTop;
+    }
     const surfacedTrackId = state.music.current?.id || state.music.queue[0]?.id || "";
     const emptyNowPanel = !surfacedTrackId && shell.querySelector(".music-now-empty");
     if (emptyNowPanel) emptyNowPanel.textContent = state.music.status || "选择一首歌开始播放。";
@@ -1375,6 +1404,57 @@ export function createMusicPage(deps) {
   function localTrackPositions() {
     const { data, query } = state.music;
     return query ? matchingTrackPositions(data?.tracks || [], query) : null;
+  }
+
+  function retainPlaylistOrder(panel, positions) {
+    const table = panel.querySelector(".music-track-table");
+    const view = localTrackSearchViews.get(table);
+    const { mode, data, loading, loadingMore, hasMore } = state.music;
+    if (mode !== "playlist" || !view || !isListOwnerCurrent(view.owner.current) || loading || loadingMore || hasMore
+        || actions.getListReadFailure() || view.selectionAvailable !== actions.canSelectListTracks()
+        || view.headingMeta.previousElementSibling?.textContent !== actions.currentMusicTitle()) return false;
+    const tracks = data.tracks;
+    const count = positions?.length ?? tracks.length;
+    if (!count || table.childElementCount !== count + 1 || !table.firstElementChild.classList.contains("head")) return false;
+
+    // Validate every binding before moving anything. Row actions close over
+    // the original track object, so matching IDs alone are not sufficient.
+    const ordered = [];
+    for (let i = 0; i < count; i++) {
+      const index = positions?.[i] ?? i;
+      const track = tracks[index];
+      const indicator = currentTrackIndicatorMap.get(track.id)?.find(item => item.element.parentElement?.parentElement === table);
+      const row = indicator?.element.parentElement;
+      if (!row || row.dataset.musicTrackId !== track.id || listResultRecords.get(row) !== track || row.firstElementChild !== indicator.element) return false;
+      ordered.push({ row, indicator, index });
+    }
+
+    const focused = document.activeElement;
+    const top = panel.scrollTop;
+    // For a single move towards the end, walk backwards so we move just
+    // that row instead of every row it passed.
+    const first = ordered.findIndex(({ row }, index) => table.children[index + 1] !== row);
+    const reverse = first >= 0 && ordered[first].row === table.children[first + 2];
+    if (reverse) ordered.reverse();
+    let cursor = reverse ? table.lastElementChild : table.firstElementChild.nextElementSibling;
+    for (const { row, indicator, index } of ordered) {
+      if (row !== cursor) {
+        const before = reverse ? cursor.nextElementSibling : cursor;
+        if (table.moveBefore) table.moveBefore(row, before);
+        else table.insertBefore(row, before);
+      }
+      cursor = reverse ? row.previousElementSibling : row.nextElementSibling;
+      const label = String(index + 1).padStart(2, "0");
+      if (indicator.idleLabel !== label) {
+        indicator.idleLabel = label;
+        if (!state.music.playing || state.music.current?.id !== tracks[index].id) indicator.element.textContent = label;
+      }
+    }
+    view.tracks = tracks;
+    view.positions = positions;
+    if (document.activeElement === document.body && table.contains(focused)) focused.focus({ preventScroll: true });
+    if (panel.scrollTop !== top) panel.scrollTop = top;
+    return true;
   }
 
   function retainLocalTrackSearchRows(panel, positions) {
@@ -3843,7 +3923,7 @@ export function createMusicPage(deps) {
 
   function handleKeyboardShortcut(event) {
     if (event.defaultPrevented || state.activeView !== "music" || state.music.playlistDialogOpen) return;
-    if (event.target?.closest?.(".music-favorite-feedback, .music-rating-feedback")) return;
+    if (event.target?.closest?.(".music-favorite-feedback, .music-rating-feedback, .music-queue-order-feedback")) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "Escape" && (state.music.trackPageOpen || state.music.openingTrackId)) {
       event.preventDefault();

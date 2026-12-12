@@ -65,6 +65,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   let idleQueueAccount = null;
   let queuePlaylistId = null;
   let queueEditRevision = 0;
+  let queueOrderFailure = null;
   let trackOpenGeneration = 0;
   let trackOpenController = null;
   let trackOpenAutoplay = false;
@@ -138,6 +139,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     musicListFailure = null;
     favoriteFailure = null;
     ratingErrorStatus = null;
+    clearQueueOrderFailure();
     searchDuplicateSession = null;
     navigationGeneration += 1;
     foregroundGeneration += 1;
@@ -663,6 +665,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     if (!restoring) {
       foregroundGeneration += 1;
       view.cancelNavigationTimers?.();
+      clearQueueOrderFailure();
       view.syncFavoriteFeedback?.();
     }
     cancelTrackRequest();
@@ -922,8 +925,30 @@ export function createMusicActions({ state, api, player, view, router, showError
       savePlaybackQueueEdit();
       applyConfirmedPlaylistOrder(request.confirmedPlaylist);
       view.refreshQueueSurface();
+      const { navigation, foreground, playlistId, webAccountOwner, webAccountRevision } = request;
+      queueOrderFailure = { navigation, foreground, playlistId, webAccountOwner, webAccountRevision,
+        error, message: error?.message || "请稍后重试" };
       showError(error);
     });
+  }
+
+  function getQueueOrderFailure() {
+    const failure = queueOrderFailure;
+    return failure && isForegroundCurrent(failure) && isQueueOrderAccountCurrent(failure)
+      && state.activeView === "music" && !music().trackPageOpen && music().mode === "playlist"
+      && music().activePlaylistId === failure.playlistId ? failure : null;
+  }
+
+  function clearQueueOrderFailure() {
+    if (!queueOrderFailure) return;
+    if (state.music?.status === queueOrderFailure.message) music().status = "";
+    queueOrderFailure = null;
+  }
+
+  function dismissQueueOrderFailure() {
+    if (!queueOrderFailure) return;
+    clearQueueOrderFailure();
+    view.syncFavoriteFeedback?.();
   }
 
   function removeTrackFromQueue(trackId) {
@@ -1045,7 +1070,7 @@ export function createMusicActions({ state, api, player, view, router, showError
       list.playlist = playlist;
     }
     music().activePlaylist = playlist;
-    if (changed) view.refreshMusicLibraryContent();
+    if (changed) view.refreshMusicLibraryContent({ playlistOrder: true });
   }
 
   function writePlaylistQueueOrder(playlistId, queue, trackIds, owner) {
@@ -2298,6 +2323,7 @@ export function createMusicActions({ state, api, player, view, router, showError
 
   function savePlaybackQueueEdit() {
     queueEditRevision += 1;
+    dismissQueueOrderFailure();
     const account = playbackAccount();
     if (!account) return;
     if (!music().current) idleQueueAccount = account.owner || music().queue.length ? account : null;
@@ -2554,6 +2580,8 @@ export function createMusicActions({ state, api, player, view, router, showError
     toggleFavorite,
     getFavoriteFailure,
     getRatingFailure,
+    getQueueOrderFailure,
+    dismissQueueOrderFailure,
     setTrackRating,
     downloadTrack,
     downloadPlaylistM3u,

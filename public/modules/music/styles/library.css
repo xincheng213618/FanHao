@@ -439,6 +439,7 @@
 .music-list-retry[aria-disabled="true"] { opacity: .65; cursor: wait; }
 
 .music-favorite-feedback,
+.music-queue-order-feedback,
 .music-rating-feedback {
   --music-favorite-feedback-bottom: calc(112px + env(safe-area-inset-bottom));
   position: fixed;

@@ -93,7 +93,8 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         else if (playlistOrder || playlistBatchRemove) {
           assert.deepEqual(Object.keys(body), ["trackIds"]);
           assert(body.trackIds.length > 0 && new Set(body.trackIds).size === body.trackIds.length);
-          assert(body.trackIds.every(id => ["P", "A", "B"].includes(id)));
+          const allowed = new Set(playlistOrder ? playlistState.get("new").trackIds : ["P", "A", "B"]);
+          assert(body.trackIds.every(id => allowed.has(id)));
         }
         else assert.equal(await readBody(req), "", "playlist DELETE must not send a body");
         playlistMutations.push({ method: req.method, path: url.pathname, body });
@@ -3196,6 +3197,7 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.deepEqual((await playlistPlaybackState(page)).queue, expected);
           assert.deepEqual((await playlistPlaybackState(page)).audio, audio);
           assert.deepEqual(playlistState.get("new").trackIds, expected, "persisted order must agree with the final accepted result");
+          assert.deepEqual(await visiblePlaylistTracks(page), expected, "the visible playlist must agree even before a reload");
           await navigateRoute(page, "/music/playlist/other");
           await page.waitForFunction(() => document.querySelector(".music-panel-heading strong")?.textContent === "Other playlist");
           await navigateRoute(page, "/music/playlist/new");
@@ -3231,6 +3233,10 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.deepEqual((await playlistPlaybackState(page)).audio, audio, "order completion must preserve the actual playing source and position");
           if (outcome === "failure" && target === "current") {
             assert.deepEqual((await playlistPlaybackState(page)).queue, ["P", "A", "B"], "a current failed order must still roll back");
+          } else if (target === "current") {
+            assert.deepEqual((await playlistPlaybackState(page)).queue, expectedQueue);
+            assert.deepEqual(await visiblePlaylistTracks(page), expectedQueue);
+            await assertPlaylistDestination(page, { reordered: true });
           } else {
             assert.deepEqual((await playlistPlaybackState(page)).queue, expectedQueue, "an obsolete order must preserve newer queue operations");
             await assertPlaylistDestination(page);
@@ -5117,6 +5123,129 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         assert.deepEqual(await audioState(page), audio);
       } finally { failed.release(); await page.close(); playlistState = null; }
     });
+    for (const scenario of ["keyboard", "composition", "filtered", "mismatched", "fallback"]) await run("playlist order DOM " + scenario, async () => {
+      const size = scenario === "keyboard" ? 1000 : 3;
+      const trackIds = Array.from({ length: size }, (_, index) => ["P", "A", "B"][index] || "L" + index);
+      playlistState = new Map([["new", { id: "new", name: "New playlist", description: "", trackIds }]]);
+      const page = await newPage({ real: true, route: "/music/playlist/new" });
+      const isOrder = (url, method) => method === "PUT" && url.pathname === "/api/music/playlists/new/tracks/order";
+      const first = hold(isOrder);
+      const last = scenario === "composition" ? hold(isOrder, "Synthetic latest order failure") : null;
+      const current = page.locator('.music-track-table [data-music-track-id="P"] .music-track-title');
+      const input = page.locator('[data-music-search="playlist"]');
+      const move = page.locator('.music-queue-row[data-music-track-id="B"]').getByRole("button", { name: "上移", exact: true });
+      try {
+        await current.click();
+        await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/P") && !__audios[0].paused);
+        await page.evaluate(() => { __audios[0].currentTime = 42; });
+        const audio = await audioState(page);
+        await move.click(); await requested(first);
+        if (last) {
+          await move.click(); await settle(page, first); await requested(last);
+        }
+        const session = last && await page.context().newCDPSession(page);
+        if (session) {
+          await input.fill("Track");
+          await session.send("Input.imeSetComposition", { text: "候选", selectionStart: 0, selectionEnd: 2 });
+          assert.equal(await input.inputValue(), "Track候选");
+        } else if (scenario === "filtered") await input.fill("Track A");
+        else await page.evaluate(scenario => {
+          const panel = document.querySelector(".music-track-panel");
+          const rows = panel.querySelectorAll(".music-track-row:not(.head)");
+          if (scenario === "mismatched") rows[1].dataset.musicTrackId = "unexpected";
+          if (scenario === "fallback") panel.querySelector(".music-track-table").moveBefore = undefined;
+          const target = scenario === "keyboard" ? rows[Math.floor(rows.length / 2)] : rows[1].querySelector(".music-track-action");
+          target.focus({ preventScroll: true });
+          panel.scrollTop = Math.floor((panel.scrollHeight - panel.clientHeight) / 2);
+        }, scenario);
+        await tick(page);
+        await page.evaluate(() => {
+          const panel = document.querySelector(".music-track-panel");
+          const rows = [...panel.querySelectorAll(".music-track-row:not(.head)")];
+          const snapshot = () => {
+            const input = document.querySelector('[data-music-search="playlist"]');
+            return [document.querySelector(".music-track-panel").scrollTop, input.value, input.selectionStart, input.selectionEnd];
+          };
+          window.__order = { rows, focus: document.activeElement, snapshot, before: snapshot(), moves: 0 };
+          const observer = new MutationObserver(changes => {
+            for (const change of changes) __order.moves += change.addedNodes.length;
+          });
+          observer.observe(panel.querySelector(".music-track-table"), { childList: true });
+          window.__order.observer = observer;
+          if (!panel.contains(__order.focus)) throw new Error("order fixture failed to focus a live control");
+        });
+        await settle(page, last || first);
+        const expected = ["P", "B", "A", ...trackIds.slice(3)];
+        assert.deepEqual(playlistState.get("new").trackIds, expected);
+        assert.deepEqual((await playlistPlaybackState(page)).queue.slice(0, 3), expected.slice(0, 3));
+        assert.deepEqual(await audioState(page), audio);
+        assert.deepEqual(await visiblePlaylistTracks(page), scenario === "filtered" ? ["A"] : expected);
+        if (scenario === "mismatched") {
+          assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-label")), "下一首播放 Track A", "a rebuilt row must restore the focused action by its original record");
+        } else {
+          const audit = await page.evaluate(() => ({
+            retained: __order.rows.filter(row => row.isConnected).length, focused: __order.focus === document.activeElement,
+            before: __order.before, after: __order.snapshot(), moves: __order.moves
+          }));
+          assert.deepEqual(audit.after, audit.before, "scroll, input text and selection must survive the order receipt");
+          assert(audit.focused, "the active input or keyboard row must retain focus");
+          assert.equal(audit.retained, scenario === "filtered" ? 1 : size, "reuse all matching rows");
+          assert.equal(audit.moves, scenario === "filtered" ? 0 : 1, "one adjustment should move at most one existing row");
+        }
+        await page.evaluate(() => __order.observer.disconnect());
+        assert.equal(await page.locator('.music-track-table [data-music-track-id="A"] > :first-child').textContent(), "03");
+        if (session) {
+          await session.send("Input.insertText", { text: " A" });
+          assert.equal(await input.inputValue(), "Track A", "the browser must still own the active composition range");
+          assert.deepEqual(await visiblePlaylistTracks(page), ["A"]);
+          const alert = page.locator('.music-queue-order-feedback[role="alert"]');
+          assert.equal(await alert.isVisible(), true);
+          assert.match(await alert.textContent(), /Synthetic latest order failure/);
+          await alert.getByRole("button", { name: "关闭" }).click();
+          assert.equal(await alert.count(), 0);
+        }
+        if (await input.inputValue()) await input.fill("");
+        assert.deepEqual(await visiblePlaylistTracks(page), expected);
+        await current.click();
+        await page.locator(".music-player-bar").getByRole("button", { name: "下一首", exact: true }).click();
+        await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/B") && !__audios[0].paused);
+        assert.equal((await playlistPlaybackState(page)).current, "B");
+        await page.evaluate(() => __audios[0].pause());
+        assert.equal(await page.locator('.music-track-table [data-music-track-id="B"] > :first-child').textContent(), "02");
+      } finally { first.release(); last?.release(); await page.close(); playlistState = null; }
+    });
+    await run("playlist order DOM failure feedback", async () => {
+      playlistState = new Map([["new", { id: "new", name: "New playlist", description: "", trackIds: ["P", "A", "B"] }]]);
+      const page = await newPage({ real: true, route: "/music/playlist/new" });
+      const favorite = hold((url, method) => method === "POST" && url.pathname === "/api/music/tracks/P/favorite", "Synthetic favorite failure");
+      const order = (url, method) => method === "PUT" && url.pathname === "/api/music/playlists/new/tracks/order";
+      const failed = hold(order, "Synthetic order failure"), retry = hold(order), again = hold(order, "Another order failure");
+      try {
+        await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+        await page.waitForFunction(() => __audios[0]?.src.endsWith("/synthetic/audio/P") && !__audios[0].paused);
+        await page.locator(".music-now-panel").getByRole("button", { name: "收藏", exact: true }).click();
+        await requested(favorite); await settle(page, favorite);
+        const move = page.locator('.music-queue-row[data-music-track-id="B"]').getByRole("button", { name: "上移", exact: true });
+        await move.click(); await requested(failed); await settle(page, failed);
+        const alert = page.locator(".music-queue-order-feedback");
+        const existing = page.locator(".music-favorite-feedback");
+        assert.equal(await alert.isVisible(), true);
+        assert.equal(await existing.isVisible(), true);
+        const bounds = await alert.boundingBox();
+        assert(bounds.y >= 0 && bounds.y + bounds.height <= (await existing.boundingBox()).y, "feedback must stack above the player");
+        await move.click(); await requested(retry); await settle(page, retry);
+        assert.equal(await alert.count(), 0);
+        assert.equal(await existing.isVisible(), true, "saving a new order must leave unrelated errors intact");
+        await move.click(); await requested(again); await settle(page, again);
+        assert.match(await alert.textContent(), /Another order failure/);
+        await page.getByRole("button", { name: "打开当前歌曲播放页", exact: true }).click();
+        await page.locator(".music-track-page").waitFor();
+        assert.equal(await alert.count(), 0, "the order error belongs to the playlist");
+        await page.keyboard.press("Escape");
+        await page.locator(".music-track-table").waitFor();
+        assert.equal(await alert.count(), 0);
+      } finally { favorite.release(); failed.release(); retry.release(); again.release(); await page.close(); playlistState = null; }
+    });
     await run("queue position saves from the standalone playlist and survives reload", async () => {
       playlistState = new Map([["new", { id: "new", name: "New playlist", description: "", trackIds: ["P", "A", "B"] }]]);
       const page = await newPage({ real: true, route: "/music/playlist/new" });
@@ -5952,12 +6081,21 @@ async function playlistPlaybackState(page) { return page.evaluate(() => ({ curre
 async function visiblePlaylistTracks(page) { return page.locator(".music-track-table .music-track-row:not(.head)").evaluateAll(rows => rows.map(row => row.dataset.musicTrackId)); }
 async function capturePlaylistDestination(page) {
   await page.evaluate(() => {
-    window.__playlistDestination = { nodes: [".music-shell", ".music-track-panel", ".music-player-bar", ".music-now-panel"].map(selector => document.querySelector(selector)), text: document.querySelector("#workGrid").textContent };
+    const table = document.querySelector(".music-track-table");
+    window.__playlistDestination = {
+      nodes: [".music-shell", ".music-track-panel", ".music-player-bar", ".music-now-panel"].map(selector => document.querySelector(selector)),
+      text: document.querySelector("#workGrid").textContent, tableText: table?.textContent, rows: [...(table?.children || [])]
+    };
   });
 }
-async function assertPlaylistDestination(page) {
+async function assertPlaylistDestination(page, { reordered = false } = {}) {
   assert.equal(await page.evaluate(() => [".music-shell", ".music-track-panel", ".music-player-bar", ".music-now-panel"].every((selector, index) => document.querySelector(selector) === __playlistDestination.nodes[index])), true, "obsolete completion must preserve the mounted destination");
-  assert.equal(await page.evaluate(() => document.querySelector("#workGrid").textContent === __playlistDestination.text), true, "obsolete completion must not replace the current loading state or status");
+  assert.equal(await page.evaluate(reordered => {
+    const { rows, text, tableText } = __playlistDestination;
+    if (reordered && !rows.every(row => row.isConnected)) return false;
+    const expected = reordered ? text.replace(tableText, () => document.querySelector(".music-track-table").textContent) : text;
+    return document.querySelector("#workGrid").textContent === expected;
+  }, reordered), true, "only a confirmed order may move existing rows, preserving the current loading state and status");
 }
 function sendText(res, body, type, cache = "no-store") { if (res.destroyed) return; res.writeHead(200, { "Content-Type": type, "Cache-Control": cache }); res.end(body); }
 function sendJson(res, body, status = 200) { if (res.destroyed) return; res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(body)); }
