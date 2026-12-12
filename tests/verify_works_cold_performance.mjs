@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import { once } from "node:events";
 import { performance } from "node:perf_hooks";
@@ -7,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { readFileSync } from "node:fs";
 import { normalizeWorkCode, workCodeKey } from "../lib/code-parser.js";
-import { deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits } from "../lib/work-traits.js";
+import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 import { createActorMovieService } from "../src/modules/fanhao/server/people/actor-movie-service.js";
 import { prewarmLocalMetadataBeforeListen } from "../src/modules/fanhao/server/runtime.js";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
@@ -19,12 +18,7 @@ import { createWorkFilterService } from "../src/modules/fanhao/server/works/work
 import { createFavoriteStateService } from "../src/modules/fanhao/server/collections/favorite-state-service.js";
 import { createWorkClassificationService } from "../src/modules/fanhao/server/works/work-classification-service.js";
 import { createWorkImageService } from "../src/modules/fanhao/server/works/image-service.js";
-import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS } from "../src/modules/fanhao/server/works/work-category.js";
-import { createWeightedCacheBudget, normalizeWorkSortMode } from "../src/modules/fanhao/server/works/work-cache-budget.js";
-import { normalizePersonWorkYear, personWorkYearOptions, worksForPersonYear } from "../src/modules/fanhao/server/people/person-work-year.js";
-import { createWorkTitleMatcher } from "../src/modules/fanhao/server/works/work-title-search.js";
-import { baseWorkFilter } from "../public/modules/fanhao/work-filter-condition.js";
-import { createPersonWorkMatcher, isVrWork as isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../public/modules/fanhao/file-workflows/intake-work-matches.js";
+import { createPersonDetailService } from "../src/modules/fanhao/server/people/person-detail-service.js";
 
 const LOCAL_WORK_COUNT = 20_000;
 const ACTOR_ROW_COUNT = 65_000;
@@ -834,8 +828,7 @@ async function verifyRealReadOnlyDatabase(coreDbPath, { skipPrewarm = false, rea
 
 async function legacyHistoryProgressFactory() {
   const sourceUrl = new URL("../src/modules/fanhao/server/playback/playback-progress-service.js", import.meta.url);
-  const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n")
-    .replace(/from "(\.\.?\/[^"]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, sourceUrl).href));
+  const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
   const legacyScan = [
     "    for (const work of library.worksById.values()) {",
     "      if ((work.videos || []).some((video) => video.id === videoId)) return work;",
@@ -849,7 +842,7 @@ async function legacyHistoryProgressFactory() {
     .replace("progressWork(videoId, progressRow, firstWorkForVideo)", "progressWork(videoId, progressRow)");
   assert.notEqual(legacySource, source, "history legacy oracle must restore the actual production scan");
   assert(!legacySource.includes("firstWorkForVideo"), "history legacy oracle restoration hooks must match the current source");
-  return (await import("data:text/javascript;base64," + Buffer.from(legacySource).toString("base64"))).createPlaybackProgressService;
+  return (await importWorkServiceCopy(sourceUrl, legacySource)).createPlaybackProgressService;
 }
 
 function createHistoryFixture(factory, { count = LOCAL_WORK_COUNT, fallback = 125, early = false, allDirect = false, boundaries = false } = {}) {
@@ -1225,38 +1218,23 @@ const LEGACY_PERSON_PAGE_KEY = String.raw`  function detailPageCacheKey(url) {
 `;
 
 
-function personSourceFactories(legacy = false, observeBudget = () => {}) {
+async function legacyPersonSourceFactories() {
   function restore(source, name, next, body) {
     const start = source.indexOf("  function " + name + "(");
     const end = source.indexOf("\n  function " + next + "(", start);
     assert(start >= 0 && end > start, "person source oracle must restore the complete " + name + " function");
     return source.slice(0, start) + body + source.slice(end);
   }
-  let querySource = readFileSync(new URL("../src/modules/fanhao/server/works/work-query-service.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  let personSource = readFileSync(new URL("../src/modules/fanhao/server/people/person-detail-service.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  if (legacy) {
-    querySource = restore(querySource, "listFromWorksPayload", "listPayload", LEGACY_PERSON_LIST_FROM_WORKS);
-    personSource = restore(personSource, "detailPayload", "cachedDetailSource", LEGACY_PERSON_DETAIL);
-    personSource = restore(personSource, "detailPageCacheKey", "readCachedPage", LEGACY_PERSON_PAGE_KEY);
-    personSource = personSource.replace("      filterCache: new Map(),\n", "");
-  }
-  const queryImports = {
-    createHash, randomUUID, classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS,
-    createPersonWorkMatcher, isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr,
-    baseWorkFilter, createWorkTitleMatcher, createWorkSorter, normalizeWorkSortMode, deriveWorkTraits,
-    isTraitFilter: isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits,
-    createWeightedCacheBudget(...args) {
-      const budget = createWeightedCacheBudget(...args);
-      if (args[0] === 4_000_000) observeBudget(budget);
-      return budget;
-    }
-  };
-  const query = new Function(...Object.keys(queryImports),
-    querySource.replace(/^import .*;\n/gm, "").replace("export function createWorkQueryService", "function createWorkQueryService")
-      + "\nreturn createWorkQueryService;")(...Object.values(queryImports));
-  const person = new Function("normalizePersonWorkYear", "personWorkYearOptions", "worksForPersonYear", "createWeightedCacheBudget",
-    personSource.replace(/^import .*;\n/gm, "").replace(/export function /g, "function ") + "\nreturn createPersonDetailService;")(
-    normalizePersonWorkYear, personWorkYearOptions, worksForPersonYear, createWeightedCacheBudget);
+  const queryUrl = new URL("../src/modules/fanhao/server/works/work-query-service.js", import.meta.url);
+  const personUrl = new URL("../src/modules/fanhao/server/people/person-detail-service.js", import.meta.url);
+  const querySource = restore(readFileSync(queryUrl, "utf8").replaceAll("\r\n", "\n"),
+    "listFromWorksPayload", "listPayload", LEGACY_PERSON_LIST_FROM_WORKS);
+  let personSource = restore(readFileSync(personUrl, "utf8").replaceAll("\r\n", "\n"),
+    "detailPayload", "cachedDetailSource", LEGACY_PERSON_DETAIL);
+  personSource = restore(personSource, "detailPageCacheKey", "readCachedPage", LEGACY_PERSON_PAGE_KEY);
+  personSource = personSource.replace("      filterCache: new Map(),\n", "");
+  const { createWorkQueryService: query } = await importWorkServiceCopy(queryUrl, querySource);
+  const { createPersonDetailService: person } = await importWorkServiceCopy(personUrl, personSource);
   return { query, person };
 }
 
@@ -1381,9 +1359,11 @@ function createPersonSourceFixture(factories, { count = 120, missingCount = Math
   return { query, detail, state, works, missing, reads, events, library, close: () => db?.close() };
 }
 
-function verifyPersonSourcePaging() {
-  const baselineFactories = personSourceFactories(true);
-  const selectedFactories = personSourceFactories(process.argv.includes("--legacy-person-source"));
+async function verifyPersonSourcePaging() {
+  const baselineFactories = await legacyPersonSourceFactories();
+  const selectedFactories = process.argv.includes("--legacy-person-source")
+    ? baselineFactories
+    : { query: createWorkQueryService, person: createPersonDetailService };
   let oracles = 0;
   function compare(before, after, params = {}) {
     const url = new URL("http://fixture.invalid/api/people/person-fixture?" + new URLSearchParams({ limit: "48", sort: "releaseDesc", ...params }));
@@ -1517,7 +1497,7 @@ if (realDbArgIndex >= 0) {
     readinessOnly: process.argv.includes("--readiness-only")
   });
 } else {
-  verifyPersonSourcePaging();
+  await verifyPersonSourcePaging();
   await verifyHistoryOwnerLookup();
   verifySemanticEquivalence();
   verifyDirectAndLegacyCandidateCompetition();

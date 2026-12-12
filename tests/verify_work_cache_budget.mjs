@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "../src/modules/fanhao/server/works/work-cache-budget.js";
@@ -11,10 +10,7 @@ import { routeUserStateApi } from "../src/modules/fanhao/server/user-state/route
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createWorkClassificationService } from "../src/modules/fanhao/server/works/work-classification-service.js";
-import { createWorkSorter } from "../src/modules/fanhao/server/works/work-sorter.js";
-import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS } from "../src/modules/fanhao/server/works/work-category.js";
-import { deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits } from "../lib/work-traits.js";
-import { parseInfoMetadata } from "../lib/info-metadata.js";
+import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 const clampInteger = (value, fallback, min, max) => Math.max(min, Math.min(max, Number(value ?? fallback)));
 const legacyMissingPrefixCache = process.argv.includes("--legacy-missing-prefix-cache");
 const legacyCollectionPageCache = process.argv.includes("--legacy-collection-page-cache");
@@ -27,8 +23,9 @@ if (!global.gc) {
   await verifyWeakOwnership();
   verifyQueryPages();
   verifyStudioPages();
-  verifyPersonContextBudget();
-  await verifyPersonContextWeakOwnership();
+  const personFactory = await personQueryWithBudget();
+  verifyPersonContextBudget(personFactory);
+  await verifyPersonContextWeakOwnership(personFactory);
   await verifyMissingPrefixCache();
   await verifyCollectionPages();
   console.log("work-cache-budget: ok (weighted/count LRU, oversized pages, 48-row reuse, account/stamp isolation, weak owner GC and token cleanup, bounded person year/filter selections and source GC, bounded missing-code prefix records and keys, bounded collection pages)");
@@ -36,7 +33,8 @@ if (!global.gc) {
 
 
 async function verifyMissingPrefixCache() {
-  const source = readFileSync(new URL("../src/modules/fanhao/server/works/missing-code-search-service.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const url = new URL("../src/modules/fanhao/server/works/missing-code-search-service.js", import.meta.url);
+  const source = readFileSync(url, "utf8").replaceAll("\r\n", "\n");
   const changes = [
     ['const MISSING_PREFIX_CACHE_LIMIT = 128;\nconst MISSING_PREFIX_WORK_BUDGET = 50_000;\nconst MISSING_PREFIX_MAX_KEY_LENGTH = 128;\nconst MISSING_PREFIX_SORT_LIMIT', 'const MISSING_PREFIX_SORT_LIMIT'],
     ['  // These buckets own missing-work DTOs, rather than references to the local\n  // library. Limit both their record count and request-derived metadata.\n  const prefixBudget = createWeightedCacheBudget(MISSING_PREFIX_WORK_BUDGET, MISSING_PREFIX_CACHE_LIMIT);\n  let coverWorkIdsCache', '  let coverWorkIdsCache'],
@@ -65,24 +63,16 @@ async function verifyMissingPrefixCache() {
   });
   const publicHelpers = new Function(functions.join("\n") + "\nreturn {" + helpers.join(",") + "};")();
   const { normalizeWorkCode } = await import("../lib/code-parser.js");
-  const factory = text => {
+  async function factory(text) {
     const slot = "  return { hydrate, prewarm, search, withReadStatus, readCacheable };";
     assert.equal(text.split(slot).length, 2);
-    // Private test-only read access; no production API or mock database.
-    let capturedBudget;
-    const create = new Function("DatabaseSync", "createWeightedCacheBudget", "parseInfoMetadata", text.replace(/^import .*;\n/gmu, "")
-      .replace("export function createMissingCodeSearchService", "function createMissingCodeSearchService")
-      .replace(slot, "  return { hydrate, prewarm, search, cacheState: () => missingWorkIndexCache };")
-      + "\nreturn createMissingCodeSearchService;")(DatabaseSync, (...args) => {
-        capturedBudget = createWeightedCacheBudget(...args); return capturedBudget;
-      }, parseInfoMetadata);
-    return dependencies => {
-      capturedBudget = null;
-      const service = create(dependencies), budget = capturedBudget;
-      return { ...service, budgetState: () => budget?.diagnostics() };
-    };
-  };
-  const currentFactory = factory(legacyMissingPrefixCache ? previous : source), previousFactory = factory(previous);
+    const budget = text === source ? "prefixBudget.diagnostics()" : "undefined";
+    const copy = text.replace(slot, `  return { hydrate, prewarm, search, withReadStatus, readCacheable,
+      cacheState: () => missingWorkIndexCache, budgetState: () => ${budget} };`);
+    return (await importWorkServiceCopy(url, copy)).createMissingCodeSearchService;
+  }
+  const previousFactory = await factory(previous);
+  const currentFactory = legacyMissingPrefixCache ? previousFactory : await factory(source);
   const allDbs = [];
   let fullOracles = 0;
   function database() {
@@ -261,13 +251,14 @@ async function verifyMissingPrefixCache() {
 
 
 async function verifyCollectionPages() {
-  const source = readFileSync(new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const sourceUrl = new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url);
+  const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
   // Restore the complete preceding page read/write mechanism. DTO assembly,
   // source reads, prewarming, work-payload LRU and stamp checks stay actual.
   const changes = [
-    ['import { createWeightedCacheBudget } from ' + JSON.stringify("../works/work-cache-budget.js") + ';\n', ""],
     ["const COLLECTION_PAGE_WORK_BUDGET = 4096;\n", ""],
     ["  const pageBudget = createWeightedCacheBudget(COLLECTION_PAGE_WORK_BUDGET);\n", ""],
+    ["      pageBudget.drop(pageCache, cacheKey);", "      pageCache.delete(cacheKey);"],
     [
       ["  function readPage(cacheKey) {", "    ensureCache();", "    return pageBudget.read(pageCache, cacheKey) || null;", "  }"].join("\n"),
       ["  function readPage(cacheKey) {", "    ensureCache();", "    if (!pageCache.has(cacheKey)) return null;", "    const cached = pageCache.get(cacheKey);", "    pageCache.delete(cacheKey);", "    pageCache.set(cacheKey, cached);", "    return cached;", "  }"].join("\n")
@@ -286,30 +277,20 @@ async function verifyCollectionPages() {
   let restored = previous;
   for (const [current, old] of changes.slice().reverse()) {
     if (old) restored = restored.replace(old, current);
-    else if (current.startsWith("import ")) restored = current + restored;
     else if (current.startsWith("const ")) restored = restored.replace("const COLLECTION_PAGE_CACHE_LIMIT = 64;\n", "const COLLECTION_PAGE_CACHE_LIMIT = 64;\n" + current);
     else restored = restored.replace('  let cacheStamp = "";', current + '  let cacheStamp = "";');
   }
   assert.equal(restored, source, "the whole preceding mechanism reverses to the current module exactly");
   const slot = "    favoritesPayload,\n    historyPayload,\n    prewarm";
-  function factory(text) {
-    let budget;
-    const create = new Function("createWeightedCacheBudget", "deriveWorkTraits", "summarizeWorkTraits", text.replace(/^import .*;\n/gmu, "")
-      .replaceAll("export function ", "function ")
-      .replace(slot, slot + ",\n    cacheState: () => ({ pageCache, workPayloadCache })")
-      + "\nreturn createCollectionQueryService;")((...args) => {
-      budget = createWeightedCacheBudget(...args);
-      return budget;
-    }, deriveWorkTraits, summarizeWorkTraits);
-    return deps => {
-      budget = null;
-      const service = create(deps);
-      const ownedBudget = budget;
-      return { ...service, budgetState: () => ownedBudget?.diagnostics() };
-    };
+  async function factory(text) {
+    assert.equal(text.split(slot).length, 2);
+    const budget = text === source ? "pageBudget.diagnostics()" : "undefined";
+    const copy = text.replace(slot, `${slot},
+    cacheState: () => ({ pageCache, workPayloadCache }), budgetState: () => ${budget}`);
+    return (await importWorkServiceCopy(sourceUrl, copy)).createCollectionQueryService;
   }
-  const priorFactory = factory(previous);
-  const currentFactory = factory(legacyCollectionPageCache ? previous : source);
+  const priorFactory = await factory(previous);
+  const currentFactory = legacyCollectionPageCache ? priorFactory : await factory(source);
   let oracles = 0, errors = 0;
   function owner(create, count) {
     const works = Array.from({ length: count }, (_, index) => ({ id: "collection-" + index, name: "Work " + index, rating: index % 5 }));
@@ -364,6 +345,37 @@ async function verifyCollectionPages() {
       workEntries: works.length, unique: new Set([...works, ...pages.flatMap(page => page.works)]).size,
       keys: [...pageCache.keys()], budget: target.service.budgetState()
     };
+  }
+  const searched = pair(8);
+  for (const target of Object.values(searched)) target.works[4].title = "Archive Moon";
+  for (const method of ["favoritesPayload", "historyPayload"]) {
+    const params = { q: "ＭＯＯＮ", days: "all", limit: 1 };
+    const hit = compare(searched, method, params).current;
+    assert.deepEqual(hit.works.map(work => work.id), ["collection-4"]);
+    assert.equal(compare(searched, method, { ...params, q: "absent" }).current.total, 0);
+    assert.equal(read(searched.current, method, params), hit, "query-specific pages retain their identity");
+  }
+  const timed = pair(3);
+  for (const target of Object.values(timed)) {
+    target.deps.playbackProgressService.historySnapshot = () => ({
+      entries: target.works.slice(target.state.expired ? 1 : 0).map(work => ({ work })),
+      observedAt: Date.now(), expiresAt: Date.now() + 100
+    });
+  }
+  const now = Date.now;
+  try {
+    let tick = now();
+    Date.now = () => tick;
+    const params = { days: 7, limit: 8 };
+    const first = compare(timed, "historyPayload", params).current;
+    tick += 100;
+    assert.equal(compare(timed, "historyPayload", params).current, first);
+    timed.prior.state.expired = timed.current.state.expired = true;
+    tick++;
+    assert.equal(compare(timed, "historyPayload", params).current.total, 2);
+    assert.equal(snapshot(timed.current).references, 2, "retire expired history rows before replacing a page");
+  } finally {
+    Date.now = now;
   }
   for (const size of [0, 1, 48, 4096, 20000]) {
     const targets = pair(size);
@@ -466,19 +478,16 @@ async function verifyCollectionPages() {
 }
 
 
-function personContextQuery() {
-  const source = readFileSync(new URL("../src/modules/fanhao/server/works/work-query-service.js", import.meta.url), "utf8")
-    .replace(/^import .*;\r?\n/gm, "").replace("export function createWorkQueryService", "function createWorkQueryService");
-  let sharedBudget;
-  const factory = new Function("createHash", "randomUUID", "classifyWorkCategory", "normalizeWorkCategory", "summarizeWorkCategories", "WORK_CATEGORY_OPTIONS",
-    "createWorkSorter", "createWeightedCacheBudget", "normalizeWorkSortMode",
-    "deriveWorkTraits", "isTraitFilter", "matchesWorkTraitFilter", "mediaClassificationSearch", "prepareWorkTagFilters", "summarizeWorkTraits", source + "\nreturn createWorkQueryService;")(
-    createHash, randomUUID, classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS, createWorkSorter,
-    (...args) => {
-      const value = createWeightedCacheBudget(...args);
-      if (args[0] === 4_000_000) sharedBudget = value;
-      return value;
-    }, normalizeWorkSortMode, deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits);
+async function personQueryWithBudget() {
+  const url = new URL("../src/modules/fanhao/server/works/work-query-service.js", import.meta.url);
+  const source = readFileSync(url, "utf8").replaceAll("\r\n", "\n");
+  const slot = "  return {\n    categorySummaryForWorks,";
+  assert.equal(source.split(slot).length, 2);
+  const copy = source.replace(slot, slot + "\n    derivedBudget,");
+  return (await importWorkServiceCopy(url, copy)).createWorkQueryService;
+}
+
+function personContextQuery(factory) {
   let classifications = 0;
   const classification = createWorkClassificationService({ appConfigService: { current: () => ({}) } });
   const filter = classification.filterForRequest;
@@ -490,15 +499,26 @@ function personContextQuery() {
     publicWork: (work) => ({ id: work.id }), prewarmRemoteImagesForWorks: () => {}
   });
   const extra = { facets: {} };
-  function call(works, context, offset = 0, filter = "all") {
+  function call(works, context, offset = 0, filter = "all", titleQuery = "") {
     return service.listFromWorksPayload(works, new URL("http://fixture/?limit=1&sort=updated&offset=" + offset + "&filter=" + filter),
-      extra, { lightweightInfo: true }, context);
+      extra, { lightweightInfo: true, titleQuery }, context);
   }
-  return { call, budget: sharedBudget, classifications: () => classifications };
+  return { call, budget: service.derivedBudget, classifications: () => classifications };
 }
 
-function verifyPersonContextBudget() {
-  const fixture = personContextQuery();
+function verifyPersonContextBudget(factory) {
+  const searched = personContextQuery(factory);
+  const works = [{ id: "1", title: "A" }, { id: "2", title: "B" }, { id: "3", title: "A" }];
+  const selection = { cache: new Map(), key: "title:a" };
+  const first = searched.call(works, selection, 0, "all", "ａ");
+  assert.equal(first.total, 2);
+  const classified = searched.classifications();
+  const second = searched.call(works, selection, 1, "all", "ａ");
+  assert.deepEqual([...first.works, ...second.works].map(work => work.id).sort(), ["1", "3"]);
+  assert.equal(searched.classifications(), classified, "title pagination reuses the filtered person source");
+  assert.equal(searched.budget.diagnostics().weight, 7, "count source, matched and sorted references once");
+
+  const fixture = personContextQuery(factory);
   const work = { id: "one", title: "Fixture", coverId: "fixture" };
   const source = Array(20_000).fill(work);
   const context = { cache: new Map(), key: "first" };
@@ -526,8 +546,8 @@ function verifyPersonContextBudget() {
   assert.equal(fixture.budget.diagnostics().maxWeight, 4_000_000);
 }
 
-async function verifyPersonContextWeakOwnership() {
-  const fixture = personContextQuery();
+async function verifyPersonContextWeakOwnership(factory) {
+  const fixture = personContextQuery(factory);
   const work = { id: "weak-fixture", title: "Fixture", coverId: "fixture" };
   const refs = [];
   function register() {
