@@ -612,18 +612,17 @@ scenario("dense-quality-page-uses-bounded-publication-prefix", async () => {
   }
 });
 
-scenario("sparse-fts-reuses-bounded-matches-for-total-and-page", () => {
+scenario("fts-reuses-matched-rowids-for-total-and-page", () => {
   const db = database(), page = createPage(actual);
   const prepare = db.prepare.bind(db);
-  let mode = "", lookups = 0, scanned = 0, checks = 0;
+  let mode = "", lookups = 0, checks = 0;
   const filter = (q, extra = {}) => actual.contract.videoFilter(new URLSearchParams({ source: "all", q, ...extra }));
   const readPage = (input, offset = 0, sort = "published") => page.fastFilteredVideoPage(db, input, sort, 17, offset);
-  function compare(input, offset, expectedScanned) {
+  function compare(input, offset) {
     const before = lookups;
     const result = readPage(input, offset);
-    assert.equal(lookups, before + 1, "the total and page share one bounded MATCH");
-    assert.equal(scanned, expectedScanned);
-    compareRows(result, genericPage(db, input, "published", 17, offset), `sparse FTS ${input.q} at ${offset}`);
+    assert.equal(lookups, before + 1, "the total and page share one MATCH");
+    compareRows(result, genericPage(db, input, "published", 17, offset), `published FTS ${input.q} at ${offset}`);
     assert.equal(db.isTransaction, false);
     checks++;
     return result;
@@ -638,35 +637,41 @@ scenario("sparse-fts-reuses-bounded-matches-for-total-and-page", () => {
           CASE WHEN rowid<=100 THEN '目标片名 a"b' ELSE '' END,'pending' FROM short_videos;
       INSERT INTO short_video_search(video_id,title,visibility)
         VALUES('v1','目标片名','local_only'),('orphan','目标片名','local_only'),(NULL,'目标片名','local_only');
+      -- Search rowids are independent. Keep video rowids inside SQLite, including adjacent values above 2^53.
+      UPDATE short_videos SET rowid=CASE id
+        WHEN 'v1' THEN -17 WHEN 'v2' THEN 0 WHEN 'v3' THEN 9007199254740992 ELSE 9007199254740993 END
+        WHERE id IN ('v1','v2','v3','v4');
       INSERT INTO short_video_stats(video_id,digg_count) VALUES('v1',42);
       INSERT INTO short_video_watch_history(local_user_id,video_id,last_watched_at) VALUES('local:self','v1','2026');`);
     for (const row of schema.filter(row => row.type === "trigger" && row.name.startsWith("short_video_search_"))) db.exec(row.sql);
     db.prepare = sql => {
       if (mode === "plan" && sql.startsWith("EXPLAIN QUERY PLAN")) throw new Error("plan unavailable");
       const statement = prepare(sql);
-      if (!sql.startsWith("WITH fts_input AS MATERIALIZED")) return statement;
+      if (!sql.startsWith("WITH fts_matches AS MATERIALIZED")) return statement;
       return { all(...args) {
         if (mode === "read") throw new Error("synthetic search failure");
         const plan = prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
         assert.equal(plan.filter(row => row.detail.startsWith("SCAN short_video_search VIRTUAL TABLE")).length, 1);
-        assert(plan.some(row => row.detail === "SCAN entry VIRTUAL TABLE INDEX 0:="), "fetch search content by rowid only");
-        const candidates = plan.find(row => row.detail === "MATERIALIZE fts_candidates");
-        assert(plan.some(row => row.parent === candidates?.id && /SEARCH v USING INDEX .*\(id=\?\)/u.test(row.detail)));
-        const rows = statement.all(...args);
-        scanned = rows[0].scanned;
+        const matches = plan.find(row => row.detail === "MATERIALIZE fts_matches");
+        const ranked = plan.find(row => row.detail === "MATERIALIZE fts_page");
+        assert(plan.some(row => row.parent === matches?.id && /SEARCH v USING (?:COVERING )?INDEX .*\(id=\?\)/u.test(row.detail)));
+        assert(plan.some(row => row.parent === ranked?.id && row.detail === "SEARCH v USING INTEGER PRIMARY KEY (rowid=?)"));
+        assert(!plan.some(row => [matches?.id, ranked?.id].includes(row.parent) && row.detail.endsWith("LEFT-JOIN")));
         lookups++;
-        return rows;
+        return statement.all(...args);
       } };
     };
     const input = filter("目标片名");
-    assert.equal(compare(input, 0, 103).total, 86, "filter on the video's visibility, excluding duplicate and stale ids");
-    assert.equal(compare(filter("目标片名", { includePending: "1" }), 85, 103).total, 100);
-    assert.equal(compare(input, 1000, 103).rows.length, 0);
-    compare(filter('a"b'), 23, 100);
-    compare(filter("absent"), 0, 0);
-    compare(filter("edge"), 1590, 2048);
-    assert.equal(readPage(filter("broad")), null);
-    assert.equal(scanned, 2049, "a broad term stops after the overflow row");
+    assert.equal(compare(input, 0).total, 86, "filter on the video's visibility, excluding duplicate and stale ids");
+    assert.equal(compare(filter("目标片名", { includePending: "1" }), 85).total, 100);
+    assert.equal(compare(input, 1000).rows.length, 0);
+    compare(filter('a"b'), 23);
+    compare(filter("absent"), 0);
+    compare(filter("edge"), 1590);
+    assert.equal(compare(filter("broad"), 3499).total, 4096 - Math.floor(4096 / 7));
+    // The FTS rowid may belong to a different video after an older import.
+    db.exec("UPDATE short_video_search SET video_id='v3' WHERE rowid=2");
+    assert.equal(compare(input, 0).total, 85, "the two search rows now identify a single video");
     for (const extra of [{ source: "liked" }, { author: "a" }, { media: "video" }, { quality: "4k" }, { topic: "a" }]) {
       assert.equal(readPage(filter("目标片名", extra)), null);
     }
@@ -688,34 +693,33 @@ scenario("sparse-fts-reuses-bounded-matches-for-total-and-page", () => {
     db.exec("DROP TRIGGER short_video_search_ai");
     assert.equal(readPage(input), null, "an older search index keeps the original query");
     db.exec(trigger.sql);
-    compare(input, 0, 103);
+    compare(input, 0);
     const assets = schema.find(row => row.name === "short_video_assets").sql.replace(/,\s*UNIQUE\(video_id, asset_type\)/u, "");
     db.exec(`DROP TABLE short_video_assets; ${assets};
       INSERT INTO short_video_assets(id,video_id,asset_type) VALUES('one','v1','video'),('two','v1','video');`);
     assert.equal(readPage(input), null, "nonunique legacy joins must not inflate the count");
     assert.equal(db.isTransaction, false);
-    console.log(JSON.stringify({ check: "sparse-fts-published-page", videos: 4096, checks, limit: 2048 }));
+    console.log(JSON.stringify({ check: "fts-matched-rowids", videos: 4096, checks }));
   } finally { db.close(); }
 });
 
 scenario("broad-fts-hydrates-only-the-published-page", async () => {
-  const source = read("store.js");
-  const choice = "fastFtsPublishedRows(database, filter, sort, total, limit, offset) ?? ";
-  assert.equal(source.split(choice).length, 2);
-  const previous = (await import(dataUrl(source.replace(choice, "").replace(/from "(\.\.?\/[^"\n]+)"/gu,
-    (_match, relative) => `from ${JSON.stringify(new URL(relative, root).href)}`)))).createShortVideoStore;
+  // Make the reference store take the generic count and page, even if
+  // further optimizations are added to either of the two ranked paths.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-short-fts-page-"));
   const dbPath = path.join(directory, "catalog.sqlite"), owners = [];
   const query = "source=all&sort=published&q=common+term&limit=48&stats=0&users=0";
   let inspect = false, failPage = false;
-  function open(factory = createShortVideoStore, readOnly = true) {
-    const owner = openActualStore({ factory, dbPath, readOnly });
+  function open({ generic = false, readOnly = true } = {}) {
+    const owner = openActualStore({ dbPath, readOnly });
     owners.push(owner);
     const db = owner.database, prepare = db.prepare.bind(db);
     db.prepare = sql => {
+      if (generic && sql.startsWith("EXPLAIN QUERY PLAN")) throw new Error("plan unavailable");
       const statement = prepare(sql), text = sql.trim();
       if (!(inspect || failPage) || !text.includes("LIMIT ? OFFSET ?") || !text.includes("short_video_search MATCH ?")
-        || !(text.startsWith("WITH fts_page AS MATERIALIZED") || text.startsWith("SELECT id,"))) return statement;
+        || !(text.startsWith("WITH fts_matches AS MATERIALIZED") || text.startsWith("WITH fts_page AS MATERIALIZED")
+          || text.startsWith("SELECT id,"))) return statement;
       return { all(...args) {
         if (failPage) throw new Error("private synthetic page read failure");
         owner.plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args);
@@ -734,7 +738,7 @@ scenario("broad-fts-hydrates-only-the-published-page", async () => {
   }
   const median = samples => +samples.sort((a, b) => a - b)[Math.floor(samples.length / 2)].toFixed(3);
   try {
-    const writer = open(createShortVideoStore, false);
+    const writer = open({ readOnly: false });
     writer.database.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000)
       INSERT INTO short_video_users(id,sec_uid,nickname) SELECT 'u'||i,'sec'||i,'Author '||i FROM n;
       WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000)
@@ -746,22 +750,24 @@ scenario("broad-fts-hydrates-only-the-published-page", async () => {
       INSERT INTO short_video_assets(id,video_id,asset_type,size_bytes) SELECT 'asset-'||id,id,'video',100 FROM short_videos WHERE substr(id,-1)='1';
       INSERT INTO short_video_search(video_id,title) VALUES('v1','common term duplicate'),('orphan','common term orphan');`);
     writer.store.close();
-    const factories = [previous, createShortVideoStore], cold = [[], []], warm = [[], []];
+    const cold = [[], []], warm = [[], []];
     for (let round = 0; round < 3; round++) {
       const responses = [];
       for (const i of (round % 2 ? [1, 0] : [0, 1])) {
-        const owner = open(factories[i]), started = performance.now();
+        const owner = open({ generic: i === 0 }), started = performance.now();
         responses[i] = await route(owner); cold[i].push(performance.now() - started); owner.store.close();
       }
       assert.equal(JSON.stringify(responses[1]), JSON.stringify(responses[0]));
     }
-    const before = open(previous), after = open();
+    const before = open({ generic: true }), after = open();
     inspect = true;
     const original = await route(before);
     assert.deepEqual(await route(after), original);
     inspect = false;
     assert.equal(original.data.total, 73170);
     assert(before.plan.filter(row => row.detail.endsWith("LEFT-JOIN")).length >= 10);
+    assert.equal(after.plan.filter(row => row.detail.startsWith("SCAN short_video_search VIRTUAL TABLE")).length, 1);
+    assert(after.plan.some(row => row.detail === "MATERIALIZE fts_matches"));
     const rank = after.plan.find(row => row.detail === "MATERIALIZE fts_page");
     assert(rank && after.plan.some(row => row.detail.includes("sqlite_autoindex_short_videos_1 (id=?)")));
     assert(!after.plan.some(row => row.parent === rank.id && row.detail.endsWith("LEFT-JOIN")));
@@ -782,8 +788,15 @@ scenario("broad-fts-hydrates-only-the-published-page", async () => {
     try {
       const definition = name => mutation.prepare("SELECT sql FROM sqlite_schema WHERE name=?").get(name).sql;
       const view = definition("short_video_catalog"), baseView = definition("short_video_catalog_base");
-      mutation.exec("DROP VIEW short_video_catalog; " + view.replace("1 AS recommendation_author_rank", "(1) AS recommendation_author_rank"));
+      // An older search schema can still rank results after a separate count.
+      const trigger = definition("short_video_search_ai");
+      mutation.exec("DROP TRIGGER short_video_search_ai");
       inspect = true;
+      assert.deepEqual(await route(after), await route(before));
+      assert(after.plan.some(row => row.detail === "MATERIALIZE fts_page"));
+      assert(!after.plan.some(row => row.detail === "MATERIALIZE fts_matches"));
+      mutation.exec(trigger);
+      mutation.exec("DROP VIEW short_video_catalog; " + view.replace("1 AS recommendation_author_rank", "(1) AS recommendation_author_rank"));
       assert.deepEqual(await route(after), await route(before));
       assert(!after.plan.some(row => row.detail === "MATERIALIZE fts_page"), "older view uses the original full page");
       const assets = definition("short_video_assets").replace(/,\s*UNIQUE\(video_id, asset_type\)/u, "");
@@ -798,7 +811,7 @@ scenario("broad-fts-hydrates-only-the-published-page", async () => {
       assert(!after.plan.some(row => row.detail === "MATERIALIZE fts_page"), "nonunique legacy assets use the original full page");
       assert.equal(legacy.data.videos.filter(row => row.id === "v3999").length, 2);
     } finally { mutation.close(); }
-    console.log(JSON.stringify({ check: "broad-fts-published-page", videos: 100000, matched: original.data.total, completeListOracles: 12, errorOracles: 1,
+    console.log(JSON.stringify({ check: "broad-fts-published-page", videos: 100000, matched: original.data.total, completeListOracles: 13, errorOracles: 1,
       coldConnectionMedianMs: cold.map(median), warmMedianMs: warm.map(median) }));
   } finally {
     for (const { store } of owners) store.close();
