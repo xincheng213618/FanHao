@@ -33,11 +33,23 @@ function verifyImageRevision(source, expected) {
   if (expected !== undefined && (!source || archiveImageRevision(source.archiveIdentity) !== expected)) throw changedError();
 }
 
+function isFlatImageRecord(image) {
+  // Parsed archive rows normally contain only scalars. A shallow freeze
+  // cannot protect nested data from another writer.
+  if (!image || typeof image !== "object") return false;
+  for (const name in image) {
+    const value = image[name];
+    if (value !== null && typeof value === "object") return false;
+  }
+  return true;
+}
+
 export function createArchiveImageService(options) {
   const pool = createArchiveTaskPool({ concurrency: options.concurrency, capacity: options.capacity, stopTimeoutMs: options.stopTimeoutMs });
   const videoPool = createArchiveTaskPool({ concurrency: 2, capacity: 32, stopTimeoutMs: options.stopTimeoutMs });
   const previewPool = createArchiveTaskPool({ concurrency: 2, capacity: 64, stopTimeoutMs: options.stopTimeoutMs });
   const listCache = new Map(), children = new Set();
+  const frozenListBytes = new WeakMap();
   const videoLists = new Map();
   const previews = new Map();
   const statFile = options.statFile || (value => fs.promises.stat(value));
@@ -116,7 +128,7 @@ export function createArchiveImageService(options) {
     try { return options.getImageGalleryDb() === authority.db && rowStampsMatch(rowStamp(indexRow(authority.db, source)), authority.stamp); }
     catch { return false; }
   }
-  function remember(key, source, payload, authority, context, persist = true) {
+  function remember(key, source, payload, authority, context, persist, canFreeze) {
     if (!authorityCurrent(source, authority, context)) return;
     if (persist && payload.images.length) {
       try {
@@ -134,8 +146,14 @@ export function createArchiveImageService(options) {
         authority.native = native;
       } catch (error) { warn("[archive-image-index-cache]", error.message || error); return; }
     }
-    const bytes = Buffer.byteLength(JSON.stringify(payload));
+    const bytes = frozenListBytes.get(payload.images) ?? Buffer.byteLength(JSON.stringify(payload));
     if (bytes > 16 * 1024 * 1024) return;
+    // Only a newly parsed list is exclusively ours. Legacy readers can hold
+    // mutable references forever, including members exposed by a prefix.
+    if (canFreeze && payload.images.every(isFlatImageRecord)) {
+      for (const image of payload.images) Object.freeze(image);
+      frozenListBytes.set(Object.freeze(payload.images), bytes);
+    }
     const previous = listCache.get(key); listCacheBytes -= previous?.bytes || 0;
     listCache.delete(key); listCache.set(key, { payload, authority, bytes, createdAt: Date.now() }); listCacheBytes += bytes;
     while (listCache.size > 300 || listCacheBytes > 16 * 1024 * 1024) {
@@ -159,7 +177,7 @@ export function createArchiveImageService(options) {
       const source = await signature(archivePath);
       if (!context.isCurrent()) throw archiveStoppedError();
       verifyImageRevision(source, expectedImageRevision);
-      if (!source) return { imageCount: 0, images: [] };
+      if (!source) return { payload: { imageCount: 0, images: [] } };
       const key = source.archiveIdentity, cached = listCache.get(key);
       let authority = indexAuthority(source), payload;
       const sameNativeAuthority = context.isCurrent() && authority.valid && authority.native && cached?.authority.native
@@ -192,12 +210,15 @@ export function createArchiveImageService(options) {
         payload = { images, imageCount: Number(result.imageCount || images.length) };
       }
       await verifySource(source, context);
-      remember(key, source, payload, authority, context, !persisted);
-      return { ...payload, archiveIdentity: key };
-    }, request).then(payload => {
+      remember(key, source, payload, authority, context, !persisted, request.readOnly && payload !== cached?.payload);
+      return { payload, archiveIdentity: key };
+    }, request).then(({ payload, archiveIdentity }) => {
+      // Consumers can share a pool task with different mutability needs.
+      // Hand off one writable copy per snapshot, before slicing any prefix.
+      if (!request.readOnly && frozenListBytes.has(payload.images)) payload.images = structuredClone(payload.images);
       const limit = Math.max(0, Math.floor(Number(request.limit) || 0));
       return { imageCount: payload.imageCount, images: limit > 0 ? payload.images.slice(0, limit) : payload.images,
-        ...(request.includeArchiveIdentity && payload.archiveIdentity ? { archiveIdentity: payload.archiveIdentity } : {}) };
+        ...(request.includeArchiveIdentity && archiveIdentity ? { archiveIdentity } : {}) };
     });
   }
   async function listArchiveImages(archivePath, request = {}) { return (await archiveImagesPayload(archivePath, request)).images; }

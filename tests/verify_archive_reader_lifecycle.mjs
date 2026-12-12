@@ -279,10 +279,12 @@ async function verifyPhotoDetailPaging() {
   };
   const archive = archiveService({ getImageGalleryDb: () => db, statFile: async () => { stats++; return disk; }, spawnProcess: () => assert.fail("persisted paging must not spawn a helper") });
   const previous = legacyFactory({ ...options, archiveImagesPayload: archive.archiveImagesPayload });
-  const current = measuredFactory({ ...options, archiveImagesPayload: archive.archiveImagesPayload });
+  const current = measuredFactory({ ...options, archiveImagesPayload: archive.archiveImagesPayload,
+    listArchiveImages: archive.listArchiveImages, mimeTypes: { ".jpg": "image/jpeg" }, normalizeExt: path.extname,
+    serveArchiveMemberImage: async (res, request) => res.end(request.memberPath) });
   await current.publicDetail(album, { imageLimit: 48 });
   const slice = Array.prototype.slice, stringify = JSON.stringify, parse = JSON.parse;
-  async function measure(service) {
+  async function measure(service, memberIndex = 0) {
     const metric = { copied: 0, copies: 0, serializations: 0, parses: 0 };
     reads = 0; stats = 0;
     Array.prototype.slice = function (...args) {
@@ -293,8 +295,10 @@ async function verifyPhotoDetailPaging() {
     JSON.stringify = (value, ...args) => { if (Array.isArray(value?.images)) metric.serializations++; return stringify(value, ...args); };
     JSON.parse = (...args) => { metric.parses++; return parse(...args); };
     try {
-      const response = await service.publicDetail(album, { imageOffset: 19952, imageLimit: 48, signal: controller.signal });
-      return { response, ...metric, reads, stats, cacheBytes: archive.diagnostics().listCacheBytes };
+      const res = response();
+      if (memberIndex) await service.serveImage(res, album.id, String(memberIndex));
+      const result = memberIndex ? res.body : await service.publicDetail(album, { imageOffset: 19952, imageLimit: 48, signal: controller.signal });
+      return { response: result, ...metric, reads, stats, cacheBytes: archive.diagnostics().listCacheBytes };
     } finally { Array.prototype.slice = slice; JSON.stringify = stringify; JSON.parse = parse; }
   }
   const before = await measure(previous), after = await measure(current);
@@ -302,18 +306,23 @@ async function verifyPhotoDetailPaging() {
   assert.equal(before.copied, 20048, "old deep page copies the full prefix and then the page");
   assert.equal(after.copied, 48, "deep page only copies its 48 visible image references");
   assert.equal(after.copies, 1);
-  for (const result of [before, after]) {
+  const member = await measure(current, 19953);
+  assert.equal(member.response, images[19952].path);
+  assert.equal(member.copied, 0, "serving one image keeps the existing direct lookup");
+  for (const result of [before, after, member]) {
     assert.equal(result.reads, 2, "native warm paging reuses the initial index snapshot and retains the final authority fence");
     assert.equal(result.stats, 2, "both source identity fences remain");
     assert.equal(result.parses, 0, "warm paging retains parsed metadata");
-    assert.equal(result.serializations, 1, "mutable archive cache still refreshes its complete byte weight");
+    assert.equal(result.serializations, 0, "read-only photo requests must not serialize a warm directory");
   }
   assert.equal(after.cacheBytes, before.cacheBytes);
   after.response.images[0].name = "public DTO mutation";
   assert.notEqual((await current.publicDetail(album, { imageOffset: 19952, imageLimit: 1 })).images[0].name, "public DTO mutation");
   const exposed = await archive.listArchiveImages(archivePath);
   exposed[19952].name = "shared archive mutation retained";
-  assert.equal((await current.publicDetail(album, { imageOffset: 19952, imageLimit: 1 })).images[0].name, "shared archive mutation retained");
+  const modified = await measure(current);
+  assert.equal(modified.response.images[0].name, "shared archive mutation retained");
+  assert.equal(modified.serializations, 1, "exposing mutable inventory restores full byte accounting");
   console.log("archive-photo-detail-paging:", JSON.stringify({ oracles: oracles + 1, copiedBefore: before.copied, copiedAfter: after.copied, cacheBytes: after.cacheBytes }));
   scenarios++;
 }
@@ -631,7 +640,7 @@ async function verifyIndexStampWork() {
     assert.equal(payloadBudget.after.reads,2,"native warm authority reuses its initial snapshot and still validates final admission");
     assert.equal(payloadBudget.after.stats,2,"index authority retains both physical source fences");
     assert.equal(payloadBudget.after.parses,0,"a warm list still reuses parsed images");
-    assert.equal(payloadBudget.after.stringifyCalls,payloadBudget.before.stringifyCalls-1,"one index stamp is avoided; mutable payload cache weight serialization remains");
+    assert.equal(payloadBudget.after.stringifyCalls,payloadBudget.before.stringifyCalls-1,"the native authority still saves one index stamp");
     assert.equal(payloadBudget.after.cache.listCacheBytes,payloadBudget.before.cache.listCacheBytes,"the existing 16 MiB cache budget is unchanged");
     assert.equal(payloadBudget.after.rowStringifyInputBytes,0,"archive index authority images JSON serialization budget");
     scenarios++;

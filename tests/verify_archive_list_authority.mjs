@@ -268,6 +268,63 @@ async function verifyFailures() {
   }
   await equal(before, current, {}, "fresh read after clear invalidates an in-flight owner");
 }
+async function verifyReadOnlyWeights() {
+  const target = owner(currentFactory, { count: 10000 });
+  const original = await target.read({ readOnly: true });
+  const before = target.archive.diagnostics().listCacheBytes;
+  const warm = await measure(target, async () => {
+    for (let offset = 0; offset < original.images.length; offset += 160) {
+      const page = await target.read({ readOnly: true });
+      assert.equal(page.images[offset].path, original.images[offset].path);
+    }
+  });
+  assert.equal(warm.indexReads, 63 * (args.includes("--legacy-middle-read") ? 3 : 2), "read-only pages retain all index checks");
+  assert.equal(warm.stats, 126, "both source checks remain active on each cache hit");
+  assert.equal(warm.payloadSerializations, 0, "read-only pages must not serialize the same 10000 images again");
+  assert.equal(target.archive.diagnostics().listCacheBytes, before);
+  assert.throws(() => { original.images[0].name = "not allowed"; }, TypeError);
+  assert.throws(() => { original.images.length = 0; }, TypeError);
+
+  // One raw prefix exposes mutable members even if the cached array itself
+  // has never been returned. All subsequent reads must see those mutations.
+  const [prefix, full] = await Promise.all([target.read({ limit: 1 }), target.read()]);
+  assert.notEqual(prefix.images, full.images);
+  assert.equal(prefix.images[0], full.images[0]);
+  prefix.images[0].name += "x".repeat(2048);
+  const unrestricted = await measure(target, () => target.read({ readOnly: true }));
+  assert.equal(unrestricted.value.images[0].name, prefix.images[0].name);
+  assert.notEqual(original.images[0].name, prefix.images[0].name);
+  assert.equal(unrestricted.payloadSerializations, 1);
+  assert.equal(target.archive.diagnostics().listCacheBytes, before + 2048);
+  assert.equal((await target.read()).images, full.images);
+
+  target.setImages(rows(5, "replacement"));
+  const fresh = await target.read({ readOnly: true });
+  assert.deepEqual(fresh.images, rows(5, "replacement"));
+  full.images.length = 0;
+  const replaced = await measure(target, () => target.read({ readOnly: true }));
+  assert.deepEqual(replaced.value, fresh);
+  assert.equal(replaced.payloadSerializations, 0, "new index data can start a new read-only snapshot");
+
+  const mixed = owner(currentFactory, { empty: true });
+  const [borrowed, writable] = await Promise.all([mixed.read({ readOnly: true }), mixed.read({ limit: 1 })]);
+  assert.equal(mixed.state.helperCalls, 1, "mixed consumers share the same cold index load");
+  writable.images[0].name = "writable";
+  assert.notEqual(borrowed.images[0].name, writable.images[0].name);
+  assert.equal((await mixed.read()).images[0], writable.images[0]);
+
+  const nested = owner(currentFactory);
+  nested.setImages([{ path: "nested.jpg", extra: { value: "old" } }]);
+  const mutable = await nested.read({ readOnly: true });
+  const nestedBytes = nested.archive.diagnostics().listCacheBytes;
+  mutable.images[0].extra.value += "1234";
+  await nested.read({ readOnly: true });
+  assert.equal(nested.archive.diagnostics().listCacheBytes, nestedBytes + 4, "never reuse a shallow weight for nested metadata");
+  console.log("Read-only archive pages", { requests: 63, members: original.images.length, bytes: before,
+    serializedBytes: warm.payloadBytes, sharedMemberSerializations: unrestricted.payloadSerializations });
+  checks++;
+}
+
 async function verifyBudgets() {
   const distributions = [];
   for (const count of [1000, 5000]) {
@@ -296,6 +353,7 @@ async function verifyBudgets() {
 }
 try {
   await verifyContracts(); await verifyLegacy(); await verifyRace(false); await verifyRace(true); await verifyBoundaries(); await verifyFailures();
+  await verifyReadOnlyWeights();
   const distributions = await verifyBudgets();
   console.log(stringify({ fixture: "archive-list-authority", checks, errorChecks, distributions }, null, 2));
 } finally {

@@ -393,7 +393,7 @@ export function createPhotoSetService({
       const signature = await archiveSignature(target, request);
       if (!signature || !matchesPublishedArchive(album, signature)
           || (imageRevision !== undefined && archiveImageRevision(signature.archiveIdentity) !== imageRevision)) throw changed();
-      const images = await listArchiveImages(target, request);
+      const images = await listArchiveImages(target, { ...request, readOnly: true });
       const image = images[imageIndex - 1];
       if (!image?.path || image.path !== memberPath) throw changed();
       if (previous?.archive_identity === signature.archiveIdentity && previous.member_path === image.path && previous.image_index === imageIndex) {
@@ -457,7 +457,7 @@ export function createPhotoSetService({
     }
 
     const request = { signal: context.signal, waitForCloseOnAbort: true };
-    const images = await listArchiveImages(targetArchivePath, request);
+    const images = await listArchiveImages(targetArchivePath, { ...request, readOnly: true });
     const selected = selectCoverImage(images);
     if (imagesOnly && !selected) return null;
     let video;
@@ -516,6 +516,7 @@ export function createPhotoSetService({
     const imageRequest = archiveImagesPayload(targetArchivePath, {
       // The archive cache already owns the full list; copy only the visible page.
       limit: 0,
+      readOnly: true,
       includeArchiveIdentity: true,
       signal: options.signal
     });
@@ -590,7 +591,7 @@ export function createPhotoSetService({
     try {
       const targetArchivePath = archivePath(album);
       const revision = expectedImageRevision === undefined ? {} : { expectedImageRevision };
-      const images = await listArchiveImages(targetArchivePath, { signal: controller.signal, ...revision });
+      const images = await listArchiveImages(targetArchivePath, { signal: controller.signal, readOnly: true, ...revision });
       if (controller.signal.aborted || res.destroyed || res.writableEnded) return;
       const image = images[index];
       if (!image?.path) { notFound(res); return; }
