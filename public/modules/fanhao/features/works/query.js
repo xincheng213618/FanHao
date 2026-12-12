@@ -1,3 +1,5 @@
+import { progressUpdatedTime } from "../../work-progress-time.js";
+
 const workTitleCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 export function selectVisibleWorks(works, options = {}) {
@@ -26,6 +28,9 @@ export function selectVisibleWorks(works, options = {}) {
   visible = visible.filter((work) => filters.every((filter) => matchesFilter(work, filter)));
 
   const sortMode = options.sortMode || "title";
+  const progress = sortMode === "progress"
+    ? new Map(visible.map(work => [work, progressUpdatedTime(work?.progress)]))
+    : null;
   visible.sort((a, b) => {
     if (sortMode === "ranking") return compareWorkRanking(a, b) || compareTitle(a, b);
     if (sortMode === "releaseDesc") return compareWorkReleaseDate(a, b, "desc") || compareTitle(a, b);
@@ -35,7 +40,7 @@ export function selectVisibleWorks(works, options = {}) {
     if (sortMode === "ratingAsc") return compareWorkRating(a, b, "asc") || compareTitle(a, b);
     if (sortMode === "ratingCountDesc") return compareWorkRatingCount(a, b) || compareTitle(a, b);
     if (sortMode === "popularityDesc") return compareWorkPopularity(a, b) || compareTitle(a, b);
-    if (sortMode === "progress") return String(b?.progress?.updatedAt || "").localeCompare(String(a?.progress?.updatedAt || ""));
+    if (sortMode === "progress") return progress.get(b) - progress.get(a);
     if (sortMode === "sizeDesc") return Number(b?.videoSize || 0) - Number(a?.videoSize || 0) || compareTitle(a, b);
     if (sortMode === "durationDesc") {
       return Number(b?.infoSummary?.durationMinutes || 0) - Number(a?.infoSummary?.durationMinutes || 0) || compareTitle(a, b);

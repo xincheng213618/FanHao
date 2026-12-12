@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
 import { createWorkSorter } from "../src/modules/fanhao/server/works/work-sorter.js";
+import { selectVisibleWorks } from "../public/modules/fanhao/features/works/query.js";
 
 const works = [
   { id: "a", title: "Film 10", modifiedAt: "2024", videoCount: 2, videos: [{ size: 10 }, { size: 20 }], releaseDate: "2020", rating: 4, ratingCount: 10, duration: 90, code: "A-10", updatedAt: "2026-05-01" },
@@ -28,6 +29,20 @@ for (const [sort, expected] of Object.entries({
   assert.equal(sorter(works, sort).map((work) => work.id).join(""), expected, `ordering for ${sort}`);
 }
 assert.equal(JSON.stringify(works), snapshot, "sorting must not mutate the source or work records");
+{
+  let reads = 0;
+  const rows = ["2026-12-10T17:00:00+08:00", "2026-12-10T10:00:00Z", "2026-12-10T18:30:00+09:00", "unknown", ""]
+    .map((value, index) => ({ id: index, title: "Work " + index, progress: { get updatedAt() { reads++; return value; } } }));
+  const sort = createWorkSorter({ progressForWork: work => work.progress });
+  for (const select of [() => sort(rows, "progress"), () => selectVisibleWorks(rows, { sortMode: "progress" })]) {
+    reads = 0;
+    assert.deepEqual(select().map(work => work.id), [1, 2, 0, 3, 4], "progress ordering must compare instants across time zones");
+    assert.equal(reads, rows.length, "read each progress timestamp once per sort");
+  }
+  reads = 0;
+  selectVisibleWorks(rows, { sortMode: "title" });
+  assert.equal(reads, 0, "other sorts should not prepare progress timestamps");
+}
 const options = { lightweightInfo: true };
 sorter(works, "ratingDesc", options);
 assert.equal(metadataOptions, options, "metadata consumers retain lightweight preparation semantics");

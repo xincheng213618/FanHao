@@ -833,7 +833,9 @@ async function verifyRealReadOnlyDatabase(coreDbPath, { skipPrewarm = false, rea
 
 
 async function legacyHistoryProgressFactory() {
-  const source = readFileSync(new URL("../src/modules/fanhao/server/playback/playback-progress-service.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const sourceUrl = new URL("../src/modules/fanhao/server/playback/playback-progress-service.js", import.meta.url);
+  const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n")
+    .replace(/from "(\.\.?\/[^"]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, sourceUrl).href));
   const legacyScan = [
     "    for (const work of library.worksById.values()) {",
     "      if ((work.videos || []).some((video) => video.id === videoId)) return work;",

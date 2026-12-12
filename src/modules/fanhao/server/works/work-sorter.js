@@ -1,4 +1,5 @@
 import { comparePopularityMetadata, compareRatingCountMetadata } from "./work-sort-metadata.js";
+import { progressUpdatedTime } from "../../../../../public/modules/fanhao/work-progress-time.js";
 
 const textCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const metadataSorts = new Set([
@@ -19,7 +20,7 @@ export function createWorkSorter({
       ? new Map(list.map((work) => [work, metadataForWork(work, options, sort)]))
       : null;
     const progress = sort === "progress"
-      ? new Map(list.map((work) => [work, String(progressForWork(work)?.updatedAt || "")]))
+      ? new Map(list.map((work) => [work, progressUpdatedTime(progressForWork(work))]))
       : null;
     const sizes = ["size", "sizeDesc", "sizeAsc"].includes(sort)
       ? new Map(list.map((work) => [work, (work.videos || []).reduce((sum, video) => sum + Number(video.size || 0), 0)]))
@@ -36,7 +37,7 @@ export function createWorkSorter({
       const am = metadata?.get(a);
       const bm = metadata?.get(b);
       if (sort === "title") return compareTitles(a, b);
-      if (sort === "progress") return progress.get(b).localeCompare(progress.get(a)) || compareTitles(a, b);
+      if (sort === "progress") return progress.get(b) - progress.get(a) || compareTitles(a, b);
       if (sort === "videos") return Number(b.videoCount || 0) - Number(a.videoCount || 0) || compareTitles(a, b);
 
       if (sort === "releaseDesc" || sort === "releaseAsc") {

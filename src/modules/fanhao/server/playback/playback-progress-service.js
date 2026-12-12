@@ -1,3 +1,5 @@
+import { progressUpdatedTime } from "../../../../../public/modules/fanhao/work-progress-time.js";
+
 const MAX_CACHED_UNFINISHED_IDS = 65_536;
 
 export function normalizeVideoProgressOrder(value) {
@@ -50,18 +52,24 @@ export function createPlaybackProgressService({
     if (workProgressCache.has(work)) return workProgressCache.get(work);
 
     let latest = null;
-    let latestUpdatedAt = "";
+    let latestId, latestTime;
     for (const video of work.videos || []) {
-      const progress = getVideoProgress(video.id, work);
-      if (!progress) continue;
-      const updatedAt = String(progress.updatedAt || "");
-      if (!latest || updatedAt.localeCompare(latestUpdatedAt) > 0) {
-        latest = progress;
-        latestUpdatedAt = updatedAt;
+      const id = video.id;
+      const row = workProgressCacheProgress[id];
+      if (!validVideoProgress(row)) continue;
+      if (latest) {
+        // Single-file works need no timestamp parsing to choose a file.
+        latestTime ??= progressUpdatedTime(latest);
+        const time = progressUpdatedTime(row);
+        if (time <= latestTime) continue;
+        latestTime = time;
       }
+      latest = row;
+      latestId = id;
     }
-    workProgressCache.set(work, latest);
-    return latest;
+    const progress = latest && publicVideoProgress(latestId, latest);
+    workProgressCache.set(work, progress);
+    return progress;
   }
 
   function ensureWorkProgressCache() {
@@ -75,11 +83,6 @@ export function createPlaybackProgressService({
 
   function currentProgressRevision() {
     return `${userStateService?.revision?.() || ""}:${progressRevision}`;
-  }
-
-  function progressUpdatedTime(progress) {
-    const timestamp = Date.parse(progress?.updatedAt || "");
-    return Number.isFinite(timestamp) ? timestamp : 0;
   }
 
   function recentUnfinishedVideoProgress(matchesVideo, limit = 0, options = {}) {

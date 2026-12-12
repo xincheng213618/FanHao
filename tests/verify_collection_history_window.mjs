@@ -198,6 +198,24 @@ async function verifyProgressSummaryOrdering() {
   assert.throws(() => legacy.progress.userStateSummary(), error => error === malformedTime);
 }
 
+function verifyMultiFileProgress() {
+  const owner = fixture(subject, ["2026-11-04T17:00:00+08:00", "2026-11-04T18:30:00+09:00"]);
+  const work = owner.works[0];
+  work.videos.push({ id: "newer" }, { id: "same-time" }, { id: "unknown" });
+  const progress = owner.userState.progress;
+  progress["video-0"].position = 100;
+  progress.newer = { workId: work.id, updatedAt: "2026-11-04T10:00:00Z", position: 42, duration: 100 };
+  progress["same-time"] = { ...progress.newer, updatedAt: "2026-11-04T20:00:00+10:00", position: 100 };
+  progress.unknown = { ...progress.newer, updatedAt: "not a date", position: 100 };
+  assert.equal(owner.progress.getWorkProgress(work).videoId, "newer", "resume the newest instant and preserve file order on ties");
+  assert.equal(owner.progress.getWorkProgress(work).percent, 42);
+  assert.equal(owner.progress.historyEntries()[0].updatedAt, progress.newer.updatedAt);
+  assert.deepEqual(read(owner, { sort: "progress", watch: "unfinished" }).works.map(item => item.id), ["0", "1"]);
+  assert.deepEqual(read(owner, { sort: "progress", watch: "finished" }).works, []);
+  owner.progress.saveVideoProgress("video-0", { workId: work.id, position: 100, duration: 100 });
+  assert.deepEqual(read(owner, { sort: "progress", watch: "finished" }).works.map(item => item.id), ["0"]);
+}
+
 function verifyRecentCountReuse() {
   const previousClock = clock;
   try {
@@ -253,6 +271,7 @@ function verifyRecentCountReuse() {
 
 try {
   await verifyProgressSummaryOrdering();
+  verifyMultiFileProgress();
   verifyRecentCountReuse();
   const scale = pair(Array.from({ length: 5000 }, (_, index) => fixedNow - 3 * DAY - index * 1000));
   for (let page = 0; page < 10; page++) { clock++; compare(scale, { offset: page * 48, sort: "title" }); }
