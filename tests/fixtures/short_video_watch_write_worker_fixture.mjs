@@ -4,7 +4,7 @@ import { parentPort, workerData } from "node:worker_threads";
 if (workerData.mode === "start-error") throw new Error("fixture worker start failure");
 
 let closeAttempts = 0;
-parentPort?.postMessage({ type: "ready", ok: true });
+if (workerData.mode !== "silent-start") parentPort?.postMessage({ type: "ready", ok: true });
 
 parentPort?.on("message", (message) => {
   if (message?.type === "close") {

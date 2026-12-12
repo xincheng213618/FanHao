@@ -2,6 +2,7 @@ import { Worker } from "node:worker_threads";
 
 const DEFAULT_BUSY_RETRY_BUDGET_MS = 12000;
 const DEFAULT_BUSY_TIMEOUT_MS = 100;
+const DEFAULT_WORKER_STARTUP_TIMEOUT_MS = 2000;
 const DEFAULT_WORKER_RESPONSE_TIMEOUT_MS = 2000;
 const DEFAULT_TRANSPORT_RETRY_LIMIT = 1;
 const DEFAULT_BUSY_RETRY_DELAYS_MS = [40, 80, 160, 320, 640, 1000, 1500, 2000];
@@ -14,6 +15,7 @@ export function createShortVideoWatchWriteService({
   busyRetryBudgetMs = DEFAULT_BUSY_RETRY_BUDGET_MS,
   busyRetryDelaysMs = DEFAULT_BUSY_RETRY_DELAYS_MS,
   busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS,
+  workerStartupTimeoutMs = DEFAULT_WORKER_STARTUP_TIMEOUT_MS,
   workerResponseTimeoutMs = DEFAULT_WORKER_RESPONSE_TIMEOUT_MS,
   workerCloseTimeoutMs = DEFAULT_WORKER_RESPONSE_TIMEOUT_MS,
   transportRetryLimit = DEFAULT_TRANSPORT_RETRY_LIMIT,
@@ -24,6 +26,7 @@ export function createShortVideoWatchWriteService({
 }) {
   const retryBudgetMs = clampInteger(busyRetryBudgetMs, DEFAULT_BUSY_RETRY_BUDGET_MS, 50, 60000);
   const workerBusyTimeoutMs = clampInteger(busyTimeoutMs, DEFAULT_BUSY_TIMEOUT_MS, 1, 1000);
+  const startupTimeoutMs = clampInteger(workerStartupTimeoutMs, DEFAULT_WORKER_STARTUP_TIMEOUT_MS, 25, 30000);
   const responseTimeoutMs = clampInteger(workerResponseTimeoutMs, DEFAULT_WORKER_RESPONSE_TIMEOUT_MS, 25, 30000);
   const closeTimeoutMs = clampInteger(workerCloseTimeoutMs, DEFAULT_WORKER_RESPONSE_TIMEOUT_MS, 25, 30000);
   const retryLimit = clampInteger(transportRetryLimit, DEFAULT_TRANSPORT_RETRY_LIMIT, 0, 3);
@@ -87,9 +90,9 @@ export function createShortVideoWatchWriteService({
     }
     accepting = true;
     const startedWorker = ensureWorker();
-    const ready = await readyPromise;
+    const ready = await waitForWorkerReady(startupTimeoutMs);
     if (!desiredStarted || generation !== lifecycleGeneration) return false;
-    if (!ready || worker !== startedWorker || workerRetirements.has(startedWorker)) throw workerUnavailableError();
+    requireReadyWorker(startedWorker, ready);
     return true;
   }
 
@@ -307,7 +310,11 @@ export function createShortVideoWatchWriteService({
       // A replacement has to load the store before it can read the receipt.
       // This bounded handshake is only for checking a possibly committed
       // write. It never extends the deadlines for sending another record.
-      if (!worker && !(await startReceiptWorker())) return null;
+      if (!worker) {
+        const replacement = ensureWorker();
+        const ready = await waitForWorkerReady(Math.min(retryBudgetMs, startupTimeoutMs));
+        requireReadyWorker(replacement, ready);
+      }
       const remainingMs = Math.max(25, Math.min(...batch.map((update) => update.deadlineAt)) - Date.now());
       return await requestWorkerMessage("receipt", { videoId, acceptedAt }, Math.min(responseTimeoutMs, remainingMs));
     } catch {
@@ -315,23 +322,26 @@ export function createShortVideoWatchWriteService({
     }
   }
 
-  async function startReceiptWorker() {
-    const replacement = ensureWorker();
+  async function waitForWorkerReady(timeoutMs) {
     let timer;
     try {
       const timeout = new Promise(resolve => {
-        timer = setTimeout(() => resolve(null), Math.min(retryBudgetMs, DEFAULT_WORKER_RESPONSE_TIMEOUT_MS));
+        timer = setTimeout(() => resolve(null), timeoutMs);
         timer.unref?.();
       });
-      const ready = await Promise.race([readyPromise, timeout]);
-      if (worker !== replacement || workerRetirements.has(replacement)) return false;
-      if (ready) return true;
-      if (ready === null) workerTimeouts += 1;
-      void retireWorker(replacement, ready === null ? workerTimeoutError() : workerUnavailableError());
-      return false;
+      return await Promise.race([readyPromise, timeout]);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  function requireReadyWorker(candidate, ready) {
+    if (worker !== candidate || workerRetirements.has(candidate)) throw workerUnavailableError();
+    if (ready) return;
+    const error = ready === null ? workerTimeoutError() : workerUnavailableError();
+    if (ready === null) workerTimeouts += 1;
+    void retireWorker(candidate, error);
+    throw error;
   }
 
   async function requestWorkerMessage(type, payload, timeoutMs) {

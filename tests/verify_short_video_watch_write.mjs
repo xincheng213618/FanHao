@@ -38,7 +38,9 @@ try {
   await verifyWorkerCrashRecovery();
   await verifyWorkerCrashFailure();
   await verifyWorkerStartFailure();
+  for (const mode of ["silent", "failed"]) await verifyWorkerStartRetry(mode);
   await verifyRuntimeWorkerStartFailure();
+  await verifyRuntimeWorkerStartFailure("silent-start");
   await verifyCloseFailuresRemainRetryable();
   await verifyTerminateFailureRemainsRetryable();
   console.log("short-video-watch-write: ok (SQLite busy/receipt convergence, timeout retirement fencing, lifecycle/stop recovery)");
@@ -773,8 +775,56 @@ async function verifyWorkerStartFailure() {
   }
 }
 
-async function verifyRuntimeWorkerStartFailure() {
-  const fixture = createDatabaseFixture("runtime-start-error", ["video-a"]);
+async function verifyWorkerStartRetry(mode) {
+  const workers = [];
+  const exit = Promise.withResolvers();
+  let retirements = 0;
+  const service = fixtureService({
+    workerStartupTimeoutMs: 60,
+    workerFactory() {
+      const worker = new EventEmitter();
+      workers.push(worker);
+      worker.postMessage = message => {
+        if (message.type === "close") queueMicrotask(() => worker.emit("message", { type: "closed", id: message.id, ok: true }));
+      };
+      if (workers.length > 1 || mode === "failed") {
+        const ok = workers.length > 1;
+        queueMicrotask(() => worker.emit("message", { type: "ready", ok }));
+      }
+      return worker;
+    },
+    terminateWorker(worker) {
+      retirements++;
+      return worker === workers[0] ? exit.promise : Promise.resolve(1);
+    }
+  });
+  let guard;
+  try {
+    const deadline = new Promise((_, reject) => {
+      guard = setTimeout(() => reject(new Error("worker readiness never settled")), 1500);
+    });
+    const code = mode === "silent" ? "SHORT_VIDEO_WATCH_WORKER_TIMEOUT" : "SHORT_VIDEO_WATCH_WORKER_UNAVAILABLE";
+    await assert.rejects(Promise.race([service.start(), deadline]), { code, statusCode: 503 });
+    assert.equal(retirements, 1, "the unsuccessful worker must be retired");
+    const restarting = service.start();
+    workers[0].emit("message", { type: "ready", ok: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(workers.length, 1, "a late ready message does not prove that the old worker exited");
+    assert.equal(retirements, 1, "restart joins the pending termination");
+    exit.resolve(1);
+    assert.equal(await Promise.race([restarting, deadline]), true);
+    assert.equal(workers.length, 2, "retry must create a fresh worker");
+    assert.equal(service.diagnostics().workerTimeouts, mode === "silent" ? 1 : 0);
+  } finally {
+    clearTimeout(guard);
+    exit.resolve(1);
+    await service.stop();
+  }
+}
+
+async function verifyRuntimeWorkerStartFailure(mode = "start-error") {
+  const fixture = createDatabaseFixture("runtime-" + mode, ["video-a"]);
+  const code = mode === "silent-start" ? "SHORT_VIDEO_WATCH_WORKER_TIMEOUT" : "SHORT_VIDEO_WATCH_WORKER_UNAVAILABLE";
   const runtime = createShortVideosRuntime({
     dbPath: fixture.dbPath,
     downloadManagerDbPath: "",
@@ -788,19 +838,17 @@ async function verifyRuntimeWorkerStartFailure() {
     readJsonBody: async (req) => req?.body || {},
     requireLocalAdmin: () => true,
     sendJson(res, status, data) { res.status = status; res.data = data; },
-    sharedCache: { rootDir: path.join(tempRoot, "runtime-start-error-cache"), scheduleCleanup() {}, touch() {} },
+    sharedCache: { rootDir: path.join(tempRoot, "runtime-" + mode + "-cache"), scheduleCleanup() {}, touch() {} },
     watchWriterOptions: {
       workerUrl: fixtureWorkerUrl,
-      extraWorkerData: { mode: "start-error" }
+      workerStartupTimeoutMs: mode === "silent-start" ? 200 : 2000,
+      extraWorkerData: { mode }
     }
   });
   try {
-    await assert.rejects(
-      runtime.start(),
-      (error) => error?.code === "SHORT_VIDEO_WATCH_WORKER_UNAVAILABLE"
-    );
+    await assert.rejects(runtime.start(), { code });
     assert.equal(runtime.catalogWorkerDiagnostics().closed, true, "failed startup must close the reopened catalog workers");
-    await assert.rejects(runtime.start(), { code: "SHORT_VIDEO_WATCH_WORKER_UNAVAILABLE" },
+    await assert.rejects(runtime.start(), { code },
       "a failed startup must retry the worker instead of returning an already-started result");
   } finally {
     await runtime.stop().catch(() => {});
