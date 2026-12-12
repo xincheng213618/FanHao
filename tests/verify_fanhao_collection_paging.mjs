@@ -567,6 +567,85 @@ try {
     await reply(f, more, payload(["next"], 2));
     assert.deepEqual(f.state.works.map(work => work.id), ["current", "next"]);
   }));
+  for (const failure of ["network", "malformed", "timeout"]) {
+    await test(`history: focus retries a failed refresh and keeps the loaded range (${failure})`, () => withReadClock(async expire => {
+      let foreground = true;
+      const f = fixture("history", deps => createCollectionPage({ ...deps, canRefreshHistory: () => foreground }));
+      const first = Array.from({ length: 48 }, (_, index) => `work-${index}`);
+      await reply(f, f.load(), payload(first, 50));
+      f.page.invalidateHistoryProgress();
+      const background = f.requests.at(-1);
+      if (failure === "network") background.reject(new Error("offline"));
+      else if (failure === "malformed") background.resolve({ works: null });
+      else expire();
+      await new Promise(setImmediate);
+      assert.equal(f.requests.length, 2, "a failed refresh must not loop");
+      assert.equal(f.rendered.length, 1);
+      const more = f.more();
+      assert.equal(offset(f.requests.at(-1)), 48);
+      await reply(f, more, payload(["next"], 50));
+      assert.equal(f.requests.length, 3, "a continuation alone must not trigger another read");
+      foreground = false;
+      f.page.refreshChangedHistory();
+      assert.equal(f.requests.length, 3);
+      foreground = true;
+      f.page.refreshChangedHistory();
+      f.page.refreshChangedHistory();
+      assert.equal(f.requests.length, 4, "returning to the foreground must retry the missed progress update exactly once");
+      const retry = f.requests.at(-1);
+      assert.equal(retry.options.cache, "no-store");
+      assert.equal(offset(retry), 0);
+      assert.equal(retry.url.searchParams.get("limit"), "49");
+      retry.resolve(payload(["fresh", ...first], 51));
+      await new Promise(setImmediate);
+      if (failure === "timeout") background.resolve(payload(["obsolete"], 1));
+      await new Promise(setImmediate);
+      f.page.refreshChangedHistory();
+      assert.equal(f.requests.length, 4, "a successful snapshot consumes the retry");
+      assert.deepEqual(f.state.works.map(work => work.id), ["fresh", ...first]);
+      assert.equal(f.state.collectionRawLoaded, 49);
+      assert.deepEqual(f.errors, []);
+    }));
+  }
+
+  await test("history: focus during a continuation queues the missed progress update behind it", async () => {
+    const f = fixture("history");
+    await reply(f, f.load(), payload(["earlier"], 2));
+    f.page.invalidateHistoryProgress();
+    f.requests[1].reject(new Error("offline"));
+    await new Promise(setImmediate);
+    const more = f.more();
+    f.page.refreshChangedHistory();
+    assert.equal(f.requests.length, 3);
+    assert.equal(f.requests[2].options.signal.aborted, false);
+    await reply(f, more, payload(["later"], 2));
+    assert.equal(f.requests.length, 4);
+    assert.deepEqual(f.state.works.map(work => work.id), ["earlier", "later"]);
+    f.requests[3].resolve(payload(["corrected"], 1));
+    await new Promise(setImmediate);
+    assert.deepEqual(f.state.works.map(work => work.id), ["corrected"]);
+  });
+
+  await test("history: a newer progress notice outlives a failed refresh and yields to explicit filters", async () => {
+    const f = fixture("history");
+    await reply(f, f.load(), payload(["current"], 1));
+    f.page.invalidateHistoryProgress();
+    f.page.invalidateHistoryProgress();
+    f.page.invalidateHistoryProgress();
+    assert.equal(f.requests.length, 2);
+    f.requests[1].reject(new Error("first background read failed"));
+    await new Promise(setImmediate);
+    assert.equal(f.requests.length, 3, "new notices coalesce into one pending update");
+    f.requests[2].reject(new Error("still offline"));
+    await new Promise(setImmediate);
+    assert.equal(f.requests.length, 3);
+    f.state.selectedHistoryRange = "7";
+    await reply(f, f.load(), payload(["new range"], 1));
+    f.page.refreshChangedHistory();
+    assert.equal(f.requests.length, 4, "an explicit read supersedes the older refresh");
+    assert.deepEqual(f.state.works.map(work => work.id), ["new range"]);
+  });
+
   await test("history: another tab's progress cannot retire a failed first page's retry", async () => {
     let recovery;
     const f = fixture("history", deps => createCollectionPage({

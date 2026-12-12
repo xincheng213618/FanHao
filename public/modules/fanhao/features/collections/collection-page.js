@@ -34,7 +34,7 @@ export function createCollectionPage(deps) {
   const loadedShapes = { collection: null, vr: null };
   const loadedFavoriteIds = new Set();
   let pendingRead = null;
-  let historyNeedsRefresh = false;
+  let historyRefresh = null;
   let readRevision = 0;
   let folderMutationPending = false;
   let favoriteBatch = null;
@@ -59,7 +59,7 @@ export function createCollectionPage(deps) {
     readRevision += 1;
     collectionRequests.cancel();
     pendingRead = null;
-    historyNeedsRefresh = false;
+    historyRefresh = null;
     resetAppendOwners();
     loadedFavoriteIds.clear();
     for (const prefix of ["collection", "vr"]) {
@@ -97,7 +97,7 @@ export function createCollectionPage(deps) {
     request.finish();
     if (pendingRead !== request) return;
     pendingRead = null;
-    refreshChangedHistory();
+    if (historyRefresh === "pending") refreshChangedHistory();
   }
 
   function showReadRecovery(view, path, error, loader) {
@@ -140,16 +140,17 @@ export function createCollectionPage(deps) {
 
   function invalidateHistoryProgress() {
     for (const [key, entry] of collectionPrefetches) if (entry.view === "history") discardPrefetch(key);
-    historyNeedsRefresh = state.activeView === "history";
+    historyRefresh = state.activeView === "history" ? "pending" : null;
     refreshChangedHistory();
   }
 
   function refreshChangedHistory() {
     // A failed first read owns the visible retry control. Only refresh a
     // successfully displayed snapshot of the currently selected range.
-    if (historyNeedsRefresh && state.activeView === "history" && !pendingRead
+    if (historyRefresh && state.activeView === "history"
       && loadedShapes.collection === requestShape(historyPath()) && canRefreshHistory()) {
-      void loadHistory({ background: true });
+      historyRefresh = "pending";
+      if (!pendingRead) void loadHistory({ background: true });
     }
   }
 
@@ -771,7 +772,7 @@ export function createCollectionPage(deps) {
     const navigation = getNavigationIntent();
     const offset = append ? pageOffset("collection") : 0;
     const limit = background ? Math.max(collectionPageSize(), state.collectionRawLoaded || 0) : undefined;
-    if (!append) historyNeedsRefresh = false;
+    if (!append) historyRefresh = null;
     // Keep the painted range and cursor in place until a fresh snapshot succeeds.
     const request = beginRead("collection", append || background);
     if (!append && !background) {
@@ -805,7 +806,13 @@ export function createCollectionPage(deps) {
       else renderWorks(query ? "当前观看记录中没有匹配的作品。" : watch === "all" ? "暂无观看记录。" : `当前范围内暂无${statusLabel}的作品。`);
       if (!append && !background && !query) warmHistoryRanges();
     } catch (error) {
-      if (!ownsRead() || background) return;
+      if (!ownsRead()) return;
+      if (background) {
+        // A failed read leaves the old snapshot usable. Retry on the next
+        // foreground event unless a newer progress notice is already queued.
+        historyRefresh ??= "on-focus";
+        return;
+      }
       if (append) throw error;
       showReadRecovery("history", path, error, loadHistory);
     } finally {
