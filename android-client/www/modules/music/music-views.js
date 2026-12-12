@@ -680,7 +680,7 @@ export function createMusicViews(deps) {
     await loadMusic(isListCurrent);
     if (!isListCurrent()) return;
     if (openedTrackId && state.current?.id !== openedTrackId) {
-      await openTrack(openedTrackId, { autoplay: false, renderGuard: isCurrent });
+      await openTrack(openedTrackId, { autoplay: false, renderGuard: isCurrent, fromList: true });
       return;
     }
     const queueRestore = restorePlaybackQueue(isCurrent);
@@ -1135,6 +1135,8 @@ export function createMusicViews(deps) {
     const id = String(trackId || "").trim();
     if (!id || (options.renderGuard && !options.renderGuard())) return;
     const generation = ++openTrackGeneration;
+    const selection = options.fromList && batchListOwner?.deferredPreview ? batchListOwner : null;
+    const originalQueue = selection && state.queue;
     pendingTrackSelection = generation;
     retireTrackAudioPreparation();
     const activeUrl = getActiveUrl();
@@ -1199,6 +1201,13 @@ export function createMusicViews(deps) {
       state.playReportedTrackId = "";
       state.lyricFollowPaused = false;
       currentLyricIndex = -1;
+      if (selection && state.queue === originalQueue && state.current?.id === id && ownsBatchList(selection)
+          && state.data?.tracks?.some(track => track.id === id) && !ownsQueueEdit() && !ownsBatchPlaybackQueue()) {
+        // Wait for detail confirmation before giving the selected list the
+        // queue. A failed selection or later queue edit keeps the old order.
+        previewQueue = state.data.tracks;
+        replaceListQueue(previewQueue);
+      }
       mergeTrackIntoQueue(state.current);
       rememberLastTrack(state.current);
       if (state.fullscreen && !hasLyrics()) state.fullPanel = "cover";
@@ -3871,7 +3880,7 @@ export function createMusicViews(deps) {
         replaceListQueue((state.data?.tracks || []).map(item => trackPreferences.clone(item)));
       }
       activateSearchResultQueue(track.id);
-      openTrack(track.id, { autoplay: true }).catch(() => {});
+      openTrack(track.id, { autoplay: true, fromList: true }).catch(() => {});
     };
     row.addEventListener("click", (event) => { if (!batchQueue.handleRowClick(row, event)) play(); });
     row.addEventListener("keydown", (event) => {
@@ -6112,12 +6121,23 @@ export function createMusicViews(deps) {
         && (state.queue !== previewQueue || playbackQueueOwner !== batchListOwner)) return;
     // The catalogue may extend or refresh while a user edits playback order.
     if (ownsBatchPlaybackQueue() || ownsQueueEdit()) return;
+    // Browsing must not silently change the next song. A loaded manual
+    // playlist supplies its own order. List-scoped edits still expire on
+    // navigation and the same list can refresh its ordinary preview.
+    if (!previous && !queueEditOwner && state.mode !== "playlist" && batchListOwner && state.current
+        && (state.queue !== previewQueue || playbackQueueOwner?.key !== batchListOwner.key)
+        && playbackQueueOwner?.sourceUrl === batchListOwner.sourceUrl && isAccountOwnerCurrent(playbackQueueOwner.account)
+        && state.queue.some(track => track.id === state.current.id)) {
+      batchListOwner.deferredPreview = true;
+      return;
+    }
     queueEditOwner = null;
     previewQueue = tracks;
     replaceListQueue(tracks);
   }
 
   function replaceListQueue(tracks) {
+    if (batchListOwner) batchListOwner.deferredPreview = false;
     playbackQueueOwner = batchListOwner || localQueueOwner();
     state.queue = tracks;
   }

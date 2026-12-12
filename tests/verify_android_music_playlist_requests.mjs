@@ -655,6 +655,44 @@ async function assertQueueRemovalDomBudget(createMusicViews, count, removes) {
 
 try {
   const createMusicViews = await importFactory();
+  for (const mode of ["smart", "history", "library"]) await runCase("browse while playing: " + mode, async () => {
+    const f = await loadedPlaylistFixture(createMusicViews);
+    f.back();
+    const { current, queue } = f.state;
+    const before = f.requests.length;
+    const pending = f.music.renderMusicList({ mode, dashboard: "0", ...(mode === "smart" ? { smartId: "recent" } : {}) });
+    await settle();
+    const reads = f.requests.slice(before);
+    assert.equal(reads.length, 3);
+    for (const request of reads) {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/music/smart-playlists") request.resolve({ smartPlaylists: [] });
+      else if (path === "/api/music/playlists") request.resolve({ playlists: [] });
+      else {
+        assert.equal(path, mode === "history" ? "/api/music/history" : "/api/music/tracks");
+        request.resolve({ tracks: ["X", "B"].map(playlistTrack), total: 2, hasMore: false,
+          ...(mode === "smart" ? { smartPlaylist: { id: "recent" } } : {}) });
+      }
+    }
+    await pending; await settle();
+    assert.equal(f.state.current, current);
+    assert.equal(f.state.queue, queue, "browsing another list must not change the next song");
+    assert.deepEqual(queueIds(f), ["P", "A", "B"]);
+    const choose = async () => {
+      const row = [...f.document.querySelectorAll(".music-mobile-track")].find(item => item.dataset.trackId === "X");
+      assert(row, "the new list should be usable");
+      row.click(); await settle();
+      const detail = f.requests.at(-1);
+      assert.equal(new URL(detail.url).pathname, "/api/music/tracks/X");
+      assert.equal(f.state.queue, queue, "keep the current queue until the selected song has loaded");
+      return detail;
+    };
+    (await choose()).reject(new Error("Synthetic detail failure")); await settle();
+    assert.equal(f.state.current, current); assert.equal(f.state.queue, queue);
+    (await choose()).resolve({ track: { ...playlistTrack("X"), streamUrl: "/media/music/X" } }); await settle();
+    assert.equal(f.state.current.id, "X");
+    assert.deepEqual(queueIds(f), ["X", "B"], "explicit playback follows the newly selected list");
+  });
   await runCase("library filter preview can play but cannot supply the next page", async () => {
     const f = fixture(createMusicViews, {});
     const load = async favorite => {
