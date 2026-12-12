@@ -1286,25 +1286,23 @@ export function createMusicActions({ state, api, player, view, router, showError
     const owner = { account, navigation: navigationGeneration, foreground: foregroundGeneration,
       selection: listSelectionKey(), generation: musicLoadGeneration, pendingRead: Boolean(musicLoadRequest),
       feedbackId: ++favoriteFeedbackSequence };
-    const source = favoriteTrackSource(id);
-    let data;
-    try { data = await api.setFavorite(id, !Boolean(source?.favorite)); }
-    catch (error) {
+    const favorite = !Boolean(favoriteTrackSource(id)?.favorite);
+    let confirmed;
+    try {
+      const { track } = await api.setFavorite(id, favorite) || {};
+      if (!isFavoriteAccountCurrent(account)) return;
+      if (track?.id !== id || typeof track.favorite !== "boolean") throw new Error("无法确认歌曲收藏结果，请刷新后重试");
+      // A favorite response also includes a snapshot of unrelated fields.
+      // Keep the current title, progress and score even for a prompt response.
+      confirmed = { id, favorite: track.favorite };
+    } catch (error) {
       if (canReportFavoriteFailure(owner) && owner.generation === musicLoadGeneration) {
         publishFavoriteFailure(owner, error, owner.generation, false);
         throw error;
       }
       return;
     }
-    if (!isFavoriteAccountCurrent(owner.account)) return;
-    const updated = data.track;
-    if (!updated || updated.id !== id) return;
-    const confirmed = { id, favorite: Boolean(updated.favorite) };
-    const timely = isFavoriteContextCurrent(owner) && owner.generation === musicLoadGeneration && !owner.pendingRead
-      && source && favoriteTrackSource(id) === source;
-    // A late receipt still confirms this field for known copies of the song,
-    // but its older metadata must not replace a newer title, rating or detail.
-    applyTrackUpdate(timely ? updated : confirmed);
+    applyTrackUpdate(confirmed);
     if (!isFavoriteContextCurrent(owner)) return;
     clearFavoriteFailure(owner);
 
@@ -1576,7 +1574,11 @@ export function createMusicActions({ state, api, player, view, router, showError
         if (!isRatingAccountCurrent(job.owner)) { job.resolve(null); return; }
         const data = await api.setRating(trackId, job.rating);
         if (!isRatingAccountCurrent(job.owner)) { job.resolve(null); return; }
-        if (data.track) writes.confirmed = { id: trackId, rating: data.track.rating };
+        const rating = data?.track?.rating;
+        if (data?.track?.id !== trackId || !Number.isInteger(rating) || rating < 0 || rating > 5) {
+          throw new Error("无法确认歌曲评分结果，请刷新后重试");
+        }
+        writes.confirmed = { id: trackId, rating };
       } catch (failure) { error = failure; }
       finally {
         const next = writes.pending;

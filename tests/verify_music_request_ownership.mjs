@@ -156,6 +156,48 @@ function favoriteOwnershipFixture(t) {
   return f;
 }
 
+for (const field of ["rating", "favorite"]) test(`track metadata ${field} refuses unrelated or malformed receipts and retains retry`, async t => {
+  const valid = field === "rating" ? 3 : false;
+  const malformed = field === "rating" ? [undefined, "3", 2.5, 6, -1] : [undefined, "false", 0];
+  const replies = [{}, { track: { id: "B", [field]: valid } }, ...malformed.map(value => ({ track: { id: "A", [field]: value } }))];
+  for (const [index, reply] of replies.entries()) await t.test(String(index), async sub => {
+    const f = favoriteOwnershipFixture(sub);
+    const save = () => field === "rating" ? f.actions.setTrackRating("A", valid) : f.actions.toggleFavorite("A");
+    const feedback = () => field === "rating" ? f.actions.getRatingFailure() : f.actions.getFavoriteFailure();
+    const pending = save();
+    f.requests[0].resolve(reply);
+    await assert.rejects(pending, /无法确认/);
+    assert.equal(feedback()?.saved, false);
+    for (const item of [f.state.music.current, f.state.music.queue[0], f.state.music.data.tracks[0], f.state.music.data.rawTracks[0]]) {
+      assert.equal(item.rating, 5);
+      assert.equal(item.favorite, true);
+    }
+    assert.equal(f.requests.length, 1);
+    const retry = save();
+    assert.deepEqual(f.requests[1].args, ["A", valid]);
+    f.requests[1].resolve({ track: { id: "A", title: "Stale snapshot", rating: 0, favorite: false, [field]: valid } });
+    await retry;
+    assert.equal(feedback(), null);
+    assert.equal(f.state.music.current[field], valid);
+    assert.equal(f.state.music.current.title, "Current A metadata");
+    if (field === "favorite") assert.equal(f.state.music.current.rating, 5);
+    else assert.equal(f.state.music.current.favorite, true);
+  });
+});
+
+test("track metadata retains the last confirmed score when a queued response belongs to a different song", async t => {
+  const f = favoriteOwnershipFixture(t);
+  const first = f.actions.setTrackRating("A", 2);
+  const next = f.actions.setTrackRating("A", 4);
+  f.requests[0].resolve({ track: { id: "A", rating: 2 } });
+  await tick();
+  f.requests[1].resolve({ track: { id: "B", rating: 1 } });
+  await first;
+  await assert.rejects(next, /无法确认/);
+  assert.equal(f.state.music.current.rating, 2);
+  assert.equal(f.state.music.queue[0].rating, 2);
+});
+
 test("favorite ownership late success and failure preserve newer navigation, playback and controller leave", async t => {
   for (const outcome of ["success", "failure"]) for (const destination of ["navigation", "playback", "leave"]) await t.test(`${outcome} to ${destination}`, async sub => {
     const f = favoriteOwnershipFixture(sub);
