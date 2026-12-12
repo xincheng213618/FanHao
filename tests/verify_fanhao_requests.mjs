@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import { createApiClient } from "../public/js/api.js";
 import { createLatestRequestGate } from "../public/modules/fanhao/latest-request.js";
 import { createPeoplePage } from "../public/modules/fanhao/people-page.js";
 import { createPlaybackPrefetch } from "../public/modules/fanhao/playback-prefetch.js";
@@ -37,6 +38,34 @@ function deferredApi({ ignoreAbort = false } = {}) {
     return promise.finally(() => { active--; options.signal?.removeEventListener("abort", abort); });
   };
   return { api, calls, peak: () => peak };
+}
+
+async function verifyJsonReadErrors() {
+  const originalFetch = globalThis.fetch;
+  const api = createApiClient();
+  try {
+    for (const body of ["", "<html>Gateway</html>", '{"works":[']) {
+      globalThis.fetch = async () => new Response(body);
+      await assert.rejects(api("/api/favorites", { returnResponse: true }), /数据不完整/);
+    }
+    for (const status of [204, 205]) {
+      globalThis.fetch = async () => new Response(null, { status });
+      assert.deepEqual(await api("/api/summary", { returnResponse: true }), { status, payload: {} });
+    }
+    for (const body of ["gateway unavailable", "null"]) {
+      globalThis.fetch = async () => new Response(body, { status: 503 });
+      await assert.rejects(api("/api/library"), { status: 503, statusCode: 503, message: "请求失败：503" });
+    }
+    const controller = new AbortController();
+    const timeout = new DOMException("synthetic timeout", "TimeoutError");
+    globalThis.fetch = async () => ({
+      ok: true, status: 200, async json() { controller.abort(timeout); throw new Error("body interrupted"); }
+    });
+    await assert.rejects(api("/api/works", { signal: controller.signal }), error => error === timeout);
+    globalThis.fetch = async () => Response.json({ job: { id: "fixture" } }, { status: 202 });
+    assert.deepEqual(await api("/api/fixture", { method: "POST", returnResponse: true }),
+      { status: 202, payload: { job: { id: "fixture" } } });
+  } finally { globalThis.fetch = originalFetch; }
 }
 
 async function verifyLatestSearchWarmup() {
@@ -989,6 +1018,7 @@ async function verifyCatalogRequests() {
   } finally { for (const [key, value] of Object.entries(original)) { if (value === undefined) delete globalThis[key]; else globalThis[key] = value; } }
 }
 
+await verifyJsonReadErrors();
 await verifyPrefetchBudget();
 await verifyPlaybackPrefetch();
 await verifySearchRequests();

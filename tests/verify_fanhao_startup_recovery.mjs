@@ -21,11 +21,17 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
         const plan = current.plans.shift() || current.lastPlan || {};
         current.lastPlan = plan; plan.arrived?.(); if (plan.wait) await plan.wait;
         if (plan.delay) await new Promise(resolve => setTimeout(resolve, plan.delay));
+        if (plan.incomplete) { send(res, '{"people":[', "application/json"); return; }
         if (plan.error) { json(res, { error: plan.error }, 503); return; }
         const scope = url.searchParams.get("scope") || "main";
         json(res, { people: [0, 1, 2].map(index => ({ id: `person-${index}`, name: `Synthetic ${scope} person ${index}`, workCount: 3 })), works: [], totals: {}, user: {}, access: { mode: "local" }, scope }); return;
       }
       if (["/api/favorites", "/api/history", "/api/works", "/api/search"].includes(url.pathname)) {
+        if (url.pathname === "/api/favorites" && current.incompleteFavorites) {
+          current.incompleteFavorites = false;
+          send(res, '{"works":[{"id":"partial"', "application/json");
+          return;
+        }
         if (url.pathname === "/api/favorites" && current.heldFavorites) {
           const pending = current.heldFavorites;
           current.heldFavorites = null;
@@ -204,6 +210,35 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
         assert.deepEqual(runtime.reads, ["?scope=western&peopleRevision=", "?scope=western&peopleRevision="], "scope recovery must only retry the failed scope");
         assert.equal(await page.locator("#currentTitle").textContent(), "欧美人物");
         assert.equal(new URL(page.url()).pathname, "/western");
+      } finally { await page.close(); }
+    });
+    await run("incomplete JSON cannot turn the requested library into a successful empty result", async () => {
+      const page = await open("/western", [{ incomplete: true }, {}]);
+      try {
+        page.setDefaultTimeout(3500);
+        await page.locator(".library-retry-button").waitFor();
+        assert.match(await page.locator("#workGrid").textContent(), /数据不完整/);
+        assert.equal(runtime.reads.length, 1);
+        await page.locator(".library-retry-button").press("Enter");
+        await page.locator(".person-index-card", { hasText: "Synthetic western person 0" }).waitFor();
+        assert.deepEqual(runtime.reads, ["?scope=western&peopleRevision=", "?scope=western&peopleRevision="]);
+        assert.equal(new URL(page.url()).pathname, "/western");
+      } finally { await page.close(); }
+    });
+    await run("incomplete JSON in favorites allows an explicit retry instead of caching an empty list", async () => {
+      const page = await open("/fanhao", [{}]);
+      try {
+        page.setDefaultTimeout(3500);
+        await page.locator(".person-index-card").first().waitFor();
+        runtime.incompleteFavorites = true;
+        await navigate(page, "favorites");
+        await page.locator(".collection-retry-button").waitFor();
+        assert.match(await page.locator("#workGrid").textContent(), /数据不完整/);
+        const url = page.url();
+        await page.locator(".collection-retry-button").click();
+        await page.locator(".work-card").first().waitFor();
+        assert.equal(await page.locator(".work-card").count(), 3);
+        assert.equal(page.url(), url);
       } finally { await page.close(); }
     });
     await run("interactive scope failure and timeout retain the requested people tab for retry", async () => {
