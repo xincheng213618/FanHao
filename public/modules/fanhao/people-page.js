@@ -555,7 +555,7 @@ async function fetchPersonWorksPage(personId, offset = 0, options = {}) {
     }
   }
   data ??= await api(requestUrl, options.signal ? { signal: options.signal } : {});
-  requireWorkPage(data);
+  requireWorkPage(data, offset);
   if (query && data.query !== query) throw new Error("人物作品查找结果与当前条件不一致");
   return data;
 }

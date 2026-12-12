@@ -60,7 +60,7 @@ export function createSearchRequestService({ api, filter, pageSize, sort, onWork
         readRevision = favoriteRevision;
         data = await read(loadPage);
       }
-      return request.isCurrent() ? requireWorkPage(data) : null;
+      return request.isCurrent() ? requireWorkPage(data, offset) : null;
     } catch (error) {
       if (!request.isCurrent()) return null;
       throw error;

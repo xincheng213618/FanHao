@@ -1,6 +1,6 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
 import { showBrowseReadError } from "./search-recovery.js";
-import { applyWorkPage } from "./features/works/work-page-state.js";
+import { applyWorkPage, requireWorkPage } from "./features/works/work-page-state.js";
 import { canManageWebLibrary } from "../../platform/accounts/session-context.js";
 
 const RANKING_DESKTOP_PAGE_SIZE = 64;
@@ -200,7 +200,7 @@ export function createRankingPage(deps) {
     if (scope === "missing") params.set("missing", "1");
     const data = await api(`/api/rankings/top?${params}`, signal ? { signal } : {});
     if (scope === "local" && data.scope !== "local") throw new Error("当前服务未返回本地筛选结果。");
-    return data;
+    return requireWorkPage(data, offset);
   }
 
   async function loadRankingWorks(options = {}) {

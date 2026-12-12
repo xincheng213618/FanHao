@@ -292,14 +292,20 @@ try {
       assert.equal(f.rendered.length, 0);
       await reply(f, f.load(), payload(["a"], 2));
       const button = new Element("button");
-      await reply(f, f.more(button), { works: {}, total: 0 });
-      assert.equal(button.disabled, false);
-      assert.match(button.textContent, /重试/);
-      assert.equal(f.state[`${f.prefix}RawLoaded`], 1);
-      assert.equal(f.state[`${f.prefix}HasMore`], true);
-      assert.equal(f.rendered.length, 1);
-      await reply(f, f.more(button), payload(["b"], 2));
-      assert.deepEqual(f.requests.map(offset), [0, 0, 1, 1]);
+      for (const invalid of [
+        { works: {}, total: 0 },
+        payload(["a"], 2, { offset: 0 }),
+        payload(["partial"], 3, { offset: 1, count: 2 })
+      ]) {
+        await reply(f, f.more(button), invalid);
+        assert.equal(button.disabled, false);
+        assert.match(button.textContent, /重试/);
+        assert.equal(f.state[`${f.prefix}RawLoaded`], 1, "a replayed or incomplete page must not skip a slice");
+        assert.equal(f.state[`${f.prefix}HasMore`], true);
+        assert.equal(f.rendered.length, 1);
+      }
+      await reply(f, f.more(button), payload(["b"], 2, { offset: 1 }));
+      assert.deepEqual(f.requests.map(offset), [0, 0, 1, 1, 1, 1]);
       assert.deepEqual(f.state.works.map(work => work.id), ["a", "b"]);
     });
     await test(`${view}: raw cursor, within/across-page duplicates, duplicate-only final page`, async () => {

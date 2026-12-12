@@ -120,7 +120,7 @@ export function createStudioPage(deps) {
     try {
       const data = await request.read(() => fetchStudioDetail(path, request, !append));
       if (!isCurrent()) return;
-      requireWorkPage(data);
+      requireWorkPage(data, offset);
       if (!append) resetSelection();
       state.selectedStudio = data.studio || state.selectedStudio || null;
       state.selectedStudioSeriesId = data.selectedSeriesId || seriesId || "all";

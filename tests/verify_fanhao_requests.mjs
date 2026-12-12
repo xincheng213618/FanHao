@@ -293,6 +293,16 @@ async function verifySearchRequests() {
   const retry = service.fetchPage("broken");
   transport.calls.at(-1).resolve({ works: [] });
   assert.deepEqual(await retry, { works: [] });
+
+  const wrongPage = service.prefetch("offset");
+  transport.calls.at(-1).resolve({ offset: 2, works: [{ id: "late" }] });
+  assert.equal(await wrongPage, null, "a response from another offset must not warm the first page");
+  const first = service.fetchPage("offset");
+  transport.calls.at(-1).resolve({ offset: 0, count: 1, works: [] });
+  await assert.rejects(first, /重试/, "an explicit row count must match the returned page");
+  const next = service.fetchPage("offset", 2);
+  transport.calls.at(-1).resolve({ offset: "2", count: "1", works: [{ id: "next" }] });
+  assert.equal((await next).works[0].id, "next");
 }
 
 function verifyWorkSearchComposition() {
@@ -780,16 +790,22 @@ async function verifyDetailRawPagination() {
     const current = select();
     f.calls.at(-1).resolve(payload([{ id: "visible" }], 2));
     await current;
-    const invalid = more(button);
-    f.calls.at(-1).resolve({ total: 0, works: null, selectedSeriesId: "invalid", studio: { id: "invalid" } });
-    await invalid;
-    assert.equal(button.disabled, false);
-    assert.equal(f.state[rawKey], 1);
-    assert.equal(f.state[moreKey], true);
-    if (kind === "studio") assert.equal(f.state.selectedStudio.id, "studio");
+    for (const page of [
+      { total: 0, works: null },
+      { offset: 0, works: [{ id: "visible" }], total: 2 },
+      { offset: 1, count: 2, works: [{ id: "incomplete" }], total: 3 }
+    ]) {
+      const invalid = more(button);
+      f.calls.at(-1).resolve({ ...page, selectedSeriesId: "invalid", studio: { id: "invalid" } });
+      await invalid;
+      assert.equal(button.disabled, false);
+      assert.equal(f.state[rawKey], 1);
+      assert.equal(f.state[moreKey], true);
+      if (kind === "studio") assert.equal(f.state.selectedStudio.id, "studio");
+    }
     const again = more();
     assert.equal(offset(f.calls.at(-1)), 1);
-    f.calls.at(-1).resolve(payload([{ id: "tail" }], 2));
+    f.calls.at(-1).resolve({ ...payload([{ id: "tail" }], 2), offset: 1, count: 1 });
     await again;
     assert.deepEqual(f.state.works.map(work => work.id), ["visible", "tail"]);
   }

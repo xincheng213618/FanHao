@@ -8,15 +8,22 @@ function existingIds(works) {
   return new Set(works.map(work => String(work.id)));
 }
 
-// Only an explicit empty list ends pagination. A missing list must leave the
-// last successful page and its offset available for a retry.
-export function requireWorkPage(data) {
-  if (!Array.isArray(data?.works)) throw new Error("作品列表数据不完整，请重试。");
+// Older endpoints can omit paging fields. If present they describe the raw
+// server slice, including overlapping rows, before trimming or deduplication.
+function matchesPageValue(value, expected) {
+  return value == null || value === expected || value === String(expected);
+}
+
+export function requireWorkPage(data, offset = 0) {
+  if (!Array.isArray(data?.works) || !matchesPageValue(data.offset, offset)
+      || !matchesPageValue(data.count, data.works.length)) {
+    throw new Error("作品列表数据不完整，请重试。");
+  }
   return data;
 }
 
 export function applyWorkPage(state, data, { append = false, offset = 0, previousTotal = 0 } = {}) {
-  const rows = requireWorkPage(data).works;
+  const rows = requireWorkPage(data, offset).works;
   const seen = append ? existingIds(state.works) : new Set();
   const added = [];
   for (const work of rows) {
