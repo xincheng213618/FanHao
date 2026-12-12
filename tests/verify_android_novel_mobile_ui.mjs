@@ -420,8 +420,34 @@ try {
         chapters: [{ index: 1, title: '第一章 清晨', content: '仅用于浏览器测试的临时文本。' }] });
     });
     const networkBeforeOffline = requests.length;
+    await page.evaluate(() => {
+      window.__directoryCalls = [];
+      window.Capacitor = { Plugins: { FanHaoNovel: {
+        openTextDirectoryPicker(options) {
+          window.__directoryCalls.push(options);
+          return new Promise(resolve => { window.__cancelDirectory = () => resolve({ canceled: true }); });
+        },
+        readScannedTextFile() { throw Error("A canceled directory picker must not read a document"); }
+      } } };
+    });
     await page.getByRole("button", { name: "手机离线", exact: true }).click();
     await page.getByRole("button", { name: "查看《离线验收书》详情", exact: true }).waitFor();
+    const directory = page.getByRole("button", { name: "目录", exact: true });
+    const fileImport = page.getByRole("button", { name: "导入 TXT", exact: true });
+    assert.equal(await directory.getAttribute("title"), "选择一个目录扫描 TXT");
+    assert.equal(await fileImport.isEnabled(), true);
+    assert.equal(await overflow(), false, "the directory picker must fit beside TXT import");
+    await directory.evaluate(button => { window.__oldDirectoryButton = button; });
+    await directory.tap();
+    await page.getByRole("button", { name: "扫描中", exact: true, disabled: true }).waitFor();
+    assert.equal(await fileImport.isDisabled(), true);
+    await page.evaluate(() => window.__cancelDirectory());
+    await directory.waitFor();
+    assert.equal(await fileImport.isEnabled(), true);
+    await page.evaluate(() => window.__oldDirectoryButton.click());
+    const calls = await page.evaluate(() => window.__directoryCalls);
+    assert.equal(calls.length, 1, "detached shelf buttons cannot reopen the picker");
+    assert(calls[0].maxFiles > 0 && calls[0].maxDepth > 0 && calls[0].maxNodes > 0);
     await page.getByRole("button", { name: "查看《离线验收书》详情", exact: true }).click();
     await page.locator(".novel-mobile-detail-body h1").waitFor();
     await page.locator("#viewBack").click();

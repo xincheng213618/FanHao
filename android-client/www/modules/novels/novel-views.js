@@ -913,12 +913,25 @@ export function createNovelViews(context) {
       toolbar.append(saved);
     }
     if (listState.source === "local") {
+      const ownsToolbar = () => toolbar.isConnected && (!mount || ownsNovelCollection(mount) && mount.controls === toolbar);
+      const busyButtonLabel = (action, label) => listState.uploading && listState.busyAction === action
+        ? (action === "scan" ? "扫描中" : "导入中") : label;
       const input = createLocalNovelInput();
-      const add = actionButton("导入 TXT", () => {
-        if (!mount || ownsNovelCollection(mount) && toolbar.isConnected && mount.controls === toolbar) input.click();
+      const add = actionButton(busyButtonLabel("local", "导入 TXT"), () => {
+        if (ownsToolbar()) input.click();
       }, listState.uploading);
       add.className = "novel-mobile-shelf-import";
       toolbar.append(input, add);
+      const plugin = nativeNovelPlugin();
+      if (plugin?.openTextDirectoryPicker && plugin?.readScannedTextFile) {
+        const smartImport = actionButton(busyButtonLabel("scan", "目录"), () => {
+          if (ownsToolbar()) scanLocalNovelFiles();
+        }, listState.uploading);
+        smartImport.className = "novel-mobile-shelf-import";
+        smartImport.style.minWidth = "44px";
+        smartImport.title = "选择一个目录扫描 TXT";
+        toolbar.append(smartImport);
+      }
     }
     return toolbar;
   }
