@@ -2383,6 +2383,10 @@ function galleryListPrimaryAction(node) {
 }
 
 function refreshGalleryList(options = {}) {
+  if (options.readerActive && options.listChanged && state.gallery.album) {
+    attachPhotoReaderNavigation(els.workGrid.querySelector(".gallery-reader-toolbar"), state.gallery.album.id);
+    return true;
+  }
   if (state.activeView !== "gallery" || state.gallery.album || state.gallery.comic || state.gallery.media) return false;
   if (!options.readerActive && refreshGallerySummaryContent(options)) return true;
   const registration = galleryListRegistration, list = currentImageLibraryList();
@@ -4642,6 +4646,14 @@ function createPhotoReaderNavigation(albumId) {
   return { group, status };
 }
 
+function attachPhotoReaderNavigation(bar, albumId) {
+  if (!bar || bar.querySelector(".gallery-reader-album-nav")) return;
+  const navigation = createPhotoReaderNavigation(albumId);
+  if (!navigation) return;
+  bar.querySelector(".gallery-reader-actions").prepend(navigation.group);
+  bar.append(navigation.status);
+}
+
 function readerToolbar(title, meta, onBack, options = {}) {
   const bar = document.createElement("div");
   bar.className = "gallery-reader-toolbar";
@@ -4675,8 +4687,6 @@ function readerToolbar(title, meta, onBack, options = {}) {
 
   const actions = document.createElement("div");
   actions.className = "gallery-reader-actions";
-  const navigation = options.albumId ? createPhotoReaderNavigation(options.albumId) : null;
-  if (navigation) actions.append(navigation.group);
   if (options.markAlbum) actions.append(createPhotoAlbumMarkButton(options.markAlbum));
   if (options.albumId && canManageWebLibrary() && isTrustedNetworkFeatureAvailable()) actions.append(createPhotoRevealButton(options.albumId));
   const setFitWidth = (fitWidth) => {
@@ -4732,7 +4742,7 @@ function readerToolbar(title, meta, onBack, options = {}) {
     if (resume) actions.append(resume);
   }
   bar.append(back, copy, progress, actions);
-  if (navigation) bar.append(navigation.status);
+  if (options.albumId) attachPhotoReaderNavigation(bar, options.albumId);
   return bar;
 }
 

@@ -78,7 +78,6 @@ export function createGalleryPage(deps) {
   }
 
   function applyRouteState(route, listPosition) {
-    cancelImageLibraryListRequest();
     state.gallery.mode = route.galleryMode || "photo";
     state.gallery.photoView = state.gallery.mode !== "photo" ? "albums"
       : ["albums", "people"].includes(route.galleryPhotoView) ? route.galleryPhotoView : "collections";
@@ -99,12 +98,23 @@ export function createGalleryPage(deps) {
         : route.gallerySort || (state.gallery.photoCollection ? "issue" : "updated");
     state.gallery.sortDirection = !state.gallery.query && state.gallery.mode === "photo" && ["asc", "desc"].includes(route.gallerySortDirection)
       ? route.gallerySortDirection : "";
-    state.gallery.visibleLimit = listPosition?.key === imageLibraryListKey() && Number.isSafeInteger(listPosition.limit)
-      ? Math.max(80, listPosition.limit) : 80;
+    const restoring = state.gallery.mode === "photo" && listPosition?.key === imageLibraryListKey() && Number.isSafeInteger(listPosition.limit);
+    state.gallery.visibleLimit = restoring ? Math.max(PHOTO_LIST_BATCH, listPosition.limit) : PHOTO_LIST_BATCH;
+    // Two rapid Forward actions can target the exact same list read. Keep only
+    // that request, never a reader-owned continuation or a forced reload.
+    if (!route.galleryAlbumId || !restoring || imageListRequest?.key !== listPosition.key
+        || imageListRequest.historyLimit !== state.gallery.visibleLimit) cancelImageLibraryListRequest();
     resetReader();
   }
 
   async function openRouteTarget(route) {
+    // A visit to a later album can cover more rows than the list entry it
+    // came from. Fill the missing range without delaying the album itself.
+    const list = state.gallery.list;
+    if (route.galleryMode === "photo" && state.gallery.visibleLimit > PHOTO_LIST_BATCH && list?.key === imageLibraryListKey() && list.hasMore
+        && list.rawLoaded < state.gallery.visibleLimit && !isImageLibraryListLoading()) {
+      void loadImageLibraryItems({ resumePrefix: true, renderStart: false });
+    }
     if (route.galleryMode === "photo" && route.galleryAlbumId) {
       await openPhotoSet(route.galleryAlbumId, { skipRoute: true });
       return;
@@ -142,7 +152,7 @@ export function createGalleryPage(deps) {
     if (state.activeView !== "gallery") return;
     renderGalleryStats();
     if (hasReaderIntent()) {
-      listRefreshHandler?.({ loading: false, readerActive: true });
+      listRefreshHandler?.({ loading: false, readerActive: true, listChanged: options.listChanged });
       setStatus(state.gallery.status);
       return;
     }
@@ -373,7 +383,7 @@ export function createGalleryPage(deps) {
     }
   }
 
-  async function reloadImageLibraryPrefix(path, target, request, isCurrent, firstPage = null) {
+  async function reloadImageLibraryPrefix(path, target, request, isCurrent, firstPage = null, acceptedOffset = 0) {
     const [endpoint, query] = path.split("?");
     for (let attempt = 0; attempt < IMAGE_LIBRARY_REBASE_ATTEMPTS; attempt += 1) {
       let prefix = null;
@@ -381,8 +391,8 @@ export function createGalleryPage(deps) {
       let items = [];
       let hasMore = true;
       if (attempt === 0 && firstPage) {
-        items = mergeImageLibraryListItems([], firstPage.items);
-        offset = firstPage.items.length;
+        items = acceptedOffset ? firstPage.items : mergeImageLibraryListItems([], firstPage.items);
+        offset = acceptedOffset || firstPage.items.length;
         const total = Number(firstPage.total ?? offset);
         hasMore = offset > 0 && offset < total;
         prefix = { ...firstPage, items, rawLoaded: offset, total, hasMore };
@@ -426,7 +436,8 @@ export function createGalleryPage(deps) {
 
     imageListRequest?.controller.abort();
     const requestVersion = ++imageListRequestVersion;
-    const request = { controller: new AbortController(), key, version: requestVersion };
+    const request = { controller: new AbortController(), key, version: requestVersion,
+      historyLimit: options.signal || options.force ? null : targetCount };
     const cancel = () => request.controller.abort();
     options.signal?.addEventListener("abort", cancel, { once: true });
     imageListRequest = request;
@@ -438,15 +449,19 @@ export function createGalleryPage(deps) {
     if (!listRefreshHandler?.({ loading: true }) && options.renderStart !== false && !hasUnsubmittedGallerySearchDraft()) renderGalleryView({ preserveScroll: true });
 
     try {
-      let data = await readGallery(requestPath, { signal: request.controller.signal, ...(state.gallery.mode === "photo" ? { priority: "high" } : {}) });
+      const resume = options.resumePrefix && offset > 0;
+      let data = resume ? currentList : await readGallery(requestPath, {
+        signal: request.controller.signal, ...(state.gallery.mode === "photo" ? { priority: "high" } : {})
+      });
       if (!isCurrent()) return null;
-      checkImageLibraryPage(data, offset);
+      if (!resume) checkImageLibraryPage(data, offset);
       const prefixTarget = Math.max(targetCount, rawLoaded);
-      const reloadingPrefix = offset === 0 && data.items.length > 0 && data.items.length < prefixTarget
+      const reloadingPrefix = resume || offset === 0 && data.items.length > 0 && data.items.length < prefixTarget
         && data.items.length < Number(data.total ?? Infinity);
       const rebased = reloadingPrefix || offset > 0 && !sameImageLibraryRevision(currentList, data);
       if (rebased) {
-        data = await reloadImageLibraryPrefix(requestPath, reloadingPrefix ? prefixTarget : offset + requestLimit, request, isCurrent, reloadingPrefix ? data : null);
+        data = await reloadImageLibraryPrefix(requestPath, reloadingPrefix ? prefixTarget : offset + requestLimit,
+          request, isCurrent, reloadingPrefix ? data : null, resume ? rawLoaded : 0);
         if (!data || !isCurrent()) return null;
       }
       const incoming = data.items;

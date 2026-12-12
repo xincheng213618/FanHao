@@ -5596,6 +5596,68 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         }
       } finally { returned?.release(); collectionShelf = null; await page.close(); }
     });
+    for (const via of ["a pending list", "a skipped list", "a shorter cached list"]) await run(`photo collection history restores a deep album from ${via}`, async () => {
+      const stepped = via === "a shorter cached list";
+      const shelf = collectionShelfFixture(3);
+      const albums = Array.from({ length: 118 }, (_, index) => listItem(`A${index}`));
+      const albumList = url => url.pathname === "/api/image-library/items" && url.searchParams.has("collection");
+      collectionShelf = url => {
+        if (!albumList(url)) return shelf(url);
+        const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
+        return { items: albums.slice(offset, offset + limit), total: albums.length, facets: {}, collectionSummary: { title: "Fixture collection" } };
+      };
+      const page = await newPage({ real: true, route: "/photo/collections", observer: false });
+      let pending;
+      try {
+        const home = page.url();
+        await page.locator(".gallery-collection-card").first().click();
+        await page.waitForURL(url => url.pathname.startsWith("/photo/collection/"));
+        const collectionUrl = page.url();
+        if (!stepped) await page.locator(".gallery-more").evaluate(button => button.click());
+        const start = stepped ? 79 : 110, target = stepped ? 80 : start;
+        const card = page.locator(`[data-gallery-album-id="A${start}"]`);
+        await card.click(); await readerTitle(page, `Album A${start}`);
+        if (stepped) {
+          await page.locator('[data-photo-album-step="next"]').click();
+          await readerTitle(page, `Album A${target}`);
+        }
+        const albumUrl = page.url();
+        await page.goBack(); await page.waitForURL(collectionUrl); await card.waitFor(); await tick(page);
+        const top = await card.evaluate(node => node.getBoundingClientRect().top);
+        await page.goBack(); await page.waitForURL(home); await page.locator(".gallery-collection-card").first().waitFor();
+        if (stepped) {
+          await page.goForward(); await page.waitForURL(collectionUrl); await card.waitFor();
+          assert.equal(await page.locator(".gallery-photo-album-card").count(), 80);
+        }
+        const before = countRequests(albumList);
+        pending = hold(albumList);
+        if (via === "a skipped list") await page.evaluate(() => history.go(2));
+        else {
+          if (!stepped) { await page.goForward(); await page.waitForURL(collectionUrl); await requested(pending); }
+          await page.goForward();
+        }
+        await page.waitForURL(albumUrl); await requested(pending); await readerTitle(page, `Album A${target}`);
+        const params = new URL(pending.url, base).searchParams;
+        assert.deepEqual([params.get("offset"), params.get("limit")], stepped ? ["80", "38"] : ["0", "118"]);
+        const first = await page.locator(".gallery-reader-figure").first().elementHandle();
+        const open = page.locator(".gallery-reader-open");
+        await open.focus();
+        await settle(page, pending);
+        const neighbors = await page.locator(".gallery-reader-album-step").evaluateAll(nodes => nodes.map(button => [button.title, button.disabled]));
+        assert.deepEqual(neighbors, [[`Album A${target - 1}`, false], [`Album A${target + 1}`, false]], "Forward must recover the original album neighbors when the list arrives late");
+        assert.equal(await first.evaluate(node => node === document.querySelector(".gallery-reader-figure")), true, "late neighbors must not replace reader images");
+        assert.equal(await open.evaluate(button => document.activeElement === button), true, "late neighbors must preserve keyboard focus");
+        await page.locator('[data-photo-album-step="next"]').click();
+        await readerTitle(page, `Album A${target + 1}`);
+        await page.goBack(); await page.waitForURL(collectionUrl);
+        await page.waitForFunction(({ start, top }) => {
+          const origin = document.querySelector(`[data-gallery-album-id="A${start}"]`);
+          return origin && Math.abs(origin.getBoundingClientRect().top - top) <= 3;
+        }, { start, top }, { timeout: 3500 });
+        assert.equal(await page.locator(".gallery-photo-album-card").count(), albums.length);
+        assert.equal(countRequests(albumList) - before, 1, "Forward and Back must share the matching list read");
+      } finally { pending?.release(); collectionShelf = null; await page.close(); }
+    });
     for (const replacePending of [false, true]) await run(`photo collection browser back ${replacePending ? "after selecting a different pending album" : "while an album is still loading"}`, async () => {
       const shelf = collectionShelfFixture(12);
       collectionShelf = url => url.searchParams.has("collection")

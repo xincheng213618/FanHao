@@ -230,7 +230,13 @@ function createHost({ api, els, initialParams, pages, state, startupOverview }) 
         : !previous?.galleryAlbumId && next.galleryPhotoCollection === previous?.galleryPhotoCollection
           && next.galleryCategory === previous?.galleryCategory;
       const parent = replacing ? samePhotoTarget && previous?.photoListParent : nextPhotoListParent;
-      if (parent) historyState.photoListParent = parent;
+      if (parent) {
+        // Forward can skip the list entirely. Remember its loaded range, including
+        // pages fetched while stepping to the next album, without storing cards.
+        const list = next.galleryAlbumId && state.gallery.list;
+        historyState.photoListParent = list && list.key === page.imageLibraryListKey()
+          ? { ...parent, key: list.key, limit: list.rawLoaded ?? list.items.length } : parent;
+      }
       if (replacing && url === currentUrl && previous?.photoListPosition) historyState.photoListPosition = previous.photoListPosition;
     }
     if (next.view === "manga" && replacing && url === currentUrl && previous?.mangaDirectory
@@ -320,11 +326,11 @@ function createHost({ api, els, initialParams, pages, state, startupOverview }) 
     try {
       syncBodyClasses();
       if (state.activeView === "gallery") {
-        const position = next.galleryMode === "photo" && !next.galleryAlbumId ? owner.photoListPosition : null;
+        const position = next.galleryMode === "photo" ? owner.photoListPosition : null;
         page.applyRouteState(next, position);
         syncBodyClasses();
         page.enter({ skipRoute: true });
-        if (position) {
+        if (position && !next.galleryAlbumId) {
           photoListRestore = new AbortController();
           galleryRenderer.restorePhotoHistoryPosition(position, photoListRestore, owner.focusPhotoListCard);
         }
@@ -367,7 +373,8 @@ function createHost({ api, els, initialParams, pages, state, startupOverview }) 
       // its originating collection or album list, including the list sort.
       const photoListEntry = route.view === "gallery" && route.galleryMode === "photo" && route.galleryAlbumId
         && entry?.standaloneRoute && entry.photoListParent && entry.galleryAlbumId === route.galleryAlbumId;
-      applyRoute(photoListEntry ? entry : route, entry?.photoListPosition, focusPhotoListCard).catch(renderFatalError);
+      const position = photoListEntry ? entry.photoListParent : entry?.photoListPosition;
+      applyRoute(photoListEntry ? entry : route, position, focusPhotoListCard).catch(renderFatalError);
     });
   }
 
