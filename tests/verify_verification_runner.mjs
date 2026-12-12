@@ -2,7 +2,36 @@ import assert from 'node:assert/strict';
 import { DAILY_SCRIPTS, FULL_SCRIPTS, ANDROID_SCRIPTS, WEB_SCRIPTS, expandCommands, isGeneratedCacheOnlyChange, parseNullTerminatedPaths, selectScripts } from './run_verification.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { verificationJavaEnvironment } from '../android-client/scripts/verification-java.mjs';
+
+const javaFixture = mkdtempDisposableSync(path.join(tmpdir(), 'fanhao-verification-jdk-'));
+try {
+  const env = Object.freeze({ ProgramFiles: javaFixture.path, EXTRA: 'kept' });
+  assert.equal(verificationJavaEnvironment(env, 'win32'), env, 'missing installation is optional for non-Java checks');
+  function install(name, version, compiler = true) {
+    const home = path.join(javaFixture.path, 'Android', 'openjdk', name);
+    mkdirSync(path.join(home, 'bin'), { recursive: true });
+    writeFileSync(path.join(home, 'bin', 'java.exe'), '');
+    if (compiler) writeFileSync(path.join(home, 'bin', 'javac.exe'), '');
+    writeFileSync(path.join(home, 'release'), 'IMPLEMENTOR="test"\r\nJAVA_VERSION="' + version + '"\r\n');
+    return home;
+  }
+  install('jdk-21.0.8', '21.0.8');
+  const latest = install('jdk-21.0.13.1', '21.0.13.1');
+  install('jdk-21.0.14', '21.0.14', false);
+  install('jdk-21.0.15', '22.0.1');
+  install('jdk-21.0.20-backup', '21.0.20');
+  install('jdk-22', '22');
+  assert.deepEqual(verificationJavaEnvironment(env, 'win32'), { ...env, JAVA_HOME: latest });
+  assert.equal(verificationJavaEnvironment(env, 'linux'), env);
+  const configured = { ...env, JAVA_HOME: 'custom-jdk' };
+  assert.equal(verificationJavaEnvironment(configured, 'win32'), configured, 'an explicit JDK always wins');
+} finally {
+  javaFixture.remove();
+}
 
 const runnerPath = fileURLToPath(new URL('./run_verification.mjs', import.meta.url));
 const explicitPlayerPath = fileURLToPath(new URL('./verify_web_player_time_links.mjs', import.meta.url));
@@ -488,6 +517,11 @@ for (const [file, script] of [
   ['tests/verify_android_novel_style_reuse.mjs', 'verify:android-novel-styles'],
   ['tests/verify_android_novel_mobile_ui.mjs', 'verify:android-novel-ui'],
   ['tests/verify_android_novel_source_identity.mjs', 'verify:android-novels'],
+  ['tests/verify_native_text_reads.mjs', 'verify:android-novels'],
+  ['tests/verify_native_text_intent_claims.mjs', 'verify:android-novels'],
+  ['tests/fixtures/NativeTextReadVerifier.java', 'verify:android-novels'],
+  ['android-client/scripts/verification-java.mjs', 'verify:android-security'],
+  ['android-client/scripts/verification-java.mjs', 'verify:verification-runner'],
   ['tests/verify_android_novel_paging_alignment.mjs', 'verify:android-novel-paging'],
   ['tests/verify_music_artist_projection.mjs', 'verify:music-artist-projection'],
   ['tests/verify_music_track_projection.mjs', 'verify:music-track-projection'],

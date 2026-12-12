@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { normalizeAndroidCacheSource } from '../android-client/scripts/android-cache-version.mjs';
+import { verificationJavaEnvironment } from '../android-client/scripts/verification-java.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -165,6 +166,7 @@ const RULES = [
   [/^(?:lib\/subtitles\.js|src\/modules\/fanhao\/server\/playback\/|public\/modules\/fanhao\/subtitle-controls\.js|tests\/verify_subtitle(?:s|cat_provider|_service|s_browser)\.mjs$)/, ['verify:subtitles', 'verify:mutation-auth', 'verify:imports']],
   [/^(?:public\/js\/(?:player-page|player-time-link|player-time-jump|player-bookmarks|player-episode-(?:navigation|picker))\.js|public\/player\.html)$/, ['verify:subtitles', 'verify:video-playback', 'verify:web-player-browser', 'verify:web-player-plyr', 'verify:web-player-time-links', 'verify:web-player-file-list', 'verify:fanhao-requests', 'verify:web-player-adjacent-files', 'verify:imports']],
   [/^android-client\/scripts\/verify-android-security\.mjs$/, ['verify:android-security', 'verify:android-update-streams', 'verify:imports']],
+  [/^android-client\/scripts\/verification-java\.mjs$/, [...ANDROID_SCRIPTS, 'verify:verification-runner']],
   [/^tests\/verify_access_analytics_close\.mjs$/, ['verify:access-analytics-close', 'verify:imports']],
   [/^tests\/verify_api_error_boundary\.mjs$/, ['verify:mutation-auth', 'verify:imports']],
   [/^tests\/verify_json_responses\.mjs$/, ['verify:json-responses', 'verify:imports']],
@@ -224,6 +226,7 @@ const RULES = [
   [/^tests\/verify_android_novel_list_rendering\.mjs$/, ['verify:android-novel-list-rendering', 'verify:imports']],
   [/^tests\/verify_android_short_video_author_rendering\.mjs$/, ['verify:android-short-video-author-rendering', 'verify:imports']],
   [/^tests\/verify_android_novel_source_identity\.mjs$/, ['verify:android-novels', 'verify:imports']],
+  [/^tests\/(?:verify_native_text_(?:intent_claims|decoding|reads)\.mjs|fixtures\/NativeText(?:IntentClaimsHarness|ReadVerifier)\.java)$/, ['verify:android-novels', 'verify:imports']],
   [/^tests\/verify_android_novel_paging_alignment\.mjs$/, ['verify:android-novel-paging', 'verify:imports']],
   [/^tests\/verify_android_novel_categories\.mjs$/, ['verify:android-novel-categories', 'verify:imports']],
   [/^tests\/verify_android_music_search_filters\.mjs$/, ['verify:android-music-search-filters', 'verify:imports']],
@@ -716,9 +719,13 @@ export function main(argv = process.argv.slice(2)) {
   const commands = expandCommands(entries, packageJson.scripts);
   printPlan(mode, files, entries, commands, unknownSourceFiles, filteredCacheFiles);
   if (plan) return;
+  let javaEnv;
   for (const command of commands) {
     console.log(`\n> ${command}`);
-    const result = spawnSync(command, { cwd: REPO_ROOT, shell: true, stdio: 'inherit' });
+    const env = command.startsWith('node tests/verify_native_') || command === 'npm --prefix android-client run verify:security'
+      ? (javaEnv ??= verificationJavaEnvironment())
+      : process.env;
+    const result = spawnSync(command, { cwd: REPO_ROOT, shell: true, stdio: 'inherit', env });
     if (result.status !== 0) process.exit(result.status ?? 1);
   }
   console.log(`Verification passed: ${mode} (${commands.length} commands)`);

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { verificationJavaEnvironment } from "../android-client/scripts/verification-java.mjs";
 
 // Complete production reader/decoder/claim queue; extracted real plugin read,
 // picker, metadata, Intent and reply methods. Explicit Android/provider/Capacitor
@@ -31,8 +32,9 @@ const actual = {
   decoder: readNative("NativeTextDecoder.java"),
   queue: readNative("PendingTextImportQueue.java"),
 };
+const javaHome = verificationJavaEnvironment().JAVA_HOME?.trim();
+assert.ok(javaHome, "Set JAVA_HOME to JDK 21 to run the native text reader checks");
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-native-text-reads-"));
-const javaHome = String(process.env.JAVA_HOME || "").trim() || "C:\\Program Files\\Android\\openjdk\\jdk-21.0.8";
 const java = (name) => path.join(javaHome, "bin", name + (process.platform === "win32" ? ".exe" : ""));
 let serial = 0;
 function compile(bundle) {

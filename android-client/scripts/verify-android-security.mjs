@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { createAndroidUpdateService } from "../../src/modules/system/server/android-update/service.js";
 import { createFileServer } from "../../src/platform/server/file-server.js";
+import { verificationJavaEnvironment } from "./verification-java.mjs";
 
 const scriptProjectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const projectDir = process.env.FANHAO_ANDROID_SECURITY_PROJECT_DIR
@@ -536,14 +537,10 @@ function javaTool(name) {
 }
 
 function resolveJava21Home() {
-  const candidates = [
-    process.platform === "win32" ? "C:\\Program Files\\Android\\openjdk\\jdk-21.0.8" : "",
-    process.env.JAVA_HOME || ""
-  ].filter(Boolean);
-  for (const candidate of [...new Set(candidates)]) {
+  const candidate = verificationJavaEnvironment().JAVA_HOME?.trim();
+  if (candidate) {
     const java = path.join(candidate, "bin", process.platform === "win32" ? "java.exe" : "java");
-    if (!fs.existsSync(java)) continue;
-    const result = spawnSync(java, ["-version"], { encoding: "utf8" });
+    const result = spawnSync(java, ["-version"], { encoding: "utf8", timeout: 15000 });
     const versionOutput = `${result.stdout || ""}\n${result.stderr || ""}`;
     if (result.status === 0 && /version\s+"21(?:\.|\")/.test(versionOutput)) {
       return candidate;

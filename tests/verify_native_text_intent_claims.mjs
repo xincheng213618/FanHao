@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { verificationJavaEnvironment } from "../android-client/scripts/verification-java.mjs";
 
 // Actual production capture/consume/clear bodies and the complete queue helper;
 // only Android/Capacitor and the provider read boundary are replaced. This is a
@@ -95,7 +96,8 @@ class PluginCall {
 
 const taskTemp = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-native-text-claims-"));
 try {
-  const javaHome = String(process.env.JAVA_HOME || "").trim() || "C:\\Program Files\\Android\\openjdk\\jdk-21.0.8";
+  const javaHome = verificationJavaEnvironment().JAVA_HOME?.trim();
+  assert.ok(javaHome, "Set JAVA_HOME to JDK 21 to run the native intent checks");
   const javaTool = (name) => path.join(javaHome, "bin", `${name}${process.platform === "win32" ? ".exe" : ""}`);
   const pluginPath = path.join(taskTemp, "FanHaoNovelPlugin.java");
   fs.writeFileSync(pluginPath, production);
