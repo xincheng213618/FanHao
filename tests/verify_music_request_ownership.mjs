@@ -526,14 +526,17 @@ test("queue reorder current success updates its playlist without replacing playb
   assert.deepEqual(f.errors, []);
 });
 
-for (const laterFailure of [false, true]) {
-  test("queue reorder keeps the saved playlist when selecting a row" + (laterFailure ? " after the next move fails" : ""), async t => {
+for (const receipt of [false, true]) for (const laterFailure of [false, true]) {
+  test("queue reorder keeps the saved playlist when selecting a row" + (laterFailure ? " after the next move fails" : "")
+      + (receipt ? " (compact response)" : " (legacy detail)"), async t => {
     const f = queueOrderFixture(t), m = f.state.music;
     m.data.rawTracks = m.data.tracks;
     f.actions.moveQueueTrack("C", -1);
     if (laterFailure) f.actions.moveQueueTrack("C", -1);
     const queue = m.queue;
-    f.requests[0].resolve({ ...listData("A", "C", "B"), playlist: m.activePlaylist });
+    f.requests[0].resolve(receipt
+      ? { playlist: { ...m.activePlaylist, trackCount: 3 }, trackIds: ["A", "C", "B"], total: 3 }
+      : { ...listData("A", "C", "B"), playlist: m.activePlaylist });
     await tick();
     if (laterFailure) {
       assert.equal(m.queue, queue, "an intermediate receipt must not replace the latest move");
@@ -643,11 +646,14 @@ test("queue reorder does not expand partial lists or import stale members from a
   const f = queueOrderFixture(t), m = f.state.music;
   for (const reply of [
     listData("C", "A", "B", "D"), listData("C", "A", "D"), listData("C", "A", "A"), listData("A"),
-    { ...listData("C", "A", "B"), total: 4 }, { ...listData("C", "A", "B"), hasMore: true }
+    { ...listData("C", "A", "B"), total: 4 }, { ...listData("C", "A", "B"), hasMore: true },
+    { trackIds: ["C", "A", "B"], total: 4 }, { trackIds: ["C", "A", "B"], total: 3, hasMore: true },
+    { trackIds: ["C", "A", "A"], total: 3 }, { trackIds: ["C", "A", "X"], total: 3 },
+    { trackIds: ["C", "A", "B"] }, { trackIds: ["C", "A", "B"], total: 3, playlist: { ...m.activePlaylist, trackCount: 4 } }
   ]) {
     const tracks = m.data.tracks;
     f.actions.moveQueueTrack("C", m.queue[2].id === "C" ? -1 : 1);
-    f.requests.at(-1).resolve({ ...reply, playlist: m.activePlaylist });
+    f.requests.at(-1).resolve({ playlist: { ...m.activePlaylist, trackCount: 3 }, ...reply });
     await tick();
     assert.equal(m.data.tracks, tracks);
     assert.deepEqual(m.data.tracks.map(row => row.id), ["A", "B", "C"]);

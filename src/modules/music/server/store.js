@@ -1636,41 +1636,48 @@ export function createMusicStore(options = {}) {
     }, result => Boolean(result?.removedCount));
   }
 
-  function reorderPlaylist(playlistId, input = {}) {
+  function reorderPlaylist(playlistId, input = {}, { receiptOnly = false } = {}) {
     const reordered = mutate((database) => {
-      const playlist = database.prepare("SELECT id FROM music_playlists WHERE id = ?").get(playlistId);
+      const playlist = database.prepare("SELECT * FROM music_playlists WHERE id = ?").get(playlistId);
       if (!playlist) return false;
       // Imported playlists and playlists grown by individual adds can exceed
       // the batch creation limit. The order route already bounds its body size.
       const requested = playlistTrackIdsFromInput(input, { limit: Infinity });
       if (!requested.length) throw httpError(400, "缺少歌曲排序");
+      // Keep unavailable items in storage. The Web receipt needs only the IDs
+      // playlistDetail would display, from the same transaction as the reorder.
+      const availability = receiptOnly
+        ? ", EXISTS(SELECT 1 FROM music_tracks t WHERE t.id = music_playlist_items.track_id AND t.status = 'ok') AS available" : "";
       const existingRows = database
         .prepare(
           `
           SELECT track_id,
                  CASE WHEN typeof(sort_order) = 'integer' AND sort_order BETWEEN 1 AND 9007199254740991
-                      THEN sort_order END AS current_order
+                      THEN sort_order END AS current_order${availability}
           FROM music_playlist_items
           WHERE playlist_id = ?
           ORDER BY sort_order ASC, added_at ASC
         `
         )
         .all(playlistId);
-      const existing = existingRows.map((row) => row.track_id);
-      const currentOrder = new Map(existingRows.map((row) => [row.track_id, row.current_order]));
-      const existingSet = new Set(existing);
-      const ordered = requested.filter((trackId) => existingSet.has(trackId));
-      if (!ordered.length) throw httpError(400, "没有可排序的歌曲");
-      const orderedSet = new Set(ordered);
-      const nextOrder = [...ordered, ...existing.filter((trackId) => !orderedSet.has(trackId))];
+      const existing = new Map();
+      for (const row of existingRows) existing.set(row.track_id, row);
+      const nextOrder = requested.filter(trackId => existing.has(trackId));
+      if (!nextOrder.length) throw httpError(400, "没有可排序的歌曲");
+      const orderedSet = new Set(nextOrder);
+      for (const trackId of existing.keys()) if (!orderedSet.has(trackId)) nextOrder.push(trackId);
       const now = new Date().toISOString();
       const updateItem = database.prepare("UPDATE music_playlist_items SET sort_order = ? WHERE playlist_id = ? AND track_id = ?");
       // Read and update under the same write transaction. Invalid legacy order
       // values still normalize, without decoding unsafe SQLite integers in JS.
       nextOrder.forEach((trackId, index) => {
-        if (currentOrder.get(trackId) !== index + 1) updateItem.run(index + 1, playlistId, trackId);
+        if (existing.get(trackId).current_order !== index + 1) updateItem.run(index + 1, playlistId, trackId);
       });
       database.prepare("UPDATE music_playlists SET updated_at = ? WHERE id = ?").run(now, playlistId);
+      if (receiptOnly) {
+        const trackIds = nextOrder.filter(id => existing.get(id).available);
+        return { playlist: publicPlaylist({ ...playlist, updated_at: now, track_count: trackIds.length }), trackIds, total: trackIds.length };
+      }
       return playlistDetail(playlistId);
     });
     return reordered || null;

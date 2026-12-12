@@ -276,7 +276,9 @@ export async function routeMusicApi(req, res, url, deps) {
   if (playlistTrackOrderMatch && (req.method === "PUT" || req.method === "PATCH")) {
     try {
       const body = await readJsonBody(req);
-      const data = musicStore.reorderPlaylist(decodeURIComponent(playlistTrackOrderMatch[1]), body || {});
+      const data = musicStore.reorderPlaylist(decodeURIComponent(playlistTrackOrderMatch[1]), body || {}, {
+        receiptOnly: url.searchParams.get("return") === "receipt"
+      });
       if (!data) {
         notFound(res);
         return true;

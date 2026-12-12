@@ -96,7 +96,7 @@ export function createMusicApi(api) {
       return send(`/api/music/playlists/${encodeURIComponent(id)}/tracks?return=receipt`, "POST", { trackIds }, signal);
     },
     reorderPlaylist(id, body, signal) {
-      return send(`/api/music/playlists/${encodeURIComponent(id)}/tracks/order`, "PUT", body, signal);
+      return send(`/api/music/playlists/${encodeURIComponent(id)}/tracks/order?return=receipt`, "PUT", body, signal);
     },
     updatePlaylist(id, body, signal) {
       return send(`/api/music/playlists/${encodeURIComponent(id)}`, "PUT", body, signal);

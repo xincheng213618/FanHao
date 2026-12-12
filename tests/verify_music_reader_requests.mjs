@@ -137,7 +137,13 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         else if (playlistAdd && !playlist.trackIds.includes(body.trackId)) playlist.trackIds.push(body.trackId);
         else if (playlistRemove) playlist.trackIds = playlist.trackIds.filter(id => id !== "P");
         else if (playlistDelete) playlistState.delete("new");
-        else if (playlistOrder) playlist.trackIds = [...body.trackIds, ...playlist.trackIds.filter(id => !body.trackIds.includes(id))];
+        else if (playlistOrder) {
+          playlist.trackIds = [...body.trackIds, ...playlist.trackIds.filter(id => !body.trackIds.includes(id))];
+          if (url.searchParams.get("return") === "receipt") {
+            sendJson(res, { playlist: playlistSummary(playlist), trackIds: playlist.trackIds, total: playlist.trackIds.length });
+            return;
+          }
+        }
         sendJson(res, playlistAdd || playlistRemove || playlistDelete ? { ok: true } : playlistDetail("new")); return;
       }
       const playlistRead = /^\/api\/music\/playlists\/([^/]+)$/.exec(url.pathname);
@@ -5140,6 +5146,7 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         await page.evaluate(() => { __audios[0].currentTime = 42; });
         const audio = await audioState(page);
         await move.click(); await requested(first);
+        assert.equal(new URL(first.url, base).searchParams.get("return"), "receipt", "Web order saves request only the playlist and track IDs");
         if (last) {
           await move.click(); await settle(page, first); await requested(last);
         }

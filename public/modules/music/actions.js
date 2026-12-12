@@ -1036,6 +1036,14 @@ export function createMusicActions({ state, api, player, view, router, showError
     return Array.isArray(list.tracks) && !list.hasMore && (list.total == null || list.total === list.tracks.length);
   }
 
+  function confirmedPlaylistIds(data) {
+    // Older servers ignore return=receipt and still return the full detail.
+    if (completePlaylist(data)) return data.tracks.map(track => track?.id);
+    const ids = data.trackIds;
+    if (!Array.isArray(ids) || data.hasMore || data.total !== ids.length || data.playlist.trackCount !== ids.length) return null;
+    return ids;
+  }
+
   function orderedPlaylistRows(rows, ids) {
     if (!Array.isArray(rows) || rows.length !== ids.length) return null;
     if (rows.every((track, index) => track.id === ids[index])) return rows;
@@ -1103,7 +1111,7 @@ export function createMusicActions({ state, api, player, view, router, showError
         // order too. Retain only the summary and IDs from the response.
         writes.confirmedPlaylist = data?.playlist?.id === playlistId ? {
           playlist: data.playlist, list: job.owner.list, activePlaylist: job.owner.activePlaylist,
-          ids: completePlaylist(data) ? data.tracks.map(track => track?.id) : null
+          ids: confirmedPlaylistIds(data)
         } : null;
         job.owner.confirmedPlaylist = writes.confirmedPlaylist;
         job.resolve(data);

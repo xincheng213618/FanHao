@@ -375,6 +375,61 @@ async function verifyBatchMembership() {
   assert.deepEqual(snapshot(owner), afterRemoval, "duplicate or invalid removals must not update playlist metadata");
 }
 
+async function verifyOrderReceipts() {
+  // Request a compact result and compare it to the ordinary route in a
+  // separate database, including unavailable songs and legacy sort positions.
+  const count = 2150, full = open(createMusicStore, count), compact = open(createMusicStore, count);
+  for (const { db } of [full, compact]) db.exec(`
+    UPDATE music_tracks SET status='missing' WHERE id='t5';
+    DELETE FROM music_tracks WHERE id='t7';
+    UPDATE music_playlist_items SET sort_order=9223372036854775807 WHERE playlist_id='p' AND track_id='t8';
+    UPDATE music_playlist_items SET sort_order=NULL WHERE playlist_id='p' AND track_id='t9';
+  `);
+  const submit = async (owner, method, trackIds, query, id = "p") => {
+    const url = new URL(`/api/music/playlists/${id}/tracks/order${query}`, "http://fixture");
+    const response = {};
+    measuring = { db: owner.db, item: 0, metadata: 0, reads: 0, playlistDetails: 0 };
+    try {
+      assert(await routeMusicApi({ method }, response, url, {
+        musicStore: owner.store,
+        readJsonBody: () => ({ trackIds }),
+        notFound: target => { target.status = 404; },
+        sendJson: (target, status, data) => Object.assign(target, { status, data })
+      }));
+      return { ...response, reads: measuring.reads, details: measuring.playlistDetails, updates: measuring.item };
+    } finally { measuring = null; }
+  };
+  const reversed = Array.from({ length: count }, (_, index) => `t${count - 1 - index}`);
+  const report = [];
+  for (const [method, ids] of [["PUT", ["t5", "unknown", "t7", "t3", "t3"]], ["PATCH", reversed], ["PUT", reversed]]) {
+    clock += 5000;
+    const expected = await submit(full, method, ids, "");
+    const actual = await submit(compact, method, ids, "?return=receipt");
+    assert.equal(expected.status, 200);
+    assert.equal(actual.status, 200);
+    assert.deepEqual(Object.keys(actual.data).sort(), ["playlist", "total", "trackIds"], "compact sorting returns only the playlist and its visible order");
+    assert.deepEqual(actual.data.playlist, expected.data.playlist);
+    assert.equal(actual.data.total, count - 2);
+    assert.deepEqual(actual.data.trackIds, expected.data.tracks.map(track => track.id));
+    assert.deepEqual(snapshot(compact), snapshot(full), "compact sorting must preserve membership, order and timestamps");
+    assert.equal(actual.updates, expected.updates);
+    assert.equal(actual.details, 0, "no playlist detail or facet construction for a receipt");
+    assert.equal(actual.reads, 2, "reuse the playlist and ordering reads inside the write transaction");
+    const fullBytes = Buffer.byteLength(JSON.stringify(expected.data));
+    const bytes = Buffer.byteLength(JSON.stringify(actual.data));
+    assert(bytes < fullBytes / 10, "the compact response must not grow with track metadata");
+    report.push({ method, updated: actual.updates, fullReads: expected.reads, reads: actual.reads, fullBytes, bytes });
+  }
+  const before = snapshot(compact);
+  for (const [ids, id, status] of [[[], "p", 400], [["unknown"], "p", 400], [["t3"], "absent", 404]]) {
+    assert.equal((await submit(compact, "PUT", ids, "?return=receipt", id)).status, status);
+  }
+  assert.deepEqual(snapshot(compact), before);
+  const ordinary = await submit(compact, "PUT", reversed, "?return=other");
+  assert.deepEqual(ordinary.data, compact.store.playlistDetail("p"), "only explicit receipt requests may omit the full response");
+  return report;
+}
+
 async function verifyOrderBeyondCreationLimit() {
   const count = 2150;
   const owner = open(createMusicStore, count);
@@ -471,7 +526,8 @@ try {
   }
   const playlistAdjacency = negative ? null : await verifyPlaylistAdjacency();
   const largeOrderTracks = negative ? 0 : await verifyOrderBeyondCreationLimit();
-  console.log(JSON.stringify({ musicPlaylistOrder: "ok", comparisons, privateDatabases: owners.length, metrics, membership, largeOrderTracks, playlistAdjacency }));
+  const orderReceipts = negative ? [] : await verifyOrderReceipts();
+  console.log(JSON.stringify({ musicPlaylistOrder: "ok", comparisons, privateDatabases: owners.length, metrics, membership, largeOrderTracks, playlistAdjacency, orderReceipts }));
 } finally {
   fault = null; measuring = null;
   try { for (const owner of owners) await owner.store.stop(); }
