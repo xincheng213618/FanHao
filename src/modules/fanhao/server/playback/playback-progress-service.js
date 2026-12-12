@@ -365,7 +365,7 @@ export function createPlaybackProgressService({
 
   // Only overlapping HTTP bodies need a shared arrival order. The caller
   // supplies the authenticated account, never an identity from the payload.
-  async function withVideoProgressWrite(accountId, videoId, handle) {
+  async function withVideoProgressWrite({ accountId, videoId, galleryId }, handle) {
     const key = JSON.stringify([accountId ?? null, videoId]);
     let batch = pendingProgressReads.get(key);
     if (!batch) {
@@ -373,7 +373,7 @@ export function createPlaybackProgressService({
       pendingProgressReads.set(key, batch);
     }
     batch.pending++;
-    const read = { batch, index: ++batch.issued };
+    const read = { batch, index: ++batch.issued, galleryId };
     try {
       return await handle(body => {
         const progress = saveVideoProgress(videoId, body, read);
@@ -421,8 +421,12 @@ export function createPlaybackProgressService({
 
     // A newer request for this same work finished while the older body was
     // still arriving. Only a successful ordered commit can supersede it.
+    // Gallery rows have no persisted work. Require the server-resolved media
+    // and both original IDs to match before accepting that null identity.
+    const identified = read?.galleryId == null ? Boolean(workId)
+      : read.galleryId === videoId && body.workId === videoId && workId === null;
     const latest = read?.batch.latest;
-    if (latest && latest.index > read.index && order && previousOrder && order.sessionId !== previousOrder.sessionId
+    if (identified && latest && latest.index > read.index && order && previousOrder && order.sessionId !== previousOrder.sessionId
         && latest.sessionId === previousOrder.sessionId && latest.sequence === previousOrder.sequence
         && latest.workId === workId && existing.workId === workId && existing.duration === duration) {
       read.superseded = true;
@@ -440,7 +444,7 @@ export function createPlaybackProgressService({
     if (read) {
       // A higher same-session sequence can itself have arrived first.
       const index = latest?.workId === workId ? Math.max(latest.index, read.index) : read.index;
-      read.batch.latest = order && workId ? { ...order, workId, index } : null;
+      read.batch.latest = order && identified ? { ...order, workId, index } : null;
     }
     return getVideoProgress(videoId, library.worksById.get(workId));
   }

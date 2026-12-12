@@ -2442,7 +2442,8 @@ function photoSetCoverUrl(albumId, updatedAt = "") {
 function resolvePlayableVideoFile(videoId) {
   const file = library.filesById.get(String(videoId || ""));
   if (file?.type === "video") return file;
-  return galleryMediaService.videoFile(galleryMediaService.byId(videoId), { useIndexedSize: true });
+  const galleryFile = galleryMediaService.videoFile(galleryMediaService.byId(videoId), { useIndexedSize: true });
+  return galleryFile && { ...galleryFile, galleryMedia: true };
 }
 
 function localImageCacheRow(file) {

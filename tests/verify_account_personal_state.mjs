@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
+import { createGalleryMediaService } from "../src/modules/media/server/gallery-media-service.js";
 import { DatabaseSync } from "node:sqlite";
 import { createServer, request } from "node:http";
 import { createRequestHandler } from "../src/platform/server/http-app.js";
@@ -48,6 +50,15 @@ function createServices(stateService) {
 
 async function verifyOverlappingProgress(scope, playback) {
   const endpoint = "/api/progress/video-1";
+  const galleryId = "episode-1";
+  const galleryMediaService = createGalleryMediaService({
+    getImageLibraryIndex: () => ({ mediaItems: [{ id: galleryId, mediaKind: "tv", relativePath: "synthetic.mp4", size: 128 }] }),
+    safeChildPath: (_root, relative) => relative, safeStat: () => assert.fail("gallery progress must never probe a path"),
+    normalizeExt: () => ".mp4", directVideoExts: new Set([".mp4"])
+  });
+  const resolver = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8")
+    .match(/^function resolvePlayableVideoFile\([^]*?^\}/m)[0];
+  const resolvePlayableVideoFile = vm.runInNewContext("(" + resolver + ")", { library, galleryMediaService });
   const empty = () => {};
   let arrived;
   const server = createServer(createRequestHandler({
@@ -60,7 +71,7 @@ async function verifyOverlappingProgress(scope, playback) {
     routeApi(req, res, url) {
       if (req.headers["x-fixture-split"]) req.once("data", () => arrived.resolve(req.complete));
       return routeUserStateApi(req, res, url, { library, playbackProgressService: playback,
-        readJsonBody, resolvePlayableVideoFile: id => library.filesById.get(id), sendJson });
+        readJsonBody, resolvePlayableVideoFile, sendJson });
     }
   }));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -86,9 +97,21 @@ async function verifyOverlappingProgress(scope, playback) {
     ...(session && { progressOrder: { sessionId: session.repeat(32), sequence } }), ...fields });
   const slow = report("a", 1, 82.25);
   const fresh = report("b", 1, 96.5);
+  const gallery = { gallery: true };
+  const slowEpisode = { ...slow, workId: galleryId }, freshEpisode = { ...fresh, workId: galleryId };
   try {
     for (const [name, first, next, expected, options = {}] of [
       ["new-page", slow, fresh, 96.5],
+      // Both requests must identify the same resolved gallery video. Arbitrary
+      // work IDs also normalize to null and must never become a shared scope.
+      ["gallery", slowEpisode, freshEpisode, 96.5, gallery],
+      ["gallery-reset", slowEpisode, report("b", 1, 0, { workId: galleryId, resetAtStart: true }), 0, gallery],
+      ["gallery-unowned", { ...slow, workId: "" }, { ...fresh, workId: "" }, 82.25, gallery],
+      ["gallery-missing", { ...slow, workId: undefined }, freshEpisode, 82.25, gallery],
+      ["gallery-wrong", slowEpisode, { ...fresh, workId: "other" }, 82.25, gallery],
+      ["gallery-coerced", { ...slow, workId: [galleryId] }, freshEpisode, 82.25, gallery],
+      ["gallery-foreign", slow, fresh, 82.25, gallery],
+      ["ordinary-file", { ...slow, workId: "video-1" }, { ...fresh, workId: "video-1" }, 82.25],
       ["guest-rewind", slow, report("b", 1, 21.5), 21.5, { guest: true, chunked: true }],
       ["reset", slow, report("b", 1, 0, { resetAtStart: true }), 0],
       ["same-session", slow, report("a", 2, 96.5), 96.5],
@@ -104,26 +127,29 @@ async function verifyOverlappingProgress(scope, playback) {
       const user = options.guest ? "" : "overlap-" + name;
       const scoped = fn => scope.runForUser(user ? { id: user } : null, fn);
       arrived = Promise.withResolvers();
-      const delayed = post(user, first, { split: true, chunked: options.chunked });
+      const videoId = options.gallery ? galleryId : "video-1";
+      const video = "/api/progress/" + videoId;
+      const delayed = post(user, first, { split: true, chunked: options.chunked, video });
       // The first request is already reading its body. Withhold the final byte
       // until the second connection has committed and returned its response.
       assert.equal(await Promise.race([arrived.promise, delayed.done]), false);
-      const saved = await post(options.other ? "second-owner" : user, next, options).done;
+      const saved = await post(options.other ? "second-owner" : user, next, { video, ...options }).done;
       assert.equal(saved.status, options.status || 200, name);
       const revision = scoped(scope.revision);
       delayed.finish();
       const late = await delayed.done;
       assert.equal(late.status, 200, name);
       assert.equal(late.progress.position, expected, name + ": a late body must respect the accepted order");
-      assert.equal(scoped(() => playback.getVideoProgress("video-1").position), expected, name);
-      const superseded = ["new-page", "guest-rewind", "reset"].includes(name);
+      assert.equal(scoped(() => playback.getVideoProgress(videoId).position), expected, name);
+      const superseded = ["new-page", "guest-rewind", "reset", "gallery", "gallery-reset"].includes(name);
       assert.equal(late.progressSuperseded, superseded ? true : undefined, name);
       if (superseded) {
         assert.equal(scoped(scope.revision), revision, name + ": superseded reads must not persist");
         assert.deepEqual(late.progress, saved.progress);
+        if (options.gallery) assert.equal(late.progress.workId, null);
         assert.equal(Object.hasOwn(late.progress, "progressOrder"), false);
       }
-      const later = await post(user, report("a", 3, 35.5)).done;
+      const later = await post(user, report("a", 3, 35.5, { workId: options.gallery ? galleryId : work1.id }), { video }).done;
       assert.equal(later.progress.position, 35.5, name + ": a subsequent seek must still be allowed");
     }
     console.log("PASS overlapping video progress across real split HTTP requests");

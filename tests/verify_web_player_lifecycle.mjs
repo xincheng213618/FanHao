@@ -3625,7 +3625,7 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
     const superseded = { ok: true, progressSuperseded: true, progress: { workId: work.id, videoId: "A", position: 218, duration: 600 } };
     async function deliverProgressReply(page, gate) {
       await gate.requested;
-      const received = page.waitForResponse(response => response.url().endsWith("/api/progress/A"));
+      const received = page.waitForResponse(response => response.url().endsWith(gate.path));
       gate.release();
       await (await received).finished();
       await tick(page);
@@ -3676,7 +3676,7 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
           video.currentTime = 82.25; video.pause();
         });
         let count = 0;
-        for (const patch of [{ videoId: "B" }, { workId: "other" }, { position: null }, { position: -1 },
+        for (const patch of [{ videoId: "B" }, { workId: "other" }, { workId: null }, { position: null }, { position: -1 },
           { position: 601 }, { duration: 601 }, {}]) {
           const gate = holdPath("/api/progress/A", { ...superseded, progress: { ...superseded.progress, ...patch } });
           await page.keyboard.press("k"); await page.keyboard.press("k");
@@ -3685,6 +3685,35 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         }
         await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
         assert.equal(await page.evaluate(() => __progressSends.length), count, "only a valid superseded reply may retire the retry");
+      } finally { await page.close(); }
+    });
+    for (const canonical of [true, false]) await run(`final progress gallery superseded ${canonical ? "episode" : "wrong file"}`, async () => {
+      const mediaId = canonical ? "episode-1" : "media-fixture";
+      const videoId = canonical ? mediaId : "A";
+      const page = await open(true, "&mediaId=" + mediaId, { waitForSource: false, beforeNavigate: async page => {
+        await page.clock.install();
+        if (canonical) await installEpisodeCatalog(page, episodeFixture("tv"));
+      } });
+      try {
+        await sourceIs(page, videoId);
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata");
+          const video = document.querySelector("#playerVideo");
+          video.currentTime = 82.25; video.pause();
+        });
+        let count = 0;
+        for (const workId of [undefined, "other", mediaId, null]) {
+          const progress = { ...superseded.progress, videoId, workId };
+          const gate = holdPath("/api/progress/" + videoId, { ...superseded, progress });
+          await page.keyboard.press("k"); await page.keyboard.press("k");
+          assert.equal(await page.evaluate(() => __progressSends.length), ++count, "a mismatched gallery reply cannot settle a frame");
+          await deliverProgressReply(page, gate);
+        }
+        await page.clock.fastForward(5100);
+        assert.equal(await page.evaluate(() => __progressSends.length), count + (canonical ? 0 : 1),
+          "only an explicit null for the matching gallery video settles the retry");
+        await page.keyboard.press("ArrowLeft");
+        assert.equal(await page.evaluate(() => __progressSends.at(-1).body.position), 72.25, "gallery seek remains available");
       } finally { await page.close(); }
     });
     await run("final progress natural ending saves immediately with autoplay off", async () => {

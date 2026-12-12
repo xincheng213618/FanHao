@@ -3038,6 +3038,7 @@ function reportProgress(positionOverride = null, options = {}) {
   if (attempt) lastKeepaliveProgress = attempt;
   // Use the same eligible checkpoint on an immediate return to this file.
   if (body.position > 0 || body.resetAtStart) sessionResumeCheckpoints.set(progressScope, checkpoint);
+  const gallery = currentWork?.galleryMedia === true;
   body.progressOrder = { sessionId: progressSessionId, sequence: ++progressSequence };
   checkpoint.inFlight += 1;
   api(`/api/progress/${encodeURIComponent(videoId)}`, {
@@ -3049,7 +3050,9 @@ function reportProgress(positionOverride = null, options = {}) {
     if (progressSuperseded === true) {
       // A newer document has already saved this work. Settle only the
       // superseded checkpoint so an idle retry cannot take it back.
-      if (!body.workId || progress.workId !== body.workId || !Number.isFinite(progress.position)
+      const sameWork = gallery ? mediaId === videoId && body.workId === videoId && progress.workId === null
+        : body.workId && progress.workId === body.workId;
+      if (!sameWork || !Number.isFinite(progress.position)
           || progress.position < 0 || progress.position > progress.duration) return;
     } else if (progress.position !== body.position) return;
     checkpoint.confirmed = true;

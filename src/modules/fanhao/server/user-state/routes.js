@@ -169,7 +169,8 @@ export async function routeUserStateApi(req, res, url, deps) {
       return true;
     }
 
-    await playbackProgressService.withVideoProgressWrite(req.authenticatedUser?.id, videoId, async save => {
+    const galleryId = file.galleryMedia === true ? file.id : null;
+    await playbackProgressService.withVideoProgressWrite({ accountId: req.authenticatedUser?.id, videoId, galleryId }, async save => {
       const body = await readJsonBody(req);
       try {
         sendJson(res, 200, { ok: true, ...save(body), user: playbackProgressService.userStateSummary() });
