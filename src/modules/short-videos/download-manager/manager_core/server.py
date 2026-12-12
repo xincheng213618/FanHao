@@ -65,7 +65,8 @@ def stop_runtime() -> None:
 
 def manager_server(host: str, requested_port: int) -> tuple[ThreadingHTTPServer, int]:
     try:
-        return ManagerHTTPServer((host, requested_port), Handler), requested_port
+        server = ManagerHTTPServer((host, requested_port), Handler)
+        return server, server.server_port
     except OSError:
         if not FROZEN_BUILD or "DOUYIN_MANAGER_PORT" in os.environ:
             raise

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import select
 import socket
 import sqlite3
 import subprocess
@@ -13,6 +15,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -72,22 +75,18 @@ REQUIRED_TABLES = {
 }
 
 
-def reserve_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
-        return int(listener.getsockname()[1])
-
-
 class IsolatedManager:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, port: int = 0) -> None:
         self.root = root
         self.data_dir = root / "data"
         self.log_dir = root / "logs"
         self.db_path = self.data_dir / "douyin_downloads.sqlite"
         self.forbidden_fanhao_db_path = root / "fanhao" / "short-videos.sqlite"
-        self.port = reserve_loopback_port()
-        self.base_url = f"http://127.0.0.1:{self.port}"
-        self.process: subprocess.Popen[str] | None = None
+        self.requested_port = port
+        self.port = 0
+        self.base_url = ""
+        self._ready = False
+        self.process: subprocess.Popen[bytes] | None = None
         self.environment: dict[str, str] = {}
         self.stdout = ""
         self.stderr = ""
@@ -102,7 +101,7 @@ class IsolatedManager:
                 "PYTHONIOENCODING": "utf-8",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "DOUYIN_MANAGER_HOST": "127.0.0.1",
-                "DOUYIN_MANAGER_PORT": str(self.port),
+                "DOUYIN_MANAGER_PORT": str(self.requested_port),
                 "DOUYIN_MANAGER_DATA_DIR": str(self.data_dir),
                 "DOUYIN_MANAGER_LOG_DIR": str(self.log_dir),
                 "DOUYIN_MANAGER_OPEN": "0",
@@ -117,38 +116,61 @@ class IsolatedManager:
         )
         self.environment = environment
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        self.process = subprocess.Popen(
-            [sys.executable, "-u", str(APP_ENTRY)],
-            cwd=MODULE_DIR,
-            env=environment,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=creation_flags,
-        )
+        # A fresh pair of files keeps startup polling nonblocking, even on a same-root restart.
+        output_dir = Path(tempfile.mkdtemp(prefix="process-", dir=self.root))
+        self._stdout_path = output_dir / "stdout"
+        self._stderr_path = output_dir / "stderr"
+        self.port = 0
+        self.base_url = ""
+        self._ready = False
+        with self._stdout_path.open("wb") as stdout, self._stderr_path.open("wb") as stderr:
+            self.process = subprocess.Popen(
+                [sys.executable, "-u", str(APP_ENTRY)],
+                cwd=MODULE_DIR,
+                env=environment,
+                stdout=stdout,
+                stderr=stderr,
+                creationflags=creation_flags,
+            )
+        try:
+            self._wait_until_ready()
+        except BaseException as exc:
+            # Callers using IsolatedManager(...).start() cannot close a failed startup themselves.
+            self.close()
+            if not isinstance(exc, AssertionError):
+                raise
+            raise AssertionError(f"{exc}\nstdout:\n{self.stdout}\nstderr:\n{self.stderr}") from exc
+        self._ready = True
+        return self
+
+    def _wait_until_ready(self) -> None:
         deadline = time.monotonic() + 15
-        last_error = ""
+        last_error = "waiting for the manager to announce its listening port"
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                self._collect_output()
-                raise AssertionError(
-                    "isolated download manager exited before becoming ready\n"
-                    f"stdout:\n{self.stdout}\nstderr:\n{self.stderr}"
-                )
+                raise AssertionError("isolated download manager exited before becoming ready")
+            if not self.port:
+                output = self._stdout_path.read_text(encoding="utf-8", errors="replace")
+                match = re.search(r"^Douyin Download Manager: http://localhost:(\d+)/#home$", output, re.MULTILINE)
+                if not match:
+                    time.sleep(0.1)
+                    continue
+                self.port = int(match.group(1))
+                if not 0 < self.port <= 65535 or self.requested_port not in (0, self.port):
+                    raise AssertionError(f"unexpected manager port {self.port} (requested {self.requested_port})")
+                self.base_url = f"http://127.0.0.1:{self.port}"
             try:
                 state = self.json_request("/api/state", timeout=0.8)
-                if isinstance(state, dict):
-                    return self
             except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
                 last_error = str(exc)
-            time.sleep(0.1)
-        self.close()
-        raise AssertionError(
-            f"isolated download manager did not become ready on {self.base_url}: {last_error}\n"
-            f"stdout:\n{self.stdout}\nstderr:\n{self.stderr}"
-        )
+                time.sleep(0.1)
+                continue
+            paths = state.get("paths")
+            database = paths.get("database") if isinstance(paths, dict) else None
+            if not isinstance(database, str) or Path(database).resolve() != self.db_path.resolve():
+                raise AssertionError(f"unexpected manager database {database!r} on {self.base_url}")
+            return
+        raise AssertionError(f"isolated download manager did not become ready on {self.base_url}: {last_error}")
 
     def request(
         self,
@@ -203,16 +225,18 @@ class IsolatedManager:
     def _collect_output(self) -> None:
         if self.process is None or self.process.poll() is None:
             return
-        stdout, stderr = self.process.communicate()
-        self.stdout += stdout or ""
-        self.stderr += stderr or ""
+        self.stdout = self._stdout_path.read_text(encoding="utf-8", errors="replace")
+        self.stderr = self._stderr_path.read_text(encoding="utf-8", errors="replace")
 
     def close(self) -> None:
         if self.process is None:
             return
         if self.process.poll() is None:
             try:
-                self.json_request("/api/app/quit", method="POST", payload={}, timeout=1)
+                if self._ready:
+                    self.json_request("/api/app/quit", method="POST", payload={}, timeout=1)
+                else:
+                    self.process.terminate()
                 self.process.wait(timeout=5)
             except Exception:
                 self.process.terminate()
@@ -1521,13 +1545,44 @@ print(json.dumps({
             finally:
                 runtime.close()
 
+    def test_fixed_port_conflict_fails_without_contacting_the_listener(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fanhao-download-manager-port-") as temp, socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            runtime = IsolatedManager(Path(temp), port=busy.getsockname()[1])
+            try:
+                with self.assertRaisesRegex(AssertionError, "exited before becoming ready"):
+                    runtime.start()
+                self.assertNotEqual(runtime.process.returncode, 0)
+                self.assertIn("server_bind", runtime.stderr)
+                self.assertNotIn("Douyin Download Manager:", runtime.stdout)
+                self.assertFalse(select.select([busy], [], [], 0)[0], "fixture connected to the occupied port")
+            finally:
+                runtime.close()
+
+    def test_unexpected_database_is_rejected_without_sending_quit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fanhao-download-manager-owner-") as temp:
+            runtime = IsolatedManager(Path(temp))
+            runtime.data_dir = runtime.root / "different-data"
+            with patch.object(runtime, "json_request", wraps=runtime.json_request) as requests:
+                try:
+                    with self.assertRaisesRegex(AssertionError, "unexpected manager database"):
+                        runtime.start()
+                    self.assertIsNotNone(runtime.process.poll())
+                    self.assertEqual({call.args[0] for call in requests.call_args_list}, {"/api/state"})
+                finally:
+                    runtime.close()
+
     def test_database_initialization_is_idempotent_and_healthy(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fanhao-download-manager-db-") as temp:
             root = Path(temp)
             first = IsolatedManager(root)
             try:
                 first.start()
+                self.assertEqual(first.environment["DOUYIN_MANAGER_PORT"], "0")
+                self.assertGreater(first.port, 0)
                 first.quit()
+                self.assertIn(f"Douyin Download Manager: http://localhost:{first.port}/#home", first.stdout)
             finally:
                 first.close()
 
