@@ -2610,6 +2610,40 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert(Math.abs(await source.evaluate(button => button.closest(".novel-book-row").getBoundingClientRect().top) - top) < 2);
         } finally { libraryFeed = null; await page.close(); }
       });
+      await run(`reader bookmarks shelf refuses mismatched text before caching ${transport}`, async () => {
+        const page = await newPage({ real: true, ignoreAbort });
+        const target = url => url.pathname === "/api/novels/B/chapters/2";
+        const bad = chapterResponse("B", 2);
+        bad.chapter.id = "unexpected-chapter";
+        const wrong = hold(target, "", bad), valid = hold(target);
+        const directory = hold(url => url.pathname === "/api/novels/B/catalog");
+        try {
+          await mockEmptyReadingHistory(page, () => "server:fixture");
+          await page.evaluate(() => localStorage.setItem('fanhao.novel.bookmarks.v1:["guest","server:fixture","B"]',
+            JSON.stringify({ version: 1, items: [{ id: "saved", chapterId: "B-2", catalogRevision: "rev-B", chapterIndex: 2, title: "Saved place", ratio: .31 }] })));
+          await navigateRoute(page, "/novels/mine");
+          const shelf = page.locator(".novel-bookmark-shelf");
+          await shelf.locator("summary").click();
+          await shelf.getByRole("button", { name: /^Book B.*Saved place/ }).press("Enter");
+          await requested(wrong); await settle(page, wrong);
+          assert.equal(new URL(page.url()).pathname, "/novels/mine");
+          assert.equal(await page.locator(".novel-reader-page").count(), 0);
+          // No active book can evict a poisoned chapter on the shelf. Retry
+          // from the confirmed metadata before its directory can do so either.
+          await shelf.getByRole("button", { name: "重新打开书籍 Book B", exact: true }).press("Enter");
+          await requested(directory); await detailTitle(page, "Book B");
+          await page.locator(".novel-bookmarks summary").click();
+          const reads = countRequests(target);
+          await page.locator(".novel-bookmark-open").press("Enter");
+          await until(() => countRequests(target) > reads, "a mismatched bookmark chapter must not poison the cache used by the next retry");
+          await requested(valid); await settle(page, valid); await readerTitle(page, "B", 2);
+          await assertReadOpeningGeometry(page, .31);
+        } finally {
+          for (const gate of [wrong, valid, directory]) { gate.release(); held.delete(gate); }
+          await page.close();
+        }
+      });
+
       await run(`reader bookmarks reject a mismatched chapter response before caching and can retry ${transport}`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         let directory;

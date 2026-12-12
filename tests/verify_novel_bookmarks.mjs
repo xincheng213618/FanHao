@@ -20,7 +20,7 @@ if (!caseOption) {
     { name: "account bookmark isolation", source: bookmarks, path: "bookmarks.js", pattern: "reader bookmarks separate account owners and preserve old account data ignore-abort",
       marker: '[account.owner || "guest", book.sourceRealm, String(book.id)]', replacement: '[book.sourceRealm, String(book.id)]',
       failure: /a new account must not inherit another account's bookmarks/ },
-    { name: "chapter identity validation before caching", source: page, path: "novel-page.js", pattern: "reader bookmarks reject a mismatched chapter response before caching and can retry ignore-abort",
+    { name: "chapter identity validation before caching", source: page, path: "novel-page.js", pattern: "reader bookmarks shelf refuses mismatched text before caching ignore-abort",
       marker: "|| (options.expectedChapterId && data.chapter?.id !== options.expectedChapterId)", replacement: "",
       failure: /a mismatched bookmark chapter must not poison the cache used by the next retry/ },
     { name: "honest storage failure", source: bookmarks, path: "bookmarks.js", pattern: "reader bookmarks keep a bounded usable mobile list and recover storage failures ignore-abort",
