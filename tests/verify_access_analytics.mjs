@@ -6,7 +6,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
-import { createAccessAnalyticsController } from "../public/modules/system/access-analytics-controller.js";
 import { createAccessAnalyticsService } from "../src/modules/system/server/access-analytics-service.js";
 import { createIpRegionService, parseIp2Region } from "../src/modules/system/server/ip-region-service.js";
 import { routeAdminApi } from "../src/modules/system/server/admin/routes.js";
@@ -14,11 +13,40 @@ import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+// Like a native select, assigning a missing value clears the selection.
+class AccessSelect extends EventTarget {
+  constructor(html, id) {
+    super();
+    this.innerHTML = html.split('id="' + id + '">')[1].split("</select>")[0];
+  }
+  set innerHTML(html) {
+    this.markup = html;
+    this.options = [...html.matchAll(/<option value="([^"]*)"/g)].map(match => ({ value: match[1] }));
+    this.value = "";
+  }
+  get innerHTML() { return this.markup; }
+  set value(value) { this.selection = this.options.some(option => option.value === value) ? value : ""; }
+  get value() { return this.selection; }
+  append(option) { this.options.push(option); }
+}
+
 async function verifyAccessStatsClient() {
+  const { createAccessAnalyticsController } = await import("../public/modules/system/access-analytics-controller.js");
+  const { publishWebAccountChange } = await import("../public/platform/accounts/session-context.js");
+  const html = fs.readFileSync(path.join(projectRoot, "public/admin.html"), "utf8");
+  const auth = new AccessSelect(html, "accessAuth"), province = new AccessSelect(html, "accessProvince");
+  const breakdown = {
+    querySelectorAll() {
+      this.buttons = [...this.innerHTML.matchAll(/data-access-auth-filter="([^"]+)">([^<]*)<\/button>/g)].map(([, reason, label]) =>
+        Object.assign(new EventTarget(), { dataset: { accessAuthFilter: reason }, textContent: label }));
+      return this.buttons;
+    }
+  };
   const nodes = Object.fromEntries(["Refresh", "Network", "VisitorRows", "Status", "Prev", "Next", "PageLabel"].map(key =>
     [`#access${key}`, Object.assign(new EventTarget(), { textContent: "", innerHTML: "", disabled: false })]));
   const { "#accessNetwork": network, "#accessVisitorRows": rows, "#accessStatus": status,
     "#accessPrev": previous, "#accessNext": next, "#accessPageLabel": label } = nodes;
+  Object.assign(nodes, { "#accessAuth": auth, "#accessProvince": province, "#accessAuthBreakdown": breakdown });
   network.value = "remote";
   const calls = [];
   const controller = createAccessAnalyticsController({
@@ -29,8 +57,8 @@ async function verifyAccessStatsClient() {
     }
   });
   const click = button => { if (!button.disabled) button.dispatchEvent(new Event("click")); };
-  const reply = async (call, ip, total) => {
-    call.resolve({ visitors: [{ ip }], pagination: { total, limit: 50, offset: Number(call.params.get("offset")) } });
+  const reply = async (call, ip, total, extra = {}) => {
+    call.resolve({ visitors: [{ ip }], pagination: { total, limit: 50, offset: Number(call.params.get("offset")) }, ...extra });
     await new Promise(resolve => setImmediate(resolve));
   };
 
@@ -91,10 +119,65 @@ async function verifyAccessStatsClient() {
   await reply(calls[9], "fixture-remote", 120);
   assert.match(rows.innerHTML, /fixture-remote/);
   assert.equal(next.disabled, false);
-  console.log("access analytics client: pagination, retry and latest filter ownership verified");
+  const reasons = ["account", "account-required", "expired-account", "app", "unknown", "fixture-older", "constructor"];
+  for (const reason of reasons.slice(0, 5)) assert.ok(auth.options.some(option => option.value === reason), reason + " in admin.html");
+  const filters = { auth: reasons.map(reason => ({ reason, requests: 1 })), provinceOptions: ["A", "B"] };
+  const refresh = controller.load();
+  await reply(calls.at(-1), "fixture-options", 1, filters); await refresh;
+  for (const reason of reasons) {
+    const button = breakdown.buttons.find(node => node.dataset.accessAuthFilter === reason);
+    assert.equal(auth.options.filter(option => option.value === reason).length, 1);
+    if (reason === "constructor") assert.equal(button.textContent, reason);
+    click(button);
+    const call = calls.at(-1);
+    assert.equal(call.params.get("auth"), reason, "clicking a visitor group must filter that exact group");
+    await reply(call, "fixture-" + reason, 1, filters);
+  }
+
+  province.value = "A"; province.dispatchEvent(new Event("change"));
+  const earlier = calls.at(-1);
+  province.value = "B"; province.dispatchEvent(new Event("change"));
+  assert.equal(earlier.signal.aborted, true);
+  await reply(calls.at(-1), "fixture-B", 0, { visitors: [], provinceOptions: ["C"] });
+  await reply(earlier, "fixture-A", 1, { provinceOptions: ["A"] });
+  assert.deepEqual(province.options.map(option => option.value), ["", "C", "B"]);
+  assert.equal(province.value, "B", "an empty result must still show its active province");
+  assert.doesNotMatch(rows.innerHTML, /fixture-A/);
+  const sameFilter = controller.load();
+  assert.equal(calls.at(-1).params.get("province"), "B", "refresh must preserve the displayed filter");
+  await reply(calls.at(-1), "old-visible", 1, filters); await sameFilter;
+
+  const oldAccount = controller.load();
+  publishWebAccountChange("fixture-next-account");
+  await reply(calls.at(-1), "old-late", 1, filters); await oldAccount;
+  assert.doesNotMatch(rows.innerHTML, /old-visible|old-late/);
+  assert.deepEqual([auth.value, province.value, auth.options.some(option => option.value === "fixture-older")], ["", "", false]);
+  const oldFailure = controller.load(), previousSession = calls.at(-1);
+  publishWebAccountChange("fixture-next-account");
+  const newer = controller.load();
+  assert.notEqual(calls.at(-1), previousSession, "the same query after signing in again must get a new read");
+  assert.equal(previousSession.signal.aborted, true);
+  await reply(calls.at(-1), "new-account", 1); await newer;
+  previousSession.reject(new Error("retired visitor request")); await oldFailure;
+  assert.match(rows.innerHTML, /new-account/);
+  assert.doesNotMatch(status.textContent, /retired visitor request/);
+  console.log("access analytics client: pagination, retry, group filters, unavailable provinces and account ownership verified");
 }
 
-await verifyAccessStatsClient();
+// Keep the account module's storage and the select shim local to this fixture.
+const globals = ["localStorage", "document", "__fanhaoWebAccountContext"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+try {
+  const memory = new Map();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true,
+    value: { getItem: key => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, value) } });
+  globalThis.document = { createElement: () => ({}) };
+  await verifyAccessStatsClient();
+} finally {
+  for (const [key, descriptor] of globals) {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else delete globalThis[key];
+  }
+}
 
 async function verifyLatestVisitor(tempDir) {
   const fixture = createStatsProbe(createAccessAnalyticsService);

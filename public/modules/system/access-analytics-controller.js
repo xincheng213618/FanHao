@@ -1,6 +1,11 @@
+import { captureWebAccount } from "../../platform/accounts/session-context.js";
+
 const AUTH_LABELS = {
   "missing-password": "未输入密码",
   password: "已输入密码",
+  account: "账号登录",
+  "expired-account": "账号登录已过期",
+  "account-required": "需要账号登录",
   "trusted-network": "局域网免密",
   app: "Android 注入",
   "app-cookie": "App Cookie",
@@ -16,6 +21,17 @@ const ACCESS_LABELS = {
 
 const AUTH_ORDER = ["missing-password", "password", "trusted-network", "app", "app-cookie", "unknown"];
 const numberFormatter = new Intl.NumberFormat("zh-CN");
+
+function authLabel(reason) {
+  return Object.hasOwn(AUTH_LABELS, reason) ? AUTH_LABELS[reason] : reason;
+}
+
+function appendOption(select, value, label) {
+  const option = document.createElement("option");
+  option.value = value;
+  option.textContent = label;
+  select.append(option);
+}
 
 function formatNumber(value) {
   return numberFormatter.format(Number(value || 0));
@@ -48,6 +64,7 @@ function setText(node, value) {
 
 export function createAccessAnalyticsController({ api, root }) {
   const state = {
+    account: null,
     payload: null,
     request: null,
     displayedQuery: "",
@@ -74,6 +91,30 @@ export function createAccessAnalyticsController({ api, root }) {
     next: root?.querySelector("#accessNext"),
     pageLabel: root?.querySelector("#accessPageLabel")
   };
+
+  const initialAuthOptions = els.auth?.innerHTML;
+
+  function syncAccount() {
+    const previous = state.account;
+    try { state.account = captureWebAccount(); } catch { state.account = null; }
+    if (!previous || (previous.owner === state.account?.owner && previous.revision === state.account?.revision)) return false;
+
+    // A same-page account change may not trigger a storage event. Retire the
+    // prior read, its rows and any choices derived from those rows together.
+    state.request?.controller.abort();
+    state.request = null;
+    state.payload = null;
+    state.offset = 0;
+    state.displayedQuery = "";
+    if (state.searchTimer) window.clearTimeout(state.searchTimer);
+    if (els.auth) els.auth.innerHTML = initialAuthOptions;
+    if (els.province) els.province.value = "";
+    if (els.query) els.query.value = "";
+    render();
+    updateControls();
+    setText(els.status, "账号已切换，请重新读取访问统计。");
+    return true;
+  }
 
   function queryString(offset) {
     const params = new URLSearchParams({
@@ -102,6 +143,8 @@ export function createAccessAnalyticsController({ api, root }) {
 
   async function load({ quiet = false, offset = state.offset } = {}) {
     if (!root) return state.payload;
+    if (syncAccount()) offset = 0;
+    if (!state.account) return false;
     const query = queryString(offset);
     if (state.request?.query === query) return state.request.promise;
     const previous = state.request;
@@ -119,6 +162,7 @@ export function createAccessAnalyticsController({ api, root }) {
     try {
       const payload = await api(`/api/admin/access-stats?${request.query}`, { signal: request.controller.signal });
       if (state.request !== request) return state.payload;
+      if (syncAccount()) return false;
       state.payload = payload;
       state.displayedQuery = request.query;
       render();
@@ -128,6 +172,7 @@ export function createAccessAnalyticsController({ api, root }) {
       return state.payload;
     } catch (error) {
       if (state.request !== request) return state.payload;
+      if (syncAccount()) return false;
       setText(els.status, error.message || "读取访问统计失败");
       throw error;
     } finally {
@@ -163,13 +208,11 @@ export function createAccessAnalyticsController({ api, root }) {
     if (!els.province) return;
     const selected = els.province.value;
     els.province.innerHTML = '<option value="">全部省份</option>';
-    for (const province of state.payload?.provinceOptions || []) {
-      const option = document.createElement("option");
-      option.value = province;
-      option.textContent = province;
-      els.province.append(option);
-    }
-    if ([...els.province.options].some((option) => option.value === selected)) els.province.value = selected;
+    // A filter with no current matches is still part of the displayed query.
+    const provinces = new Set(state.payload?.provinceOptions || []);
+    if (selected) provinces.add(selected);
+    for (const province of provinces) appendOption(els.province, province, province);
+    els.province.value = selected;
   }
 
   function renderSummary() {
@@ -195,11 +238,17 @@ export function createAccessAnalyticsController({ api, root }) {
     if (!els.authBreakdown) return;
     const rows = new Map((state.payload?.auth || []).map((row) => [row.reason, row]));
     const reasons = [...AUTH_ORDER, ...rows.keys()].filter((reason, index, values) => values.indexOf(reason) === index);
+    if (els.auth) {
+      const choices = new Set([...els.auth.options].map(option => option.value));
+      for (const reason of reasons) {
+        if (!choices.has(reason)) appendOption(els.auth, reason, authLabel(reason));
+      }
+    }
     els.authBreakdown.innerHTML = reasons.map((reason) => {
       const row = rows.get(reason) || {};
       return `
         <div class="access-auth-row">
-          <button type="button" data-access-auth-filter="${escapeHtml(reason)}">${escapeHtml(AUTH_LABELS[reason] || reason)}</button>
+          <button type="button" data-access-auth-filter="${escapeHtml(reason)}">${escapeHtml(authLabel(reason))}</button>
           <strong>${escapeHtml(formatNumber(row.requests))}</strong>
           <small>${escapeHtml(formatNumber(row.uniqueIps))} 个 IP · ${escapeHtml(formatNumber(row.pageViews))} 次页面访问</small>
         </div>
@@ -262,7 +311,7 @@ export function createAccessAnalyticsController({ api, root }) {
         </td>
         <td>
           <div class="access-cell-stack">
-            <span><b class="access-auth-badge ${escapeHtml(visitor.authReason)}">${escapeHtml(AUTH_LABELS[visitor.authReason] || visitor.authReason)}</b></span>
+            <span><b class="access-auth-badge ${escapeHtml(visitor.authReason)}">${escapeHtml(authLabel(visitor.authReason))}</b></span>
             <small>${escapeHtml(ACCESS_LABELS[visitor.accessMode] || visitor.accessMode)}</small>
           </div>
         </td>
