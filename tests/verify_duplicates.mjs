@@ -71,6 +71,7 @@ try {
   assert.equal((await automatic.list({ refresh: true })).groups[0].files.length, 4);
   const freshAutomatic = serviceFor();
   assert.equal((await freshAutomatic.list()).groups[0].files.length, 4, "a new service still excludes missing paths without a saved manual check"); checks += 3;
+  await verifyRefreshOwnership(snapshot);
   await verifySnapshotDeadline(snapshot); checks += 5;
   const service = serviceFor({ snapshotLoader: async () => snapshot });
   const page = await service.list(); const group = page.groups[0];
@@ -219,6 +220,44 @@ try {
   await Promise.allSettled(services.map(service => service.stop()));
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
   temporary.cleanup();
+}
+
+async function verifyRefreshOwnership(snapshot) {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let starts = 0;
+  const service = serviceFor({
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.terminate = async () => 1;
+      starts++;
+      started.resolve();
+      release.promise.then(() => {
+        worker.emit("message", { snapshot });
+        worker.emit("exit", 0);
+      });
+      return worker;
+    }
+  });
+  const cold = service.list();
+  await started.promise;
+  const refreshDuringLoad = service.list({ refresh: true });
+  release.resolve();
+  const [first, joined] = await Promise.all([cold, refreshDuringLoad]);
+  assert.equal(first.catalogRevision, joined.catalogRevision);
+  assert.equal(starts, 1, "a forced refresh must join an active index worker");
+
+  // The first call is awaiting the database stamps and could reuse its warm
+  // cache. Concurrent refreshes must upgrade that lookup to a fresh snapshot.
+  const [, fresh, same] = await Promise.all([service.list(), service.list({ refresh: true }), service.list({ refresh: true })]);
+  assert.notEqual(fresh.catalogRevision, first.catalogRevision);
+  assert.equal(fresh.catalogRevision, same.catalogRevision);
+  assert.equal(starts, 2);
+  for (const invalid of [{ limit: 51 }, { offset: -1 }, { q: "q".repeat(121) }]) {
+    await assert.rejects(service.list({ ...invalid, refresh: true }), { code: "DUPLICATE_QUERY_INVALID", statusCode: 400 });
+  }
+  assert.equal(starts, 2, "invalid requests must not start index workers");
+  assert.equal((await service.list()).catalogRevision, fresh.catalogRevision);
+  checks += 10;
 }
 
 async function verifySnapshotDeadline(snapshot) {

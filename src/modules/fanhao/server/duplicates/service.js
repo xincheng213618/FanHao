@@ -38,10 +38,11 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
   const accepting = () => { if (closing) throw unavailable(); };
   async function snapshot({ refresh = false } = {}) {
     accepting();
+    // Upgrade a pending cache lookup, but share a worker already rebuilding it.
+    if (refresh) cached = null;
     if (pending) return pending;
     // A timed-out worker can still be unwinding native I/O.
     if (workerOwner) throw unavailable();
-    if (refresh) cached = null;
     const task = (async () => {
       const stamps = await Promise.all([dbPath, `${dbPath}-wal`].map(async file => {
         try { const stat = await fs.stat(file); return `${stat.size}:${stat.mtimeMs}`; }
@@ -140,9 +141,9 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     }
   }
   async function list({ q = "", offset = 0, limit = 20, refresh = false } = {}) {
-    const value = await snapshot({ refresh });
     const query = String(q).normalize("NFKC").trim().toLowerCase();
     if (query.length > 120 || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw failure("搜索或分页参数无效。", 400, "DUPLICATE_QUERY_INVALID");
+    const value = await snapshot({ refresh });
     await restoreMissing(value);
     const catalogRevision = `${value.revision}:${missingRevision}`;
     const absent = new Set(missing.keys());
