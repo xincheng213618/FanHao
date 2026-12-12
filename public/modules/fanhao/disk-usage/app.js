@@ -61,6 +61,7 @@ let directoryPage = null;
 let directoryVisitKey = "";
 const directoryVisits = new Map();
 let searchResult = null;
+let queryBeforeComposition = null;
 let pathActionVersion = 0;
 let startingScanDriveId = "";
 const highlightedPaths = new Map();
@@ -237,7 +238,8 @@ function writeLocation(drive, path, historyMode) {
   const params = new URLSearchParams({ drive: drive.id });
   if (path !== drive.root) params.set("path", path);
   if (els.searchScope.value === "all") params.set("scope", "all");
-  const query = els.pathSearch.value.trim();
+  // A background tree may finish while the input method still owns the text.
+  const query = (queryBeforeComposition ?? els.pathSearch.value).trim();
   if (query) params.set("q", query);
   url.hash = params.toString();
   const same = url.href === window.location.href;
@@ -280,7 +282,7 @@ async function loadTree(targetPath, { drive = selectedDrive(), historyMode = "pu
     pathActionVersion++;
     clearReadRetry();
     cancelSearch();
-    els.pathSearch.disabled = true;
+    disablePathSearch();
     els.searchScope.disabled = true;
     els.searchRetry.disabled = true;
     els.openCurrentButton.disabled = true;
@@ -1019,10 +1021,20 @@ function installEvents() {
     const node = state.tree?.node || { isDirectory: true, name: selectedDrive()?.name || "磁盘", path: state.tree?.path || selectedDrive()?.root };
     if (node.path) openSystemPath(node, "open");
   });
-  els.pathSearch.addEventListener("input", (event) => {
-    if (!event.isComposing) updateSearch({ debounce: true });
+  els.pathSearch.addEventListener("compositionstart", () => {
+    if (els.pathSearch.disabled) return;
+    queryBeforeComposition = els.pathSearch.value;
+    cancelSearch();
+    resetSearch();
   });
-  els.pathSearch.addEventListener("compositionend", () => updateSearch({ debounce: true }));
+  els.pathSearch.addEventListener("input", (event) => {
+    if (!event.isComposing && queryBeforeComposition === null && !els.pathSearch.disabled) updateSearch({ debounce: true });
+  });
+  els.pathSearch.addEventListener("compositionend", () => {
+    if (queryBeforeComposition === null) return;
+    queryBeforeComposition = null;
+    if (!els.pathSearch.disabled) updateSearch({ debounce: true });
+  });
   els.searchScope.addEventListener("change", () => updateSearch());
   els.searchRetry.addEventListener("click", () => searchCache(els.pathSearch.value.trim(), { retry: true }));
   els.previewClose.addEventListener("click", closePreview);
@@ -1088,9 +1100,22 @@ function searchDrives(scope = els.searchScope.value) {
   return (scope === "all" ? state.drives : [selectedDrive()]).filter((drive) => drive?.cache);
 }
 
+function disablePathSearch() {
+  // Disabling an input can interrupt the IME without compositionend.
+  const committed = queryBeforeComposition;
+  queryBeforeComposition = null;
+  els.pathSearch.disabled = true;
+  if (committed !== null) els.pathSearch.value = committed;
+  return committed?.trim();
+}
+
 function updateSearchAvailability() {
   els.searchScope.disabled = !searchDrives("all").length;
-  els.pathSearch.disabled = !searchDrives().length;
+  if (searchDrives().length) els.pathSearch.disabled = false;
+  else {
+    const interrupted = disablePathSearch();
+    if (interrupted) searchCache(interrupted);
+  }
 }
 
 function resetSearch(result = null) {

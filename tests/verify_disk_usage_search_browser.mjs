@@ -142,6 +142,91 @@ const server = createServer(async (request, response) => {
   createReadStream(target).pipe(response);
 });
 
+async function verifyDiskSearchComposition(browser, href) {
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const epoch = Date.parse("2026-12-13T00:00:00Z");
+  await page.clock.install({ time: epoch });
+  await page.clock.pauseAt(epoch + 60_000);
+  await page.addInitScript(() => {
+    const pending = window.ime = { searches: [] };
+    let published = false;
+    window.fetch = async (input, options = {}) => {
+      const url = new URL(input, location.href);
+      const drive = url.searchParams.get("drive"), q = url.searchParams.get("q");
+      const cache = id => ({ scanId: id + (published ? "-new" : "-old") });
+      if (url.pathname === "/api/modules") return Response.json({ modules: [] });
+      if (url.pathname.endsWith("/summary")) {
+        published = Boolean(pending.started);
+        const drives = ["A", "B"].map(id => ({ id, name: id, root: id + ":/", cache: cache(id) }));
+        drives[0].task = { state: published ? "complete" : "scanning", scanId: "A-new" };
+        if (published) drives[1].task = { state: "scanning", scanId: "B-next" };
+        if (pending.noCache) drives[0].cache = null;
+        return Response.json({ drives });
+      }
+      if (url.pathname.endsWith("/tree")) {
+        const path = drive + ":/";
+        const response = Response.json({ path, node: { path }, children: [], drive: { id: drive }, cache: cache(drive) });
+        if (!pending.started) { pending.started = true; return response; }
+        return new Promise(resolve => { pending[drive] = () => resolve(response); });
+      }
+      if (!url.pathname.endsWith("/search")) throw new Error("Unexpected fixture read");
+      const response = Response.json({ items: [{ name: q, path: drive + ":/" + q, isDirectory: false, size: 12 }] });
+      pending.searches.push({ q, signal: options.signal });
+      if (q !== "old") return response;
+      return new Promise(resolve => { pending.releaseSearch = () => resolve(response); });
+    };
+  });
+  try {
+    await page.goto(href + "#drive=A&q=old");
+    await page.waitForFunction(() => ime.searches.length === 1);
+    await page.clock.fastForward(1501);
+    await page.waitForFunction(() => ime.searches.length === 2 && ime.A);
+    const search = page.locator("#pathSearch");
+    const cdp = await page.context().newCDPSession(page);
+    const compose = async () => {
+      await search.focus();
+      await search.evaluate(input => input.select());
+      await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
+    };
+    await compose();
+    await page.evaluate(() => { ime.releaseSearch(); ime.A(); });
+    await page.waitForFunction(() => !document.querySelector("#treemap").hasAttribute("aria-busy"));
+    assert.equal(await search.inputValue(), "zhong");
+    assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("q"), "old", "preedit must not enter history");
+    assert.equal(await page.evaluate(() => ime.searches.every(read => read.signal.aborted)), true);
+    assert.equal(await page.locator(".entry-name").count(), 0, "retired search must not refill the list");
+    await cdp.send("Input.insertText", { text: "中文" });
+    await page.clock.fastForward(300);
+    await page.waitForFunction(() => document.querySelector(".entry-name")?.textContent === "中文");
+    assert.deepEqual(await page.evaluate(() => ime.searches.map(read => read.q)), ["old", "old", "中文"]);
+    // A disabled input may never emit compositionend. Returning to a usable
+    // cache must restore the committed search and accept ordinary typing.
+    await compose();
+    await page.evaluate(() => { ime.noCache = true; });
+    await page.clock.fastForward(1501);
+    await page.waitForFunction(() => document.querySelector("#pathSearch").disabled);
+    assert.equal(await search.inputValue(), "中文");
+    await page.evaluate(() => { ime.noCache = false; });
+    await page.clock.fastForward(1501);
+    await page.waitForFunction(() => ime.searches.length === 4 && !document.querySelector("#pathSearch").disabled);
+    await search.fill("fresh");
+    await page.clock.fastForward(300);
+    await page.waitForFunction(() => document.querySelector(".entry-name")?.textContent === "fresh");
+    assert.deepEqual(await page.evaluate(() => ime.searches.map(read => read.q)), ["old", "old", "中文", "中文", "fresh"]);
+    await compose();
+    await page.evaluate(() => { location.hash = "drive=B"; });
+    await page.waitForFunction(() => Boolean(ime.B));
+    assert.equal(await search.inputValue(), "fresh", "leaving during composition retains the last committed query until navigation settles");
+    await page.evaluate(() => ime.B());
+    await page.waitForFunction(() => !document.querySelector("#treemap").hasAttribute("aria-busy"));
+    assert.equal(await search.inputValue(), "");
+    assert.equal(await page.locator('.drive-card[aria-pressed="true"]').getAttribute("data-drive-id"), "B");
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
 async function verifyDiskReadRecovery(browser, href) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   const errors = [];
@@ -291,6 +376,7 @@ try {
   assert.ok(executablePath, "Chrome or Chromium is required for the disk cache search fixture");
   browser = await chromium.launch({ executablePath });
   await verifyDiskReadRecovery(browser, `http://127.0.0.1:${server.address().port}/disk-usage`);
+  await verifyDiskSearchComposition(browser, `http://127.0.0.1:${server.address().port}/disk-usage`);
   const page = await browser.newPage({ viewport: { width: 1150, height: 840 } });
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
