@@ -29,6 +29,16 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
           query: url.searchParams.get("q"), filter: url.searchParams.get("filter") });
         const pending = current.pending;
         if (pending && !pending.used && pending.offset === offset) { pending.used = true; pending.arrived(); await pending.wait; }
+        if (url.pathname === "/api/search" && url.searchParams.get("q") === "class:all") {
+          const descending = url.searchParams.get("sort").endsWith("Desc");
+          const works = Array.from({ length: Math.min(limit, 96 - offset) }, (_, index) => {
+            const number = descending ? 96 - offset - index : offset + index + 1;
+            return { id: `order-${number}`, title: `Unrelated title ${number * 37 % 96}`, videoCount: 1, playableCount: 1,
+              videoSize: number * 1024, infoSummary: { code: `CODE-${number}`, durationMinutes: number } };
+          });
+          json(res, { works, total: 96, offset, limit, people: [], supportsFilterExclusion: true });
+          return;
+        }
         json(res, { person, works: Array.from({ length: Math.min(limit, 96 - offset) }, (_, index) => ({ id: `work-${offset + index}`, title: `Synthetic work ${offset + index}`, favorite: true, videoCount: 1, playableCount: 1 })), people: [], total: 96, offset, limit, folders: [] }); return;
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
@@ -85,6 +95,25 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
           if (name === "favorites") assert.equal(await page.locator(".favorite-folder-controls").count(), 1);
           if (name === "history") assert.equal(await page.locator(".history-range-controls").count(), 1);
         } finally { runtime.pending?.release(); await page.close(); }
+      });
+    }
+    for (const sort of ["sizeAsc", "durationAsc", "codeAsc", "codeDesc"]) {
+      await run(`classification keeps ${sort} order across server pages`, async () => {
+        const page = await open(`/fanhao?classification=all&sort=${sort}`);
+        try {
+          assert.equal(await page.locator("#sortSelect").inputValue(), sort);
+          for (let attempt = 0; attempt < 60 && !runtime.reads.some(read => read.offset > 0); attempt++) {
+            await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+            await frames(page);
+          }
+          const cards = page.locator(".work-card");
+          await cards.nth(95).waitFor({ timeout: 4000 });
+          const ordered = await cards.evaluateAll(nodes => nodes.map(node => node.dataset.workId));
+          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/search").map(read => [read.query, read.sort, read.offset]),
+            [["class:all", sort, 0], ["class:all", sort, 48]]);
+          assert.deepEqual(ordered, Array.from({ length: 96 }, (_, i) => `order-${sort === "codeDesc" ? 96 - i : i + 1}`),
+            "classification results must not revert to title order when another page is appended");
+        } finally { await page.close(); }
       });
     }
     await run("person sort icons change direction and preserve keyboard focus", async () => {

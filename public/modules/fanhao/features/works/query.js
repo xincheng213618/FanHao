@@ -28,6 +28,7 @@ export function selectVisibleWorks(works, options = {}) {
   visible = visible.filter((work) => filters.every((filter) => matchesFilter(work, filter)));
 
   const sortMode = options.sortMode || "title";
+  const compareTies = (a, b) => compareModified(a, b) || compareTitle(a, b);
   const progress = sortMode === "progress"
     ? new Map(visible.map(work => [work, progressUpdatedTime(work?.progress)]))
     : null;
@@ -35,15 +36,23 @@ export function selectVisibleWorks(works, options = {}) {
     if (sortMode === "ranking") return compareWorkRanking(a, b) || compareTitle(a, b);
     if (sortMode === "releaseDesc") return compareWorkReleaseDate(a, b, "desc") || compareTitle(a, b);
     if (sortMode === "releaseAsc") return compareWorkReleaseDate(a, b, "asc") || compareTitle(a, b);
-    if (sortMode === "updated") return String(b?.modifiedAt || "").localeCompare(String(a?.modifiedAt || ""));
+    if (sortMode === "updated") return compareModified(a, b);
     if (sortMode === "ratingDesc") return compareWorkRating(a, b, "desc") || compareTitle(a, b);
     if (sortMode === "ratingAsc") return compareWorkRating(a, b, "asc") || compareTitle(a, b);
     if (sortMode === "ratingCountDesc") return compareWorkRatingCount(a, b) || compareTitle(a, b);
     if (sortMode === "popularityDesc") return compareWorkPopularity(a, b) || compareTitle(a, b);
     if (sortMode === "progress") return progress.get(b) - progress.get(a);
-    if (sortMode === "sizeDesc") return Number(b?.videoSize || 0) - Number(a?.videoSize || 0) || compareTitle(a, b);
-    if (sortMode === "durationDesc") {
-      return Number(b?.infoSummary?.durationMinutes || 0) - Number(a?.infoSummary?.durationMinutes || 0) || compareTitle(a, b);
+    if (sortMode === "sizeAsc" || sortMode === "sizeDesc") {
+      const delta = Number(a?.videoSize || 0) - Number(b?.videoSize || 0);
+      return (sortMode === "sizeAsc" ? delta : -delta) || compareTies(a, b);
+    }
+    if (sortMode === "durationAsc" || sortMode === "durationDesc") {
+      const delta = Number(a?.infoSummary?.durationMinutes || 0) - Number(b?.infoSummary?.durationMinutes || 0);
+      return (sortMode === "durationAsc" ? delta : -delta) || compareTies(a, b);
+    }
+    if (sortMode === "codeAsc" || sortMode === "codeDesc") {
+      const order = workTitleCollator.compare(workCode(a), workCode(b));
+      return (sortMode === "codeAsc" ? order : -order) || compareTies(a, b);
     }
     if (sortMode === "videos") {
       return Number(b?.videoCount || 0) - Number(a?.videoCount || 0) || compareTitle(a, b);
@@ -51,6 +60,14 @@ export function selectVisibleWorks(works, options = {}) {
     return compareTitle(a, b);
   });
   return visible;
+}
+
+function compareModified(a, b) {
+  return String(b?.modifiedAt || "").localeCompare(String(a?.modifiedAt || ""));
+}
+
+function workCode(work) {
+  return work?.infoSummary?.code || work?.title || work?.directoryName || "";
 }
 
 export function compareWorkRanking(a, b) {
@@ -69,12 +86,11 @@ export function compareWorkRating(a, b, direction = "desc") {
   const aHas = aRating !== null;
   const bHas = bRating !== null;
   if (aHas !== bHas) return aHas ? -1 : 1;
-  if (!aHas && !bHas) return String(b?.modifiedAt || "").localeCompare(String(a?.modifiedAt || ""));
   if (aRating !== bRating) return direction === "asc" ? aRating - bRating : bRating - aRating;
   const aCount = Number(a?.infoSummary?.ratingCount || 0);
   const bCount = Number(b?.infoSummary?.ratingCount || 0);
   if (aCount !== bCount) return bCount - aCount;
-  return String(b?.modifiedAt || "").localeCompare(String(a?.modifiedAt || ""));
+  return compareModified(a, b);
 }
 
 export function compareWorkRatingCount(a, b) {
@@ -104,7 +120,7 @@ export function compareWorkReleaseDate(a, b, direction = "desc") {
   const bDate = String(b?.infoSummary?.releaseDate || "").trim();
   if (Boolean(aDate) !== Boolean(bDate)) return aDate ? -1 : 1;
   if (aDate !== bDate) return direction === "asc" ? aDate.localeCompare(bDate) : bDate.localeCompare(aDate);
-  return String(b?.modifiedAt || "").localeCompare(String(a?.modifiedAt || ""));
+  return compareModified(a, b);
 }
 
 export function numericRating(value) {

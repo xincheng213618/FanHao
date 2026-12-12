@@ -30,6 +30,29 @@ for (const [sort, expected] of Object.entries({
 }
 assert.equal(JSON.stringify(works), snapshot, "sorting must not mutate the source or work records");
 {
+  // Classification cards are filtered and sorted again after each response.
+  // Use different titles, codes, dates and ties on both sides of page boundaries.
+  const source = Array.from({ length: 192 }, (_, index) => ({
+    id: index, title: `Film ${index * 73 % 193}`, modifiedAt: String(2010 + index % 13),
+    code: index % 9 ? `AB-${index % 37}` : "", duration: index % 23, rating: index % 4 ? index % 5 : null,
+    ratingCount: index % 7, videos: [{ size: index % 17 }, { size: index % 29 }]
+  }));
+  const cards = source.map(work => ({
+    id: work.id, title: work.title, modifiedAt: work.modifiedAt, videoSize: work.videos[0].size + work.videos[1].size,
+    infoSummary: { code: work.code, durationMinutes: work.duration, rating: work.rating, ratingCount: work.ratingCount }
+  }));
+  const serverOrder = createWorkSorter({ metadataForWork: work => ({ ...work, code: work.code || work.title }) });
+  for (const sortMode of ["sizeAsc", "sizeDesc", "durationAsc", "durationDesc", "codeAsc", "codeDesc",
+    "ratingAsc", "ratingDesc", "ratingCountDesc", "popularityDesc"]) {
+    const expected = serverOrder(source, sortMode).map(work => work.id);
+    const actual = selectVisibleWorks(cards, { sortMode }).map(work => work.id);
+    assert.deepEqual(actual, expected, `Web and server classification ordering for ${sortMode}`);
+    assert.deepEqual(selectVisibleWorks(expected.map(id => cards[id]), { sortMode }).map(work => work.id), expected,
+      `a server-sorted page must keep its order for ${sortMode}`);
+  }
+  assert(cards.every((work, index) => work.id === index), "client ordering preserves the raw card source");
+}
+{
   let reads = 0;
   const rows = ["2026-12-10T17:00:00+08:00", "2026-12-10T10:00:00Z", "2026-12-10T18:30:00+09:00", "unknown", ""]
     .map((value, index) => ({ id: index, title: "Work " + index, progress: { get updatedAt() { reads++; return value; } } }));
