@@ -284,7 +284,40 @@ async function verifyAccessStatsClient() {
   } finally {
     mock.timers.reset();
   }
-  console.log("access analytics client: pagination, filter and account ownership, invalid pages, timeout and retry verified");
+  const pageTwo = controller.load({ offset: 50 });
+  await reply(calls.at(-1), "page-two", 120); await pageTwo;
+  click(next);
+  const staleEnd = calls.at(-1);
+  assert.equal(staleEnd.params.get("offset"), "100");
+  await reply(staleEnd, "past-the-end", 72);
+  assert.equal(calls.at(-1).params.get("offset"), "50", "a disappearing last page must be re-read at the last valid offset");
+  assert.deepEqual([label.textContent, next.disabled, previous.disabled], ["2 / 3", true, true]);
+  assert.match(rows.innerHTML, /page-two/);
+  await reply(calls.at(-1), "remaining", 72);
+  assert.deepEqual([label.textContent, previous.disabled, next.disabled], ["2 / 2", false, true]);
+  assert.match(rows.innerHTML, /remaining-21/);
+  assert.doesNotMatch(rows.innerHTML, /remaining-22/);
+
+  const priorCount = calls.length;
+  const unstable = assert.rejects(controller.load({ offset: 100 }), /变化/);
+  await reply(calls.at(-1), "gone", 72);
+  await reply(calls.at(-1), "gone-again", 20);
+  await unstable;
+  assert.equal(calls.length, priorCount + 2, "a changing total cannot cause unbounded reads");
+  assert.match(rows.innerHTML, /remaining-21/);
+
+  const empty = controller.load({ offset: 50 });
+  await reply(calls.at(-1), "empty", 0);
+  const correction = calls.at(-1);
+  assert.equal(correction.params.get("offset"), "0");
+  assert.equal(correction.params.get("q"), "浙江", "only the offset may change when recovering a page");
+  network.value = "remote"; network.dispatchEvent(new Event("change"));
+  assert.equal(correction.signal.aborted, true);
+  await reply(calls.at(-1), "latest-filter", 3);
+  await reply(correction, "abandoned-correction", 20); await empty;
+  assert.match(rows.innerHTML, /latest-filter/);
+  assert.doesNotMatch(rows.innerHTML, /abandoned-correction/);
+  console.log("access analytics client: pagination, filter and account ownership, invalid pages, timeout, retry and shrinking totals verified");
 }
 
 // Keep the account module's storage and the select shim local to this fixture.

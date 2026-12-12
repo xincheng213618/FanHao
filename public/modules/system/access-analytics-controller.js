@@ -185,14 +185,32 @@ export function createAccessAnalyticsController({ api, root }) {
     return request.promise;
   }
 
+  async function readVisitorPage(request, signal) {
+    // A rolling time range can lose the last page between clicks. Allow one
+    // correction within the same read deadline and keep the previous rows.
+    for (let attempt = 0; ; attempt++) {
+      const payload = await api(`/api/admin/access-stats?${request.query}`, { signal, cache: "no-store" });
+      if (signal.aborted || state.request !== request) return;
+      if (!validStatsPage(payload, request.offset, state.limit)) throw new Error("访问统计返回的数据不完整，请重试。");
+      const { total } = payload.pagination;
+      if (!request.offset || request.offset < total) return payload;
+      if (syncAccount()) return;
+      if (attempt) throw new Error("访问记录数仍在变化，请刷新重试。");
+      const params = new URLSearchParams(request.query);
+      request.offset = Math.max(0, Math.ceil(total / state.limit) - 1) * state.limit;
+      state.offset = request.offset;
+      params.set("offset", String(request.offset));
+      request.query = params.toString();
+    }
+  }
+
   async function readStats(request) {
     try {
       const payload = await readWithTimeout(request.controller,
-        signal => api(`/api/admin/access-stats?${request.query}`, { signal, cache: "no-store" }),
+        signal => readVisitorPage(request, signal),
         { timeoutMessage: "读取访问统计超时，请重试。" });
       if (state.request !== request) return state.payload;
       if (syncAccount()) return false;
-      if (!validStatsPage(payload, request.offset, state.limit)) throw new Error("访问统计返回的数据不完整，请重试。");
       state.payload = payload;
       state.displayedQuery = request.query;
       render();
