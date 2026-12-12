@@ -396,6 +396,29 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         } finally { hold.release.resolve(); }
       });
     });
+    await run("watch history keeps explicit retry after a failed search and another tab's playback update", async () => {
+      await withWatchHistory(async ({ player, historyPage, card, fixture, jump }) => {
+        const search = historyPage.getByRole("searchbox", { name: "观看记录内查找" });
+        fixture.rejectHistoryQuery = "Synthetic";
+        await search.fill("Synthetic");
+        await search.press("Enter");
+        const retry = historyPage.getByRole("button", { name: "重新读取", exact: true });
+        await retry.waitFor();
+        const reads = fixture.reads.length;
+        await player.bringToFront();
+        await player.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal((await jump("8:00", 480)).status(), 200);
+        await historyPage.waitForFunction(() => __historyNotices.length > 0, null, { polling: 25 });
+        await historyPage.bringToFront();
+        await historyPage.waitForLoadState("networkidle");
+        assert.equal(fixture.reads.length, reads, "a progress update must not replace an explicit retry");
+        await retry.click();
+        await card.waitFor();
+        assert.equal(fixture.reads.length, reads + 1);
+        assert.equal(fixture.reads.at(-1).get("q"), "Synthetic");
+        assert.equal(await card.locator("progress").evaluate(node => node.value), 80);
+      });
+    });
     await run("watch history queues one current-filter read behind a pending explicit search and handles its failure", async () => {
       await withWatchHistory(async ({ player, historyPage, card, fixture, jump }) => {
         const hold = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };

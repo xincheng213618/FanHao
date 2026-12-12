@@ -137,7 +137,10 @@ export function createCollectionPage(deps) {
   }
 
   function refreshChangedHistory() {
-    if (historyNeedsRefresh && state.activeView === "history" && !pendingRead && canRefreshHistory()) {
+    // A failed first read owns the visible retry control. Only refresh a
+    // successfully displayed snapshot of the currently selected range.
+    if (historyNeedsRefresh && state.activeView === "history" && !pendingRead
+      && loadedShapes.collection === requestShape(historyPath()) && canRefreshHistory()) {
       void loadHistory({ background: true });
     }
   }

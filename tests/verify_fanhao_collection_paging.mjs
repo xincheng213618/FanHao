@@ -381,6 +381,27 @@ try {
       } finally { globalThis.matchMedia = () => ({ matches: false }); }
     });
   }
+  await test("history: another tab's progress cannot retire a failed first page's retry", async () => {
+    let recovery;
+    const f = fixture("history", deps => createCollectionPage({
+      ...deps, renderReadError(panel) { recovery = panel; }
+    }));
+    const loading = f.load();
+    f.page.invalidateHistoryProgress();
+    f.requests[0].reject(new Error("synthetic first-page failure"));
+    await loading;
+    assert.equal(recovery.isCurrent(), true, "the visible recovery control must still be actionable");
+    assert.equal(f.requests.length, 1, "a background refresh needs a displayed history page");
+    f.page.invalidateHistoryProgress();
+    assert.equal(recovery.isCurrent(), true);
+    await reply(f, recovery.retry(), payload(["retry"], 2));
+    f.page.invalidateHistoryProgress();
+    assert.equal(f.requests.length, 3, "a new progress update must refresh the restored page");
+    assert.equal(f.requests[2].options.cache, "no-store");
+    f.requests[2].resolve(payload(["refreshed"], 2));
+    await new Promise(setImmediate);
+    assert.deepEqual(f.state.works.map(work => work.id), ["refreshed"]);
+  });
   await test("favorites to history: old append does not release the newer collection read", async () => {
     const f = fixture("favorites");
     await reply(f, f.load(), payload(["favorite"], 9));
