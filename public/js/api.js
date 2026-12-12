@@ -8,6 +8,10 @@ export function createApiClient(options = {}) {
     const init = { ...requestOptions };
     const returnResponse = init.returnResponse === true;
     delete init.returnResponse;
+    // The server already sends no-store for JSON. Bypass the browser's cache
+    // lock up front so a retry cannot queue behind a stalled read of this URL.
+    if (init.signal && init.cache === undefined && String(init.method || "GET").toUpperCase() === "GET"
+      && String(path).startsWith("/api/")) init.cache = "no-store";
     const headers = { ...(init.headers || {}) };
     if (account.owner && !/^\/api\/(?:auth|accounts)(?:\/|$)/.test(path)) headers["X-FanHao-Account-Owner"] = account.owner;
     if (isAndroidClient) headers["X-FanHao-Client"] = "android";

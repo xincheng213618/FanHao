@@ -26,6 +26,14 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
         json(res, { people: [0, 1, 2].map(index => ({ id: `person-${index}`, name: `Synthetic ${scope} person ${index}`, workCount: 3 })), works: [], totals: {}, user: {}, access: { mode: "local" }, scope }); return;
       }
       if (["/api/favorites", "/api/history", "/api/works", "/api/search"].includes(url.pathname)) {
+        if (url.pathname === "/api/favorites" && current.heldFavorites) {
+          const pending = current.heldFavorites;
+          current.heldFavorites = null;
+          pending.arrived();
+          await pending.wait;
+          json(res, { error: "Synthetic overdue favorites" }, 503);
+          return;
+        }
         if (current.collectionError) { json(res, { error: current.collectionError }, 503); return; }
         json(res, { works: [0, 1, 2].map(index => ({ id: `work-${index}`, title: `Synthetic work ${index}`, favorite: true, videoCount: 1, playableCount: 1 })), count: 3, total: 3, folders: [] }); return;
       }
@@ -233,6 +241,36 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
         await page.goBack();
         await page.locator(".work-card").first().waitFor();
         assert.equal(new URL(page.url()).pathname, "/fanhao/favorites");
+      } finally { stalled.release(); await page.close(); }
+    });
+    await run("same-URL favorites retry bypasses a stalled connection even if the transport ignores abort", async () => {
+      const page = await open("/fanhao", [{}]);
+      const stalled = gate();
+      try {
+        page.setDefaultTimeout(4000);
+        await page.locator(".person-index-card").first().waitFor();
+        await page.clock.install();
+        await page.evaluate(() => {
+          const read = fetch.bind(window);
+          window.fetch = (url, options = {}) => read(url, String(url).startsWith("/api/favorites")
+            ? { ...options, signal: undefined } : options);
+        });
+        runtime.heldFavorites = stalled;
+        const loading = page.waitForRequest(request => new URL(request.url()).pathname === "/api/favorites");
+        await navigate(page, "favorites");
+        const first = await loading;
+        await page.clock.fastForward(15001);
+        await errorVisible(page, "读取超时");
+        const current = page.waitForResponse(response => response.url() === first.url() && response.ok());
+        await page.locator(".collection-retry-button").click();
+        await current;
+        await page.locator(".work-card").first().waitFor();
+        const late = page.waitForResponse(response => response.url() === first.url() && !response.ok());
+        stalled.release();
+        await (await late).finished();
+        await frames(page);
+        assert.equal(await page.locator(".work-card").count(), 3);
+        assert.equal(await page.locator(".collection-retry-button").count(), 0);
       } finally { stalled.release(); await page.close(); }
     });
     await run("independent search stays usable when background library metadata fails", async () => {

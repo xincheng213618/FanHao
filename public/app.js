@@ -1134,9 +1134,8 @@ async function loadLibrary(options = {}) {
   const deadline = Date.now() + 30_000;
   const read = (revision = "") => {
     params.set("peopleRevision", revision);
-    // Share one budget with a revision fallback. Bypass the HTTP cache so a
-    // retry isn't serialized behind an expired read of the same URL.
-    return request.read(() => api(`/api/library?${params}`, { signal: request.signal, cache: "no-store" }), {
+    // A revision mismatch and its full retry share one startup budget.
+    return request.read(() => api(`/api/library?${params}`, { signal: request.signal }), {
       timeoutMs: Math.max(1, deadline - Date.now()), timeoutMessage: "资料库读取超时，请重试"
     });
   };
