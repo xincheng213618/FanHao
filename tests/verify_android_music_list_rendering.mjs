@@ -252,7 +252,12 @@ viewsSource = viewsSource.replace("  installLifecycle();", `
       state.data = ["artists", "albums"].includes(options.mode || state.mode)
         ? data : { ...data, rawTracks: data.tracks, rawLoaded: data.tracks.length };
       state.summary = data.summary; state.queue = data.tracks; state.hasMore = data.hasMore;
-      Object.assign(state, options); renderShell();
+      Object.assign(state, options);
+      if (options.mode === "playlist" && options.playlistId === data.playlist?.id) {
+        applyLoadedMusicData(data);
+        if (options.queue) replaceListQueue(options.queue);
+      }
+      renderShell();
     },
     more: () => loadMoreTracks(), render: () => renderShell(), locate: () => locateCurrentTrack(), deactivate: () => deactivate(),
     side: kind => kind === 'smart' ? loadSmartPlaylists() : loadPlaylists(),

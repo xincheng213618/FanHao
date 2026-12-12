@@ -276,7 +276,7 @@ export function createMusicViews(deps) {
   let mountedFullPlayer = null;
   let musicRenderGuard = null;
   let batchListOwner = null;
-  let batchQueueOwner = null;
+  let playbackQueueOwner = null;
   let queueEditOwner = null;
   let previewQueue = null;
   const batchQueue = createMusicBatchQueue({
@@ -803,11 +803,11 @@ export function createMusicViews(deps) {
     state.summary = data.summary || state.summary;
     state.smartPlaylist = data.smartPlaylist || selectedSmartPlaylist();
     state.playlist = data.playlist || selectedPlaylist();
-    if (!keepQueue && !["artists", "albums"].includes(state.mode) && !state.query
-      && !(state.mode === "smart" && state.collectionQuery)) replacePreviewQueue(visibleTracks);
     const sourceUrl = getActiveUrl();
     const account = accountPayloadOwner(data) || captureAccountOwner(sourceUrl);
-    batchListOwner = { sourceUrl, account, key: batchListKey() };
+    batchListOwner = { sourceUrl, account, key: batchListKey(), playlist: state.mode === "playlist" && Boolean(state.playlistId) };
+    if (!keepQueue && !["artists", "albums"].includes(state.mode) && !state.query
+      && !(state.mode === "smart" && state.collectionQuery)) replacePreviewQueue(visibleTracks);
     const scope = collectionScope();
     collectionDataOwner = scope ? { scope, sourceUrl, account, query: state.mode === "smart" ? state.collectionQuery : "" } : null;
     state.hasMore = Boolean(data.hasMore);
@@ -1229,7 +1229,17 @@ export function createMusicViews(deps) {
         ? trackPreferences.inherit({ ...item, ...track }, track) : item));
       return;
     }
+    if (batchListOwner) markMixedQueue(track.id);
     state.queue = [track, ...queue];
+  }
+
+  function markMixedQueue(trackId = "") {
+    const source = playbackQueueOwner;
+    if (!source?.playlist || source.mixedLists) return;
+    // A direct track link can also add a song outside the currently open list.
+    if (source.key !== batchListKey() || (trackId && !state.data?.tracks?.some(track => track.id === trackId))) {
+      playbackQueueOwner = { ...source, mixedLists: true };
+    }
   }
 
   async function loadAudioTrack(track, autoplay, guard = () => true, activeUrl = getActiveUrl(), prepared = null, start = null, accountScope = null) {
@@ -2223,6 +2233,7 @@ export function createMusicViews(deps) {
 
   function playSearchDiscoveryTrack(track, tracks) {
     if (!track?.id) return;
+    playbackQueueOwner = localQueueOwner();
     state.queue = (Array.isArray(tracks) ? tracks : []).map((item) => trackPreferences.clone(item));
     openTrack(track.id, { autoplay: true }).catch(() => {});
   }
@@ -2613,6 +2624,7 @@ export function createMusicViews(deps) {
     const versions = (Array.isArray(tracks) ? tracks : []).filter((item) => item?.id).map((item) => trackPreferences.clone(item));
     rememberTrackVersionChoice(track, versions);
     const searchQueue = preferredSearchQueue(state.data?.tracks, track);
+    playbackQueueOwner = localQueueOwner();
     state.queue = searchQueue.length ? searchQueue : versions.length ? versions : [trackPreferences.clone(track)];
     openTrack(track.id, { autoplay: true }).catch(() => {});
   }
@@ -2856,7 +2868,10 @@ export function createMusicViews(deps) {
       seen.add(item.track.id);
       queue.push(item.track);
     }
-    if (queue.length) state.queue = queue;
+    if (queue.length) {
+      playbackQueueOwner = localQueueOwner();
+      state.queue = queue;
+    }
     await openTrack(track.id, {
       autoplay: true,
       seekMs: Math.max(0, Number(match.timeMs || 0)),
@@ -3821,8 +3836,7 @@ export function createMusicViews(deps) {
         return;
       }
       if (state.collectionQuery && collectionDataCurrent()) {
-        batchQueueOwner = null;
-        state.queue = (state.data?.tracks || []).map(item => trackPreferences.clone(item));
+        replaceListQueue((state.data?.tracks || []).map(item => trackPreferences.clone(item)));
       }
       activateSearchResultQueue(track.id);
       openTrack(track.id, { autoplay: true }).catch(() => {});
@@ -3842,6 +3856,7 @@ export function createMusicViews(deps) {
     if (!state.query || state.mode !== "library") return;
     const tracks = Array.isArray(state.data?.tracks) ? state.data.tracks : [];
     if (!tracks.some((item) => item.id === trackId)) return;
+    playbackQueueOwner = localQueueOwner();
     state.queue = preferredSearchQueue(tracks);
   }
 
@@ -3849,6 +3864,7 @@ export function createMusicViews(deps) {
     const tracks = Array.isArray(state.data?.tracks) ? state.data.tracks : [];
     const queue = preferredSearchQueue(tracks);
     if (!queue.length) return;
+    playbackQueueOwner = localQueueOwner();
     state.queue = queue;
     openTrack(queue[0].id, { autoplay: true }).catch(() => {});
   }
@@ -5678,8 +5694,7 @@ export function createMusicViews(deps) {
     const tracks = (Array.isArray(state.data?.tracks) ? state.data.tracks : []).filter((track) => track?.id);
     const queue = shuffle ? shuffleTrackQueue(tracks) : tracks.map((track) => trackPreferences.clone(track));
     if (!queue.length) return;
-    batchQueueOwner = null;
-    state.queue = queue;
+    replaceListQueue(queue);
     rememberPlaybackQueue();
     openTrack(queue[0].id, { autoplay: true }).catch(() => {});
   }
@@ -5820,7 +5835,8 @@ export function createMusicViews(deps) {
     if (ownsQueueEdit()) return false;
     const saved = readPlaybackQueuePreference();
     if (!saved || saved.activeUrl !== getActiveUrl()) return false;
-    if (saved.accountOwner && saved.accountOwner !== captureAccountOwner(saved.activeUrl).owner) return false;
+    const account = captureAccountOwner(saved.activeUrl);
+    if (account.owner === "pending" || (saved.accountOwner && saved.accountOwner !== account.owner)) return false;
     for (const track of Array.isArray(saved.queue) ? saved.queue : []) adoptRestoredTrack(track, saved);
     const queue = (Array.isArray(saved.queue) ? saved.queue : [])
       .map(normalizeQueueTrack)
@@ -5828,6 +5844,10 @@ export function createMusicViews(deps) {
       .slice(0, 300);
     const trackId = String(saved.currentTrackId || "").trim();
     if (!queue.length || !trackId || !queue.some((track) => track.id === trackId)) return false;
+    // Revisions are process-local. Only a known playlist can regain write access.
+    const source = saved.queueSource;
+    const key = saved.accountOwner === account.owner && typeof source?.playlistKey === "string" ? source.playlistKey : "";
+    playbackQueueOwner = { sourceUrl: saved.activeUrl, account, key, playlist: Boolean(key), batch: source?.batch === true };
     state.queue = queue;
     await openTrack(trackId, { autoplay: false, renderGuard });
     return Boolean(state.current?.id === trackId);
@@ -5876,11 +5896,15 @@ export function createMusicViews(deps) {
       if (queue.length >= 300) break;
     }
     if (!seen.has(state.current.id)) queue.unshift(compactTrack(state.current));
+    const source = playbackQueueOwner;
+    const playlistKey = source?.playlist && !source.mixedLists && source.sourceUrl === owner.sourceUrl
+      && isAccountOwnerCurrent(source.account) ? source.key : "";
     writePlaybackQueuePreference({
       activeUrl: owner.sourceUrl,
       accountOwner: owner.accountScope.owner,
       accountRevision: owner.accountScope.revision,
       currentTrackId: state.current.id,
+      queueSource: { batch: source?.batch === true, playlistKey },
       queue: queue.slice(0, 300),
       updatedAt: new Date().toISOString()
     });
@@ -5963,17 +5987,10 @@ export function createMusicViews(deps) {
     return JSON.stringify([state.mode, state.searchScope, musicListPath()]);
   }
 
-  function markMixedQueue() {
-    // Keep the account guard, but no one playlist owns a cross-list queue.
-    if (batchQueueOwner && !batchQueueOwner.mixedLists && batchQueueOwner.key !== batchListKey()) {
-      batchQueueOwner = { ...batchQueueOwner, mixedLists: true };
-    }
-  }
-
   function queueForInsertion(trackId) {
     const previous = state.queue || [];
     const remaining = previous.filter(track => track.id !== trackId);
-    if (remaining.length === previous.length) markMixedQueue();
+    if (remaining.length === previous.length) markMixedQueue(trackId);
     return remaining;
   }
 
@@ -6027,9 +6044,9 @@ export function createMusicViews(deps) {
   }
 
   function ownsBatchPlaybackQueue() {
-    if (!batchQueueOwner) return false;
-    if (batchQueueOwner.sourceUrl === getActiveUrl() && isAccountOwnerCurrent(batchQueueOwner.account)) return true;
-    batchQueueOwner = null;
+    if (!playbackQueueOwner?.batch) return false;
+    if (playbackQueueOwner.sourceUrl === getActiveUrl() && isAccountOwnerCurrent(playbackQueueOwner.account)) return true;
+    playbackQueueOwner = null;
     state.queue = [];
     return false;
   }
@@ -6037,6 +6054,11 @@ export function createMusicViews(deps) {
   function captureQueueEdit() {
     const sourceUrl = getActiveUrl();
     return { sourceUrl, account: captureAccountOwner(sourceUrl), key: batchListKey() };
+  }
+
+  function localQueueOwner() {
+    const sourceUrl = getActiveUrl();
+    return { sourceUrl, account: captureAccountOwner(sourceUrl), key: "", playlist: false };
   }
 
   function ownsQueueEdit() {
@@ -6048,7 +6070,13 @@ export function createMusicViews(deps) {
     // The catalogue may extend or refresh while a user edits playback order.
     if (ownsBatchPlaybackQueue() || ownsQueueEdit()) return;
     queueEditOwner = null;
-    state.queue = previewQueue = tracks;
+    previewQueue = tracks;
+    replaceListQueue(tracks);
+  }
+
+  function replaceListQueue(tracks) {
+    playbackQueueOwner = batchListOwner || localQueueOwner();
+    state.queue = tracks;
   }
 
   function appendBatchTracks(tracks) {
@@ -6072,9 +6100,13 @@ export function createMusicViews(deps) {
       seen.add(item.id);
       additions.push(item);
     }
-    if (!owned && (additions.length || skipped)) batchQueueOwner = owner;
+    if (!owned && (additions.length || skipped)) {
+      const source = queue.length ? playbackQueueOwner || localQueueOwner() : owner;
+      playbackQueueOwner = { ...source, batch: true };
+      if (!additions.length) rememberPlaybackQueue();
+    }
     if (additions.length) {
-      if (owned) markMixedQueue();
+      markMixedQueue();
       state.queue = [...queue, ...additions];
       scheduleGaplessPreload();
       rememberPlaybackQueue();
@@ -6215,7 +6247,7 @@ export function createMusicViews(deps) {
     if (index < 0) return;
     const removed = queue[index];
     state.queue = queue.filter((item) => item.id !== trackId);
-    if (!state.queue.length) batchQueueOwner = null;
+    if (!state.queue.length) playbackQueueOwner = null;
     queueEditOwner = captureQueueEdit();
     scheduleGaplessPreload();
     rememberPlaybackQueue();
@@ -6259,14 +6291,17 @@ export function createMusicViews(deps) {
 
   function clearQueueExceptCurrent() {
     const queue = Array.isArray(state.queue) ? state.queue : [];
-    const keep = state.current ? (queue.find((item) => item.id === state.current.id) || state.current) : null;
+    const queued = state.current && queue.find(item => item.id === state.current.id);
+    const keep = queued || state.current;
     const removable = queueRemovableCount();
     if (removable <= 0) return;
     const ok = window.confirm(`清空队列中的其他 ${formatNumber(removable)} 首歌曲？`);
     if (!ok) return;
     state.queue = keep ? [keep] : [];
-    batchQueueOwner = null;
     queueEditOwner = captureQueueEdit();
+    // Clearing releases the batch, but the surviving song keeps its origin.
+    const source = queued && playbackQueueOwner;
+    playbackQueueOwner = keep ? { ...(source || localQueueOwner()), batch: false } : null;
     scheduleGaplessPreload();
     rememberPlaybackQueue();
     state.status = keep ? "已清空其他队列歌曲" : "已清空播放队列";
@@ -6406,9 +6441,10 @@ export function createMusicViews(deps) {
   async function persistPlaylistQueueOrder(request) {
     const playlistId = state.mode === "playlist" ? String(state.playlistId || "").trim() : "";
     if (!playlistId) return null;
-    // A user-built batch queue survives navigation and belongs to its source.
-    if (batchQueueOwner && (batchQueueOwner.mixedLists || batchQueueOwner.key !== batchListKey() || batchQueueOwner.sourceUrl !== request.sourceUrl
-      || !isAccountOwnerCurrent(batchQueueOwner.account))) return null;
+    // A restored queue can outlive the list that supplied it.
+    const queueOwner = playbackQueueOwner;
+    if (!queueOwner?.playlist || queueOwner.mixedLists || queueOwner.key !== batchListKey()
+      || queueOwner.sourceUrl !== request.sourceUrl || !isAccountOwnerCurrent(queueOwner.account)) return null;
     const owner = trackPreferences.owner(request.sourceUrl, request.accountOwner);
     if (request.queue.some(track => {
       const source = trackPreferences.ownerOf(track);
@@ -6620,7 +6656,7 @@ export function createMusicViews(deps) {
         state.data = data;
         state.playlist = data.playlist || selectedPlaylist();
         if (operation.canReplaceQueue()) {
-          state.queue = Array.isArray(data.tracks) ? data.tracks : state.queue;
+          if (Array.isArray(data.tracks)) replaceListQueue(data.tracks);
           rememberPlaybackQueue();
         }
       }
@@ -6669,7 +6705,7 @@ export function createMusicViews(deps) {
       state.data = data;
       state.playlist = data.playlist || selectedPlaylist();
       if (operation.canReplaceQueue()) {
-        state.queue = Array.isArray(data.tracks) ? data.tracks : [];
+        replaceListQueue(Array.isArray(data.tracks) ? data.tracks : []);
         rememberPlaybackQueue();
       }
       state.status = "已移出歌单";
@@ -6738,7 +6774,7 @@ export function createMusicViews(deps) {
       if (!operation.isCurrent()) return;
       state.data = data;
       state.playlist = data.playlist || selectedPlaylist();
-      if (operation.canReplaceQueue()) state.queue = Array.isArray(data.tracks) ? data.tracks : state.queue;
+      if (operation.canReplaceQueue() && Array.isArray(data.tracks)) replaceListQueue(data.tracks);
       state.status = "歌单已更新";
       await loadPlaylists(operation.isCurrent);
       if (!operation.isCurrent()) return;
