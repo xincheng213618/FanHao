@@ -3949,6 +3949,40 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
             "the real API's ACCOUNT_CHANGED rejection must not publish an old confirmation or an error screen");
         } finally { write.release(); held.delete(write); await page.close(); }
       });
+      for (const field of ["favorite", "rating"]) await run(`pending music selection uses post-write membership and order ${field} ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const favorite = field === "favorite", id = favorite ? "A" : "B";
+        const confirmed = { ...track(id), [field]: favorite ? true : 5 };
+        const write = hold((url, method) => url.pathname === `/api/music/tracks/${id}/${field}` && method === "POST", "", { track: confirmed });
+        const match = url => url.pathname === "/api/music/tracks" && url.searchParams.get(favorite ? "favorite" : "sort") === (favorite ? "1" : "rating");
+        const stale = hold(match, "", { ...trackList(), tracks: favorite ? [] : [track("A"), track("B")], total: favorite ? 0 : 2, hasMore: false });
+        const rows = favorite ? [confirmed] : [confirmed, track("A")];
+        const fresh = hold(match, "", { ...trackList(), tracks: rows, total: rows.length, hasMore: false });
+        try {
+          await page.locator(`.music-track-table [data-music-track-id="${id}"] .music-track-title`).click();
+          await page.waitForFunction(id => fixture.state.music.current?.id === id, id);
+          const playing = await audioState(page);
+          if (favorite) await page.locator(".music-now-panel").getByRole("button", { name: "收藏", exact: true }).click();
+          else await clickRating(page, 5);
+          await requested(write);
+          const reads = countMethodRequests("GET", "/api/music/tracks");
+          if (favorite) await page.locator(".music-favorite-filter").click();
+          else await page.locator(".music-sort").selectOption("rating");
+          await requested(stale); await settle(page, write);
+          assert.equal(fresh.used, false, "the existing request still owns its filter");
+          await settle(page, stale); await requested(fresh);
+          assert.equal(fresh.url, stale.url);
+          assert.equal(await page.evaluate(() => fixture.state.music.loading), true);
+          await settle(page, fresh);
+          assert.deepEqual(await visiblePlaylistTracks(page), rows.map(row => row.id));
+          assert.equal(await page.evaluate(() => fixture.state.music.data.total), rows.length);
+          assert.equal(countMethodRequests("GET", "/api/music/tracks") - reads, 2);
+          assert.deepEqual(await audioState(page), playing);
+        } finally {
+          for (const gate of [write, stale, fresh]) { gate.release(); held.delete(gate); }
+          await page.close();
+        }
+      });
       await run(`favorite ownership accepted append maintains current favorite membership ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const initial = hold(url => url.pathname === "/api/music/tracks" && url.searchParams.get("favorite") === "1", "", { ...trackList(), tracks: trackList().tracks.map(track => ({ ...track, favorite: true })) });

@@ -325,6 +325,108 @@ test("favorite ownership late success and failure preserve newer navigation, pla
   });
 });
 
+for (const destination of ["filter", "rating", "smart", "smart search"]) test(`pending music selection rechecks membership and order after older writes: ${destination}`, async t => {
+  const f = favoriteOwnershipFixture(t), m = f.state.music, old = m.data;
+  const favorite = f.actions.toggleFavorite("A"), rating = f.actions.setTrackRating("A", 2);
+  if (destination === "filter") m.favorite = true;
+  else if (destination === "rating") m.sort = "rating";
+  else {
+    f.actions.beginNavigation();
+    m.mode = "smart"; m.activeSmartPlaylistId = "toprated";
+    if (destination === "smart search") m.query = "B";
+  }
+  const pending = f.actions.loadMusic({ keepCurrent: true, replaceRoute: true });
+  const first = f.requests[2];
+  f.requests[0].resolve({ track: { id: "A", favorite: false } });
+  f.requests[1].resolve({ track: { id: "A", rating: 2 } });
+  await Promise.all([favorite, rating]);
+  assert.equal(f.requests.length, 3, "the existing list read must not be cancelled or raced");
+  const details = m.mode === "smart" ? { smartPlaylist: { id: "toprated" } } : {};
+  first.resolve({ ...listData("A", "B"), ...details });
+  await tick();
+  assert.equal(f.requests.length, 4, "two old confirmations need one fresh read of the pending selection");
+  const fresh = f.requests[3];
+  assert.deepEqual(fresh.args.map(String), first.args.map(String));
+  assert.equal(fresh.method, first.method);
+  assert.equal(fresh.signal, first.signal);
+  assert.equal(first.signal.aborted, false);
+  assert.equal(m.data, old, "a filtered or sorted page captured before the write cannot be published");
+  assert.equal(m.loading, true);
+  assert.equal(f.routes.length, 0);
+  const ids = destination === "rating" ? ["B", "A"] : ["B"];
+  fresh.resolve({ ...listData(...ids), ...details });
+  await pending;
+  assert.deepEqual(m.data.rawTracks.map(row => row.id), ids);
+  assert.deepEqual(m.data.tracks.map(row => row.id), ids);
+  assert.equal(m.data.total, ids.length);
+  assert.equal(m.loading, false);
+  assert.equal(f.routes.length, 1);
+  assert.deepEqual([m.current.id, m.current.rating, m.current.favorite, f.audio.currentTime], ["A", 2, false, 12]);
+});
+
+for (const outcome of ["superseded", "failed", "malformed"]) test(`pending music selection retains its original read lifecycle when rechecked: ${outcome}`, async t => {
+  const f = favoriteOwnershipFixture(t), m = f.state.music, old = m.data;
+  const saved = f.actions.toggleFavorite("A");
+  m.favorite = true;
+  const pending = f.actions.loadMusic({ keepCurrent: true }).catch(error => error);
+  f.requests[0].resolve({ track: { id: "A", favorite: false } });
+  await saved;
+  f.requests[1].resolve(listData("A", "B"));
+  await tick();
+  assert.equal(f.requests.length, 3);
+  const fresh = f.requests[2];
+  if (outcome === "superseded") {
+    m.favorite = false; m.query = "C";
+    const newer = f.actions.loadMusic({ keepCurrent: true });
+    assert.equal(fresh.signal.aborted, true);
+    f.requests[3].resolve(listData("C"));
+    await newer;
+    fresh.resolve(listData("B"));
+    await pending;
+    assert.deepEqual(m.data.tracks.map(row => row.id), ["C"]);
+    assert.equal(f.routes.length, 1);
+    assert.equal(f.requests.length, 4);
+  } else {
+    if (outcome === "failed") fresh.reject(new Error("Current filter failed"));
+    else fresh.resolve({ ...listData("B"), offset: 120 });
+    const error = await pending;
+    assert.match(error.message, outcome === "failed" ? /Current filter failed/ : /数据不完整/);
+    assert.equal(f.actions.getListReadFailure().message, error.message);
+    assert.equal(m.data, old);
+    assert.equal(f.routes.length, 0);
+    assert.equal(m.current.favorite, false);
+  }
+  assert.equal(m.loading, false);
+});
+
+test("pending music selection stops rechecking when the sort keeps changing and exposes retry", async t => {
+  const f = favoriteOwnershipFixture(t), m = f.state.music, old = m.data;
+  const ids = ["A", "B", "C"];
+  const writes = ids.map(id => f.actions.setTrackRating(id, 2));
+  m.sort = "rating";
+  const pending = f.actions.loadMusic({ keepCurrent: true }).catch(error => error);
+  for (const [index, id] of ids.entries()) {
+    f.requests[index].resolve({ track: { id, rating: 2 } });
+    await writes[index];
+    const read = f.requests[ids.length + index];
+    assert.equal(read.method, "getTracks");
+    read.resolve(listData(...ids));
+    await tick();
+  }
+  const failed = await pending;
+  assert.match(failed.message, /列表正在变化/);
+  assert.equal(f.requests.length, 6, "a constantly changing result must not spin indefinitely");
+  assert.equal(m.data, old);
+  assert.equal(f.actions.getListReadFailure().message, failed.message);
+  const recovery = f.actions.retryListRead(f.actions.getListReadFailure());
+  assert.equal(f.requests.at(-1).args[0].get("sort"), "rating");
+  f.requests.at(-1).resolve(listData("C", "B", "A"));
+  await recovery.pending;
+  assert.equal(recovery.isCurrent(), true);
+  assert.equal(f.actions.getListReadFailure(), null);
+  assert.deepEqual(m.data.tracks.map(row => row.id), ["C", "B", "A"]);
+});
+
 test("favorite ownership waits for a same-context read and maintains only accepted results", async t => {
   for (const outcome of ["success", "failure"]) await t.test(outcome, async sub => {
     const f = favoriteOwnershipFixture(sub); f.state.music.favorite = true;

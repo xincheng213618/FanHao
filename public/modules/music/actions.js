@@ -426,11 +426,12 @@ export function createMusicActions({ state, api, player, view, router, showError
       sideListCacheFresh(music().playlistsLoadedAt) ? Promise.resolve() : loadPlaylists(signal, request),
       sideListCacheFresh(music().smartPlaylistsLoadedAt) ? Promise.resolve() : loadSmartPlaylists(signal, request)
     ]);
-    let data, rebased = false;
+    let data, readPage, rebased = false;
     try {
       const catalogue = musicCataloguePages(request);
       if (catalogue) {
-        data = await catalogue.read(append ? request.offset : null);
+        readPage = () => catalogue.read(append ? request.offset : null);
+        data = await readPage();
         if (append && isMusicLoadCurrent(request) && sameCatalogueVersion(music().data, data) === false) {
           data = await reloadMusicCataloguePrefix(request, catalogue);
           if (!data) { finishMusicLoad(request); return; }
@@ -448,9 +449,13 @@ export function createMusicActions({ state, api, player, view, router, showError
         if (music().query) {
           smartParams.set("smart", smartId);
           smartParams.set("q", music().query);
-          data = await api.getTracks(smartParams, signal);
-          if (data?.smartPlaylist?.id !== smartId) throw new Error("无法确认当前智能歌单，请重试");
-        } else data = await api.getSmartPlaylist(smartId, smartParams, signal);
+          readPage = async () => {
+            const page = await api.getTracks(smartParams, signal);
+            if (page?.smartPlaylist?.id !== smartId) throw new Error("无法确认当前智能歌单，请重试");
+            return page;
+          };
+        } else readPage = () => api.getSmartPlaylist(smartId, smartParams, signal);
+        data = await readPage();
       } else if (music().mode === "report") {
         data = await api.getReport(signal);
       } else if (music().mode === "home") {
@@ -464,12 +469,22 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       // Validate the page before committing a selection, extending the queue
       // or retiring the original load-more button. Empty results are valid.
-      const rows = data?.[catalogue?.field || "tracks"];
-      if (!rebased && (!validMusicRows(rows, request.searching) || (!rows.length && data.hasMore)
-          || (data.offset != null && data.offset !== request.offset))) {
-        throw new Error("音乐列表数据不完整，请重试");
+      for (let attempt = 0; ; attempt++) {
+        const rows = data?.[catalogue?.field || "tracks"];
+        if (!rebased && (!validMusicRows(rows, request.searching) || (!rows.length && data.hasMore)
+            || (data.offset != null && data.offset !== request.offset))) {
+          throw new Error("音乐列表数据不完整，请重试");
+        }
+        if (!deferSideLists) await listsPromise;
+        if (!request.recheckSelection || !readPage || !isMusicLoadCurrent(request)) break;
+        if (!isTrackAccountCurrent(request.account)) { finishMusicLoad(request); return; }
+        // Reuse this selection's signal, route and loading state. A field patch
+        // cannot bring back missing items or repair a server-side sort.
+        if (attempt >= 2) throw new Error("音乐库列表正在变化，请重试");
+        request.recheckSelection = false;
+        request.confirmedTracks = null;
+        data = await readPage();
       }
-      if (!deferSideLists) await listsPromise;
     } catch (error) {
       if (options.canReportFailure && !options.canReportFailure()) {
         // This maintenance read still finishes its own loading lifecycle, but
@@ -1266,14 +1281,29 @@ export function createMusicActions({ state, api, player, view, router, showError
   }
 
   // ---------- 收藏 / 评分 ----------
+  function affectsPendingSelection(confirmed) {
+    // Both writes touch updated_at, and a first write creates a state row
+    // whose empty last_played_at precedes NULL in the recent-play sort.
+    if (music().mode === "library") return ("favorite" in confirmed && music().favorite)
+      || ["favorite", "rating", "played"].includes(music().sort);
+    if (music().mode !== "smart") return false;
+    const id = music().activeSmartPlaylistId;
+    return ["favorites", "toprated", "rediscover"].includes(id) || (id === "unrated" && "rating" in confirmed);
+  }
+
   // Reads can hold a pre-commit response even after the user leaves the view
   // that initiated the write. Only patch those reads, never a future refresh.
-  function recordTrackConfirmation(confirmed, owner, revision) {
+  function recordTrackConfirmation(confirmed, owner, revision, intent) {
     for (const read of [musicLoadRequest, trackOpenRequest]) {
       if (!read?.account || read.account.owner !== owner || read.account.revision !== revision
           || (read.trackId && read.trackId !== confirmed.id)) continue;
       const byTrack = read.confirmedTracks ||= new Map();
       byTrack.set(confirmed.id, { ...byTrack.get(confirmed.id), ...confirmed });
+      // The original view already maintains its own list after a save. A
+      // different, still pending filter must settle its own first page instead.
+      if (read === musicLoadRequest && !read.append && !read.background && state.activeView === "music"
+          && (read.navigation !== intent.navigation || read.selection !== intent.selection)
+          && isMusicLoadCurrent(read) && affectsPendingSelection(confirmed)) read.recheckSelection = true;
     }
   }
 
@@ -1382,7 +1412,7 @@ export function createMusicActions({ state, api, player, view, router, showError
       return;
     }
     const confirmed = { id, favorite: receipt.favorite };
-    recordTrackConfirmation(confirmed, account.owner, account.revision);
+    recordTrackConfirmation(confirmed, account.owner, account.revision, owner);
     // A current receipt may refresh catalogue text used by the queue search.
     // A new view, a pending read or a newer score owns its own metadata.
     const updated = { ...confirmed };
@@ -1668,7 +1698,7 @@ export function createMusicActions({ state, api, player, view, router, showError
           throw new Error("无法确认歌曲评分结果，请刷新后重试");
         }
         writes.confirmed = { id: trackId, rating };
-        recordTrackConfirmation(writes.confirmed, job.owner.webAccountOwner, job.owner.webAccountRevision);
+        recordTrackConfirmation(writes.confirmed, job.owner.webAccountOwner, job.owner.webAccountRevision, job.owner);
       } catch (failure) { error = failure; }
       finally {
         const next = writes.pending;
