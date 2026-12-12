@@ -367,22 +367,25 @@ function userClick(node) {
 // Preference cases load the real route and detail transport before using its
 // controls. In particular, an ID alone must not fabricate source provenance.
 async function preferenceFixture(createMusicViews) {
-  const f = fixture(createMusicViews, { routeNavigation: true });
+  const f = fixture(createMusicViews, { routeNavigation: true, allowRestoreAudio: true });
   const s = f.audit.state, a = f.host.getActiveUrl(), b = "http://music-back-other.fixture.invalid:29998";
   setAccountOwner(a, "account:preference-A", { force: true });
   setAccountOwner(b, "account:preference-B", { force: true });
   const track = (label, changes = {}) => ({ id: "preference-shared-id", title: `${label} title`, artist: `${label} artist`,
-    album: `${label} album`, artistId: `${label}-artist`, albumId: `${label}-album`, streamUrl: "", downloadUrl: "",
+    album: `${label} album`, artistId: `${label}-artist`, albumId: `${label}-album`, streamUrl: "/synthetic/audio/restore", downloadUrl: "",
     favorite: false, rating: 0, positionMs: 37500, durationMs: 120000, ...changes });
   const audioCalls = [], audio = { paused: false, currentTime: 37.5, duration: 120, volume: 0.63, readyState: 1,
     src: "fixture:preference-audio", playbackRate: 1, addEventListener() {}, removeEventListener() {},
+    removeAttribute(name) { if (name === "src") this.src = ""; },
     pause: () => audioCalls.push("pause"), play: () => { audioCalls.push("play"); return Promise.resolve(); }, load: () => audioCalls.push("load") };
   f.audit.setAudio(audio); s.resumeQueue = true; s.gapless = false; s.crossfadeSeconds = 0; s.volume = 0.63;
   const writes = (field = null) => f.requests.filter(request => request.options.method === "POST"
     && (!field || new URL(request.url).pathname.endsWith(`/${field}`)));
   const reads = () => f.requests.filter(request => !request.settled && (!request.options.method || request.options.method === "GET"));
   const catalogue = items => ({ tracks: copy(items), total: items.length, hasMore: false });
+  let activeSource = audio.src;
   const completeReads = async (items, detail = null) => {
+    let selected = false;
     for (let step = 0; step < 8; step++) {
       await settle();
       const pending = reads(); if (!pending.length) break;
@@ -393,6 +396,7 @@ async function preferenceFixture(createMusicViews) {
         else if (path === "/api/music/smart-playlists") request.resolve({ smartPlaylists: [] });
         else if (path === "/api/music/artists") request.resolve({ artists: [], total: 0 });
         else if (path === "/api/music/albums") request.resolve({ albums: [], total: 0 });
+        else if (path === "/synthetic/audio/restore" && detail) { request.resolveAudio(); selected = true; }
         else {
           assert(detail && path === `/api/music/tracks/${detail.id}`, `only known preference fixture reads are completed: ${path}`);
           request.resolve({ track: copy(detail), lyrics: { lines: [], raw: "" }, prevId: "", nextId: "" });
@@ -400,6 +404,11 @@ async function preferenceFixture(createMusicViews) {
       }
     }
     await settle();
+    if (selected) {
+      assert.match(audio.src, /^blob:/);
+      assert.match(audioCalls.splice(0).join(","), /^pause,load,load(?:,play)?$/, "only an explicit selection loads audio");
+      activeSource = audio.src;
+    }
   };
   const mount = async (url = a, items = [track("A")], { current = false, params = {} } = {}) => {
     f.setSource(url);
@@ -441,7 +450,7 @@ async function preferenceFixture(createMusicViews) {
     ? { error: "Synthetic preference write failure" }
     : { ok: true, track: track("receipt metadata must not merge", { favorite: true, rating: 1, positionMs: 1, [field]: value, ...changes }) }, failure ? 503 : 200);
   const stable = () => {
-    assert.equal(f.audit.getAudio(), audio); assert.equal(audio.src, "fixture:preference-audio");
+    assert.equal(f.audit.getAudio(), audio); assert.equal(audio.src, activeSource);
     assert.equal(audio.currentTime, 37.5); assert.equal(audio.volume, 0.63); assert.equal(audio.paused, false);
     assert.deepEqual(audioCalls, [], "preference receipts never pause, play, load or seek Audio");
   };

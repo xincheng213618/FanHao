@@ -93,7 +93,7 @@ function fixture(source, { restore = false } = {}) {
   trackPreferences.preparePayload({ track: state.current, tracks: state.queue }, trackPreferences.owner(url));
   let context;
   const bindings = {
-    state, outgoing, incoming, console, URLSearchParams, encodeURIComponent, trackPreferences,
+    state, outgoing, incoming, console, URL, URLSearchParams, encodeURIComponent, trackPreferences,
     resumePositions: createMusicResumePositions(),
     accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner,
     DEFAULT_SORT: "updated", document: { body: { dataset: {} } },
@@ -315,6 +315,26 @@ add("ended:pending-user-selection-prevents-automatic-next", async source => {
   assert.equal(f.counts().adjacentCalls, 0); assert.equal(f.plays.length, 0); assert.equal(f.state.current.id, "P");
   assert.equal(f.state.loading, true); assert.equal(f.state.status, "正在打开歌曲");
   await f.finishTrack(0, "B"); await chosen; assert.equal(f.state.current.id, "B");
+});
+
+add("hydrate:invalid-details-preserve-the-promoted-song", async source => {
+  for (const track of [undefined, { id: "P" }, { id: "Z", streamUrl: "/Z" }, { id: "P", streamUrl: "/media/music/Z" }]) {
+    const f = fixture(source);
+    const { current, queue, lyrics } = f.state;
+    const pending = f.context.hydratePromotedTrack("P");
+    f.api[0].resolve({ track, lyrics: { raw: "wrong" }, prevId: "X", nextId: "Y" });
+    await pending;
+    assert.equal(f.state.current, current); assert.equal(f.state.queue, queue);
+    assert.equal(f.state.lyrics, lyrics); assert.equal(f.state.nextId, undefined);
+    assert.equal(f.context.attachedAudioPlayback()?.trackId, "P");
+    assert.deepEqual(f.remembered, []);
+    assert.match(f.state.status, /播放未中断/);
+  }
+  const f = fixture(source), pending = f.context.hydratePromotedTrack("P");
+  f.api[0].resolve({ track: { id: "P", streamUrl: "/proxy/audio" } });
+  await pending;
+  assert.equal(f.state.current.streamUrl, "/proxy/audio");
+  assert.deepEqual(f.remembered, ["P"]);
 });
 
 export async function runAndroidMusicTransitionRequestsFixture({ caseName = "", legacy = false } = {}) {

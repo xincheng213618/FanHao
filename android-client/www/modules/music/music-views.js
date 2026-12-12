@@ -1181,6 +1181,7 @@ export function createMusicViews(deps) {
       if (!isCurrent()) return;
       accountScope = accountPayloadOwner(data) || accountScope;
       if (!isCurrent()) return;
+      const track = requireTrackDetail(data, id, activeUrl);
       saveProgress();
       cancelCrossfade();
       gaplessHandoffPending = false;
@@ -1189,7 +1190,7 @@ export function createMusicViews(deps) {
       const requestedSeekMs = Number.isFinite(requestedSeek) ? Math.max(0, requestedSeek) : 0;
       const resumeMs = hasRequestedSeek ? requestedSeekMs
         : resumePositions.positionFor(resumeRead, activeUrl, id, accountScope || captureAccountOwner(activeUrl));
-      state.current = resumeMs === null ? data.track : trackPreferences.clone(data.track, { positionMs: resumeMs });
+      state.current = resumeMs === null ? track : trackPreferences.clone(track, { positionMs: resumeMs });
       state.lyrics = data.lyrics || { lines: [], raw: "" };
       state.prevId = data.prevId || "";
       state.nextId = data.nextId || "";
@@ -1245,6 +1246,19 @@ export function createMusicViews(deps) {
     trackAudioPreparation.retired = true;
     trackAudioPreparation.controller.abort();
     trackAudioPreparation = null;
+  }
+
+  function requireTrackDetail(data, id, activeUrl) {
+    const track = data?.track;
+    if (track?.id === id && typeof track.streamUrl === "string" && track.streamUrl.trim()) {
+      try {
+        const { pathname } = new URL(track.streamUrl, activeUrl);
+        // Only the library's own stream route embeds the song ID.
+        const prefix = "/media/music/";
+        if (!pathname.startsWith(prefix) || decodeURIComponent(pathname.slice(prefix.length)) === id) return track;
+      } catch {}
+    }
+    throw new Error("歌曲资料不完整或与所选歌曲不符，请重试");
   }
 
   function mergeTrackIntoQueue(track) {
@@ -5724,7 +5738,7 @@ export function createMusicViews(deps) {
         timeoutMs: 18000
       });
       if (!isCurrent()) return;
-      state.current = data.track || state.current;
+      state.current = requireTrackDetail(data, id, activeUrl);
       state.lyrics = data.lyrics || { lines: [], raw: "" };
       state.prevId = data.prevId || state.prevId;
       state.nextId = data.nextId || state.nextId;

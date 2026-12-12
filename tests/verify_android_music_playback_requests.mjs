@@ -131,7 +131,7 @@ function fixture() {
     const sleepAfterCurrentTimerActive=()=>false,tryPromoteGaplessPreload=()=>false;
   `;
   deps.deferred = deferred;
-  let bodies = ["openTrack", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "markMixedQueue", "loadAudioTrack", "installAudioEvents", "playAudio",
+  let bodies = ["openTrack", "requireTrackDetail", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "markMixedQueue", "loadAudioTrack", "installAudioEvents", "playAudio",
     "createAudioPlayback", "currentAudioPlayback", "attachedAudioPlayback", "seekCurrentAudio",
     "reportPlayedOnce", "saveProgressSoon", "saveProgress", "currentProgressRecord", "seekToLyric", "setLyricFollowPaused", "installLifecycle"]
     .map(name => sourceFunction(currentSource, name)).join("\n");
@@ -399,6 +399,50 @@ scenario("invalid-initial-guard-and-empty-id-no-get", () => withFixture(async f 
   const before = snapshot(f);
   await f.open("A", { renderGuard: () => false }); await f.open("   ");
   assert.equal(f.reads.length, 0); assert.equal(f.blobs.length, 0); unchanged(f, before, "invalid initial intent");
+}));
+
+for (const [kind, track] of [
+  ["missing", undefined], ["missing-stream", { id: "A" }], ["empty-stream", { id: "A", streamUrl: "  " }],
+  ["wrong-id", hintedMetadata("Z").track], ["wrong-path", { id: "A", streamUrl: "/media/music/Z?token=fixture" }],
+  ["bad-encoding", { id: "A", streamUrl: "/media/music/%ZZ" }]
+]) scenario("invalid-detail-preserves-playing-source-" + kind, () => withFixture(async f => {
+  await complete(f, f.open("P", { autoplay: false }), 0, "P");
+  const audio = f.inspect().audio;
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  audio.paused = false;
+  audio.currentTime = 37;
+  const prefetch = kind !== "missing";
+  if (prefetch) f.hint(hintedMetadata("A").track);
+  const before = snapshot(f), saves = f.saved.length;
+  const pending = f.open("A");
+  await tick();
+  if (prefetch) await releaseBody(f, 1);
+  f.reads[1].resolve(track ? { ...metadata("A"), track } : {});
+  await tick();
+  assert.equal(f.blobs.length, prefetch ? 2 : 1, "invalid detail cannot start another audio read");
+  await pending;
+  const after = snapshot(f);
+  for (const key of ["current", "queue", "lyrics", "prevId", "nextId", "remembered", "plays", "audioSrc",
+    "playReportSession", "progressSession"]) assert.equal(after[key], before[key], key);
+  assert.equal(f.state.loading, false);
+  assert.match(f.state.status, /歌曲资料/);
+  assert.equal(f.inspect().pendingTrackSelection, 0);
+  if (prefetch) assert.equal(f.blobs[1].options.signal.aborted, true);
+  assert.equal(f.saved.length, saves);
+  audio.currentTime = 48; audio.dispatchEvent(new Event("timeupdate"));
+  assert.equal(f.saved.at(-1).trackId, "P");
+  assert.equal(f.saved.at(-1).positionMs, 48000);
+}));
+
+scenario("detail-accepts-encoded-id-and-optional-fields", () => withFixture(async f => {
+  const id = "A+歌/曲", streamUrl = "/media/music/" + encodeURIComponent(id) + "?token=fixture";
+  const pending = f.open(id, { autoplay: false });
+  f.reads[0].resolve({ track: { id, streamUrl } });
+  await tick();
+  await releaseBody(f, 0); await pending;
+  assert.equal(f.state.current.id, id);
+  assert.equal(f.blobs[0].url, BASE + streamUrl);
+  assert.deepEqual(f.state.lyrics, { lines: [], raw: "" });
 }));
 
 scenario("owned-queue-audio-overlaps-detail-and-waits-for-its-resume", () => withFixture(async f => {

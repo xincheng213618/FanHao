@@ -185,7 +185,7 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
     "flushProgressKeepalive", "resumeProgress", "saveProgressSoon"];
   const androidNames = ["transitionPreloadEnabled", "scheduleGaplessPreload", "nextQueueCandidate",
     "createAudioPlayback", "currentAudioPlayback", "attachedAudioPlayback", "seekCurrentAudio",
-    "tryPromoteGaplessPreload", "hydratePromotedTrack", "reportPlayedOnce", "saveProgressSoon", "saveProgress",
+    "tryPromoteGaplessPreload", "hydratePromotedTrack", "requireTrackDetail", "reportPlayedOnce", "saveProgressSoon", "saveProgress",
     "currentProgressRecord", "cancelProgressClock", "refreshProgressClock", "seekToLyric", "setLyricFollowPaused",
     "installMediaSessionHandlers", "setMediaAction", "seekRelative", "installLifecycle"];
   const androidSetup = `
@@ -422,8 +422,16 @@ test("Android actual modern gapless stays on playback source and defers UUID rec
   assert.equal(f.claims.length,1,"successful deferred played event does not claim recursively");
   f.audioAttempts[0].resolve();await tick();
   assert.equal(f.reads[0].url,f.base,"metadata hydration retains playback source after library switches server");
-  f.reads[0].resolve({track:{id:"B",title:"fresh"},lyrics:{lines:[]}});await tick();
+  f.reads[0].resolve({track:{id:"B",title:"fresh",streamUrl:"/B"},lyrics:{lines:[]}});await tick();
   assert.equal(f.state.current.title,"fresh");
+  const accepted=f.state.current;
+  const late=f.hydrate("B");
+  f.reads[1].resolve({track:{id:"A",title:"wrong",streamUrl:"/A"}});
+  await late;
+  assert.equal(f.state.current,accepted);
+  const record=f.capture();
+  assert.equal(record.trackId,"B");assert.equal(record.activeUrl,f.base);
+  assert.equal(record.progressSessionId,ID(92));
 });
 
 test("Android actual legacy gapless without server clock retains its existing unfenced compatibility", () => {

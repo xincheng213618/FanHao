@@ -131,9 +131,10 @@ function fixture(createMusicViews, boot = null) {
   const requests = [], calls = [], storage = new Map(), clocks = new Map();
   fixtureId++;
   const originalSourceUrl = boot?.record?.activeUrl || `http://music-playlist-${fixtureId}.fixture.invalid:29998`;
-  let sourceUrl = originalSourceUrl, timerId = 0;
+  let sourceUrl = originalSourceUrl, timerId = 0, selecting = false;
   const fetch = (url, options = {}) => {
-    if (boot && String(url) === sourceUrl + "/media/music/P") {
+    if ((boot && ["/media/music/P", "/media/music/X"].some(path => String(url) === sourceUrl + path))
+        || (selecting && String(url) === sourceUrl + "/media/music/new-selection")) {
       return Promise.resolve({ ok: true, blob: async () => new Blob(["synthetic music"]) });
     }
     assert(/^http:\/\/music-playlist-\d+(?:-other)?\.fixture\.invalid:29998\/api\//.test(String(url)), "only synthetic HTTP is allowed");
@@ -152,8 +153,9 @@ function fixture(createMusicViews, boot = null) {
   globalThis.Audio = class {
     constructor() { this.currentTime = 37.5; this.duration = 120; this.paused = false; this.src = "fixture:playing"; }
     addEventListener() {}
-    pause() { throw new Error("playlist management must preserve playback"); }
-    load() { throw new Error("playlist management must preserve playback"); }
+    pause() { if (!selecting) throw new Error("playlist management must preserve playback"); this.paused = true; }
+    removeAttribute(name) { if (name === "src") this.src = ""; }
+    load() { if (!selecting) throw new Error("playlist management must preserve playback"); }
   };
   const els = { viewContent: document.createElement("main"), viewTitle: {}, viewKicker: {}, viewMeta: {} };
   document.body.append(els.viewContent);
@@ -248,11 +250,18 @@ function fixture(createMusicViews, boot = null) {
     },
     async selectTrack({ complete = true } = {}) {
       const first = requests.length;
-      const pending = audit.openTrack("new-selection", { autoplay: false }); pending.catch(() => {}); await settle();
+      selecting = true;
+      const pending = audit.openTrack("new-selection", { autoplay: false }).finally(() => { selecting = false; });
+      pending.catch(() => {}); await settle();
       assert.equal(requests.length, first + 1); const request = requests[first];
       assert.equal(new URL(request.url).pathname, "/api/music/tracks/new-selection");
-      if (complete) { request.resolve({ track: { id: "new-selection", title: "Newest selected fixture" } }); await pending; await settle(); }
-      return { pending, request };
+      const finish = async () => {
+        request.resolve({ track: { id: "new-selection", title: "Newest selected fixture", streamUrl: "/media/music/new-selection" } });
+        await pending; await settle();
+        assert.equal(audit.state.current.id, "new-selection");
+      };
+      if (complete) await finish();
+      return { finish };
     }
   };
 }
@@ -279,7 +288,7 @@ async function assertRetired(createMusicViews, kind, transition, failure = false
   assert.equal(f.els.viewContent.children[0], shell, "retired completion cannot repaint");
   assert.equal(f.requests.length, requestCount, "retired completion cannot refresh a different catalogue");
   assert.equal(f.calls.length, navigation, "retired deletion cannot navigate away from the user's current context");
-  if (selected && transition === "pending selection") { selected.request.resolve({ track: { id: "new-selection", title: "Newest fixture" } }); await selected.pending; }
+  if (selected && transition === "pending selection") await selected.finish();
 }
 
 async function runCase(name, callback) { selectedCase = name; await callback(); cases++; }
@@ -1109,7 +1118,7 @@ try {
     await settle();
     const detail = f.requests.at(-1);
     assert.equal(new URL(detail.url).pathname, "/api/music/tracks/X");
-    detail.resolve({ track: playlistTrack("X") }); await route; await settle();
+    detail.resolve({ track: { ...playlistTrack("X"), streamUrl: "/media/music/X" } }); await route; await settle();
     assert.equal(f.state.current.id, "X");
     const count = f.requests.length;
     f.audit.moveQueueTrack("B", -1); await settle();
@@ -1125,7 +1134,7 @@ try {
     const selected = f.audit.openTrack("X", { autoplay: false }); await settle();
     const detail = f.requests.at(-1);
     assert.equal(new URL(detail.url).pathname, "/api/music/tracks/X");
-    detail.resolve({ track: playlistTrack("X") }); await selected; await settle();
+    detail.resolve({ track: { ...playlistTrack("X"), streamUrl: "/media/music/X" } }); await selected; await settle();
     assert.equal(f.state.current.id, "X");
     if (other) await f.load();
     const before = f.requests.length;
