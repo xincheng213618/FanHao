@@ -81,9 +81,13 @@ for (const [fixture, entry] of [
   ['verify_person_folder_mutations', 'verify:work-move-jobs'],
   ['verify_photo_catalog_store', 'verify:photo-catalog'],
   ['verify_photo_catalog_browser', 'verify:photo-catalog'],
+  ['verify_photo_library_store', 'verify:image-library'],
+  ['verify_photo_shelf_collections', 'verify:image-library'],
+  ['verify_fanhao_startup', 'verify:startup'],
   ['verify_music_rescan_worker', 'verify:music-rescan-worker'],
   ['verify_music_scale', 'verify:music-scale'],
   ['verify_short_video_collections', 'verify:short-video-collections'],
+  ['verify_short_video_stats_performance', 'verify:short-video-stats-performance'],
   ['verify_short_video_collection_busy', 'verify:short-video-collections'],
   ['verify_short_video_delete_jobs', 'verify:short-video-delete-jobs'],
   ['verify_short_video_delete_idempotency', 'verify:short-video-delete-jobs'],
@@ -810,6 +814,22 @@ assert.deepEqual(selectScripts(['tests/verify_image_query_correctness.mjs']).scr
 assert.deepEqual(selectScripts(['tests/diagnose_image_query_cpu.mjs']).scripts, ['verify:image-query', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_movie_cold_projection.mjs']).scripts, ['verify:movie-cold-projection', 'verify:image-query', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/fixtures/image-library-legacy-source-adapter.mjs']).scripts, ['verify:image-library', 'verify:imports']);
+for (const entries of [FULL_SCRIPTS, ['verify:image-library'], selectScripts(['src/modules/content-index/server/photo-library-store.js']).scripts]) {
+  const commands = expandCommands(entries, webPackageScripts);
+  for (const file of ['verify_photo_library_store', 'verify_photo_shelf_collections']) {
+    assert.equal(commands.filter(command => command === `node tests/${file}.mjs`).length, 1, `${file} must run once for photo catalog changes`);
+  }
+}
+assert.deepEqual(selectScripts(['tests/verify_fanhao_startup.ps1']), { scripts: ['verify:startup', 'verify:imports'], unknownSourceFiles: [] });
+const launcherPlan = selectScripts(['start-fanhao.ps1']);
+assert.deepEqual(launcherPlan.unknownSourceFiles, []);
+const launcherCommands = expandCommands(launcherPlan.scripts, webPackageScripts);
+for (const command of ['node tests/verify_fanhao_startup.mjs', 'node tests/verify_fanhao_structure.mjs',
+  'node tests/verify_douyin_download_manager_integration.mjs', 'node tools/build_short_video_web.mjs --check',
+  'node tests/verify_short_video_client_structure.mjs --web-only']) {
+  assert.equal(launcherCommands.filter(value => value === command).length, 1, command);
+}
+assert(!launcherCommands.includes('npm --prefix android-client run sync:cache'));
 assert.equal(webPackageScripts['verify:movie-cold-projection'], 'node tests/verify_movie_cold_projection.mjs');
 for (const entries of [FULL_SCRIPTS, ['verify:image-query'], ['verify:image-library'],
   selectScripts(['src/modules/media/server/gallery-metadata-service.js']).scripts,
