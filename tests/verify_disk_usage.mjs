@@ -289,6 +289,27 @@ async function verifyTreeRemainder(options, driveId, baseDir) {
     const complete = store.tree(driveId, folder, 323);
     assert.equal(complete.hiddenCount, 0);
     assert.equal(complete.treemapRemainder, undefined);
+    const routes = createDiskUsageRoutes({ store, sendJson(res, status, body) { Object.assign(res, { status, body }); } });
+    async function readPage(offset, scanId = "fixture") {
+      const query = new URLSearchParams({ drive: driveId, path: folder, offset, limit: 80, scanId });
+      const response = {};
+      await routes.routeApi({ method: "GET" }, response, new URL(`http://fixture/api/disk-usage/tree?${query}`));
+      return response;
+    }
+    const paths = [];
+    for (const offset of [0, 80, 160, 240, 320, 400]) {
+      const { status, body } = await readPage(offset);
+      assert.equal(status, 200);
+      assert.equal(body.offset, offset);
+      assert.equal(body.childCount, 323, "the total includes only immediate children, even past the end");
+      assert.equal(body.hiddenCount, Math.max(0, 323 - offset - 80));
+      if (offset) assert.equal(body.treemapRemainder, undefined, "a continuation is not a standalone map");
+      paths.push(...body.children.map(item => item.path));
+    }
+    assert.deepEqual(paths, complete.children.map(item => item.path), "ties must not repeat or skip entries across pages");
+    const stale = await readPage(80, "another-scan");
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.children, undefined);
   } finally {
     await store.stop();
   }
@@ -320,14 +341,15 @@ function verifyCacheQueryPlans(store, driveId, snapshotPath, fixture) {
     insert.run("Fixture/c/MovieTx.txt", "MovieTx.txt", 500);
     insert.run("Fixture/d/Movie_%x.txt", "Movie_%x.txt", 20);
     db.prepare("INSERT INTO nodes VALUES (?, 'Fixture', ?, 1, ?, 1, '', 0, 0, 0, 1)").run("Fixture/Z", "Z", 500);
-    const treePlan = db.prepare(`EXPLAIN QUERY PLAN ${treeSql}`).all("Fixture", 4).map(row => row.detail);
+    const treePlan = db.prepare(`EXPLAIN QUERY PLAN ${treeSql}`).all("Fixture", 4, 0).map(row => row.detail);
     assert(treePlan.some(step => step.includes("nodes_parent_size_idx")));
     assert(!treePlan.some(step => step.includes("TEMP B-TREE")), "equal sizes should stream directories and files in display order");
-    const first = db.prepare(treeSql).all("Fixture", 4);
+    const first = db.prepare(treeSql).all("Fixture", 4, 0);
     assert.deepEqual(first.map(row => row.name), ["Z", "movie_%X.txt", "Movie_%x.txt", "MovieTx.txt"]);
     db.exec(`DROP INDEX nodes_parent_size_idx;
       CREATE INDEX nodes_parent_size_idx ON nodes(parent_path COLLATE NOCASE, size_bytes DESC, name COLLATE NOCASE);`);
-    assert.deepEqual(db.prepare(treeSql).all("Fixture", 4), first, "pre-existing caches must keep the same directory and file order");
+    assert.deepEqual(db.prepare(treeSql).all("Fixture", 4, 0), first, "pre-existing caches must keep the same directory and file order");
+    assert.deepEqual(db.prepare(treeSql).all("Fixture", 2, 2), first.slice(2), "existing snapshots also support continuation");
     const indexedPlan = db.prepare(`EXPLAIN QUERY PLAN ${searchSql}`).all("%movie%", 2).map(row => row.detail);
     assert(indexedPlan.some(step => /USING COVERING INDEX nodes_search_order_idx/.test(step)), "new snapshots must find sorted candidate IDs using the covering search index");
     assert(indexedPlan.some(step => /SEARCH nodes USING INTEGER PRIMARY KEY/.test(step)), "only winning IDs may materialize complete rows");

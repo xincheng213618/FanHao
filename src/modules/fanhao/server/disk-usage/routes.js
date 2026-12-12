@@ -38,7 +38,8 @@ export function createDiskUsageRoutes({
           url.searchParams.get("drive"),
           url.searchParams.get("path"),
           url.searchParams.get("limit"),
-          url.searchParams.get("depth")
+          url.searchParams.get("depth"),
+          { offset: url.searchParams.get("offset"), scanId: url.searchParams.get("scanId") }
         ));
         return true;
       }

@@ -124,28 +124,32 @@ export function createDiskUsageStore({
     };
   }
 
-  function tree(driveId, requestedPath, requestedLimit, requestedDepth = 1) {
+  function tree(driveId, requestedPath, requestedLimit, requestedDepth = 1, { offset: requestedOffset, scanId } = {}) {
     const drive = requireDrive(driveId);
     const targetPath = normalizeTargetPath(drive, requestedPath || drive.root);
     const manifest = readManifest(drive);
+    if (scanId && scanId !== manifest?.scanId) throw publicError("磁盘缓存已更新，请重新读取目录", 409);
     if (!manifest) return { cache: null, children: [], drive: publicDrive(drive), node: null };
     const limit = clampInteger(requestedLimit, DEFAULT_TREE_LIMIT, 1, MAX_TREE_LIMIT);
+    const offset = clampInteger(requestedOffset, 0, 0, Number.MAX_SAFE_INTEGER);
     return withCacheDatabase(drive, manifest, (database) => {
       const node = database.prepare("SELECT * FROM nodes WHERE path = ?").get(targetPath);
       if (!node) throw publicError("缓存中没有这个路径，请手动刷新磁盘缓存", 404);
       if (!node.is_directory) throw publicError("该路径不是文件夹", 400);
       const parent = publicNode(node);
       const readChildren = createChildReader(database);
-      const { visible, hiddenCount, remainder } = readChildren(parent, limit);
+      const { visible, childCount, hiddenCount, remainder } = readChildren(parent, limit, offset);
       if (Number(requestedDepth) >= 2) {
         attachTreemapDescendants(readChildren, visible, parent.size, requestedDepth);
       }
       return {
         cache: publicManifest(manifest),
+        childCount,
         children: visible,
         drive: publicDrive(drive),
         hiddenCount,
         node: parent,
+        offset,
         path: targetPath,
         ...(remainder && { treemapRemainder: remainder })
       };
@@ -157,18 +161,22 @@ export function createDiskUsageStore({
       SELECT * FROM nodes
       WHERE parent_path = ?
       ORDER BY size_bytes DESC, is_directory DESC, name COLLATE NOCASE, rowid
-      LIMIT ?
+      LIMIT ? OFFSET ?
     `);
     let count;
-    return (parent, limit) => {
-      const rows = statement.all(parent.path, limit + 1);
-      if (rows.length <= limit) return { visible: rows.map(publicNode), hiddenCount: 0 };
-      // Folder counters include descendants. Only a truncated directory
-      // needs a separate count of its direct children in the parent index.
+    return (parent, limit, offset = 0) => {
+      const rows = statement.all(parent.path, limit + 1, offset);
+      if (rows.length <= limit && (!offset || rows.length)) {
+        return { visible: rows.map(publicNode), childCount: offset + rows.length, hiddenCount: 0 };
+      }
+      // A truncated or out-of-range page needs a count of direct children.
+      // Folder counters also include descendants.
       count ??= database.prepare("SELECT count(*) AS total FROM nodes WHERE parent_path = ?");
       const visible = rows.slice(0, limit).map(publicNode);
-      const hiddenCount = count.get(parent.path).total - limit;
-      return { visible, hiddenCount, remainder: treemapRemainder(parent, visible, hiddenCount) };
+      const childCount = count.get(parent.path).total;
+      const hiddenCount = Math.max(0, childCount - offset - visible.length);
+      const remainder = offset ? undefined : treemapRemainder(parent, visible, hiddenCount);
+      return { visible, childCount, hiddenCount, remainder };
     };
   }
 
