@@ -2312,7 +2312,11 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
               } else if (outcome === "new request error") {
                 newer = hold(url => url.pathname === "/api/music/tracks" && url.searchParams.get("sort") === "rating" && Number(url.searchParams.get("offset")) > 0, "Newer rating refresh failure");
                 await page.locator(".music-track-panel .music-load-more").click(); await requested(newer); newer.release();
-                await page.waitForFunction(() => fixture.state.music.status === "Newer rating refresh failure");
+                // Cancellation can settle the obsolete read before its held HTTP
+                // response. Check the newer error both now and after release.
+                await page.waitForFunction(() => !fixture.state.music.loadingMore);
+                assert.equal(await page.evaluate(() => fixture.state.music.status), "Newer rating refresh failure",
+                  "an obsolete confirmed-score refresh must not cover newer navigation or request errors");
               } else {
                 const reads = countMethodRequests("GET", "/api/music/tracks");
                 newer = hold(url => url.pathname === "/api/music/tracks/A/rating", "Newer score save failed");
