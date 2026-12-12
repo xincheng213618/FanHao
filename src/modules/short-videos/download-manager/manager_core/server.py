@@ -19,7 +19,6 @@ from .domain_manifest import (
     sync_manifest_to_db,
 )
 from .download_supervisor import download_manager
-from .downloader_client import free_port
 from .extraction import stop_extract
 from .http_api import Handler
 from .queue import set_download_queue_change_handler
@@ -66,12 +65,11 @@ def stop_runtime() -> None:
 def manager_server(host: str, requested_port: int) -> tuple[ThreadingHTTPServer, int]:
     try:
         server = ManagerHTTPServer((host, requested_port), Handler)
-        return server, server.server_port
     except OSError:
         if not FROZEN_BUILD or "DOUYIN_MANAGER_PORT" in os.environ:
             raise
-    fallback_port = free_port()
-    return ManagerHTTPServer((host, fallback_port), Handler), fallback_port
+        server = ManagerHTTPServer((host, 0), Handler)
+    return server, server.server_port
 
 
 def start_automatic_downloads() -> dict[str, object]:

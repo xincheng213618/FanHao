@@ -274,6 +274,52 @@ def database_snapshot(db_path: Path) -> dict[str, Any]:
     }
 
 
+class ManagerBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        with patch.object(sys, "path", [str(MODULE_DIR), *sys.path]):
+            from manager_core import server
+
+        self.server = server
+        busy = socket.socket()
+        self.addCleanup(busy.close)
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        self.host, self.busy_port = busy.getsockname()
+
+    def test_frozen_default_falls_back_to_an_os_assigned_port(self) -> None:
+        with (
+            patch.dict(os.environ),
+            patch.object(self.server, "FROZEN_BUILD", True),
+            patch.object(self.server, "ManagerHTTPServer", wraps=self.server.ManagerHTTPServer) as bind,
+        ):
+            os.environ.pop("DOUYIN_MANAGER_PORT", None)
+            listener, port = self.server.manager_server(self.host, self.busy_port)
+            with listener:
+                self.assertEqual(
+                    [call.args[0] for call in bind.call_args_list],
+                    [(self.host, self.busy_port), (self.host, 0)],
+                )
+                self.assertGreater(port, 0)
+                self.assertEqual(listener.socket.getsockname(), (self.host, port))
+                with socket.create_connection((self.host, port), timeout=1):
+                    self.assertTrue(select.select([listener.socket], [], [], 1)[0])
+
+    def test_source_and_explicit_ports_keep_bind_errors(self) -> None:
+        for frozen, explicit in ((False, False), (False, True), (True, True)):
+            with (
+                self.subTest(frozen=frozen, explicit=explicit),
+                patch.dict(os.environ),
+                patch.object(self.server, "FROZEN_BUILD", frozen),
+            ):
+                if explicit:
+                    os.environ["DOUYIN_MANAGER_PORT"] = str(self.busy_port)
+                else:
+                    os.environ.pop("DOUYIN_MANAGER_PORT", None)
+                with self.assertRaises(OSError):
+                    unexpected, _ = self.server.manager_server(self.host, self.busy_port)
+                    self.addCleanup(unexpected.server_close)
+
+
 class RuntimeCharacterizationTests(unittest.TestCase):
     def test_manifest_is_migrated_incrementally_into_download_records(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fanhao-download-record-migration-") as temp:
