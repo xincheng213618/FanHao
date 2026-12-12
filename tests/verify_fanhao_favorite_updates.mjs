@@ -106,7 +106,8 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           : query === "same-id" ? current.works.slice(0, 1) : current.works;
         const all = filterFixtureMarkerRows(url.pathname === "/api/search" && (url.searchParams.get("filter") || "").split(",").includes("favorite")
           ? queried.filter(work => current.favorites.has(work.id)) : queried, url);
-        const payload = { works: all.slice(offset, offset + limit).map(work => fixtureWorkDto(work)), people: [], total: all.length, offset, limit, facets: { all: all.length }, folders: folderDtos(current), selectedFolderId: folder };
+        const pageLimit = url.pathname === "/api/favorites" && current.favoriteLimit ? Math.min(current.favoriteLimit, limit) : limit;
+        const payload = { works: all.slice(offset, offset + pageLimit).map(work => fixtureWorkDto(work)), people: [], total: all.length, offset, limit: pageLimit, facets: { all: all.length }, folders: folderDtos(current), selectedFolderId: folder };
         if (url.pathname === "/api/favorites" && query && !current.noFavoriteQueryEcho) payload.query = query;
         const plan = url.pathname === "/api/favorites" && current.favoriteRead?.folder === folder && !current.favoriteRead.used
           && (current.favoriteRead.query === undefined || current.favoriteRead.query === query) ? current.favoriteRead : null;
@@ -515,8 +516,9 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           } finally { first.release(); counts.release(); await page.close(); }
         });
       }
-      await run("favorite membership receipt preserves the loaded prefix and next mobile cursor", async () => {
+      for (const cap of [0, 48]) await run(`favorite membership receipt preserves the loaded prefix and next mobile cursor${cap ? " under a server limit" : ""}`, async () => {
         const page = await newPage(120, true, 390), pending = deferred();
+        runtime.favoriteLimit = cap;
         runtime.favorites.delete("f0000");
         try {
           await switchToFavoritesWithToggle(page, pending);
@@ -533,7 +535,9 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           await loadAll(page, 120);
           assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(cards => cards.map(card => card.dataset.workId)),
             runtime.works.map(work => work.id), "the first page after a receipt must neither skip nor duplicate favorites");
-          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites").map(read => read.offset), [0, 48, 0, 97]);
+          const reads = runtime.reads.filter(read => read.path === "/api/favorites");
+          assert.deepEqual(reads.map(read => read.offset), cap ? [0, 48, 0, 48, 96, 97] : [0, 48, 0, 97]);
+          if (cap) assert.deepEqual(reads.map(read => read.limit), [48, 48, 97, 48, 1, 48]);
           assert.equal(runtime.posts, 1);
         } finally { pending.release(); await page.close(); }
       });
@@ -1227,8 +1231,15 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
     await returning;
   }
   async function scrollToCardCount(page, count) {
-    for (let attempt = 0; attempt < 220 && await page.locator("#workGrid .work-card").count() < count; attempt++) {
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(20);
+    for (let attempt = 0; attempt < 220; attempt++) {
+      // A page can finish between two browser calls. Never scroll the new
+      // continuation into view once the requested prefix is already mounted.
+      if (await page.evaluate(target => {
+        if (document.querySelectorAll("#workGrid .work-card").length >= target) return true;
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        return false;
+      }, count)) return;
+      await page.waitForTimeout(20);
     }
   }
   async function loadAll(page, count) {

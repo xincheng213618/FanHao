@@ -256,6 +256,59 @@ try {
     assert.deepEqual(f.errors, []);
   });
 
+  for (const result of ["complete", "stale", "timeout", "wrong offset", "changed total", "changed folder", "empty"]) {
+    await test(`favorites: server-capped prefix refresh is atomic (${result})`, () => withReadClock(async expire => {
+      const f = fixture("favorites");
+      await reply(f, f.load(), payload(["a", "b"], 4));
+      const previous = f.state.works;
+      const refresh = f.load({ refreshLimit: 49 });
+      const first = f.requests.at(-1);
+      first.resolve(payload(["new", "a"], 5, { limit: 2, offset: 0 }));
+      await new Promise(setImmediate);
+      const next = f.requests.at(-1);
+      assert.equal(offset(next), 2);
+      assert.equal(next.options.cache, "no-store");
+      assert.equal(next.options.signal, first.options.signal);
+      assert.equal(f.state.works, previous, "the initial slice alone cannot evict mounted works");
+      assert.equal(f.rendered.length, 1);
+      if (result === "stale") {
+        f.state.selectedFavoriteFolderId = "later";
+        await reply(f, f.load(), payload(["later"], 1));
+        assert(next.options.signal.aborted);
+      }
+      if (result === "timeout") expire();
+      next.resolve(payload(result === "empty" ? [] : ["b", "c"], result === "changed total" ? 6 : 5, {
+        limit: 2, offset: result === "wrong offset" ? 0 : 2,
+        selectedFolderId: result === "changed folder" ? "changed" : undefined
+      }));
+      await new Promise(setImmediate);
+      if (result === "complete") {
+        const last = f.requests.at(-1);
+        assert.equal(offset(last), 4);
+        assert.equal(last.url.searchParams.get("limit"), "1");
+        last.resolve(payload(["d"], 5, { limit: 1, offset: 4 }));
+      } else assert.equal(f.requests.length, result === "stale" ? 4 : 3, "a retired or invalid prefix stops requesting pages");
+      await refresh;
+      if (result === "complete") {
+        assert.deepEqual(f.state.works.map(work => work.id), ["new", "a", "b", "c", "d"]);
+        assert.equal(f.state.works[2], previous[1]);
+        assert.equal(f.state.collectionRawLoaded, 5);
+        assert.equal(f.state.collectionHasMore, false);
+        assert.equal(f.rendered.length, 2);
+        assert.deepEqual(f.errors, []);
+      } else if (result === "stale") {
+        assert.deepEqual(f.state.works.map(work => work.id), ["later"]);
+        assert.deepEqual(f.errors, []);
+      } else {
+        assert.equal(f.state.works, previous);
+        assert.equal(f.state.collectionRawLoaded, 2);
+        assert.equal(f.errors.length, 1);
+        await reply(f, f.load(), payload(["fresh"], 1));
+        assert.deepEqual(f.state.works.map(work => work.id), ["fresh"]);
+      }
+    }));
+  }
+
   await test("favorites: a new page can return a removed id after the raw cursor is corrected", async () => {
     const f = fixture("favorites");
     await reply(f, f.load(), payload(["a", "b"], 7));

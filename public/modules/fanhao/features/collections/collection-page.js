@@ -407,6 +407,33 @@ export function createCollectionPage(deps) {
     return { ...data, count: works.length, limit, works };
   }
 
+  async function completeFavoritePrefix(first, limit, request, ownsRead) {
+    // The API caps each page. Keep the current cards mounted until the
+    // entire previously visible prefix has been read under one deadline.
+    const pageSize = Number(first.limit);
+    const total = Number(first.total);
+    if (!Number.isSafeInteger(pageSize) || pageSize <= 0 || pageSize >= limit
+      || !Number.isSafeInteger(total) || total <= pageSize) return first;
+    const target = Math.min(limit, total);
+    const works = requireWorkPage(first).works.slice();
+    if (works.length !== pageSize) throw new Error("收藏列表数据不完整，请重试。");
+    let page = first;
+    while (works.length < target) {
+      const offset = works.length;
+      const count = Math.min(pageSize, target - offset);
+      const path = favoritesPath(offset, count);
+      page = await request.read(() => api(path, { signal: request.signal, cache: "no-store" }));
+      if (!ownsRead()) return;
+      requireWorkPage(page, offset);
+      if (page.works.length !== count || Number(page.total) !== total
+        || page.query !== first.query || page.selectedFolderId !== first.selectedFolderId) {
+        throw new Error("收藏列表已变化，请重试。");
+      }
+      for (const work of page.works) works.push(work);
+    }
+    return { ...page, limit, offset: 0, count: works.length, works };
+  }
+
   async function loadFavorites(options = {}) {
     if (state.activeView !== "favorites") return;
     const append = Boolean(options.append);
@@ -432,6 +459,8 @@ export function createCollectionPage(deps) {
       if (!ownsRead()) return;
       if (query && data.query !== query) throw new Error("当前服务未返回收藏搜索结果，清除搜索可继续浏览。");
       if (reconcile) {
+        data = await completeFavoritePrefix(data, limit, request, ownsRead);
+        if (!ownsRead()) return;
         // Retained cards have handlers bound to their original work objects.
         const retained = new Map(state.works.map(work => [String(work.id), work]));
         const works = requireWorkPage(data).works.map(work => retained.get(String(work?.id)) || work);
