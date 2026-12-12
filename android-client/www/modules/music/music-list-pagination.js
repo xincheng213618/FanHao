@@ -18,11 +18,14 @@ export function createMusicListPagination(deps) {
   async function loadMoreTracks() {
     if (!isActive() || state.loading || state.loadingMore || !state.hasMore || !state.data
       || !["library", "artists", "albums", "smart"].includes(state.mode)) return;
+    if (state.mode === "smart" && state.collectionQuery && !state.smartId) return;
     const controller = new AbortController();
     const activeUrl = getActiveUrl();
     const accountScope = captureAccountOwner(activeUrl);
     const mode = state.mode;
     const query = state.query;
+    const smartId = mode === "smart" ? state.smartId : "";
+    const collectionQuery = state.collectionQuery;
     const searchScope = state.searchScope;
     const listQuery = musicListQuery();
     const sourceData = state.data;
@@ -36,13 +39,22 @@ export function createMusicListPagination(deps) {
       && isAccountOwnerCurrent(accountScope)
       && state.mode === mode
       && state.query === query
+      && (mode !== "smart" || (state.smartId === smartId && state.collectionQuery === collectionQuery))
       && state.searchScope === searchScope
       && musicListQuery() === listQuery;
     const isCurrent = () => ownsRequest() && state.data === sourceData;
     const params = new URLSearchParams(listQuery);
-    const readPage = pageOffset => {
+    const requestedQuery = (params.get("q") || "").trim();
+    const readPage = async pageOffset => {
       params.set("offset", String(pageOffset));
-      return fetchJson(activeUrl, `/api/music/${resource}?${params}`, { timeoutMs: 18000, signal: controller.signal });
+      const page = await fetchJson(activeUrl, `/api/music/${resource}?${params}`, { timeoutMs: 18000, signal: controller.signal });
+      // Check the requested mix on the continuation and every replayed page.
+      // Older responses can omit the top-level ID and original query.
+      if (smartId && (page?.smartPlaylist?.id !== smartId || (page.smartId !== undefined && page.smartId !== smartId)
+          || (page.query !== undefined && page.query !== requestedQuery) || (page.offset != null && page.offset !== pageOffset))) {
+        throw new Error("智能歌单分页信息不一致，请重试");
+      }
+      return page;
     };
     let applied = false;
     let rebased = false;
@@ -55,9 +67,8 @@ export function createMusicListPagination(deps) {
       let data = await readPage(offset);
       // Abort is best-effort: a completed response can still settle after navigation.
       if (!isCurrent()) return;
-      if (mode === "smart" && state.collectionQuery && data?.smartPlaylist?.id !== state.smartId) return;
       const continuation = pageRows(data, resource);
-      if (mode !== "smart" && catalogueChanged(sourceData, data)) {
+      if (catalogueChanged(sourceData, data)) {
         const pageSize = Number(params.get("limit")) || continuation.length || 1;
         data = await readCataloguePrefix(readPage, resource, offset + pageSize, isCurrent);
         if (!data || !isCurrent()) return;

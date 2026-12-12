@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
+import { setAccountOwner } from "../android-client/www/js/account-owner.js";
 import { createMusicListRequestBuilder } from "../android-client/www/modules/music/music-list-request.js";
 import { createMusicListPagination } from "../android-client/www/modules/music/music-list-pagination.js";
 
@@ -21,7 +22,7 @@ test("all music list transitions cancel pending pagination before changing list 
   assert.match(source, /isActive: \(\) => moduleActive/);
 });
 
-function createFixture(overrides = {}) {
+function createFixture(overrides = {}, reply) {
   const first = { id: "first" };
   const state = {
     mode: "library", query: "", searchScope: "all", sort: "updated",
@@ -49,6 +50,7 @@ function createFixture(overrides = {}) {
       return new Promise((resolve, reject) => {
         // Intentionally ignore abort: a completed body/native bridge may still settle.
         requests.push({ url, path, options, resolve, reject });
+        if (reply) resolve(reply(requests.length - 1));
       });
     }
   });
@@ -83,6 +85,83 @@ for (const mode of ["library", "artists", "albums", "smart"]) {
     if (key === "tracks") assert.equal(fixture.state.queue, fixture.state.data.tracks);
   });
 }
+
+function smartPage(revision, offset, ids, hasMore = false) {
+  return { tracks: ids.map(id => ({ id })), offset, hasMore, catalogueRevision: revision, smartPlaylist: { id: "favorites" } };
+}
+
+function smartFixture(reply, options = {}) {
+  return createFixture({ mode: "smart", smartId: "favorites", collectionQuery: "",
+    data: smartPage("A", 0, ["old"], true), ...options }, reply);
+}
+
+test("smart page drift retries the complete prefix and preserves an active queue", async () => {
+  const pages = [smartPage("B", 1, ["old"]), smartPage("B", 0, ["discard"], true),
+    smartPage("C", 1, ["changed"]), smartPage("C", 0, ["promoted", "old"], true), smartPage("C", 2, ["last"])];
+  const current = { id: "playing" };
+  const f = smartFixture(i => pages[i], { current, playing: true });
+  const queue = f.state.queue;
+  await f.loadMoreTracks();
+  assert.deepEqual(f.requests.map(r => new URL(r.path, r.url).searchParams.get("offset")), ["1", "0", "1", "0", "2"]);
+  assert.deepEqual(f.state.data.tracks.map(row => row.id), ["promoted", "old", "last"]);
+  assert.equal(f.state.data.catalogueRevision, "C");
+  assert.equal(f.state.data.rawLoaded, 3);
+  assert.equal(f.state.hasMore, false);
+  assert.equal(f.state.current, current);
+  assert.equal(f.state.queue, queue);
+});
+
+test("smart search replays its original query across old and new catalogue versions", async () => {
+  const legacy = (offset, ids, hasMore) => ({ ...smartPage(undefined, offset, ids, hasMore), summary: { scannedAt: "legacy" } });
+  for (const upgrade of [true, false]) {
+    const before = upgrade ? legacy(0, ["old"], true) : smartPage("A", 0, ["old"], true);
+    const page = upgrade ? (offset, ids) => ({ ...smartPage("B", offset, ids), query: "a+b", smartId: "favorites" }) : legacy;
+    const f = smartFixture(i => i ? page(0, ["new"]) : page(1, []), { data: before, collectionQuery: "a+b" });
+    const queue = f.state.queue;
+    await f.loadMoreTracks();
+    assert.deepEqual(f.requests.map(r => {
+      const params = new URL(r.path, r.url).searchParams;
+      return [params.get("smart"), params.get("q"), params.get("offset")];
+    }), [["favorites", "a+b", "1"], ["favorites", "a+b", "0"]]);
+    assert.deepEqual(f.state.data.tracks, [{ id: "new" }]);
+    assert.equal(f.state.queue, queue);
+  }
+});
+
+test("a smart continuation or replay cannot publish a mismatched playlist, query or offset", async () => {
+  for (const [step, invalid] of [[0, { smartPlaylist: null }], [1, { smartPlaylist: { id: "recent" } }],
+    [2, { smartId: "recent" }], [2, { query: "different" }], [2, { query: null }], [2, { offset: 0 }]]) {
+    const pages = [smartPage("B", 1, []), smartPage("B", 0, ["new"], true), smartPage("B", 1, ["last"])];
+    Object.assign(pages[step], invalid);
+    const f = smartFixture(i => pages[i], { collectionQuery: "exact" });
+    const { data, summary, queue } = f.state;
+    await assert.rejects(f.loadMoreTracks(), /智能歌单/);
+    assert.equal(f.requests.length, step + 1);
+    assert.equal(f.state.data, data);
+    assert.equal(f.state.queue, queue);
+    assert.equal(f.state.summary, summary);
+    assert.equal(f.state.loadingMoreFailed, true);
+    assert.equal(f.state.loadingMore, false);
+  }
+});
+
+test("retiring a smart replay during the last read preserves the original list", async () => {
+  for (const change of [f => { f.state.collectionQuery = "new"; }, f => { f.state.smartId = "recent"; },
+    () => setAccountOwner("http://smart-retired.test", "pending", { force: true })]) {
+    const f = smartFixture(i => {
+      if (i === 2) change(f);
+      return i === 1 ? smartPage("B", 0, ["new"], true) : smartPage("B", 1, ["last"]);
+    }, { collectionQuery: "old" });
+    f.setUrl("http://smart-retired.test");
+    const { data, queue } = f.state;
+    await f.loadMoreTracks();
+    assert.equal(f.requests.length, 3);
+    assert.equal(f.state.data, data);
+    assert.equal(f.state.queue, queue);
+    assert.equal(f.state.loadingMore, false);
+    assert.equal(f.state.loadingMoreFailed, false);
+  }
+});
 
 test("search pagination uses raw offset and keeps the playback queue", async () => {
   const fixture = createFixture({ query: "same", data: { tracks: [{ id: "first" }], rawTracks: [{ id: "first" }, { id: "first" }], rawLoaded: 2 } });
@@ -206,6 +285,7 @@ for (const [name, overrides] of [
   ["a page is already loading", { loadingMore: true }],
   ["the last page was reached", { hasMore: false }],
   ["no first page is loaded", { data: null }],
+  ["a smart search has no playlist identity", { mode: "smart", collectionQuery: "song" }],
   ["the list does not paginate", { mode: "history" }]
 ]) {
   test(`paging is blocked while ${name}`, async () => {
