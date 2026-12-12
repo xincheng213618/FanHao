@@ -43,29 +43,48 @@ export function updatePendingPlaylistCreation(account, key, pending, m3uFingerpr
   } catch { /* The current creation can still continue without tab storage. */ }
 }
 
-export function readMusicQueuePreference(owner) {
-  if (!owner) return null;
+// Keep the original bytes as well as the normalized record. A delayed detail
+// response must not undo another tab's edit, even when the current ID is unchanged.
+export function capturePlaybackPreference(owner) {
+  const key = owner ? MUSIC_QUEUE_KEY + owner : MUSIC_LAST_TRACK_KEY;
   try {
-    const saved = JSON.parse(window.localStorage?.getItem(MUSIC_QUEUE_KEY + owner) || "null");
-    if (!Array.isArray(saved?.tracks) || typeof saved.currentId !== "string") return null;
-    const seen = new Set();
-    const tracks = [];
-    for (const item of saved.tracks) {
-      if (typeof item?.id !== "string" || !item.id || seen.has(item.id)) continue;
-      const track = queueTrackSnapshot(item);
-      try {
-        const id = encodeURIComponent(track.id);
-        track.coverUrl = track.hasCover ? `/media/music-cover/${id}` : "";
-        track.downloadUrl = track.hasDownload ? `/media/music-download/${id}` : "";
-      } catch { continue; }
-      seen.add(item.id);
-      tracks.push(track);
-    }
-    return { tracks, currentId: seen.has(saved.currentId) ? saved.currentId : "",
-      playlistId: typeof saved.playlistId === "string" ? saved.playlistId : "" };
+    const raw = window.localStorage?.getItem(key);
+    const parsed = JSON.parse(raw || "null");
+    const saved = owner ? queuePreference(parsed) : parsed;
+    if (!saved || typeof saved !== "object") return null;
+    return {
+      saved,
+      isCurrent() {
+        try { return window.localStorage?.getItem(key) === raw; }
+        catch { return false; }
+      }
+    };
   } catch {
     return null;
   }
+}
+
+export function readMusicQueuePreference(owner) {
+  return owner ? capturePlaybackPreference(owner)?.saved ?? null : null;
+}
+
+function queuePreference(saved) {
+  if (!Array.isArray(saved?.tracks) || typeof saved.currentId !== "string") return null;
+  const seen = new Set();
+  const tracks = [];
+  for (const item of saved.tracks) {
+    if (typeof item?.id !== "string" || !item.id || seen.has(item.id)) continue;
+    const track = queueTrackSnapshot(item);
+    try {
+      const id = encodeURIComponent(track.id);
+      track.coverUrl = track.hasCover ? `/media/music-cover/${id}` : "";
+      track.downloadUrl = track.hasDownload ? `/media/music-download/${id}` : "";
+    } catch { continue; }
+    seen.add(item.id);
+    tracks.push(track);
+  }
+  return { tracks, currentId: seen.has(saved.currentId) ? saved.currentId : "",
+    playlistId: typeof saved.playlistId === "string" ? saved.playlistId : "" };
 }
 
 export function writeMusicQueuePreference(owner, tracks, currentId, playlistId) {
@@ -92,15 +111,6 @@ function queueTrackSnapshot(track) {
     hasCover: Boolean(track.coverUrl || track.hasCover),
     hasDownload: Boolean(track.downloadUrl || track.hasDownload)
   };
-}
-
-export function readLastTrackPreference() {
-  try {
-    const parsed = JSON.parse(window.localStorage?.getItem(MUSIC_LAST_TRACK_KEY) || "null");
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 export function writeLastTrackPreference(record) {

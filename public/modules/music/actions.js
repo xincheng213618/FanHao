@@ -16,7 +16,7 @@ import { isLocalTrackSearch } from "./list-search.js";
 import { collapseDuplicateTracks, createDuplicateTrackAccumulator, compactTrack, normalizePlaybackSpeed, nextRepeat } from "./format.js";
 import {
   writeLastTrackPreference,
-  readLastTrackPreference,
+  capturePlaybackPreference,
   readMusicQueuePreference,
   readPendingPlaylistCreations,
   updatePendingPlaylistCreation,
@@ -26,7 +26,7 @@ import {
   writePlaybackSpeedPreference,
   writeRepeatPreference,
   writeShufflePreference
-} from "./prefs.js?v=20261113-music-queue-resume-01";
+} from "./prefs.js?v=20261212-music-restore-01";
 import {
   MUSIC_PAGE_LIMIT,
   MUSIC_ARTIST_PAGE_LIMIT,
@@ -792,7 +792,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     }
     if (!music().queue.length || !music().queue.some((track) => track.id === data.track.id)) {
       queuePlaylistId = "";
-      music().queue = [data.track];
+      music().queue = options.prependSavedTrack ? [data.track, ...music().queue] : [data.track];
     }
     if (!resumedSavedQueue) rememberLastTrack(data.track);
     player.load(data.track, trackOpenAutoplay, { reclaim: !source });
@@ -2409,51 +2409,48 @@ export function createMusicActions({ state, api, player, view, router, showError
     const isCurrent = () => navigation === navigationGeneration && foreground === foregroundGeneration
       && (!owner || isMusicLoadCurrent(owner));
     if (!isCurrent() || !account || music().current || music().loading || music().openingTrackId || hasIdleQueue(account)) return;
-    if (account.owner) {
-      const saved = readMusicQueuePreference(account.owner);
-      if (!saved) return;
-      if (!saved.currentId) {
-        applySavedPlaybackQueue(saved, account);
-        view.refreshQueueSurface();
-        return;
-      }
-      const queue = music().queue;
-      const restoreGuard = () => {
-        const currentAccount = playbackAccount();
-        return isCurrent() && music().queue === queue && !hasIdleQueue(currentAccount)
-          && currentAccount?.owner === account.owner && currentAccount.revision === account.revision;
-      };
-      try {
-        await openTrack(saved.currentId, { autoplay: false, skipRoute: true, restoreGuard, restoreOwner: owner, savedPlaybackQueue: saved });
-      } catch (error) {
-        if (!restoreGuard()) return;
-        const missing = [404, 410].includes(error?.status);
-        if (missing) saved.tracks = withoutQueueTrack(saved.tracks, saved.currentId);
-        applySavedPlaybackQueue(saved, account);
-        if (missing) savePlaybackQueueEdit();
-        music().status = emptyMusicMessage(music().data?.total || music().queue.length);
-        view.refreshQueueSurface();
-      }
+    if (!account.owner && !canRestoreLastTrack()) return;
+    const preference = capturePlaybackPreference(account.owner);
+    if (!preference) return;
+    const { saved } = preference;
+    const queue = music().queue;
+    const restoreGuard = () => {
+      const currentAccount = playbackAccount();
+      return isCurrent() && music().queue === queue && !hasIdleQueue(currentAccount)
+        && currentAccount?.owner === account.owner && currentAccount.revision === account.revision
+        && preference.isCurrent();
+    };
+    if (account.owner && !saved.currentId) {
+      applySavedPlaybackQueue(saved, account);
+      view.refreshQueueSurface();
       return;
     }
-    if (!canRestoreLastTrack()) return;
-    const saved = readLastTrackPreference();
-    const trackId = String(saved?.trackId || "").trim();
-    if (!trackId) return;
-    const key = trackId;
-    if (restoreAttemptKey === key) return;
-    restoreAttemptKey = key;
-    if (saved.track?.id === trackId && !(music().queue || []).some((track) => track.id === trackId)) {
-      music().queue = [normalizeQueueTrack(saved.track), ...(music().queue || [])].filter(Boolean);
+    const trackId = account.owner ? saved.currentId : String(saved.trackId || "").trim();
+    if (!account.owner) {
+      if (!trackId || restoreAttemptKey === trackId) return;
+      restoreAttemptKey = trackId;
     }
     try {
-      await openTrack(trackId, { autoplay: false, skipRoute: true, restoreGuard: isCurrent, ...(owner ? { restoreOwner: owner } : {}) });
-    } catch {
-      if (!isCurrent()) return;
-      music().queue = withoutQueueTrack(music().queue || [], trackId);
-      music().loading = false;
+      await openTrack(trackId, {
+        autoplay: false, skipRoute: true, restoreGuard, restoreOwner: owner,
+        savedPlaybackQueue: account.owner ? saved : null,
+        prependSavedTrack: !account.owner && saved.track?.id === trackId
+      });
+    } catch (error) {
+      if (!restoreGuard()) return;
+      const missing = [404, 410].includes(error?.status);
+      if (account.owner) {
+        if (missing) saved.tracks = withoutQueueTrack(saved.tracks, trackId);
+        applySavedPlaybackQueue(saved, account);
+        if (missing) savePlaybackQueueEdit();
+      } else if (missing) {
+        music().queue = withoutQueueTrack(queue, trackId);
+        writeLastTrackPreference({});
+      } else {
+        restoreAttemptKey = "";
+      }
       music().status = emptyMusicMessage(music().data?.total || music().queue.length);
-      writeLastTrackPreference({});
+      if (account.owner) view.refreshQueueSurface();
     }
   }
 

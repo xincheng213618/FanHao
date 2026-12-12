@@ -4584,6 +4584,42 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key), { tracks: [], currentId: "" });
       } finally { await page.close(); }
     });
+    for (const mode of ["replace", "clear", "reorder"]) await run(`playback queue resume respects another tab's ${mode} during a delayed read`, async () => {
+      const page = await newPage({ real: true, accountOwner: owner });
+      const [peer] = await Promise.all([
+        page.waitForEvent("popup"),
+        page.evaluate(() => { window.open("/api/music/tracks/B"); })
+      ]);
+      const currentId = mode === "reorder" ? "P" : "removed-track";
+      const delayed = hold(url => url.pathname === `/api/music/tracks/${currentId}`);
+      try {
+        await peer.waitForLoadState("domcontentloaded");
+        await page.evaluate(({ key, currentId }) => localStorage.setItem(key, JSON.stringify({
+          currentId, tracks: [{ id: currentId }, { id: "A" }]
+        })), { key, currentId });
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await requested(delayed);
+        const expected = mode === "clear" ? null : JSON.stringify(mode === "replace"
+          ? { currentId: "B", tracks: [{ id: "B" }] }
+          : { currentId: "P", tracks: [{ id: "A" }, { id: "P" }] });
+        await peer.evaluate(({ key, expected }) => expected === null
+          ? localStorage.removeItem(key) : localStorage.setItem(key, expected), { key, expected });
+        await page.waitForFunction(({ key, expected }) => localStorage.getItem(key) === expected, { key, expected });
+        await settle(page, delayed);
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), key), expected);
+        assert.equal(await page.evaluate(() => __audios[0].src), "");
+        await page.reload();
+        if (expected) {
+          const saved = JSON.parse(expected);
+          await page.waitForFunction(id => __audios[0]?.src.endsWith(`/synthetic/audio/${id}`) && __audios[0].paused, saved.currentId);
+          assert.deepEqual(await queueSearchRowIds(page), saved.tracks.map(track => track.id));
+        } else {
+          await page.locator('.music-track-table [data-music-track-id="B"] .music-track-title').waitFor();
+          assert.equal(await page.evaluate(() => __audios[0].src), "");
+          assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+        }
+      } finally { delayed.release(); held.delete(delayed); await peer.close(); await page.close(); }
+    });
     await run("playback queue resume leaves the catalogue usable during a slow track read", async () => {
       const page = await newPage({ real: true, accountOwner: owner });
       const delayed = hold(url => url.pathname === "/api/music/tracks/P");

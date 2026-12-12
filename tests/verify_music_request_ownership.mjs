@@ -1729,12 +1729,61 @@ test("initial home restoration still loads the saved track without autoplay", as
   assert.deepEqual(f.state.music.queue.map(item => item.id), ["saved", "home"]);
 });
 
+for (const fault of ["timeout", "network", "server", "mismatch"]) test(`saved track survives a temporary ${fault} failure and retries without autoplay`, async t => {
+  const f = fixture(t, { mode: "home", saved: { trackId: "saved", track: track("saved") } });
+  const key = "fanhao.music.lastTrack";
+  const before = f.preferences.get(key);
+  const initial = f.state.music.queue = [track("home")];
+  const restoring = f.actions.restoreLastTrack();
+  const read = f.requests[0];
+  if (fault === "mismatch") read.resolve(trackData("wrong"));
+  else if (fault === "timeout") read.reject(new DOMException("slow", "TimeoutError"));
+  else if (fault === "network") read.reject(new TypeError("offline"));
+  else read.reject(Object.assign(new Error("unavailable"), { status: 503 }));
+  await restoring;
+  assert.equal(f.preferences.get(key), before);
+  assert.equal(f.state.music.queue, initial);
+  assert.equal(f.state.music.current, null);
+  assert.equal(f.state.music.openingTrackId, "");
+  assert.equal(f.state.music.loading, false);
+  const retry = f.actions.restoreLastTrack();
+  assert.equal(f.requests[1].args[0], "saved");
+  f.requests[1].resolve(trackData("saved"));
+  await retry;
+  assert.deepEqual(f.loads.map(({ track, autoplay }) => [track.id, autoplay]), [["saved", false]]);
+  assert.deepEqual(f.state.music.queue.map(item => item.id), ["saved", "home"]);
+});
+
+for (const outcome of ["found", "missing", "cleared"]) test(`saved track restore ignores another tab's superseded snapshot (${outcome})`, async t => {
+  const f = fixture(t, { mode: "home", saved: { trackId: "saved", track: track("saved") } });
+  const key = "fanhao.music.lastTrack";
+  const initial = f.state.music.queue = [track("home")];
+  const restoring = f.actions.restoreLastTrack();
+  const newer = JSON.stringify({ trackId: "saved", track: { ...track("saved"), title: "Updated" } });
+  if (outcome === "cleared") f.preferences.delete(key);
+  else f.preferences.set(key, newer);
+  if (outcome === "missing") f.requests[0].reject(Object.assign(new Error("gone"), { status: 410 }));
+  else f.requests[0].resolve(trackData("saved"));
+  await restoring;
+  assert.equal(f.preferences.get(key), outcome === "cleared" ? undefined : newer);
+  assert.equal(f.state.music.queue, initial);
+  assert.equal(f.state.music.openingTrackId, "");
+  assert.equal(f.state.music.current, null);
+  assert.deepEqual(f.loads, []);
+  if (outcome !== "cleared") {
+    const retry = f.actions.restoreLastTrack();
+    f.requests[1].resolve(trackData("saved"));
+    await retry;
+    assert.equal(f.state.music.current.id, "saved");
+  }
+});
+
 test("a current restore failure clears only the missing saved preference", async t => {
   const f = fixture(t, { mode: "home", saved: { trackId: "missing", track: track("missing") } });
   const loading = f.actions.loadMusic();
   f.requests[0].resolve(listData());
   await tick();
-  f.requests.find(request => request.method === "getTrack").reject(new Error("missing"));
+  f.requests.find(request => request.method === "getTrack").reject(Object.assign(new Error("missing"), { status: 404 }));
   await loading;
   assert.equal(f.state.music.current, null);
   assert.deepEqual(f.state.music.queue, []);
@@ -1872,7 +1921,7 @@ test("a latest track error remains visible and rejects", async t => {
 test("standalone saved-track restoration keeps its guarded failure recovery", async t => {
   const f = fixture(t, { mode: "home", saved: { trackId: "missing" } });
   const restoring = f.actions.restoreLastTrack();
-  f.requests[0].reject(new Error("missing"));
+  f.requests[0].reject(Object.assign(new Error("missing"), { status: 410 }));
   await restoring;
   assert.equal(f.preferences.get("fanhao.music.lastTrack"), "{}");
   assert.equal(f.state.music.status, "这里还没有音乐，先运行“刷新音乐库”。");
