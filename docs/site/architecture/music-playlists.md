@@ -23,8 +23,11 @@ sources:
   - tests/verify_music_request_ownership.mjs
   - tests/verify_music_reader_requests.mjs
   - tests/verify_android_music_playlist_requests.mjs
+  - tests/verify_android_music_playback_requests.mjs
+  - tests/verify_android_music_transition_requests.mjs
   - tests/verify_music_playback_lifecycle.mjs
   - tests/verify_music_progress_clients.mjs
+  - tests/verify_music_progress_requests.mjs
   - tests/verify_music_progress_order.mjs
   - package.json
 ---
@@ -39,8 +42,10 @@ sources:
 | --- | --- |
 | 播放某张歌单，在该歌单内调整关联队列 | 发送排序请求。只剩部分曲目时也可以提交。 |
 | 保留原队列，浏览另一张歌单 | 浏览操作不会把原队列的排序写给新歌单。 |
-| 从另一个列表加入新曲目，随后回到原歌单 | Web 播放队列和 Android 多选建立的队列都只在本地调整。跨列表混合以后，原歌单也不能接收这份顺序。 |
+| 从另一个列表加入新曲目，随后回到原歌单 | Web 和 Android 都只在本地调整队列。跨列表混合以后，原歌单也不能接收这份顺序。 |
 | 跨列表多选，所选曲目全在队列里 | 没有新增成员，保留原归属。 |
+| Android 恢复上次保存的播放队列 | 只有保存的服务器、账号和歌单来源与当前环境匹配时，才能向该歌单保存顺序。缺少歌单来源的旧记录只能在本地调序。 |
+| Android 歌单读取失败后，从链接加入一首队列外的歌 | 本地队列可以继续播放和调序。由于无法确认该歌属于原歌单，调整后的顺序不再写回。 |
 | 明确从歌单重新开始播放 | 以新选择的歌单确定队列来源。 |
 
 例如，歌单甲的顺序为 A、P、B。正在播放 P 时保留 P，从歌单乙加入 X、Y，再回到甲调整 X 的位置。此时甲应保持 A、P、B。即使服务端会跳过 X、Y，误提交 P、X、Y 也会把 P 提到甲的首位。
@@ -75,6 +80,8 @@ sources:
 ## 播放和进度回执
 
 调整队列时，当前歌曲可以继续播放。播放器按播放代次、音频来源和当前歌曲核对 `play()` 的异步结果。换源、暂停或重新播放后，旧错误不会附到新歌曲。当前播放请求失败时，界面显示错误并允许重试。
+
+Web 在暂停状态下恢复上次位置时，音频元数据和 `timeupdate` 事件只更新预览。仅打开再关闭页面不会占用另一个标签页的进度会话。播放、主动跳转或实际移动音频位置后，本页才能保存进度。主动跳转到零秒或与预览相同的位置也有效。
 
 Web 与 Android 客户端按来源和歌曲串行合并进度。捕获时固定账号、来源和序号，旧请求不能继承切换后的账号。普通请求总并发最多 4 个，最多保留 64 个键和 128 个播放回执。队列满时可另外保留一份当前歌曲的进度，等恢复后有空位再发送。
 

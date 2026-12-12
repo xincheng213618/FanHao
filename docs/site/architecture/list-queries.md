@@ -17,6 +17,10 @@ sources:
   - src/modules/fanhao/server/people/person-detail-service.js
   - src/modules/fanhao/server/people/person-work-year.js
   - src/modules/fanhao/server/works/work-query-service.js
+  - src/modules/fanhao/server/works/work-sorter.js
+  - lib/work-traits.js
+  - public/modules/fanhao/features/collections/collection-page.js
+  - public/modules/fanhao/features/works/work-actions.js
   - src/modules/fanhao/server/works/work-cache-budget.js
   - src/modules/fanhao/server/works/missing-code-search-service.js
   - src/modules/fanhao/server/catalog/ranking-service.js
@@ -26,6 +30,7 @@ sources:
   - src/modules/fanhao/server/user-state/routes.js
   - src/modules/short-videos/server/store.js
   - src/modules/short-videos/server/query-contract.js
+  - src/modules/short-videos/server/list-page-queries.js
   - src/modules/short-videos/server/schema.js
   - src/modules/short-videos/server/library-insights.js
   - src/modules/system/server/access-analytics-service.js
@@ -33,11 +38,16 @@ sources:
   - tests/verify_short_video_collections.mjs
   - tests/verify_person_identity.mjs
   - tests/verify_works_cold_performance.mjs
+  - tests/verify_work_sorting.mjs
+  - tests/verify_work_traits.mjs
+  - tests/verify_fanhao_collection_paging.mjs
+  - tests/verify_fanhao_favorite_updates.mjs
   - tests/verify_work_cache_budget.mjs
   - tests/verify_fanhao_structure.mjs
   - tests/verify_account_personal_state.mjs
   - tests/verify_account_personal_library.mjs
   - tests/verify_short_video_store.mjs
+  - tests/verify_short_video_quality_queries.mjs
   - tests/verify_short_video_like_distribution_worker.mjs
   - tests/verify_access_analytics.mjs
   - package.json
@@ -49,7 +59,7 @@ sources:
 
 | 入口 | 减少的工作 | 复用范围 |
 | --- | --- | --- |
-| 小说 `listBooks` 的阅读列表 | 从阅读状态出发统计符合条件的书籍，减少稀疏状态下的目录遍历。 | 当前请求的计数查询。 |
+| 小说 `listBooks` 的[阅读列表](./novel-lists.md) | 阅读记录较少时，按记录查书，减少目录遍历。 | 同一读快照的计数和符合条件的分页。 |
 | 小说非空作者筛选 | [专用索引](./novel-author-queries.md)定位作者并取页，保留标准并列行序与旧库回退。 | 当前快照核对资格；索引随 v6 迁移安装。 |
 | 小说 `catalog` 的空筛选结果 | 为原分页查询追加恒假条件，省去再次扫描章节标题。 | 当前请求已固定的读快照。 |
 | 小说 `listAuthors` | 复用已有静态汇总，省去后续作者页的三项目录聚合。 | 原汇总缓存与文件、WAL、来源和 schema 校验。 |
@@ -69,27 +79,9 @@ sources:
 
 ## 小说阅读计数
 
-启用 `reading` 时，总数查询由 `novel_reading_state` 驱动，再按书籍主键关联 `novel_books`。阅读状态少于书籍时，计数不必逐本检查整个有效目录；普通目录仍从书籍表计数。
-
-原有 `WHERE EXISTS`、查询参数和 `status = 'ok'` 条件保持。标题等字段的搜索、分类回退和作者去空格匹配也保持原规则；孤立状态及失效书籍不会进入总数。
-
-阅读状态的书籍主键保证每本书最多匹配一次。是否进入阅读列表仍只取决于存在状态记录，不增加进度已解析、章节有效或状态类型的限制。
-
-分页行查询、排序、`sourceRealm`、`listRevision` 和原始 offset 均未改变。计数、列表和汇总沿用同一请求的读快照；外部提交由后续请求观察，读取期间的版本变化仍按原协议处理。
-
-私有稀疏样本包含 18,000 本书和 121 条状态。fixture 对照完整旧响应，并以实际计数访问次数验证状态驱动路径；排序行查询仍走原 SQL。
-
-## 小说章节目录空结果
-
-章节目录先在同一读快照内取得实际筛选总数。总数为零时，原分页条件追加恒假条件，使 SQLite 直接结束空页查询；仍准备语句、绑定原参数并执行，不跳过原输入校验、必需列检查或执行错误。非空查询的 SQL、分页、排序与锚点规则保持，公开书籍章节数继续来自原书籍字段，不用筛选总数替代。
-
-私有两万章的未命中搜索样本中，总数查询仍访问两万份标题，分页查询的标题访问从两万次降至零；每请求的语句准备与执行次数保持。空章节、旧章节数、未知书籍、全目录模式、参数边界和外部提交另有完整旧响应对照；结果属于同一快照，下一请求才观察后续提交。
-
-## 小说作者页汇总
-
-作者分页沿用已有静态汇总缓存，只在数据库及 WAL 文件状态、来源、schema、扫描标记和读取版本保持时复用。首个冷页仍计算总数、分类和来源三项聚合；后续作者页省去这三项扫描，也不会清掉其他列表已预热的汇总。作者计数、分组、排序、分页与近期阅读仍逐请求读取，进度与恢复字段不进入静态缓存。
-
-作者页使用可选的文件状态探测：探测失败或两个文件都无可确认状态时，继续原查询，不复用或登记静态结果。该回退仅处理文件状态探测，SQL 和解析错误仍传播；其他已有汇总与书籍页面的严格探测契约保持。读取期间外部提交、换库或状态变化也不登记旧快照；连接仍按原请求结束关闭。
+- `reading=1` 表示存在阅读记录，可与 `readingStatus` 同时使用。[服务端阅读列表](./novel-lists.md#服务端阅读列表)说明如何区分未读、在读、读完和待确认，以及何时适合按少量阅读记录查书。
+- 目录在同一读快照下筛选和分页。[章节定位](./novel-lists.md#章节定位)说明如何处理空结果和旧书库中不连续的章节序号。
+- 作者页可以复用已校验的静态汇总。分组、排序、分页与近期阅读保持实时，详见[字数榜和作者页](./novel-lists.md#字数榜和作者页)。
 
 ## 短视频清单总数
 
@@ -133,6 +125,10 @@ fixture 比较完整 offset 与游标响应，并验证代表性请求从四次�
 
 ## 收藏与历史页缓存
 
+Web 收到新增收藏的回执后，会按当前排序和筛选重读已加载的范围，保留旧卡片和焦点。若请求 97 条而服务端最多返回 48 条，前两次各取 48 条，第三次只补 1 条。三次读取共用一个截止时间，全部成功后才更新页面。下一页从原始偏移 97 继续。换目录、超时或后续页的总数不一致时，已返回的局部结果不能替换整页。
+
+同时修改两个收藏时，回执先后顺序无法证明哪份文件夹计数更新。收藏页优先采用已发起的列表刷新结果，必要时再读取一次文件夹摘要。读取失败不会重复提交收藏操作。
+
 收藏与历史页沿用原整页 LRU，最多六十四页，并共用 4,096 个页内作品引用的预算，足以保留六十四个普通六十四项页面。作品公开对象仍沿用原 4,096 条独立缓存。超限大页完整返回但不登记，也不挤掉普通页；重复大页需要重新组装。预算按引用数计量，不是堆内存上限。
 
 账号、目录、作品查询版本变化时，原失效流程同步释放整页预算；筛选、排序、分页、预热顺序和公开字段保持。合成两万作品的八次一万六千项请求中，整页保留引用从 128,000 降至零，该样本缓存持有的不同公开对象从 127,022 降至 4,096。普通页、空页、原异常和重试、账号切换及实际路由响应另与完整旧机制对照；旧机制负控应超过页内作品引用预算。
@@ -144,6 +140,8 @@ fixture 比较完整 offset 与游标响应，并验证代表性请求从四次�
 超过单次记录预算或请求键长度的结果完整返回，不截断搜索；淘汰后的前缀按原 SQL 重新查询。二千个不同空前缀的私有样本中，桶数从 2,003 降至 128；五个各一万二千条的来源保留量从六万条降至四万八千条。页内详情仍按原方式批量补齐，已保留的相关前缀继续共享同一作品对象；错误与版本刷新沿原流程处理。
 
 ## 作品详情标签
+
+服务端识别作品特征时，每个本地名称只提取一次用于短标记判断的编号。没有证据或自定义标签时跳过相应集合的分配，各作品的返回值仍可独立修改。大列表按发行日期排序时，若相同日期大量交错，只对日期组排序一次。组内仍按修改时间和标题排列，缺失日期放在最后。不同日期字符串若按本机语言规则比较相等，继续使用原稳定排序。
 
 作品详情显式选择标签点读，保留字段别名、重复标签、独立标签列和完整详情响应。只有确认 `works.id` 为 rowid 别名的原生 SQLite 表才使用该路径，其他结构沿用全库读取；列表、人物页和完整操作回执保持原批量路径。点读结果独立限制为 64 条和 2 MiB 估计保留量，不把部分结果登记成完整分面索引。
 
@@ -168,6 +166,10 @@ LIKE 回退仍按作者、标签、标题的优先顺序填充建议，使用追
 私有实际 SQLite 样本中，标签填满的一次建议查询由四次读取减为三次；作者填满时由四次减为两次，标签 JSON 解析由 160 次减为零。完整返回字段、大小写去重、媒体与作者范围及不足容量继续填充均与旧实现对照。
 
 ## 短视频列表总数
+
+从全部来源按发布时间倒序搜索时，符合全文检索条件且没有附加筛选的请求，可以让总数和当前页共用一次匹配。先按搜索记录的 `video_id` 找到实际视频，按视频表的整数行号去重，再按发布时间、喜欢时间和 ID 倒序取页。只有当前页需要加载完整资料。可见性以视频表为准，重复索引项、孤立记录和越过末页的偏移都不应改变总数。
+
+服务端先核对搜索索引、资料视图和 SQLite 查询计划。无法确认主键查找、旧关联表可能把一部视频展开成多行时，保留兼容查询。匹配的行号只在本次查询中使用，临时空间随匹配视频数增加。
 
 未命中已有快速分页且没有作者筛选、不筛作者删除状态、来源不是观看历史时，总数查询直接使用 `short_videos`，省去资料视图的十二个无关关联。筛选逻辑、绑定参数、分页行查询和排序保持；作者身份、删除状态及观看历史仍从原视图取得。关注条件继续使用原视图的空值回退表达式，保留旧列类型的比较规则。
 
@@ -202,10 +204,13 @@ npm run verify:novel-summary-cache
 npm run verify:short-video-collections
 npm run verify:person-identity
 npm run verify:works-performance
+npm run verify:work-sorting
+npm run verify:fanhao-favorite-browser
 npm run verify:work-cache-budget
 npm run verify:fanhao
 npm run verify:account-folders
 npm run verify:short-video-store
+npm run verify:short-video-quality
 npm run verify:short-video-like-distribution-worker
 npm run verify:access-analytics
 ```
@@ -214,6 +219,9 @@ npm run verify:access-analytics
 | --- | --- |
 | `verify:novel-summary-cache` | 稀疏阅读计数与目录空页的完整旧响应、原错误及访问门槛，作者页三项聚合复用、可选文件探测回退与严格读取恢复、动态进度及外部提交快照；原目录负控应超过空页标题访问预算，保留原汇总、Worker、分页重排和替库场景，仅合成 TXT 与私有数据库。 |
 | `verify:short-video-collections` | 完整旧分页响应、固定读取次数、成员类型和空清单边界、并发快照；附带私有随机端口 HTTP、Worker 与锁等待验证。 |
+| `verify:short-video-quality` | 全文匹配、总数、排序、重复和失效索引项、旧视图回退，并核对宽泛搜索只加载当前页的完整资料。 |
+| `verify:work-sorting` | 发售时间排序、相同日期的并列顺序与重复读取次数。 |
+| `verify:fanhao-favorite-browser` | 收藏变更与迟到响应、连续翻页和服务端分页上限，使用合成数据和隔离浏览器。 |
 | `verify:person-identity` | 实际搜索函数的完整旧响应与按需读取门槛、空显示名、更新/合并/换连接及异常；串联人物目录操作与空人物清理，Python 只操作私有数据库。 |
 | `verify:works-performance` | 当前人物详情、历史、列表查询和呈现服务的完整旧响应；详情分页复用、动态 facets 与显示标志、成功后登记及筛选预算；回退遍历、早停、共享归属、更新和原冷路径 HTTP 响应预算。 |
 | `verify:work-cache-budget` | 原引用预算、人物筛选计费、淘汰、大页回退、账号失效和弱引用释放；番号前缀的记录、桶数与键长上限；收藏/历史整页引用预算、完整旧响应、路由、异常和重试、普通与空页 LRU、版本释放及旧机制负控；只使用合成内存目录、内存 SQLite 及 GC 子进程。 |

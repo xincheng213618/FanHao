@@ -6,6 +6,8 @@ verified_at: 2026-08-30
 sources:
   - start-fanhao.ps1
   - tests/verify_fanhao_startup.ps1
+  - src/modules/short-videos/download-manager/manager_core/server.py
+  - src/modules/short-videos/download-manager/tests/test_runtime_characterization.py
   - src/modules/system/server/status/routes.js
   - src/platform/server/server-host.js
   - src/bootstrap/server-config.js
@@ -81,8 +83,10 @@ Get-Content -LiteralPath ".\logs\fanhao.out.log" -Tail 60
 | 后台就绪检查的退出码 | 含义 |
 | --- | --- |
 | `0` | 新服务已就绪。若直接复用健康服务，也返回 `0`，跳过新进程的等待与计时。 |
-| `1` | 等待期间检测到新进程提前退出。检查输出的日志尾部。 |
-| `2` | 等待超时。启动器会尝试停止本次创建的主服务进程，并说明是否曾观察到它监听端口。 |
+| `1` | 新进程提前退出。先看启动器是否已观察到该进程监听端口，再查日志尾部。能取得 Node 的退出码时，启动器以 `Child exit code` 单独列出。 |
+| `2` | 等待超时。启动器会尝试停止本次创建的主服务进程。若报告无法确认退出，应核对该 PID 和监听端口，避免重复启动。 |
+
+下载管理器单独选择监听端口。源码运行或显式设置了 `DOUYIN_MANAGER_PORT` 时，端口占用会让启动失败。独立打包版未指定端口、默认端口绑定失败时，管理器请求系统分配可用端口。请以本次启动输出的地址为准。隔离测试同样让系统分配端口，并核对管理器返回的临时数据库路径。
 
 ## 管理作业
 

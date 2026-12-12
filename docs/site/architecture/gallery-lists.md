@@ -23,6 +23,8 @@ sources:
   - src/platform/server/archive-image-service.js
   - public/modules/content-index/gallery-page.js
   - public/modules/content-index/gallery-renderer.js
+  - public/modules/media/watchlist.js
+  - tests/verify_web_gallery_requests.mjs
   - android-client/www/platform/content-index/channel-views.js
   - android-client/www/js/cache.js
   - android-client/www/js/image.js
@@ -142,6 +144,14 @@ Android 普通列表追加保留旧条目引用，相同引用的已挂载项跳
 实际 Android 宿主仅为当前来源、账号、路由和已挂载列表发起的续页保留内容，再交给上述列表复用逻辑。重新进入页面、切换筛选或账号仍按原流程重建；旧控件与迟到响应不得取得新页面归属。`verify:android-channel-paging-mount` 从完整应用入口核对卡片创建预算、原请求序列、封面、滚动、焦点和失败恢复，不以自定义宿主代替实际接线。
 
 Android 相册瀑布流沿用条目索引与列数分配，追加到既有列。列数变化、重排、删除、缺少稳定 ID 或客户端分组时仍使用完整重建。漫画分组与相册集合展开保留原有完整渲染规则，不把展开后的集合数用作服务端 offset。
+
+## 影视待看清单
+
+Web 端将待看清单按账号保存在当前站点的 `localStorage` 中。同一电影按影片 ID 去重，电视剧和动漫各按整部剧集的标识去重。每个账号最多保存 200 项。搜索和类型筛选作用于全部已保存项目，每页显示 20 项。
+
+同站点的标签页通过存储事件刷新按钮和清单。其他标签页增删条目时，键盘焦点跟随原影片。原影片不在当前页时，焦点回到搜索框，避免连续按键误删相邻影片。
+
+浏览器提供 Web Locks 时，同账号的编辑依次执行。轮到本页时先确认账号与界面仍然有效，再重读清单并执行点击时显示的操作。部分局域网 HTTP 页面没有 Web Locks，仍使用同步读写。不同浏览器进程可能延迟看到彼此的 `localStorage` 更新。快速同时修改时，即使已取得锁，后写入的一页也可能覆盖先前的更改。
 
 ## Android 漫画详情续页
 
