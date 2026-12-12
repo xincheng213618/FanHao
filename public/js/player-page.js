@@ -1,6 +1,6 @@
 import { createApiClient, addQueryParam } from "./api.js?v=20260701-gallery-merge-01";
 import { isTrustedNetworkFeatureAvailable } from "./client-shell.js?v=20260712-project-refactor-03";
-import { createLatestRequestGate } from "../modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
+import { createLatestRequestGate, readWithTimeout } from "../modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPlaybackTimeLink, createPlaybackTimeLinkControl, parsePlaybackStart } from "./player-time-link.js";
 import { createPlaybackTimeJumpControl } from "./player-time-jump.js";
 import { createPlayerBookmarks } from "./player-bookmarks.js?v=20261113-player-bookmarks-01";
@@ -24,6 +24,7 @@ import {
 } from "../modules/fanhao/work-move-target.js?v=20260816-vr-target-01";
 
 const api = createApiClient();
+const PLAYER_READ_TIMEOUT_MS = 30_000;
 const playInfoRequests = createLatestRequestGate();
 const moveRecoveryRequests = createLatestRequestGate();
 const params = new URLSearchParams(window.location.search);
@@ -295,7 +296,9 @@ els.playbackRate?.addEventListener("change", () => {
 
 window.addEventListener("beforeunload", flushPlaybackProgress);
 els.retrySource.addEventListener("click", () => {
-  if (!els.retrySource.hidden) void load();
+  if (els.retrySource.hidden || els.retrySource.getAttribute("aria-disabled") === "true") return;
+  if (playbackPreparationFailed) void restorePlaybackSnapshot(capturePlaybackSnapshot());
+  else void load();
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") flushPlaybackProgress();
@@ -578,11 +581,13 @@ async function load() {
     : gallery ? `/api/gallery-media/${encodeURIComponent(mediaId)}` : `/api/works/${encodeURIComponent(workId)}`;
   const request = new AbortController();
   startupSourceRead = request;
-  showNotice("正在读取作品", { retry: !els.retrySource.hidden });
-  els.retrySource.setAttribute("aria-disabled", "true");
+  showNotice("正在读取作品", { retry: !els.retrySource.hidden, busy: true });
+  document.documentElement.classList.remove("app-module-loading");
   let details;
   try {
-    const data = await api(sourcePath, { signal: request.signal, cache: "no-store" });
+    const data = await readWithTimeout(request, () => api(sourcePath, { signal: request.signal, cache: "no-store" }), {
+      timeoutMs: PLAYER_READ_TIMEOUT_MS, timeoutMessage: "媒体资料读取超时，请重试"
+    });
     if (startupSourceRead !== request) return;
     details = gallery ? data?.item : data?.work;
     if (!details || typeof details !== "object" || Array.isArray(details)) throw new Error("媒体资料响应不完整");
@@ -592,10 +597,7 @@ async function load() {
     }
     return;
   } finally {
-    if (startupSourceRead === request) {
-      startupSourceRead = null;
-      els.retrySource.removeAttribute("aria-disabled");
-    }
+    if (startupSourceRead === request) startupSourceRead = null;
   }
 
   els.retrySource.hidden = true;
@@ -616,7 +618,6 @@ async function playInitialWorkVideo(disk) {
     const initialSelection = playInfoRequests.begin();
     initialWorkSelection = initialSelection;
     showNotice("正在准备播放");
-    document.documentElement.classList.remove("app-module-loading");
     try {
       await restoreMoveJobEntry();
       if (!initialSelection.isCurrent()) return;
@@ -953,6 +954,7 @@ async function playVideo(video, options = {}) {
   progressDeferredUntilPlayback = options.deferProgress === true
     || (options.resumePosition === undefined && linkPosition > 0);
   const request = playInfoRequests.begin();
+  const retrying = playbackPreparationFailed && currentVideo?.id === video.id;
   resetPlaybackSource();
   stopProgressTimer();
   currentVideo = video;
@@ -961,7 +963,7 @@ async function playVideo(video, options = {}) {
   updateRenderedFileSelection(currentWork);
   updateOpenFileButton();
   updateDeleteLocalButton();
-  showNotice("正在准备播放");
+  showNotice("正在准备播放", { retry: retrying, busy: true });
   els.video.hidden = true;
   els.video.pause();
   els.video.removeAttribute("src");
@@ -982,18 +984,22 @@ async function playVideo(video, options = {}) {
   hidePlaybackControls();
 
   try {
-    const playInfo = currentWork?.diskUsage
-      ? await api(`/api/disk-usage/playinfo?${new URLSearchParams({ drive: video.diskDrive || diskDrive, path: video.diskPath || diskPath })}`, { signal: request.signal })
-      : await api(`/api/playinfo/${encodeURIComponent(video.id)}${mediaId ? "?source=gallery" : ""}`, { signal: request.signal });
+    const path = currentWork?.diskUsage
+      ? `/api/disk-usage/playinfo?${new URLSearchParams({ drive: video.diskDrive || diskDrive, path: video.diskPath || diskPath })}`
+      : `/api/playinfo/${encodeURIComponent(video.id)}${mediaId ? "?source=gallery" : ""}`;
+    const playInfo = await request.read(() => api(path, { signal: request.signal }), {
+      timeoutMs: PLAYER_READ_TIMEOUT_MS, timeoutMessage: "播放信息读取超时，请重试"
+    });
     if (!request.isCurrent()) return;
+    if (typeof playInfo?.streamUrl !== "string" || !playInfo.streamUrl.trim()) throw new Error("播放信息不完整，请重试");
     currentPlayInfo = playInfo;
     setPlaybackStatus("准备中");
     setVideoSourceAt(resumePosition, { autoPlay: options.autoPlay !== false });
     startProgressTimer();
   } catch (error) {
-    if (!request.isCurrent()) return;
+    if (!request.isCurrent() || error?.code === "ACCOUNT_CHANGED") return;
     playbackPreparationFailed = true;
-    showNotice(error.message || "播放失败");
+    showNotice(error.message || "播放失败", { retry: true });
   } finally {
     request.finish();
   }
@@ -1056,6 +1062,7 @@ function setVideoSourceAt(position, options = {}) {
   els.video.hidden = false;
   if (els.playbackRate) els.playbackRate.hidden = false;
   els.notice.hidden = true;
+  els.retrySource.hidden = true;
   timeLinkControl.setAvailable(true);
   timeJumpControl.setAvailable(true);
   bookmarks.setAvailable(true);
@@ -2895,9 +2902,11 @@ function isLocalFileOpenAvailable() {
   return canManageWebLibrary() && isTrustedNetworkFeatureAvailable();
 }
 
-function showNotice(message, { retry = false } = {}) {
+function showNotice(message, { retry = false, busy = false } = {}) {
   els.noticeMessage.textContent = message;
   els.retrySource.hidden = !retry;
+  if (busy && retry) els.retrySource.setAttribute("aria-disabled", "true");
+  else els.retrySource.removeAttribute("aria-disabled");
   els.notice.hidden = false;
   els.video.hidden = true;
   bookmarks.setAvailable(false);

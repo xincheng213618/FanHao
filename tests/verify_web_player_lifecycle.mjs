@@ -135,11 +135,19 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
   const base = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch({ executablePath, headless: true,
     args: ["--no-proxy-server", "--host-resolver-rules=MAP fanhao.example.test 127.0.0.1"] });
-  const hold = (id, payload, status = 200) => {
-    let release, requestedResolve;
-    const gate = { path: `/api/playinfo/${id}`, payload, status, used: false, promise: new Promise(resolve => { release = resolve; }), requested: new Promise(resolve => { requestedResolve = resolve; }), requestedResolve: () => requestedResolve(), release: () => { held.delete(gate); release(); } };
+  const holdPath = (path, payload, status = 200) => {
+    const response = Promise.withResolvers(), request = Promise.withResolvers();
+    const gate = {
+      path, payload, status, used: false, promise: response.promise, requestedResolve: request.resolve,
+      get requested() {
+        const timer = setTimeout(() => request.reject(new Error(`No request for ${path}`)), 10_000);
+        return request.promise.finally(() => clearTimeout(timer));
+      },
+      release() { held.delete(gate); response.resolve(); }
+    };
     held.add(gate); return gate;
   };
+  const hold = (id, payload, status) => holdPath(`/api/playinfo/${id}`, payload, status);
   const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
   async function open(ignoreAbort = true, query = "", { waitForSource = true, waitForShell = true, beforeNavigate, context = browser, origin = base } = {}) {
     const page = await context.newPage();
@@ -2197,6 +2205,82 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       } finally { release.resolve(); await page.close(); }
     });
 
+    for (const [source, endpoint, location] of [
+      ["work", "/api/works/fixture-work", ""],
+      ["gallery", "/api/gallery-media/media-fixture", "&mediaId=media-fixture"],
+      ["disk", "/api/disk-usage/item", "&diskDrive=Q&diskPath=fixture%2FB.mp4"]
+    ]) await run(`player read recovers a stalled ${source} source before any selection`, async () => {
+      const old = holdPath(endpoint, { error: "retired source" }, 503);
+      const page = await open(true, `&videoId=B&t=86.75${location}`, {
+        waitForShell: false, waitForSource: false, beforeNavigate: page => page.clock.install()
+      });
+      try {
+        await old.requested;
+        assert.equal(await page.locator("#playerNoticeMessage").isVisible(), true, "show the reading status while the initial response is pending");
+        await page.clock.fastForward(30_001);
+        await page.locator("#playerNoticeMessage").filter({ hasText: "超时" }).waitFor({ timeout: 3500 });
+        assert.equal(await page.evaluate(() => document.documentElement.classList.contains("app-module-loading")), false);
+        const originalUrl = page.url();
+        await page.getByRole("button", { name: "重试读取" }).press("Enter");
+        await sourceIs(page, "B");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.equal(await page.locator("#playerVideo").evaluate(video => video.currentTime), 86.75);
+        assert.equal(page.url(), originalUrl);
+      } finally { old.release(); await page.close(); }
+    });
+
+    await run("player read retries a stalled play-info without waiting for the obsolete response", async () => {
+      const old = hold("B", info("obsolete"));
+      const retry = hold("B", info("B"));
+      const page = await open(true, "&videoId=B&t=86.75", {
+        waitForShell: false, waitForSource: false, beforeNavigate: page => page.clock.install()
+      });
+      try {
+        await old.requested;
+        await page.clock.fastForward(30_001);
+        await page.locator("#playerNoticeMessage").filter({ hasText: "超时" }).waitFor({ timeout: 3500 });
+        assert.equal(await page.evaluate(() => __readSignals[0].aborted), true);
+        const button = page.getByRole("button", { name: "重试读取" });
+        const originalUrl = page.url();
+        await button.press("Enter");
+        await retry.requested;
+        await button.evaluate(node => { node.click(); node.click(); });
+        assert.equal(await button.getAttribute("aria-disabled"), "true");
+        assert.equal(await button.evaluate(node => node === document.activeElement), true);
+        assert.equal(await page.evaluate(() => __readSignals.length), 2);
+        retry.release();
+        await sourceIs(page, "B");
+        assert.equal(await page.evaluate(() => __progressSends.length), 0);
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        old.release();
+        await page.waitForFunction(() => __readFinished.length === 2);
+        await tick(page);
+        assert.deepEqual(await page.locator("#playerVideo").evaluate(video => [video.src.endsWith("/synthetic/B"), video.currentTime, __media.plays.length]),
+          [true, 86.75, 1], "late play-info must not override a successful retry of the same file");
+        assert.equal(await page.locator("#playerNotice").isVisible(), false);
+        assert.equal(page.url(), originalUrl);
+      } finally { old.release(); retry.release(); await page.close(); }
+    });
+
+    await run("player read rejects a missing stream and retries the paused comparison in place", async () => {
+      const page = await open();
+      const invalid = hold("B", { mode: "direct", streamUrl: "  " });
+      try {
+        const video = page.locator("#playerVideo");
+        await video.evaluate(node => { __emitMedia("loadedmetadata"); node.pause(); node.currentTime = 211.75; });
+        await page.getByRole("checkbox", { name: "按当前时间切换" }).check();
+        await choose(page, "B");
+        await invalid.requested;
+        invalid.release();
+        await page.locator("#playerNoticeMessage").filter({ hasText: "不完整" }).waitFor({ timeout: 3500 });
+        await page.getByRole("button", { name: "重试读取" }).click();
+        await sourceIs(page, "B");
+        await page.evaluate(() => __emitMedia("loadedmetadata"));
+        assert.deepEqual(await video.evaluate(node => [node.currentTime, node.paused]), [211.75, true]);
+        assert.equal(await page.evaluate(() => __progressSends.some(write => write.path.endsWith("/B"))), false);
+      } finally { invalid.release(); await page.close(); }
+    });
+
     await run("player startup retires a held source retry on page return", async () => {
       let reads = 0;
       const old = Promise.withResolvers(), release = Promise.withResolvers();
@@ -2987,11 +3071,11 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       try {
         await choose(page, "B"); await old.requested;
         await choose(page, "C"); await sourceIs(page, "C");
-        assert.equal(await page.evaluate(() => __readSignals.at(-2).aborted), true, "the superseded read receives AbortSignal");
         old.release();
         await page.waitForFunction(() => __readFinished.some(url => url.includes("/api/playinfo/B")));
         await tick(page);
         assert.equal(await page.locator("#playerVideo").evaluate(video => video.src.endsWith("/synthetic/C")), true, "late play-info must not replace the selected source");
+        assert.equal(await page.evaluate(() => __readSignals.at(-2).aborted), true, "the superseded read receives AbortSignal");
         assert.equal(await page.locator("#playerNotice").isVisible(), false, "late failures must not hide the current player");
         assert.match(await page.locator(".player-file-button.active").textContent(), /Video C/);
       } finally { old.release(); await page.close(); }
@@ -3797,7 +3881,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       { name: "player cleanup retry ignores a late poll receipt", marker: "      controller.signal.throwIfAborted();\n      job = requireMoveJob", replacement: "      job = requireMoveJob", failure: /a retired migration receipt must not replace the remembered status/ },
       { name: "player move recovery retires a late remembered job lookup", marker: "  startupWorkInterrupted ||= Boolean(initialWorkSelection?.isCurrent());\n", replacement: "", failure: /must wait for refreshed work details before play-info/ },
       { name: "player move recovery retires a late completed work refresh", marker: "await applyCompletedMoveJob(job, request.signal);", replacement: "await applyCompletedMoveJob(job);", failure: /a retired completed work refresh must not replace/ },
-      { name: "latest play-info ignores abort old success", marker: "if (!request.isCurrent()) return;", replacement: "", failure: /late play-info must not replace/ },
+      { name: "latest play-info ignores abort old success", marker: "const request = playInfoRequests.begin();", replacement: "const request = createLatestRequestGate().begin();", failure: /late play-info must not replace/ },
       { name: "metadata belongs to latest file", marker: "const sourceEvents = { once: true, signal: controller.signal };", replacement: "const sourceEvents = { once: true };", failure: /replaced source must not apply/ },
       { name: "old success cannot clear latest play error", marker: " && attemptId === playbackAttempt", replacement: "", failure: /earlier success must not clear/ },
       { name: "pending direct keyboard seeks", marker: "const seekTarget = pendingSourcePosition ?? target;", replacement: "const seekTarget = target;", failure: /pending keyboard seeks must accumulate/ },
