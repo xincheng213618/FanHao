@@ -1334,6 +1334,130 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await page.locator('.gallery-search').inputValue(), title);
       } finally { releaseSummaryGates(search, episodes); await page.close(); }
     });
+    async function holdWatchlistWrites(page, key) {
+      await page.evaluate(key => new Promise((ready, reject) => {
+        navigator.locks.request(key, () => new Promise(release => {
+          window.__releaseWatchlist = release;
+          ready();
+        })).catch(reject);
+      }), key);
+      return () => page.evaluate(async key => {
+        window.__releaseWatchlist();
+        await navigator.locks.request(key, () => {});
+      }, key);
+    }
+    await run('media watchlist merges concurrent additions and removals under the account lock', async () => {
+      const owner = 'account:watch-merge', key = `fanhao.media.watchlist.v1:${owner}`;
+      const films = Array.from({ length: 5 }, (_, index) => ({
+        ...listItem(`merge-${index}`), type: 'movie', mediaKind: 'movie', title: `Merge ${index}`, coverUrl: ''
+      }));
+      collectionShelf = () => ({ mode: 'media', items: films, total: films.length, facets: {} });
+      const context = await browser.newContext({ extraHTTPHeaders: { 'X-Fixture-Owner': owner } });
+      try {
+        const [first, second] = await Promise.all([context.newPage(), context.newPage()]);
+        for (const page of [first, second]) page.on('pageerror', error => faults.push(error.message));
+        await Promise.all([first, second].map(page => page.goto(`${base}/media`)));
+        const add = (page, index) => page.getByRole('button', { name: `加入待看 · Merge ${index}`, exact: true }).click();
+        const saved = page => page.evaluate(key => JSON.parse(localStorage.getItem(key) || '[]').map(item => item.id).sort(), key);
+        const seed = indexes => second.evaluate(({ key, items }) => {
+          const stored = JSON.parse(localStorage.getItem(key) || '[]');
+          localStorage.setItem(key, JSON.stringify([...stored, ...items]));
+        }, { key, items: indexes.map(index => ({ kind: 'movie', id: films[index].id, title: films[index].title })) });
+        const release = await holdWatchlistWrites(first, key);
+        await Promise.all([add(first, 0), add(second, 1)]);
+        assert.deepEqual(await saved(first), [], 'neither tab may overwrite an in-flight watchlist update');
+        // Simulate an in-flight save of one requested film plus a different title.
+        await seed([0, 2]);
+        await first.getByRole('button', { name: '已加入待看 · Merge 0', exact: true }).waitFor();
+        await release();
+        await first.getByRole('button', { name: '已加入待看 · Merge 1', exact: true }).waitFor();
+        assert.deepEqual(await saved(first), ['merge-0', 'merge-1', 'merge-2'], 'queued additions re-read the list without reversing a displayed add');
+
+        await first.getByRole('button', { name: '待看清单', exact: true }).click();
+        const panel = first.getByRole('dialog', { name: '本机待看清单' });
+        const unlock = await holdWatchlistWrites(first, key);
+        await Promise.all([panel.getByRole('button', { name: '移出待看 · Merge 0', exact: true }).click(), add(second, 3)]);
+        assert.deepEqual(await saved(first), ['merge-0', 'merge-1', 'merge-2'], 'dialog removal shares the card lock');
+        await seed([4]);
+        await panel.getByRole('link', { name: 'Merge 4' }).waitFor();
+        const search = panel.getByRole('searchbox');
+        await search.fill('Merge');
+        await unlock();
+        await panel.getByRole('link', { name: 'Merge 3' }).waitFor();
+        await panel.getByRole('link', { name: 'Merge 0' }).waitFor({ state: 'detached' });
+        const expected = ['merge-1', 'merge-2', 'merge-3', 'merge-4'];
+        assert.deepEqual(await saved(first), expected, 'a re-rendered row still removes only the originally selected film');
+        assert.equal(await search.evaluate(input => input === document.activeElement), true, 'a delayed removal must not steal focus');
+        const fresh = await context.newPage();
+        await fresh.goto(`${base}/media`);
+        assert.deepEqual(await saved(fresh), expected);
+      } finally { collectionShelf = null; await context.close(); }
+    });
+    await run('media watchlist drops queued edits from retired dialogs and account sessions', async () => {
+      const owner = 'account:watch-session', key = `fanhao.media.watchlist.v1:${owner}`;
+      const film = { ...listItem('session'), type: 'movie', mediaKind: 'movie', title: 'Session Film', coverUrl: '' };
+      collectionShelf = () => ({ mode: 'media', items: [film], total: 1, facets: {} });
+      const page = await newPage({ real: true, route: '/media', accountOwner: owner, waitReady: false });
+      try {
+        const trigger = page.getByRole('button', { name: '待看清单', exact: true });
+        const panel = page.getByRole('dialog', { name: '本机待看清单' });
+        const toggle = page.locator('.gallery-watch-toggle');
+        const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)).map(item => item.id), key);
+        const releaseAdd = await holdWatchlistWrites(page, key);
+        await toggle.click();
+        await trigger.click();
+        assert.equal(await panel.getByRole('link').count(), 0);
+        await releaseAdd();
+        await panel.getByRole('link', { name: film.title }).waitFor();
+        const releaseRemoval = await holdWatchlistWrites(page, key);
+        await panel.getByRole('button', { name: `移出待看 · ${film.title}` }).click();
+        await page.keyboard.press('Escape');
+        await panel.waitFor({ state: 'hidden' });
+        await trigger.click();
+        await releaseRemoval();
+        assert.deepEqual(await saved(), ['session'], 'a closed dialog cannot remove a film from the reopened list');
+        await page.keyboard.press('Escape');
+        await panel.waitFor({ state: 'hidden' });
+        const releaseSession = await holdWatchlistWrites(page, key);
+        await toggle.click();
+        await page.evaluate(async owner => {
+          const { publishWebAccountChange } = await import('/platform/accounts/session-context.js');
+          publishWebAccountChange('account:watch-away');
+          publishWebAccountChange(owner);
+        }, owner);
+        await releaseSession();
+        assert.deepEqual(await saved(), ['session'], 'returning to the same owner must not revive an old session action');
+      } finally { collectionShelf = null; await page.close(); }
+    });
+    await run('media watchlist reports denied locks and stays synchronous when Web Locks are absent', async () => {
+      const owner = 'account:watch-unlocked', key = `fanhao.media.watchlist.v1:${owner}`;
+      const film = { ...listItem('unlocked'), type: 'movie', mediaKind: 'movie', title: 'Unlocked Film', coverUrl: '' };
+      collectionShelf = () => ({ mode: 'media', items: [film], total: 1, facets: {} });
+      const page = await newPage({ real: true, route: '/media', accountOwner: owner, waitReady: false });
+      try {
+        const toggle = page.locator('.gallery-watch-toggle');
+        await page.evaluate(() => {
+          Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+            request: () => Promise.reject(new DOMException('Fixture denied', 'SecurityError'))
+          } });
+        });
+        await toggle.click();
+        await page.getByText('待看清单保存失败，请检查浏览器存储。', { exact: true }).waitFor();
+        assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null, 'denial must not retry outside the lock');
+        const added = await toggle.evaluate((button, key) => {
+          Object.defineProperty(navigator, 'locks', { value: undefined });
+          button.click();
+          return [button.getAttribute('aria-pressed'), JSON.parse(localStorage.getItem(key)).map(item => item.id)];
+        }, key);
+        assert.deepEqual(added, ['true', ['unlocked']]);
+        await page.getByRole('button', { name: '待看清单', exact: true }).click();
+        const removed = await page.getByRole('button', { name: `移出待看 · ${film.title}` }).evaluate((button, key) => {
+          button.click();
+          return JSON.parse(localStorage.getItem(key));
+        }, key);
+        assert.deepEqual(removed, []);
+      } finally { collectionShelf = null; await page.close(); }
+    });
     await run('media watchlist saves movies and whole series from the catalog at 320px', async () => {
       const movie = { ...listItem('Movie'), type: 'movie', mediaKind: 'movie', title: 'Synthetic Film' };
       const seriesKey = 'fixture-series', title = 'Synthetic Series';
@@ -1366,6 +1490,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await seriesCard.getByRole('button', { name: `加入待看 · ${title}` }).click();
         assert.equal(page.url(), before);
         assert.equal(await movies.getByRole('button', { name: `已加入待看 · ${movie.title}` }).getAttribute('aria-pressed'), 'true');
+        await seriesCard.getByRole('button', { name: `已加入待看 · ${title}` }).waitFor();
         await page.reload();
         await movies.getByRole('button', { name: `已加入待看 · ${movie.title}` }).waitFor();
         await trigger.press('Enter');
@@ -1376,6 +1501,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(player.searchParams.get('mediaId'), 'Movie');
         assert.equal(player.searchParams.get('returnTo'), '/media?sort=title');
         await panel.getByRole('button', { name: `移出待看 · ${movie.title}` }).press('Enter');
+        await filmLink.waitFor({ state: 'detached' });
         assert.equal(await filmLink.count(), 0);
         await page.keyboard.press('Escape');
         await panel.waitFor({ state: 'hidden' });
@@ -1413,25 +1539,28 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
           mounted = await buttons.count();
         }
         const reads = countRequests(url => url.pathname.startsWith('/api/'));
-        const result = await buttons.evaluateAll((controls, key) => {
+        const result = await buttons.evaluateAll(async (controls, key) => {
           const [first, external, third] = controls;
-          const observer = new MutationObserver(() => {});
+          const pending = [];
+          const observer = new MutationObserver(records => pending.push(...records));
           observer.observe(document.querySelector('#workGrid'), { childList: true, attributes: true, subtree: true,
             attributeFilter: ['aria-label', 'aria-pressed'] });
           const state = button => [button.getAttribute('aria-pressed'), button.textContent, button.getAttribute('aria-label')];
-          const records = () => observer.takeRecords().filter(record => record.target.classList.contains('gallery-watch-toggle'));
+          const change = async button => {
+            button.click();
+            await navigator.locks.request(key, () => {});
+            return [...pending.splice(0), ...observer.takeRecords()].filter(record => record.target.classList.contains('gallery-watch-toggle'));
+          };
           const toggles = [];
           first.focus();
           try {
             for (let index = 0; index < 5; index++) {
-              first.click();
-              const changes = records();
+              const changes = await change(first);
               toggles.push({ writes: changes.length, targetOnly: changes.every(record => record.target === first), state: state(first) });
             }
             const externalId = JSON.parse(external.dataset.mediaWatchKey)[1];
             localStorage.setItem(key, JSON.stringify([{ kind: 'movie', id: externalId, title: external.dataset.mediaWatchTitle }]));
-            third.click();
-            const reconciled = records();
+            const reconciled = await change(third);
             return { toggles, focused: document.activeElement === first, reconciled: reconciled.length,
               changed: [...new Set(reconciled.map(record => record.target.dataset.mediaWatchTitle))],
               states: [first, external, third].map(state), storage: JSON.parse(localStorage.getItem(key)).map(item => item.id) };
@@ -1559,12 +1688,14 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await first.waitForFunction(() => window.__watchStorageEvents === 1);
         assert.equal(await firstToggle.getAttribute('aria-pressed'), 'false');
         await firstToggle.click();
+        await first.locator('.gallery-watch-toggle[aria-pressed="true"]').waitFor();
         assert.equal(await firstToggle.getAttribute('aria-pressed'), 'true', 'the displayed add action must keep the film saved');
 
         await secondToggle.click();
         await first.waitForFunction(() => window.__watchStorageEvents === 2);
         assert.equal(await firstToggle.getAttribute('aria-pressed'), 'true');
         await firstToggle.click();
+        await first.locator('.gallery-watch-toggle[aria-pressed="false"]').waitFor();
         assert.equal(await firstToggle.getAttribute('aria-pressed'), 'false', 'the displayed remove action must keep the film removed');
       } finally { collectionShelf = null; await context.close(); }
     });

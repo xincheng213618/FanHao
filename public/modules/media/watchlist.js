@@ -40,6 +40,15 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
     paintControls(items);
   }
 
+  async function edit(scope, current, change, failed) {
+    // Recheck the owner and read the latest list only after earlier tabs have finished writing.
+    const apply = () => { if (current()) change(read(scope)); };
+    try {
+      if (navigator.locks?.request) await navigator.locks.request(STORAGE_PREFIX + scope.owner, apply);
+      else apply(); // Web Locks may be unavailable on a local HTTP origin.
+    } catch { if (current()) failed(); }
+  }
+
   function paintControls(items) {
     for (const button of root.querySelectorAll("[data-media-watch-key]")) paint(button, items.has(button.dataset.mediaWatchKey));
   }
@@ -76,12 +85,12 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
     button.dataset.mediaWatchTitle = item.title;
     try { paint(button, read(scope).has(item.key)); }
     catch { paint(button, false); }
+    const current = () => button.isConnected && owns(scope);
     button.addEventListener("click", () => {
-      if (!button.isConnected || !owns(scope)) return;
-      try {
-        const stored = read(scope);
-        const save = button.getAttribute("aria-pressed") !== "true";
-        // Another tab's storage event may still be queued when the user clicks.
+      if (!current()) return;
+      // Keep the displayed action even if another tab repaints this button while waiting.
+      const save = button.getAttribute("aria-pressed") !== "true";
+      edit(scope, current, stored => {
         if (save === stored.has(item.key)) paintControls(stored);
         else {
           if (save && stored.size >= LIMIT) {
@@ -95,7 +104,8 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
           write(scope, items);
         }
         report("");
-      } catch { report("待看清单保存失败，请检查浏览器存储。"); }
+        dialog?.refresh(true);
+      }, () => report("待看清单保存失败，请检查浏览器存储。"));
     });
     return button;
   }
@@ -195,13 +205,19 @@ export function createMediaWatchlist({ root, isBrowsing, destination }) {
       remove.setAttribute("aria-label", `移出待看 · ${item.title}`);
       remove.addEventListener("click", () => {
         if (!current() || !entry.isConnected) return;
-        try {
-          const items = new Map(read(scope));
+        edit(scope, current, stored => {
+          if (!stored.has(item.key)) {
+            paintControls(stored);
+            refresh(true);
+            return;
+          }
+          const items = new Map(stored);
           items.delete(item.key);
           write(scope, items);
+          if (document.activeElement !== remove) { refresh(true); return; }
           refresh();
           (list.children[Math.min(index, list.children.length - 1)]?.querySelector("button") || input).focus({ preventScroll: true });
-        } catch { status.textContent = "移除失败，请检查浏览器存储。"; }
+        }, () => { status.textContent = "移除失败，请检查浏览器存储。"; });
       });
       entry.append(link, type, remove);
       return entry;
