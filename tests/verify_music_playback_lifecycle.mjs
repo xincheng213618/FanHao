@@ -16,6 +16,8 @@ function createFixture(t, { page = false } = {}) {
   const attempts = [];
   const errors = [];
   const timers = new Map();
+  const mediaActions = new Map();
+  const windowListeners = new Map();
   const events = { play: 0, pause: 0 };
   let nextTimer = 1;
   class ControlledAudio {
@@ -41,7 +43,7 @@ function createFixture(t, { page = false } = {}) {
     }
     play() {
       this.paused = false;
-      return new Promise((resolve, reject) => attempts.push({ source: this.src, resolve, reject }));
+      return new Promise((resolve, reject) => attempts.push({ audio: this, source: this.src, resolve, reject }));
     }
     pause() {
       this.paused = true;
@@ -55,7 +57,8 @@ function createFixture(t, { page = false } = {}) {
   globalThis.window = {
     location: { href: "http://music-fixture.invalid/music/library" },
     localStorage: { getItem() { return null; }, setItem() {} },
-    addEventListener() {},
+    navigator: { mediaSession: { setActionHandler(name, handler) { mediaActions.set(name, handler); } } },
+    addEventListener(name, handler) { windowListeners.set(name, handler); },
     requestAnimationFrame() { return 0; },
     cancelAnimationFrame() {},
     setTimeout(callback) { const id = nextTimer++; timers.set(id, callback); return id; },
@@ -79,7 +82,7 @@ function createFixture(t, { page = false } = {}) {
     }
   });
   const fixture = {
-    state, player, attempts, errors, timers, events,
+    state, player, attempts, errors, timers, events, mediaActions, windowListeners,
     get audio() { return player.getAudio(); },
     load(id, autoplay = true, streamUrl = `/fixture/${id}.mp3`) {
       const track = { id, title: id, streamUrl, durationMs: 180000 };
@@ -122,6 +125,51 @@ test("a cancelled autoplay cannot leave its error on a new paused route track", 
   assert.equal(fixture.state.music.playbackError, "", "the actual page error state must belong to B");
   assert.equal(fixture.state.music.playing, false);
 });
+
+for (const [command, expectedTracks] of [
+  ["Space", ["A"]], ["MediaSession pause", ["A"]], ["pause then play", ["A", "B"]],
+  ["new selection", ["A", "C"]], ["natural end", ["A", "B"]]
+]) {
+  test(`a pending song switch respects the latest playback command: ${command}`, async t => {
+    const f = createFixture(t, { page: true });
+    f.page.applyRouteState({ musicMode: "library" });
+    await f.page.openTrack("A");
+    const audio = f.attempts[0].audio;
+    assert.equal(audio.paused, false);
+    const opening = f.page.openTrack("B");
+    assert.equal(f.state.music.openingTrackId, "B");
+    if (command === "Space") f.windowListeners.get("keydown")({ code: "Space", preventDefault() {} });
+    else if (command === "natural end") {
+      audio.ended = true;
+      audio.pause();
+      audio.emit("ended");
+    } else f.mediaActions.get("pause")();
+    assert.equal(audio.paused, true);
+    if (command === "pause then play") f.mediaActions.get("play")();
+    if (command === "new selection") await f.page.openTrack("C");
+    await opening;
+    assert.equal(f.state.music.current.id, command === "new selection" ? "C" : "B");
+    assert.equal(f.state.music.openingTrackId, "");
+    assert.deepEqual(f.attempts.map(attempt => new URL(attempt.source).pathname), expectedTracks.map(id => `/fixture/${id}.mp3`));
+    assert.equal(audio.paused, expectedTracks.length === 1);
+  });
+}
+
+for (const previous of ["no previous song", "paused A"]) {
+  test(`MediaSession play targets the pending song with ${previous}`, async t => {
+    const f = createFixture(t, { page: true });
+    f.page.applyRouteState({ musicMode: "library" });
+    f.state.music.queue = [{ id: "A" }, { id: "B" }];
+    if (previous === "paused A") await f.page.openTrack("A", { autoplay: false });
+    const opening = f.page.openTrack("B", { autoplay: false });
+    f.mediaActions.get("play")();
+    assert.equal(f.state.music.openingTrackId, "B", "play must not replace the requested song with the queue head");
+    assert.equal(f.attempts.length, 0, "play must not restart the previous song");
+    await opening;
+    assert.equal(f.state.music.current.id, "B");
+    assert.deepEqual(f.attempts.map(attempt => new URL(attempt.source).pathname), ["/fixture/B.mp3"]);
+  });
+}
 
 test("late old autoplay failure cannot overwrite a newer successful play", async t => {
   const fixture = createFixture(t);

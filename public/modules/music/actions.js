@@ -59,6 +59,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   let queueEditRevision = 0;
   let trackOpenGeneration = 0;
   let trackOpenController = null;
+  let trackOpenAutoplay = false;
   let trackOpenRestoreOwner = null;
   let trackOpenQueueSelection = null;
   let navigationGeneration = 0;
@@ -241,6 +242,7 @@ export function createMusicActions({ state, api, player, view, router, showError
 
   function releaseTrackOpen() {
     trackOpenController = null;
+    trackOpenAutoplay = false;
     trackOpenRestoreOwner = null;
     trackOpenQueueSelection = null;
   }
@@ -672,6 +674,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     trackOpenController?.abort();
     const controller = new AbortController();
     trackOpenController = controller;
+    trackOpenAutoplay = options.autoplay !== false;
     trackOpenRestoreOwner = restoring ? restoreOwner || request : null;
     trackOpenQueueSelection = options.queueSelection || null;
     const isCurrent = () => {
@@ -756,7 +759,7 @@ export function createMusicActions({ state, api, player, view, router, showError
       music().queue = [data.track];
     }
     if (!resumedSavedQueue) rememberLastTrack(data.track);
-    player.load(data.track, options.autoplay !== false);
+    player.load(data.track, trackOpenAutoplay);
     releaseTrackOpen();
     view.setTrackOpeningState("");
     if (state.activeView === "music") {
@@ -1071,15 +1074,24 @@ export function createMusicActions({ state, api, player, view, router, showError
   }
 
   function togglePlayback() {
+    setPlayback(!music()?.current || player.getAudio().paused);
+  }
+
+  function setPlayback(playing) {
     ensureMusicState(state);
+    // Only an explicit command changes the pending selection. The outgoing
+    // track can pause naturally at its end while the next detail is loading.
+    if (trackOpenController) {
+      trackOpenAutoplay = playing;
+      if (playing) return;
+    }
     if (!music().current) {
       const first = music().queue[0];
-      if (first) openTrack(first.id, { autoplay: true }).catch(showError);
+      if (playing && first) openTrack(first.id, { autoplay: true }).catch(showError);
       return;
     }
-    const audio = player.getAudio();
-    if (audio.paused) player.play();
-    else player.pause();
+    if (playing) player.play();
+    else if (!player.getAudio().paused) player.pause();
   }
 
   function setPlaybackSpeed(value) {
@@ -2442,6 +2454,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     removeTrackFromQueue,
     clearQueueAfterCurrent,
     togglePlayback,
+    setPlayback,
     setPlaybackSpeed,
     setSleepTimer,
     toggleShuffleMode,

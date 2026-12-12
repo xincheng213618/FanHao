@@ -135,14 +135,8 @@ export function createMusicPage(deps) {
         setLyricFollowButtonsVisible(false);
         updateLyricHighlight(true);
       },
-      onMediaPlay: () => {
-        if (!state.music.current) actions.togglePlayback();
-        else player.play();
-      },
-      onMediaPause: () => {
-        const audio = player.getAudio();
-        if (!audio.paused) audio.pause();
-      },
+      onMediaPlay: () => actions.setPlayback(true),
+      onMediaPause: () => actions.setPlayback(false),
       onMediaPrev: () => actions.playAdjacent(-1, { autoplay: true }).catch(showError),
       onMediaNext: () => actions.playAdjacent(1, { autoplay: true, wrap: state.music.repeat === "all" }).catch(showError),
       onMediaSeekBackward: (offset) => { player.seekRelative(-offset); void actions.claimProgressOwner(); },

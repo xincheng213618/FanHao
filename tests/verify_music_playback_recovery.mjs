@@ -122,6 +122,25 @@ export async function runMusicPlaybackRecoveryFixture({ casePattern = "", source
           "a staged queue must retain track updates confirmed before it opens");
       } finally { held.release(); await page.close(); }
     });
+    await run("pending library track selection respects a manual pause", async () => {
+      const page = await newPage(), held = holdRequest(heldDetails, "B");
+      const libraryTrack = id => page.locator(`.music-track-table [data-music-track-id="${id}"] .music-track-title`);
+      const controls = page.locator(".music-player-controls");
+      try {
+        await libraryTrack("A").click();
+        await page.waitForFunction(() => __audios[0].readyState >= 1 && !__audios[0].paused);
+        await libraryTrack("B").click(); await held.requested;
+        await controls.getByRole("button", { name: "暂停", exact: true }).click();
+        await page.waitForFunction(() => __audios[0].paused && !fixture.state.music.playing);
+        assert.equal(await page.evaluate(() => fixture.state.music.openingTrackId), "B");
+        held.release();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "B" && __audios[0].readyState >= 1);
+        assert.deepEqual(await page.evaluate(() => [__audios[0].paused, fixture.state.music.playing]), [true, false],
+          "the new song must stay paused when its detail arrives after a manual pause");
+        await controls.getByRole("button", { name: "播放", exact: true }).click();
+        await page.waitForFunction(() => fixture.state.music.current?.id === "B" && !__audios[0].paused && fixture.state.music.playing);
+      } finally { held.release(); await page.close(); }
+    });
     await run("pending library track selection survives the previous song ending", async () => {
       const page = await newPage(), held = holdRequest(heldDetails, "B");
       const priorReads = requests.get("/api/music/tracks/B") || 0;
