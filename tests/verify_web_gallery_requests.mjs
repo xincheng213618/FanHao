@@ -1966,18 +1966,25 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert(after.imagePoint);
       } finally { full.release(); await page.close(); }
     });
-    await run('pager zoom anchor: same-image metadata does not interrupt the animated detail', async () => {
+    for (const arrival of ['during zoom', 'after zoom', 'during slow zoom']) await run(`pager zoom anchor: same-image metadata ${arrival} preserves the viewed detail`, async () => {
       const page = await newPage({ real: true });
       const full = hold(url => url.pathname === '/api/photo-sets/A' && url.searchParams.get('imageLimit') === 'all');
       try {
         await clickAlbum(page, 'A'); await readerTitle(page, 'Album A'); await page.locator('.gallery-reader-open').click(); await requested(full); await page.setViewportSize({ width: 320, height: 640 });
         for (let index = 0; index < 6; index++) await page.keyboard.press('+'); await pagerZoomReady(page); await tick(page);
         await page.locator('.gallery-image-pager-stage').evaluate(stage => { stage.scrollLeft = (stage.scrollWidth - stage.clientWidth) * .5; stage.scrollTop = (stage.scrollHeight - stage.clientHeight) * .5; window.__zoomImage = stage.querySelector('img'); });
+        if (arrival === 'during slow zoom') await page.evaluate(() => { __zoomImage.style.transitionDuration = '420ms'; });
         const before = await zoomRegion(page);
-        await page.getByRole('button', { name: '放大图片', exact: true }).click(); await settle(page, full); await pagerZoomReady(page); await tick(page);
+        await page.getByRole('button', { name: '放大图片', exact: true }).click();
+        if (arrival === 'after zoom') {
+          await page.evaluate(() => Promise.all(__zoomImage.getAnimations().map(animation => animation.finished)));
+          await tick(page);
+        }
+        await settle(page, full); await pagerZoomReady(page); await tick(page);
         const after = await zoomRegion(page);
         assert.equal(await page.locator('.gallery-image-pager-range').getAttribute('max'), '10000');
-        assert(Math.abs(after.u - before.u) < .005 && Math.abs(after.v - before.v) < .005, 'same-image directory completion must preserve the detail of an active zoom transition');
+        assert(Math.abs(after.u - before.u) < .005 && Math.abs(after.v - before.v) < .005,
+          `directory completion ${arrival} shifted the viewed detail: ${JSON.stringify({ before, after })}`);
         assert.equal(await page.evaluate(() => __zoomImage === document.querySelector('.gallery-image-pager-stage img')), true);
       } finally { full.release(); await page.close(); }
     });

@@ -4961,9 +4961,18 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
     anchor?.events.abort();
     if (anchor?.frame != null) window.cancelAnimationFrame(anchor.frame);
   };
+  const visibleZoomPoint = () => {
+    if (!imageNode.naturalWidth) return null;
+    const bounds = stage.getBoundingClientRect(), rect = imageNode.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      u: Math.max(0, Math.min(1, (bounds.left + stage.clientLeft + stage.clientWidth / 2 - rect.left) / rect.width)),
+      v: Math.max(0, Math.min(1, (bounds.top + stage.clientTop + stage.clientHeight / 2 - rect.top) / rect.height))
+    };
+  };
   const keepZoomRegion = point => {
-    // Follow the existing 160ms size transition, then release all listeners.
-    const anchor = { ...point, source: imageNode.getAttribute("src"), events: new AbortController(), frame: null, until: performance.now() + 240 };
+    if (!point) return;
+    const anchor = { ...point, source: imageNode.getAttribute("src"), events: new AbortController(), frame: null };
     zoomAnchor = anchor;
     const cancel = event => { if (zoomAnchor === anchor && (event.type !== "focusin" || event.target !== document.body)) stopZoomAnchor(); };
     for (const type of ["pointerdown", "keydown", "wheel", "touchstart", "focusin"]) document.addEventListener(type, cancel, { capture: true, passive: true, signal: anchor.events.signal });
@@ -4974,21 +4983,23 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
       const bounds = stage.getBoundingClientRect(), rect = imageNode.getBoundingClientRect();
       stage.scrollTo({ left: stage.scrollLeft + rect.left + rect.width * anchor.u - bounds.left - stage.clientLeft - stage.clientWidth / 2,
         top: stage.scrollTop + rect.top + rect.height * anchor.v - bounds.top - stage.clientTop - stage.clientHeight / 2, behavior: "auto" });
-      const settled = Math.abs(rect.width - parseFloat(imageNode.style.width)) < .5 && Math.abs(rect.height - parseFloat(imageNode.style.height)) < .5;
-      if (settled || performance.now() >= anchor.until) stopZoomAnchor();
-      else anchor.frame = window.requestAnimationFrame(follow);
+      const resizing = imageNode.getAnimations().some(animation =>
+        (animation.transitionProperty === "width" || animation.transitionProperty === "height") && animation.playState === "running");
+      if (resizing) anchor.frame = window.requestAnimationFrame(follow);
+      else stopZoomAnchor();
     };
     anchor.frame = window.requestAnimationFrame(follow);
+  };
+  const preserveCatalogDetail = () => {
+    // The directory banner can change the fit scale even after a zoom has
+    // finished. Capture the center before layout changes, unless the user is dragging.
+    if (zoomLevel > 1 && !imagePan && !zoomAnchor) keepZoomRegion(visibleZoomPoint());
   };
   const applyZoom = (nextZoom = zoomLevel, options = {}) => {
     const nextLevel = Math.min(3, Math.max(1, Math.round(Number(nextZoom || 1) * 4) / 4));
     let point = null;
     if (nextLevel !== zoomLevel) {
-      if (nextLevel > 1 && imageNode.naturalWidth && !options.preserveScroll) {
-        const bounds = stage.getBoundingClientRect(), rect = imageNode.getBoundingClientRect();
-        if (rect.width && rect.height) point = { u: Math.max(0, Math.min(1, (bounds.left + stage.clientLeft + stage.clientWidth / 2 - rect.left) / rect.width)),
-          v: Math.max(0, Math.min(1, (bounds.top + stage.clientTop + stage.clientHeight / 2 - rect.top) / rect.height)) };
-      }
+      if (nextLevel > 1 && !options.preserveScroll) point = visibleZoomPoint();
       stopZoomAnchor(); finishImagePan();
     }
     zoomLevel = nextLevel;
@@ -5000,7 +5011,6 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
       ? Math.min(1, availableWidth / naturalWidth, availableHeight / naturalHeight)
       : 1;
     const displayScale = fitScale * zoomLevel;
-    if (zoomAnchor && options.preserveScroll) zoomAnchor.until = performance.now() + 240;
     if (naturalWidth && naturalHeight) {
       imageNode.style.width = `${Math.max(1, Math.round(naturalWidth * displayScale))}px`;
       imageNode.style.height = `${Math.max(1, Math.round(naturalHeight * displayScale))}px`;
@@ -5205,6 +5215,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
         ? matchedIndex
         : Math.min(currentIndex, nextList.length - 1);
     const preserveView = nextList[currentIndex]?.url === current.url;
+    if (preserveView) preserveCatalogDetail();
     list = nextList;
     if (currentIndex !== previousIndex || !preserveView) clearSlideshowTimer();
     update({ preserveView });
@@ -5219,6 +5230,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
     const request = { promise: null, restoreFocus: document.activeElement === catalogRetry };
     catalogRequest = request;
     if (request.restoreFocus) stage.focus({ preventScroll: true });
+    preserveCatalogDetail();
     catalog.hidden = false;
     catalogFailed = false;
     catalogText.textContent = `正在读取完整目录，仍可浏览已加载的 ${formatNumber(list.length)} 张。`;
@@ -5231,6 +5243,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
       try {
         const images = await options.fullImages();
         if (abortController.signal.aborted || !overlay.isConnected) return;
+        preserveCatalogDetail();
         catalog.hidden = true;
         if (Array.isArray(images) && images.length) {
           updateImages(images, { sourceKey, index: recoveryIndex });
@@ -5238,6 +5251,7 @@ function openGalleryImagePager(images = [], startIndex = 0, title = "", meta = "
         } else applyZoom(zoomLevel, { preserveScroll: true });
       } catch {
         if (abortController.signal.aborted || !overlay.isConnected) return;
+        preserveCatalogDetail();
         catalogFailed = true;
         catalogText.textContent = `完整目录读取失败，仍可浏览已加载的 ${formatNumber(list.length)} 张。`;
         catalogRetry.hidden = false;

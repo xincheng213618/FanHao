@@ -5,7 +5,7 @@ import { runGalleryReaderFixture } from "./verify_web_gallery_requests.mjs";
 // Actual decoded images, native size transitions and visible image coordinates.
 // Deferred RAF replay verifies input priority and old/new image ownership.
 const current = await runGalleryReaderFixture({ casePattern: "pager zoom anchor:" });
-assert.equal(current.checks, 6);
+assert.equal(current.checks, 8);
 const source = fs.readFileSync(new URL("../public/modules/content-index/gallery-renderer.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 for (const negative of [
   {
@@ -36,4 +36,4 @@ for (const negative of [
   }), { name: "AssertionError", message: negative.failure });
   console.log(`PASS negative control detects missing ${negative.name}`);
 }
-console.log("Gallery zoom anchor passed (6 private Chromium scenarios + 3 independent negative controls)");
+console.log("Gallery zoom anchor passed (8 private Chromium scenarios + 3 independent negative controls)");
