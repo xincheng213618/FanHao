@@ -15,18 +15,25 @@ const TRACK_ORDER = "t.album_title COLLATE NOCASE ASC, t.track_no ASC, t.duratio
 // empty timestamps, which the public sort places before tracks without state.
 export function playedTrackPageIds(database, filter, limit, offset) {
   if (filter.q || filter.smartId) return null;
+  // The state index breaks ties differently from the full catalogue. Include
+  // one neighbour on either side so even a single-row page detects a tie.
+  const leading = offset > 0 ? 1 : 0;
   const rows = database.prepare(`
-    SELECT t.id
-    FROM music_track_state s INDEXED BY idx_music_track_state_played
-    CROSS JOIN music_tracks t ON t.id = s.track_id
-    WHERE ${filter.trackWhere} AND s.last_played_at IS NOT NULL
-    ORDER BY s.last_played_at DESC, t.album_title COLLATE NOCASE ASC, t.track_no ASC
-    LIMIT ? OFFSET ?
-  `).all(...filter.trackArgs, limit, offset);
+    WITH recent AS MATERIALIZED (
+      SELECT t.id, s.last_played_at, t.album_title, t.track_no
+      FROM music_track_state s INDEXED BY idx_music_track_state_played
+      CROSS JOIN music_tracks t ON t.id = s.track_id
+      WHERE ${filter.trackWhere} AND s.last_played_at IS NOT NULL
+      ORDER BY s.last_played_at DESC, t.album_title COLLATE NOCASE ASC, t.track_no ASC
+      LIMIT ? OFFSET ?
+    )
+    SELECT id, DENSE_RANK() OVER (ORDER BY last_played_at DESC, album_title COLLATE NOCASE, track_no) AS position
+    FROM recent ORDER BY last_played_at DESC, album_title COLLATE NOCASE, track_no
+  `).all(...filter.trackArgs, limit + leading + 1, offset - leading);
   // A page that crosses into NULL timestamps must retain the original
   // catalogue ordering and OFFSET semantics, including missing state rows.
-  if (rows.length < limit) return null;
-  return rows.map((row) => row.id);
+  if (rows.length < limit + leading || rows.at(-1).position !== rows.length) return null;
+  return rows.slice(leading, leading + limit).map((row) => row.id);
 }
 
 export function readSparsePlayedFirstPage(database, originalSql, limit, hasOneToOneTrackJoins) {
@@ -66,9 +73,9 @@ export function readSparsePlayedFirstPage(database, originalSql, limit, hasOneTo
   }
 
   const recent = played.all(limit);
-  // Fewer than limit tracks have a non-null timestamp, and all are in recent.
-  // Therefore the first limit catalogue rows contain enough unplayed tracks.
-  // Before the partial sort, make sure their last album ends within the bound.
+  // If recent did not fill the page, it includes every non-null timestamp.
+  // The first limit catalogue rows then contain enough unplayed tracks.
+  // Ensure the last album ends within the bound before the partial sort.
   if (recent.length < limit && albumBoundary.get(limit - 1, ALBUM_LOOKAHEAD)?.bounded !== 1) return null;
   const tail = recent.length < limit ? unplayed.all(limit - recent.length) : [];
   const ids = [...recent, ...tail];

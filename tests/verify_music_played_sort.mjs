@@ -112,6 +112,7 @@ async function verifyFixture() {
     assert(plan.some((detail) => detail.includes("idx_music_track_state_played")), "recent pages must start from the playback-time index");
     assert(plan.some((detail) => detail.includes("SEARCH t")), "recent pages must look up catalogue rows by ID");
     console.log(JSON.stringify({ ok: true, cases: cases.length, tracks: 30000, baselineMs: baseline.ms, optimizedMs: optimized.ms, plan }));
+    verifyPlayedTies(db, store);
     verifySparseFirstPage(db, store);
   } finally {
     await store?.stop();
@@ -125,6 +126,44 @@ async function verifyFixture() {
     }
     fs.rmdirSync(root);
   }
+}
+
+function verifyPlayedTies(db, store) {
+  // Saving favorites can create a non-null empty play time for multiple
+  // recordings of the same track. Their order must survive the page where
+  // the time index runs out and a catalogue scan supplies the remaining rows.
+  db.exec(`DELETE FROM music_track_state;
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<14)
+    INSERT INTO music_tracks(id,artist_id,album_id,title,display_artist,album_title,track_no,genre,language,
+      source_root,source_path,relative_path,file_name,ext,status,updated_at,duration_ms)
+    SELECT 'tie-'||i, 'tie-artist','tie-album','Song '||i,'Test',
+      CASE WHEN i%2=0 THEN 'Recording' ELSE 'recording' END,1,'Rock','其他',
+      'fixture','tie-'||i,'take-'||i,'Take-'||i||'.mp3','.mp3','ok','2026',10000-i FROM n;
+    INSERT INTO music_track_state(track_id,favorite,rating,last_played_at,updated_at)
+      SELECT id,1,3,'','2026' FROM music_tracks WHERE artist_id='tie-artist'
+      ORDER BY rowid LIMIT 7;`);
+  let checked = 0;
+  for (const timestamp of ["", "2026-10-01"]) {
+    db.prepare("UPDATE music_track_state SET last_played_at = ?").run(timestamp);
+    for (const extra of ["", "language=其他", "artist=tie-artist", "album=tie-album", "favorite=1", "minRating=1"]) {
+      const params = new URLSearchParams("sort=played&" + extra);
+      const filter = catalogFilter(params);
+      const reference = legacyRows(db, filter, 10, 0).map(publicTrack);
+      for (const size of [1, 5]) {
+        params.set("limit", String(size));
+        const pages = [];
+        for (let offset = 0; offset < reference.length; offset += size) {
+          params.set("offset", String(offset));
+          pages.push(...store.listTracks({ searchParams: params }).tracks);
+        }
+        assert.deepEqual(pages.map(row => row.id), reference.map(row => row.id), `played ties at size ${size}: ${extra}`);
+        assert.deepEqual(pages, reference);
+        checked++;
+      }
+    }
+  }
+  db.exec("DELETE FROM music_track_state; DELETE FROM music_tracks WHERE artist_id='tie-artist'");
+  console.log(JSON.stringify({ check: "played-ties-between-pages", checked }));
 }
 
 function verifySparseFirstPage(writer, store) {
