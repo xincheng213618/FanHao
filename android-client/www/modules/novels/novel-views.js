@@ -2441,6 +2441,25 @@ export function createNovelViews(context) {
     const list = document.createElement("div");
     list.className = "novel-mobile-catalog-list";
 
+    function localMatches(query) {
+      if (preparedLocal?.query === query) return preparedLocal.chapters;
+      const titles = preparedLocal?.titles ?? new Map();
+      // Matching is literal after normalization. Extending either side of a
+      // query can only remove matches, even when matching a chapter number.
+      const candidates = preparedLocal && query.includes(preparedLocal.query) ? preparedLocal.chapters : source;
+      const chapters = candidates.filter((chapter) => {
+        let title = titles.get(chapter);
+        if (title === undefined) {
+          // Chinese uses the default Unicode case mapping for these titles.
+          title = String(chapter.title || "").toLowerCase();
+          titles.set(chapter, title);
+        }
+        return title.includes(query) || String(chapter.index || "").includes(query);
+      });
+      preparedLocal = { query, titles, chapters };
+      return chapters;
+    }
+
     function refresh() {
       order.textContent = catalogState.descending ? "倒序" : "正序";
       if (loading || error) {
@@ -2454,26 +2473,19 @@ export function createNovelViews(context) {
         return;
       }
       const query = String(catalogState.query || "").trim().toLocaleLowerCase("zh-Hans-CN");
-      let filtered = source;
-      let visible = source;
-      let filteredTotal = Number(catalogState.filteredTotal || source.length);
-      if (!serverPaged) {
-        if (!preparedLocal || preparedLocal.query !== query || preparedLocal.descending !== catalogState.descending) {
-          filtered = query
-            ? source.filter((chapter) => String(chapter.title || "").toLocaleLowerCase("zh-Hans-CN").includes(query) || String(chapter.index || "").includes(query))
-            : [...source];
-          if (catalogState.descending) filtered.reverse();
-          preparedLocal = { query, descending: catalogState.descending, chapters: filtered };
-        } else {
-          filtered = preparedLocal.chapters;
-        }
-        filteredTotal = filtered.length;
-      }
+      const filtered = serverPaged || !query ? source : localMatches(query);
+      const filteredTotal = serverPaged ? Number(catalogState.filteredTotal || source.length) : filtered.length;
       const pageCount = Math.max(1, Math.ceil(filteredTotal / NOVEL_CATALOG_PAGE_SIZE));
       if (serverPaged) catalogState.page = Math.floor(Number(catalogState.offset || 0) / NOVEL_CATALOG_PAGE_SIZE);
       catalogState.page = Math.max(0, Math.min(pageCount - 1, Number(catalogState.page || 0)));
       const start = catalogState.page * NOVEL_CATALOG_PAGE_SIZE;
-      if (!serverPaged) visible = filtered.slice(start, start + NOVEL_CATALOG_PAGE_SIZE);
+      let visible = source;
+      if (!serverPaged) {
+        const end = filteredTotal - start;
+        visible = catalogState.descending
+          ? filtered.slice(Math.max(0, end - NOVEL_CATALOG_PAGE_SIZE), end).reverse()
+          : filtered.slice(start, start + NOVEL_CATALOG_PAGE_SIZE);
+      }
 
       order.textContent = catalogState.descending ? "倒序" : "正序";
       previous.disabled = catalogState.page <= 0;
@@ -2544,8 +2556,8 @@ export function createNovelViews(context) {
     tools.append(search, order, pagination, status);
     shell.append(tools, list);
     catalogBrowserUpdates.set(shell, (nextChapters, state) => {
-      // Updates can reuse and mutate the same catalog array. Only paging
-      // within this mounted browser may reuse a prepared local result.
+      // Updates can change titles or order in the same catalog array.
+      // Retire both the matches and their normalized titles.
       preparedLocal = null;
       source = Array.isArray(nextChapters) ? nextChapters : [];
       book = state.book || book;

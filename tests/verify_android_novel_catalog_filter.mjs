@@ -25,8 +25,14 @@ if (legacy) {
 
 const filterExpression = 'source.filter((chapter) => String(chapter.title || "").toLocaleLowerCase("zh-Hans-CN").includes(query) || String(chapter.index || "").includes(query))';
 function instrument(source) {
-  assert.equal(source.split(filterExpression).length, 2, "measure the actual owner predicate, never a copied filter");
-  source = source.replace(filterExpression, 'source.filter((chapter) => (window.__catalogMetrics.sourceRows += 1, String(chapter.title || "").toLocaleLowerCase("zh-Hans-CN").includes(query) || String(chapter.index || "").includes(query)))');
+  if (source.includes(filterExpression)) {
+    assert.equal(source.split(filterExpression).length, 2, "measure the actual owner predicate, never a copied filter");
+    source = source.replace(filterExpression, 'source.filter((chapter) => (window.__catalogMetrics.sourceRows += 1, String(chapter.title || "").toLocaleLowerCase("zh-Hans-CN").includes(query) || String(chapter.index || "").includes(query)))');
+  } else {
+    const predicate = "const chapters = candidates.filter((chapter) => {";
+    assert.equal(source.split(predicate).length, 2, "measure the current filter predicate");
+    source = source.replace(predicate, predicate + "\n        window.__catalogMetrics.sourceRows += 1;");
+  }
   const marker = "  installReaderProgress();";
   assert.equal(source.split(marker).length, 2);
   source = source.replace(marker, `  window.__catalogProbe = { createCatalogBrowser, catalogState, readerState, detailState,
@@ -34,11 +40,16 @@ function instrument(source) {
 ${marker}`);
   // Instrument the VM realm's real String conversion; chapter objects remain
   // ordinary metadata DTOs, without getter/Proxy behavior affecting the plan.
-  return `window.__catalogMetrics = { sourceRows: 0, locale: 0, titleLocale: 0 };
+  return `window.__catalogMetrics = { sourceRows: 0, locale: 0, titleLower: 0 };
+const __catalogDefault = String.prototype.toLowerCase;
+String.prototype.toLowerCase = function(...args) {
+  if (String(this).startsWith("Catalog chapter ")) window.__catalogMetrics.titleLower += 1;
+  return __catalogDefault.apply(this, args);
+};
 const __catalogLower = String.prototype.toLocaleLowerCase;
 String.prototype.toLocaleLowerCase = function(...args) {
   window.__catalogMetrics.locale += 1;
-  if (String(this).startsWith("Catalog chapter ")) window.__catalogMetrics.titleLocale += 1;
+  if (String(this).startsWith("Catalog chapter ")) window.__catalogMetrics.titleLower += 1;
   return __catalogLower.apply(this, args);
 };
 ${source}\nwindow.__catalogFactory = createNovelViews;`;
@@ -135,10 +146,11 @@ async function contracts() {
     rows[3].title = "双  空白";
     rows[4].title = "双 空白";
     rows[5].title = "";
+    rows[6].title = "ΣΣ 𐐀𐐨 I\u0307";
     mount(h, rows);
   }
   compare(both, "initial raw order / noncontinuous indices");
-  for (const query of ["Catalog", "  CATALOG  ", "9", "Ω", "İ", "🙂", "ＡＢＣ", "双  空白", "双 空白", "   ", "no matching chapter"]) {
+  for (const query of ["Catalog", "  CATALOG  ", "9", "Ω", "İ", "🙂", "ＡＢＣ", "σς", "𐐨𐐨", "i\u0307", "双  空白", "双 空白", "   ", "no matching chapter"]) {
     for (const h of both) input(h, query);
     compare(both, `query ${JSON.stringify(query)}`);
   }
@@ -230,7 +242,7 @@ async function adapterContracts() {
   comparisons += 1;
 }
 
-function resetMetrics(h) { Object.assign(h.window.__catalogMetrics, { sourceRows: 0, locale: 0, titleLocale: 0 }); Object.assign(h.dom, { elements: 0, options: 0 }); }
+function resetMetrics(h) { Object.assign(h.window.__catalogMetrics, { sourceRows: 0, locale: 0, titleLower: 0 }); Object.assign(h.dom, { elements: 0, options: 0 }); }
 function scale() {
   const both = pair();
   for (const h of both) { mount(h, chapterRows(10_000)); input(h, "chapter"); resetMetrics(h); }
@@ -252,10 +264,10 @@ function scale() {
   const before = { ...both[0].window.__catalogMetrics, ...both[0].dom };
   const after = { ...both[1].window.__catalogMetrics, ...both[1].dom };
   assert.equal(before.sourceRows, 200_000);
-  assert.equal(before.titleLocale, 200_000);
+  assert.equal(before.titleLower, 200_000);
   assert.equal(before.locale, 200_020);
   assert.equal(after.sourceRows, 0, "warm pagination must not re-filter 10k metadata rows");
-  assert.equal(after.titleLocale, 0, "warm pagination must not lower-case chapter titles again");
+  assert.equal(after.titleLower, 0, "warm pagination must not lower-case chapter titles again");
   assert.equal(after.locale, 20, "query normalization remains live each refresh");
   assert.equal(before.options, 2500);
   assert.equal(after.options, 0, "paging keeps all existing options when the range labels are unchanged");
@@ -266,8 +278,39 @@ function scale() {
     instrumentedDiagnosticMs: { before: +timings[0].toFixed(2), after: +timings[1].toFixed(2) } }));
 }
 
+function refine() {
+  const both = pair();
+  for (const h of both) mount(h, chapterRows(10_000));
+  function step(label, action, candidates, conversions = 0) {
+    for (const h of both) { resetMetrics(h); action(h); }
+    compare(both, label, false);
+    const actual = both[1].window.__catalogMetrics;
+    assert.equal(actual.sourceRows, candidates, label + " candidate count");
+    assert.equal(actual.titleLower, conversions, label + " title conversions");
+  }
+  step("first filter", h => input(h, "chapter 99"), 10_000, 10_000);
+  step("suffix extension", h => input(h, "chapter 999"), 111);
+  step("prefix extension", h => input(h, "catalog chapter 999"), 11);
+  step("same normalized query", h => input(h, "  CATALOG CHAPTER 999  "), 0);
+  step("order preserves the matches", h => controls(h).order.click(), 0);
+  step("no matches", h => input(h, "catalog chapter 999!"), 11);
+  step("extend empty result", h => input(h, "catalog chapter 999!!"), 0);
+  step("clear", h => input(h, ""), 0);
+  step("new number in descending order", h => input(h, "99"), 10_000);
+  step("descending partial last range", h => page(h, 999), 0);
+  step("change two titles in place", h => {
+    h.rows[0].title = "Catalog chapter renamed 99";
+    h.rows[2].title = "Catalog chapter renamed 3";
+    update(h);
+  }, 10_000, 10_000);
+  assert(visible(both[1]).includes("Catalog chapter renamed 99"));
+  step("backspace to a wider query", h => input(h, "9"), 10_000);
+  step("restore ascending", h => controls(h).order.click(), 0);
+}
+
 await contracts();
 await adapterContracts();
 console.log(`Catalog semantic contracts passed before work budget (${comparisons} full visible/state/route comparisons).`);
 scale();
+refine();
 console.log(`Android novel catalog filter verified: ${comparisons} comparisons; controlled actual owner/adapter, no native layout or storage claim.`);
