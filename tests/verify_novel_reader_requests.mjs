@@ -2597,6 +2597,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
       });
       await run(`reader bookmarks reject a mismatched chapter response before caching and can retry ${transport}`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
+        let directory;
         try {
           await readerTitle(page, "A", 1); await saveBookmarkAt(page, .35);
           const ratio = (await bookmarkStorage(page))[0].value.items[0].ratio;
@@ -2609,15 +2610,19 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-reader-paper h1").textContent(), "A Chapter 3", "a mismatched bookmark response must never mount another chapter under the saved identity");
           assert.equal(await page.evaluate(() => __bookmarkOldReader === document.querySelector(".novel-reader-page")), true);
           await page.getByRole("button", { name: "完成", exact: true }).click();
+          // Bookmarks are usable as soon as metadata loads. Retry before a
+          // fresh directory can independently detect and evict a stale id.
+          directory = hold(url => url.pathname === "/api/novels/A/catalog");
           await page.getByRole("button", { name: "重新打开书籍", exact: true }).click(); await detailTitle(page, "Book A");
+          await requested(directory);
           await page.locator(".novel-bookmarks summary").click();
           const valid = hold(wrong.match);
           const reads = countRequests(wrong.match);
-          await page.locator(".novel-bookmark-open").click(); await tick(page);
-          assert(countRequests(wrong.match) > reads, "a mismatched bookmark chapter must not poison the cache used by the next retry");
+          await page.locator(".novel-bookmark-open").click();
+          await until(() => countRequests(wrong.match) > reads, "a mismatched bookmark chapter must not poison the cache used by the next retry");
           await requested(valid); await settle(page, valid); await readerTitle(page, "A", 1);
           assert(Math.abs(await readerRatio(page) - ratio) < .00001, "retrying a bookmark read must retain its saved position and reject poisoned cache entries");
-        } finally { await page.close(); }
+        } finally { directory?.release(); await page.close(); }
       });
       await run(`reader bookmarks yield to newer navigation and retire old controls ${transport}`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
