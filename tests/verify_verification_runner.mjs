@@ -74,6 +74,17 @@ assert(!WEB_SCRIPTS.includes('verify:web-settings-browser'), 'admin settings kee
 for (const script of FULL_SCRIPTS) assert(selectScripts(['public/admin.js']).scripts.includes(script), 'admin host changes retain their full verification policy');
 
 const webPackageScripts = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).scripts;
+const diskBrowser = 'node tests/verify_disk_usage_browser.mjs';
+for (const file of ['public/modules/fanhao/disk-usage/app.js', 'src/modules/fanhao/server/disk-usage/store.js',
+  'tests/verify_disk_usage_browser.mjs', 'tests/verify_disk_usage_search_browser.mjs']) {
+  const plan = selectScripts([file]);
+  assert.deepEqual(plan.unknownSourceFiles, []);
+  assert.deepEqual(expandCommands(plan.scripts, webPackageScripts), [
+    'node tests/verify_disk_usage.mjs', diskBrowser, 'node tests/verify_disk_usage_search_browser.mjs',
+    'node tests/verify_relative_imports.mjs',
+  ], file);
+}
+assert.equal(expandCommands(FULL_SCRIPTS, webPackageScripts).filter(command => command === diskBrowser).length, 1);
 for (const [fixture, entry] of [
   ['verify_work_move_jobs', 'verify:work-move-jobs'],
   ['verify_work_local_delete', 'verify:fanhao'],

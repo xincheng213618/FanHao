@@ -50,6 +50,10 @@ export const WEB_SCRIPTS = [
   'verify:intake-queue-draft-browser',
 ];
 
+const DISK_USAGE_SCRIPTS = [
+  'verify:disk-usage', 'command:node tests/verify_disk_usage_browser.mjs', 'verify:disk-usage-search-browser',
+];
+
 export const FULL_SCRIPTS = [
   'verify:subtitle-cleanup',
   'verify:subtitles',
@@ -77,7 +81,7 @@ export const FULL_SCRIPTS = [
   'verify:short-video-client', 'verify:short-video-playback', 'verify:web-browser-behavior', 'verify:web-bootstrap-browser', 'verify:browser-behavior', 'verify:douyin-manager',
   'verify:short-video-collection-rendering', 'verify:short-video-author-rendering',
   'verify:settings', 'verify:web-settings-browser', 'verify:system-control',
-  'verify:modules', 'verify:disk-usage', 'verify:disk-usage-search-browser',
+  'verify:modules', ...DISK_USAGE_SCRIPTS,
   'verify:code-prefixes', 'verify:startup', 'verify:fanhao', 'verify:ltx-catalog-sync', 'verify:clm-catalog', 'verify:ltx-filter-views-browser', 'verify:studio-series-picker-browser', 'verify:ranking-coverage-browser',
   'verify:works-performance', 'verify:cover-cache-status', 'verify:imports',
   'verify:android-novel-ui', 'verify:verification-runner',
@@ -158,7 +162,7 @@ const RULES = [
   [/^start-fanhao\.ps1$/, ['verify:startup', 'verify:fanhao', 'verify:short-video-build', 'verify:short-video-web-structure', 'verify:douyin-manager', 'verify:imports']],
   [/^public\/modules\/system\/(?:settings-controller\.js|admin\.css)$/, ['verify:system-control', 'verify:settings', 'verify:web-settings-browser', 'verify:imports']],
   [/^(?:src\/modules\/fanhao\/server\/duplicates\/|public\/modules\/fanhao\/duplicates\/|tests\/verify_duplicate(?:_model|_identity|s|s_browser)\.mjs$)/, ['verify:duplicates', 'verify:imports']],
-  [/^(?:src\/modules\/fanhao\/server\/disk-usage\/|public\/modules\/fanhao\/disk-usage\/|tests\/verify_disk_usage(?:_(?:search_)?browser)?\.mjs$)/, ['verify:disk-usage', 'verify:disk-usage-search-browser', 'verify:imports']],
+  [/^(?:src\/modules\/fanhao\/server\/disk-usage\/|public\/modules\/fanhao\/disk-usage\/|tests\/verify_disk_usage(?:_(?:search_)?browser)?\.mjs$)/, [...DISK_USAGE_SCRIPTS, 'verify:imports']],
   [/^(?:tools\/clean\.py|tests\/verify_subtitle_cleanup\.py)$/, ['verify:subtitle-cleanup', 'verify:imports']],
   [/^(?:lib\/subtitle-batch-policy\.js|tools\/(?:subtitles_batch|check_subtitle_batch)\.mjs|tests\/verify_subtitle_(?:sidecars|batch|batch_policy)\.mjs)$/, ['verify:subtitles', 'verify:imports']],
   [/^(?:tools\/(?:movefile\.py|movefile_plan\.py|import_movefile_plan\.py|execute_movefile_plan\.ps1|relink_movefile_plan\.mjs)|tests\/verify_movefile_(?:identity|plan|import)\.py)$/, ['verify:movefile', 'verify:imports']],
