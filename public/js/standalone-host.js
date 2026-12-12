@@ -1,4 +1,5 @@
 import { createApiClient } from "./api.js?v=20260701-gallery-merge-01";
+import { readWithTimeout } from "./read-timeout.js";
 import { adminUrl } from "./admin-navigation.js?v=20260727-admin-merge-01";
 import { installAndroidClientReturn, isLocalHostName, prepareClientShell } from "./client-shell.js?v=20260712-project-refactor-03";
 import { normalizeRoute, routeFromUrl, routeUrl } from "./router.js?v=20261113-novel-reading-filter-01";
@@ -49,7 +50,9 @@ export async function bootStandaloneApp() {
 function beginPhotoOverview(api) {
   const endpoint = "/api/image-library/summary?mode=photo";
   const controller = new AbortController();
-  const read = api(endpoint, { method: "GET", signal: controller.signal });
+  const read = readWithTimeout(new AbortController(), signal => api(endpoint, { method: "GET", signal }), {
+    parentSignal: controller.signal, timeoutMessage: "图库读取超时，请重试"
+  });
   // The gallery owns the outcome once its module is ready.
   void read.catch(() => {});
   return { endpoint, controller, read };

@@ -705,6 +705,117 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert(measured.decodedBytes < 100_000, 'cold shelf must receive only the flat visible page');
       } finally { collectionShelf = null; await page.close(); }
     });
+    for (const ignoreAbort of [true, false]) {
+      const transport = ignoreAbort ? 'ignore-abort' : 'normal';
+      await run(`gallery read deadline starts with the cold overview and keeps its retry usable ${transport}`, async () => {
+        const before = apiMethods.length;
+        const renderer = hold(url => url.pathname === '/modules/content-index/gallery-renderer.js');
+        const early = hold(isSummary, 'Late startup error'), second = hold(isSummary, 'Late retry error'), current = hold(isSummary);
+        const page = await newPage({ real: true, ignoreAbort, waitReady: false, clock: true });
+        try {
+          await Promise.all([requested(renderer), requested(early)]);
+          await page.clock.fastForward(15001);
+          assert(await page.evaluate(url => __transport.aborted.includes(url), early.url),
+            'the startup deadline must start before the renderer finishes downloading');
+          renderer.release();
+          const retry = page.locator('.gallery-summary-retry');
+          await retry.waitFor({ timeout: 3000 });
+          assert.match(await page.locator('.gallery-summary-recovery').innerText(), /超时/);
+          await retry.press('Enter'); await requested(second);
+          await page.clock.fastForward(15001);
+          assert.equal(await retry.isEnabled(), true, 'the ordinary overview GET needs its own deadline');
+          assert(await page.evaluate(url => __transport.aborted.filter(value => value === url).length === 2, second.url));
+          await retry.press('Enter'); await requested(current); await settle(page, current);
+          await page.locator('.gallery-photo-album-card').first().waitFor();
+          await finishOld(page, second, ignoreAbort); await finishOld(page, early, ignoreAbort);
+          assert.equal(await retry.count(), 0);
+          assert.deepEqual(await page.locator('.gallery-card-body > strong').allTextContents(), ['Album A', 'Album B']);
+          assertReadOnly(before);
+        } finally { releaseSummaryGates(renderer, early, second, current); await page.close(); }
+      });
+
+      await run(`gallery read deadline releases a stalled list without losing position ${transport}`, async () => {
+        collectionShelf = collectionShelfFixture(167);
+        const page = await newPage({ real: true, ignoreAbort, route: '/photo?sort=title' });
+        const tail = url => url.pathname === '/api/image-library/items' && url.searchParams.get('offset') === '80';
+        const stale = hold(tail, 'Late page error'), fresh = hold(tail);
+        try {
+          await page.evaluate(() => { window.initialRows = [...document.querySelectorAll('.gallery-card-body > strong')]; });
+          await page.clock.install(); await more(page); await requested(stale);
+          await page.clock.fastForward(15001);
+          const button = page.locator('.gallery-more');
+          assert.equal(await button.isEnabled(), true, 'a stalled list must release its continuation');
+          assert.match(await button.textContent(), /^重试.*80 \/ 167/);
+          assert(await page.evaluate(url => __transport.aborted.includes(url) && initialRows.length === 80
+            && initialRows.every(row => row.isConnected), stale.url));
+          await more(page); await requested(fresh); await settle(page, fresh);
+          await finishOld(page, stale, ignoreAbort);
+          assert.equal(await page.locator('.gallery-card-body > strong').count(), 160);
+          assert.match(await button.textContent(), /160 \/ 167/);
+          assert.doesNotMatch(await button.textContent(), /重试/);
+        } finally { collectionShelf = null; releaseSummaryGates(stale, fresh); await page.close(); }
+      });
+
+      await run(`gallery read deadline retries a stalled album and its complete directory ${transport}`, async () => {
+        const page = await newPage({ real: true, ignoreAbort });
+        const initial = url => url.pathname === '/api/photo-sets/A' && url.searchParams.get('imageLimit') !== 'all';
+        const all = url => url.pathname === '/api/photo-sets/A' && url.searchParams.get('imageLimit') === 'all';
+        const first = hold(initial, 'Late album error'), opened = hold(initial);
+        const stale = hold(all, 'Late directory error'), fresh = hold(all);
+        try {
+          await page.clock.install();
+          await clickAlbum(page, 'A'); await requested(first); await page.clock.fastForward(15001);
+          const retry = page.getByRole('button', { name: '重试读取套图', exact: true });
+          assert.equal(await retry.isVisible(), true, 'a stalled album must keep its own retry');
+          assert.match(await page.locator('.gallery-photo-open-recovery').textContent(), /超时/);
+          await retry.press('Enter'); await requested(opened); await settle(page, opened); await readerTitle(page, 'Album A');
+          await finishOld(page, first, ignoreAbort);
+          await page.locator('.gallery-reader-open').click(); await requested(stale); await page.clock.fastForward(15001);
+          const retryDirectory = page.locator('.gallery-image-pager-catalog-retry');
+          assert.equal(await retryDirectory.isVisible(), true, 'the first images must survive a stalled full-directory read');
+          await retryDirectory.press('Enter'); await requested(fresh); await settle(page, fresh);
+          await finishOld(page, stale, ignoreAbort);
+          assert.equal(await page.locator('.gallery-image-pager-range').getAttribute('max'), '10000');
+          assert.equal(await retryDirectory.isVisible(), false);
+          assert.equal(new URL(page.url()).pathname, '/photo/set/A');
+        } finally { releaseSummaryGates(first, opened, stale, fresh); await page.close(); }
+      });
+
+      await run(`gallery read deadline keeps the accepted image range through retry ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const tail = url => url.pathname === '/api/photo-sets/A' && url.searchParams.get('imageOffset') === '160';
+        const stale = hold(tail, 'Late image page error'), fresh = hold(tail);
+        try {
+          await open(page, 'A');
+          await page.evaluate(() => { fixture.first = document.querySelector('.gallery-reader-figure'); });
+          await page.clock.install(); await more(page); await requested(stale); await page.clock.fastForward(15001);
+          const button = page.locator('.gallery-more');
+          assert.equal(await button.isEnabled(), true, 'a stalled image page must release its owner');
+          assert.match(await button.textContent(), /超时/);
+          await more(page); await requested(fresh); await settle(page, fresh);
+          await finishOld(page, stale, ignoreAbort);
+          assert.equal(await page.evaluate(() => fixture.first === document.querySelector('.gallery-reader-figure')
+            && fixture.state.gallery.album.images.length === 320 && !fixture.state.gallery.status), true);
+          assert.doesNotMatch(await button.textContent(), /超时|Late/);
+        } finally { releaseSummaryGates(stale, fresh); await page.close(); }
+      });
+    }
+
+    await run('gallery read deadline leaves a pending rescan mutation alone', async () => {
+      const page = await newPage({ ignoreAbort: false });
+      const scan = hold((url, method) => url.pathname === '/api/image-library/rescan' && method === 'POST', '',
+        { totals: { photoSets: 2, manga: 1 }, facets: {}, scannedAt: 'rescan receipt', cache: null });
+      try {
+        await page.clock.install();
+        await page.evaluate(() => { fixture.scan = fixture.page.loadImageLibrary({ refresh: true }); });
+        await requested(scan); await page.clock.fastForward(31000);
+        assert.equal(scan.closed, false);
+        assert.equal(await page.evaluate(() => fixture.state.gallery.loading), true);
+        await settle(page, scan);
+        assert.equal(await page.evaluate(async () => (await fixture.scan).scannedAt), 'rescan receipt');
+      } finally { releaseSummaryGates(scan); await page.close(); }
+    });
+
     await run('gallery page validation keeps the initial request retryable', async () => {
       const items = url => url.pathname === '/api/image-library/items';
       const first = hold(items, '', { count: 2, total: 2 }), retry = hold(items);
@@ -5188,8 +5299,9 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
     const before = await page.evaluate(url => __transport.settled.filter(item => item.url === url).length, gate.url); gate.release();
     await page.waitForFunction(({ url, before }) => __transport.settled.filter(item => item.url === url).length > before, { url: gate.url, before }); await tick(page);
   }
-  async function newPage({ real = false, ignoreAbort = true, observer = true, route = "/photo?photoView=albums", waitReady = true, initialBack = false, downloadThroughput = null, accountOwner = "" } = {}) {
+  async function newPage({ real = false, ignoreAbort = true, observer = true, route = "/photo?photoView=albums", waitReady = true, initialBack = false, downloadThroughput = null, accountOwner = "", clock = false } = {}) {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, ...(accountOwner ? { extraHTTPHeaders: { 'X-Fixture-Owner': accountOwner } } : {}) }); page.on("pageerror", error => faults.push(error.message));
+    if (clock) await page.clock.install();
     if (downloadThroughput) {
       const session = await page.context().newCDPSession(page);
       await session.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput, uploadThroughput: -1 });

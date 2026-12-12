@@ -1342,7 +1342,7 @@ for (const name of ['music-progress-writer', 'progress-session']) {
 }
 const readTimeoutPlan = selectScripts(['public/js/read-timeout.js']);
 assert.deepEqual(readTimeoutPlan.unknownSourceFiles, []);
-for (const script of ['verify:fanhao-requests', 'verify:fanhao-collection-recovery-browser', 'verify:fanhao-startup-recovery-browser', 'verify:web-player-browser', 'verify:music-requests', 'verify:music-reader-browser', 'verify:novel-reader-browser', 'verify:novel-reader']) {
+for (const script of ['verify:fanhao-requests', 'verify:fanhao-collection-recovery-browser', 'verify:fanhao-startup-recovery-browser', 'verify:web-player-browser', 'verify:music-requests', 'verify:music-reader-browser', 'verify:novel-reader-browser', 'verify:novel-reader', 'verify:photo-reader-browser']) {
   assert(readTimeoutPlan.scripts.includes(script), 'shared read timeouts must exercise ' + script);
 }
 const musicApiPlan = selectScripts(['public/modules/music/api.js']);

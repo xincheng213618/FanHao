@@ -1,5 +1,6 @@
 import { PHOTO_CATALOG_LOCALE } from "./photo-catalog.js?v=20260810-photo-catalog-01";
 import { addQueryParam } from "../../js/api.js?v=20260701-gallery-merge-01";
+import { readWithTimeout } from "../../js/read-timeout.js";
 
 const DEFAULT_GALLERY_PHOTO_CATEGORY = "all";
 const IMAGE_LIBRARY_PAGE_LIMIT = 5000;
@@ -47,6 +48,14 @@ export function createGalleryPage(deps) {
   let photoAdjacentRequest = null;
   const contiguousPhotoPrefixes = new WeakSet();
   const imageListItemPositions = new WeakMap();
+
+  // Each list or album outlives an individual read so it can offer retry
+  // without discarding the cards or images already on screen.
+  function readGallery(path, options) {
+    return readWithTimeout(new AbortController(), signal => api(path, { ...options, signal }), {
+      parentSignal: options.signal, timeoutMessage: "图库读取超时，请重试"
+    });
+  }
 
   function enter(options = {}) {
     if (state.gallery.mode === "cache") state.gallery.mode = "photo";
@@ -211,10 +220,10 @@ export function createGalleryPage(deps) {
   async function readLibrarySummary(request, options, earlyRead) {
     const isCurrent = () => librarySummaryRequest === request && !request.controller.signal.aborted;
     try {
-      const data = await (earlyRead || api(request.endpoint, {
-        method: options.refresh ? "POST" : "GET",
-        signal: request.controller.signal
-      }));
+      const signal = request.controller.signal;
+      const data = await (earlyRead || (options.refresh
+        ? api(request.endpoint, { method: "POST", signal })
+        : readGallery(request.endpoint, { method: "GET", signal })));
       if (!isCurrent()) return null;
       state.gallery.data = data;
       loadedSummaryEndpoint = request.endpoint;
@@ -380,7 +389,7 @@ export function createGalleryPage(deps) {
         const params = new URLSearchParams(query);
         params.set("offset", String(offset));
         params.set("limit", String(Math.min(IMAGE_LIBRARY_PAGE_LIMIT, target - offset)));
-        const data = await api(`${endpoint}?${params}`, { signal: request.controller.signal });
+        const data = await readGallery(`${endpoint}?${params}`, { signal: request.controller.signal });
         if (!isCurrent()) return null;
         checkImageLibraryPage(data, offset);
         if (prefix && !sameImageLibraryRevision(prefix, data)) break;
@@ -425,7 +434,7 @@ export function createGalleryPage(deps) {
     if (!listRefreshHandler?.({ loading: true }) && options.renderStart !== false && !hasUnsubmittedGallerySearchDraft()) renderGalleryView({ preserveScroll: true });
 
     try {
-      let data = await api(requestPath, { signal: request.controller.signal, ...(state.gallery.mode === "photo" ? { priority: "high" } : {}) });
+      let data = await readGallery(requestPath, { signal: request.controller.signal, ...(state.gallery.mode === "photo" ? { priority: "high" } : {}) });
       if (!isCurrent()) return null;
       checkImageLibraryPage(data, offset);
       const prefixTarget = Math.max(targetCount, rawLoaded);
@@ -589,7 +598,7 @@ export function createGalleryPage(deps) {
         syncRouteAfterNavigation({ ...options, replaceRoute: options.replaceRoute || replacePending,
           routeOverrides: { ...options.routeOverrides, galleryAlbumId: albumId } });
       }
-      const data = await api(photoSetPath(albumId, { imageLimit: photoReaderInitialLimit() }), { signal: owner.controller.signal });
+      const data = await readGallery(photoSetPath(albumId, { imageLimit: photoReaderInitialLimit() }), { signal: owner.controller.signal });
       if (!readerRequestCurrent(owner)) return null;
       const album = photoReaderAlbum(data, albumId);
       const moveFocus = els.workGrid.querySelector(".gallery-photo-open-retry") === document.activeElement;
@@ -692,7 +701,7 @@ export function createGalleryPage(deps) {
       const item = direction === "previous" ? neighbors.previous : neighbors.next;
       if (!item) return null;
       const id = String(item.id);
-      const data = await api(photoSetPath(id, { imageLimit: photoReaderInitialLimit() }), { signal: request.signal });
+      const data = await readGallery(photoSetPath(id, { imageLimit: photoReaderInitialLimit() }), { signal: request.signal });
       if (!isCurrent()) return null;
       const album = photoReaderAlbum(data, id);
       photoAdjacentRequest = null;
@@ -785,7 +794,7 @@ export function createGalleryPage(deps) {
       let limit = Math.max(photoReaderInitialLimit(), state.gallery.album.images.length);
       const options = { signal: owner.controller.signal, cache: "no-store" };
       for (;;) {
-        const data = await api(photoSetPath(albumId, { imageLimit: limit }), options);
+        const data = await readGallery(photoSetPath(albumId, { imageLimit: limit }), options);
         if (!ownsArchive()) return null;
         const album = photoReaderAlbum(data, albumId);
         const nextRevision = photoImageRevision(album);
@@ -855,7 +864,7 @@ export function createGalleryPage(deps) {
             state.gallery.album = { ...album, images, imageOffset: 0, imageLimit: images.length, imagesTruncated: images.length < totalCount };
             return state.gallery.album;
           }
-          const data = await api(photoSetPath(album.id, { imageLimit: nextLimit, imageOffset: currentImages.length }), options);
+          const data = await readGallery(photoSetPath(album.id, { imageLimit: nextLimit, imageOffset: currentImages.length }), options);
           if (!readerRequestCurrent(owner, album.id)) return null;
           const nextAlbum = photoReaderAlbum(data, album.id);
           if (samePhotoArchive(album, nextAlbum) && Number(nextAlbum.imageCount ?? totalCount) === totalCount) {
@@ -871,7 +880,7 @@ export function createGalleryPage(deps) {
           owner.restartPhotoArchive = true;
           photoFullRequest = null;
         }
-        const fresh = await api(photoSetPath(album.id, { imageLimit: batchSize }), options);
+        const fresh = await readGallery(photoSetPath(album.id, { imageLimit: batchSize }), options);
         if (!readerRequestCurrent(owner, album.id)) return null;
         const firstPage = photoReaderAlbum(fresh, album.id);
         if (Number(firstPage.imageOffset || 0) !== 0) throw new Error("套图首页响应无效");
@@ -901,7 +910,7 @@ export function createGalleryPage(deps) {
     photoFullRequest = request;
     request.promise = (async () => {
       try {
-        const data = await api(photoSetPath(album.id, { imageLimit: "all" }), { signal: owner.controller.signal, cache: "no-store" });
+        const data = await readGallery(photoSetPath(album.id, { imageLimit: "all" }), { signal: owner.controller.signal, cache: "no-store" });
         if (photoFullRequest !== request || !readerRequestCurrent(owner, album.id)) return [];
         const nextAlbum = photoReaderAlbum(data, album.id);
         const fullImages = nextAlbum.images;
