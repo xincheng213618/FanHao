@@ -30,6 +30,25 @@ for (const [sort, expected] of Object.entries({
 }
 assert.equal(JSON.stringify(works), snapshot, "sorting must not mutate the source or work records");
 {
+  const cards = Array.from({ length: 256 }, (_, id) => ({
+    id, title: `Title ${id}`, compilation: id % 4 === 2, missingLocal: id % 2 === 1, favorite: id % 8 === 0
+  }));
+  const descriptions = [];
+  const options = {
+    isCompilation: work => work.compilation,
+    matchesFilter: (work, key) => work[key],
+    workSearchText: work => { descriptions.push(work.id); return "Actor Name"; }
+  };
+  const favorites = selectVisibleWorks(cards, { ...options, query: "  actor  ", filters: ["favorite"] });
+  assert.deepEqual(favorites.map(work => work.id), cards.filter(work => work.favorite).map(work => work.id));
+  assert.deepEqual(descriptions, favorites.map(work => work.id), "filtered-out cards must not assemble full search text");
+  const missing = selectVisibleWorks(cards, { ...options, filters: ["missingLocal"] });
+  assert.deepEqual(missing.map(work => work.id), cards.filter(work => work.missingLocal).map(work => work.id));
+  const all = selectVisibleWorks(cards, { ...options, showMissingLocalWorks: true, showCompilationWorks: true });
+  assert.deepEqual(all, cards);
+  assert.notEqual(all, cards, "sorting a visible subset must not mutate the loaded page");
+}
+{
   // Classification cards are filtered and sorted again after each response.
   // Use different titles, codes, dates and ties on both sides of page boundaries.
   const source = Array.from({ length: 192 }, (_, index) => ({
