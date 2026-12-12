@@ -28,7 +28,10 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
         current.reads.push({ path: url.pathname, offset, sort: url.searchParams.get("sort"),
           query: url.searchParams.get("q"), filter: url.searchParams.get("filter") });
         const pending = current.pending;
-        if (pending && !pending.used && pending.offset === offset) { pending.used = true; pending.arrived(); await pending.wait; }
+        if (pending && !pending.used && pending.offset === offset) {
+          pending.used = true; pending.arrived(); await pending.wait;
+          if (pending.error) { json(res, { error: pending.error }, 503); return; }
+        }
         if (url.pathname === "/api/search" && url.searchParams.get("q") === "class:all") {
           const descending = url.searchParams.get("sort").endsWith("Desc");
           const works = Array.from({ length: Math.min(limit, 96 - offset) }, (_, index) => {
@@ -39,7 +42,12 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
           json(res, { works, total: 96, offset, limit, people: [], supportsFilterExclusion: true });
           return;
         }
-        json(res, { person, works: Array.from({ length: Math.min(limit, 96 - offset) }, (_, index) => ({ id: `work-${offset + index}`, title: `Synthetic work ${offset + index}`, favorite: true, videoCount: 1, playableCount: 1 })), people: [], total: 96, offset, limit, folders: [] }); return;
+        const works = Array.from({ length: Math.min(limit, 96 - offset) }, (_, index) => ({ id: `work-${offset + index}`, title: `Synthetic work ${offset + index}`, favorite: true, videoCount: 1, playableCount: 1 }));
+        if (url.pathname === "/api/search" && url.searchParams.get("q") === "visibility" && !offset) {
+          Object.assign(works[0], { missingLocal: true, videoCount: 0, playableCount: 0 });
+          Object.assign(works[1], { missingLocal: true, compilation: true, videoCount: 0, playableCount: 0 });
+        }
+        json(res, { person, works, people: [], total: 96, offset, limit, folders: [] }); return;
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
@@ -81,11 +89,7 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
         const page = await open(route);
         try {
           const pending = gate(48); runtime.pending = pending;
-          for (let attempt = 0; attempt < 60 && !pending.used; attempt++) {
-            await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(20);
-          }
-          assert(pending.used, "actual progressive scrolling must request the next server page");
-          await pending.requested;
+          await scrollToPendingPage(page, pending);
           await probe(page); await page.locator("#sortSelect").focus();
           pending.release(); await page.locator('[data-work-id="work-95"]').waitFor(); await frames(page);
           await assertRetained(page);
@@ -97,6 +101,51 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
         } finally { runtime.pending?.release(); await page.close(); }
       });
     }
+    await run("search display toggles preserve a pending query and its retry", async () => {
+      const page = await open("/fanhao?q=needle&missing=1&compilations=0");
+      const pending = gate(0); pending.error = "Synthetic search failure"; runtime.pending = pending;
+      try {
+        const input = page.locator("#workSearch");
+        await input.fill("visibility"); await input.press("Enter"); await pending.requested;
+        await page.locator("label:has(#missingLocalToggle)").click();
+        assert.equal(await page.locator("#workGrid .work-card").count(), 0, "a pending query must not show previous results");
+        assert.match(await page.locator("#workGrid").textContent(), /正在全库搜索/);
+        pending.release();
+        const retry = page.locator(".search-retry-button");
+        await retry.waitFor();
+        await input.fill("unsubmitted draft"); await input.evaluate(node => node.setSelectionRange(2, 6));
+        await page.locator("label:has(#collectionToggle)").click();
+        assert.equal(await retry.count(), 1, "a display preference must not replace search recovery with stale cards");
+        assert.deepEqual(await input.evaluate(node => [node.value, node.selectionStart, node.selectionEnd]), ["unsubmitted draft", 2, 6]);
+        const params = new URL(page.url()).searchParams;
+        assert.deepEqual(["q", "missing", "compilations"].map(key => params.get(key)), ["visibility", "0", "1"]);
+        await retry.click(); await page.locator('[data-work-id="work-2"]').waitFor();
+        assert.equal(await page.locator('[data-work-id="work-0"]').count(), 0);
+        assert.deepEqual(runtime.reads.map(read => [read.query, read.offset]), [["needle", 0], ["visibility", 0], ["visibility", 0]]);
+      } finally { pending.release(); await page.close(); }
+    });
+    await run("search display toggles keep the visible count and the pending cursor", async () => {
+      const page = await open("/fanhao?q=visibility&missing=1&compilations=0"), pending = gate(48);
+      runtime.pending = pending;
+      try {
+        const displayed = page.locator("#statsRow .stat").filter({ hasText: "已显示" }).locator("strong");
+        const missing = page.locator("label:has(#missingLocalToggle)");
+        assert.equal(await displayed.textContent(), "47");
+        await missing.click();
+        assert.equal(await displayed.textContent(), "46", "the displayed count must reflect hidden works");
+        assert.equal(await page.locator('.browse-filter-scopes [aria-pressed="true"]').getAttribute("data-work-filter"), "localOnly");
+        await missing.click();
+        await scrollToPendingPage(page, pending);
+        await page.evaluate(() => window.scrollTo(0, 0)); await frames(page);
+        await page.locator("label:has(#collectionToggle)").click();
+        assert.equal(await displayed.textContent(), "48");
+        pending.release(); await page.locator('[data-work-id="work-95"]').waitFor(); await frames(page);
+        assert.equal(await page.locator("#workGrid .work-render-sentinel").count(), 0, "a stale first-page renderer must not append duplicate cards");
+        const ids = await page.locator("#workGrid .work-card").evaluateAll(cards => cards.map(card => card.dataset.workId));
+        assert.deepEqual([ids.length, new Set(ids).size, await displayed.textContent()], [96, 96, "96"]);
+        assert.deepEqual(runtime.reads.map(read => read.offset), [0, 48], "display changes must not refetch or advance the raw cursor");
+      } finally { pending.release(); await page.close(); }
+    });
     for (const sort of ["sizeAsc", "durationAsc", "codeAsc", "codeDesc"]) {
       await run(`classification keeps ${sort} order across server pages`, async () => {
         const page = await open(`/fanhao?classification=all&sort=${sort}`);
@@ -212,6 +261,13 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
     });
     assert(checks > 0); assert.deepEqual(faults, []); console.log(`Sort controls passed (${checks} actual-shell scenarios).`); return { checks };
   } finally { for (const pending of held) pending.release(); await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  async function scrollToPendingPage(page, pending) {
+    for (let attempt = 0; attempt < 60 && !pending.used; attempt++) {
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(20);
+    }
+    assert(pending.used, "actual progressive scrolling must request the next server page");
+    await pending.requested;
+  }
   async function open(route) {
     runtime = { reads: [], pending: null };
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } }); page.on("pageerror", error => faults.push(error.message));
@@ -235,6 +291,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!option) {
     const source = fs.readFileSync(path.join(publicRoot, "app.js"), "utf8").replaceAll("\r\n", "\n");
     for (const negative of [
+      { name: "accepted search page", marker: "if (!Number.isSafeInteger(state.searchRawLoaded)) return;", replacement: "", pattern: "search display toggles preserve", failure: /a pending query must not show previous results/ },
+      { name: "pending search continuation", marker: 'const row = els.workGrid.querySelector(":scope > .load-more-row");', replacement: "const row = null;", pattern: "search display toggles keep", failure: /a stale first-page renderer must not append duplicate cards/ },
       { name: "connected statistics ancestor", marker: "if (child !== controls && child !== search && !content.includes(child)) child.remove();", replacement: "if (child !== search && !content.includes(child)) child.remove();", pattern: "favorites sort control stays", failure: /same-list statistics updates must preserve the original sort control, ancestors and native options/ },
       { name: "no transient wrapper move", marker: "if (wrap.parentElement !== els.statsRow) els.statsRow.append(wrap);", replacement: "els.statsRow.append(wrap);", pattern: "favorites sort control stays", failure: /same-list statistics updates must preserve native sort focus without transient detach or blur/ },
       { name: "pending search sort owner", marker: 'if (enteringSearch || state.searchQuery !== normalizedQuery) els.statsRow.innerHTML = "";', replacement: 'els.statsRow.innerHTML = "";', pattern: "search sort control stays", failure: /a pending same-list read must keep the native sort control connected/ },

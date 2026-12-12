@@ -1792,6 +1792,24 @@ function renderStatsForWorks(works, person = null) {
   renderWorkStatsContent(stats.map(([label, value]) => createStatCard(label, value)), works);
 }
 
+function refreshSearchDisplay() {
+  if (routeFromUrl().q === state.searchQuery) replaceRoute();
+  // Until the first page succeeds, state.works may still belong to the previous query.
+  if (!Number.isSafeInteger(state.searchRawLoaded)) return;
+  const visible = visibleWorks();
+  renderSearchStats(visible.length);
+  const row = els.workGrid.querySelector(":scope > .load-more-row");
+  if (row && (state.searchLoadingMore || row.dataset.autoConsumed === "1")) {
+    // A pending append or its retry owns this button. Reconcile the mounted cards
+    // without starting a second batch renderer over the same prefix.
+    syncMountedWorkCards(visible.slice(0, state.workVisibleLimit));
+    if (row.nextElementSibling) els.workGrid.append(row);
+    captureWorkLocalMarkerPresentation();
+    return;
+  }
+  renderWorks(undefined, visible);
+}
+
 function renderSearchStats(visibleCount) {
   const facets = state.searchFacets || {};
   const classification = activeWorkClassification();
@@ -2789,17 +2807,21 @@ function appendLoadedWorkPage(works = visibleWorks()) {
   const visible = works.slice(0, state.workVisibleLimit);
   disconnectWorkLoadMoreAutoload();
   els.workGrid.querySelector(".load-more-row")?.remove();
+  syncMountedWorkCards(visible);
+
+  const serverMore = workServerMoreState(state);
+  const hasMore = visible.length < works.length || Object.values(serverMore).some(Boolean);
+  updateWorkListContinuation(hasMore ? appendLoadMore(visible.length, works.length, serverMore) : null);
+  captureWorkLocalMarkerPresentation();
+}
+
+function syncMountedWorkCards(visible) {
   appendWorkCardsInPlace({
     activateImages: activateProgressiveCoverImages,
     container: els.workGrid,
     createCard: createWorkCard,
     items: visible
   });
-
-  const serverMore = workServerMoreState(state);
-  const hasMore = visible.length < works.length || Object.values(serverMore).some(Boolean);
-  updateWorkListContinuation(hasMore ? appendLoadMore(visible.length, works.length, serverMore) : null);
-  captureWorkLocalMarkerPresentation();
 }
 
 function cancelScheduledWorkRendering() {
@@ -4218,8 +4240,8 @@ els.workSearch.addEventListener("keydown", (event) => {
 
 els.missingLocalToggle?.addEventListener("change", (event) => {
   setShowMissingLocalForCurrentView(Boolean(event.target.checked));
+  if (state.activeView === "search") return refreshSearchDisplay();
   resetWorkPaging();
-  if (state.activeView === "search" && routeFromUrl().q === state.searchQuery) replaceRoute();
   if (state.activeView === "people" && state.selectedPersonId) {
     void selectPerson(state.selectedPersonId, { resetFilter: false, recoverInline: true });
     return;
@@ -4236,8 +4258,8 @@ els.collectionToggle?.addEventListener("change", (event) => {
   state.showCompilationWorks = Boolean(event.target.checked);
   if (state.activeView === "search") state.searchDisplay.showCompilations = state.showCompilationWorks;
   writeStoredFlag("fanhao.showCompilationWorks", state.showCompilationWorks);
+  if (state.activeView === "search") return refreshSearchDisplay();
   resetWorkPaging();
-  if (state.activeView === "search" && routeFromUrl().q === state.searchQuery) replaceRoute();
   if (state.activeView === "people" && state.selectedPersonId) {
     void selectPerson(state.selectedPersonId, { resetFilter: false, recoverInline: true });
     return;
