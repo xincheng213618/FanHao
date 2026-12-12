@@ -7,6 +7,9 @@ sources:
   - package.json
   - android-client/scripts/sync-cache-version.mjs
   - src/modules/music/server/store.js
+  - src/modules/music/server/runtime.js
+  - src/modules/music/server/scan-service.js
+  - src/modules/music/server/scan-worker-client.js
   - src/modules/music/server/played-track-page.js
   - src/modules/music/server/schema.js
   - src/modules/music/server/helpers.js
@@ -101,7 +104,7 @@ Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多
 
 | 命令 | 重点和判据 |
 | --- | --- |
-| `npm run verify:music-rescan-worker` | 使用临时音乐文件、数据库、假探测器和子进程检查扫描 Worker、锁竞争与停止流程。 |
+| `npm run verify:music-rescan-worker` | 使用临时音乐文件、数据库、假探测器和子进程检查扫描、锁竞争与重启。封面读取尚未结束时，停机应立即拒绝新扫描，取消尚未提交的发布。已提交的事务保留，等待封面读取完成后再关闭共享连接。 |
 | `npm run verify:music-cover-async` | 受控文件读取、私有 SQLite 和模拟响应覆盖封面来源与数据库变化、缓存锁回退、容量、迟到写入、停止与重启。 |
 | `npm run verify:music-facet-cache` | 等价字母键、歌手排序与分页、专辑计数关联、分页和筛选字段、默认与最大页、旧列迁移与缺列回退。核对详情简介、完整响应、查询计划、权重淘汰、键碰撞、超大条目回退与 GC 子进程中的弱引用释放。 |
 | `npm run verify:music-lyric-search` | 联想关联去重、专辑字段与旧库回退、短词和全文搜索的有效总数、分页与歌词上下文。核对完整响应、SQL 参数、查询计划、错误和下一请求更新。 |
