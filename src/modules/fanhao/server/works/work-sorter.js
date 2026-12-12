@@ -1,11 +1,7 @@
 import { comparePopularityMetadata, compareRatingCountMetadata } from "./work-sort-metadata.js";
 import { progressUpdatedTime } from "../../../../../public/modules/fanhao/work-progress-time.js";
 
-const textCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-const metadataSorts = new Set([
-  "releaseDesc", "releaseAsc", "ratingAsc", "ratingDesc", "ratingCountDesc",
-  "popularityDesc", "duration", "durationDesc", "durationAsc", "codeAsc", "codeDesc"
-]);
+const compareText = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
 
 // Both the query service and the legacy composition adapters use the same
 // ordering. Per-sort derived values never survive their source snapshot.
@@ -16,66 +12,73 @@ export function createWorkSorter({
 }) {
   return function sortWorks(works, sort, options = {}) {
     const list = [...works];
-    const metadata = metadataSorts.has(sort)
-      ? new Map(list.map((work) => [work, metadataForWork(work, options, sort)]))
-      : null;
-    const progress = sort === "progress"
-      ? new Map(list.map((work) => [work, progressUpdatedTime(progressForWork(work))]))
-      : null;
-    const sizes = ["size", "sizeDesc", "sizeAsc"].includes(sort)
-      ? new Map(list.map((work) => [work, (work.videos || []).reduce((sum, video) => sum + Number(video.size || 0), 0)]))
-      : null;
     const titles = new Map();
     function title(work) {
-      if (!titles.has(work)) titles.set(work, displayWorkTitle(work.title || work.directoryName));
-      return titles.get(work);
+      const cached = titles.get(work);
+      if (cached !== undefined || titles.has(work)) return cached;
+      const value = displayWorkTitle(work.title || work.directoryName);
+      titles.set(work, value);
+      return value;
     }
     function compareTitles(a, b) {
-      return textCollator.compare(title(a), title(b));
+      return compareText(title(a), title(b));
     }
-    list.sort((a, b) => {
-      const am = metadata?.get(a);
-      const bm = metadata?.get(b);
-      if (sort === "title") return compareTitles(a, b);
-      if (sort === "progress") return progress.get(b) - progress.get(a) || compareTitles(a, b);
-      if (sort === "videos") return Number(b.videoCount || 0) - Number(a.videoCount || 0) || compareTitles(a, b);
+    function compareUpdated(a, b) {
+      const left = String(a.modifiedAt || ""), right = String(b.modifiedAt || "");
+      return (left === right ? 0 : right.localeCompare(left)) || compareTitles(a, b);
+    }
+    // Keep each computed key alongside its work during comparison. Only
+    // the sorted work references leave this call.
+    function sortBy(keyFor, compare) {
+      const rows = list.map(work => ({ work, key: keyFor(work) }));
+      rows.sort(compare);
+      for (let index = 0; index < rows.length; index++) list[index] = rows[index].work;
+      return list;
+    }
 
-      if (sort === "releaseDesc" || sort === "releaseAsc") {
-        const ah = Boolean(am.releaseDate);
-        const bh = Boolean(bm.releaseDate);
-        if (ah !== bh) return ah ? -1 : 1;
-        if (am.releaseDate !== bm.releaseDate) {
-          return sort === "releaseAsc" ? am.releaseDate.localeCompare(bm.releaseDate) : bm.releaseDate.localeCompare(am.releaseDate);
-        }
-      }
-      if (sort === "ratingAsc" || sort === "ratingDesc") {
-        const ah = am.rating !== null;
-        const bh = bm.rating !== null;
-        if (ah !== bh) return ah ? -1 : 1;
-        if (ah && am.rating !== bm.rating) return sort === "ratingAsc" ? am.rating - bm.rating : bm.rating - am.rating;
-        const countDiff = bm.ratingCount - am.ratingCount;
-        if (countDiff) return countDiff;
-      }
-      if (sort === "ratingCountDesc") {
-        const result = compareRatingCountMetadata(am, bm);
-        if (result) return result;
-      }
-      if (sort === "popularityDesc") {
-        const result = comparePopularityMetadata(am, bm);
-        if (result) return result;
-      }
-      if (sizes && sizes.get(a) !== sizes.get(b)) {
-        return sort === "sizeAsc" ? sizes.get(a) - sizes.get(b) : sizes.get(b) - sizes.get(a);
-      }
-      if (["duration", "durationDesc", "durationAsc"].includes(sort) && am.duration !== bm.duration) {
-        return sort === "durationAsc" ? am.duration - bm.duration : bm.duration - am.duration;
-      }
-      if (sort === "codeAsc" || sort === "codeDesc") {
-        const result = textCollator.compare(am.code, bm.code);
-        if (result) return sort === "codeDesc" ? -result : result;
-      }
-      return String(b.modifiedAt || "").localeCompare(String(a.modifiedAt || "")) || compareTitles(a, b);
-    });
-    return list;
+    if (sort === "title") return list.sort(compareTitles);
+    if (sort === "videos") return list.sort((a, b) => Number(b.videoCount || 0) - Number(a.videoCount || 0) || compareTitles(a, b));
+    if (sort === "progress") {
+      return sortBy(work => progressUpdatedTime(progressForWork(work)), (a, b) => b.key - a.key || compareTitles(a.work, b.work));
+    }
+
+    const metadata = work => metadataForWork(work, options, sort);
+    if (sort === "releaseDesc" || sort === "releaseAsc") {
+      const asc = sort === "releaseAsc";
+      return sortBy(work => String(metadata(work).releaseDate || ""), (a, b) => {
+        if (a.key === b.key) return compareUpdated(a.work, b.work);
+        if (!a.key || !b.key) return a.key ? -1 : 1;
+        return asc ? a.key.localeCompare(b.key) : b.key.localeCompare(a.key);
+      });
+    }
+    if (sort === "ratingAsc" || sort === "ratingDesc") {
+      const asc = sort === "ratingAsc";
+      return sortBy(metadata, (a, b) => {
+        const am = a.key, bm = b.key;
+        if ((am.rating === null) !== (bm.rating === null)) return am.rating === null ? 1 : -1;
+        if (am.rating !== bm.rating) return asc ? am.rating - bm.rating : bm.rating - am.rating;
+        return bm.ratingCount - am.ratingCount || compareUpdated(a.work, b.work);
+      });
+    }
+    if (sort === "ratingCountDesc" || sort === "popularityDesc") {
+      const compare = sort === "ratingCountDesc" ? compareRatingCountMetadata : comparePopularityMetadata;
+      return sortBy(metadata, (a, b) => compare(a.key, b.key) || compareUpdated(a.work, b.work));
+    }
+    if (sort === "codeAsc" || sort === "codeDesc") {
+      const direction = sort === "codeDesc" ? -1 : 1;
+      return sortBy(work => metadata(work).code, (a, b) => direction * compareText(a.key, b.key) || compareUpdated(a.work, b.work));
+    }
+    const size = sort === "size" || sort === "sizeDesc" || sort === "sizeAsc";
+    if (size || sort === "duration" || sort === "durationDesc" || sort === "durationAsc") {
+      const keyFor = size
+        ? work => (work.videos || []).reduce((sum, video) => sum + Number(video.size || 0), 0)
+        : work => metadata(work).duration;
+      const asc = sort === "sizeAsc" || sort === "durationAsc";
+      return sortBy(keyFor, (a, b) => {
+        if (a.key === b.key) return compareUpdated(a.work, b.work);
+        return asc ? a.key - b.key : b.key - a.key;
+      });
+    }
+    return list.sort(compareUpdated);
   };
 }

@@ -30,6 +30,32 @@ for (const [sort, expected] of Object.entries({
 }
 assert.equal(JSON.stringify(works), snapshot, "sorting must not mutate the source or work records");
 {
+  const rows = [
+    { id: "a", modifiedAt: "2025", releaseDate: null },
+    { id: "b", modifiedAt: "2023", releaseDate: "" },
+    { id: "c", modifiedAt: "2024" },
+    { id: "d", releaseDate: "2022-02-20" },
+    { id: "e", releaseDate: "2021-01-10" }
+  ];
+  assert.equal(sorter(rows, "releaseDesc").map(work => work.id).join(""), "deacb");
+  assert.equal(sorter(rows, "releaseAsc").map(work => work.id).join(""), "edacb");
+}
+for (const [mode, field] of [["releaseAsc", "releaseDate"], ["durationDesc", "duration"], ["codeAsc", "code"]]) {
+  const reads = new Map();
+  const indexed = createWorkSorter({
+    metadataForWork: work => ({
+      get [field]() {
+        reads.set(work, (reads.get(work) || 0) + 1);
+        return work[field];
+      }
+    })
+  });
+  const ordered = indexed(works, mode);
+  assert.deepEqual(ordered, sorter(works, mode));
+  assert(ordered.every(work => works.includes(work)), "only the original work references should escape the sorter");
+  assert(works.every(work => reads.get(work) === 1), `${mode} must read the derived field only once per work`);
+}
+{
   const cards = Array.from({ length: 256 }, (_, id) => ({
     id, title: `Title ${id}`, compilation: id % 4 === 2, missingLocal: id % 2 === 1, favorite: id % 8 === 0
   }));
