@@ -718,7 +718,12 @@ export function createMusicActions({ state, api, player, view, router, showError
     if (restoring && !restoreIsCurrent()) return null;
     if (!restoring) {
       foregroundGeneration += 1;
-      view.cancelNavigationTimers?.();
+      const pendingSearch = view.cancelNavigationTimers?.();
+      // Selecting a song in the current list must not abandon the query
+      // already shown in its input. Routes and suggestions cancel it first.
+      if (pendingSearch && state.activeView === "music" && !music().trackPageOpen && !options.openPage && !musicLoadRequest) {
+        void loadMusic({ replaceRoute: true, keepCurrent: true }).catch(showError);
+      }
       clearQueueOrderFailure();
       view.syncFavoriteFeedback?.();
     }

@@ -419,9 +419,11 @@ export function createMusicPage(deps) {
   }
 
   function cancelNavigationTimers() {
+    const pendingSearch = searchTimer !== null;
     window.clearTimeout(searchTimer);
     searchTimer = null;
     clearMusicSuggestions();
+    return pendingSearch;
   }
 
   function resetReader() {
@@ -1542,7 +1544,10 @@ export function createMusicPage(deps) {
       window.clearTimeout(searchTimer);
       // This input already began its navigation. Restarting it here would
       // cancel the suggestion read belonging to this very query.
-      searchTimer = window.setTimeout(() => actions.loadMusic({ replaceRoute: true, keepCurrent: true }).catch(showError), state.music.query ? MUSIC_LIBRARY_SEARCH_DEBOUNCE_MS : MUSIC_LIBRARY_CLEAR_DEBOUNCE_MS);
+      searchTimer = window.setTimeout(() => {
+        searchTimer = null;
+        actions.loadMusic({ replaceRoute: true, keepCurrent: true }).catch(showError);
+      }, state.music.query ? MUSIC_LIBRARY_SEARCH_DEBOUNCE_MS : MUSIC_LIBRARY_CLEAR_DEBOUNCE_MS);
     });
     input.addEventListener("focus", () => {
       if (suggestionBox) renderMusicSuggestions(suggestionBox);
@@ -2193,7 +2198,7 @@ export function createMusicPage(deps) {
       button.addEventListener("click", () => {
         if (!box.isConnected || suggestionBox !== box || state.activeView !== "music" || state.music.mode !== "library"
             || state.music.query !== query || state.music.suggestions !== suggestions) return;
-        clearMusicSuggestions();
+        cancelNavigationTimers();
         action();
       });
       return button;

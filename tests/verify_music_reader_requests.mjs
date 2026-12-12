@@ -2368,6 +2368,59 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
         } finally { list.release(); old.release(); await page.close(); }
       });
       if (ignoreAbort) {
+        for (const failure of [false, true]) await run("music pending query survives inline playback " + (failure ? "failure" : "success"), async () => {
+          const page = await newPage({ ignoreAbort });
+          const search = url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === "New";
+          const list = hold(search);
+          const detail = hold(url => url.pathname === "/api/music/tracks/B", failure ? "Detail unavailable" : "");
+          try {
+            await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+            await page.waitForFunction(() => fixture.state.music.current?.id === "P" && !__audios[0].paused);
+            const playing = await playbackState(page);
+            const before = countRequests(search);
+            // Use one browser task to play a visible row before the input timer can fire.
+            await page.locator('[data-music-search="library"]').evaluate(input => {
+              input.value = "New";
+              input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+              document.querySelector('.music-track-table [data-music-track-id="B"] .music-track-title').click();
+            });
+            await requested(detail); await settle(page, detail);
+            await requested(list); await settle(page, list);
+            assert.equal(await page.locator('[data-music-search="library"]').inputValue(), "New");
+            assert.equal(await page.evaluate(() => fixture.state.music.data.tracks[0].id), "New-1");
+            if (failure) assert.deepEqual(await playbackState(page), playing);
+            else assert.equal((await trackState(page)).current, "B");
+            await page.waitForTimeout(MUSIC_LIBRARY_SEARCH_DEBOUNCE_MS + 60);
+            assert.equal(countRequests(search), before + 1, "the old timer must not send the same query again");
+          } finally { detail.release(); list.release(); await page.close(); }
+        });
+        for (const mode of ["artists", "albums", "smart"]) await run("music pending query survives next song in " + mode, async () => {
+          const page = await newPage({ ignoreAbort });
+          const smart = mode === "smart";
+          const endpoint = smart ? "/api/music/tracks" : "/api/music/" + mode;
+          const smartData = { tracks: [track("P"), track("A")], summary: summary(), total: 2, hasMore: false,
+            smartPlaylist: { id: "new-smart", name: "New smart", trackCount: 2 } };
+          const initial = smart ? hold(url => url.pathname === "/api/music/smart-playlists/new-smart", "", smartData) : null;
+          const matches = url => url.pathname === endpoint && url.searchParams.get("q") === "Later";
+          const read = hold(matches, "", smart ? smartData : moreKeyboardData(mode, 0, 3, false));
+          const before = countRequests(matches);
+          try {
+            await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+            await page.waitForFunction(() => fixture.state.music.current?.id === "P" && !__audios[0].paused);
+            await launchRoute(page, { musicMode: mode, musicSmartId: smart ? "new-smart" : "" });
+            if (initial) { await requested(initial); await settle(page, initial); }
+            await page.waitForFunction(() => !fixture.state.music.loading);
+            await page.locator(`[data-music-search="${mode}"]`).evaluate(input => {
+              input.value = "Later";
+              input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+              document.querySelector('.music-player-controls [aria-label="下一首"]').click();
+            });
+            await requested(read); await settle(page, read);
+            await page.waitForFunction(() => fixture.state.music.current?.id === "A" && !__audios[0].paused);
+            assert.equal(countRequests(matches) - before, 1, "the current input must start only one new list request");
+            assert.equal((await listState(page)).query, "Later");
+          } finally { initial?.release(); read.release(); await page.close(); }
+        });
         await run("search suggestions cached choice consumes the pending automatic search", async () => {
           const page = await newPage({ ignoreAbort });
           const suggestion = hold(url => url.pathname === "/api/music/suggest" && url.searchParams.get("q") === "cached-suggest", "", { tracks: [track("A")], artists: [], albums: [] });

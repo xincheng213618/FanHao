@@ -8,7 +8,7 @@ import { collapseDuplicateTracks } from "../public/modules/music/format.js";
 
 // Real actions source with controlled API, player and browser globals only.
 // This never opens a server, media file, database or browser profile.
-function fixture(t, { mode = "library", saved = null } = {}) {
+function fixture(t, { mode = "library", saved = null, pendingSearch = false } = {}) {
   const originals = new Map(["window", "document"].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   t.after(() => {
     for (const [name, descriptor] of originals) {
@@ -48,7 +48,11 @@ function fixture(t, { mode = "library", saved = null } = {}) {
     play() { plays += 1; audio.paused = false; }
   };
   const events = [];
-  const view = new Proxy({}, { get: (_target, name) => (...args) => { events.push({ name, args }); return false; } });
+  const view = new Proxy({}, { get: (_target, name) => (...args) => {
+    events.push({ name, args });
+    if (name === "cancelNavigationTimers" && pendingSearch) { pendingSearch = false; return true; }
+    return false;
+  } });
   const routes = [];
   const adminRoutes = [];
   const router = { push: route => routes.push(["push", route]), replace: route => routes.push(["replace", route]), overrides: () => actions.musicRouteOverrides(), openAdminScript: id => adminRoutes.push(id) };
@@ -2258,6 +2262,24 @@ for (const outcome of ["success", "failure"]) test("a failed track cannot expose
   assert.deepEqual(m.data.tracks.map(track => track.id), ["New-1", "New-2"]);
   assert.equal(m.current, current); assert.equal(m.queue, queue);
   assert.equal(f.audio.currentTime, 37); assert.equal(f.audio.paused, false);
+});
+
+for (const openPage of [false, true]) test("playing before search debounce " + (openPage ? "leaves the list" : "still reads the query"), async t => {
+  const f = fixture(t, { pendingSearch: true }), m = f.state.music;
+  m.data = listData("A", "B"); m.query = "New";
+  const opening = f.actions.openTrackFromList(m.data.tracks[0], m.data.tracks, { openPage });
+  const lists = f.requests.filter(r => r.method === "getTracks");
+  assert.equal(lists.length, openPage ? 0 : 1);
+  f.requests.find(r => r.method === "getTrack").resolve(trackData("A"));
+  await opening;
+  if (!openPage) {
+    assert.equal(lists[0].args[0].get("q"), "New");
+    assert.equal(lists[0].args[0].has("offset"), false);
+    lists[0].resolve(listData("New-1")); await tick();
+    assert.deepEqual(m.data.tracks.map(track => track.id), ["New-1"]);
+  }
+  assert.equal(m.current.id, "A");
+  assert.deepEqual(m.queue.map(track => track.id), ["A", "B"]);
 });
 
 test("a list finishing after foreground selection cannot replace its status or route", async t => {
