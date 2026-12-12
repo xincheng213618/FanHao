@@ -82,7 +82,7 @@ try {
   assert.deepEqual(tree.children[1].treemapChildren.map((item) => item.name), ["linked.mp4"]);
   const nested = store.tree(driveId, path.join(fixture.root, "Videos"), 100);
   assert.deepEqual(nested.children.map((item) => item.name), ["large.mp4", "small.mp4", "Series"]);
-  verifySearchPlan(store, driveId, outputPath, fixture.baseDir);
+  verifyCacheQueryPlans(store, driveId, outputPath, fixture);
   assert.throws(() => store.cachedNode(driveId, "Z:\\outside.txt"), /不在所选监控磁盘|未知的监控磁盘/);
   await verifyVideoReads(store, driveId, fixture.root);
   await verifyDirectMedia(store, driveId, fixture.root);
@@ -294,21 +294,23 @@ async function verifyTreeRemainder(options, driveId, baseDir) {
   }
 }
 
-function verifySearchPlan(store, driveId, snapshotPath, fixtureDir) {
+function verifyCacheQueryPlans(store, driveId, snapshotPath, fixture) {
   const prepare = DatabaseSync.prototype.prepare;
-  let searchSql;
+  let searchSql, treeSql;
   try {
     DatabaseSync.prototype.prepare = function (sql, ...args) {
       if (sql.includes("WHERE name LIKE")) searchSql = sql;
+      if (sql.includes("WHERE parent_path = ?") && sql.includes("ORDER BY")) treeSql = sql;
       return prepare.call(this, sql, ...args);
     };
+    store.tree(driveId, fixture.root, 2);
     const search = store.search(driveId, "large", 20);
     assert.deepEqual(search.items.map(({ name, size }) => [name, size]), [["large.mp4", 200]]);
   } finally {
     DatabaseSync.prototype.prepare = prepare;
   }
 
-  const comparePath = path.join(fixtureDir, "search-comparison.sqlite");
+  const comparePath = path.join(fixture.baseDir, "search-comparison.sqlite");
   fs.copyFileSync(snapshotPath, comparePath);
   const db = new DatabaseSync(comparePath);
   try {
@@ -317,6 +319,15 @@ function verifySearchPlan(store, driveId, snapshotPath, fixtureDir) {
     insert.run("Fixture/b/Movie_%x.txt", "Movie_%x.txt", 500);
     insert.run("Fixture/c/MovieTx.txt", "MovieTx.txt", 500);
     insert.run("Fixture/d/Movie_%x.txt", "Movie_%x.txt", 20);
+    db.prepare("INSERT INTO nodes VALUES (?, 'Fixture', ?, 1, ?, 1, '', 0, 0, 0, 1)").run("Fixture/Z", "Z", 500);
+    const treePlan = db.prepare(`EXPLAIN QUERY PLAN ${treeSql}`).all("Fixture", 4).map(row => row.detail);
+    assert(treePlan.some(step => step.includes("nodes_parent_size_idx")));
+    assert(!treePlan.some(step => step.includes("TEMP B-TREE")), "equal sizes should stream directories and files in display order");
+    const first = db.prepare(treeSql).all("Fixture", 4);
+    assert.deepEqual(first.map(row => row.name), ["Z", "movie_%X.txt", "Movie_%x.txt", "MovieTx.txt"]);
+    db.exec(`DROP INDEX nodes_parent_size_idx;
+      CREATE INDEX nodes_parent_size_idx ON nodes(parent_path COLLATE NOCASE, size_bytes DESC, name COLLATE NOCASE);`);
+    assert.deepEqual(db.prepare(treeSql).all("Fixture", 4), first, "pre-existing caches must keep the same directory and file order");
     const indexedPlan = db.prepare(`EXPLAIN QUERY PLAN ${searchSql}`).all("%movie%", 2).map(row => row.detail);
     assert(indexedPlan.some(step => /USING COVERING INDEX nodes_search_order_idx/.test(step)), "new snapshots must find sorted candidate IDs using the covering search index");
     assert(indexedPlan.some(step => /SEARCH nodes USING INTEGER PRIMARY KEY/.test(step)), "only winning IDs may materialize complete rows");

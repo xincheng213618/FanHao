@@ -140,7 +140,7 @@ function prepareDatabase(db) {
       depth INTEGER NOT NULL
     );
     CREATE INDEX nodes_parent_size_idx
-      ON nodes(parent_path COLLATE NOCASE, size_bytes DESC, name COLLATE NOCASE);
+      ON nodes(parent_path COLLATE NOCASE, size_bytes DESC, is_directory DESC, name COLLATE NOCASE);
   `);
 }
 

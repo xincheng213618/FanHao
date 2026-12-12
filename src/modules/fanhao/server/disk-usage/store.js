@@ -156,7 +156,7 @@ export function createDiskUsageStore({
     const statement = database.prepare(`
       SELECT * FROM nodes
       WHERE parent_path = ?
-      ORDER BY size_bytes DESC, is_directory DESC, name COLLATE NOCASE
+      ORDER BY size_bytes DESC, is_directory DESC, name COLLATE NOCASE, rowid
       LIMIT ?
     `);
     let count;
