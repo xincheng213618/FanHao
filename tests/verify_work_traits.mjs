@@ -249,6 +249,50 @@ check("summary supports injected traits and absent identifiers", () => {
   assert.deepEqual(summary.editions.map(({ key, count }) => [key, count]), [["uncensoredAi", 2], ["uncensored", 2]]);
 });
 
+check("alternating and nested marker reads preserve ordered flags and distinct evidence", () => {
+  const directory = "目录名：ABC-123-UC（名称标记，未核验本地画面）";
+  const file = "文件名：ABC-123-UC-1080p.mp4（名称标记，未核验本地画面）";
+  const expected = JSON.stringify({
+    tags: ["标签"],
+    editions: [
+      { key: "uncensored", label: "无码", evidence: [directory, file] },
+      { key: "subtitled", label: "中字", evidence: ["资料标签：中文字幕（未核验本地画面）", directory, file] },
+      { key: "quality1080p", label: "1080p", evidence: [file] },
+      { key: "formatMp4", label: "MP4", evidence: ["文件扩展名：MP4"] }
+    ],
+    flags: {
+      uncensoredAi: false, uncensored: true, subtitled: true, ltx: false, ltxLocal: false,
+      quality4k: false, quality1080p: true, quality720p: false, formatMp4: true, formatMkv: false,
+      formatWmv: false, localUncensoredMarker: true, embeddedChinese: true, hasSidecar: false, hasChineseSidecar: false
+    }
+  });
+  const video = { name: "ABC-123-UC-1080p.mp4", get ext() {
+    assert.deepEqual(versionBadges(traitsForName("scene.U-noise-U-SUB.mkv")), ["uncensored", "subtitled"]);
+    return ".mp4";
+  } };
+  const work = { directoryName: "ABC-123-UC", tags: ["中文字幕", "中文字幕", "标签"], videos: [video, video] };
+  for (let i = 0; i < 3; i++) {
+    assert.equal(JSON.stringify(deriveWorkTraits(work)), expected);
+    assert.deepEqual(versionBadges(deriveWorkTraits({ directoryName: "ABC-123UC" })), ["uncensored"]);
+    assert.deepEqual(versionBadges(deriveWorkTraits({ directoryName: "PRD-001-LTX-U", tags: ["無碼破解"] }, { local_edition: "ltx" })), ["ltx"]);
+    assert.deepEqual(deriveWorkTraits({ directoryName: "plain" }, { local_edition: "ltx" }).editions, []);
+  }
+});
+
+check("plain directories do not allocate per-work patterns or evidence sets", () => {
+  const { RegExp: NativeRegExp, Set: NativeSet } = globalThis;
+  let patterns = 0, sets = 0;
+  try {
+    globalThis.RegExp = class extends NativeRegExp { constructor(...args) { super(...args); patterns++; } };
+    globalThis.Set = class extends NativeSet { constructor(...args) { super(...args); sets++; } };
+    for (let index = 0; index < 64; index++) deriveWorkTraits({ directoryName: `PRD-${100000 + index}` });
+  } finally {
+    globalThis.RegExp = NativeRegExp;
+    globalThis.Set = NativeSet;
+  }
+  assert.deepEqual({ patterns, sets }, { patterns: 0, sets: 0 });
+});
+
 check("empty inputs are safe and do not invent a censored classification", () => {
   assert.deepEqual(deriveWorkTraits(null).tags, []);
   assert.deepEqual(deriveWorkTraits().editions, []);
