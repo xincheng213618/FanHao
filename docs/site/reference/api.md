@@ -59,6 +59,7 @@ sources:
 | 短视频列表和动作 | `src/modules/short-videos/server/` |
 | 影视播放和扫描 | `src/modules/media/server/` |
 | 音乐列表与媒体读取 | `src/modules/music/server/` |
+| 歌单排序与精简回执 | [播放队列与歌单排序](../architecture/music-playlists.md) |
 | 小说内容与采集 | `src/modules/novels/server/` |
 
 ~~~powershell

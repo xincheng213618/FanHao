@@ -14,6 +14,7 @@ sources:
   - src/modules/content-index/server/image-library-index-service.js
   - src/modules/content-index/server/image-query-cache.js
   - src/modules/content-index/server/image-gallery-db-service.js
+  - src/modules/content-index/server/photo-library-store.js
   - lib/gallery-metadata-revision.js
   - src/modules/media/server/gallery-metadata-service.js
   - src/modules/photos/server/manga-service.js
@@ -30,6 +31,8 @@ sources:
   - tests/verify_image_query_cache.mjs
   - tests/verify_image_library_performance.mjs
   - tests/verify_image_gallery_db.mjs
+  - tests/verify_photo_library_store.mjs
+  - tests/verify_photo_shelf_collections.mjs
   - tests/verify_android_media_header.mjs
   - tests/verify_photo_search_clients.mjs
   - tests/verify_gallery_list_rendering.mjs
@@ -95,6 +98,14 @@ Android 首次完整范围读取及版本变化后的成功补齐，按 offset 0
 电视剧与动画冷列表在同一来源再次出现时，才为本次请求创建两张剧名规范化暂存表。首次出现的来源继续直接解析；后续按完整的已转换标题和本地剧名取键，只省去重复 NFKC、大小写与季集解析。每行原属性读取、字符串转换、合法性检查和分组键生成仍执行。不同分类、来源、元数据 ID 或本地季名不会仅因来源键相同而合并；详情调用保持原路径，临时表随本次调用释放。
 
 10,000 集、200 组重复剧名的私有样本中，NFKC 规范化从 20,001 次降至 801 次，季集正则与字符计数各从 10,000 次降至 400 次；数据库与公开剧集对象读取次数保持。完整列表、原分组、分页、更新和异常顺序均与旧实现对照。10,000 个来源全部唯一时，不再创建原先保存 20,000 项的两张暂存表；同标题但不同 ID 与来源也不因标题相同而提前创建。代价是重复样本比立即创建缓存多解析各来源的首次出现；八轮私有完整请求中约多 1 ms，仍保留主要复用收益。计时受 GC 影响，只作诊断，不据此承诺所有目录更快。
+
+## 已加载目录的人物筛选
+
+直接打开人物页时，服务端用 SQLite 筛选候选套图，无需先展开完整索引。加载完整索引时，存储层另存一列原始人名或候选标记。切换人物时，存储层用这列数据找到可能匹配的位置，再按 `position` 读取发布时的原始行。调用方修改或重排已返回的相册对象，不会改变候选集合。
+
+位置查询和版本读取共享一个读事务。只有版本一致、位置从零连续编号，而且候选数同时不超过 4096 和总行数三分之一的向上取整值时，才按位置查询。其他情况沿用原 SQL。由文件夹或标题推导人名的分类、非文本人名仍保留为候选，最终由服务层做精确匹配。
+
+`npm run verify:image-library` 覆盖直接进入、切换人物、旧序号、宽匹配及另一连接同时发布新索引。核对顺序和筛选项时，应比较完整的分页响应。
 
 ## 漫画章节封面查询
 

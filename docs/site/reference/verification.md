@@ -30,23 +30,8 @@ sources:
   - tests/verify_collection_query_reuse.mjs
   - src/modules/fanhao/server/playback/playback-progress-service.js
   - tests/verify_collection_history_window.mjs
-  - src/modules/music/server/store.js
-  - src/modules/music/server/schema.js
-  - src/modules/music/server/helpers.js
-  - src/modules/music/server/smart-mix.js
-  - tests/verify_music_duration_sort.mjs
-  - tests/verify_music_state_filter.mjs
-  - android-client/www/modules/music/music-views.js
-  - tests/verify_android_music_playlist_requests.mjs
   - public/index.html
   - tests/verify_web_bootstrap_recovery.mjs
-  - public/modules/music/music-page.js
-  - public/modules/music/actions.js
-  - public/modules/music/format.js
-  - tests/verify_music_search_deduplication.mjs
-  - public/modules/music/views/components.js
-  - public/modules/music/styles/player.css
-  - tests/verify_music_queue_search.mjs
   - public/modules/photos/manga-page.js
   - public/modules/photos/manga.css
   - tests/verify_manga_directory_search.mjs
@@ -90,13 +75,11 @@ sources:
   - tests/verify_web_player_lifecycle.mjs
   - tests/verify_web_player_plyr.mjs
   - tests/verify_subtitles_browser.mjs
-  - tests/verify_music_playback_recovery.mjs
   - tests/verify_person_profile_lifecycle.mjs
   - tests/verify_manga_image_retry.mjs
   - tests/verify_novel_navigation_recovery.mjs
   - tests/verify_novel_reader_panels.mjs
   - tests/verify_novel_search_input.mjs
-  - tests/verify_music_queue_context.mjs
   - public/modules/fanhao/search-shortcut.js
   - public/platform/accounts/account-ui.js
   - public/platform/accounts/account.css
@@ -226,7 +209,6 @@ sources:
   - tests/verify_android_mobile_action_sheet.mjs
   - tests/verify_android_settings_focus.mjs
   - android-client/www/js/settings-dialog-focus.js
-  - tests/verify_android_music_back.mjs
   - tests/verify_android_fanhao_player_requests.mjs
   - tests/verify_android_fanhao_player_lifecycle.mjs
   - tests/verify_native_short_video_audio.mjs
@@ -258,7 +240,6 @@ sources:
   - tests/verify_android_image_cache.mjs
   - tests/verify_android_cache_stats.mjs
   - tests/fixtures/image-library-channel-server.mjs
-  - tests/verify_music_cover_async.mjs
   - tests/verify_work_cover_async.mjs
   - tests/verify_gallery_cover_async.mjs
   - tests/verify_image_query_correctness.mjs
@@ -284,34 +265,12 @@ sources:
   - tests/fixtures/manga-comic-reader-before-cache.txt
   - src/modules/photos/server/manga-service.js
   - src/modules/photos/server/manga-database.js
-  - tests/verify_music_facet_cache.mjs
-  - tests/verify_music_lyric_search.mjs
-  - tests/verify_music_m3u.mjs
-  - tests/verify_music_playlist_order.mjs
-  - tests/verify_music_summary_reuse.mjs
-  - tests/verify_music_active_catalogue.mjs
-  - tests/verify_music_empty_pages.mjs
   - tests/verify_studio_cache_dependencies.mjs
-  - tests/verify_android_music_list_rendering.mjs
-  - tests/verify_android_music_fullscreen_rendering.mjs
-  - tests/verify_android_music_queue_rendering.mjs
-  - tests/verify_android_music_catalogue_requests.mjs
-  - tests/verify_android_music_playback_requests.mjs
-  - tests/verify_android_music_transition_requests.mjs
-  - tests/verify_android_music_history_requests.mjs
-  - tests/verify_android_music_playlist_requests.mjs
   - tests/verify_android_media_viewer.mjs
   - tests/verify_android_photo_viewer_requests.mjs
   - tests/verify_android_info_preview.mjs
   - tests/verify_android_fanhao_search_suggestions.mjs
   - tests/verify_android_manga_task_requests.mjs
-  - tests/verify_music_playback_lifecycle.mjs
-  - tests/verify_music_request_ownership.mjs
-  - tests/verify_music_reader_requests.mjs
-  - tests/verify_music_progress_writer.mjs
-  - tests/verify_music_progress_clients.mjs
-  - tests/verify_music_progress_order.mjs
-  - tests/verify_music_progress_requests.mjs
   - tests/verify_novel_reader_requests.mjs
   - tests/verify_novel_catalog.mjs
   - tests/verify_novel_progress_writer.mjs
@@ -324,6 +283,8 @@ sources:
   - src/platform/server/archive-image-service.js
   - tests/verify_rescan_image_library.mjs
   - tests/verify_image_library_performance.mjs
+  - tests/verify_photo_library_store.mjs
+  - tests/verify_photo_shelf_collections.mjs
   - tests/verify_media_metadata_identity.mjs
   - tests/fixtures/archive_image_helper_fixture.mjs
   - tests/verify_novel_summary_cache.mjs
@@ -409,8 +370,7 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:manga-fit-position-browser` | 漫画阅读中段切换显示宽度的页码/比例、未解码占位和迟到位置校正归属。 | 需要 Chrome/Edge；实际漫画宿主与合成章节/SVG，不使用真实漫画；详见[网页交互验证](web-verification.md)。 |
 | `npm run verify:manga-library-covers-browser` | 漫画书架封面按需请求、滚动与键盘曝光解码、换 URL 与详情/章节加载边界。 | 需要 Chrome/Edge；私有宿主和合成书架/SVG，使用实际网络请求与浏览器解码，详见[网页交互验证](web-verification.md)。 |
 | `npm run verify:manga-library-cards-browser` | 漫画书架后台刷新保留卡片、封面与键盘焦点，核对元数据、增删排序和旧卡片归属。 | 需要 Chrome/Edge；只用私有宿主及合成书架、作业 API 和图片，详见[网页交互验证](web-verification.md)。 |
-| `npm run verify:music-search-dedup-browser` | 音乐搜索分页的增量去重、完整组输出、确认收藏/评分后的追加和会话归属。 | 独立全量函数与合成分页作参考，实际私有浏览器与受控 Audio；不读取真实歌库，详见[网页交互验证](web-verification.md)。 |
-| `npm run verify:music-queue-search-browser` | 完整已加载播放队列的本地查找、分批追加、键盘定位、操作身份与输入保留。 | 需要 Chrome/Edge；仅用实际音乐模块、私有宿主及合成队列/API/受控 Audio，不读取正式歌库，详见[网页交互验证](web-verification.md)。 |
+| [音乐验证](./music-verification.md) | 歌单顺序与回执、播放进度、曲库分页、Web 和 Android 界面。 | 按改动选择服务端与客户端检查。部分 Android 入口会同步静态资源版本。 |
 | `npm run verify:manga-directory-search-browser` | 漫画目录本地查找、键盘定位、后台回包与输入保留。 | 需要 Chrome/Edge；只使用私有宿主、合成章节/API/图片，详见[网页交互验证](web-verification.md)。 |
 | `npm run verify:web-settings-browser` | 网页设置草稿、并行分组回执、读取归属与原生键盘/焦点保留。 | 需要 Chrome/Edge；仅使用私有静态服务器与合成 API，不操作真实设置、凭据或数据库；详见[网页交互验证](web-verification.md)。 |
 | `npm run verify:short-video-build` | bundle 字节与 HTML 版本引用是否一致。 | esbuild 内存构建并比较；`--check` 不写产物。 |
@@ -425,10 +385,10 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:work-move-jobs`、`npm run verify:person-organization` | 作品移动作业与 UI；人物整理另查预览、分段、冲突、路径同步、目录发布日期、重试、使用已有资料与封面地址、无备份替换、旧封面与遗留文件清理、权限和焦点。 | 临时合成文件及 SQLite、Worker/任务子进程、可控图片下载和动态 HTTP/无头浏览器；不整理真实媒体，不访问外部封面站点。 |
 | `npm run verify:file-workflows`、`npm run verify:file-workflows-ui` | CLI 计划、校验后移动、已入库保护及中断恢复，以及视频洗版接口、任务和字幕操作。 | 使用临时合成文件和 SQLite 验证实际移动及恢复。 |
 | `npm run verify:duplicates` | 番号与分卷候选、只读列表及候选路径可用性、完整 SHA256、网络文件身份碰撞、别名变化、子集比较、取消与停机、权限、搜索分页、播放与文件夹入口、保留和忽略、手动删除后的文件复核、失效索引事务清理与重启、收藏和观看记录保留、离线及链接保护、移动预留冲突与回滚、清理失败重试和窄屏布局。 | 临时 SQLite、合成文件、虚拟网络文件系统、独立 Worker、动态 loopback HTTP 与无头 Chrome/Edge；仅清理临时索引，不读取真实媒体，不执行媒体删除或打开真实文件夹。 |
-| `npm run verify:music-rescan-worker` | 音乐扫描 Worker、锁竞争与停止流程。 | 临时音乐文件、数据库、假探测器与子进程。 |
 | `npm run verify:browser-behavior` | 浏览器中的页面行为、导航与异步状态。 | 默认本机临时 HTTP fixture，并启动无头 Chrome/Edge。 |
 | `npm run verify:accounts`、`npm run verify:account-state-revision` | 账号权限、设备会话、邀请码、密码重置及跨账号资料隔离；个人状态专项核对完整旧状态/错误、跨连接版本变化、正文传输预算和旧宽读取负控；客户端另查登录、注册、改密时逐字段显示/隐藏密码，鼠标和键盘不误提交、校验与提交值保留、新表单默认隐藏，以及管理重置和窄屏布局。 | 临时账号服务、原生 SQLite、合成账号和私有 Chromium；Web 与 Android 共用的账号组件保持一致，含 320px 密码控件实际操作，不访问真实账号或证明 Android 真机交互。 |
-| `npm run verify:startup` | 启动器健康、超时、占用与失败边界。 | 临时启动器/假服务与动态端口，要求 PowerShell 运行时。 |
+| `npm run verify:startup` | 带空格的启动路径、目标 PID、健康响应类型、缓慢响应、超时和提前退出。 | 临时服务与动态端口。按启动器报告的[就绪等待时间](../guide/operations.md#读懂后台启动耗时)核对预算，另记进程树总耗时。 |
+| `npm run verify:image-library` | 人物页直接进入、已加载完整目录后按位置筛选、切换索引版本和人物合集分页。 | 临时 SQLite，比较完整响应和候选行读取。适用范围见[人物筛选](../architecture/gallery-lists.md#已加载目录的人物筛选)。 |
 | `npm run verify:ltx-catalog-sync` | LTX 命令行刷新拒绝不完整分页、重复番号和多行链接，核对并发替换、回执保留与损坏快照恢复。 | 使用模拟请求和临时 JSON。Windows 需 `powershell.exe` 和 `pwsh.exe`，其他平台需 `pwsh`。 |
 | `npm run verify:clm-catalog` | CLM 采集任务、目录历史与本地作品关联，以及 LTX/CLM 共享系列卡片。 | 使用临时 SQLite、模拟采集响应、随机环回端口和无头浏览器。 |
 | `npm run verify:fanhao-requests` | 人物与番号导航竞态、翻页取消、片商完整筛选、预取在途上限与释放；输入法合成期间暂停预取并保留候选确认/取消键。 | 调用当前请求模块及壳函数，HTTP/DOM 使用可控 doubles，含合成输入与计时器负控，不访问正式服务。 |
@@ -443,7 +403,6 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:short-video-quality` | 正数画质区间的计数与分页索引范围查找，空值和边界兼容，以及画质与媒体类型在列表、历史和导航中的组合。 | 当前 store/schema 与内存 SQLite、合成记录及查询计划；计时仅作诊断。也纳入 `verify:short-video-stats-performance`。 |
 | `npm run verify:short-video-images` | 默认产品的同句柄图片流与实际关闭、图片准入容量、文件下载及产品资源停止/重启；直接运行时接线的缓存复用、来源与数据库变化；断连及 BLOB 和视频兼容。 | 当前 product/store/runtime/共享图片服务、内存 SQLite、受控流及文件句柄；默认文件打开器只读验证器自身，不读取真实媒体或启动正式服务。 |
 | `npm run verify:actor-avatar-import` | 单次头像应用的文件检查范围、完整预览统计、已有头像跳过、读取上限、换源、取消、人物归属与逐人物事务。 | 实际服务及管理路由、内存 SQLite 和受控文件句柄；不操作真实头像目录、配置或数据库。 |
-| `npm run verify:music-cover-async` | 音乐封面异步文件查询/读图、来源与数据库变化、缓存锁回退、准入容量、迟到写入和停止/重启。 | 受控文件查询与读取、私有 SQLite 与响应 doubles；不读取真实图片或数据库。 |
 | `npm run verify:work-cover-async` | 作品封面探测/抽帧的异步响应、并发和容量、取消/停机、来源变化、人工封面冲突与提交异常。 | 受控子进程、私有内存 SQLite 与动态 HTTP fixture；不运行 FFmpeg 或读取真实视频。 |
 | `npm run verify:gallery-cover-async` | 图库视频封面的异步探测/抽帧、合并请求、并发、断连、停止和来源/缓存/数据库变化。 | 受控子进程、私有内存 SQLite 和动态 HTTP；不运行 FFmpeg 或读取真实视频。 |
 | `npm run verify:image-query`、`npm run verify:image-query-cache` | 相册字段延后、影视批量投影与解析复用、媒体ID索引；电视剧公开读取省去JSON-LD，原始记录、详情及封面保持。`verify:movie-cold-projection` 查无搜索且筛选结果超过12k的电影页先读必要字段，同快照补齐当页详情；已有事务、旧库及异常保原回退。`verify:western-query-cache`、`verify:photo-query-cache` 查按索引版本复用，编号主题仍按页生成；保留单查询30秒、12k输出、16MiB及隔离规则。`verify:image-library` 另查排序、季集、分组/异常顺序、同分封面及索引装配。 | 固定完整旧响应、实际服务和私有SQLite；电影核对原生解码异常、WAL提交、释放/回退和缓存边界，恢复整批详情须超复制及解析预算；还原旧JSON-LD、BLOB、年份/剧名算法或逐页套图搜索，应超各自预算，提前规范化表违反零分配门槛；计时仅诊断，不读取真实资料。 |
@@ -455,13 +414,8 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:android-cache` | 服务统计与旧完整结果对照、索引巡检/历史回退、预算及淘汰集合、升级与事务回滚、跨页面并发；图片清空后的迟到写入、跨服务与账号、访问更新、取消。 | 当前缓存与图片模块、合成 IndexedDB 及私有 Chromium 的实际 IndexedDB/DOM；动态 loopback 与合成图片，不读取真实缓存。同步生成缓存引用，已纳入全 Android 门禁。 |
 | `npm run verify:manga-reader-browser`、`npm run verify:manga-cold-entry` | 独立漫画馆的深链接、无旧界面时省去临时目录及当前失败恢复、历史导航、作品/章节乱序、进度归属、后台目录/作业刷新，以及删除结果与新导航交错。 | 独立宿主与漫画阅读页、私有 Chromium、合成 API 和图片；冷入口另对照完整旧模块、创建预算及旧渲染负控，计时仅诊断；更新与删除仅由 fixture 模拟，不操作正式资料。 |
 | `npm run verify:manga-lookup`、`npm run verify:manga-metadata-cache`、`npm run verify:manga-detail-first-images` | 热态图片/章节固定查询、漫画及封面语句复用和完整旧响应；ID与摘要共享数据库行，已有封面省去首图查询；旧 ID、JSON 回退、WAL/schema 更新、失败重试、数据库替换。详情首图在标准表按请求章节批读，旧结构及批读错误回逐章隔离，核对原索引语义、完整 DTO、WAL 和文件替换。目录字段复用每次核对 JSON/HTML 文件身份、合并最新数据库字段，覆盖读取/解析失败恢复、替换更新、响应隔离及容量限制。 | 实际采集器 schema、临时 SQLite、合成目录与受控图片；1000本列表页核对文本读取、SQL/编译与文件身份探测预算；关闭文件缓存、重复读行/封面、关闭详情批读或恢复旧编译机制的负控应超对应预算；计时仅作诊断，不证明真实图片解码、网络或客户资料库耗时。 |
-| `npm run verify:music-facet-cache` | 等价字母复用、歌手排序键与缓存字段、分页读取门槛；专辑计数关联、普通分页及筛选投影、默认与最大页、完整旧响应与查询计划、旧列迁移及缺列回退、详情简介；原容量、权重淘汰、LRU、键碰撞、超大回退及弱引用释放。 | 私有 SQLite、合成音乐元数据及 GC 子进程；恢复旧歌手宽记录应超出分页预算，恢复旧专辑分页或筛选完整字段均应超出简介字节预算；不读取音频文件，缓存预算为估算 JSON 大小。 |
-| `npm run verify:music-lyric-search` | 联想关联去重、专辑字段投影与旧库回退、完整响应及 SQL 参数/查询计划、错误及下一请求更新；原短词/FTS 有效总数与分页、歌词上下文和高亮。 | 当前 store、私有 SQLite 与合成歌词；旧联想宽字段应超过简介字节预算，原点查负控继续触发读取次数断言；纳入 `verify:music-scale`，详见[音乐搜索](../architecture/music-search.md)。 |
-| `npm run verify:music-m3u`、`npm run verify:music-playlist-order` | M3U 网络主机与本地路径身份、编码路径、同名歧义及解析顺序；歌单排序的完整旧响应、旧类型规范化、未变位置零写入、元数据时间戳与事务回滚。 | 当前匹配器/store、合成路径与内存 SQLite，不打开音频或启动扫描；排序以歌曲行 UPDATE 次数验证，旧全量写入负控应超预算；两项均纳入 `verify:music-scale`。 |
-| `npm run verify:music-summary-cache`、`npm run verify:music-state-filter`、`npm run verify:music-empty-pages` | 汇总复用、写入/回滚及扫描失效；智能歌单计数、稀疏状态、空页/越界访问、旧类型/关联回退和快照。`verify:music-duration-sort` 另查[时长排序](../architecture/music-search.md#时长排序)按ID固定完全并列顺序、索引和列表/邻接/长曲一致，以及旧库缺列和初始化边界。 | 当前store、实际扫描发布、私有SQLite与合成元数据；同一明确排序的完整无索引响应、原生错误、SQL计划和访问预算，禁用新索引的负控须超预算；各分页/排序专项纳入 `verify:music-scale`，不读取真实音频或历史，计时仅诊断。 |
 | `npm run verify:android-fanhao-player` | 普通作品视频快速点选、离页、服务器与账号切换；原生失败后的网页回退、兼容播放定时器、旧媒体回调、进度节流、拒绝未就绪零进度和退出前最终进度；同路由缓存刷新保留仍可用的已选作品，作品移除时取消播放。 | 完整播放工厂、真实请求与账号归属模块，以及受控 DOM、网络响应和媒体对象；不访问真实视频，不代表真机解码与播放验收。 |
 | `npm run verify:android-mobile-sheets` | 通用操作弹层的返回键优先级、路由/页面/当前账号退出、焦点恢复、旧控件失效，以及保留已接受的异步操作；设置面板的双向 Tab 循环、背景隔离、关闭回焦、迟到回调失效、确认框退栈与同页历史返回。 | 实际共享组件、设置焦点控制器、模块/工具栏和 shell 返回分发，DOM、导航与完成顺序为受控边界；不访问真实资料或执行真实资料变更，不代表 Android 真机辅助功能验收。 |
-| `npm run verify:android-music-back` | 音乐弹层、全屏、搜索到根目录的分层返回，保留播放与目录上下文；迷你播放器打开与队列入口、焦点往返、手势取消及旧控件失效；播放设置真实入口、关闭与焦点恢复，评分已发写入和关闭交错；歌曲及播放设置控件关闭、重开、切歌或停用后的归属。 | 完整音乐页面、实际模块/注册表/返回分发及受控 Audio、API 和时钟；不代表真机系统返回与真实音频验收。 |
 | `npm run verify:android-bottom-layout` | 底部导航实际高度同步、隐藏启动和恢复、旧回调释放及无观察器回退；导航、迷你播放器、内容末项和分类菜单的间距、命中与原生Tab焦点避让；三个分类菜单的键盘打开、方向键、Escape、页面NativeBack入口、焦点往返及长按点击抑制。 | 真实共享高度模块与受控观察器/时钟；完整 Android 入口、真实导航和 CSS、私有 Chromium 与合成只读目录。字体放大是渲染压力，安全区由浏览器环境覆盖，返回调用实际页面dispatcher；不代表 Android 真机验收。已纳入 Android 总入口，图库导航VM另查真实事件接线及返回优先级。 |
 | `npm run verify:android-gallery-layout` | 影视详情长片名、剧名与文件信息的完整阅读和换行，图库合集返回入口的点按区域及真实返回行为。 | 完整 Android 入口、真实模块与样式、私有 Chromium 和隔离的合成只读目录；覆盖窄屏与短横屏。已纳入 Android 总入口及媒体、图片域；不连接真实媒体、数据库或原生播放，不代表 Android 真机验收。 |
 | `npm run verify:android-manga-layout` | 漫画详情续页节点复用、原 GET 和完整目录对照；简介、长标题、章节切换与恢复；添加区与下载记录的焦点、触点和文字换行；提交中的只读链接、失败提示关联、编辑清错及重新采集。 | 完整 Android 入口、真实模块与样式、私有 Chromium；续页专项对照冻结旧实现，常规布局和恢复流程分别使用独立进程，保持每个夹具12运行上限。恢复场景只对白名单合成链接返回内存503或完成回执，不启动采集；其他场景继续拒绝写入。不连接真实业务服务、媒体或数据库，不代表 Android 真机验收。 |
@@ -472,13 +426,6 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:android-info-preview` | 快速切换资料、收起后重开、离页与切换来源或账号；旧按钮、请求和排队滚动不能覆盖新预览。 | 当前完整资料组件、真实账号 scope 和受控 DOM、HTTP、帧；归属、旧控件和滚动负控应失败，不读取真实作品资料。 |
 | `npm run verify:android-fanhao-suggestions`、`npm run verify:android-work-list-rendering` | 建议的查询、迟到响应、失焦、离页及来源/账号归属；片库累计翻页复用旧卡、封面和 More 焦点，前缀变化、重复或无 ID 回退，纯失败重试同目标、缓存与新响应交错及离页释放。 | 搜索使用完整工厂和受控 DOM/请求；片库使用实际 Android 入口、原模块/封面加载、完整旧源码与私有 Chromium，合成 API/SVG；创建预算负控应失败，累计请求量保持，计时不代表真机性能，不访问真实资料库。 |
 | `npm run verify:android-manga-tasks` | 漫画添加、更新、轮询与详情刷新等待期间的服务器和账号切换，任务列表、重试及清理确认的归属；同 ID 新任务与旧监控结束的交错，删除确认与返回只作用于原详情。 | 当前完整图库工厂、真实账号与缓存 fence 及受控请求、时钟、DOM 和弹窗；旧方法负控应失败，已接受任务继续执行，不发起实际采集、清理或删除。 |
-| `npm run verify:android-music-history`、`npm run verify:android-music-playlists` | 清空历史、新建/编辑/删除歌单、保存队列与加入/移出歌曲的回执及目录刷新，和新导航、选歌、关闭重开弹层交错；连续排序合并写入、确认顺序回滚和容量释放；当前失败可重试，过期回调保留新页面与队列。 | 当前完整音乐工厂、操作组件及受控 API、Audio、DOM 和时钟；保留已发写入，待办受来源、账号及页面归属约束，负控验证归属守卫，不操作真实歌单或历史记录。 |
-| `npm run verify:android-music` | 音频 Blob 生命周期、翻页与后台歌单请求归属；单曲详情、音频和播放 Promise 乱序，以及首屏恢复、自动衔接与最新选歌的交错；收藏与评分的来源、账号归属和字段写入顺序，已接受写入与离页、连续操作、迟到读取及恢复记录的交错。 | 实际客户端模块或未改写逻辑的函数体、受控 API 与 Audio；不访问真实音乐或数据库，不证明真实音频解码。 |
-| `npm run verify:android-music-rendering`、`npm run verify:android-music-queue` | 歌曲翻页保留 DOM、重试、取消、去重和播放标记；屏幕外布局、滚动、焦点、封面懒加载；长歌名、44px操作、匹配及版本标记、更多菜单和键盘激活；迷你播放器入口、全屏焦点往返及深列表位置；同一挂载的全屏展示切换保留后台歌曲，按完整旧实现核对状态和零重建预算；播放设置、评分、Tab/Escape和失败反馈；后台歌单及首屏恢复归属；中文组合输入和搜索焦点；排序和筛选乱序回执；300/1000首队列相邻排序仅重建两行，单曲移出仅删除目标行并同步禁用和计数，CSS counter显示序号，保持播放器、滚动和焦点，覆盖空态、预览、回执、回滚与旧控件失效。 | 当前音乐页与完整 CSS、私有 Chromium、合成 API、受控 Audio、请求和输入事件；全屏专项随返回和渲染入口执行，队列专项纳入渲染入口，旧全量重绘负控须超出元素预算，上轮局部重编号负控须超出DOM变更与读取预算，真实布局文本核对01/99/100/1000；同步生成缓存引用，计时仅作诊断，不证明真机播放、TalkBack 或 Android 输入法兼容性。 |
-| `npm run verify:music-playback` | 旧播放 Promise 的成功/拒绝、换源与同源重载、当前拒绝与重试、暂停、睡眠定时和迟到媒体事件。 | 实际音乐页/播放器源码与受控 Audio、DOM 和时钟；不读取音频文件，不证明真实解码或音频设备播放。 |
-| `npm run verify:music-requests` | 列表、单曲、旁栏与上次歌曲恢复的请求归属；清空历史、启动扫描及歌单创建/导入/编辑/增删的写入和后续刷新与新导航、选歌交错；同歌单排序保留一个在途和一个最新待办、最多八个活跃歌单槽，确认顺序回滚保留当前成员与对象，覆盖账号切换和容量背压；缓存失效、当前/过期错误及忙碌状态。 | 实际音乐 actions 源码、受控 API、播放器、状态和存储；导航取消读取但保留已发写入，不使用真实数据库、扫描或媒体。排序尚无确认基线的新成员，失败时保留末次排序前的局部位置。 |
-| `npm run verify:music-progress` | 两端写入合并、普通及退出容量、账号归属和实际回执；服务端持久顺序、播放去重、预留复用、过期、回拨、竞争及迁移。 | 当前 Web/Android 写入与传输源码、实际 store/routes 和临时 SQLite；显式跳转及无缝切歌使用受控音频与请求，不证明 Android 真机播放。 |
-| `npm run verify:music-progress-browser` | 迟到进度与最新 keepalive、播放去重、真实文档离开、会话续期、固定时钟双页面及当前归属复用。 | 当前入口与音乐页、私有 Chromium、动态 loopback 和临时 SQLite；受控 Audio 不解码，不证明断网卸载送达或正式服务已部署。 |
 | `npm run verify:novel-reader` | Web 小说章节身份、版本变化、阅读进度恢复确认和聚焦控件下的键盘操作。 | 当前完整阅读模块与受控 API、DOM、帧和计时器；包含行为负控制，不使用真实数据库。 |
 | `npm run verify:novel-progress` | 高频保存合并与容量、显式确认回执、keepalive；持久序号、合法回读、多会话、过期和时钟回拨、容量背压及 Worker 重启。 | 当前写入器、实际 store/routes/Worker 和临时 SQLite；只使用合成文本，不操作真实书库。 |
 | `npm run verify:novel-progress-browser` | 迟到普通请求与最新 keepalive、真实文档离开、高频保存、跨书位置、恢复确认及会话续期时的新滚动和导航。 | 当前入口与阅读页、私有 Chromium、动态 loopback 及实际临时 SQLite；不证明真实网络卸载送达、排队恢复确认在退出后完成或正式服务已部署。 |

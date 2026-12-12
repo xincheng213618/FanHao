@@ -5,6 +5,8 @@ status: maintained
 verified_at: 2026-08-30
 sources:
   - start-fanhao.ps1
+  - tests/verify_fanhao_startup.ps1
+  - src/modules/system/server/status/routes.js
   - src/platform/server/server-host.js
   - src/bootstrap/server-config.js
   - src/platform/server/auth.js
@@ -69,6 +71,18 @@ Get-Content -LiteralPath ".\logs\fanhao.out.log" -Tail 60
 端口占用且未授权重启时应定位占用来源，不要批量结束全部 `node` 进程。
 超时分支只结束本次启动器创建的主服务进程，并打印日志尾部。
 前台模式可用 `Ctrl+C` 发起停止；服务端有停止接收请求、结束模块和超时退出的流程。
+
+### 读懂后台启动耗时
+
+启动器新建主服务后会输出 `Waited … ms for FanHao readiness.`。计时从等待新进程监听端口开始，到健康检查通过、进程提前退出或等待超时为止。启动 PowerShell、检查已有进程和准备 Web 资源都发生在计时之前。命令总耗时较长时，可先比较这两段时间，再检查对应阶段的日志。
+
+新进程就绪需要同时满足两个条件。端口由这次启动的 PID 监听，并且 `/api/health` 及时返回完整 JSON，其中 `ok` 是布尔值 `true`。字符串 `"false"` 不会通过。失败时也会输出计时行，判断结果时请结合后续消息和退出码。
+
+| 后台就绪检查的退出码 | 含义 |
+| --- | --- |
+| `0` | 新服务已就绪。若直接复用健康服务，也返回 `0`，跳过新进程的等待与计时。 |
+| `1` | 等待期间检测到新进程提前退出。检查输出的日志尾部。 |
+| `2` | 等待超时。启动器会尝试停止本次创建的主服务进程，并说明是否曾观察到它监听端口。 |
 
 ## 管理作业
 
