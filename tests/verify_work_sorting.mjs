@@ -40,6 +40,42 @@ assert.equal(JSON.stringify(works), snapshot, "sorting must not mutate the sourc
   assert.equal(sorter(rows, "releaseDesc").map(work => work.id).join(""), "deacb");
   assert.equal(sorter(rows, "releaseAsc").map(work => work.id).join(""), "edacb");
 }
+{
+  // Release days repeat across pages. Within each day the input is already
+  // ordered, including equal titles that must retain their source order.
+  let reads = 0;
+  const rows = Object.freeze(Array.from({ length: 8192 }, (_, id) => {
+    const day = id % 84;
+    const releaseDate = day ? new Date(Date.UTC(2025, 0, day)).toISOString().slice(0, 10) : "";
+    return Object.freeze({
+      id, releaseDate, title: `Film ${Math.floor(id / 168)}`,
+      get modifiedAt() { reads++; return releaseDate; }
+    });
+  }));
+  const compareTitle = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+  function assertReleaseOrder(source, mode) {
+    const expected = [...source].sort((a, b) => {
+      if (a.releaseDate === b.releaseDate) {
+        return b.modifiedAt.localeCompare(a.modifiedAt) || compareTitle(a.title, b.title);
+      }
+      if (!a.releaseDate || !b.releaseDate) return a.releaseDate ? -1 : 1;
+      return mode === "releaseAsc" ? a.releaseDate.localeCompare(b.releaseDate) : b.releaseDate.localeCompare(a.releaseDate);
+    });
+    reads = 0;
+    const actual = sorter(source, mode);
+    assert(actual.length === expected.length && actual.every((row, index) => row === expected[index]),
+      `${mode} must retain the exact stable order, including ties and missing dates`);
+  }
+  const unusualDates = rows.slice(0, 2048).map(({ id, title, releaseDate }) => ({
+    title, modifiedAt: String(2025 - id % 7), releaseDate: [releaseDate, "é", "e\u0301"][id % 3]
+  }));
+  for (const mode of ["releaseAsc", "releaseDesc"]) {
+    assertReleaseOrder(rows, mode);
+    assert(reads <= rows.length * 3, `${mode} should use linear tie-breaks for ordered days, got ${reads} modifiedAt reads`);
+    // Different strings can collate equally without sharing the same tie-break.
+    assertReleaseOrder(unusualDates, mode);
+  }
+}
 for (const [mode, field] of [["releaseAsc", "releaseDate"], ["durationDesc", "duration"], ["codeAsc", "code"]]) {
   const reads = new Map();
   const indexed = createWorkSorter({

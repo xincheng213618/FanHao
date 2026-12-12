@@ -29,9 +29,9 @@ export function createWorkSorter({
     }
     // Keep each computed key alongside its work during comparison. Only
     // the sorted work references leave this call.
-    function sortBy(keyFor, compare) {
+    function sortBy(keyFor, compare, tryGroupedSort) {
       const rows = list.map(work => ({ work, key: keyFor(work) }));
-      rows.sort(compare);
+      if (!tryGroupedSort?.(rows, compare)) rows.sort(compare);
       for (let index = 0; index < rows.length; index++) list[index] = rows[index].work;
       return list;
     }
@@ -49,7 +49,7 @@ export function createWorkSorter({
         if (a.key === b.key) return compareUpdated(a.work, b.work);
         if (!a.key || !b.key) return a.key ? -1 : 1;
         return asc ? a.key.localeCompare(b.key) : b.key.localeCompare(a.key);
-      });
+      }, sortRepeatedReleaseDates);
     }
     if (sort === "ratingAsc" || sort === "ratingDesc") {
       const asc = sort === "ratingAsc";
@@ -81,4 +81,35 @@ export function createWorkSorter({
     }
     return list.sort(compareUpdated);
   };
+}
+
+// A library often contains many releases from a small set of dates. Sort
+// those dates once, then apply the same stable tie-breaks within each day.
+function sortRepeatedReleaseDates(rows, compare) {
+  if (rows.length < 1024) return false;
+  const dates = new Map();
+  let interleaved = false;
+  for (let index = 0; index < rows.length; index++) {
+    // Native sort already handles ordered runs cheaply.
+    if (index === 256 && !interleaved) return false;
+    const row = rows[index];
+    const group = dates.get(row.key);
+    if (group) {
+      if (row.key !== rows[index - 1].key) interleaved = true;
+      group.push(row);
+    } else {
+      if (dates.size * 8 >= rows.length) return false;
+      dates.set(row.key, [row]);
+    }
+  }
+  const ordered = [...dates.values()].sort((a, b) => compare(a[0], b[0]));
+  // Different strings can collate equally. Only an exact key match uses
+  // modified time and title, so keep native traversal for such inputs.
+  if (ordered.some((group, index) => index && !compare(ordered[index - 1][0], group[0]))) return false;
+  let offset = 0;
+  for (const group of ordered) {
+    group.sort(compare);
+    for (const row of group) rows[offset++] = row;
+  }
+  return true;
 }
