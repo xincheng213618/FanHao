@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -51,14 +52,22 @@ async function verifyAccessStatsClient() {
   const calls = [];
   const controller = createAccessAnalyticsController({
     root: { querySelector: selector => nodes[selector] },
-    api(path, { signal } = {}) {
+    api(path, { signal, cache } = {}) {
       const url = new URL(path, "http://fixture");
-      return new Promise((resolve, reject) => calls.push({ params: url.searchParams, signal, resolve, reject }));
+      return new Promise((resolve, reject) => calls.push({ params: url.searchParams, signal, cache, resolve, reject }));
     }
   });
   const click = button => { if (!button.disabled) button.dispatchEvent(new Event("click")); };
+  const pageFor = (call, ip, total) => {
+    const offset = Number(call.params.get("offset")), length = Math.min(50, Math.max(0, total - offset));
+    return {
+      geo: { ready: true }, summary: { requests: total }, auth: [], provinces: [], daily: [], provinceOptions: [],
+      visitors: Array.from({ length }, (_, index) => ({ ip: index ? ip + "-" + index : ip })),
+      pagination: { total, limit: 50, offset }
+    };
+  };
   const reply = async (call, ip, total, extra = {}) => {
-    call.resolve({ visitors: [{ ip }], pagination: { total, limit: 50, offset: Number(call.params.get("offset")) }, ...extra });
+    call.resolve({ ...pageFor(call, ip, total), ...extra });
     await new Promise(resolve => setImmediate(resolve));
   };
 
@@ -161,7 +170,66 @@ async function verifyAccessStatsClient() {
   previousSession.reject(new Error("retired visitor request")); await oldFailure;
   assert.match(rows.innerHTML, /new-account/);
   assert.doesNotMatch(status.textContent, /retired visitor request/);
-  console.log("access analytics client: pagination, retry, group filters, unavailable provinces and account ownership verified");
+  const initial = controller.load({ offset: 0 });
+  await reply(calls.at(-1), "stable-first", 120); await initial;
+  const firstRows = rows.innerHTML;
+  const preserved = () => {
+    assert.equal(rows.innerHTML, firstRows, "an invalid page must not discard or partially repaint the accepted page");
+    assert.deepEqual([label.textContent, previous.disabled, next.disabled, nodes["#accessRefresh"].disabled], ["1 / 3", true, false, false]);
+  };
+  for (const malformed of [
+    () => ({}), // admin.js falls back to {} when a successful response body cannot be parsed.
+    page => ({ ...page, geo: null }),
+    page => ({ ...page, summary: [] }),
+    page => ({ ...page, summary: {} }),
+    page => ({ ...page, auth: [null] }),
+    page => ({ ...page, provinces: {} }),
+    page => ({ ...page, daily: [42] }),
+    page => ({ ...page, provinceOptions: "bad" }),
+    page => ({ ...page, visitors: [null, {}] }),
+    page => ({ ...page, visitors: [{}, {}] }),
+    page => ({ ...page, visitors: page.visitors.slice(1) }),
+    page => ({ ...page, visitors: [...page.visitors, { ip: "extra" }] }),
+    page => ({ ...page, pagination: { ...page.pagination, total: "52" } }),
+    () => pageFor({ params: new URLSearchParams({ offset: "0" }) }, "wrong-first", 100),
+    page => ({ ...page, pagination: { ...page.pagination, limit: 25 } })
+  ]) {
+    const read = controller.load({ offset: 50 });
+    const call = calls.at(-1);
+    call.resolve(malformed(pageFor(call, "bad-page", 52)));
+    await assert.rejects(read, /不完整/);
+    preserved();
+  }
+
+  const before = calls.length;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  let stalled;
+  try {
+    const pending = controller.load({ offset: 50 }), duplicate = controller.load({ offset: 50 });
+    assert.equal(calls.length, before + 1, "a duplicate request shares the original deadline");
+    stalled = calls.at(-1);
+    assert.equal(stalled.cache, "no-store");
+    mock.timers.tick(14_999);
+    assert.equal(stalled.signal.aborted, false);
+    const rejected = Promise.all([pending, duplicate].map(read => assert.rejects(read, { name: "TimeoutError" })));
+    mock.timers.tick(1);
+    assert.equal(stalled.signal.aborted, true);
+    await rejected;
+    assert.match(status.textContent, /超时/);
+    preserved();
+  } finally {
+    mock.timers.reset();
+  }
+
+  click(nodes["#accessRefresh"]);
+  const retry = calls.at(-1);
+  assert.equal(retry.params.get("offset"), "50", "refresh retries the exact failed page");
+  await reply(retry, "unused", 52, { visitors: [{ ip: "fresh-last" }, { ip: null }] });
+  assert.deepEqual([label.textContent, previous.disabled, next.disabled], ["2 / 2", false, true]);
+  await reply(stalled, "late-page", 120);
+  assert.match(rows.innerHTML, /fresh-last/);
+  assert.doesNotMatch(rows.innerHTML, /late-page/);
+  console.log("access analytics client: pagination, filter and account ownership, invalid pages, timeout and retry verified");
 }
 
 // Keep the account module's storage and the select shim local to this fixture.

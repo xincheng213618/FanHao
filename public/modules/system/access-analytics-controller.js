@@ -1,4 +1,5 @@
 import { captureWebAccount } from "../../platform/accounts/session-context.js";
+import { readWithTimeout } from "../../js/read-timeout.js";
 
 const AUTH_LABELS = {
   "missing-password": "未输入密码",
@@ -31,6 +32,24 @@ function appendOption(select, value, label) {
   option.value = value;
   option.textContent = label;
   select.append(option);
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validStatsPage(payload, offset, limit) {
+  if (!isRecord(payload) || !isRecord(payload.pagination)
+      || !isRecord(payload.geo) || !Object.hasOwn(payload.geo, "ready")
+      || !isRecord(payload.summary) || !Object.hasOwn(payload.summary, "requests")) return false;
+  const { visitors, pagination } = payload;
+  // A legacy IP can be null or numeric. Verify the shape, not the storage type.
+  const rows = (list, key) => Array.isArray(list) && list.every(item => isRecord(item) && Object.hasOwn(item, key));
+  return pagination.offset === offset && pagination.limit === limit
+    && Number.isSafeInteger(pagination.total) && pagination.total >= 0
+    && rows(visitors, "ip") && visitors.length === Math.min(limit, Math.max(0, pagination.total - offset))
+    && rows(payload.auth, "reason") && rows(payload.provinces, "province") && rows(payload.daily, "day")
+    && Array.isArray(payload.provinceOptions);
 }
 
 function formatNumber(value) {
@@ -148,7 +167,7 @@ export function createAccessAnalyticsController({ api, root }) {
     const query = queryString(offset);
     if (state.request?.query === query) return state.request.promise;
     const previous = state.request;
-    const request = { query, controller: new AbortController() };
+    const request = { query, offset, controller: new AbortController() };
     state.request = request;
     state.offset = offset;
     previous?.controller.abort();
@@ -160,9 +179,12 @@ export function createAccessAnalyticsController({ api, root }) {
 
   async function readStats(request) {
     try {
-      const payload = await api(`/api/admin/access-stats?${request.query}`, { signal: request.controller.signal });
+      const payload = await readWithTimeout(request.controller,
+        signal => api(`/api/admin/access-stats?${request.query}`, { signal, cache: "no-store" }),
+        { timeoutMessage: "读取访问统计超时，请重试。" });
       if (state.request !== request) return state.payload;
       if (syncAccount()) return false;
+      if (!validStatsPage(payload, request.offset, state.limit)) throw new Error("访问统计返回的数据不完整，请重试。");
       state.payload = payload;
       state.displayedQuery = request.query;
       render();
