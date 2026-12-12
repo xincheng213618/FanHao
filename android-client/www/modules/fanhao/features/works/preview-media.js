@@ -1,4 +1,4 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-b7160f66d85a";
+import { fetchJson } from "../../../../js/api.js?v=assets-741c04a480c5";
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
 import { createDetailSectionTitle } from "../../../../js/detail-ui.js";
 import { formatNumber } from "../../../../js/format.js";

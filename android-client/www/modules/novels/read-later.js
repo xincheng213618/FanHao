@@ -1,4 +1,4 @@
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-b7160f66d85a";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-741c04a480c5";
 
 const STORAGE_PREFIX = "fanhao.android.novelReadLater.v1:";
 const LIMIT = 100;

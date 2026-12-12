@@ -1,5 +1,5 @@
-import { fetchJson } from "../../js/api.js?v=assets-b7160f66d85a";
-import { captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-b7160f66d85a";
+import { fetchJson } from "../../js/api.js?v=assets-741c04a480c5";
+import { captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-741c04a480c5";
 
 const DEFAULT_CACHE_MAX_AGE_MS = 5 * 60 * 1000;
 const AUTHORITATIVE_REFRESH_ATTEMPTS = 3;
