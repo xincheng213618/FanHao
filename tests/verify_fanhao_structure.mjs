@@ -345,8 +345,6 @@ assert(collectionPageSource.includes("const collectionRequests = createLatestReq
 assert(collectionPageSource.includes("const COLLECTION_DESKTOP_PAGE_SIZE = 64"), "desktop collections must keep the first payload compact");
 assert(collectionPageSource.includes("const COLLECTION_MOBILE_PAGE_SIZE = 48"), "mobile collections must use a smaller first payload");
 assert(collectionPageSource.includes('globalThis.matchMedia?.("(max-width: 720px)")'), "collection page size must follow the active viewport");
-assert(collectionPageSource.includes("const promise = api(path).then("), "collection navigation must prepare one reusable request before activation");
-assert(collectionPageSource.includes("return trimPrefetchedPage(result.data, path);"), "collection activation must consume prefetched results instead of issuing a duplicate request");
 assert(webApp.includes('button.addEventListener("pointerenter", prefetchCollection'), "desktop collection tabs must prefetch before click");
 assert(webApp.includes('button.addEventListener("pointerdown", prefetchCollection'), "touch collection tabs must start prefetching before click");
 assert(webApp.includes('button.addEventListener("focus", prefetchCollection)'), "keyboard and touch collection navigation must share the prepared request path");
@@ -1474,6 +1472,7 @@ const prefetchedCollectionPage = createCollectionPage({
   state: prefetchedCollectionState
 });
 prefetchedCollectionPage.prefetch("vr");
+assert.equal(prefetchedCollectionCalls.length, 1, "collection navigation must start one request before activation");
 prefetchedCollectionState.sortMode = "releaseDesc";
 await prefetchedCollectionPage.loadVrWorks();
 assert.equal(prefetchedCollectionCalls.length, 1, "prefetched VR activation must not issue a duplicate first-page request");

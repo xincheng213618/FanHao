@@ -1,6 +1,6 @@
 // Only use this for cancellable reads. A transport may ignore abort, so
 // release the caller independently and consume any late result or rejection.
-async function runRead(controller, load, { timeoutMs = 15_000, timeoutMessage = "读取超时，请重试" } = {}) {
+export async function readWithTimeout(controller, load, { timeoutMs = 15_000, timeoutMessage = "读取超时，请重试" } = {}) {
   const { signal } = controller;
   if (signal.aborted) throw signal.reason;
   let onAbort;
@@ -28,7 +28,7 @@ export function createLatestRequestGate() {
     controller = requestController;
     return {
       signal: requestController.signal,
-      read: (load, options) => runRead(requestController, load, options),
+      read: (load, options) => readWithTimeout(requestController, load, options),
       isCurrent: () => controller === requestController && sequence === requestSequence,
       finish: () => {
         if (controller === requestController) controller = null;

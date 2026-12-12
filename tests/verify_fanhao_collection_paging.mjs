@@ -94,6 +94,47 @@ async function reply(f, promise, data) {
 }
 let passed = 0;
 async function test(label, run) { await run(); passed += 1; console.log(`ok ${passed} - ${label}`); }
+async function withReadClock(run) {
+  const original = { setTimeout, clearTimeout };
+  const timers = new Map();
+  let next = 0;
+  try {
+    globalThis.setTimeout = (callback, delay) => {
+      timers.set(++next, { callback, delay });
+      return next;
+    };
+    globalThis.clearTimeout = id => timers.delete(id);
+    await run(() => {
+      const deadlines = [...timers.values()].filter(timer => timer.delay > 0 && timer.delay <= 15000);
+      assert.equal(deadlines.length, 1, "the displayed read must have a single bounded deadline");
+      deadlines[0].callback();
+    });
+    assert.equal(timers.size, 0, "completed reads must release their deadlines");
+  } finally {
+    Object.assign(globalThis, original);
+  }
+}
+
+async function verifyImmediateReplacement(factory) {
+  const f = fixture("favorites", factory);
+  await reply(f, f.load(), payload(["a", "b"], 7));
+  const oldMore = f.more(), oldRequest = f.requests.at(-1);
+  // Start the corrected offset synchronously, before the aborted read can unwind.
+  f.state.works.shift();
+  f.page.onCollectionStateChanged({ removedWorkIds: ["a"] });
+  const newMore = f.more(), newRequest = f.requests.at(-1);
+  assert.equal(offset(newRequest), 1);
+  oldRequest.resolve(payload(["old"], 7));
+  await oldMore;
+  try {
+    assert.equal(f.state.collectionLoadingMore, true, "a retired append cannot release the replacement");
+  } finally {
+    newRequest.resolve(payload(["next"], 6));
+    await newMore;
+  }
+  assert.deepEqual(f.state.works.map(work => work.id), ["b", "next"]);
+}
+
 async function mutatedCollection(from, to) {
   const url = new URL("../public/modules/fanhao/features/collections/collection-page.js", import.meta.url);
   const source = await readFile(url, "utf8");
@@ -328,6 +369,52 @@ try {
     });
   }
   for (const view of ["favorites", "history", "vr"]) {
+    for (const prepared of [false, true]) {
+      await test(`${view}: stalled ${prepared ? "adopted" : "direct"} read and append permit fresh retries`, () => withReadClock(async expire => {
+        let finished = 0;
+        const f = fixture(view, undefined, () => () => { finished++; });
+        const warm = prepared && f.page.prefetch(view, { retainFailureForActivation: true });
+        const initial = f.load();
+        assert.equal(f.requests.length, 1);
+        expire();
+        await Promise.all([initial, warm]);
+        assert.equal(f.requests[0].options.signal.aborted, true);
+        assert.match(f.errors[0], /读取超时/);
+        assert.equal(finished, 1);
+        const retry = f.load();
+        assert.equal(f.requests.length, 2);
+        f.requests[0].resolve(payload(["late"], 1));
+        await reply(f, retry, payload(["current"], 2));
+        assert.deepEqual(f.state.works.map(work => work.id), ["current"]);
+        const button = new Element("button");
+        const append = f.more(button);
+        expire();
+        await append;
+        assert.match(button.textContent, /读取超时/);
+        assert.equal(button.disabled, false);
+        assert.equal(f.requests[2].options.signal.aborted, true);
+        assert.equal(f.state[`${f.prefix}RawLoaded`], 1);
+        const next = f.more(button);
+        f.requests[2].reject(new Error("late append failure"));
+        await reply(f, next, payload(["next"], 2));
+        assert.equal(f.requests[2].path, f.requests[3].path);
+        assert.deepEqual(f.state.works.map(work => work.id), ["current", "next"]);
+        assert.equal(finished, 4);
+      }));
+    }
+    await test(`${view}: replacing a pending activation drops its transport before a same-key retry`, async () => {
+      const f = fixture(view);
+      const warm = f.page.prefetch(view);
+      const initial = f.load();
+      const current = f.load();
+      assert.equal(f.requests[0].options.signal.aborted, true);
+      assert.equal(f.requests.length, 2);
+      await Promise.all([warm, initial]);
+      f.requests[0].resolve(payload(["late"], 1));
+      await reply(f, current, payload(["current"], 1));
+      assert.deepEqual(f.state.works.map(work => work.id), ["current"]);
+      assert.deepEqual(f.errors, []);
+    });
     await test(`${view}: boot failure is consumed once before an explicit new read`, async () => {
       const f = fixture(view);
       const prefetch = f.page.prefetch(view, { retainFailureForActivation: true });
@@ -381,6 +468,21 @@ try {
       } finally { globalThis.matchMedia = () => ({ matches: false }); }
     });
   }
+  await test("history: a stalled background refresh releases the visible page for continuation", () => withReadClock(async expire => {
+    const f = fixture("history");
+    await reply(f, f.load(), payload(["current"], 2));
+    f.page.invalidateHistoryProgress();
+    expire();
+    await new Promise(setImmediate);
+    assert.equal(f.requests[1].options.signal.aborted, true);
+    assert.deepEqual(f.errors, []);
+    const more = f.more();
+    assert.equal(f.requests.length, 3);
+    assert.equal(offset(f.requests[2]), 1);
+    f.requests[1].resolve(payload(["late"], 1));
+    await reply(f, more, payload(["next"], 2));
+    assert.deepEqual(f.state.works.map(work => work.id), ["current", "next"]);
+  }));
   await test("history: another tab's progress cannot retire a failed first page's retry", async () => {
     let recovery;
     const f = fixture("history", deps => createCollectionPage({
@@ -501,6 +603,7 @@ try {
       assert.deepEqual(f.state.works.map(work => work.id), ["b", "c", "d", "e"]);
     });
   }
+  await test("favorites: a corrected offset can start immediately on removal", verifyImmediateReplacement);
   await test("favorites: a write for an unloaded member cannot decrement this prefix", async () => {
     const f = fixture("favorites");
     await reply(f, f.load(), payload(["a", "b", "c"], 9));
@@ -641,12 +744,14 @@ try {
           f.page.invalidatePrefetches();
           assert.equal(f.requests.length, 1, "collection cache invalidation must not restart a consumed foreground GET");
           assert.equal(owner.isCurrent(), true, "collection cache invalidation must preserve its actual foreground owner");
-          assert.equal(owner.retired, 0); assert.equal(f.requests[0].options.signal, undefined, "collection speculative transport retains its existing no-signal contract");
+          assert.equal(owner.retired, 0);
+          assert.equal(f.requests[0].options.signal.aborted, false, "invalidating a cache must preserve its adopted transport");
           f.requests[0].resolve(fresh); await foreground;
           assert.equal(owner.retired, 1, "collection consumed foreground must retire once on completion");
         } else {
           f.page.invalidatePrefetches();
           assert.equal(f.requests.length, 1, "collection invalidation must remain cache-only without an automatic GET");
+          if (phase === "pending") assert.equal(f.requests[0].options.signal.aborted, true, "unconsumed speculative reads must be retired");
           const foreground = f.load();
           assert.equal(f.requests.length, 2, `collection invalidated ${phase} cache must not serve a later activation`);
           f.requests[1].resolve(fresh); await foreground;
@@ -787,27 +892,12 @@ try {
   }
   {
     const factory = await mutatedCollection("if (appendOwners[prefix] !== owner) return;", "");
-    await assert.rejects(async () => {
-      const f = fixture("favorites", factory);
-      await reply(f, f.load(), payload(["a"], 7));
-      const oldMore = f.more(), oldRequest = f.requests.at(-1);
-      f.page.cancelPendingRequests();
-      await reply(f, f.load(), payload(["new"], 7));
-      const newMore = f.more(), newRequest = f.requests.at(-1);
-      oldRequest.resolve(payload(["old"], 7));
-      await oldMore;
-      try {
-        assert.equal(f.state.collectionLoadingMore, true, "old finally regression must be detected");
-      } finally {
-        newRequest.resolve(payload(["next"], 7));
-        await newMore;
-      }
-    }, /old finally regression must be detected/);
+    await assert.rejects(() => verifyImmediateReplacement(factory), /a retired append cannot release the replacement/);
     console.log("negative ok - removing append ownership fails the busy-state assertion");
   }
   {
     const factory = await mutatedCollection(
-      'if (collectionPrefetches.get(`${view}:${shape}`) === prefetched) collectionPrefetches.delete(`${view}:${shape}`);',
+      "if (collectionPrefetches.get(cacheKey) === prefetched) collectionPrefetches.delete(cacheKey);",
       ""
     );
     await assert.rejects(async () => {

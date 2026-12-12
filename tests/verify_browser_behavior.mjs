@@ -1872,6 +1872,21 @@ async function verifyFanhaoRequestLifecycle(browser) {
     assert.equal(await series.getAttribute("aria-pressed"), "true");
     assert.equal(await page.locator('.work-card[data-work-id="studio-obsolete"]').count(), 0);
     console.log("PASS FanHao studio index and series retry ignore an overdue previous result");
+    const heldFavorites = delayed();
+    const favoriteData = id => ({ ...recoveryResults(id), folders: [], selectedFolderId: "all" });
+    const favoriteReads = recoveryScenario("/api/favorites", [
+      { gate: heldFavorites, data: favoriteData("outdated-favorite") }, { data: favoriteData("current-favorite") }
+    ]);
+    await page.goto(`${baseUrl}/fanhao/favorites`, { waitUntil: "domcontentloaded" });
+    await expireRead(heldFavorites);
+    await page.locator(".collection-retry-button").click();
+    await page.locator('.work-card[data-work-id="current-favorite"]').waitFor();
+    heldFavorites.release();
+    await page.waitForTimeout(80);
+    assert.equal(favoriteReads.requests.length, 2, "boot must share the first read and retry exactly once");
+    assert.equal(favoriteReads.requests[1].search, favoriteReads.requests[0].search);
+    assert.equal(await page.locator('.work-card[data-work-id="outdated-favorite"]').count(), 0);
+    console.log("PASS FanHao stalled favorites boot releases its cached read for explicit retry");
     assert.deepEqual(pageErrors, [], "FanHao request fixtures must not emit browser script errors");
   } finally {
     for (const pending of delayedRequests) pending.release();

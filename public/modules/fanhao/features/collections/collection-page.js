@@ -1,4 +1,4 @@
-import { createLatestRequestGate } from "../../latest-request.js?v=20260717-fanhao-latest-request-01";
+import { createLatestRequestGate, readWithTimeout } from "../../latest-request.js?v=20260717-fanhao-latest-request-01";
 import { resolveWorkPage } from "../works/work-page-state.js";
 import { createFavoriteFolderMergeDialog } from "./favorite-folder-merge.js?v=20261113-favorite-folder-merge-01";
 
@@ -126,12 +126,19 @@ export function createCollectionPage(deps) {
     return Number.isSafeInteger(state[`${prefix}RawLoaded`]) ? state[`${prefix}RawLoaded`] : state.works.length;
   }
 
+  function discardPrefetch(key) {
+    const entry = collectionPrefetches.get(key);
+    collectionPrefetches.delete(key);
+    // Cache invalidation must not interrupt a read already owned by the page.
+    if (entry && !entry.consumed) entry.controller?.abort();
+  }
+
   function invalidatePrefetches() {
-    collectionPrefetches.clear();
+    for (const key of collectionPrefetches.keys()) discardPrefetch(key);
   }
 
   function invalidateHistoryProgress() {
-    for (const [key, entry] of collectionPrefetches) if (entry.view === "history") collectionPrefetches.delete(key);
+    for (const [key, entry] of collectionPrefetches) if (entry.view === "history") discardPrefetch(key);
     historyNeedsRefresh = state.activeView === "history";
     refreshChangedHistory();
   }
@@ -259,15 +266,17 @@ export function createCollectionPage(deps) {
       collectionPrefetches.set(cacheKey, cached);
       return cached.promise;
     }
-    if (cached) collectionPrefetches.delete(cacheKey);
+    if (cached) discardPrefetch(cacheKey);
 
     // Boot overlaps this explicit read with library metadata. Keep its failure
     // until activation can show recovery; speculative hover failures are dropped.
-    const entry = { view, shape, expiresAt: now + COLLECTION_PREFETCH_TTL_MS, promise: null };
-    const promise = api(path).then(
+    const controller = new AbortController();
+    const entry = { view, controller, consumed: false, expiresAt: now + COLLECTION_PREFETCH_TTL_MS, promise: null };
+    const promise = readWithTimeout(controller, () => api(path, { signal: controller.signal })).then(
       (data) => ({ data, error: null }),
       (error) => ({ data: null, error })
     ).then((result) => {
+      entry.controller = null;
       if (result.error && !retainFailureForActivation && collectionPrefetches.get(cacheKey) === entry) {
         collectionPrefetches.delete(cacheKey);
       }
@@ -276,26 +285,44 @@ export function createCollectionPage(deps) {
     entry.promise = promise;
     collectionPrefetches.set(cacheKey, entry);
     while (collectionPrefetches.size > COLLECTION_PREFETCH_LIMIT) {
-      collectionPrefetches.delete(collectionPrefetches.keys().next().value);
+      discardPrefetch(collectionPrefetches.keys().next().value);
     }
     return promise;
   }
 
   async function fetchCollectionPage(view, path, request) {
-    const shape = requestShape(path);
-    const prefetched = collectionPrefetches.get(`${view}:${shape}`);
+    request.signal.throwIfAborted();
+    const cacheKey = `${view}:${requestShape(path)}`;
+    const prefetched = collectionPrefetches.get(cacheKey);
     if (
       prefetched?.expiresAt > Date.now()
       && new URL(path, "http://fanhao.local").searchParams.get("offset") === "0"
     ) {
-      const result = await prefetched.promise;
+      // Adopt the original deadline. Cancellation must evict the entry before
+      // the next activation can synchronously look up the same key.
+      const forget = () => {
+        if (collectionPrefetches.get(cacheKey) === prefetched) collectionPrefetches.delete(cacheKey);
+      };
+      const cancel = () => {
+        forget();
+        prefetched.controller?.abort();
+      };
+      prefetched.consumed = true;
+      request.signal.addEventListener("abort", cancel, { once: true });
+      let result;
+      try {
+        result = await prefetched.promise;
+      } finally {
+        request.signal.removeEventListener("abort", cancel);
+        prefetched.consumed = false;
+      }
       if (result.error) {
-        if (collectionPrefetches.get(`${view}:${shape}`) === prefetched) collectionPrefetches.delete(`${view}:${shape}`);
+        forget();
         throw result.error;
       }
       return trimPrefetchedPage(result.data, path);
     }
-    return api(path, { signal: request.signal });
+    return request.read(() => api(path, { signal: request.signal }));
   }
 
   function trimPrefetchedPage(data, path) {
@@ -755,7 +782,7 @@ export function createCollectionPage(deps) {
     const ownsRead = () => navigation === getNavigationIntent() && isCurrentRead(request, "history", path);
     const finishWorkRead = onWorkRead(path, ownsRead);
     try {
-      const data = background ? await api(path, { signal: request.signal, cache: "no-store" })
+      const data = background ? await request.read(() => api(path, { signal: request.signal, cache: "no-store" }))
         : await fetchCollectionPage("history", path, request);
       if (!ownsRead()) return;
       const watch = state.selectedHistoryWatch || "all";
