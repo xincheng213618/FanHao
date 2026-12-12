@@ -2154,6 +2154,36 @@ test("background metadata reads update their cache without taking foreground UI"
   assert.equal(f.events.length, events);
 });
 
+test("paging supersedes a same-selection refresh, but never a first-page retry", async t => {
+  const f = fixture(t);
+  const initial = f.actions.loadMusic({ restoreLast: false });
+  f.requests[0].resolve({ ...listData("first"), total: 4, hasMore: true });
+  await initial;
+  const refresh = f.actions.loadMusic({ keepCurrent: true });
+  const next = f.actions.loadMusic({ append: true, keepCurrent: true });
+  assert.equal(f.requests.length, 3, "a compatible in-place refresh must allow pagination");
+  assert.equal(f.requests[1].signal.aborted, true);
+  assert.equal(f.requests[2].args[0].get("offset"), "1");
+  f.requests[2].resolve({ ...listData("second"), total: 4, hasMore: true });
+  f.requests[1].resolve(listData("obsolete"));
+  await Promise.all([refresh, next]);
+  assert.deepEqual(f.state.music.data.tracks.map(track => track.id), ["first", "second"]);
+
+  const failed = f.actions.loadMusic({ keepCurrent: true });
+  f.requests[3].reject(new Error("Offline"));
+  await assert.rejects(failed, /Offline/);
+  const failure = f.actions.getListReadFailure();
+  assert.ok(failure);
+  const retry = f.actions.retryListRead(failure);
+  await f.actions.loadMusic({ append: true, keepCurrent: true });
+  assert.equal(f.requests.length, 5, "the retry must retain ownership of the first page");
+  assert.equal(f.requests[4].signal.aborted, false);
+  assert.equal(f.requests[4].args[0].has("offset"), false);
+  f.requests[4].resolve(listData("fresh"));
+  await retry.pending;
+  assert.deepEqual(f.state.music.data.tracks.map(track => track.id), ["fresh"]);
+});
+
 test("duplicate append coalesces only the same selection and offset", async t => {
   const f = fixture(t);
   f.state.music.data = { ...listData("first"), rawTracks: [track("first")], rawLoaded: 1 };

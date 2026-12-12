@@ -1909,9 +1909,9 @@ export function createMusicPage(deps) {
     more.dataset.musicIdleLabel = label;
     const record = { owner: currentListOwner() };
     listMoreRecords.set(more, record);
-    setListMoreBusy(more, state.music.loading || state.music.loadingMore);
+    setListMoreBusy(more, actions.isListReplacementPending() || state.music.loadingMore);
     more.addEventListener("click", async () => {
-      if (!more.isConnected || !isListOwnerCurrent(record.owner) || state.music.loading || state.music.loadingMore) return;
+      if (!more.isConnected || !isListOwnerCurrent(record.owner) || actions.isListReplacementPending() || state.music.loadingMore) return;
       more.closest(".music-track-panel")?.querySelector(".music-list-append-error")?.remove();
       const events = new AbortController(), pending = { owner: record.owner, newerIntent: false };
       pendingListAppend = pending;
@@ -2020,7 +2020,7 @@ export function createMusicPage(deps) {
       badge?.remove();
     }
     const more = panel.querySelector(".music-load-more");
-    if (more && more.dataset.musicIdleLabel !== undefined) setListMoreBusy(more, loading);
+    if (more && more.dataset.musicIdleLabel !== undefined) setListMoreBusy(more, loading && (append || actions.isListReplacementPending()));
   }
 
   function setTrackOpeningState(trackId = "") {

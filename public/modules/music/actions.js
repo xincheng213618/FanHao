@@ -307,6 +307,10 @@ export function createMusicActions({ state, api, player, view, router, showError
     } };
   }
 
+  function isListReplacementPending() {
+    return Boolean(musicLoadRequest?.replacing && isMusicLoadCurrent(musicLoadRequest));
+  }
+
   function loadMusic(options = {}) {
     ensureMusicState(state);
     const artistMode = music().mode === "artists";
@@ -315,7 +319,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     const more = options.append && (music().mode === "library" || music().mode === "smart" || artistMode || albumMode);
     // A song error can redraw the old rows under the new controls. Their
     // offset must never interrupt the first page or carry into another query.
-    if (more && (getListReadFailure() || (musicLoadRequest && !musicLoadRequest.append && isMusicLoadCurrent(musicLoadRequest)))) {
+    if (more && (getListReadFailure() || isListReplacementPending())) {
       return Promise.resolve(null);
     }
     const append = Boolean(more && (!displayedListSelection || displayedListSelection === selection));
@@ -340,6 +344,9 @@ export function createMusicActions({ state, api, player, view, router, showError
     musicLoadController = controller;
     const request = {
       controller, generation, selection, offset, append, artistMode, albumMode,
+      // Pagination can supersede a refresh of the displayed selection, e.g.
+      // a rating update. A retry or a new filter needs its own first page.
+      replacing: !append && (Boolean(options.retryFailure) || displayedListSelection !== selection),
       searching: music().mode === "library" && Boolean(music().query),
       background: Boolean(options.background), account: captureWebAccount(),
       navigation: navigationGeneration, foreground: foregroundGeneration
@@ -2738,6 +2745,7 @@ export function createMusicActions({ state, api, player, view, router, showError
   return {
     getListReadFailure,
     retryListRead,
+    isListReplacementPending,
     beginNavigation,
     cancelPendingRequests,
     isNavigationCurrent,
