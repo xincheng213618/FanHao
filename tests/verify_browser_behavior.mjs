@@ -362,8 +362,14 @@ async function verifyFanhaoRankingsEntry(browser, { appSource } = {}) {
       return { gridWidth: grid.clientWidth, gap: parseFloat(style.columnGap), columns: style.gridTemplateColumns.split(" ").length };
     });
     assert(columns < Math.floor((gridWidth + gap) / (248 + gap)), "wide screens must fit fewer standard cards than before");
-    const unrankedCover = page.locator('.work-card[data-work-id="cold-rank-1"] .work-cover');
+    const unrankedCard = '.work-card[data-work-id="cold-rank-1"]';
+    const unrankedCover = page.locator(`${unrankedCard} .work-cover`);
+    // Wait for Chromium to apply the pointer state after the viewport change.
+    // Check the CSS result separately, including a keyboard-only reveal.
+    const waitForHover = hovered => page.locator(unrankedCard + (hovered ? ":hover" : ":not(:hover)"))
+      .waitFor({ state: "visible", timeout: 3000 });
     await page.mouse.move(0, 0);
+    await waitForHover(false);
     const desktopCover = await unrankedCover.boundingBox();
     const firstBadge = await unrankedCover.locator(".cover-marker").first().boundingBox();
     assert(firstBadge && desktopCover && Math.abs(firstBadge.x - desktopCover.x - 8) < 1,
@@ -373,6 +379,7 @@ async function verifyFanhaoRankingsEntry(browser, { appSource } = {}) {
     assert.equal(await inactiveMarker.evaluate((button) => getComputedStyle(button).opacity), "0");
     assert.equal(await inactiveFavorite.evaluate((button) => getComputedStyle(button).opacity), "0");
     await unrankedCover.hover();
+    await waitForHover(true);
     assert.equal(await inactiveMarker.evaluate((button) => getComputedStyle(button).opacity), "1");
     assert.equal(await inactiveFavorite.evaluate((button) => getComputedStyle(button).opacity), "1");
     const [hoveredCover, rightMarker, rightFavorite, hoveredBadge] = await unrankedCover.evaluate((cover) => [
@@ -382,6 +389,7 @@ async function verifyFanhaoRankingsEntry(browser, { appSource } = {}) {
       `inactive actions must share the top-right corner on hover: ${JSON.stringify({ hoveredCover, rightMarker, rightFavorite })}`);
     assert.equal(hoveredBadge.left - hoveredCover.left, firstBadge.x - desktopCover.x);
     await page.mouse.move(0, 0);
+    await waitForHover(false);
     await unrankedCover.locator(".work-card-main").focus();
     assert.equal(await inactiveMarker.evaluate((button) => getComputedStyle(button).opacity), "1", "keyboard focus must reveal the actions");
     await unrankedCover.locator(".work-card-main").blur();
