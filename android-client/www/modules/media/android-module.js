@@ -1,9 +1,9 @@
-import { createChannelViews } from "../../platform/content-index/channel-views.js?v=assets-466e6a2366c5";
-import { captureMediaTrail, mediaBackTarget } from "../../js/media-navigation-state.js?v=assets-466e6a2366c5";
-import { fetchJson } from "../../js/api.js?v=assets-466e6a2366c5";
+import { createChannelViews } from "../../platform/content-index/channel-views.js?v=assets-3f73b03c298d";
+import { captureMediaTrail, mediaBackTarget } from "../../js/media-navigation-state.js?v=assets-3f73b03c298d";
+import { fetchJson } from "../../js/api.js?v=assets-3f73b03c298d";
 import { isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { createContinueShelf } from "./continue-shelf.js?v=assets-466e6a2366c5";
-import { createMediaWatchlist } from "./watchlist.js?v=assets-466e6a2366c5";
+import { createContinueShelf } from "./continue-shelf.js?v=assets-3f73b03c298d";
+import { createMediaWatchlist } from "./watchlist.js?v=assets-3f73b03c298d";
 
 export function createAndroidModule({ host }) {
   const search = createSearchController(host);
