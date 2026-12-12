@@ -33,8 +33,10 @@ export function createDiskUsageStore({
   let active = null;
   let rootCheck = null;
   let stopping = false;
+  let stopPromise = null;
 
   function start() {
+    if (stopPromise || (stopping && active)) throw publicError("磁盘扫描尚未停止", 503);
     fs.mkdirSync(cacheDir, { recursive: true });
     cleanupInterruptedCaches();
     stopping = false;
@@ -42,18 +44,31 @@ export function createDiskUsageStore({
 
   function beginStop() {
     stopping = true;
+    for (const task of lastTasks.values()) {
+      clearTimeout(task.cleanupTimer);
+      task.cleanupTimer = null;
+    }
     rootCheck?.interrupt(publicError("服务正在停止，暂时不能扫描", 503));
     for (const request of capacityReads.values()) releaseCapacityWaiters(request);
   }
 
-  async function stop() {
+  function stop() {
+    if (stopPromise) return stopPromise;
     beginStop();
-    const worker = active?.worker;
-    active = null;
+    stopPromise = Promise.resolve().then(closeResources).finally(() => { stopPromise = null; });
+    return stopPromise;
+  }
+
+  async function closeResources() {
+    const task = active;
     try {
       for (const driveId of pointReaders.keys()) closePointReader(driveId);
     } finally {
-      if (worker) await worker.terminate().catch(() => {});
+      if (task) {
+        // Keep the scan slot and its output until the worker has stopped writing.
+        await task.worker.terminate();
+        failTask(task, "服务停止，磁盘扫描已取消");
+      }
     }
   }
 
@@ -335,7 +350,9 @@ export function createDiskUsageStore({
     active = task;
     lastTasks.set(drive.id, task);
 
+    const ownsScan = () => !stopping && active === task;
     worker.on("message", (message) => {
+      if (!ownsScan()) return;
       if (message?.type === "progress") {
         task.progress = { ...task.progress, ...message.progress };
         return;
@@ -343,8 +360,11 @@ export function createDiskUsageStore({
       if (message?.type === "complete") publishCompletedScan(task, message.result);
       if (message?.type === "failed") failTask(task, message.error);
     });
-    worker.once("error", (error) => failTask(task, error?.message || error));
+    worker.once("error", (error) => {
+      if (ownsScan()) failTask(task, error?.message || error);
+    });
     worker.once("exit", (code) => {
+      if (!ownsScan()) return;
       failTask(task, code === 0 ? "扫描线程退出前没有返回结果" : `扫描线程异常退出（${code}）`);
     });
     return publicTask(task);
@@ -380,7 +400,12 @@ export function createDiskUsageStore({
       task.completedAt = manifest.completedAt;
       task.state = "complete";
       active = active === task ? null : active;
-      setTimeout(() => cleanupDriveCaches(task.drive), 3000).unref?.();
+      task.cleanupTimer = setTimeout(() => {
+        if (!task.cleanupTimer || lastTasks.get(task.drive.id) !== task) return;
+        task.cleanupTimer = null;
+        cleanupDriveCaches(task.drive);
+      }, 3000);
+      task.cleanupTimer.unref?.();
     } catch (error) {
       failTask(task, error?.message || error);
     }

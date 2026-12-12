@@ -58,6 +58,8 @@ try {
   const storeOptions = {
     cacheDir: fixture.cacheDir,
     excludedNames: ["$RECYCLE.BIN"],
+    statCapacity: async () => ({ bsize: 4096n, blocks: 100n, bavail: 25n }),
+    statScanRoot: () => fs.promises.stat(fixture.root, { bigint: true }),
     sources: [{ path: fixture.root, label: "测试资料" }, { path: fixture.allowedLinkedRoots[0], label: "链接资料" }]
   };
   await verifyConfiguredLinkDiscovery(storeOptions, fixture.allowedLinkedRoots[0]);
@@ -472,9 +474,87 @@ async function verifyScanPublication(options, driveId, fixture, snapshotPath) {
     assert.equal(store.status().active, null);
     assert.equal(fs.existsSync(pending.outputPath), false);
     assert.equal(store.tree(driveId, fixture.root).cache.scanId, completed.scanId);
+
+    mode = "readable";
+    const retiring = await store.refresh(driveId);
+    assert.equal((await waitForScan(store, retiring)).state, "complete");
+    await store.stop();
+    await verifyScanShutdown({ ...options, cacheDir }, driveId, snapshotPath, cleanupCallbacks.shift());
   } finally {
     fs.writeFileSync = originalWrite;
     globalThis.setTimeout = originalSchedule;
+    await store.stop();
+  }
+}
+
+async function verifyScanShutdown(options, driveId, snapshotPath, retiredCleanup) {
+  const manifestPath = path.join(options.cacheDir, `${driveId.toLowerCase()}.json`);
+  const priorManifest = fs.readFileSync(manifestPath, "utf8");
+  const termination = Promise.withResolvers();
+  let pending, reentrantStop, terminations = 0;
+  const store = createDiskUsageStore({
+    ...options,
+    createWorker(_file, { workerData: { outputPath, scanId } }) {
+      assert.equal(path.dirname(outputPath), options.cacheDir);
+      fs.copyFileSync(snapshotPath, outputPath);
+      const worker = new EventEmitter();
+      worker.terminate = () => {
+        if (++terminations === 1) return Promise.reject(new Error("termination interrupted"));
+        if (terminations === 2) reentrantStop = store.stop();
+        return termination.promise;
+      };
+      pending = { worker, outputPath, complete: { type: "complete", result: { outputPath, scanId, files: 6 } } };
+      return worker;
+    }
+  });
+  try {
+    store.start();
+    const scan = await store.refresh(driveId);
+    const { worker, outputPath, complete } = pending;
+    retiredCleanup();
+    assert(fs.existsSync(outputPath), "the previous store's cleanup cannot remove a new store's active output");
+
+    store.beginStop();
+    worker.emit("message", { type: "progress", progress: { files: 10 } });
+    worker.emit("message", complete);
+    assert.deepEqual(store.status().tasks[0], scan, "shutdown must immediately fence queued messages");
+    assert.throws(() => store.start(), { statusCode: 503 });
+    await assert.rejects(store.stop(), /termination interrupted/);
+    assert.equal(terminations, 1);
+    assert(fs.existsSync(outputPath), "failed termination cannot release a worker's output");
+    assert.throws(() => store.start(), { statusCode: 503 });
+    const first = store.stop();
+    let settled = false;
+    const second = store.stop().then(() => { settled = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(terminations, 2, "retry once even when termination re-enters stop");
+    assert.equal(reentrantStop, first);
+    assert.equal(settled, false, "concurrent stops must wait for the same termination");
+    assert.throws(() => store.start(), { statusCode: 503 });
+    await assert.rejects(store.refresh(driveId), { statusCode: 503 });
+    worker.emit("message", complete);
+    worker.emit("message", { type: "failed", error: "late failure" });
+    worker.emit("error", new Error("late error"));
+    worker.emit("exit", 1);
+    assert(fs.existsSync(outputPath), "a terminating worker still owns its output");
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), priorManifest);
+    termination.resolve(1);
+    await Promise.all([first, second]);
+    assert.equal(store.status().active, null);
+    assert.equal(store.status().tasks[0].state, "failed");
+    assert.match(store.status().tasks[0].error, /停止/);
+    assert.equal(fs.existsSync(outputPath), false);
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), priorManifest);
+
+    store.start();
+    const next = await store.refresh(driveId);
+    worker.emit("message", complete);
+    pending.worker.emit("message", pending.complete);
+    pending.worker.emit("message", { type: "progress", progress: { files: 99 } });
+    assert.equal(store.status().tasks[0].progress.files, 6, "completed scans cannot be changed by late progress");
+    assert.equal(JSON.parse(fs.readFileSync(manifestPath, "utf8")).scanId, next.scanId);
+  } finally {
+    termination.resolve(1);
     await store.stop();
   }
 }
