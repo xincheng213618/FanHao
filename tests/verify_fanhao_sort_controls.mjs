@@ -21,6 +21,7 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
     const url = new URL(req.url, "http://fixture"), current = runtime;
     try {
       assert.equal(req.method, "GET", "sorting must not issue writes");
+      if (url.pathname.startsWith("/api/")) res.setHeader("X-FanHao-Account-Owner", "guest");
       if (url.pathname === "/api/library") { json(res, { people: [person], works: [], totals: {}, user: {}, access: { mode: "local" } }); return; }
       if (views.some(view => view[2] === url.pathname)) {
         const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 48);
