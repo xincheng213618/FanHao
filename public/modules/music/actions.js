@@ -39,6 +39,16 @@ import { captureWebAccount } from "../../platform/accounts/session-context.js";
 
 const PLAYLIST_BATCH_TIMEOUT_MS = 25000;
 
+function validTrackDetail(track, trackId) {
+  if (track?.id !== trackId || typeof track.streamUrl !== "string" || !track.streamUrl.trim()) return false;
+  try {
+    const { pathname } = new URL(track.streamUrl, window.location.href);
+    // Only the library's own stream route embeds a track ID in the path.
+    const prefix = "/media/music/";
+    return !pathname.startsWith(prefix) || decodeURIComponent(pathname.slice(prefix.length)) === trackId;
+  } catch { return false; }
+}
+
 function validMusicRows(rows, rawSearch = false) {
   if (!Array.isArray(rows)) return false;
   // Search counts even null or unidentifiable entries toward the next
@@ -720,7 +730,8 @@ export function createMusicActions({ state, api, player, view, router, showError
     try {
       const resumeRead = resumePositions.atRead(trackId, captureWebAccount());
       data = await api.getTrack(trackId, musicListParams(), controller.signal);
-      if (isCurrent() && data?.track?.id) {
+      if (isCurrent()) {
+        if (!validTrackDetail(data?.track, trackId)) throw new Error("歌曲资料不完整或与所选歌曲不符，请重试");
         trackAccount = captureWebAccount();
         const resumeMs = resumePositions.positionFor(resumeRead, data.track.id, trackAccount);
         if (resumeMs !== null) data = { ...data, track: { ...data.track, positionMs: resumeMs } };
@@ -741,14 +752,6 @@ export function createMusicActions({ state, api, player, view, router, showError
     if (!isCurrent()) {
       discardStaleRequest();
       return null;
-    }
-    if (!data?.track?.id) {
-      music().openingTrackId = "";
-      settleRequestStatus(request, "歌曲资料不完整");
-      releaseTrackOpen();
-      view.setTrackOpeningState("");
-      if (state.activeView === "music") view.refresh();
-      throw new Error(music().status);
     }
     music().current = data.track;
     music().lyrics = data.lyrics || { raw: "", lines: [] };

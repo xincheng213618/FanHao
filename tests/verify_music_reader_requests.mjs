@@ -720,6 +720,34 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
           assert.deepEqual(await playlistPlaybackState(page), playing);
         } finally { stale.release(); fresh.release(); await page.close(); }
       });
+      await run(`music song identity rejects foreign details and unreadable streams before switching ${transport}`, async () => {
+        const page = await newPage({ ignoreAbort });
+        const match = url => url.pathname === "/api/music/tracks/B";
+        try {
+          await page.locator('.music-track-table [data-music-track-id="P"] .music-track-title').click();
+          await page.waitForFunction(() => fixture.state.music.current?.id === "P" && !__audios[0].paused);
+          await page.evaluate(() => { __audios[0].currentTime = 42; });
+          const playing = await playbackState(page);
+          const saved = () => page.evaluate(() => [location.href, localStorage.getItem("fanhao.music.lastTrack")]);
+          const previous = await saved();
+          for (const song of [track("X"), ...["", "http://", "/media/music/X"].map(streamUrl => ({ ...track("B"), streamUrl }))]) {
+            const broken = hold(match, "", { track: song, lyrics: { raw: "foreign", lines: [] } });
+            try {
+              await launchTrack(page, "B"); await requested(broken); await settle(page, broken);
+              const failed = await trackState(page);
+              assert.equal(failed.opening, "", "an invalid response must release the track control");
+              assert.match(failed.status, /歌曲资料/);
+              assert.deepEqual(await playbackState(page), playing, "invalid track details must not interrupt the playing song");
+              assert.deepEqual(await saved(), previous, "invalid track details must not rewrite navigation or saved playback");
+            } finally { broken.release(); }
+          }
+          const correct = hold(match);
+          try {
+            await launchTrack(page, "B"); await requested(correct); await settle(page, correct);
+            assert.equal((await trackState(page)).current, "B");
+          } finally { correct.release(); }
+        } finally { await page.close(); }
+      });
       await run(`music read deadline releases a stalled song without losing playback ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const match = url => url.pathname === "/api/music/tracks/B";

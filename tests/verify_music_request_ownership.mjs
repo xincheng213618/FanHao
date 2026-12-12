@@ -18,6 +18,7 @@ function fixture(t, { mode = "library", saved = null } = {}) {
   const preferences = new Map(saved ? [["fanhao.music.lastTrack", JSON.stringify(saved)]] : []);
   const timers = new Map();
   globalThis.window = {
+    location: { href: "http://fixture.invalid/music" },
     confirm: () => true,
     localStorage: { getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value) },
     setTimeout(callback) { const id = timers.size + 1; timers.set(id, callback); return id; },
@@ -1831,6 +1832,32 @@ test("a latest foreground list error remains visible and rejects", async t => {
   await assert.rejects(loading, /current-list-error/);
   assert.equal(f.state.music.status, "current-list-error");
   assert.equal(f.state.music.loading, false);
+});
+
+test("a foreign detail cannot take over a selected queue, history or playback", async t => {
+  const f = fixture(t);
+  const current = f.actions.openTrack("A", { autoplay: true });
+  f.requests.at(-1).resolve(trackData("A")); await current;
+  const queue = f.state.music.queue;
+  const preferences = [...f.preferences];
+  const routes = [...f.routes];
+  for (const value of [track("C"), { id: "B" }, { ...track("B"), streamUrl: "   " },
+    { ...track("B"), streamUrl: "/media/music/%43?revision=2" }, { ...track("B"), streamUrl: "/media/music/%" }]) {
+    const opening = f.actions.openTrack("B", { openPage: true, autoplay: true });
+    f.requests.at(-1).resolve({ track: value });
+    await assert.rejects(opening, /歌曲资料/);
+    assert.equal(f.state.music.openingTrackId, "");
+    assert.equal(f.state.music.current.id, "A");
+    assert.equal(f.state.music.queue, queue);
+    assert.equal(f.audio.paused, false);
+    assert.equal(f.loads.length, 1);
+    assert.deepEqual([...f.preferences], preferences);
+    assert.deepEqual(f.routes, routes);
+  }
+  const retry = f.actions.openTrack("B", { openPage: true, autoplay: false });
+  f.requests.at(-1).resolve({ track: { ...track("B"), streamUrl: "/media/music/%42?revision=2" } });
+  assert.equal((await retry).id, "B");
+  assert.equal(f.loads.length, 2);
 });
 
 test("a latest track error remains visible and rejects", async t => {
