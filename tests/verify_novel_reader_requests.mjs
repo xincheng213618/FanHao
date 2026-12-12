@@ -1999,6 +1999,89 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         assert.equal(await search.evaluate(input => input === document.activeElement), true);
       } finally { await page.close(); }
     });
+    await run("reader viewport reflow preserves progress through resize, reload and chapter changes", async () => {
+      const reply = chapterResponse("A", 1);
+      reply.chapter.content = Array.from({ length: 120 }, (_, index) => {
+        const text = "雨后海岸，潮湿的暖风掠过安静的码头。远处吹响一阵汽笛，渔船慢慢开出港口。";
+        return "第" + (index + 1) + "段。" + text.repeat(1 + index % 3) + text.slice(0, index * 19 % text.length);
+      }).join("\n\n");
+      reply.book.progress = { chapterIndex: 1, chapterId: "A-1", catalogRevision: "rev-A", scrollRatio: .613 };
+      const chapterPath = url => url.pathname === "/api/novels/A/chapters/1";
+      const read = hold(chapterPath, "", reply);
+      let reload, failedNext;
+      const page = await newPage({ real: true, ignoreAbort: false, route: "/novels/A/1", waitReady: false });
+      const resize = async (width, height = 840) => { await page.setViewportSize({ width, height }); await tick(page); };
+      const paragraph = () => page.locator(".novel-reader-content p").evaluateAll(nodes =>
+        nodes.findIndex(node => node.getBoundingClientRect().bottom > innerHeight / 2));
+      const writes = progressWrites.length;
+      const chapterWrites = () => progressWrites.slice(writes).filter(write => write.chapterId === "A-1");
+      try {
+        await requested(read); await page.setViewportSize({ width: 390, height: 840 }); await settle(page, read);
+        await ready(page); await readerTitle(page, "A", 1); await tick(page);
+        const target = await readerRatio(page), middle = await paragraph();
+        assert(Math.abs(target - .613) < .001 && middle > 60);
+        await until(() => chapterWrites().length, "the initial reading position must reach the writer");
+
+        await resize(1280);
+        assert(Math.abs(await readerRatio(page) - target) < .001, "widening a narrow reader must not mark the chapter finished");
+        assert(Math.abs(await paragraph() - middle) <= 3, "the reader must stay near the text visible before reflow");
+        const top = await page.evaluate(() => scrollY);
+        await resize(1280, 520);
+        assert.equal(await page.evaluate(() => scrollY), top, "height-only changes must not slide text under a virtual keyboard");
+        await resize(1280);
+        await page.locator('[data-reader-focus="toolbar-设置"]').click(); await tick(page);
+        for (const key of ["fontSize-plus", "lineHeight-plus", "width-minus", "settings-close"]) {
+          await page.locator('[data-reader-focus="' + key + '"]').click(); await tick(page);
+        }
+        await resize(720); await resize(390);
+        assert(Math.abs(await readerRatio(page) - target) < .001, "repeated reflows must follow the adjusted reader settings");
+        assert(Math.abs(await paragraph() - middle) <= 3);
+        const beforeReload = chapterWrites().length;
+        reload = hold(chapterPath, "", reply);
+        await page.reload({ waitUntil: "commit" }); await requested(reload);
+        await until(() => chapterWrites().length > beforeReload, "reload must flush the actual position after reflow");
+        assert(chapterWrites().every(write => Math.abs(write.scrollRatio - target) < .001), "reflow must never persist an intermediate position");
+        reply.book.progress = chapterWrites().at(-1);
+        await settle(page, reload); await ready(page); await readerTitle(page, "A", 1); await tick(page);
+        assert(Math.abs(await readerRatio(page) - target) < .001, "a fresh reader must resume the position saved before reload");
+
+        const beforeWheel = await page.evaluate(() => scrollY);
+        await page.mouse.move(160, 310); await page.mouse.wheel(0, 1000);
+        await page.waitForFunction(top => scrollY > top, beforeWheel); await tick(page);
+        const moved = await readerRatio(page);
+        assert(moved > target + .01);
+        await resize(1280);
+        assert(Math.abs(await readerRatio(page) - moved) < .001, "the latest user scroll must replace the saved percentage before debounce");
+        failedNext = hold(url => url.pathname === "/api/novels/A/chapters/3", "暂时无法打开第三章");
+        await page.keyboard.press("ArrowRight"); await readerTitle(page, "A", 2); await tick(page);
+        await resize(390);
+        assert.equal(await page.evaluate(() => scrollY), 0, "an adjacent chapter must begin at its own position");
+        await until(() => progressWrites.slice(writes).some(write => write.chapterId === "A-2" && write.scrollRatio === 0),
+          "chapter changes must save the new chapter independently");
+        assert(Math.abs(chapterWrites().at(-1).scrollRatio - moved) < .001, "leaving a resized chapter must save the user's last position");
+
+        await page.locator('[data-reader-focus="toolbar-设置"]').click(); await tick(page);
+        const input = page.getByRole("spinbutton", { name: "章节阅读百分比" });
+        await input.fill("99.2"); await input.press("Enter"); await tick(page);
+        await resize(1280);
+        assert(Math.abs(await readerRatio(page) - .992) < .001, "a nearly finished chapter must stay short of its end");
+        await until(() => progressWrites.slice(writes).some(write => write.chapterId === "A-2" && Math.abs(write.scrollRatio - .992) < .001),
+          "the explicit jump must still be saved after a resize");
+
+        await input.press("Escape"); await tick(page); await requested(failedNext);
+        await page.mouse.click(310, 320); await page.keyboard.press("ArrowRight"); await tick(page);
+        const pendingTop = await page.evaluate(() => scrollY);
+        await page.mouse.wheel(0, -640); await page.waitForFunction(top => scrollY < top, pendingTop); await tick(page);
+        const pendingRatio = await readerRatio(page);
+        await settle(page, failedNext); await page.getByRole("button", { name: "重试章节", exact: true }).waitFor();
+        await resize(390);
+        assert(Math.abs(await readerRatio(page) - pendingRatio) < .001, "a failed chapter change must retain the latest scroll in the mounted reader");
+      } finally {
+        for (const gate of [read, reload, failedNext]) if (gate) { gate.release(); held.delete(gate); }
+        await page.close();
+      }
+    });
+
     for (const ignoreAbort of [true, false]) {
       const transport = ignoreAbort ? "ignore-abort" : "normal";
       await run(`reader LAN HTTP opens books and preserves progress sessions ${transport}`, async () => {

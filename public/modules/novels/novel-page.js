@@ -84,6 +84,7 @@ export function createNovelPage(deps) {
   let readerScrollRevision = 0;
   let scrollInputRevision = 0;
   let pendingScrollRestore = null;
+  let readerViewport = null;
   let appliedRouteNavigation = null;
   let scrollListenerInstalled = false;
   let progressLifecycleInstalled = false;
@@ -911,8 +912,8 @@ export function createNovelPage(deps) {
     navigationController = new AbortController();
     invalidateCatalogRequest();
     cancelChapterRequests(chapterTarget);
-    cancelReaderScroll();
     // The existing reader stays mounted until the new chapter opens successfully.
+    cancelReaderScroll({ keepViewport: Boolean(chapterTarget) });
     if (readerRestore) pendingScrollRestore = { ...readerRestore, navigation: navigationId, revision: readerScrollRevision };
     window.clearTimeout(progressTimer);
     progressTimer = null;
@@ -987,11 +988,12 @@ export function createNovelPage(deps) {
     if (state.novel) state.novel.catalogLoading = false;
   }
 
-  function cancelReaderScroll() {
+  function cancelReaderScroll({ keepViewport = false } = {}) {
     readerScrollRevision += 1;
     if (readerScrollFrame != null) window.cancelAnimationFrame?.(readerScrollFrame);
     readerScrollFrame = null;
     pendingScrollRestore = null;
+    if (!keepViewport) readerViewport = null;
   }
 
   function beginLibraryRequest() {
@@ -4694,15 +4696,29 @@ export function createNovelPage(deps) {
     restoreReaderScroll();
   }
 
+  function measureReaderViewport(page) {
+    const height = page.scrollHeight;
+    const top = page.getBoundingClientRect().top + window.scrollY;
+    return { page, top, height, width: window.innerWidth, scroll: window.scrollY, readable: Math.max(0, height - window.innerHeight) };
+  }
+
+  function viewportRatio(viewport) {
+    return clampRatio((viewport.scroll - viewport.top) / Math.max(1, viewport.readable));
+  }
+
+  function readerWidthChanged(page) {
+    return readerViewport?.page === page && readerViewport.width !== window.innerWidth
+      && !readerFullscreen.state().pending && readerViewport.height !== page.scrollHeight;
+  }
+
   function currentReaderRatio() {
     if (pendingScrollRestore && pendingScrollRestore.navigation === navigationId
         && sameBookSnapshot(pendingScrollRestore.book, state.novel.book)
         && pendingScrollRestore.chapterId === state.novel.chapter?.id) return pendingScrollRestore.ratio;
     const page = document.querySelector(".novel-reader-page");
     if (!page) return 0;
-    const top = page.getBoundingClientRect().top + window.scrollY;
-    const readable = Math.max(1, page.scrollHeight - window.innerHeight);
-    return clampRatio((window.scrollY - top) / readable);
+    // The browser can clamp scrollY to the new end before delivering resize.
+    return viewportRatio(readerWidthChanged(page) ? readerViewport : measureReaderViewport(page));
   }
 
   function restoreDetailScroll(top, owner, book) {
@@ -4748,13 +4764,14 @@ export function createNovelPage(deps) {
         return;
       }
       pendingScrollRestore = null;
+      readerViewport = measureReaderViewport(page);
       if (ratio === 0) {
         window.scrollTo({ top: 0, left: 0, behavior: "auto" });
       } else {
-        const top = page.getBoundingClientRect().top + window.scrollY;
-        const readable = Math.max(0, page.scrollHeight - window.innerHeight);
+        const { top, readable } = readerViewport;
         window.scrollTo({ top: top + readable * ratio, left: 0, behavior: "auto" });
       }
+      readerViewport.scroll = window.scrollY;
       if (saveAfterRestore) scheduleProgressSave(120);
     });
   }
@@ -4762,11 +4779,33 @@ export function createNovelPage(deps) {
   function installScrollProgress() {
     if (scrollListenerInstalled) return;
     scrollListenerInstalled = true;
+    window.addEventListener("resize", () => {
+      if (state.activeView !== "novels" || !state.novel?.chapter || pendingScrollRestore) return;
+      const page = document.querySelector(".novel-reader-page");
+      if (!page) return;
+      if (readerWidthChanged(page)) {
+        state.novel.pendingScrollRatio = viewportRatio(readerViewport);
+        restoreReaderScroll();
+      } else {
+        // Height-only changes (such as the soft keyboard) keep the visible text in place.
+        readerViewport = measureReaderViewport(page);
+      }
+    });
     window.addEventListener(
       "scroll",
       () => {
-        if (state.activeView !== "novels" || state.novel?.loading || navigationController
-            || !state.novel?.book || !state.novel?.chapter) return;
+        if (state.activeView !== "novels" || !state.novel?.book || !state.novel?.chapter) return;
+        // The old chapter can still be scrolled during a pending navigation. Track
+        // its offset without saving or replacing it with the browser's resize clamp.
+        if (!pendingScrollRestore) {
+          if (!readerViewport?.page.isConnected) {
+            const page = document.querySelector(".novel-reader-page");
+            if (page) readerViewport = measureReaderViewport(page);
+          } else if (readerViewport.width === window.innerWidth) {
+            readerViewport.scroll = window.scrollY;
+          }
+        }
+        if (state.novel.loading || navigationController) return;
         if (!readerAutoScroll.isRunning()) scheduleProgressSave(500);
         else if (progressTimer === null) scheduleProgressSave(5000);
       },
