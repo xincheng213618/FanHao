@@ -1,4 +1,5 @@
 import { createLatestRequestGate } from "./latest-request.js?v=20260717-fanhao-latest-request-01";
+import { showBrowseReadError } from "./search-recovery.js";
 import { resolveWorkPage } from "./features/works/work-page-state.js";
 import { createCodeBatchLookup } from "./code-batch-lookup.js?v=20261113-code-batch-lookup-01";
 
@@ -37,6 +38,7 @@ export function createCodePrefixPage(deps) {
   let indexLoadPending = false;
   let indexLoadTimer = null;
   let indexQuery = "";
+  let indexReady = false;
   let prefixIndex = null;
   let renderedPrefixes = [];
   let detailPageOwner = null;
@@ -112,12 +114,14 @@ export function createCodePrefixPage(deps) {
     syncNavigationState("codes");
     hidePersonProfile();
     setMainHeader("番号索引", "按番号前缀浏览本地资料库");
+    indexReady = Boolean(state.codePrefixes.length && !options.force);
     renderIndexStats();
     renderIndex();
-    const isCurrent = () => request.isCurrent() && state.activeView === "codes" && !state.selectedCodePrefix
+    const ownsNavigation = () => state.activeView === "codes" && !state.selectedCodePrefix
       && (!isNavigationCurrent || isNavigationCurrent(navigationIntent));
+    const isCurrent = () => request.isCurrent() && ownsNavigation();
     try {
-      await loadIndex(request, isCurrent, options);
+      if (!indexReady) await loadIndex(request, ownsNavigation, { ...options, navigationIntent });
       if (!isCurrent()) return;
       syncRouteAfterNavigation({
         ...options,
@@ -136,27 +140,27 @@ export function createCodePrefixPage(deps) {
     }
   }
 
-  async function loadIndex(request, isCurrent, options = {}) {
-    if (state.codePrefixes.length && !options.force) {
-      renderIndexStats();
-      renderIndex();
+  async function loadIndex(request, ownsNavigation, options) {
+    els.workGrid.innerHTML = `<div class="empty-state">正在整理番号与厂商对应关系</div>`;
+    let data;
+    try {
+      data = await request.read(() => api("/api/code-prefixes?sort=count", { signal: request.signal }));
+    } catch (error) {
+      if (!request.isCurrent() || !ownsNavigation()) return;
+      showBrowseReadError(els, {
+        error, subject: "番号索引", hintText: "重新读取会保留索引搜索和排序。", isCurrent: ownsNavigation,
+        retryClass: "code-index-retry", retry: () => showIndex({ ...options, skipRoute: true })
+      });
       return;
     }
-    els.workGrid.innerHTML = `<div class="empty-state">正在整理番号与厂商对应关系</div>`;
-    try {
-      const data = await api("/api/code-prefixes?sort=count", { signal: request.signal });
-      if (!isCurrent()) return;
-      state.codePrefixes = data.prefixes || [];
-      state.codePrefixIndexLocalCount = data.localWorkCount || 0;
-      state.codePrefixMappedCount = data.mappedCount || 0;
-      state.codePrefixVisibleLimit = prefixIndexPageSize();
-      renderIndexStats();
-      renderIndex();
-    } catch (error) {
-      if (!isCurrent()) return;
-      els.workGrid.innerHTML = "";
-      appendEmpty(error.message || "番号索引读取失败");
-    }
+    if (!request.isCurrent() || !ownsNavigation()) return;
+    state.codePrefixes = data.prefixes || [];
+    state.codePrefixIndexLocalCount = data.localWorkCount || 0;
+    state.codePrefixMappedCount = data.mappedCount || 0;
+    state.codePrefixVisibleLimit = prefixIndexPageSize();
+    indexReady = true;
+    renderIndexStats();
+    renderIndex();
   }
 
   function renderIndexStats() {
@@ -258,14 +262,16 @@ export function createCodePrefixPage(deps) {
 
   function renderIndex() {
     if (state.activeView !== "codes" || state.selectedCodePrefix) return;
+    const clear = els.statsRow.querySelector(".code-prefix-index-clear");
+    if (clear) clear.hidden = !indexQuery;
+    // A draft or sort change must not replace a pending read or its retry button.
+    if (!indexReady) return;
     const previous = renderedPrefixes;
     const prefixes = sortedPrefixes();
     renderedPrefixes = prefixes;
     const summary = els.statsRow.querySelector(".code-prefix-index-summary");
     const message = `${formatNumber(prefixes.length)} / ${formatNumber(state.codePrefixes.length)} 个番号前缀`;
     if (summary && summary.textContent !== message) summary.textContent = message;
-    const clear = els.statsRow.querySelector(".code-prefix-index-clear");
-    if (clear) clear.hidden = !indexQuery;
     const visibleCount = Math.min(prefixes.length, state.codePrefixVisibleLimit);
     const body = els.workGrid.querySelector(".code-prefix-table tbody");
     const sameRows = prefixes === previous || (prefixes.length === previous.length && prefixes.every((item, index) => item === previous[index]));
@@ -461,8 +467,9 @@ export function createCodePrefixPage(deps) {
     state.codePrefixLoadingMore = false;
     if (options.resetFilter !== false) clearWorkFilter();
     const query = detailPath(normalizedPrefix, 0, state.selectedCodePrefixFamily);
-    const isCurrent = () => detailIsCurrent(request, query)
+    const ownsNavigation = () => state.activeView === "codes" && state.selectedCodePrefix === normalizedPrefix
       && (!isNavigationCurrent || isNavigationCurrent(navigationIntent));
+    const isCurrent = () => detailIsCurrent(request, query) && ownsNavigation();
     syncNavigationState("codes");
     hidePersonProfile();
     setMainHeader(normalizedPrefix, options.family ? "正在查询全部系列" : "正在读取番号作品");
@@ -471,7 +478,7 @@ export function createCodePrefixPage(deps) {
 
     const finishWorkRead = onWorkRead(query, isCurrent);
     try {
-      const data = await api(query, { signal: request.signal });
+      const data = await request.read(() => api(query, { signal: request.signal }));
       if (!isCurrent()) return;
       applyDetailPayload(data, false);
       resetWorkPaging();
@@ -493,8 +500,11 @@ export function createCodePrefixPage(deps) {
     } catch (error) {
       if (!isCurrent()) return;
       els.statsRow.innerHTML = "";
-      els.workGrid.innerHTML = "";
-      appendEmpty(error.message || "番号作品读取失败");
+      setMainHeader(normalizedPrefix, "读取失败");
+      showBrowseReadError(els, {
+        error, subject: "番号作品", hintText: "重新读取会保留当前番号、系列和筛选条件。", isCurrent: ownsNavigation,
+        retryClass: "code-detail-retry", retry: () => selectPrefix(normalizedPrefix, { ...options, navigationIntent, resetFilter: false })
+      });
     } finally {
       finishWorkRead?.();
       request.finish();
@@ -529,7 +539,7 @@ export function createCodePrefixPage(deps) {
     }
     const finishWorkRead = onWorkRead(path, () => detailIsCurrent(request, query) && detailPageOwner === request);
     try {
-      const data = await api(path, { signal: request.signal });
+      const data = await request.read(() => api(path, { signal: request.signal }));
       if (!detailIsCurrent(request, query) || detailPageOwner !== request) return;
       applyDetailPayload(data, true, offset);
       state.workVisibleLimit = Math.max(state.workVisibleLimit, state.works.length);
@@ -538,7 +548,7 @@ export function createCodePrefixPage(deps) {
       appendLoadedWorkPage();
     } catch (error) {
       // Both scroll autoload and list restoration reuse this button on failure.
-      buttonText = `${error?.message || "加载失败"} · 点击重试`;
+      buttonText = error?.name === "TimeoutError" ? error.message : `${error?.message || "加载失败"} · 点击重试`;
     } finally {
       finishWorkRead?.();
       if (detailPageOwner === request) {

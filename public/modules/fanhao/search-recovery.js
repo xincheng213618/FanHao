@@ -2,6 +2,14 @@ export function createSearchRecoveryPanel(options) {
   return createReadRecoveryPanel(options);
 }
 
+export function showBrowseReadError(els, { error, subject, hintText, isCurrent, retry, retryClass }) {
+  els.workGrid.replaceChildren(createReadRecoveryPanel({
+    message: error?.message, heading: `${subject}暂时无法读取`, hintText, isCurrent, retry,
+    retryLabel: "重新读取", className: "collection-error-state", retryClass,
+    getFocusTarget: () => els.workGrid.querySelector("[data-read-recovery-retry]") || els.currentTitle
+  }));
+}
+
 export function createReadRecoveryPanel({ message, isCurrent, retry, clear, getFocusTarget,
   heading = "搜索暂时失败", hintText = "重试将保留当前搜索条件。", retryLabel = "重试搜索",
   className = "search-error-state", retryClass = "search-retry-button" }) {

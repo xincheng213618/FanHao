@@ -2,7 +2,7 @@ import { createLatestRequestGate } from "../../latest-request.js?v=20260717-fanh
 import { createPrefetchCache } from "../../prefetch-cache.js?v=20261004-fanhao-requests-01";
 import { resolveWorkPage } from "../works/work-page-state.js";
 import { compareSeriesByLocalCount, createStudioSeriesPicker } from "./series-picker.js?v=20261113-studio-series-picker-01";
-import { createReadRecoveryPanel } from "../../search-recovery.js";
+import { showBrowseReadError } from "../../search-recovery.js";
 
 const STUDIO_DESKTOP_PAGE_SIZE = 48;
 const STUDIO_MOBILE_PAGE_SIZE = 32;
@@ -64,28 +64,30 @@ export function createStudioPage(deps) {
 
   async function loadStudios(options = {}) {
     seriesPicker?.close();
-    onNavigationStarted?.(options);
+    const navigationIntent = onNavigationStarted?.(options) ?? options.navigationIntent;
+    const ownsNavigation = () => state.activeView === "studios" && isNavigationCurrent(navigationIntent);
     studioPageOwner = null;
     state.studioWorksLoadingMore = false;
-    state.studioWorksRawLoaded = null;
-    state.studioWorksHasMore = null;
     cancelIndexRendering();
     retireStudioIndex();
     const request = studioRequests.begin();
+    resetSelection();
+    els.statsRow.innerHTML = "";
     els.workGrid.innerHTML = `<div class="empty-state">正在加载片商</div>`;
     try {
-      const data = await api(STUDIO_INDEX_PATH, { signal: request.signal });
-      if (!request.isCurrent() || state.activeView !== "studios") return;
-      resetSelection();
+      const data = await request.read(() => api(STUDIO_INDEX_PATH, { signal: request.signal }));
+      if (!request.isCurrent() || !ownsNavigation()) return;
       state.studios = data.makers || [];
       studioIndexTotal = data.total ?? state.studios.length;
       setMainHeader("片商", "按片商浏览本地作品");
       renderIndex();
     } catch (error) {
-      if (!request.isCurrent() || state.activeView !== "studios") return;
+      if (!request.isCurrent() || !ownsNavigation()) return;
       setMainHeader("片商", "读取失败");
-      els.workGrid.innerHTML = "";
-      appendEmpty(error.message || "片商读取失败");
+      showBrowseReadError(els, {
+        error, subject: "片商索引", hintText: "重新读取会保留片商搜索和排序。", isCurrent: ownsNavigation,
+        retryClass: "studio-index-retry", retry: () => loadStudios({ ...options, navigationIntent })
+      });
     } finally {
       request.finish();
     }
@@ -116,7 +118,7 @@ export function createStudioPage(deps) {
       return loadStudioDetail(studioId, seriesId);
     });
     try {
-      const data = await fetchStudioDetail(path, request, !append);
+      const data = await request.read(() => fetchStudioDetail(path, request, !append));
       if (!isCurrent()) return;
       if (!append) resetSelection();
       state.selectedStudio = data.studio || state.selectedStudio || null;
@@ -137,17 +139,11 @@ export function createStudioPage(deps) {
       if (!isCurrent()) return;
       if (append) throw error;
       setMainHeader("片商", "读取失败");
-      els.workGrid.replaceChildren(createReadRecoveryPanel({
-        message: error?.message,
-        isCurrent: ownsNavigation,
-        heading: "片商作品暂时无法读取",
-        hintText: "重新读取会保留当前片商、系列和筛选条件。",
-        retryLabel: "重新读取",
-        className: "collection-error-state",
+      showBrowseReadError(els, {
+        error, subject: "片商作品", hintText: "重新读取会保留当前片商、系列和筛选条件。", isCurrent: ownsNavigation,
         retryClass: "studio-detail-retry",
-        retry: () => loadStudioDetail(studioId, seriesId, { ...options, navigationIntent }),
-        getFocusTarget: () => els.workGrid.querySelector(".studio-detail-retry") || els.currentTitle
-      }));
+        retry: () => loadStudioDetail(studioId, seriesId, { ...options, navigationIntent })
+      });
     } finally {
       finishWorkRead?.();
       request.finish();
@@ -177,7 +173,7 @@ export function createStudioPage(deps) {
     const prefetched = allowPrefetch ? studioPrefetches.consume(path, request.signal) : null;
     if (prefetched) {
       const result = await prefetched;
-      if (!request.isCurrent()) throw new DOMException("Request aborted", "AbortError");
+      if (!request.isCurrent() || request.signal.aborted) throw new DOMException("Request aborted", "AbortError");
       if (result.error) throw result.error;
       if (result.data !== null) return result.data;
     }
@@ -315,7 +311,8 @@ export function createStudioPage(deps) {
     studioIndexSearchTimer = globalThis.setTimeout(async () => {
       studioIndexSearchTimer = null;
       try {
-        const data = await api(`${STUDIO_INDEX_PATH}&${new URLSearchParams({ q: query })}`, { signal: request.signal });
+        const path = `${STUDIO_INDEX_PATH}&${new URLSearchParams({ q: query })}`;
+        const data = await request.read(() => api(path, { signal: request.signal }));
         if (request.isCurrent()) studioIndexSearch = { data };
       } catch {
         if (request.isCurrent()) studioIndexSearch = { failed: true };

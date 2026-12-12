@@ -1806,6 +1806,72 @@ async function verifyFanhaoRequestLifecycle(browser) {
     assert.equal(await prefixFirst.count(), 1);
     assert.equal(await retryPage.count(), 0);
     console.log("PASS FanHao prefix autoload failure keeps the first page and retries the same slice");
+    const heldIndex = delayed();
+    const prefixIndex = recoveryScenario("/api/code-prefixes", [
+      { gate: heldIndex, data: { prefixes: [] } },
+      { data: { prefixes: [{ prefix: "ABC", localCount: 1 }, { prefix: "XYZ", localCount: 2 }] } }
+    ]);
+    await page.getByRole("button", { name: "返回番号索引" }).click();
+    const draftPrefix = page.getByRole("searchbox", { name: "搜索番号前缀或厂商" });
+    await draftPrefix.fill("ab", { timeout: 3000 });
+    assert.match(await page.locator("#workGrid").textContent(), /正在整理/);
+    await expireRead(heldIndex);
+    await draftPrefix.fill("abc");
+    await page.locator("#codePrefixSortSelect").selectOption("name");
+    const prefixHistory = await page.evaluate(() => history.length);
+    await page.locator(".code-index-retry").click({ timeout: 3000 });
+    await page.locator(".code-prefix-link", { hasText: "ABC" }).waitFor();
+    heldIndex.release();
+    await page.waitForTimeout(80);
+    assert.equal(prefixIndex.requests.length, 2);
+    assert.equal(await draftPrefix.inputValue(), "abc");
+    assert.equal(await page.locator("#codePrefixSortSelect").inputValue(), "name");
+    assert.deepEqual(await page.locator(".code-prefix-link").allTextContents(), ["ABC"]);
+    assert.equal(await page.evaluate(() => history.length), prefixHistory);
+    const prefixDetail = recoveryScenario("/api/code-prefixes/ABC", [
+      { error: "合成番号系列失败" }, { data: { ...prefixData("prefix-retried"), total: 1 } }
+    ]);
+    await page.goto(`${baseUrl}/fanhao/codes?prefix=ABC&family=1`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("alert").filter({ hasText: "合成番号系列失败" }).waitFor({ timeout: 3000 });
+    await page.locator(".code-detail-retry").click();
+    await page.locator('.work-card[data-work-id="prefix-retried"]').waitFor();
+    assert.equal(prefixDetail.requests.length, 2);
+    assert.equal(prefixDetail.requests[1].search, prefixDetail.requests[0].search);
+    assert.equal(prefixDetail.requests[1].searchParams.get("family"), "1");
+    console.log("PASS FanHao prefix retry preserves draft, sort, history and full-series selection");
+    const heldStudio = delayed();
+    const studio = { id: "request-studio", name: "请求测试片商", localWorkCount: 1, series: [{ id: "season", name: "合成系列", localWorkCount: 1 }] };
+    const studioIndex = recoveryScenario("/api/studios", [
+      { error: "合成片商索引失败" }, { data: { makers: [studio] } }
+    ]);
+    const studioData = id => ({ ...recoveryResults(id), studio });
+    const studioReads = recoveryScenario("/api/studios/request-studio", [
+      { data: studioData("studio-whole") }, { gate: heldStudio, data: studioData("studio-obsolete") },
+      { data: studioData("studio-retry") }
+    ]);
+    await page.goto(`${baseUrl}/fanhao?view=studios`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("alert").filter({ hasText: "合成片商索引失败" }).waitFor({ timeout: 3000 });
+    await page.locator(".studio-index-retry").click();
+    await page.locator(".studio-card", { hasText: studio.name }).click();
+    assert.equal(studioIndex.requests.length, 2);
+    const series = page.locator('.studio-series-chip[data-series-id="season"]');
+    await page.evaluate(() => { navigator.connection.saveData = false; });
+    const prepared = page.waitForRequest(request => new URL(request.url()).searchParams.get("seriesId") === "season", { timeout: 3000 });
+    await series.hover();
+    await prepared;
+    await page.evaluate(() => { navigator.connection.saveData = true; });
+    await series.click();
+    await expireRead(heldStudio);
+    await page.locator(".studio-detail-retry").click();
+    await page.locator('.work-card[data-work-id="studio-retry"]').waitFor();
+    heldStudio.release();
+    await page.waitForTimeout(80);
+    assert.equal(studioReads.requests.length, 3);
+    assert.equal(studioReads.requests[2].search, studioReads.requests[1].search);
+    assert.equal(studioReads.requests[2].searchParams.get("seriesId"), "season");
+    assert.equal(await series.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('.work-card[data-work-id="studio-obsolete"]').count(), 0);
+    console.log("PASS FanHao studio index and series retry ignore an overdue previous result");
     assert.deepEqual(pageErrors, [], "FanHao request fixtures must not emit browser script errors");
   } finally {
     for (const pending of delayedRequests) pending.release();
@@ -1813,6 +1879,12 @@ async function verifyFanhaoRequestLifecycle(browser) {
   }
 
   function recoveryScenario(query, responses) { const scenario = { requests: [], responses }; recoveryScenarios.set(query, scenario); return scenario; }
+  async function expireRead(held) {
+    for (let attempt = 0; attempt < 60 && !held.isRequested(); attempt++) await page.waitForTimeout(50);
+    assert(held.isRequested(), "expected the held catalog read to start");
+    await page.clock.fastForward(15001);
+    await page.getByRole("alert").filter({ hasText: "读取超时" }).waitFor({ timeout: 3000 });
+  }
   function recoveryResults(id) { return { works: [{ id, title: `Synthetic ${id}`, favorite: true, videoCount: 1, playableCount: 1 }], people: [], total: 1, facets: { all: 1, favorite: 1 } }; }
   async function submitRecoverySearch(query) { await page.locator("#workSearch").fill(query); await page.locator("#workSearch").press("Enter"); }
   async function recoverySurface() { return page.evaluate(() => ({ url: location.href, title: document.querySelector("#currentTitle").textContent, body: document.querySelector("#workGrid").textContent, draft: document.querySelector("#workSearch").value, focus: document.activeElement?.id || document.activeElement?.className || "" })); }
