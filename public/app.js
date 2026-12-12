@@ -254,6 +254,7 @@ const {
 } = createWorkActions({
   api,
   beginFavoriteUi: beginWorkFavoriteUi,
+  matchesLoadedFavorite: (id, favorite) => collectionPage.matchesLoadedFavorite(id, favorite),
   onCollectionStateChanged(change) {
     searchRequests.invalidateFavoriteSnapshots();
     collectionPage.onCollectionStateChanged(change);
@@ -535,6 +536,7 @@ const collectionPage = createCollectionPage({
   onWorkRead: beginWorkLocalMarkerForegroundRead,
   appendLoadedWorkPage,
   cancelScheduledWorkRendering,
+  getAccount: captureWebAccount,
   els,
   formatNumber,
   getNavigationIntent: () => navigationSequence,

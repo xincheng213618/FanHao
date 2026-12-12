@@ -67,7 +67,13 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         json(res, { people: [person], works: [], totals: {}, user: {}, access: { mode: "local" } }); return;
       }
       if (url.pathname === "/api/favorite-folders" && req.method === "GET") {
-        json(res, { folders: folderDtos(current) }); return;
+        current.countReads = (current.countReads || 0) + 1;
+        const folders = folderDtos(current), plan = current.countRead;
+        if (plan) {
+          await plan.wait;
+          if (plan.error) { json(res, { error: plan.error }, 503); return; }
+        }
+        json(res, { folders }); return;
       }
       if (current.cardActor && url.pathname === "/api/people/credited-person") {
         json(res, { person: current.cardActor, works: [], total: 0 }); return;
@@ -175,7 +181,9 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         const favorite = !current.favorites.has(id);
         if (favorite) current.favorites.add(id); else current.favorites.delete(id);
         const favoriteFolder = favorite ? { folderId: current.folderIds.get(id) || "default", folderName: "默认" } : null;
-        json(res, { favorite, favoriteFolder, folders: folderDtos(current), user: { favoriteCount: current.favorites.size } }); return;
+        const result = { favorite, favoriteFolder, folders: folderDtos(current), user: { favoriteCount: current.favorites.size } };
+        if (plan?.receipt) { plan.receipt.arrived(); await plan.receipt.wait; }
+        json(res, result); return;
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
       if (overrides.has(url.pathname)) { respond(res, overrides.get(url.pathname), "text/javascript"); return; }
@@ -382,6 +390,129 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
             assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, remove && !held ? 1 : 2);
             assert.equal(runtime.posts, 1);
           } finally { read.release(); pending.release(); await page.close(); }
+        });
+      }
+      for (const overlap of ["another add", "same-work move"]) {
+        await run(`overlapping favorites: delayed receipt after ${overlap} preserves the confirmed folder state`, async () => {
+          const page = await newPage(3, false, 390), receipt = deferred();
+          const select = page.locator('[data-work-id="f0000"] .favorite-folder-select');
+          runtime.mutation = { receipt };
+          try {
+            await openSearch(page, "small"); await clickStar(page, "f0000"); await receipt.requested;
+            runtime.mutation = null;
+            if (overlap === "another add") await postClick(page, star(page, "f0001"));
+            await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
+            await select.waitFor();
+            if (overlap === "same-work move") await waitFolderMove(page, () => select.selectOption("later"));
+            const counts = overlap === "another add" ? ["全部 2", "默认 2", "稍后 0"] : ["全部 1", "默认 0", "稍后 1"];
+            assert.deepEqual(await favoriteFolderLabels(page), counts);
+            await releaseMutation(page, receipt);
+            assert.deepEqual(await favoriteFolderLabels(page), counts, "an older toggle receipt must not replace a newer collection snapshot");
+            assert.equal(await star(page, "f0000").isEnabled(), true);
+            if (overlap === "same-work move") {
+              runtime.mutation = { error: "Synthetic move failure" };
+              await waitFolderMove(page, () => select.selectOption("default"));
+              await page.locator("#workGrid .favorite-folder-error").waitFor();
+              assert.equal(await select.inputValue(), "later", "a failed move must restore the last confirmed folder");
+            }
+            assert.equal(runtime.posts, overlap === "another add" ? 2 : 1);
+            assert.equal(runtime.countReads || 0, 0, "a collection that already reflects the change needs no summary read");
+            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, 1);
+          } finally { receipt.release(); await page.close(); }
+        });
+      }
+      await run("overlapping favorites: an in-flight refresh cannot undo a confirmed folder move", async () => {
+        const page = await newPage(3, false, 390, true), pending = deferred(), read = deferred();
+        const select = page.locator('[data-work-id="f0001"] .favorite-folder-select');
+        runtime.favorites.add("f0001");
+        try {
+          await switchToFavoritesWithToggle(page, pending); await select.waitFor();
+          runtime.favoriteRead = { ...read, folder: "all" };
+          await releaseMutation(page, pending); await read.requested;
+          runtime.mutation = null;
+          await waitFolderMove(page, () => select.selectOption("later"));
+          const expected = ["全部 2", "默认 1", "稍后 1"];
+          assert.deepEqual(await favoriteFolderLabels(page), expected);
+          read.release(); await star(page, "f0000").waitFor();
+          assert.deepEqual(await favoriteFolderLabels(page), expected, "older read must not reset confirmed folder counts");
+          assert.equal(await select.inputValue(), "later");
+          assert.deepEqual([runtime.posts, runtime.puts], [1, 1]);
+        } finally { read.release(); pending.release(); await page.close(); }
+      });
+      await run("overlapping favorites: two additions retain the last focused card of a full page", async () => {
+        const page = await newPage(50, true, 390, true), first = deferred(), second = deferred(), read = deferred();
+        runtime.favorites.delete("f0000"); runtime.favorites.delete("f0001");
+        try {
+          await openSearch(page, "small");
+          runtime.mutation = first; await star(page, "f0000").press("Enter"); await first.requested;
+          runtime.mutation = second; await star(page, "f0001").press("Enter"); await second.requested;
+          await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
+          await star(page, "f0002").waitFor(); await scrollToCardCount(page, 48);
+          await star(page, "f0049").focus();
+          const removed = await observeRemovedCards(page);
+          runtime.favoriteRead = { ...read, folder: "all" };
+          await releaseMutation(page, first); await read.requested;
+          await releaseMutation(page, second); await star(page, "f0000").waitFor();
+          const before = await page.evaluate(() => __favoriteReadSettled.length);
+          read.release(); await page.waitForFunction(n => __favoriteReadSettled.length > n, before);
+          await pendingResponse(page);
+          assert.deepEqual(await removed(), [], "overlapping insertions must retain the whole original prefix");
+          assert(await star(page, "f0049").evaluate(button => button === document.activeElement));
+          assert.equal(await page.locator("#workGrid .work-card").count(), 50);
+          assert.deepEqual(await favoriteFolderLabels(page), ["全部 50", "默认 50", "稍后 0"]);
+          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites").map(read => read.limit), [48, 49, 50]);
+          assert.equal(runtime.countReads || 0, 0, "the refreshed prefix already supplies the counts");
+          assert.equal(runtime.posts, 2);
+        } finally { first.release(); second.release(); read.release(); await page.close(); }
+      });
+      for (const followup of ["late receipt", "late commit", "new move", "return to list", "new account", "failed move"]) {
+        await run(`overlapping favorites: concurrent removals and ${followup}`, async () => {
+          const page = await newPage(3, true, 390, true), first = deferred(), counts = deferred();
+          const select = page.locator('[data-work-id="f0002"] .favorite-folder-select');
+          runtime.mutation = followup === "late receipt" ? { receipt: first } : first;
+          try {
+            await page.goto(`${base}/fanhao/favorites`); await select.waitFor();
+            await star(page, "f0000").press("Enter"); await first.requested;
+            runtime.mutation = null;
+            await postClick(page, star(page, "f0001"));
+            await star(page, "f0001").waitFor({ state: "detached" });
+            assert.equal(runtime.countReads || 0, 0, "one confirmed removal must use the receipt directly");
+            runtime.countRead = { ...counts, error: followup === "failed move" ? "Synthetic summary failure" : "" };
+            const arrived = page.waitForRequest(request => new URL(request.url()).pathname === "/api/favorite-folders");
+            await releaseMutation(page, first); await arrived;
+            await star(page, "f0000").waitFor({ state: "detached" });
+            if (followup === "new move" || followup === "failed move") {
+              if (followup === "failed move") runtime.mutation = { error: "Synthetic later move failure" };
+              await waitFolderMove(page, () => select.selectOption("later"));
+            }
+            if (followup === "return to list") {
+              await openSearch(page, "small");
+              runtime.folderIds.set("f0002", "later"); // Another tab moved this work while away.
+              await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
+              await select.waitFor();
+            }
+            const before = await favoriteFolderLabels(page);
+            if (followup === "new account") {
+              await page.evaluate(async () => (await import("/platform/accounts/session-context.js")).publishWebAccountChange("guest"));
+            }
+            const response = page.waitForResponse(result => new URL(result.url()).pathname === "/api/favorite-folders");
+            counts.release(); await (await response).finished(); await pendingResponse(page);
+            if (followup === "new move" || followup === "return to list") {
+              assert.deepEqual(await favoriteFolderLabels(page), ["全部 1", "默认 0", "稍后 1"]);
+              assert.equal(await select.inputValue(), "later");
+            } else if (followup === "new account") {
+              assert.deepEqual(await favoriteFolderLabels(page), before, "the former session must not repaint counts");
+            } else if (followup === "failed move") {
+              assert.match(await page.locator("#workGrid .favorite-folder-error").innerText(), /Synthetic later move failure/);
+            } else {
+              assert.deepEqual(await favoriteFolderLabels(page), ["全部 1", "默认 1", "稍后 0"]);
+            }
+            assert.equal(runtime.countReads, 1);
+            assert.equal(runtime.posts, 2);
+            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, followup === "return to list" ? 2 : 1);
+            assert.equal(await page.locator("#workGrid .work-card").count(), 1);
+            assert.deepEqual(await page.evaluate(() => __alerts), []);
+          } finally { first.release(); counts.release(); await page.close(); }
         });
       }
       await run("favorite membership receipt preserves the loaded prefix and next mobile cursor", async () => {
@@ -818,7 +949,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       if (ignoreFavoriteAbort) {
         const fetchImpl = window.fetch.bind(window);
         window.fetch = async (url, options = {}) => {
-          if (new URL(String(url), location.href).pathname !== '/api/favorites') return fetchImpl(url, options);
+          if (!["/api/favorites", "/api/favorite-folders"].includes(new URL(String(url), location.href).pathname)) return fetchImpl(url, options);
           options.signal?.addEventListener('abort', () => __favoriteReadAborts.push(String(url)), { once: true });
           const response = await fetchImpl(url, { ...options, signal: undefined, cache: 'no-store' }), read = response.json.bind(response);
           response.json = async () => { try { return await read(); } finally { __favoriteReadSettled.push(String(url)); } };
@@ -1074,6 +1205,9 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   async function clickStar(page, id) {
     await page.locator(`.work-card[data-work-id="${id}"] .work-cover`).hover();
     await star(page, id).click();
+  }
+  function favoriteFolderLabels(page) {
+    return page.locator(".favorite-folder-controls [data-favorite-folder]").allTextContents();
   }
   async function switchToFavoritesWithToggle(page, pending) {
     runtime.mutation = pending;

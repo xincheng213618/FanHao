@@ -29,6 +29,7 @@ export function createCollectionPage(deps) {
   const removeFavoriteBatch = deps.removeFavoriteBatch;
   const renderReadError = deps.renderReadError || (({ message }) => renderEmpty(message));
   const collectionRequests = createLatestRequestGate();
+  const favoriteCountRequests = createLatestRequestGate();
   const collectionPrefetches = new Map();
   const appendOwners = { collection: null, vr: null };
   const loadedShapes = { collection: null, vr: null };
@@ -58,6 +59,7 @@ export function createCollectionPage(deps) {
     favoriteBatchControls = null;
     readRevision += 1;
     collectionRequests.cancel();
+    favoriteCountRequests.cancel();
     pendingRead = null;
     historyRefresh = null;
     resetAppendOwners();
@@ -154,8 +156,44 @@ export function createCollectionPage(deps) {
     }
   }
 
-  function onCollectionStateChanged({ removedWorkIds = [] } = {}) {
+  async function readOverlappingFavoriteCounts() {
+    const request = favoriteCountRequests.begin();
+    const scope = favoriteBatchScope();
+    const revision = readRevision;
+    const folders = state.favoriteFolders;
+    try {
+      const account = deps.getAccount?.();
+      // A full read launched by settlement already includes the new counts.
+      await Promise.resolve();
+      const ownsRead = () => request.isCurrent() && revision === readRevision
+        && ownsFavoriteBatch(scope) && state.favoriteFolders === folders;
+      if (!ownsRead()) return;
+      const result = await request.read(() => api("/api/favorite-folders", { signal: request.signal, cache: "no-store" }));
+      if (!ownsRead() || !Array.isArray(result?.folders)) return;
+      const current = deps.getAccount?.();
+      if (account?.revision !== current?.revision || account?.owner !== current?.owner) return;
+      state.favoriteFolders = result.folders;
+      if (pendingRead?.favoriteShape === scope.shape) pendingRead.favoriteFolders = result.folders;
+      if (state.library?.user) {
+        state.library.user.favoriteCount = favoriteTotal();
+        state.library.user.favoriteFolders = result.folders;
+      }
+      refreshFavoriteFolderCounts();
+    } catch {
+      // A summary failure must not roll back a successful write or replace
+      // the user's existing recovery controls. The next page read refreshes it.
+    } finally {
+      request.finish();
+    }
+  }
+
+  function onCollectionStateChanged({ removedWorkIds = [], refreshCounts = false } = {}) {
     invalidatePrefetches();
+    favoriteCountRequests.cancel();
+    if (refreshCounts && state.activeView === "favorites") void readOverlappingFavoriteCounts();
+    // A folder move within the all-favorites view preserves membership but
+    // changes counts even if an older page is still on its way.
+    if (pendingRead?.favoriteShape) pendingRead.favoriteFolders = state.favoriteFolders;
     if (favoriteBatch && removedWorkIds.length) {
       for (const id of removedWorkIds) favoriteBatch.ids.delete(String(id));
       syncFavoriteBatchControls();
@@ -171,7 +209,7 @@ export function createCollectionPage(deps) {
     for (const id of removed) loadedFavoriteIds.delete(id);
     // A confirmed removal shifts the server's consumed prefix left. Any read
     // sent with the earlier offset must not overwrite this corrected cursor.
-    const reconciling = pendingRead?.reconcilingFavorites;
+    const refreshLimit = pendingRead?.favoriteRefreshLimit;
     collectionRequests.cancel();
     pendingRead = null;
     resetAppendOwners();
@@ -179,7 +217,7 @@ export function createCollectionPage(deps) {
     state.collectionTotal = Math.max(0, state.collectionTotal - removedCount);
     state.collectionHasMore = Boolean(state.collectionHasMore) && state.collectionRawLoaded < state.collectionTotal;
     // A canceled refresh still owes the page an earlier confirmed insertion.
-    if (reconciling) void loadFavorites({ reconcile: true });
+    if (refreshLimit) void loadFavorites({ refreshLimit: refreshLimit - removedCount });
   }
 
   function refreshMovedFavorite(workId, folderId, { includeAll = false } = {}) {
@@ -196,6 +234,14 @@ export function createCollectionPage(deps) {
     return true;
   }
 
+  function matchesLoadedFavorite(workId, favorite) {
+    if (state.activeView !== "favorites" || loadedShapes.collection !== requestShape(favoritesPath())) return false;
+    if (loadedFavoriteIds.has(String(workId))) return favorite;
+    // Absence is conclusive only in the complete, unfiltered collection.
+    return !favorite && !state.collectionHasMore && !state.favoriteQuery
+      && state.selectedFavoriteFolderId === "all" && state.filterMode === "all";
+  }
+
   function refreshToggledFavorite(workId, favorite, folderId, removedWorkIds) {
     const shape = requestShape(favoritesPath());
     const loaded = loadedShapes.collection === shape;
@@ -208,14 +254,14 @@ export function createCollectionPage(deps) {
     const unrelated = folderId && selected !== "all" && selected !== folderId;
     const confirmed = loaded && (favorite ? loadedFavoriteIds.has(String(workId)) : !reading && !state.collectionHasMore);
     if (unrelated || confirmed) {
-      // An unrelated list remains valid, but its folder counts can predate the write.
-      if (reading) pendingRead.favoriteFolders = state.favoriteFolders;
       if (loaded) refreshFavoriteFolderCounts();
       return true;
     }
     // A first read can still be holding the previous view's works in state.
     // Only the server knows where an added item belongs in this sort/filter.
-    void loadFavorites({ reconcile: loaded });
+    const prefix = pendingRead?.favoriteRefreshLimit ?? (pageOffset("collection")
+      + (state.collectionLoadingMore ? collectionPageSize() : 0));
+    void loadFavorites(loaded ? { refreshLimit: prefix + (favorite ? 1 : 0) } : {});
     return true;
   }
 
@@ -364,13 +410,11 @@ export function createCollectionPage(deps) {
   async function loadFavorites(options = {}) {
     if (state.activeView !== "favorites") return;
     const append = Boolean(options.append);
-    const reconcile = Boolean(options.reconcile);
+    const reconcile = Number.isSafeInteger(options.refreshLimit);
     const navigation = getNavigationIntent();
     const offset = append ? pageOffset("collection") : 0;
-    // Include room for an insertion before the last mounted card, even when
-    // a stale next-page request was in progress at the time of the receipt.
-    const limit = reconcile ? Math.max(collectionPageSize(), pageOffset("collection") + 1
-      + (state.collectionLoadingMore ? collectionPageSize() : 0)) : undefined;
+    // A superseding read must retain space for every pending insertion.
+    const limit = reconcile ? Math.max(collectionPageSize(), options.refreshLimit) : undefined;
     const request = beginRead("collection", append || reconcile);
     if (!append && !reconcile) {
       els.workGrid.innerHTML = `<div class="empty-state">正在加载收藏</div>`;
@@ -379,7 +423,7 @@ export function createCollectionPage(deps) {
     const path = favoritesPath(offset, limit);
     const query = state.favoriteQuery || "";
     request.favoriteShape = requestShape(path);
-    request.reconcilingFavorites = reconcile;
+    request.favoriteRefreshLimit = limit;
     const ownsRead = () => navigation === getNavigationIntent() && isCurrentRead(request, "favorites", path);
     const finishWorkRead = onWorkRead(path, ownsRead);
     try {
@@ -1148,5 +1192,5 @@ export function createCollectionPage(deps) {
 
   return { cancelPendingRequests, createFavoriteBatchSelection, invalidatePrefetches, invalidateHistoryProgress, onCollectionStateChanged,
     loadFavorites, loadHistory, loadMoreCollectionWorks, loadMoreVrWorks, loadVrWorks, prefetch, refreshChangedHistory,
-    refreshFavoriteFolderCounts, refreshMovedFavorite, refreshToggledFavorite, renderFavoriteFolderControls };
+    matchesLoadedFavorite, refreshFavoriteFolderCounts, refreshMovedFavorite, refreshToggledFavorite, renderFavoriteFolderControls };
 }

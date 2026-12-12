@@ -1,6 +1,7 @@
 export function createWorkActions({
   api,
   beginFavoriteUi,
+  matchesLoadedFavorite = () => false,
   onCollectionStateChanged = () => {},
   renderFavoriteFolderControls,
   renderStatsForWorks,
@@ -13,10 +14,24 @@ export function createWorkActions({
   const isFavoritePending = (workId) => favoriteWrites.has(String(workId)) || directFavoriteWrites.has(String(workId));
   const favoriteFolderWrites = new Set();
   const isFavoriteFolderPending = (workId) => favoriteFolderWrites.has(String(workId)) || directFavoriteWrites.has(String(workId));
+  let summaryRevision = 0;
+
+  function applyFavoriteSummary(data, started, alreadyConfirmed = false) {
+    const overlapped = started !== summaryRevision;
+    summaryRevision += 1;
+    if (alreadyConfirmed) return false;
+    // Receipts have no server sequence. When two writes overlap, their item
+    // results are usable but neither arrival order proves the latest counts.
+    if (overlapped && state.activeView === "favorites") return true;
+    state.favoriteFolders = data.folders || state.favoriteFolders;
+    if (state.library) state.library.user = data.user;
+    return false;
+  }
+
   async function toggleFavorite(workId, control = null) {
     const writeKey = String(workId);
     if (isFavoritePending(writeKey)) return null;
-    const write = { confirmedFolder: null };
+    const write = { confirmedFolder: null, folders: state.favoriteFolders, started: summaryRevision };
     favoriteWrites.set(writeKey, write);
     let released = false;
     const releaseOnce = () => {
@@ -39,10 +54,14 @@ export function createWorkActions({
         const operationId = Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join("");
         const data = await api(`/api/favorites/${encodeURIComponent(workId)}`, { method: "POST", body: { operationId } });
         if (typeof data?.favorite !== "boolean") throw new Error("服务未返回收藏状态，请刷新确认。");
-        state.favoriteFolders = data.folders || state.favoriteFolders;
-        updateWorkFavorite(workId, data.favorite, data.favoriteFolder);
+        // The server can finish the toggle before its response arrives. A
+        // subsequent read or move can already show that change and later ones.
+        const moved = data.favorite && write.confirmedFolder;
+        const alreadyLoaded = state.favoriteFolders !== write.folders && matchesLoadedFavorite(workId, data.favorite);
+        const refreshCounts = applyFavoriteSummary(data, write.started, Boolean(moved) || alreadyLoaded);
+        const folder = moved || (alreadyLoaded ? null : data.favoriteFolder);
+        updateWorkFavorite(workId, data.favorite, folder);
         if (control) syncFavoriteControl(control, data.favorite, false);
-        if (state.library) state.library.user = data.user;
 
         let removedWorkIds = [];
         if (state.activeView === "favorites" && !data.favorite) {
@@ -50,8 +69,8 @@ export function createWorkActions({
           state.works = state.works.filter((work) => work.id !== workId);
         }
         releaseOnce();
-        onCollectionStateChanged({ removedWorkIds });
-        const favoriteFolderId = data.favorite ? data.favoriteFolder?.folderId
+        onCollectionStateChanged({ removedWorkIds, refreshCounts });
+        const favoriteFolderId = data.favorite ? folder?.folderId
           : write.confirmedFolder?.folderId || snapshot.works[0]?.favoriteFolderId;
         if (ui?.settle({ error: null, removedWorkIds, favorite: data.favorite, favoriteFolderId }) !== true) {
           if (state.activeView === "favorites") {
@@ -84,24 +103,24 @@ export function createWorkActions({
   async function moveFavoriteToFolder(work, folderId, control) {
     if (isFavoriteFolderPending(work.id)) return null;
     const previous = work.favoriteFolderId || "default";
+    const started = summaryRevision;
     const ui = beginFavoriteUi?.({ workId: work.id, control, syncControl: syncFavoriteControl, showError, kind: "folder", requestedFolderId: folderId });
     favoriteFolderWrites.add(String(work.id));
     control.disabled = true;
     try {
       const data = await api(`/api/favorites/${encodeURIComponent(work.id)}/folder`, { method: "PUT", body: { folderId } });
-      state.favoriteFolders = data.folders || state.favoriteFolders;
+      const refreshCounts = applyFavoriteSummary(data, started);
       updateWorkFavoriteFolder(work.id, data.favorite);
       // A failed membership toggle must preserve a separate confirmed move.
       const pendingToggle = favoriteWrites.get(String(work.id));
       if (pendingToggle && data.favorite?.folderId) pendingToggle.confirmedFolder = data.favorite;
-      if (state.library) state.library.user = data.user;
 
       let removedWorkIds = [];
       if (state.activeView === "favorites" && state.selectedFavoriteFolderId !== "all" && data.favorite.folderId !== state.selectedFavoriteFolderId) {
         removedWorkIds = [...new Set(state.works.filter((item) => item.id === work.id).map((item) => String(item.id)))];
         state.works = state.works.filter((item) => item.id !== work.id);
       }
-      onCollectionStateChanged({ removedWorkIds });
+      onCollectionStateChanged({ removedWorkIds, refreshCounts });
       favoriteFolderWrites.delete(String(work.id));
       if (ui?.settle({ error: null, removedWorkIds, favoriteFolderId: data.favorite.folderId }) !== true) {
         renderStatsForWorks(state.works);
@@ -144,6 +163,7 @@ export function createWorkActions({
       }
       state.favoriteFolders = data.folders || state.favoriteFolders;
       if (state.library) state.library.user = data.user;
+      summaryRevision += 1;
     } finally {
       for (const id of ids) directFavoriteWrites.delete(id);
     }
