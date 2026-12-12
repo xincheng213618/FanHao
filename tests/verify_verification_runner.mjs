@@ -1340,8 +1340,11 @@ for (const entries of [FULL_SCRIPTS, ANDROID_SCRIPTS, ['verify:android-client'],
 }
 assert.deepEqual(selectScripts(['tests/verify_android_music_queue_rendering.mjs']).scripts, ['verify:android-music-queue', 'verify:android-music-playlists', 'verify:imports']);
 assert(expandCommands(['verify:android-music-rendering'], webPackageScripts).includes('node tests/verify_android_music_queue_rendering.mjs'), 'the Android rendering gate retains queue rendering checks');
-for (const name of ['catalogue', 'playback', 'transition', 'history', 'playlist']) {
-  assert.deepEqual(selectScripts([`tests/verify_android_music_${name}_requests.mjs`]).scripts, ['verify:android-music', 'verify:android-music-rendering', 'verify:imports']);
+for (const name of ['', '_catalogue', '_playback', '_transition', '_history', '_playlist']) {
+  const file = `tests/verify_android_music${name}_requests.mjs`;
+  const plan = selectScripts([file]);
+  assert.deepEqual(plan.scripts, ['verify:android-music', 'verify:android-music-rendering', 'verify:imports']);
+  assert(expandCommands(plan.scripts, webPackageScripts).includes(`node ${file}`), file);
 }
 assert.deepEqual(selectScripts(['tests/verify_android_media_viewer.mjs']).scripts, ['verify:android-media-viewer', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_android_info_preview.mjs']).scripts, ['verify:android-info-preview', 'verify:imports']);

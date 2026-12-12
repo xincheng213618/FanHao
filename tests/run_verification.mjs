@@ -257,7 +257,7 @@ const RULES = [
   [/^tests\/verify_android_music_list_rendering\.mjs$/, ['verify:android-music-rendering', 'verify:android-music', 'verify:imports']],
   [/^tests\/verify_android_music_fullscreen_rendering\.mjs$/, ['verify:android-music-fullscreen-rendering', 'verify:imports']],
   [/^tests\/verify_android_music_queue_rendering\.mjs$/, ['verify:android-music-queue', 'verify:android-music-playlists', 'verify:imports']],
-  [/^tests\/verify_android_music_(?:catalogue|playback|transition|history|playlist)_requests\.mjs$/, ['verify:android-music', 'verify:android-music-rendering', 'verify:imports']],
+  [/^tests\/verify_android_music(?:_catalogue|_playback|_transition|_history|_playlist)?_requests\.mjs$/, ['verify:android-music', 'verify:android-music-rendering', 'verify:imports']],
   [/^tests\/verify_android_media_viewer\.mjs$/, ['verify:android-media-viewer', 'verify:imports']],
   [/^tests\/verify_android_info_preview\.mjs$/, ['verify:android-info-preview', 'verify:imports']],
   [/^tests\/verify_android_storage_metrics\.mjs$/, ['verify:android-storage-metrics', 'verify:imports']],
