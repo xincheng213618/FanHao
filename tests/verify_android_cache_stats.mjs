@@ -273,7 +273,7 @@ try {
       const result = await testPage.evaluate(async oldVersion => {
         const db = await test.oldDatabase(oldVersion);
         await test.seedLegacy(db); const before = await test.snapshot(db); db.close();
-        await test.load(); const after = await test.snapshot(test.db), schema = test.schema(test.db);
+        await test.load(); const after = await test.snapshot(test.db), schema = await test.schema(test.db);
         const responseTrim = await test.measureTrim("responses"), imageTrim = await test.measureTrim("images");
         return { before, after, schema, version: test.db.version, responseTrim, imageTrim };
       }, oldVersion);
@@ -333,7 +333,7 @@ try {
         const held = await test.oldDatabase(2); await test.seedLegacy(held); const before = await test.snapshot(held);
         const api = await test.importApi(); let error = "";
         try { await api.getCacheStats(); } catch (failure) { error = failure.message; }
-        const blocked = { version: held.version, schema: test.schema(held), values: await test.snapshot(held) };
+        const blocked = { version: held.version, schema: await test.schema(held), values: await test.snapshot(held) };
         held.close(); await api.getCacheStats(); await api.__waitCacheMaintenance(); test.db = await api.__privateCache.openCacheDb();
         return { error, before, blocked, after: await test.snapshot(test.db), version: test.db.version };
       });
@@ -346,12 +346,12 @@ try {
     const testPage = await sandbox(`upgrade-abort-${oldVersion}`);
     try {
       const result = await testPage.evaluate(async oldVersion => {
-        const held = await test.oldDatabase(oldVersion); await test.seedLegacy(held); const before = await test.snapshot(held), schema = test.schema(held); held.close();
+        const held = await test.oldDatabase(oldVersion); await test.seedLegacy(held); const before = await test.snapshot(held), schema = await test.schema(held); held.close();
         const original = IDBObjectStore.prototype.createIndex; let injected = false;
         IDBObjectStore.prototype.createIndex = function (...args) { const value = original.apply(this, args); if (args[0] === "trimMetadata" && !injected) { injected = true; const tx = this.transaction; queueMicrotask(() => tx.abort()); } return value; };
         const api = await test.importApi(); let error = "";
         try { await api.getCacheStats(); } catch (failure) { error = failure.name + ": " + failure.message; } finally { IDBObjectStore.prototype.createIndex = original; }
-        const reopened = await test.open(oldVersion), rolledBack = { version: reopened.version, values: await test.snapshot(reopened), schema: test.schema(reopened) }; reopened.close();
+        const reopened = await test.open(oldVersion), rolledBack = { version: reopened.version, values: await test.snapshot(reopened), schema: await test.schema(reopened) }; reopened.close();
         await test.load();
         return { injected, error, before, schema, rolledBack, retryVersion: test.db.version };
       }, oldVersion);
@@ -704,7 +704,15 @@ async function installSandbox(page, databaseName, moduleUrl) {
       oldDatabase(version) { return this.open(version, db => { for (const name of version === 1 ? ["responses"] : ["responses", "images"]) { const store = db.createObjectStore(name, { keyPath: "key" }); store.createIndex("baseUrl", "baseUrl"); store.createIndex("updatedAt", "updatedAt"); } }); },
       async importApi() { return this.api ||= await import(moduleUrl); },
       async load() { await this.importApi(); await this.api.getCacheStats(); await this.api.__waitCacheMaintenance(); this.db = await this.api.__privateCache.openCacheDb(); },
-      schema(db) { return Object.fromEntries([...db.objectStoreNames].map(name => [name, [...db.transaction(name).objectStore(name).indexNames]])); },
+      async schema(db) {
+        // Closing a connection waits for outstanding transactions. Finish
+        // this inspection before the rollback case immediately retries v3.
+        const names = [...db.objectStoreNames];
+        const tx = db.transaction(names), done = complete(tx);
+        const indexes = names.map(name => [name, [...tx.objectStore(name).indexNames]]);
+        await done;
+        return Object.fromEntries(indexes);
+      },
       async snapshot(db) { const value = {}; for (const name of db.objectStoreNames) { const tx = db.transaction(name), done = complete(tx), rows = await request(tx.objectStore(name).getAll()); await done; value[name] = await Promise.all(rows.map(async row => row.blob ? { ...row, blob: { size: row.blob.size, type: row.blob.type, text: await row.blob.text() } } : row)); } return value; },
       row(store, index, overBudget = false) {
         const key = `${base} responses:${version} /api/row${String(index).padStart(4, "0")}`, url = `${base}/image-${String(index).padStart(4, "0")}`;
