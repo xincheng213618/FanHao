@@ -256,9 +256,10 @@ export function createShortVideoWatchWriteService({
         for (const update of batch) update.resolve(receipt);
         return;
       }
+      const retryAt = Date.now();
       const retrying = [];
       for (const update of batch) {
-        if (update.transportRetries < retryLimit && update.deadlineAt > now) {
+        if (update.transportRetries < retryLimit && update.deadlineAt > retryAt) {
           update.transportRetries += 1;
           retrying.push(update);
         } else {
@@ -268,7 +269,7 @@ export function createShortVideoWatchWriteService({
       if (retrying.length) {
         workerRestarts += 1;
         entry.updates.unshift(...retrying);
-        entry.nextAttemptAt = now;
+        entry.nextAttemptAt = retryAt;
       }
       return;
     }
@@ -302,11 +303,34 @@ export function createShortVideoWatchWriteService({
   }
 
   async function confirmReceipt(videoId, acceptedAt, batch) {
-    const remainingMs = Math.max(25, Math.min(...batch.map((update) => update.deadlineAt)) - Date.now());
     try {
+      // A replacement has to load the store before it can read the receipt.
+      // This bounded handshake is only for checking a possibly committed
+      // write. It never extends the deadlines for sending another record.
+      if (!worker && !(await startReceiptWorker())) return null;
+      const remainingMs = Math.max(25, Math.min(...batch.map((update) => update.deadlineAt)) - Date.now());
       return await requestWorkerMessage("receipt", { videoId, acceptedAt }, Math.min(responseTimeoutMs, remainingMs));
     } catch {
       return null;
+    }
+  }
+
+  async function startReceiptWorker() {
+    const replacement = ensureWorker();
+    let timer;
+    try {
+      const timeout = new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), Math.min(retryBudgetMs, DEFAULT_WORKER_RESPONSE_TIMEOUT_MS));
+        timer.unref?.();
+      });
+      const ready = await Promise.race([readyPromise, timeout]);
+      if (worker !== replacement || workerRetirements.has(replacement)) return false;
+      if (ready) return true;
+      if (ready === null) workerTimeouts += 1;
+      void retireWorker(replacement, ready === null ? workerTimeoutError() : workerUnavailableError());
+      return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

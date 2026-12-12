@@ -3,6 +3,7 @@ import { parentPort, workerData } from "node:worker_threads";
 
 import { createShortVideoStore } from "../../src/modules/short-videos/server/store.js";
 
+if (workerData.startDelayMs) await new Promise(resolve => setTimeout(resolve, workerData.startDelayMs));
 const store = createShortVideoStore({
   dbPath: workerData.dbPath,
   downloadManagerDbPath: workerData.downloadManagerDbPath,

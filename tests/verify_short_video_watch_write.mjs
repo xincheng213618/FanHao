@@ -30,6 +30,8 @@ try {
   await verifyStopDrainAndRestart();
   await verifySameTickStartStopFence();
   await verifyCommitBeforeAckReceipt();
+  await verifyCommitBeforeAckReceipt({ coldReceipt: true });
+  for (const mode of ["timeout", "failed", "exited"]) await verifyUnreadyReceiptWorker(mode);
   await verifyQueueCongestionContract();
   await verifyWorkerTimeoutContract();
   await verifyTimeoutTerminateFailureReceiptConvergence();
@@ -501,16 +503,23 @@ async function verifySameTickStartStopFence() {
   await assert.rejects(service.record("video-a", { progressMs: 1 }), (error) => error?.code === "SHORT_VIDEO_WATCH_STOPPED");
 }
 
-async function verifyCommitBeforeAckReceipt() {
-  const fixture = createDatabaseFixture("commit-before-ack", ["video-a"]);
-  const recordLogPath = path.join(tempRoot, "commit-before-ack-records.log");
+async function verifyCommitBeforeAckReceipt({ coldReceipt = false } = {}) {
+  const name = coldReceipt ? "cold-receipt" : "commit-before-ack";
+  const fixture = createDatabaseFixture(name, ["video-a"]);
+  const recordLogPath = path.join(tempRoot, name + "-records.log");
+  let starts = 0;
   const service = createShortVideoWatchWriteService({
     dbPath: fixture.dbPath,
     downloadManagerDbPath: "",
     ffmpegPath: "ffmpeg",
     roots: [],
     busyTimeoutMs: 20,
-    workerResponseTimeoutMs: 1000,
+    workerResponseTimeoutMs: coldReceipt ? 100 : 1000,
+    transportRetryLimit: coldReceipt ? 0 : 1,
+    workerFactory(url, options) {
+      if (++starts === 2 && coldReceipt) options.workerData.startDelayMs = 200;
+      return new Worker(url, options);
+    },
     workerUrl: commitWorkerUrl,
     extraWorkerData: { mode: "commit-before-ack", recordLogPath }
   });
@@ -538,6 +547,7 @@ async function verifyCommitBeforeAckReceipt() {
     assert.equal(onWatchMutation, 1, "receipt recovery must run the normal route mutation hook exactly once");
     assert.equal(onWatch, 1, "receipt recovery must run the normal route watch hook exactly once");
     assert.equal(service.diagnostics().receiptsRecovered, 1);
+    assert.equal(starts, 2, "a slow receipt worker must be allowed to become ready without another restart");
     assert.equal(fs.readFileSync(recordLogPath, "utf8").trim().split(/\r?\n/).length, 1, "receipt recovery must not issue a second write");
     const saved = readWatchDetail(fixture.dbPath, "video-a");
     assert.equal(saved.progress_ms, 4321);
@@ -546,6 +556,54 @@ async function verifyCommitBeforeAckReceipt() {
   } finally {
     await service.stop();
     fixture.close();
+  }
+}
+
+async function verifyUnreadyReceiptWorker(mode) {
+  const messages = [], terminated = [];
+  let starts = 0;
+  const service = fixtureService({
+    busyRetryBudgetMs: 140,
+    workerResponseTimeoutMs: 40,
+    transportRetryLimit: mode === "timeout" ? 1 : 0,
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.index = ++starts;
+      worker.postMessage = message => {
+        messages.push([worker.index, message.type]);
+        if (worker.index === 1) queueMicrotask(() => worker.emit("exit", 7));
+        if (worker.index > 2) queueMicrotask(() => worker.emit("message", {
+          id: message.id, type: message.type === "close" ? "closed" : "result", ok: true, data: { ok: true }
+        }));
+      };
+      if (worker.index !== 2) queueMicrotask(() => worker.emit("message", { type: "ready", ok: true }));
+      else if (mode === "failed") queueMicrotask(() => worker.emit("message", { type: "ready", ok: false }));
+      else if (mode === "exited") queueMicrotask(() => worker.emit("exit", 3));
+      return worker;
+    },
+    terminateWorker(worker) {
+      terminated.push(worker.index);
+      worker.emit("exit", 1);
+      return Promise.resolve(1);
+    }
+  });
+  let guard;
+  try {
+    await service.start();
+    const timeout = new Promise((_, reject) => {
+      guard = setTimeout(() => reject(new Error("a missing ready message must not hang receipt recovery")), 2000);
+    });
+    await assert.rejects(Promise.race([service.record("video-a", { progressMs: 123 }), timeout]), { code: "SHORT_VIDEO_WATCH_WORKER_EXIT" });
+    assert.deepEqual(messages, [[1, "record"]], "do not send a receipt to a worker that never became ready");
+    assert.deepEqual(terminated, mode === "exited" ? [] : [2]);
+    assert.equal(service.diagnostics().workerTimeouts, mode === "timeout" ? 1 : 0);
+    assert.equal(service.diagnostics().workerRestarts, 0, "an expired record must never re-enter the write queue");
+    assert.equal(service.diagnostics().receiptsRecovered, 0);
+    assert.equal((await service.record("video-b", { progressMs: 456 })).ok, true);
+    assert.deepEqual(messages.at(-1), [3, "record"], "a later write needs a fresh worker");
+  } finally {
+    clearTimeout(guard);
+    await service.stop();
   }
 }
 
