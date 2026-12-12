@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 import { removeLocalWorksFromLibrary } from "../src/modules/fanhao/server/people/person-library-service.js";
 import { createCollectionQueryService } from "../src/modules/fanhao/server/user-state/collection-query-service.js";
 import { createPlaybackProgressService } from "../src/modules/fanhao/server/playback/playback-progress-service.js";
@@ -7,33 +8,28 @@ import { routeUserStateApi } from "../src/modules/fanhao/server/user-state/route
 import { createWorkFilterService } from "../src/modules/fanhao/server/works/work-filter-service.js";
 import { createWorkSorter } from "../src/modules/fanhao/server/works/work-sorter.js";
 
-// The oracle reads the actual history source for every request. Only history
-// page admission is disabled; DTOs, facets, filtering, sorting and prewarming
-// stay in the complete current collection factory. No real library is used.
+// The oracle skips page admission and uses the provider without timed snapshots,
+// so each rolling request reads the synthetic history again.
 const sourceUrl = new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url);
 const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
 const admission = "return cachePage(cacheKey, payload);";
 assert.equal(source.split(admission).length, 2);
-async function factory(text) {
-  const absolute = text.replace(/from "(\.\.?\/[^"]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, sourceUrl).href));
-  return (await import("data:text/javascript;base64," + Buffer.from(absolute).toString("base64"))).createCollectionQueryService;
-}
-const oracleFactory = await factory(source.replace(admission, "return payload;"));
+const oracleFactory = (await importWorkServiceCopy(sourceUrl, source.replace(admission, "return payload;"))).createCollectionQueryService;
 assert(process.argv.slice(2).every(value => ["--without-history-query-reuse", "--without-history-page-expiry"].includes(value)));
 const withoutReuse = process.argv.includes("--without-history-query-reuse");
-let subject = createCollectionQueryService;
+let subjectSource = source;
 if (withoutReuse) {
-  const start = source.indexOf("  function readQuery("), end = source.indexOf("  function preparedQuery(", start);
-  assert(start >= 0 && end > start);
-  const block = source.slice(start, end), slot = "const cached = queryBudget.read(queryCache, key);";
-  assert.equal(block.split(slot).length, 2);
-  subject = await factory(source.replace(block, block.replace(slot, "const cached = null;")));
+  const slot = "const cached = queryBudget.read(queryCache, key);";
+  assert.equal(source.split(slot).length, 2);
+  subjectSource = subjectSource.replace(slot, "const cached = null;");
 }
 if (process.argv.includes("--without-history-page-expiry")) {
   const slot = "if (!window || currentHistoryWindow(window, now)) return cached;";
   assert.equal(source.split(slot).length, 2);
-  subject = await factory(source.replace(slot, "return cached;"));
+  subjectSource = subjectSource.replace(slot, "return cached;");
 }
+const subject = subjectSource === source ? createCollectionQueryService
+  : (await importWorkServiceCopy(sourceUrl, subjectSource)).createCollectionQueryService;
 const DAY = 86400000, fixedNow = Date.parse("2026-11-04T12:00:00Z"), RealDate = Date;
 let clock = fixedNow, comparisons = 0;
 class FixtureDate extends RealDate {
@@ -313,9 +309,16 @@ try {
   assert.equal(compare(search, { q: "Work", sort: "title", limit: 1, offset: 1 }).works[0]?.id, "1");
   assert.deepEqual(compare(search, { q: "fix2", days: "all", limit: 1 }).works.map(work => work.id), ["2"]);
   assert.equal(compare(search, { q: "fix2", limit: 1 }).total, 0);
+  const beforeSort = search.current.state.calls.source;
+  assert.deepEqual(compare(search, { q: "Work", sort: "ratingDesc" }).works.map(work => work.id), ["1", "0"]);
+  assert.deepEqual(compare(search, { q: "ＦＩＸ－０", watch: "unfinished", sort: "title" }).works.map(work => work.id), ["0"]);
+  assert.equal(search.current.state.calls.source, beforeSort + (withoutReuse ? 2 : 0),
+    "switching sort can reuse each distinct title and code selection within the window");
   clock++;
   assert.equal(compare(search, { q: "ＦＩＸ－０", watch: "unfinished", limit: 1 }).total, 0,
     "search snapshots must expire when a matching record leaves the history window");
+  assert.deepEqual(compare(search, { q: "Work", sort: "ratingDesc" }).works.map(work => work.id), ["1"]);
+  assert.equal(compare(search, { q: "ＦＩＸ－０", watch: "unfinished", sort: "title" }).total, 0);
 
   clock = fixedNow;
   const rollback = pair([fixedNow - 7 * DAY - 1000, fixedNow - DAY]);

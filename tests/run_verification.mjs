@@ -457,7 +457,7 @@ const RULES = [
   [/^(?:lib\/work-traits\.js|public\/modules\/fanhao\/browse-traits\.js|tests\/verify_(?:work_traits|work_trait_projection|work_browse_traits|browse_traits_browser)\.mjs)$/, ['verify:work-traits', 'verify:fanhao', 'verify:imports']],
   [/^(?:lib\/studio-marks\.js|public\/assets\/studio-marks\/|tests\/verify_studio_marks\.mjs)/, ['verify:studio-marks', 'verify:studio-cache', 'verify:imports']],
   [/^tests\/(verify_work_cache_budget|diagnose_work_cache_heap)\.mjs$/, ['verify:work-cache-budget', 'verify:work-facets', 'verify:code-prefixes', 'verify:imports']],
-  [/^tests\/fixtures\/work-service-copy\.mjs$/, ['verify:work-cache-budget', 'verify:works-performance', 'verify:imports']],
+  [/^tests\/fixtures\/work-service-copy\.mjs$/, ['verify:work-cache-budget', 'verify:works-performance', 'verify:collection-query-cache', 'verify:imports']],
   [/^tests\/verify_works_cold_performance\.mjs$/, ['verify:works-performance', 'verify:imports']],
   [/^tests\/verify_(?:file_stream_lifecycle|file_server_async|file_server_conditional)\.mjs$/, ['verify:file-streams', 'verify:imports']],
   [/^tests\/verify_short_video_(?:media_representation|startup_cache|transcode_source)\.mjs$/, ['verify:short-video-runtime', 'verify:imports']],

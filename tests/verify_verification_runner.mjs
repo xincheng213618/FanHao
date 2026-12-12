@@ -724,7 +724,7 @@ assert(selectScripts(['src/modules/novels/server/store.js']).scripts.includes('v
 assert(selectScripts(['src/modules/music/server/runtime.js']).scripts.includes('verify:music-cover-async'));
 assert.deepEqual(selectScripts(['tests/verify_work_facets.mjs']).scripts, ['verify:work-facets', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_work_cache_budget.mjs']).scripts, ['verify:work-cache-budget', 'verify:work-facets', 'verify:code-prefixes', 'verify:imports']);
-assert.deepEqual(selectScripts(['tests/fixtures/work-service-copy.mjs']).scripts, ['verify:work-cache-budget', 'verify:works-performance', 'verify:imports']);
+assert.deepEqual(selectScripts(['tests/fixtures/work-service-copy.mjs']).scripts, ['verify:work-cache-budget', 'verify:works-performance', 'verify:collection-query-cache', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_works_cold_performance.mjs']).scripts, ['verify:works-performance', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_collection_query_reuse.mjs']).scripts, ['verify:collection-query-cache', 'verify:work-cache-budget', 'verify:imports']);
 assert.deepEqual(selectScripts(['tests/verify_collection_history_window.mjs']).scripts, ['verify:collection-history-window', 'verify:collection-query-cache', 'verify:imports']);

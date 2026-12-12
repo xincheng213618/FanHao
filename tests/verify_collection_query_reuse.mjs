@@ -1,35 +1,30 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 import { createCollectionQueryService } from "../src/modules/fanhao/server/user-state/collection-query-service.js";
-import { createWeightedCacheBudget } from "../src/modules/fanhao/server/works/work-cache-budget.js";
 import { createWorkFilterService } from "../src/modules/fanhao/server/works/work-filter-service.js";
 import { createWorkSorter } from "../src/modules/fanhao/server/works/work-sorter.js";
-import { deriveWorkTraits, summarizeWorkTraits } from "../lib/work-traits.js";
+import { summarizeWorkTraits } from "../lib/work-traits.js";
 
 const legacy = process.argv.includes("--legacy-query-reuse");
 assert(process.argv.slice(2).every(value => value === "--legacy-query-reuse"));
-const source = readFileSync(new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-const start = source.indexOf("  function preparedQuery("), end = source.indexOf("  function orderSelection(", start);
-assert(start >= 0 && end > start);
-// Restore the preceding per-page source/filter/sort/facet work, preserving the
-// actual DTO assembly, page/work caches, prewarming and source providers.
-const previous = source.slice(0, start) + "  function preparedQuery(_parts, loadSelection, sort) {\n    return orderSelection(loadSelection(), sort);\n  }\n\n" + source.slice(end);
-function inspectFactory(text) {
+const sourceUrl = new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url);
+const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
+// Disable only prepared-query admission. Page and card caches, filtering,
+// sorting, search imports and DTO assembly stay identical in both copies.
+const admission = "key.length <= COLLECTION_QUERY_KEY_LIMIT";
+assert.equal(source.split(admission).length, 2);
+const previous = source.replace(admission, "false");
+async function inspectFactory(text) {
   const slot = "    favoritesPayload,\n    historyPayload,\n    prewarm";
   assert.equal(text.split(slot).length, 2);
-  let budgets;
-  const factory = new Function("createWeightedCacheBudget", "deriveWorkTraits", "summarizeWorkTraits", text
-    .replace(/^import .*;\n/gmu, "").replaceAll("export function ", "function ")
-    .replace(slot, slot + ",\n    queryCacheState: () => queryCache") + "\nreturn createCollectionQueryService;")(
-    (...args) => { const budget = createWeightedCacheBudget(...args); budgets.push(budget); return budget; },
-    deriveWorkTraits, summarizeWorkTraits);
-  return deps => {
-    budgets = [];
-    const service = factory(deps), owned = budgets;
-    return { ...service, budgets: () => owned.map(budget => budget.diagnostics()) };
-  };
+  const copy = text.replace(slot, `${slot},
+    queryCacheState: () => queryCache,
+    budgets: () => [queryBudget.diagnostics(), pageBudget.diagnostics()]`);
+  return (await importWorkServiceCopy(sourceUrl, copy)).createCollectionQueryService;
 }
-const currentFactory = inspectFactory(legacy ? previous : source), previousFactory = inspectFactory(previous);
+const previousFactory = await inspectFactory(previous);
+const currentFactory = legacy ? previousFactory : await inspectFactory(source);
 const clampInteger = (value, fallback, min, max) => value == null || value === "" || !Number.isFinite(Number(value))
   ? fallback : Math.max(min, Math.min(max, Math.trunc(Number(value))));
 let comparisons = 0;
@@ -40,7 +35,7 @@ function fixture(factory, count = 120) {
   const library = { scannedAt: "scan-1", worksById: new Map(works.map(work => [work.id, work])) };
   const state = { user: "alice:1", work: "info-1", cacheable: true, fail: false, clock: 20,
     calls: { source: 0, filter: 0, sort: 0, facets: 0, trait: 0, public: 0, folders: 0 } };
-  const info = id => ({ rating: Number(id) % 5, ratingCount: Number(id), releaseDate: "2026-01-01" });
+  const info = id => ({ code: `REF-${700 + Number(id)}`, rating: Number(id) % 5, ratingCount: Number(id), releaseDate: "2026-01-01" });
   const favorites = { normalizeFavoriteFolderId: value => value === "old" ? "default" : value,
     publicFavoriteFolders() {
       state.calls.folders++;
@@ -86,6 +81,37 @@ function compare(owners, kind, values) {
   return actual;
 }
 function both(owners, callback) { callback(owners.current); callback(owners.previous); }
+
+for (const kind of ["favorites", "history"]) {
+  const owners = pair(12);
+  const exported = fixture(createCollectionQueryService, 12);
+  for (const { works } of [owners.current, owners.previous, exported]) {
+    works[2].title = "Moon A";
+    works[6].title = "Moon C";
+    works[9].title = "Moon B";
+  }
+  function search(q, sort, values = {}) {
+    const params = { q, sort, ...values };
+    const actual = compare(owners, kind, params);
+    const direct = read(exported, kind, params);
+    assert.deepEqual(actual, direct, "the inspected service and production export agree on " + kind + " search");
+    assert.equal(JSON.stringify(actual), JSON.stringify(direct));
+    assert.equal(actual.query, q.trim());
+    return actual.works.map(work => work.id);
+  }
+  const title = "  ＭＯＯＮ  ";
+  assert.deepEqual(search(title, "ratingDesc"), ["9", "2", "6"]);
+  assert.deepEqual(search("fix_5", "ratingDesc"), ["5"], "compact summary code");
+  assert.deepEqual(search("ＲＥＦ＿７０８", "ratingDesc"), ["8"], "code supplied only by the metadata index");
+  assert.deepEqual(search("missing", "ratingDesc"), []);
+  assert.deepEqual(search(title, "title"), ["2", "9", "6"]);
+  assert.deepEqual(search(title, ""), ["2", "6", "9"]);
+  assert.deepEqual(search(title, "ratingDesc", { offset: 1, limit: 1 }), ["2"]);
+  assert.deepEqual(search("ＲＥＦ＿７０８", "title"), ["8"]);
+  assert.equal(owners.current.state.calls.source, legacy ? 8 : 4, "only identical searches may share membership across sorts");
+  if (kind === "favorites") assert.deepEqual(search(title, "title", { folder: "odd" }), ["9"]);
+  else assert.deepEqual(search(title, "title", { watch: "unfinished" }), []);
+}
 
 if (!legacy) {
   const owners = pair(5000);
