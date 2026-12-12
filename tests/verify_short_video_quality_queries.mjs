@@ -612,6 +612,92 @@ scenario("dense-quality-page-uses-bounded-publication-prefix", async () => {
   }
 });
 
+scenario("sparse-fts-reuses-bounded-matches-for-total-and-page", () => {
+  const db = database(), page = createPage(actual);
+  const prepare = db.prepare.bind(db);
+  let mode = "", lookups = 0, scanned = 0, checks = 0;
+  const filter = (q, extra = {}) => actual.contract.videoFilter(new URLSearchParams({ source: "all", q, ...extra }));
+  const readPage = (input, offset = 0, sort = "published") => page.fastFilteredVideoPage(db, input, sort, 17, offset);
+  function compare(input, offset, expectedScanned) {
+    const before = lookups;
+    const result = readPage(input, offset);
+    assert.equal(lookups, before + 1, "the total and page share one bounded MATCH");
+    assert.equal(scanned, expectedScanned);
+    compareRows(result, genericPage(db, input, "published", 17, offset), `sparse FTS ${input.q} at ${offset}`);
+    assert.equal(db.isTransaction, false);
+    checks++;
+    return result;
+  }
+  try {
+    db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4096)
+      INSERT INTO short_videos(id,aweme_id,source_path,visibility,media_type,published_at,liked_at)
+      SELECT 'v'||i,'work'||i,'',CASE WHEN i%7=0 THEN 'pending' ELSE 'local_only' END,
+        CASE WHEN i%3=0 THEN 'gallery' ELSE 'video' END,printf('%d',i%8),printf('%d',i%3) FROM n;
+      INSERT INTO short_video_search(video_id,title,visibility)
+        SELECT id,'broad '||CASE WHEN rowid<=2048 THEN 'edge ' ELSE '' END||
+          CASE WHEN rowid<=100 THEN '目标片名 a"b' ELSE '' END,'pending' FROM short_videos;
+      INSERT INTO short_video_search(video_id,title,visibility)
+        VALUES('v1','目标片名','local_only'),('orphan','目标片名','local_only'),(NULL,'目标片名','local_only');
+      INSERT INTO short_video_stats(video_id,digg_count) VALUES('v1',42);
+      INSERT INTO short_video_watch_history(local_user_id,video_id,last_watched_at) VALUES('local:self','v1','2026');`);
+    for (const row of schema.filter(row => row.type === "trigger" && row.name.startsWith("short_video_search_"))) db.exec(row.sql);
+    db.prepare = sql => {
+      if (mode === "plan" && sql.startsWith("EXPLAIN QUERY PLAN")) throw new Error("plan unavailable");
+      const statement = prepare(sql);
+      if (!sql.startsWith("WITH fts_input AS MATERIALIZED")) return statement;
+      return { all(...args) {
+        if (mode === "read") throw new Error("synthetic search failure");
+        const plan = prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
+        assert.equal(plan.filter(row => row.detail.startsWith("SCAN short_video_search VIRTUAL TABLE")).length, 1);
+        assert(plan.some(row => row.detail === "SCAN entry VIRTUAL TABLE INDEX 0:="), "fetch search content by rowid only");
+        const candidates = plan.find(row => row.detail === "MATERIALIZE fts_candidates");
+        assert(plan.some(row => row.parent === candidates?.id && /SEARCH v USING INDEX .*\(id=\?\)/u.test(row.detail)));
+        const rows = statement.all(...args);
+        scanned = rows[0].scanned;
+        lookups++;
+        return rows;
+      } };
+    };
+    const input = filter("目标片名");
+    assert.equal(compare(input, 0, 103).total, 86, "filter on the video's visibility, excluding duplicate and stale ids");
+    assert.equal(compare(filter("目标片名", { includePending: "1" }), 85, 103).total, 100);
+    assert.equal(compare(input, 1000, 103).rows.length, 0);
+    compare(filter('a"b'), 23, 100);
+    compare(filter("absent"), 0, 0);
+    compare(filter("edge"), 1590, 2048);
+    assert.equal(readPage(filter("broad")), null);
+    assert.equal(scanned, 2049, "a broad term stops after the overflow row");
+    for (const extra of [{ source: "liked" }, { author: "a" }, { media: "video" }, { quality: "4k" }, { topic: "a" }]) {
+      assert.equal(readPage(filter("目标片名", extra)), null);
+    }
+    assert.equal(readPage(input, 0, "publishedAsc"), null);
+    mode = "plan";
+    assert.equal(readPage(input), null);
+    mode = "read";
+    assert.throws(() => readPage(input), /synthetic search failure/);
+    assert.equal(db.isTransaction, false);
+    mode = "";
+    db.exec("BEGIN");
+    compareRows(readPage(input), genericPage(db, input, "published", 17), "inside caller transaction");
+    assert.equal(db.isTransaction, true);
+    db.exec("ROLLBACK");
+    db.exec("CREATE TEMP VIEW short_video_catalog AS SELECT * FROM main.short_video_catalog");
+    assert.equal(readPage(input), null, "a shadowed catalog keeps the original query");
+    db.exec("DROP VIEW temp.short_video_catalog");
+    const trigger = schema.find(row => row.name === "short_video_search_ai");
+    db.exec("DROP TRIGGER short_video_search_ai");
+    assert.equal(readPage(input), null, "an older search index keeps the original query");
+    db.exec(trigger.sql);
+    compare(input, 0, 103);
+    const assets = schema.find(row => row.name === "short_video_assets").sql.replace(/,\s*UNIQUE\(video_id, asset_type\)/u, "");
+    db.exec(`DROP TABLE short_video_assets; ${assets};
+      INSERT INTO short_video_assets(id,video_id,asset_type) VALUES('one','v1','video'),('two','v1','video');`);
+    assert.equal(readPage(input), null, "nonunique legacy joins must not inflate the count");
+    assert.equal(db.isTransaction, false);
+    console.log(JSON.stringify({ check: "sparse-fts-published-page", videos: 4096, checks, limit: 2048 }));
+  } finally { db.close(); }
+});
+
 scenario("broad-fts-hydrates-only-the-published-page", async () => {
   const source = read("store.js");
   const choice = "fastFtsPublishedRows(database, filter, sort, total, limit, offset) ?? ";

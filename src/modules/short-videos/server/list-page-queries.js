@@ -9,6 +9,7 @@ import { hasCanonicalShortVideoCatalogViews, hasCanonicalShortVideoSearchIndex }
 
 const RELATED_TAG_CANDIDATE_LIMIT = 1024;
 const SHORT_QUERY_PREFIX_ROWS = 128;
+const SPARSE_FTS_LIMIT = 2048;
 const LIKED_FEED_INDEX = "idx_short_videos_liked_sort_all";
 
 export function indexedAuthorVideoScope(authorValue, { includeAllPlatforms = false } = {}) {
@@ -357,10 +358,67 @@ export function createShortVideoListPageQueries({ listVideoColumns }) {
     }
   }
 
+  function publishedFtsEligible(filter, sort) {
+    return filter.source === "all" && sort === "published" && !filter.topic && !filter.soundKey
+      && !filter.author && filter.media === "all" && filter.quality === "all" && filter.deleted === "all"
+      && Boolean(shortVideoFtsMatchQuery(filter.q));
+  }
+
+  function fastSparseFtsPage(database, filter, sort, limit, offset) {
+    if (!publishedFtsEligible(filter, sort)) return null;
+    const args = [...filter.args, limit, offset];
+    // Probe only FTS rowids so a broad term need not fetch thousands of
+    // content rows before falling back. Look up the actual video_id only
+    // for a small match set: duplicate, missing and stale ids are legal.
+    const sql = `WITH fts_input AS MATERIALIZED (
+        SELECT rowid AS hit FROM short_video_search WHERE short_video_search MATCH ? LIMIT ${SPARSE_FTS_LIMIT + 1}
+      ), fts_candidates AS MATERIALIZED (
+        SELECT id, published_at, liked_at, visibility FROM short_video_catalog
+        WHERE id IN (
+          SELECT entry.video_id FROM fts_input CROSS JOIN short_video_search entry ON entry.rowid = fts_input.hit
+          WHERE (SELECT COUNT(*) FROM fts_input) <= ${SPARSE_FTS_LIMIT}
+        )
+      ), fts_matches AS MATERIALIZED (
+        SELECT * FROM fts_candidates ${filter.includePending ? "" : "WHERE visibility = 'local_only'"}
+      ), fts_page AS MATERIALIZED (
+        SELECT id AS rank_id FROM fts_matches ORDER BY published_at DESC, liked_at DESC, id DESC LIMIT ? OFFSET ?
+      ), hydrated AS MATERIALIZED (
+        SELECT ${listVideoColumns} FROM fts_page CROSS JOIN short_video_catalog ON short_video_catalog.id = fts_page.rank_id
+      )
+      SELECT (SELECT COUNT(*) FROM fts_input) AS scanned, (SELECT COUNT(*) FROM fts_matches) AS total, hydrated.*
+      FROM (SELECT 1) LEFT JOIN hydrated ON TRUE
+      ORDER BY published_at DESC, liked_at DESC, id DESC`;
+    try { database.exec("SAVEPOINT short_video_sparse_fts"); }
+    catch { return null; }
+    try {
+      let statement;
+      try {
+        if (!hasCanonicalShortVideoCatalogViews(database) || !hasCanonicalShortVideoSearchIndex(database)) return null;
+        const plan = database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args);
+        const candidates = plan.find(row => row.detail === "MATERIALIZE fts_candidates");
+        const reads = plan.filter(row => row.parent === candidates?.id && /^(?:SCAN|SEARCH) /u.test(row.detail));
+        // The view must reduce to one primary key lookup. A legacy join
+        // that can multiply videos still needs the original count and page.
+        if (reads.length !== 1 || reads[0].detail !== "SEARCH v USING INDEX sqlite_autoindex_short_videos_1 (id=?)") return null;
+        statement = database.prepare(sql);
+      } catch { return null; }
+      const result = statement.all(...args);
+      const [{ scanned, total, id }] = result;
+      if (scanned > SPARSE_FTS_LIMIT) return null;
+      // The outer join retains the exact total even beyond the last page.
+      if (id === null) return { total, rows: [] };
+      for (const row of result) {
+        delete row.scanned;
+        delete row.total;
+      }
+      return { total, rows: result };
+    } finally {
+      database.exec("RELEASE short_video_sparse_fts");
+    }
+  }
+
   function fastFtsPublishedRows(database, filter, sort, total, limit, offset) {
-    if (total < 4096 || filter.source !== "all" || sort !== "published" || !shortVideoFtsMatchQuery(filter.q)
-      || filter.topic || filter.soundKey || filter.author || filter.media !== "all"
-      || filter.quality !== "all" || filter.deleted !== "all") return null;
+    if (total < 4096 || !publishedFtsEligible(filter, sort)) return null;
 
     const args = [...filter.args, limit, offset];
     const ranked = `SELECT id AS rank_id, published_at AS rank_published, liked_at AS rank_liked
@@ -474,8 +532,9 @@ export function createShortVideoListPageQueries({ listVideoColumns }) {
   }
 
   function fastFilteredVideoPage(database, filter, sort, limit, offset, totalOverride, listCursor = null) {
+    if (filter.q) return fastSparseFtsPage(database, filter, sort, limit, offset);
     if (!["all", "liked", "following", "posts", "local"].includes(filter.source)
-      || filter.q || filter.topic || filter.soundKey || filter.author || filter.deleted !== "all") return null;
+      || filter.topic || filter.soundKey || filter.author || filter.deleted !== "all") return null;
     if (["liked", "likedAsc"].includes(sort) && filter.source !== "liked") return null;
     const likedSortAt = "v.liked_sort_at";
     const orderBy = {
