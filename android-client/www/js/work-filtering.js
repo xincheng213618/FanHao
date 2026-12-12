@@ -1,7 +1,7 @@
 import { imageUrlForWork } from "./image.js";
-import { compareWorkPopularity, compareWorkRatingCount } from "./work-sort.js?v=assets-52e029bfd241";
-import { isVrWork } from "./work-source.js?v=assets-52e029bfd241";
-import { createWorkFilterControls } from "./work-filter-controls.js?v=assets-52e029bfd241";
+import { compareWorkPopularity, compareWorkRatingCount } from "./work-sort.js?v=assets-466e6a2366c5";
+import { isVrWork } from "./work-source.js?v=assets-466e6a2366c5";
+import { createWorkFilterControls } from "./work-filter-controls.js?v=assets-466e6a2366c5";
 
 const FILTER_STORAGE_KEY = "fanhao.android.workFilter";
 const SORT_STORAGE_KEY = "fanhao.android.workSort";

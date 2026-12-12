@@ -1,5 +1,5 @@
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-52e029bfd241";
-import { createNovelViews } from "./novel-views.js?v=assets-52e029bfd241";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-466e6a2366c5";
+import { createNovelViews } from "./novel-views.js?v=assets-466e6a2366c5";
 
 export function createAndroidModule({ host }) {
   const novelViews = createNovelViews({

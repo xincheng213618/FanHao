@@ -1,4 +1,4 @@
-import { imageUrlForWork } from "../../../../js/image.js?v=assets-52e029bfd241";
+import { imageUrlForWork } from "../../../../js/image.js?v=assets-466e6a2366c5";
 
 export function workDataSignature(data = {}) {
   const works = Array.isArray(data.works) ? data.works : [];
