@@ -539,6 +539,97 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         } finally { await page.close(); }
       });
     }
+    if (realPlyr) for (const playing of [true, false]) {
+      await run(`real Plyr direct drag previews then seeks once while ${playing ? "playing" : "paused"}`, async () => {
+        const page = await open();
+        try {
+          await page.evaluate(playing => {
+            __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("timeupdate");
+            if (!playing) __playerHostVideo().pause();
+            __media.seeks.length = 0;
+          }, playing);
+          const seek = page.locator('[data-plyr="seek"]');
+          const box = await seek.boundingBox();
+          const move = (fraction, steps = 1) => page.mouse.move(box.x + box.width * fraction, box.y + box.height / 2, { steps });
+          const snapshot = () => page.evaluate(() => {
+            const video = __playerHostVideo(), { display, inputs } = video.plyr.elements;
+            return { time: video.currentTime, paused: video.paused, seeks: __media.seeks, saves: __progressSends.map(p => p.body.position),
+              value: inputs.seek.value, label: display.currentTime.textContent, tooltip: display.seekTooltip.textContent,
+              preview: Number(inputs.seek.getAttribute("aria-valuenow")) };
+          });
+          await move(0.15);
+          await page.mouse.down();
+          await move(0.82, 18);
+          await move(0.64, 9);
+          const drag = await snapshot();
+          assert.deepEqual(drag.seeks, [], "dragging must not seek the decoder on every input");
+          assert.deepEqual(drag.saves, []);
+          assert.equal(drag.paused, true);
+          assert.equal(drag.time, 31);
+          assert(Math.abs(drag.preview - 384) < 3 && Math.abs(Number(drag.value) - 64) < 0.5);
+          assert.equal(drag.label, drag.tooltip, "preview must match the precise time under the pointer");
+          await page.evaluate(() => { __emitMedia("timeupdate"); __emitMedia("seeked"); });
+          assert.deepEqual(await snapshot(), drag, "late events from pausing must not snap the preview back");
+          await page.mouse.up();
+          const result = await snapshot();
+          assert.deepEqual(result.seeks, [drag.preview]);
+          assert.deepEqual(result.saves, [drag.preview]);
+          assert.equal(result.time, drag.preview);
+          assert.equal(result.paused, !playing);
+          await page.evaluate(() => __emitMedia("timeupdate"));
+          assert.equal((await snapshot()).label, drag.label);
+        } finally { await page.close(); }
+      });
+    }
+    if (realPlyr) await run("real Plyr direct drag touch cancel and release at the end", async () => {
+      const context = await browser.newContext({ hasTouch: true, viewport: { width: 390, height: 820 } });
+      try {
+        const page = await open(true, "", { context });
+        await page.evaluate(() => {
+          __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("timeupdate");
+          __media.seeks.length = 0;
+        });
+        const box = await page.locator('[data-plyr="seek"]').boundingBox();
+        const session = await context.newCDPSession(page);
+        const touch = (type, fraction) => session.send("Input.dispatchTouchEvent", {
+          type, touchPoints: fraction == null ? [] : [{ x: box.x + box.width * fraction, y: box.y + box.height / 2 }]
+        });
+        const state = () => page.evaluate(() => [__playerHostVideo().paused, __playerHostVideo().currentTime,
+          __media.seeks, __progressSends.map(p => p.body.position), __playerHostVideo().plyr.elements.display.currentTime.textContent]);
+        await touch("touchStart", 0.15);
+        await touch("touchMove", 0.70);
+        assert.deepEqual((await state()).slice(0, 4), [true, 31, [], []]);
+        await touch("touchCancel");
+        assert.deepEqual(await state(), [false, 31, [], [], "00:31"]);
+        await touch("touchStart", 0.25);
+        await touch("touchMove", 0.995);
+        await touch("touchEnd");
+        assert.deepEqual(await state(), [true, 600, [600], [600], "10:00"], "touching the end must not restart playback");
+        await touch("touchStart", 0.18);
+        await page.locator("#playerFileNext").evaluate(button => button.click());
+        await sourceIs(page, "B");
+        await page.evaluate(() => { __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("timeupdate"); });
+        await touch("touchMove", 0.62);
+        await touch("touchEnd");
+        assert.deepEqual((await state()).slice(0, 3), [false, 73, [600, 73]], "an old touch cannot seek the next file");
+      } finally { await context.close(); }
+    });
+    if (realPlyr) await run("real Plyr direct drag cannot follow a file switch", async () => {
+      const page = await open();
+      try {
+        await page.evaluate(() => { __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("timeupdate"); });
+        const box = await page.locator('[data-plyr="seek"]').boundingBox();
+        await page.mouse.move(box.x + box.width * 0.2, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.locator("#playerFileNext").evaluate(button => button.click());
+        await sourceIs(page, "B");
+        await page.evaluate(() => { __emitMedia("loadedmetadata"); __emitMedia("canplay"); __emitMedia("timeupdate"); __playerHostVideo().pause(); });
+        await page.mouse.move(box.x + box.width * 0.85, box.y + box.height / 2);
+        await page.mouse.up();
+        assert.deepEqual(await page.evaluate(() => [__playerHostVideo().paused, __media.seeks, __progressSends.map(p => p.body.position)]),
+          [true, [31, 73], []], "a retired press cannot seek, save or resume the next file");
+      } finally { await page.close(); }
+    });
     if (realPlyr) await run("real Plyr YouTube-style playback chrome stays in sync", async () => {
       const page = await open();
       const remux = hold("B", info("B", { mode: "remux" }));

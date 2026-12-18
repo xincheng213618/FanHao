@@ -1251,6 +1251,9 @@ function configurePlyrForCurrentMode() {
     fullscreen: { container: ".player-stage" },
     iconUrl: "/vendor/plyr/plyr.svg",
     invertTime: false,
+    // Plyr normally seeks on every range input. Keep its UI and pause/resume
+    // behavior, but let the source-bound handler commit only the final time.
+    listeners: { seek: () => false },
     keyboard: { focused: true, global: false },
     tooltips: { controls: true, seek: directMode }
   });
@@ -1277,31 +1280,96 @@ function configurePlyrForCurrentMode() {
   placePlaybackBar();
 }
 
-// Plyr sets currentTime itself for pointer scrubbing and focused shortcuts.
-// Only a committed control operation is a seek. Loading a saved position also
-// fires seeking/seeked and must remain passive until playback actually starts.
+function formatPlyrTime(position) {
+  return formatPlaybackTime(position).padStart(5, "0");
+}
+
 function bindDirectSeekProgress(source) {
   const seek = player?.elements?.inputs?.seek;
   const container = player?.elements?.container;
   if (!seek || !container) return;
   const { signal } = source;
-  let edited = false;
-  function commit() {
-    if (source !== playbackSourceController || pendingSourcePosition !== null || !els.video.isConnected || els.video.readyState < 1) return;
-    saveSeekProgress(mediaPosition());
+  const video = els.video;
+  const clock = player.elements.display.currentTime;
+  const ready = () => source === playbackSourceController && pendingSourcePosition === null
+    && video.isConnected && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0;
+  seek.disabled = false;
+  let preview = null;
+  let touching = false;
+  function display(position, value) {
+    const elapsed = formatPlyrTime(position);
+    if (seek.value !== value) seek.value = value;
+    seek.style.setProperty("--value", `${value}%`);
+    seek.setAttribute("aria-valuenow", position);
+    seek.setAttribute("aria-valuetext", `${elapsed} / ${formatPlyrTime(video.duration)}`);
+    updatePlayerText(clock, elapsed);
   }
-  seek.addEventListener("input", () => { edited = true; }, { signal });
-  seek.addEventListener("change", () => {
-    if (!edited) return;
-    edited = false;
-    commit();
+  // Mouse coordinates have more precision than the range step on long files.
+  // Keyboard and touch input must never inherit a previous hover coordinate.
+  const clearPointer = () => seek.removeAttribute("seek-value");
+  seek.addEventListener("keydown", clearPointer, { signal });
+  seek.addEventListener("touchstart", () => {
+    touching = true;
+    clearPointer();
+  }, { capture: true, signal });
+  // RangeTouch dispatches synthetic input/change even for a touch that
+  // started on the previous file, where the same slider was still in use.
+  for (const type of ["touchmove", "touchend"]) {
+    seek.addEventListener(type, event => {
+      if (!touching) event.stopImmediatePropagation();
+      if (type === "touchend") touching = false;
+    }, { capture: true, signal });
+  }
+  seek.addEventListener("input", () => {
+    const percent = Number(seek.getAttribute("seek-value") ?? seek.value);
+    clearPointer();
+    if (!ready() || !Number.isFinite(percent)) return;
+    const position = Math.max(0, Math.min(1, percent / seek.max)) * video.duration;
+    preview = { position, value: seek.value };
+    display(position, seek.value);
   }, { signal });
+  // Pausing queues a timeupdate. Plyr may repaint the old frame after input.
+  for (const type of ["timeupdate", "seeking", "seeked"]) {
+    video.addEventListener(type, () => {
+      if (preview) display(preview.position, preview.value);
+    }, { signal });
+  }
+  function commitRange() {
+    if (!preview) return;
+    // RangeTouch can supply the final touch coordinate only on change.
+    const target = seek.value === preview.value ? preview.position : seek.valueAsNumber / seek.max * video.duration;
+    preview = null;
+    if (!ready()) return;
+    if (target >= video.duration) seek.removeAttribute("play-on-seeked");
+    seekTo(target);
+  }
+  seek.addEventListener("change", commitRange, { signal });
+  // Commit before Plyr resumes on mouseup. The subsequent change is a no-op.
+  seek.addEventListener("mouseup", commitRange, { capture: true, signal });
+  function cancel() {
+    touching = false;
+    const resume = seek.hasAttribute("play-on-seeked");
+    seek.removeAttribute("play-on-seeked");
+    clearPointer();
+    if (signal.aborted) {
+      // A direct-to-direct file switch reuses the same native range.
+      seek.disabled = true;
+      return;
+    }
+    if (!ready()) return;
+    if (preview) display(video.currentTime, String(video.currentTime / video.duration * seek.max));
+    preview = null;
+    if (resume) requestVideoPlayback();
+  }
+  seek.addEventListener("pointercancel", cancel, { signal });
+  seek.addEventListener("touchcancel", cancel, { signal });
+  signal.addEventListener("abort", cancel, { once: true });
   // The bundled player handles these in its container keydown listener.
   // It suppresses the range input events and ignores repeated number keys.
   container.addEventListener("keydown", event => {
-    if (!event.defaultPrevented || event.isComposing || event.keyCode === 229
+    if (!ready() || !event.defaultPrevented || event.isComposing || event.keyCode === 229
       || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight" || (!event.repeat && /^[0-9]$/.test(event.key))) commit();
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight" || (!event.repeat && /^[0-9]$/.test(event.key))) saveSeekProgress(mediaPosition());
   }, { signal });
 }
 

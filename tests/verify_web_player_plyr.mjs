@@ -22,7 +22,17 @@ if (!caseOption) {
   const playbackBridge = /  const currentPlayer = player;\n  player\.togglePlay = \(playing\) => \{[\s\S]*?\n  \};/;
   for (const negative of [
     {
-      name: "real Plyr direct progress Home", label: "native seek progress",
+      name: "real Plyr direct drag previews then seeks once while playing", label: "deferred drag seek",
+      marker: /    listeners: \{ seek: \(\) => false \},/,
+      failure: /dragging must not seek the decoder on every input/
+    },
+    {
+      name: "real Plyr direct progress Home", label: "range seek progress",
+      marker: /    saveSeekProgress\(target\);/,
+      failure: /a native Plyr seek must save the selected frame once/
+    },
+    {
+      name: "real Plyr direct progress ArrowRight", label: "focused shortcut progress",
       marker: /      if \(mode === "direct"\) bindDirectSeekProgress\(controller\);/,
       failure: /a native Plyr seek must save the selected frame once/
     },
