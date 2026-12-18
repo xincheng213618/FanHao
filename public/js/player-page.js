@@ -1284,6 +1284,50 @@ function formatPlyrTime(position) {
   return formatPlaybackTime(position).padStart(5, "0");
 }
 
+function preparePointerSeek(video, signal) {
+  let times = null;
+  const url = new URL(video.src, location.href);
+  function start() {
+    if (signal.aborted || video.src !== url.href || !Number.isFinite(video.duration)) return;
+    let worker;
+    try {
+      worker = new Worker(new URL("./player-keyframes-worker.js?v=20261218-01", import.meta.url));
+    } catch { return; }
+    const timer = window.setTimeout(stop, 10000);
+    function stop() {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      worker.terminate();
+    }
+    signal.addEventListener("abort", stop, { once: true });
+    worker.onerror = stop;
+    worker.onmessage = ({ data }) => {
+      if (!signal.aborted && video.src === url.href) times = data;
+      stop();
+    };
+    worker.postMessage({ url: url.href, duration: video.duration });
+  }
+  if (url.origin === location.origin && /\.(mp4|m4v)$/i.test(currentVideo?.ext || currentVideo?.name || "")) {
+    if (video.readyState >= 2) start();
+    else video.addEventListener("loadeddata", start, { once: true, signal });
+  }
+  return position => {
+    if (!times || position <= 0 || position >= video.duration) return position;
+    let lo = 0, hi = times.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (times[mid] < position) lo = mid + 1;
+      else hi = mid;
+    }
+    const before = times[lo - 1] ?? -Infinity, after = times[lo] ?? Infinity;
+    const key = position - before <= after - position ? before : after;
+    // Keep the tail reachable past the last sync sample. Inside a GOP use
+    // a 1 ms inset so time rounding cannot select the previous keyframe.
+    if (position - key > video.duration - position || key + 0.001 >= video.duration) return position;
+    return key === 0 ? 0 : key + 0.001;
+  };
+}
+
 function bindDirectSeekProgress(source) {
   const seek = player?.elements?.inputs?.seek;
   const container = player?.elements?.container;
@@ -1291,11 +1335,14 @@ function bindDirectSeekProgress(source) {
   const { signal } = source;
   const video = els.video;
   const clock = player.elements.display.currentTime;
+  const tooltip = player.elements.display.seekTooltip;
+  const pointerTime = preparePointerSeek(video, signal);
   const ready = () => source === playbackSourceController && pendingSourcePosition === null
     && video.isConnected && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0;
   seek.disabled = false;
   let preview = null;
   let touching = false;
+  let mouseDown = false;
   function display(position, value) {
     const elapsed = formatPlyrTime(position);
     if (seek.value !== value) seek.value = value;
@@ -1307,7 +1354,12 @@ function bindDirectSeekProgress(source) {
   // Mouse coordinates have more precision than the range step on long files.
   // Keyboard and touch input must never inherit a previous hover coordinate.
   const clearPointer = () => seek.removeAttribute("seek-value");
+  seek.addEventListener("mousedown", event => { mouseDown = event.button === 0; }, { signal });
   seek.addEventListener("keydown", clearPointer, { signal });
+  player.elements.progress?.addEventListener("mousemove", () => {
+    const percent = parseFloat(tooltip?.style.left);
+    if (ready() && Number.isFinite(percent)) updatePlayerText(tooltip, formatPlyrTime(pointerTime(percent / 100 * video.duration)));
+  }, { signal });
   seek.addEventListener("touchstart", () => {
     touching = true;
     clearPointer();
@@ -1324,8 +1376,10 @@ function bindDirectSeekProgress(source) {
     const percent = Number(seek.getAttribute("seek-value") ?? seek.value);
     clearPointer();
     if (!ready() || !Number.isFinite(percent)) return;
-    const position = Math.max(0, Math.min(1, percent / seek.max)) * video.duration;
-    preview = { position, value: seek.value };
+    const pointer = mouseDown || touching;
+    const raw = Math.max(0, Math.min(1, percent / seek.max)) * video.duration;
+    const position = pointer ? pointerTime(raw) : raw;
+    preview = { position, value: seek.value, pointer };
     display(position, seek.value);
   }, { signal });
   // Pausing queues a timeupdate. Plyr may repaint the old frame after input.
@@ -1335,9 +1389,14 @@ function bindDirectSeekProgress(source) {
     }, { signal });
   }
   function commitRange() {
+    mouseDown = false;
     if (!preview) return;
     // RangeTouch can supply the final touch coordinate only on change.
-    const target = seek.value === preview.value ? preview.position : seek.valueAsNumber / seek.max * video.duration;
+    let target = preview.position;
+    if (seek.value !== preview.value) {
+      const raw = seek.valueAsNumber / seek.max * video.duration;
+      target = preview.pointer ? pointerTime(raw) : raw;
+    }
     preview = null;
     if (!ready()) return;
     if (target >= video.duration) seek.removeAttribute("play-on-seeked");
@@ -1348,6 +1407,7 @@ function bindDirectSeekProgress(source) {
   seek.addEventListener("mouseup", commitRange, { capture: true, signal });
   function cancel() {
     touching = false;
+    mouseDown = false;
     const resume = seek.hasAttribute("play-on-seeked");
     seek.removeAttribute("play-on-seeked");
     clearPointer();

@@ -14,8 +14,27 @@ const publicRoot = path.join(root, "public");
 const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
 assert(executablePath, "Chrome or Edge required for the private player fixture");
 
+// Tail moov, two frame rates, signed composition offsets and a leading trim.
+// No encoded media is needed to exercise the real range reader in a Worker.
+function syntheticKeyframeFile() {
+  const words = (...values) => {
+    const b = Buffer.alloc(values.length * 4);
+    values.forEach((v, i) => b.writeUInt32BE(v >>> 0, i * 4));
+    return b;
+  };
+  const box = (type, ...parts) => Buffer.concat([words(8 + parts.reduce((n, b) => n + b.length, 0)), Buffer.from(type), ...parts]);
+  const tables = box("stbl",
+    box("stts", words(0, 2, 6000, 1500, 9000, 1000)),
+    box("stss", words(0, 60, ...Array.from({ length: 60 }, (_, i) => 1 + 250 * i))),
+    box("ctts", words(1 << 24, 2, 6000, 3000, 9000, -3000)));
+  const track = box("trak", box("edts", box("elst", words(0, 1, 600000, 3000, 65536))),
+    box("mdia", box("mdhd", words(0, 0, 0, 30000)), box("hdlr", words(0, 0), Buffer.from("vide")), box("minf", tables)));
+  return Buffer.concat([box("mdat", Buffer.alloc(128 * 1024)), box("moov", box("mvhd", words(0, 0, 0, 1000)), track)]);
+}
+
 export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrides = {}, casePattern = "", realPlyr = false } = {}) {
   const held = new Set(), faults = [], writes = [];
+  let seekFixture;
   const progressReceivers = new Set();
   const waitForProgressWrite = predicate => new Promise((resolve, reject) => {
     const receiver = { predicate, resolve: write => { clearTimeout(receiver.timer); resolve(write); } };
@@ -99,6 +118,18 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       if (url.pathname === "/api/works/fixture-work/subtitles") {
         const id = url.searchParams.get("videoId");
         json({ tracks: realPlyr ? [{ id: `sub-${id}`, url: "/synthetic/subtitle.vtt", label: "Synthetic 中文", language: "zh", autoSelect: true }] : [] }); return;
+      }
+      if (seekFixture && /^\/synthetic\/[ABC]$/.test(url.pathname)) {
+        const match = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
+        assert(match, "the index reader must bound every read");
+        const { data, ranges } = seekFixture;
+        const start = Number(match[1]), end = Math.min(data.length - 1, Number(match[2]));
+        ranges.push([start, end]);
+        if (url.pathname.endsWith("/C")) { res.writeHead(200); res.end("range unsupported"); return; }
+        const etag = url.pathname.endsWith("/B") && start ? '"changed"' : '"same"';
+        res.writeHead(206, { "Content-Type": "video/mp4", "Content-Range": "bytes " + start + "-" + end + "/" + data.length,
+          "Content-Length": end - start + 1, ETag: etag });
+        res.end(data.subarray(start, end + 1)); return;
       }
       if (url.pathname === "/synthetic/subtitle.vtt") { res.writeHead(200, { "content-type": "text/vtt" }); res.end("WEBVTT\n\n00:00:00.000 --> 00:10:00.000\nSynthetic subtitle\n"); return; }
       if (url.pathname.startsWith("/api/")) { faults.push(`unexpected API ${req.method} ${url.pathname}`); json({}, 404); return; }
@@ -581,6 +612,62 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         } finally { await page.close(); }
       });
     }
+    if (realPlyr) await run("real Plyr keyframes snap only pointer seeks and reject changed ranges", async () => {
+      const context = await browser.newContext({ hasTouch: true });
+      seekFixture = { data: syntheticKeyframeFile(), ranges: [] };
+      try {
+        const page = await open(true, "", { context, beforeNavigate: page => page.addInitScript(() => {
+          window.__indexes = [];
+          window.Worker = class extends Worker {
+            constructor(...args) {
+              super(...args);
+              this.addEventListener("message", ({ data }) => __indexes.push(data?.length ?? null));
+            }
+          };
+        }) });
+        const ready = async expected => {
+          await page.evaluate(() => {
+            __emitMedia("loadedmetadata"); __emitMedia("loadeddata"); __emitMedia("canplay"); __emitMedia("timeupdate");
+          });
+          await page.waitForFunction(n => __indexes.length >= n, expected.length, { timeout: 5000 });
+          assert.deepEqual(await page.evaluate(() => __indexes), expected);
+        };
+        const seek = page.locator('[data-plyr="seek"]');
+        const time = () => page.evaluate(() => __playerHostVideo().currentTime);
+        await ready([60]);
+        assert.equal(await time(), 31, "resume stays precise");
+        assert.equal(seekFixture.ranges.length, 2, "skip the payload between the first header and the tail index");
+        assert.equal(seekFixture.ranges[1][0], 128 * 1024 + 8);
+        const box = await seek.boundingBox(), x = f => box.x + box.width * f, y = box.y + box.height / 2;
+        await page.mouse.click(x(0.64), y);
+        const target = 300 + 2500 / 30 - 0.2;
+        assert(Math.abs(await time() - target) < 0.002, "click uses presentation timestamps including the edit");
+        assert.equal(await page.evaluate(() => __progressSends.at(-1).body.position), await time());
+        const snapped = await time();
+        await seek.press("ArrowRight");
+        assert.equal(await time(), snapped + 10, "focused keyboard seek stays precise");
+        await page.locator("#playerTimeJumpButton").click();
+        const input = page.getByRole("dialog", { name: "跳到时间", exact: true }).getByLabel("播放位置", { exact: true });
+        await input.fill("1:23.5"); await input.press("Enter");
+        assert.equal(await time(), 83.5, "manual time input stays precise");
+        await page.mouse.move(x(0.3), y);
+        await page.mouse.down();
+        await page.mouse.move(x(0.12), y, { steps: 6 });
+        assert.equal(await time(), 83.5);
+        await page.mouse.up();
+        assert(Math.abs(await time() - 75) < 0.002, "drag can snap forward to the closer keyframe");
+        await page.touchscreen.tap(x(0.17), y);
+        assert(Math.abs(await time() - 100) < 0.002, "touch snaps to the nearest keyframe");
+        for (const id of ["B", "C"]) {
+          await choose(page, id); await sourceIs(page, id);
+          await ready(id === "B" ? [60, null] : [60, null, null]);
+          const next = await seek.boundingBox();
+          await page.mouse.click(next.x + next.width * 0.64, next.y + next.height / 2);
+          assert(Math.abs(await time() - target) > 0.1 && Math.abs(await time() - 384) < 3,
+            "unusable index must fall back without reusing the previous file's times");
+        }
+      } finally { seekFixture = null; await context.close(); }
+    });
     if (realPlyr) await run("real Plyr direct drag touch cancel and release at the end", async () => {
       const context = await browser.newContext({ hasTouch: true, viewport: { width: 390, height: 820 } });
       try {
