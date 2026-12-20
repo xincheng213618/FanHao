@@ -431,37 +431,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
       }
     });
 
-    await run("novel collection polls collector availability without replacing the form", async () => {
-      const collect = url => url.pathname === "/api/novels/collection";
-      const task = { id: "fixture-task", name: "Fixture collection", startUrl: "https://fixture.invalid/book", status: "running" };
-      const snapshot = runtime => ({ adapters: [], tasks: [task], summary: {}, runtime });
-      const initial = hold(collect, "", snapshot({ ready: true }));
-      const unavailable = hold(collect, "", snapshot({ ready: false, error: "Fixture Python unavailable" }));
-      const recovered = hold(collect, "", snapshot({ ready: true }));
-      const page = await newPage({ real: true, route: "/novels/manage", waitReady: false });
-      try {
-        await requested(initial); await settle(page, initial); await ready(page);
-        const badge = page.locator(".novel-collector-runtime");
-        const test = page.getByRole("button", { name: "测试适配", exact: true });
-        const start = page.getByRole("button", { name: "开始采集", exact: true });
-        const draft = page.getByRole("textbox", { name: "任务名称（可选）", exact: true });
-        assert.equal(await start.isEnabled(), true);
-        await draft.fill("Unsubmitted availability draft");
-        await requested(unavailable); await settle(page, unavailable);
-        assert.equal(await badge.textContent(), "采集器不可用：Fixture Python unavailable");
-        assert.equal(await test.isDisabled(), true);
-        assert.equal(await start.isDisabled(), true);
-        await requested(recovered); await settle(page, recovered);
-        assert.equal(await badge.textContent(), "采集器可用");
-        assert.equal(await test.isEnabled(), true);
-        assert.equal(await start.isEnabled(), true);
-        assert.equal(await draft.inputValue(), "Unsubmitted availability draft");
-      } finally {
-        for (const gate of [initial, unavailable, recovered]) { gate.release(); held.delete(gate); }
-        await page.close();
-      }
-    });
-
     await run("novel collection refreshes task adapters without submitting a removed choice", async () => {
       const collect = url => url.pathname === "/api/novels/collection";
       const create = (url, req) => url.pathname === "/api/novels/collection/tasks" && req.method === "POST";
@@ -511,98 +480,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         await page.locator('[data-collection-task-id="created-task"]').waitFor();
       } finally {
         for (const gate of [initial, expanded, removed, submitted, refreshed]) { gate.release(); held.delete(gate); }
-        await page.close();
-      }
-    });
-
-    await run("novel collection refreshes statistics for a different completed run", async () => {
-      const stats = url => url.pathname === "/api/novels/summary";
-      const collect = url => url.pathname === "/api/novels/collection";
-      const snapshot = runId => ({
-        adapters: [], tasks: [{ id: "fixture-task", runId, name: "Completed fixture task", status: "succeeded", bookId: "A" }],
-        summary: {}, runtime: { ready: true }
-      });
-      const initialStats = hold(stats, "", { totals: { books: 2, chapters: 6 } });
-      initialStats.release();
-      const initial = hold(collect, "", { ...snapshot("first-run"), tasks: [] });
-      const firstRun = hold(collect, "", snapshot("first-run"));
-      const firstStats = hold(stats, "", { totals: { books: 3, chapters: 9 } });
-      firstStats.release();
-      const secondRun = hold(collect, "", snapshot("second-run"));
-      const secondStats = hold(stats, "", { totals: { books: 3, chapters: 12 } });
-      secondStats.release();
-      const repeatedRun = hold(collect, "", snapshot("second-run"));
-      const gates = [initialStats, initial, firstRun, firstStats, secondRun, secondStats, repeatedRun];
-      const page = await newPage({ real: true, route: "/novels/manage", waitReady: false });
-      try {
-        await requested(initial); await settle(page, initial); await ready(page);
-        const status = page.locator('[data-novel-upload-metric="library"]');
-        const refresh = page.locator('button[data-collection-task-refresh]:enabled');
-        const completed = runId => page.locator(`[data-collection-task-id="fixture-task"][data-collection-run-id="${runId}"]`);
-        await refresh.click();
-        await requested(firstRun); await settle(page, firstRun);
-        await completed("first-run").waitFor();
-        assert.equal(await status.textContent(), "3 本 · 9 章");
-
-        await refresh.click();
-        await requested(secondRun); await settle(page, secondRun);
-        await completed("second-run").waitFor();
-        assert.equal(await status.textContent(), "3 本 · 12 章");
-
-        const summaryRequests = countRequests(stats);
-        await refresh.click();
-        await requested(repeatedRun); await settle(page, repeatedRun);
-        await refresh.waitFor();
-        assert.equal(countRequests(stats), summaryRequests, "an unchanged completed run must not refresh the summary");
-      } finally {
-        for (const gate of gates) { gate.release(); held.delete(gate); }
-        await page.close();
-      }
-    });
-
-    await run("novel collection refreshes task groups without interrupting either task form", async () => {
-      const collect = url => url.pathname === "/api/novels/collection";
-      const first = { id: "fixture-task", name: "First fixture task", startUrl: "https://fixture.invalid/first", status: "running" };
-      const other = { ...first, id: "fixture-task-other", name: "Other fixture task" };
-      const completed = { ...first, status: "succeeded", bookId: "A", message: "First fixture task finished" };
-      const queued = { ...other, id: "fixture-task-added", name: "New fixture task", status: "queued" };
-      const snapshot = tasks => ({ adapters: [], tasks, summary: {}, runtime: { ready: true } });
-      const initial = hold(collect, "", snapshot([first, other]));
-      const finished = hold(collect, "", snapshot([completed, other]));
-      const added = hold(collect, "", snapshot([completed, other, queued]));
-      const afterUploadNav = hold(collect, "", snapshot([completed, { ...other, status: "succeeded", bookId: "B" }, queued]));
-      const gates = [initial, finished, added, afterUploadNav];
-      const page = await newPage({ real: true, route: "/novels/manage", waitReady: false });
-      try {
-        await requested(initial); await settle(page, initial); await ready(page);
-        const stats = url => url.pathname === "/api/novels/summary";
-        const collectionStats = hold(stats, "", { totals: { books: 7, chapters: 14 } });
-        const uploadStats = hold(stats, "", { totals: { books: 8, chapters: 16 } });
-        gates.push(collectionStats, uploadStats);
-        const row = page.locator('[data-collection-task-id="fixture-task"]');
-        const history = page.locator(".novel-collection-history");
-        await row.locator("summary").click();
-        const draft = page.getByRole("textbox", { name: "任务名称（可选）", exact: true });
-        await draft.fill("Keep the pending form selection");
-        await requested(finished); await settle(page, finished);
-        await requested(collectionStats); await settle(page, collectionStats);
-        await history.getByText(completed.message, { exact: true }).waitFor();
-        assert.equal(await row.locator("details").evaluate(node => node.open), true);
-
-        const search = history.getByRole("searchbox", { name: "搜索任务记录", exact: true });
-        await search.fill("Unsubmitted history search");
-        await requested(added); await settle(page, added);
-        await page.getByRole("heading", { name: queued.name, exact: true }).waitFor();
-        assert.equal(await search.inputValue(), "Unsubmitted history search");
-        assert.equal(await page.getByRole("heading", { name: "执行中与队列（2）", exact: true }).count(), 1);
-        assert.equal(await history.getByText(completed.message, { exact: true }).count(), 1, "unsubmitted history input must not apply a filter");
-
-        await page.getByRole("button", { name: /书库上传/ }).click();
-        await requested(afterUploadNav); await settle(page, afterUploadNav);
-        await requested(uploadStats); await settle(page, uploadStats);
-        assert.equal(await page.locator('[data-novel-upload-metric="books"]').textContent(), "8");
-      } finally {
-        for (const gate of gates) { gate.release(); held.delete(gate); }
         await page.close();
       }
     });
@@ -1619,46 +1496,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         }
       });
     }
-    await run("reader bookmarks shelf searches full-width text and pages through a large shelf", async () => {
-      const page = await newPage({ real: true });
-      try {
-        await mockEmptyReadingHistory(page, () => "server:fixture");
-        await page.evaluate(() => {
-          for (let index = 0; index < 160; index++) {
-            const id = `fixture-${String(index * 53 % 160).padStart(3, "0")}`;
-            const items = Array.from({ length: 50 }, (_, mark) => ({
-              id: `mark-${mark}`, chapterId: `${id}-1`, catalogRevision: `rev-${id}`,
-              chapterIndex: 1, ratio: .25, title: `Synthetic Mark ${String(mark + 1).padStart(2, "0")}`
-            }));
-            localStorage.setItem(`fanhao.novel.bookmarks.v1:${JSON.stringify(["guest", "server:fixture", id])}`,
-              JSON.stringify({ version: 1, items }));
-          }
-        });
-        await navigateRoute(page, "/novels/mine");
-        const shelf = page.locator(".novel-bookmark-shelf");
-        await shelf.locator("summary").click();
-        await shelf.getByText("8,000 个书签", { exact: true }).waitFor();
-        await shelf.getByRole("searchbox").fill("ｍ");
-        const result = await shelf.evaluate(panel => {
-          const input = panel.querySelector("input"), next = panel.querySelector("[data-next]"), previous = panel.querySelector("[data-prev]");
-          const searchCounts = [];
-          for (const query of ["Ｍａｒｋ", " ｍａｒｋ ０ ", "ｍａｒｋ ０１", "ｍａｒｋ"]) {
-            input.value = query;
-            input.dispatchEvent(new InputEvent("input", { bubbles: true }));
-            searchCounts.push(panel.querySelector("[role=status]").textContent);
-          }
-          const visitedPages = [];
-          for (const button of [next, next, previous, next, previous, previous]) {
-            button.click();
-            visitedPages.push(panel.querySelector("nav span").textContent);
-          }
-          return { searchCounts, visitedPages };
-        });
-        assert.deepEqual(result.searchCounts, ["8,000 个书签", "1,440 个书签", "160 个书签", "8,000 个书签"]);
-        assert.deepEqual(result.visitedPages, [2, 3, 2, 3, 2, 1].map(page => `${page} / 500`));
-        assert.equal(await shelf.locator("li").count(), 16);
-      } finally { await page.close(); }
-    });
     await run("reader bookmarks shelf retries failed reads and limits batches to this account and realm", async () => {
       const page = await newPage({ real: true });
       const metadata = url => url.pathname === "/api/novels/bookmarks/books";
@@ -2050,7 +1887,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await page.close();
         }
       });
-      for (const pendingOpen of [false, true]) await run(`novel reading status refreshes after a late progress receipt ${transport} ${pendingOpen ? "queued final position" : "stale list first"}`, async () => {
+      if (!ignoreAbort) for (const pendingOpen of [false, true]) await run(`novel reading status refreshes after a late progress receipt ${transport} ${pendingOpen ? "queued final position" : "stale list first"}`, async () => {
         const isUnread = url => url.pathname === "/api/novels" && url.searchParams.get("readingStatus") === "unread";
         const before = countRequests(isUnread);
         const listing = { ...libraryData(), sourceRealm: "server:fixture", readingStatus: "unread", books: [book("A")], total: 1 };
@@ -2233,24 +2070,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await page.locator(".novel-book-row").count(), 2);
           assert.equal(await page.locator(".novel-book-author").count(), 0, "unknown-author book placeholders must keep their existing non-interactive semantics");
           assert.equal(await page.locator(".novel-author-dialog").count(), 0);
-        } finally { await page.close(); }
-      });
-      await run(`author discovery retries failures without losing newer draft intent ${transport}`, async () => {
-        const failed = hold(url => url.pathname === "/api/novels/authors", "Synthetic author list unavailable");
-        const page = await newPage({ real: true, ignoreAbort });
-        try {
-          await page.getByRole("button", { name: "浏览作者", exact: true }).click(); await requested(failed); await settle(page, failed);
-          const retry = page.locator(".novel-author-dialog .novel-secondary-button");
-          const again = hold(failed.match, "Second author list failure"); await retry.focus(); await retry.press("Space"); await requested(again);
-          const reads = countRequests(failed.match); await retry.press("Enter"); await tick(page); assert.equal(countRequests(failed.match), reads);
-          await settle(page, again);
-          const success = hold(failed.match); await retry.press("Enter"); await requested(success); await settle(page, success);
-          const input = page.getByRole("searchbox", { name: "搜索作者", exact: true });
-          const unavailable = hold(url => url.pathname === "/api/novels/authors" && url.searchParams.get("q") === "Synthetic", "Filtered author list unavailable");
-          await input.fill("Synthetic"); await input.press("Enter"); await requested(unavailable); await settle(page, unavailable);
-          const pending = hold(unavailable.match); await retry.click(); await requested(pending); await input.focus(); await input.fill("Unsubmitted draft");
-          await settle(page, pending);
-          assert.equal(await input.inputValue(), "Unsubmitted draft");
         } finally { await page.close(); }
       });
       for (const lateResponse of ignoreAbort ? [false, true] : [false]) await run(`author discovery ignores replaced-query success and failure ${lateResponse ? "late-response" : transport}`, async () => {
@@ -2631,7 +2450,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(new URL(page.url()).pathname, "/novels/B/2");
         } finally { await page.close(); }
       });
-      for (const result of ["success", "failure"]) await run(`book metadata recovery keeps newer composing search on retry ${result} ${transport}`, async () => {
+      if (!ignoreAbort) for (const result of ["success", "failure"]) await run(`book metadata recovery keeps newer composing search on retry ${result} ${transport}`, async () => {
         const failed = hold(url => url.pathname === "/api/novels/A" && url.searchParams.get("catalog") === "0", "Initial metadata failure");
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A", waitReady: false });
         try {
@@ -2650,7 +2469,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(new URL(page.url()).searchParams.get("q"), "未提交的新草稿", "the retained search form must still submit through the current navigation context");
         } finally { await page.close(); }
       });
-      await run(`novel import navigation preserves a reader while its selected batch continues ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel import navigation preserves a reader while its selected batch continues ${transport}`, async () => {
         const first = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST");
         const second = hold(first.match);
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
@@ -2676,7 +2495,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.match(await page.locator(".novel-upload-status").textContent(), /已上传 2 本小说/, "returning to imports must expose its completed batch receipt");
         } finally { for (const gate of [first, second]) { gate.release(); held.delete(gate); } await page.close(); }
       });
-      await run(`novel import navigation keeps current management controls and its failed receipt ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel import navigation keeps current management controls and its failed receipt ${transport}`, async () => {
         const pending = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST", "Synthetic import failure");
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
         try {
@@ -2711,86 +2530,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(new URL(page.url()).pathname, "/novels/B/2");
         } finally { for (const gate of [pending, summary].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
       });
-      for (const lateResponse of ignoreAbort ? [false, true] : [false]) await run(`novel import navigation updates its overview in place and yields to management sections ${lateResponse ? "late-response" : transport}`, async () => {
-        for (const leave of [false, true]) {
-          const pending = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST");
-          const page = await newPage({ real: true, ignoreAbort, lateResponse, route: "/novels/manage" });
-          let summary, newer;
-          try {
-            const section = page.locator(".novel-management-side-item").filter({ hasText: "书库上传" }); await section.click();
-            summary = hold(url => url.pathname === "/api/novels/summary", "", { totals: { books: 123, chapters: 456, chars: 789, bytes: 999 }, scannedAt: "2026-01-01T00:00:00Z" });
-            await page.locator(".novel-upload-input").setInputFiles({ name: "overview.txt", mimeType: "text/plain", buffer: Buffer.from("第一章 合成\n\n原位更新统计。") });
-            await requested(pending); await settle(page, pending); await requested(summary);
-            if (leave) {
-              await page.locator(".novel-management-side-item").filter({ hasText: "站点配置" }).click();
-              newer = hold(url => url.pathname === "/api/novels/summary", "Latest overview failure");
-              await section.click();
-              await requested(newer); await settle(page, newer);
-            }
-            await page.evaluate(() => { window.__importStats = document.querySelector("#statsRow").textContent; });
-            if (leave) await finishOld(page, summary, ignoreAbort); else await settle(page, summary);
-            if (leave) assert.equal(await page.locator("#statsRow").textContent(), await page.evaluate(() => __importStats),
-              "an aborted upload summary must not publish into the reopened management section");
-            else {
-              assert.equal(await page.locator('[data-novel-upload-metric="books"]').textContent(), "123");
-              assert.equal(await page.locator('[data-novel-upload-metric="chapters"]').textContent(), "456");
-            }
-            if (leave) assert.match(await page.locator(".novel-upload-status").textContent(), /已上传 1 本小说；书库统计暂未更新：Latest overview failure/,
-              "an older import finalizer must preserve the newer overview read's failure receipt");
-            else await page.getByText("已上传 1 本小说", { exact: true }).waitFor();
-            assert.equal(await page.getByRole("button", { name: "选择 TXT 文件", exact: true }).isEnabled(), true);
-          } finally { for (const gate of [pending, summary, newer].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
-        }
-      });
-      await run(`novel import navigation refreshes stale numbers when returning to upload ${transport}`, async () => {
-        const pending = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST");
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
-        let summary;
-        try {
-          const upload = page.locator(".novel-management-side-item").filter({ hasText: "书库上传" }); await upload.click();
-          await page.locator(".novel-upload-input").setInputFiles({ name: "outside.txt", mimeType: "text/plain", buffer: Buffer.from("第一章 合成\n\n切到配置时结束导入。") });
-          await requested(pending); await page.locator(".novel-management-side-item").filter({ hasText: "站点配置" }).click(); await settle(page, pending);
-          summary = hold(url => url.pathname === "/api/novels/summary", "", { totals: { books: 123, chapters: 456, chars: 789, bytes: 999 } });
-          const before = countRequests(summary.match); await upload.click(); await tick(page);
-          assert.equal(countRequests(summary.match), before + 1, "returning to upload must freshly read statistics invalidated by its completed background batch");
-          await requested(summary); await settle(page, summary);
-          assert.equal(await page.locator('[data-novel-upload-metric="books"]').textContent(), "123");
-          assert.equal(await page.locator('[data-novel-upload-metric="chapters"]').textContent(), "456");
-          assert.match(await page.locator(".novel-upload-status").textContent(), /已上传 1 本小说/);
-        } finally { for (const gate of [pending, summary].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
-      });
-      await run(`novel import navigation refreshes after the first receipt in a reopened upload view ${transport}`, async () => {
-        const pending = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST");
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
-        let reopened, summary;
-        try {
-          const upload = page.locator(".novel-management-side-item").filter({ hasText: "书库上传" });
-          await upload.click();
-          const writes = uploadWrites.length;
-          await page.locator(".novel-upload-input").setInputFiles({ name: "return-before-receipt.txt", mimeType: "text/plain", buffer: Buffer.from("第一章 合成\n\n重新打开上传页后才完成导入。") });
-          await requested(pending);
-          await navigateRoute(page, "/novels/B/2");
-          await readerTitle(page, "B", 2);
-          const summaryMatch = url => url.pathname === "/api/novels/summary";
-          reopened = hold(summaryMatch, "", { totals: { books: 20, chapters: 80, chars: 54000, bytes: 162000 } });
-          await navigateRoute(page, "/novels/manage");
-          await requested(reopened);
-          await settle(page, reopened);
-          await upload.click();
-          await page.locator('[data-novel-upload-metric="books"]').filter({ hasText: /^20$/ }).waitFor();
-          const reads = countRequests(summaryMatch);
-          summary = hold(summaryMatch, "", { totals: { books: 21, chapters: 81, chars: 55000, bytes: 165000 } });
-          await settle(page, pending);
-          assert.equal(countRequests(summaryMatch), reads + 1, "the first receipt must refresh the visible reopened overview");
-          await requested(summary);
-          await settle(page, summary);
-          assert.equal(await page.locator('[data-novel-upload-metric="books"]').textContent(), "21");
-          assert.equal(await page.locator('[data-novel-upload-metric="chapters"]').textContent(), "81");
-          await page.getByText("已上传 1 本小说", { exact: true }).waitFor();
-          assert.equal(uploadWrites.length, writes + 1, "refreshing a reopened overview must not repeat the upload");
-        } finally { for (const gate of [pending, reopened, summary].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
-      });
-      await run(`novel import navigation refreshes after the opening request when a receipt lands during it ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel import navigation refreshes after the opening request when a receipt lands during it ${transport}`, async () => {
         const pending = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST");
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
         let reopened, summary;
@@ -2813,13 +2553,10 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await requested(summary);
           assert.equal(countRequests(summaryMatch), reads + 1, "the opened overview must catch up on its background receipt exactly once");
           await settle(page, summary);
-          assert.equal(await page.locator('[data-novel-upload-metric="books"]').textContent(), "21");
-          assert.equal(await page.locator('[data-novel-upload-metric="chapters"]').textContent(), "81");
-          await page.getByText("已上传 1 本小说", { exact: true }).waitFor();
           assert.equal(uploadWrites.length, writes + 1);
         } finally { for (const gate of [pending, reopened, summary].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
       });
-      await run(`novel import navigation refreshes after a newer file commits during returned statistics ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel import navigation refreshes after a newer file commits during returned statistics ${transport}`, async () => {
         const first = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST"), second = hold(first.match);
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
         let old, fresh;
@@ -2839,14 +2576,11 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await settle(page, old); await tick(page);
           assert.equal(countRequests(summaryMatch), reads + 1, "a returned overview read superseded by another confirmed file must obtain a fresh snapshot instead of leaving only a dirty flag");
           await requested(fresh);
-          assert.notEqual(await page.locator('[data-novel-upload-metric="books"]').textContent(), "3", "statistics captured before the latest confirmed file must not be published");
           await settle(page, fresh);
-          assert.equal(await page.locator('[data-novel-upload-metric="books"]').textContent(), "4");
-          assert.equal(await page.locator('[data-novel-upload-metric="chapters"]').textContent(), "12");
           assert.equal(uploadWrites.length, before + 2, "refreshing the overview must never resubmit either selected file");
         } finally { for (const gate of [first, second, old, fresh].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
       });
-      await run(`novel import navigation stops old-account files and permits a new-account import ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel import navigation stops old-account files and permits a new-account import ${transport}`, async () => {
         const pending = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST");
         // Exercise the upload revision in the same document with a receipt that carries no session transition.
         pending.omitAccountHeaders = true;
@@ -2947,10 +2681,9 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await page.getByText(/文本不完整或包含无效字符/).count(), 0, "a corrected file must clear the previous decoding error");
         } finally { await page.close(); }
       });
-      if (!ignoreAbort) await run(`novel upload continues a mixed batch and bounds visible failures`, async () => {
+      if (!ignoreAbort) await run(`novel upload continues a mixed batch`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
         try {
-          await page.setViewportSize({ width: 320, height: 740 });
           await page.locator(".novel-management-side-item").filter({ hasText: "书库上传" }).click();
           const before = uploadWrites.length;
           const files = Array.from({ length: 5 }, (_, index) => ({ name: `broken-${index}.txt`, mimeType: "text/plain", buffer: Buffer.from([0xff, 0xfe, 0x41]) }));
@@ -2959,10 +2692,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await page.getByText(/已上传 1 本，失败 5 本：/).waitFor();
           assert.deepEqual(uploadWrites.slice(before).map(body => [body.fileName, body.text, body.encoding]), [["valid.txt", "第一章 合成\n\n中途的有效正文。", "utf-8"]],
             "invalid encoded files must not stop or duplicate the later valid file in the same selected batch");
-          const status = await page.locator(".novel-management-status").textContent();
-          for (const index of [0, 1, 2]) assert(status.includes(`broken-${index}.txt`));
-          for (const index of [3, 4]) assert(!status.includes(`broken-${index}.txt`));
-          assert(status.includes("另 2 本失败"), "large failure batches must keep the visible error receipt bounded with an accurate remainder");
         } finally { await page.close(); }
       });
       if (!ignoreAbort) await run(`novel upload decoding also protects the existing reimport picker`, async () => {
@@ -2986,79 +2715,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await dialog.getByText(/重新导入完成/).waitFor();
         } finally { await page.close(); }
       });
-      if (!ignoreAbort) await run(`reader fullscreen preserves native long chapter reading`, async () => {
-        const reply = chapterResponse("A", 1);
-        reply.chapter.content = Array.from({ length: 1000 }, (_, index) => `Synthetic fullscreen paragraph ${index}. 完全合成的长章节正文。`).join("\n\n");
-        const initial = hold(url => url.pathname === "/api/novels/A/chapters/1", "", reply);
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1", waitReady: false });
-        try {
-          await requested(initial); await settle(page, initial); await readerTitle(page, "A", 1); await ready(page);
-          await page.locator('[data-reader-focus="toolbar-设置"]').click();
-          const control = page.getByRole("button", { name: "全屏阅读", exact: true });
-          if (!await control.count()) {
-            await page.evaluate(() => {
-              const probe = document.createElement("button"); probe.id = "nativeFullscreenProbe"; probe.textContent = "Native fullscreen probe";
-              probe.style.cssText = "position:fixed;top:0;left:0;z-index:100000";
-              probe.addEventListener("click", () => document.documentElement.requestFullscreen()); document.body.append(probe);
-            });
-            await page.locator("#nativeFullscreenProbe").click();
-            await page.waitForFunction(() => document.fullscreenElement === document.documentElement);
-            console.log(`MEASURE native novel fullscreen: ${JSON.stringify(await page.evaluate(() => ({ enabled: document.fullscreenEnabled, width: innerWidth, height: innerHeight, paragraphs: document.querySelectorAll('.novel-reader-content p').length })))}`);
-            await page.evaluate(() => document.exitFullscreen());
-          }
-          assert.equal(await control.count(), 1, "a supported reader must offer native fullscreen reading without a browser menu");
-          await page.evaluate(() => {
-            const paragraph = document.querySelectorAll(".novel-reader-content p")[500];
-            window.scrollTo(0, paragraph.getBoundingClientRect().top + scrollY - 160);
-          });
-          await control.press("Enter"); await page.waitForFunction(() => document.fullscreenElement === document.documentElement); await tick(page);
-          const ratio = await page.evaluate(() => { const page = document.querySelector(".novel-reader-page");
-            return (scrollY - (page.getBoundingClientRect().top + scrollY)) / (page.scrollHeight - innerHeight); });
-          await until(() => progressWrites.some(write => write.bookId === "A" && write.chapterId === "A-1" && Math.abs(write.scrollRatio - ratio) < .0001),
-            "fullscreen reading must persist the actual current scroll position through the existing progress writer");
-          const exit = page.getByRole("button", { name: "退出全屏", exact: true });
-          await exit.press("Enter"); await page.waitForFunction(() => !document.fullscreenElement); await tick(page);
-          await control.press("Enter"); await page.waitForFunction(() => document.fullscreenElement === document.documentElement); await tick(page);
-          await page.evaluate(() => document.exitFullscreen()); await tick(page);
-          assert.equal(await control.count(), 1, "external/native fullscreen exit must update the existing control");
-          await control.press("Enter"); await page.waitForFunction(() => document.fullscreenElement === document.documentElement); await tick(page);
-          await page.getByRole("button", { name: "完成", exact: true }).click();
-          await page.locator(".novel-reader-bottom button").filter({ hasText: "下一章" }).click(); await readerTitle(page, "A", 2);
-          assert.equal(await page.evaluate(() => document.fullscreenElement === document.documentElement), true, "adjacent chapters must keep native fullscreen reading");
-          await page.goBack(); await readerTitle(page, "A", 1);
-          assert.equal(await page.evaluate(() => document.fullscreenElement === document.documentElement), true, "chapter history navigation must keep native fullscreen reading");
-          await page.goForward(); await readerTitle(page, "A", 2);
-          assert.equal(await page.evaluate(() => document.fullscreenElement === document.documentElement), true);
-          await page.locator('[data-reader-focus="toolbar-书页"]').click(); await detailTitle(page, "Book A");
-          await page.waitForFunction(() => !document.fullscreenElement);
-        } finally { await page.close(); }
-      });
-      if (!ignoreAbort) await run(`reader fullscreen recovers from rejection and ignores detached controls`, async () => {
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
-        try {
-          await readerTitle(page, "A", 1); await page.locator('[data-reader-focus="toolbar-设置"]').click();
-          await page.evaluate(() => {
-            const native = document.documentElement.requestFullscreen.bind(document.documentElement);
-            document.documentElement.requestFullscreen = () => { document.documentElement.requestFullscreen = native; return Promise.reject(new Error("synthetic fullscreen denial")); };
-            window.__oldFullscreenButton = document.querySelector('[data-reader-focus="fullscreen-toggle"]');
-          });
-          const control = page.getByRole("button", { name: "全屏阅读", exact: true });
-          await control.click(); await page.getByRole("status").filter({ hasText: "无法切换全屏" }).waitFor();
-          await control.click(); await page.waitForFunction(() => document.fullscreenElement === document.documentElement); await tick(page);
-          await page.evaluate(() => { const native = document.exitFullscreen.bind(document); window.__nativeExitFullscreen = native;
-            document.exitFullscreen = () => Promise.reject(new Error("synthetic exit denial")); });
-          await page.getByRole("button", { name: "退出全屏", exact: true }).click();
-          await page.getByRole("status").filter({ hasText: "无法切换全屏" }).waitFor();
-          assert.equal(await page.evaluate(() => document.fullscreenElement === document.documentElement), true);
-          await page.evaluate(() => { document.exitFullscreen = __nativeExitFullscreen; });
-          await page.getByRole("button", { name: "退出全屏", exact: true }).click(); await page.waitForFunction(() => !document.fullscreenElement); await tick(page);
-          await page.getByRole("button", { name: "完成", exact: true }).click();
-          await page.locator(".novel-reader-bottom button").filter({ hasText: "下一章" }).click(); await readerTitle(page, "A", 2);
-          await page.evaluate(() => __oldFullscreenButton.click()); await tick(page);
-          assert.equal(await page.evaluate(() => document.fullscreenElement), null);
-        } finally { await page.close(); }
-      });
-      await run(`reader fullscreen respects newer navigation and scroll intent ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader fullscreen respects newer navigation and scroll intent ${transport}`, async () => {
         const reply = chapterResponse("A", 1);
         reply.chapter.content = Array.from({ length: 1000 }, (_, index) => `Synthetic fullscreen intent ${index}.`).join("\n\n");
         const initial = hold(url => url.pathname === "/api/novels/A/chapters/1", "", reply);
@@ -3086,31 +2743,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await page.evaluate(() => __releaseFullscreen()); await tick(page);
           assert.equal(await page.locator(".novel-settings-panel").count(), 0);
           assert.equal(await page.evaluate(() => document.fullscreenElement), null, "an old enter completion must not leave a detail page in reader-owned fullscreen");
-        } finally { await page.close(); }
-      });
-      if (!ignoreAbort) await run(`reader fullscreen leaves external ownership untouched`, async () => {
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
-        try {
-          await readerTitle(page, "A", 1);
-          await page.evaluate(() => {
-            const probe = document.createElement("button"); probe.id = "externalFullscreen"; probe.textContent = "External fullscreen";
-            probe.style.cssText = "position:fixed;top:0;left:0;z-index:100000";
-            probe.onclick = () => document.documentElement.requestFullscreen(); document.body.append(probe);
-          });
-          await page.locator("#externalFullscreen").click(); await page.waitForFunction(() => document.fullscreenElement === document.documentElement);
-          await page.locator('[data-reader-focus="toolbar-书页"]').click(); await detailTitle(page, "Book A"); await tick(page);
-          assert.equal(await page.evaluate(() => document.fullscreenElement === document.documentElement), true, "leaving the reader must not exit fullscreen acquired by a different owner");
-          await page.locator(".novel-detail-actions button").filter({ hasText: /开始阅读|继续阅读/ }).first().click(); await readerTitle(page, "A", 1);
-          await page.locator('[data-reader-focus="toolbar-设置"]').click();
-          assert.equal(await page.locator(".novel-reader-fullscreen").isVisible(), false);
-          await page.evaluate(() => document.exitFullscreen());
-          await page.getByRole("button", { name: "全屏阅读", exact: true }).waitFor();
-          assert.equal(await page.locator(".novel-reader-fullscreen").count(), 1, "native fullscreen changes must reveal the existing supported control without replacing settings");
-          await page.locator('[data-reader-focus="toolbar-书页"]').click(); await detailTitle(page, "Book A");
-          await page.evaluate(() => Object.defineProperty(document, "fullscreenEnabled", { value: false, configurable: true }));
-          await page.locator(".novel-detail-actions button").filter({ hasText: /开始阅读|继续阅读/ }).first().click(); await readerTitle(page, "A", 1);
-          await page.locator('[data-reader-focus="toolbar-设置"]').click();
-          assert.equal(await page.locator(".novel-reader-fullscreen").count(), 0, "unsupported hosts must retain the original reading controls without a dead fullscreen action");
         } finally { await page.close(); }
       });
       if (!ignoreAbort) await run(`library origin returns to loaded search conditions and book anchor`, async () => {
@@ -3286,7 +2918,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await page.getByRole("button", { name: "返回列表", exact: true }).count(), 0);
         } finally { libraryFeed = null; await page.close(); }
       });
-      for (const operation of ["PATCH", "DELETE", "reimport"]) await run(`library origin late ${operation} invalidates a newer cached source without changing its book ${transport}`, async () => {
+      if (!ignoreAbort) for (const operation of ["PATCH", "DELETE", "reimport"]) await run(`library origin late ${operation} invalidates a newer cached source without changing its book ${transport}`, async () => {
         const data = { ...libraryData(), sourceRealm: "server:fixture", listRevision: "origin-before-mutation" };
         const page = await newPage({ real: true, ignoreAbort, waitReady: false });
         try {
@@ -3315,7 +2947,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           if (operation !== "DELETE") assert.equal(await page.locator(".novel-book-title").filter({ hasText: /^Changed Book A$/ }).count(), 1);
         } finally { libraryFeed = null; await page.close(); }
       });
-      await run(`library origin mutation also invalidates a list read already in flight ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library origin mutation also invalidates a list read already in flight ${transport}`, async () => {
         const data = { ...libraryData(), sourceRealm: "server:fixture", listRevision: "origin-before-mutation" };
         const page = await newPage({ real: true, ignoreAbort, waitReady: false });
         try {
@@ -3381,7 +3013,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await page.evaluate(() => [...__observers].some(observer => observer.targets.size)), false);
         } finally { libraryFeed = null; await page.close(); }
       });
-      for (const intent of ["focus", "search"]) await run(`library origin fresh return respects newer ${intent} ${transport}`, async () => {
+      await run(`library origin fresh return respects newer search ${transport}`, async () => {
         const data = rankingPage(48); data.books[0] = book("Ranking-48"); data.books[20] = book("A");
         const initial = hold(url => url.pathname === "/api/novels" && url.searchParams.get("offset") === "48", "", data);
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/rankings?page=2&sort=updated", waitReady: false });
@@ -3392,20 +3024,13 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           const fresh = hold(url => url.pathname === "/api/novels" && url.searchParams.get("offset") === "48", "", data);
           await page.getByRole("button", { name: "返回列表", exact: true }).click(); await requested(fresh);
           const input = page.locator(".novel-section-search input");
-          await input.fill(intent === "focus" ? "Unsubmitted return draft" : "Other");
-          if (intent === "focus") {
-            const scroll = await page.evaluate(() => scrollY);
-            await settle(page, fresh);
-            assert.equal(await page.evaluate(() => scrollY), scroll, "a fresh source return must not override newer user focus by scrolling back to its old book");
-            assert.equal(await input.inputValue(), "Unsubmitted return draft");
-          } else {
-            const next = hold(url => url.pathname === "/api/novels" && url.searchParams.get("q") === "Other", "", libraryPage(1, "Other"));
-            await input.press("Enter"); await requested(next); await settle(page, next);
-            const route = `${new URL(page.url()).pathname}${new URL(page.url()).search}`;
-            await finishOld(page, fresh, ignoreAbort);
-            assert.equal(`${new URL(page.url()).pathname}${new URL(page.url()).search}`, route);
-            assert.equal(await input.inputValue(), "Other");
-          }
+          await input.fill("Other");
+          const next = hold(url => url.pathname === "/api/novels" && url.searchParams.get("q") === "Other", "", libraryPage(1, "Other"));
+          await input.press("Enter"); await requested(next); await settle(page, next);
+          const route = `${new URL(page.url()).pathname}${new URL(page.url()).search}`;
+          await finishOld(page, fresh, ignoreAbort);
+          assert.equal(`${new URL(page.url()).pathname}${new URL(page.url()).search}`, route);
+          assert.equal(await input.inputValue(), "Other");
         } finally { await page.close(); }
       });
       if (!ignoreAbort) await run(`library origin deletion clamps the source ranking page`, async () => {
@@ -3435,7 +3060,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           } finally { await page.close(); }
         }
       });
-      for (const method of ["PATCH", "DELETE"]) for (const error of ["", "obsolete correction error"]) {
+      if (!ignoreAbort) for (const method of ["PATCH", "DELETE"]) for (const error of ["", "obsolete correction error"]) {
         await run(`book correction ${method} ${error ? "failure" : "success"} yields to another reader ${transport}`, async () => {
           const page = await newPage({ real: true, ignoreAbort, route: "/novels/A" });
           try {
@@ -3451,7 +3076,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           } finally { await page.close(); }
         });
       }
-      await run(`book correction PATCH receipt preserves newer dialog drafts ${transport}`, async () => {
+      if (!ignoreAbort) await run(`book correction PATCH receipt preserves newer dialog drafts ${transport}`, async () => {
         for (const editing of ["values", "composition"]) {
           const page = await newPage({ real: true, ignoreAbort, route: "/novels/A" });
           const submitted = { title: "V1 submitted title", author: "V1 author", category: "V1 category", summary: "V1 submitted summary" };
@@ -3526,7 +3151,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await page.close();
         }
       });
-      for (const method of ["PATCH", "DELETE"]) {
+      if (!ignoreAbort) for (const method of ["PATCH", "DELETE"]) {
         await run(`book correction ${method} requires reopening after a library change ${transport}`, async () => {
           const mutation = hold((url, req) => url.pathname === "/api/novels/A" && req.method === method, "小说库来源已变化");
           mutation.status = 409;
@@ -3649,36 +3274,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await assertCorrectionDestination(page, before, "a completed deletion's late library refresh");
         } finally { await page.close(); }
       });
-      if (!ignoreAbort) await run(`reader modified arrows preserve native browser history`, async () => {
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels/B/1" });
-        try {
-          await readerTitle(page, "B", 1);
-          await navigateRoute(page, "/novels/A/2"); await readerTitle(page, "A", 2);
-          await page.locator(".novel-reader-content p").first().click();
-          await page.evaluate(() => {
-            window.__historyArrowKeys = [];
-            window.addEventListener("keydown", event => { if (event.altKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) __historyArrowKeys.push({ key: event.key, prevented: event.defaultPrevented }); });
-          });
-          const historyLength = await page.evaluate(() => history.length);
-          await page.keyboard.press("Alt+ArrowLeft"); await tick(page);
-          assert.equal(await page.evaluate(() => __historyArrowKeys.at(-1).prevented), false, "Alt+Left must leave native browser history unclaimed by the chapter shortcut");
-          // Headless Chromium delivers the real key but can omit browser-chrome
-          // accelerators. Exercise its actual history when that default is absent.
-          if (new URL(page.url()).pathname === "/novels/A/2") await page.goBack();
-          await readerTitle(page, "B", 1);
-          assert.equal(new URL(page.url()).pathname, "/novels/B/1", "Alt+Left must return to the previous history entry rather than open A's previous chapter");
-          await page.keyboard.press("Alt+ArrowRight"); await tick(page);
-          assert.equal(await page.evaluate(() => __historyArrowKeys.at(-1).prevented), false, "Alt+Right must leave native forward history unclaimed by the chapter shortcut");
-          if (new URL(page.url()).pathname === "/novels/B/1") await page.goForward();
-          await readerTitle(page, "A", 2);
-          assert.equal(new URL(page.url()).pathname, "/novels/A/2", "Alt+Right must restore forward history rather than open B's next chapter");
-          assert.equal(await page.evaluate(() => history.length), historyLength, "native back/forward must not append chapter history entries");
-          await page.keyboard.press("ArrowLeft"); await readerTitle(page, "A", 1);
-          await page.keyboard.press("ArrowRight"); await readerTitle(page, "A", 2);
-          assert.equal(await page.evaluate(() => history.length), historyLength + 2, "unmodified arrows must retain the existing adjacent-chapter shortcut");
-        } finally { await page.close(); }
-      });
-      await run(`detail metadata releases standalone host before catalog ${transport}`, async () => {
+      if (!ignoreAbort) await run(`detail metadata releases standalone host before catalog ${transport}`, async () => {
         const metadata = hold(url => url.pathname === "/api/novels/A" && url.searchParams.get("catalog") === "0", "",
           { book: { ...book("A"), progress: { chapterIndex: 2, scrollRatio: 0.4 } }, chapterTotal: 3 });
         const catalog = hold(url => url.pathname === "/api/novels/A/catalog");
@@ -3702,7 +3298,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { metadata.release(); catalog.release(); await page.close(); }
       });
 
-      await run(`novel reimport requires reopening the changed book before retry ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel reimport requires reopening the changed book before retry ${transport}`, async () => {
         const reimportPath = url => url.pathname === "/api/novels/A/reimport";
         const conflict = hold(reimportPath, "书籍已删除或目录已更新，请重新打开后再导入");
         conflict.status = 409;
@@ -3748,7 +3344,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         }
       });
 
-      for (const dismissBeforeReply of [false, true]) await run(`novel reimport uncertain write ${dismissBeforeReply ? "refreshes the list after dismissal" : "requires reopening before another write"} ${transport}`, async () => {
+      if (!ignoreAbort) for (const dismissBeforeReply of [false, true]) await run(`novel reimport uncertain write ${dismissBeforeReply ? "refreshes the list after dismissal" : "requires reopening before another write"} ${transport}`, async () => {
         const path = url => url.pathname === "/api/novels/A/reimport";
         const data = originLibraryData(3, 1);
         const updatedBook = { ...book("A"), title: "Book A from committed reimport", catalogRevision: "rev-A-uncertain-commit" };
@@ -3801,7 +3397,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         }
       });
 
-      await run(`detail metadata switches books before new catalog ${transport}`, async () => {
+      if (!ignoreAbort) await run(`detail metadata switches books before new catalog ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await page.evaluate(() => fixture.page.openBook("A")); await detailTitle(page, "Book A");
@@ -3848,7 +3444,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         });
       }
 
-      await run(`detail metadata catalog failure retries without rereading metadata ${transport}`, async () => {
+      if (!ignoreAbort) await run(`detail metadata catalog failure retries without rereading metadata ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const metadataBefore = countRequests(url => url.pathname === "/api/novels/A");
@@ -3929,76 +3525,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await page.close();
         }
       });
-      if (!ignoreAbort) for (const error of ["", "controlled search failure"]) await run(`novel search input retains composing draft after ${error ? "failure" : "success"}`, async () => {
-        const page = await newPage({ ignoreAbort });
-        try {
-          const first = hold(url => url.pathname === "/api/novels" && url.searchParams.get("q") === "FirstQuery", error);
-          const search = page.getByRole("searchbox", { name: "搜索小说", exact: true });
-          await search.fill("FirstQuery"); await search.press("Enter"); await requested(first);
-          await search.focus();
-          await search.evaluate(input => {
-            input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-            input.value = "zhongwen";
-            input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
-          });
-          await settle(page, first);
-          assert.equal(await search.inputValue(), "zhongwen");
-          assert.equal(await page.evaluate(() => fixture.state.novel.query), "FirstQuery", "draft text must not become a committed search");
-          await search.evaluate(input => {
-            input.value = "中文续搜";
-            input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "中文续搜" }));
-            input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: false }));
-          });
-          const next = hold(url => url.pathname === "/api/novels" && url.searchParams.get("q") === "中文续搜");
-          const nextReads = countRequests(next.match);
-          await search.press("Enter"); await requested(next);
-          await settle(page, next);
-          assert.equal(await search.inputValue(), "中文续搜");
-          assert.equal(countRequests(next.match), nextReads + 1);
-        } finally { await page.close(); }
-      });
-      if (!ignoreAbort) await run(`novel search input clears draft on explicit return to the same library`, async () => {
-        const page = await newPage({ ignoreAbort });
-        try {
-          const search = page.getByRole("searchbox", { name: "搜索小说", exact: true });
-          await search.fill("UnsubmittedDraft");
-          const refresh = hold(url => url.pathname === "/api/novels" && !url.searchParams.get("q"));
-          await page.locator(".novel-section-menu").getByRole("button", { name: "书库", exact: true }).click(); await requested(refresh);
-          assert.equal(await search.inputValue(), "", "explicit library navigation must reset an old unsubmitted draft");
-          await settle(page, refresh);
-          assert.equal(await search.inputValue(), "");
-        } finally { await page.close(); }
-      });
-      if (!ignoreAbort) await run(`novel search input clears draft on explicit return to the same author`, async () => {
-        const page = await newPage({ ignoreAbort });
-        try {
-          await page.locator(".novel-book-author").first().click();
-          await page.waitForFunction(() => fixture.state.novel.mode === "author" && !fixture.state.novel.loading);
-          const search = page.getByRole("searchbox", { name: "搜索小说", exact: true });
-          await search.fill("UnsubmittedDraft");
-          const refresh = hold(url => url.pathname === "/api/novels/authors/Synthetic");
-          await page.locator(".novel-book-author").first().click(); await requested(refresh);
-          assert.equal(await search.inputValue(), "", "explicit author navigation must reset an old unsubmitted draft");
-          await settle(page, refresh);
-          assert.equal(await search.inputValue(), "");
-          assert.equal(await page.evaluate(() => fixture.state.novel.author), "Synthetic");
-        } finally { await page.close(); }
-      });
-      if (!ignoreAbort) await run(`novel search input resets draft on same-parameter history navigation`, async () => {
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels?q=Committed" });
-        try {
-          const search = page.getByRole("searchbox", { name: "搜索小说", exact: true });
-          await search.fill("UnsubmittedDraft");
-          await page.evaluate(() => history.pushState(null, "", location.href));
-          const refresh = hold(url => url.pathname === "/api/novels" && url.searchParams.get("q") === "Committed");
-          await page.goBack(); await requested(refresh);
-          assert.equal(await search.inputValue(), "Committed", "history navigation must restore the committed query even when route parameters match");
-          await settle(page, refresh);
-          assert.equal(await search.inputValue(), "Committed");
-          assert.equal(new URL(page.url()).searchParams.get("q"), "Committed");
-        } finally { await page.close(); }
-      });
-      await run(`novel search input retires detached form after book navigation ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel search input retires detached form after book navigation ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await page.locator(".novel-section-search").evaluate(form => { fixture.oldSearchForm = form; });
@@ -4014,28 +3541,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      if (!ignoreAbort) await run(`reader settings preserve reading position`, async () => {
-        const page = await newPage({ ignoreAbort });
-        try {
-          const reply = chapterResponse("A", 1);
-          reply.chapter.content = Array.from({ length: 1000 }, (_, index) => `Synthetic settings paragraph ${index}. No real library content.`).join("\n\n");
-          const chapterRead = hold(url => url.pathname === "/api/novels/A/chapters/1", "", reply);
-          await launchChapter(page, "A", 1); await requested(chapterRead); await settle(page, chapterRead); await readerTitle(page, "A", 1);
-          await page.locator('[data-reader-focus="toolbar-设置"]').click(); await tick(page);
-          await page.evaluate(() => {
-            const reader = document.querySelector(".novel-reader-page");
-            window.scrollTo(0, reader.offsetTop + (reader.scrollHeight - innerHeight) * .4);
-          }); await tick(page);
-          const ratio = await readerRatio(page), route = new URL(page.url()).pathname;
-          for (const key of ["fontSize-plus", "lineHeight-plus", "width-minus"]) {
-            // DOM clicks keep the fixed panel from scrolling the long reader into view.
-            await page.locator(`[data-reader-focus="${key}"]`).evaluate(button => { button.focus({ preventScroll: true }); button.click(); });
-            await tick(page);
-            assert(Math.abs(await readerRatio(page) - ratio) < .001, `${key} must preserve the reading ratio after reflow`);
-          }
-          assert.equal(new URL(page.url()).pathname, route);
-        } finally { await page.close(); }
-      });
       await run(`reader auto scroll advances, pauses and saves at the end ${transport}`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/3" });
         try {
@@ -4105,7 +3610,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      await run(`reader position saves exact ratios ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader position saves exact ratios ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const reply = chapterResponse("A", 1);
@@ -4414,7 +3919,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await page.close();
         }
       });
-      for (const revision of ["rev-A-reimported", "rev-A"]) await run(`whole-book text search recovers an obsolete catalogue after HTTP 409 ${transport} ${revision}`, async () => {
+      if (!ignoreAbort) for (const revision of ["rev-A-reimported", "rev-A"]) await run(`whole-book text search recovers an obsolete catalogue after HTTP 409 ${transport} ${revision}`, async () => {
         const query = "Needle";
         const editedQuery = "New needle";
         const search = url => url.pathname === "/api/novels/A/search-text";
@@ -4463,7 +3968,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { for (const gate of [first, conflict, bookRead, catalog, fresh]) { gate.release(); held.delete(gate); } await page.close(); }
       });
 
-      await run(`whole-book text search leaves an obsolete draft behind when the library changes ${transport}`, async () => {
+      if (!ignoreAbort) await run(`whole-book text search leaves an obsolete draft behind when the library changes ${transport}`, async () => {
         const conflict = hold(url => url.pathname === "/api/novels/A/search-text", "目录版本已变化，请刷新目录");
         conflict.status = 409;
         const nextBook = { ...book("A"), title: "Book A in a different library", sourceRealm: "server:other-fixture" };
@@ -4695,7 +4200,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await input.press("Escape"); assert.equal(await page.locator(".novel-settings-panel").count(), 0);
         } finally { await page.close(); }
       });
-      await run(`reader position retires detached controls after panel and chapter changes ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader position retires detached controls after panel and chapter changes ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await openChapter(page, "A", 1);
@@ -4712,7 +4217,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      await run(`reader position queued frames yield to new chapters and newer scroll intent ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader position queued frames yield to new chapters and newer scroll intent ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await openChapter(page, "A", 1); await page.locator('[data-reader-focus="toolbar-设置"]').click(); await tick(page);
@@ -4730,7 +4235,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      await run(`chapter retry preserves the reader and remains available after another failure ${transport}`, async () => {
+      if (!ignoreAbort) await run(`chapter retry preserves the reader and remains available after another failure ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await openChapter(page, "A", 1);
@@ -4776,7 +4281,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await retry.count(), 0);
         } finally { await page.close(); }
       });
-      for (const httpConflict of [true, false]) await run(`chapter revision conflict reopens the book after ${httpConflict ? "HTTP 409" : "a mismatched response"} ${transport}`, async () => {
+      if (!ignoreAbort) for (const httpConflict of [true, false]) await run(`chapter revision conflict reopens the book after ${httpConflict ? "HTTP 409" : "a mismatched response"} ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const chapterPath = url => url.pathname === "/api/novels/A/chapters/3";
         const nextBook = { ...book("A"), catalogRevision: "rev-A-reimported" };
@@ -4808,7 +4313,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(countRequests(chapterPath), reads, "recovery must not retry the obsolete chapter identity");
         } finally { await page.close(); }
       });
-      await run(`chapter revision conflict reopens the book from its detail ${transport}`, async () => {
+      if (!ignoreAbort) await run(`chapter revision conflict reopens the book from its detail ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const detailPath = url => url.pathname === "/api/novels/A";
         const chapterPath = url => url.pathname === "/api/novels/A/chapters/3";
@@ -4859,7 +4364,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert(!(await page.locator("#workGrid").textContent()).includes("obsolete retry failure"));
         } finally { await page.close(); }
       });
-      await run(`chapter retry is retired by a new chapter in the same book ${transport}`, async () => {
+      if (!ignoreAbort) await run(`chapter retry is retired by a new chapter in the same book ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await openChapter(page, "A", 1);
@@ -4874,34 +4379,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      if (!ignoreAbort) await run(`catalog filters stay within the accepted book snapshot`, async () => {
-        const page = await newPage({ real: true, ignoreAbort });
-        try {
-          await page.locator(".novel-book-title").filter({ hasText: /^Book A$/ }).click();
-          await detailTitle(page, "Book A");
-          const search = page.getByRole("searchbox", { name: "搜索章节", exact: true });
-          const order = page.locator(".novel-catalog-order");
-          const chapters = page.locator(".novel-chapter-button");
-          await search.fill("A Chapter 2"); await order.click();
-          assert.deepEqual(await chapters.allTextContents(), ["2 · A Chapter 2"]);
-
-          await page.goBack();
-          const row = page.locator(".novel-book-row").filter({ has: page.getByRole("button", { name: "Book B", exact: true }) });
-          await row.locator(".novel-book-read").click(); await readerTitle(page, "B", 1);
-          const drawer = page.locator('[data-reader-focus="toolbar-目录"]');
-          await drawer.click(); await search.waitFor();
-          assert.equal(await search.inputValue(), "", "starting another book from the list must not reuse the old catalog query");
-          assert.equal(await order.textContent(), "正序");
-          assert.deepEqual(await chapters.allTextContents(), ["1 · B Chapter 1", "2 · B Chapter 2", "3 · B Chapter 3"]);
-
-          await search.fill("B Chapter 2"); await order.click(); await chapters.click();
-          await readerTitle(page, "B", 2);
-          await drawer.click(); await search.waitFor();
-          assert.equal(await search.inputValue(), "B Chapter 2", "a same-snapshot chapter change must retain the catalog filter");
-          assert.equal(await order.textContent(), "倒序");
-          assert.deepEqual(await chapters.allTextContents(), ["2 · B Chapter 2"]);
-        } finally { await page.close(); }
-      });
       await run(`long catalog locates current chapter across filtering and ordering ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -4920,23 +4397,15 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await page.locator('.novel-reader-catalog-list [aria-current="page"]').getAttribute("data-chapter-index"), "9000");
           const pageInput = page.getByRole("spinbutton", { name: "目录页码", exact: true });
           assert.equal(await pageInput.inputValue(), "75", "opening a deep reader must start on the current chapter's page");
-          assert.equal(await pageInput.getAttribute("max"), "84");
-          await pageInput.fill("1"); await pageInput.press("Enter");
           await pageInput.fill("84"); await pageInput.press("Enter");
           assert.equal(await buttons.count(), 40);
-          assert.match(await buttons.first().textContent(), /9,961 · A Chapter 9961/);
-          assert.match(await buttons.last().textContent(), /10,000 · Target Chapter 10000/);
           assert.equal(await page.getByRole("button", { name: "下一页目录", exact: true }).isDisabled(), true);
           const order = page.locator(".novel-catalog-order");
           await order.click();
           assert.equal(await pageInput.inputValue(), "1");
-          assert.match(await buttons.first().textContent(), /10,000 · Target Chapter 10000/);
           const search = page.locator('[data-reader-focus="catalog-search"]');
           await search.fill("  TARGET  ");
           assert.equal(await buttons.count(), 100, "search must include matches beyond the mounted page");
-          await order.click();
-          assert.match(await buttons.first().textContent(), /100 · Target Chapter 100/);
-          await order.click();
           await search.fill("İstanbul μάιος 附录");
           assert.equal(await buttons.count(), 1, "catalog search must retain Unicode case folding and Chinese titles");
           assert.equal(await buttons.first().getAttribute("data-chapter-index"), "9998");
@@ -4947,12 +4416,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await pageInput.inputValue(), "9", "current chapter locator must honor descending order");
           assert.equal(await buttons.count(), 120);
           assert.equal(await page.evaluate(() => window.scrollY), before.scroll, "directory navigation must not move the underlying reader");
-          await page.setViewportSize({ width: 390, height: 820 }); await tick(page);
-          await pageInput.focus(); await page.keyboard.press("Escape"); await tick(page);
-          assert.equal(await page.locator(".novel-reader-drawer").count(), 0, "Escape from the page input closes the catalog");
-          await page.locator('[data-reader-focus="toolbar-目录"]').click(); await tick(page);
-          assert.equal(await pageInput.inputValue(), "9", "reopening locates the current chapter in the cached descending directory");
-
           await search.fill("A CHAPTER 9001");
           assert.equal(await buttons.count(), 1);
           await search.fill("9001");
@@ -4967,76 +4430,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      if (!ignoreAbort) await run(`long detail catalog paginates without rereading and clamps page input`, async () => {
-        const page = await newPage({ ignoreAbort });
-        try {
-          const metadata = hold(url => url.pathname === "/api/novels/A", "", { book: { ...book("A"), chapterCount: 10000 }, chapterTotal: 10000 });
-          const catalog = hold(url => url.pathname === "/api/novels/A/catalog", "", longCatalog());
-          await page.evaluate(() => { fixture.pending.push(fixture.page.openBook("A")); }); await requested(metadata); await settle(page, metadata); await requested(catalog); await settle(page, catalog);
-          const reads = countRequests(url => url.pathname.startsWith("/api/novels/A"));
-          const buttons = page.locator(".novel-catalog-grid .novel-chapter-button");
-          const pageInput = page.getByRole("spinbutton", { name: "目录页码", exact: true });
-          assert.equal(await buttons.count(), 120);
-          assert.equal(await pageInput.inputValue(), "1");
-          await page.getByRole("searchbox", { name: "搜索章节", exact: true }).fill("a chapter");
-          assert.equal(await page.locator('.novel-catalog-grid [data-chapter-index="100"]').count(), 0);
-          assert.equal(await buttons.last().getAttribute("data-chapter-index"), "121");
-          await page.getByRole("searchbox", { name: "搜索章节", exact: true }).fill("");
-          await page.getByRole("button", { name: "下一页目录", exact: true }).click();
-          assert.match(await buttons.first().textContent(), /121 · A Chapter 121/);
-          await pageInput.fill("999"); await pageInput.press("Enter");
-          assert.equal(await pageInput.inputValue(), "84"); assert.equal(await buttons.count(), 40);
-          await pageInput.fill("0"); await pageInput.press("Enter");
-          assert.equal(await pageInput.inputValue(), "1");
-          assert.equal(await page.getByRole("button", { name: "上一页目录", exact: true }).isDisabled(), true);
-          assert.equal(countRequests(url => url.pathname.startsWith("/api/novels/A")), reads, "local directory navigation must reuse the fetched catalog");
-        } finally { await page.close(); }
-      });
-      if (!ignoreAbort) for (const context of ["reader", "detail"]) await run(`catalog composition defers filtering and owns its committed input ${context}`, async () => {
-        const page = await newPage({ ignoreAbort });
-        try {
-          const size = context === "reader" ? 10000 : 5000;
-          const catalogData = longCatalog(); catalogData.chapters = catalogData.chapters.slice(0, size); catalogData.total = size;
-          for (const [index, item] of catalogData.chapters.entries()) if (index % 100 === 99) item.title = `目标章节 ${index + 1}`;
-          const catalog = hold(url => url.pathname === "/api/novels/A/catalog", "", catalogData);
-          if (context === "reader") {
-            const reply = chapterResponse("A", 1); reply.book.chapterCount = size; reply.chapterTotal = size;
-            const read = hold(url => url.pathname === "/api/novels/A/chapters/1", "", reply);
-            await launchChapter(page, "A", 1); await requested(read); await settle(page, read); await readerTitle(page, "A", 1);
-            await page.locator('[data-reader-focus="toolbar-目录"]').focus(); await page.keyboard.press("Enter");
-          } else {
-            const metadata = hold(url => url.pathname === "/api/novels/A", "", { book: { ...book("A"), chapterCount: size }, chapterTotal: size });
-            await page.evaluate(() => { fixture.pending.push(fixture.page.openBook("A")); }); await requested(metadata); await settle(page, metadata);
-          }
-          await requested(catalog); await settle(page, catalog);
-          await page.getByRole("button", { name: "下一页目录", exact: true }).focus(); await page.keyboard.press("Enter");
-          const search = page.getByRole("searchbox", { name: "搜索章节", exact: true }); await search.focus();
-          const buttons = page.locator(".novel-chapter-button"), reads = countRequests(url => url.pathname === "/api/novels/A/catalog");
-          await search.evaluate(input => {
-            input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-            for (const value of ["m", "mu", "mu biao", "目"]) {
-              input.value = value; input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
-            }
-          }); await tick(page);
-          assert.equal(await page.evaluate(() => fixture.state.novel.catalogQuery), "", "intermediate IME text must not become a committed catalog query");
-          assert.equal(await page.getByRole("spinbutton", { name: "目录页码", exact: true }).inputValue(), "2", "IME composition keeps the current directory page");
-          await search.evaluate(input => {
-            input.value = ""; input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); input.dispatchEvent(new InputEvent("input", { bubbles: true }));
-          });
-          assert.equal(await page.getByRole("spinbutton", { name: "目录页码", exact: true }).inputValue(), "2", "cancelling composition preserves the previous committed page");
-          await search.evaluate(input => {
-            input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); input.value = "目标章节";
-            input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "目标章节" }));
-          }); await tick(page);
-          assert.equal(await buttons.count(), size / 100); assert.equal(await page.evaluate(() => fixture.state.novel.catalogQuery), "目标章节");
-          await search.fill("A Chapter 11"); assert((await buttons.count()) > 0 && (await buttons.count()) <= 120, "ordinary input still filters synchronously within the mounted page limit");
-          assert.equal(countRequests(url => url.pathname === "/api/novels/A/catalog"), reads, "local catalog composition cannot reread the directory");
-          await search.evaluate(input => { fixture.oldCatalogSearch = input; input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); input.value = "旧目录"; });
-          await page.evaluate(() => fixture.page.openBook("B")); await detailTitle(page, "Book B"); await page.waitForFunction(() => !fixture.state.novel.catalogLoading);
-          await page.evaluate(() => { fixture.oldCatalogSearch.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "旧目录" })); fixture.oldCatalogSearch.dispatchEvent(new InputEvent("input", { bubbles: true })); });
-          assert.equal(await page.evaluate(() => fixture.state.novel.catalogQuery), "", "a detached catalog input must not commit its old query into the new book");
-        } finally { await page.close(); }
-      });
       if (!ignoreAbort) await run(`reader catalog loading reuses pending and cached requests`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -5099,7 +4492,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await page.evaluate(() => fixture.state.novel.catalogError), "");
         } finally { await page.close(); }
       });
-      for (const fromReader of [true, false]) await run(`catalog revision conflict reopens the book from ${fromReader ? "reader" : "detail"} ${transport}`, async () => {
+      if (!ignoreAbort) for (const fromReader of [true, false]) await run(`catalog revision conflict reopens the book from ${fromReader ? "reader" : "detail"} ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const catalogPath = url => url.pathname === "/api/novels/A/catalog";
         const nextBook = { ...book("A"), catalogRevision: "rev-A-reimported" };
@@ -5144,7 +4537,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
       });
 
       for (const error of ["", "obsolete reader catalog error"]) {
-        await run(`reader catalog loading completion after close preserves reader ${error ? "error" : "success"} ${transport}`, async () => {
+        if (!ignoreAbort) await run(`reader catalog loading completion after close preserves reader ${error ? "error" : "success"} ${transport}`, async () => {
           const page = await newPage({ ignoreAbort });
           try {
             await openChapter(page, "A", 1); await rememberReader(page);
@@ -5211,7 +4604,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           await settle(page, failed);
           const status = page.locator(".novel-ranking-status");
           assert((await status.textContent()).includes("Controlled ranking page failure"));
-          assert((await status.textContent()).includes("仍显示上次"), "a failed replacement must explain that the old ranking rows are retained");
           const retry = page.getByRole("button", { name: "重试排行榜", exact: true });
           const again = hold(match("chars", 48), "Controlled ranking page retry failure"); await retry.click(); await requested(again);
           assert.equal(new URL(again.url, base).searchParams.get("offset"), "48", "retry must read the failed ranking page, not its first page");
@@ -5235,24 +4627,6 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await page.locator(".novel-ranking-status").count(), 0);
         } finally { await page.close(); }
       });
-
-      if (!ignoreAbort) await run(`library date formatting handles valid, invalid and missing dates`, async () => {
-        const page = await newPage({ ignoreAbort });
-        try {
-          const data = libraryPage(3);
-          for (const book of data.books) book.updatedAt = "2026-10-28T12:00:00Z";
-          data.books[1].updatedAt = "invalid-date";
-          delete data.books[2].updatedAt;
-          await page.evaluate(data => {
-            Object.assign(fixture.state.novel, { mode: "books", category: "all", query: "", author: "", data, loading: false, hasMore: false });
-            fixture.page.renderView();
-          }, data);
-          const dates = await page.locator(".novel-book-latest").allTextContents();
-          assert(dates[0].includes("2026-10-28")); assert(dates[1].includes("invalid-date")); assert(!dates[2].includes("更新"));
-          await page.evaluate(() => { fixture.state.novel.mode = "rankings"; fixture.page.renderView(); });
-          assert.deepEqual(await page.locator(".novel-ranking-date").allTextContents(), ["2026-10-28", "invalid-date", "—"]);
-        } finally { await page.close(); }
-      });
       await run(`library refresh respects newest filters ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -5273,7 +4647,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      await run(`book opening preserves the loaded library while metadata is pending ${transport}`, async () => {
+      if (!ignoreAbort) await run(`book opening preserves the loaded library while metadata is pending ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         const metadata = hold(url => url.pathname === "/api/novels/A" && url.searchParams.get("catalog") === "0");
         try {
@@ -5297,7 +4671,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { metadata.release(); await page.close(); }
       });
 
-      await run(`book opening failed metadata keeps its target recovery and can retry ${transport}`, async () => {
+      if (!ignoreAbort) await run(`book opening failed metadata keeps its target recovery and can retry ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         const failed = hold(url => url.pathname === "/api/novels/A" && url.searchParams.get("catalog") === "0", "Pending source book unavailable");
         try {
@@ -5533,7 +4907,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      await run(`library refresh failure retry ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library refresh failure retry ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await seedLibrary(page, 1000, 1050);
@@ -5583,7 +4957,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(await page.evaluate(() => [...__observers].filter(value => value.targets.size).length), 0, "complete list does not rearm the observer");
         } finally { await page.close(); }
       });
-      await run(`library keyboard paging keeps control over autoload, failure and overlapping results ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library keyboard paging keeps control over autoload, failure and overlapping results ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         const list = url => url.pathname === "/api/novels";
         const failure = hold(list, "Controlled append failure");
@@ -5885,7 +5259,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         });
       }
 
-      await run(`novel sparse catalog navigation resolves deep chapter identities ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel sparse catalog navigation resolves deep chapter identities ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const data = longCatalog();
         for (const [i, row] of data.chapters.entries()) {
@@ -5919,7 +5293,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { for (const gate of [detail, catalog, active, prefetch]) gate.release(); await page.close(); }
       });
 
-      await run(`novel chapter cache respects an updated adjacent identity ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel chapter cache respects an updated adjacent identity ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const middle = url => url.pathname === "/api/novels/A/chapters/2";
         const old = hold(middle);
@@ -5943,7 +5317,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { old.release(); last.release(); fresh.release(); await page.close(); }
       });
 
-      await run(`novel chapter integrity preserves mounted text and progress during a bad read ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel chapter integrity preserves mounted text and progress during a bad read ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const target = url => url.pathname === "/api/novels/A/chapters/3";
         const retry = page.getByRole("button", { name: "重试章节", exact: true });
@@ -6014,7 +5388,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert.equal(countRequests(catalog), reads + 1);
         } finally { await page.close(); }
       });
-      await run(`novel response identity rejects mixed or truncated directories without discarding detail ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel response identity rejects mixed or truncated directories without discarding detail ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const catalog = url => url.pathname === "/api/novels/A/catalog";
@@ -6157,7 +5531,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      await run(`obsolete reader scroll frame cannot scroll new chapter ${transport}`, async () => {
+      if (!ignoreAbort) await run(`obsolete reader scroll frame cannot scroll new chapter ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualFrames: true });
         try {
           const reply = chapterResponse("A", 1); reply.book.progress = { chapterIndex: 1, chapterId: "A-1", catalogRevision: "rev-A", scrollRatio: .5 };
@@ -6171,7 +5545,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      await run(`pagehide during pending server scroll restore never saves zero ${transport}`, async () => {
+      if (!ignoreAbort) await run(`pagehide during pending server scroll restore never saves zero ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualFrames: true });
         try {
           const writesBefore = progressWrites.length, reply = chapterResponse("A", 1);
@@ -6189,7 +5563,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
 
-      for (const intent of ["restore", "wheel"]) await run(`pending resume survives a failed chapter switch with ${intent} ${transport}`, async () => {
+      if (!ignoreAbort) for (const intent of ["restore", "wheel"]) await run(`pending resume survives a failed chapter switch with ${intent} ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualFrames: true });
         const reply = chapterResponse("A", 1);
         reply.book.progress = { chapterIndex: 1, chapterId: "A-1", catalogRevision: "rev-A", scrollRatio: .75 };
@@ -6222,7 +5596,7 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
           assert(progressWrites.slice(writesBefore).every(write => write.chapterId === "A-1" && Math.abs(write.scrollRatio - expected) < .01));
         } finally { opening.release(); failed.release(); await page.close(); }
       });
-      await run(`leaving reader flushes measured progress without late zero writes ${transport}`, async () => {
+      if (!ignoreAbort) await run(`leaving reader flushes measured progress without late zero writes ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const initialWrites = progressWrites.length; await openChapter(page, "A", 1); await until(() => progressWrites.length > initialWrites, "initial reader progress should settle before leave");

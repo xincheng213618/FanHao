@@ -2,7 +2,7 @@
 title: 音乐验证
 description: 按歌单、播放进度、曲库查询或 Android 界面改动选择验证入口，区分合成测试和真机检查。
 status: maintained
-verified_at: 2026-12-13
+verified_at: 2026-12-20
 sources:
   - package.json
   - android-client/scripts/sync-cache-version.mjs
@@ -55,7 +55,6 @@ sources:
   - tests/verify_music_rescan_worker.mjs
   - tests/verify_android_music_audio_source.mjs
   - tests/verify_android_music_requests.mjs
-  - tests/verify_android_music_search_filters.mjs
 ---
 
 # 音乐验证

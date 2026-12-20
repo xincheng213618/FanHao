@@ -2,7 +2,7 @@
 title: 网页交互验证
 description: 按网页搜索、设置、播放、阅读和工具交互选择私有浏览器与合成数据验证。
 status: maintained
-verified_at: 2026-12-13
+verified_at: 2026-12-20
 sources:
   - public/index.html
   - tests/verify_web_bootstrap_recovery.mjs
@@ -29,7 +29,6 @@ sources:
   - tests/verify_short_video_collection_rendering.mjs
   - tests/verify_web_short_video_author_rendering.mjs
   - public/modules/content-index/gallery-renderer.js
-  - tests/verify_gallery_reader_progress.mjs
   - public/modules/short-videos/filter-controls.js
   - tools/build_short_video_web.mjs
   - tests/verify_short_video_list_lifecycle.mjs
@@ -158,4 +157,3 @@ sources:
 | `npm run verify:music-playback-recovery-browser` | 音频错误重试保留位置、音量、倍速及暂停意图；metadata 前显式跳转优先于旧保存点并穿过失败重试，换源/账号释放旧意图。手动上下曲在循环模式跨队首/尾，显式不循环仍优先，顺序/单曲与随机遵守各自边界，移除当前曲/清空其他曲不误停播放。 | 在私有 Chromium 中使用合成 WAV 和受控媒体事件，检查位置、暂停、倍速、队列和进度，不读取正式音频。 |
 | `npm run verify:novel-progress-browser` | 进度保存失败后可重试，并使用当前阅读位置和新序号。检查自动合并、离页补发、显式旧进度确认和会话续期。未应用回执和旧页面响应不能确认新进度。 | 私有 Chromium、合成正文和临时 SQLite。核对实际数据库位置和回执，离页与恢复帧受控。 |
 | `npm run verify:novel-reader-browser` | 独立小说馆的深链接、历史导航、目录搜索、章节切换、书签、校正和进度恢复。检查乱序读取、预取取消、原始偏移、版本或来源变化后的补齐与限次重试。 | 私有 Chromium、合成文本与 API。取消和迟到响应分别覆盖请求中止和忽略中止的情况，常规操作只执行一次。 |
-| `node tests/verify_novel_reader_requests.mjs "--case=library date formatting"` | 小说书库与排行榜对有效、无效和缺失日期的处理。 | 完整小说入口中的日期子集，使用合成书目。 |

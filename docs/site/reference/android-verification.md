@@ -2,7 +2,7 @@
 title: Android 验证环境与边界
 description: 准备 Android 客户端检查依赖，区分受控浏览器、宿主 JVM、APK 构建和真机验收。
 status: maintained
-verified_at: 2026-11-05
+verified_at: 2026-12-20
 sources:
   - package.json
   - android-client/package.json
@@ -17,8 +17,6 @@ sources:
   - android-client/www/js/mobile-action-sheet.js
   - tests/verify_android_media_viewer.mjs
   - android-client/www/js/media-viewer.js
-  - tests/verify_android_novel_categories.mjs
-  - tests/verify_android_music_search_filters.mjs
   - tests/verify_android_music_list_rendering.mjs
   - tests/verify_android_music_fullscreen_rendering.mjs
   - android-client/www/modules/music/music-views.js
@@ -77,8 +75,6 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 | `npm run verify:android-mobile-sheets` | 检查共享操作面板和设置面板的关闭顺序、确认框返回、历史导航以及过期回调失效。使用受控 DOM 和导航，不执行真实设置写入。 |
 | `npm run verify:android-media-viewer` | 在私有 Chromium 中操作当前预览器，检查图片加载、失败重试、切换、关闭后旧回调失效及头像预览。仅使用合成图片，读屏与真机体验需另测。 |
 | `npm run verify:android-photo-categories` | 用受控 DOM 和路由核对照片的固定与动态分类，检查快捷标签和菜单是否进入相同分类。 |
-| `npm run verify:android-novel-categories` | 执行当前小说模块，检查分类重绘后显露当前选项且不触发页面纵向滚动；受控几何不替代实际长标签、窄屏和横向滑动验收。 |
-| `npm run verify:android-music-search-filters` | 执行当前音乐工厂，检查综合页仍生效的歌曲筛选可见、可清除，保留关键词与搜索范围；DOM 与接口受控，触控区、菜单换行及窄屏布局另用浏览器检查。 |
 | `npm run verify:android-music-rendering` | 私有 Chromium 加载 Android 音乐页，检查分页、筛选、搜索去重、版本选择、队列编辑、重试和播放状态。使用合成接口与受控音频。 |
 | `npm run verify:android-music-back` | 验证 JavaScript 返回键分发和弹层关闭顺序，核对搜索、歌手或专辑的返回条件。离页或更换账号后旧操作失效。使用受控 DOM 和音频，系统返回键需真机验收。 |
 

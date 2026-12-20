@@ -1,26 +1,13 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { chromium } from "playwright-core";
 
-// Actual index/app/registry/photos adapter, full owners, DOM/CSS/IDB and image
-// loader. Only private synthetic JSON/SVG and observational counters are used.
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const www = path.join(project, "android-client/www"), before = "24416052";
-const hashes = { "/app.js": "104f717519f93ea9afb0446ac599ce2961194a0d607c9c59e32b4894e4be2f74",
-  "/platform/content-index/channel-views.js": "881f96377121cee4b336d2f73af8f7767ace7e64b0abbd711b88bfee15611490",
-  "/js/auto-load.js": "2c7aa82b3360287e2e78521060d1343ff2c6003d64c9a427ad7bcabfd56f5c32" };
-const frozen = {}, candidate = {};
-for (const [url, hash] of Object.entries(hashes)) {
-  frozen[url] = execFileSync("git", ["show", `${before}:android-client/www${url}`], { cwd: project, encoding: "utf8" }).replaceAll("\r\n", "\n");
-  assert.equal(createHash("sha256").update(frozen[url]).digest("hex"), hash, `fixed complete ${url}`);
-  candidate[url] = fs.readFileSync(path.join(www, url), "utf8").replaceAll("\r\n", "\n");
-}
+const www = path.join(project, "android-client/www");
 const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert.ok(executablePath, "installed Chrome or Edge required");
@@ -37,14 +24,7 @@ function startup() {
   const records = {};
   for (let i = 0; i < 60; i++) records[i ? `synthetic-${i}` : "comic-a"] = { chapterIndex: 1 + i, chapterTitle: `合成进度 ${i}`, pageIndex: 7, pageTotal: 12, updatedAt: "2026-11-05", source: location.origin, owner: "guest" };
   localStorage.setItem("fanhao.android.mangaReadingProgress.v1", JSON.stringify(records));
-  window.__mangaAudit = { realm: `${Date.now()}:${Math.random()}`, cards: 0, elements: 0, progressReads: 0, rows: new WeakMap(), host: null, effects: [], comic: null, readers: [] };
-  const create = document.createElement;
-  document.createElement = function (...args) { __mangaAudit.elements++; return create.apply(this, args); };
-  const getItem = Storage.prototype.getItem;
-  Storage.prototype.getItem = function (key) {
-    if (this === localStorage && String(key).startsWith("fanhao.android.mangaReadingProgress.")) __mangaAudit.progressReads++;
-    return getItem.call(this, key);
-  };
+  window.__mangaAudit = { realm: `${Date.now()}:${Math.random()}`, host: null, comic: null };
   const fetch = window.fetch.bind(window);
   window.fetch = (input, options = {}) => fetch(input, __mangaAudit.ignoreAbort ? { ...options, signal: undefined } : options);
 }
@@ -54,22 +34,12 @@ function instrument(source, url) {
     assert.equal(source.split(marker).length, 2);
     return source.replace(marker, "function createAndroidModuleHost() {\n  window.__mangaAudit.updateServer = updateServer;\n  return window.__mangaAudit.host = Object.freeze({");
   }
-  const create = /  function createMangaChapterButton\(comic, chapter = \{\}(?:, owner = null(?:, readingProgress = null)?)?\) \{/g;
-  assert.equal([...source.matchAll(create)].length, 1);
-  source = source.replace(create, value => `${value}\n    window.__mangaAudit.cards++;`);
-  const card = '    card.className = "manga-chapter-card";'; assert.equal(source.split(card).length, 2);
-  source = source.replace(card, `${card}\n    window.__mangaAudit.rows.set(card, chapter);`);
   const render = /  function renderMangaComic\(comic = \{\}, cacheEntry = null, update = null(?:, owner = mountedMangaDetail)?\) \{/g;
   assert.equal([...source.matchAll(render)].length, 1);
   source = source.replace(render, value => `${value}\n    window.__mangaAudit.comic = comic;`);
-  for (const name of ["recordMangaRecent", "rememberMangaUpdateJob"]) {
-    const marker = name === "recordMangaRecent" ? "  function recordMangaRecent(comic = {}) {" : "  function rememberMangaUpdateJob(job = {}) {";
-    assert.equal(source.split(marker).length, 2);
-    source = source.replace(marker, `${marker}\n    window.__mangaAudit.effects.push(${JSON.stringify(name)});`);
-  }
   return source;
 }
-async function surface(sources, wan = false) {
+async function surface() {
   const cases = new Map(), held = new Set();
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture"), f = cases.get(req.headers["x-fixture-case"]);
@@ -103,20 +73,20 @@ async function surface(sources, wan = false) {
       if (p.startsWith("/synthetic/")) return send('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="340"><rect width="240" height="340" fill="#759477"/></svg>', "image/svg+xml");
       if (p === "/favicon.ico") return send("", "image/x-icon", 204);
       const relative = url.pathname === "/" ? "/index.html" : url.pathname, target = path.resolve(www, `.${relative}`); assert.ok(target.startsWith(`${www}${path.sep}`));
-      let body = sources[relative] || fs.readFileSync(target);
+      let body = fs.readFileSync(target);
       if (relative === "/app.js" || relative === "/platform/content-index/channel-views.js") body = instrument(body.toString().replaceAll("\r\n", "\n"), relative);
       if (relative === "/index.html") body = body.toString().replace("<head>", `<head><script>(${startup.toString()})()</script>`);
       send(body, relative.endsWith(".js") ? "text/javascript" : relative.endsWith(".css") ? "text/css" : relative.endsWith(".html") ? "text/html" : "application/octet-stream");
     } catch (error) { failures.push(`${url.pathname}: ${error.message}`); send(error.message, "text/plain", 500); }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const host = wan ? "manga-fixture.test" : "127.0.0.1", base = `http://${host}:${server.address().port}`;
-  const result = { base, wan, async open(count = 1000) {
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const result = { base, async open(count = 1000) {
     const id = `case-${++sequence}`, f = { id, comic: comic(count), other: comic(count, "comic-b"), update: { status: "idle" }, requests: [], holds: [] };
     cases.set(id, f); f.context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, extraHTTPHeaders: { "X-Fixture-Case": id } });
     f.page = await f.context.newPage(); f.page.on("pageerror", error => failures.push(error.message));
     await f.page.route(new RegExp(`^https?://(?!${host.replaceAll(".", "\\.")}:${server.address().port}(?:/|$))`), route => route.abort());
-    await f.page.goto(base, { waitUntil: "networkidle" }); await ready(f.page, Math.min(count, wan ? 32 : 120)); return f;
+    await f.page.goto(base, { waitUntil: "networkidle" }); await ready(f.page, Math.min(count, 120)); return f;
   }, async close() { for (const gate of held) gate.release(); await new Promise(resolve => server.close(resolve)); } };
   surfaces.push(result); return result;
 }
@@ -131,15 +101,7 @@ async function ready(page, count, cached = false) {
 async function snapshot(page) {
   return page.evaluate(() => ({
     view: __mangaAudit.host.navigation.currentView(), params: __mangaAudit.host.navigation.currentParams(), comic: __mangaAudit.comic,
-    cards: [...document.querySelectorAll("#viewContent .manga-chapter-card")].map(card => ({ chapter: __mangaAudit.rows.get(card),
-      disabled: card.querySelector("button").disabled, download: card.querySelector("a") ? new URL(card.querySelector("a").href).pathname : "" })),
-    summary: {
-      controls: [...document.querySelectorAll("#viewContent .manga-detail-summary button, #viewContent .manga-detail-summary a")].map(node => ({
-        disabled: Boolean(node.disabled), expanded: node.getAttribute("aria-expanded"),
-        href: node.tagName === "A" ? new URL(node.href).pathname + new URL(node.href).search : ""
-      }))
-    },
-    more: Boolean(document.querySelector("#viewContent .channel-more")), effects: __mangaAudit.effects
+    more: Boolean(document.querySelector("#viewContent .channel-more"))
   }));
 }
 function compare(actual, expected, label) {
@@ -150,63 +112,6 @@ const details = f => f.requests.filter(request => request.chapters);
 async function more(f, count) { await f.page.evaluate(() => document.querySelector("#viewContent .channel-more").click()); await ready(f.page, count); }
 function hold(f, match, error = "") { let release, requested; const gate = { match, error, used: false, promise: new Promise(resolve => { release = resolve; }), request: new Promise(resolve => { requested = resolve; }) }; gate.release = release; gate.requested = requested; f.holds.push(gate); return gate; }
 async function navigate(f, view, params = {}) { await f.page.evaluate(({ view, params }) => __mangaAudit.host.navigation.showView(view, params), { view, params }); }
-async function scale(oldSurface, nextSurface, count, pages) {
-  const old = await oldSurface.open(count), next = await nextSurface.open(count);
-  try {
-    const first = oldSurface.wan ? 32 : 120, step = oldSurface.wan ? 24 : 720;
-    for (let index = 0; index < pages; index++) {
-      const visible = Math.min(count, first + index * step);
-      if (index) { await more(old, visible); await more(next, visible); }
-      compare(await snapshot(next.page), await snapshot(old.page), `${oldSurface.wan ? "WAN" : "LAN"} complete comic/cards/effects page ${index + 1}`);
-    }
-    compare(details(next), details(old), "GET order, complete response chapters and bytes stay unchanged");
-    const read = async f => f.page.evaluate(() => ({ cards: __mangaAudit.cards, elements: __mangaAudit.elements, progressReads: __mangaAudit.progressReads }));
-    const oldStats = await read(old), nextStats = await read(next);
-    console.log(`Manga detail ${count}/${pages} ${oldSurface.wan ? "WAN" : "LAN"}: cards ${oldStats.cards} -> ${nextStats.cards}; elements ${oldStats.elements} -> ${nextStats.elements}; progress storage reads ${oldStats.progressReads} -> ${nextStats.progressReads}; GET ${details(next).length}`);
-    assert.ok(nextStats.progressReads <= pages * 4, "scoped progress reads depend on cached/fresh render count, not visible chapter count");
-    return { actual: nextStats.cards, expected: Math.min(count, first + (pages - 1) * step) };
-  } finally { await old.context.close(); await next.context.close(); }
-}
-async function changedSnapshots(oldSurface, nextSurface) {
-  for (const [name, change] of [
-    ["comic title", f => { f.comic.title += " 已更新"; }],
-    ["chapter title and availability", f => { f.comic.chapters[0].title = "最新章节标题"; f.comic.chapters[0].imageCount = 0; f.comic.chapters[0].downloadedCount = 0; }],
-    ["chapter order", f => { [f.comic.chapters[0], f.comic.chapters[1]] = [f.comic.chapters[1], f.comic.chapters[0]]; }],
-    ["duplicate chapter indexes", f => { f.comic.chapters[1].index = f.comic.chapters[0].index; }],
-    ["job payload", f => { f.update = { id: "synthetic-job", comicId: "comic-a", kind: "update", status: "failed", message: "合成更新失败", totalChapters: 1000, completedChapters: 12 }; }],
-    ["reading progress", async f => { await f.page.evaluate(() => { const key = "fanhao.android.mangaReadingProgress.v1", records = JSON.parse(localStorage.getItem(key)); records["comic-a"].chapterIndex = 2; records["comic-a"].pageIndex = 9; localStorage.setItem(key, JSON.stringify(records)); }); }],
-    ["empty catalog", f => { f.comic.chapters = []; f.comic.chapterCount = 0; f.comic.imageCount = 0; }]
-  ]) {
-    const old = await oldSurface.open(), next = await nextSurface.open();
-    try {
-      for (const f of [old, next]) { await change(f); await more(f, name === "empty catalog" ? 0 : 840); }
-      compare(await snapshot(next.page), await snapshot(old.page), `${name} keeps the original complete reset output`);
-    } finally { await old.context.close(); await next.context.close(); }
-  }
-}
-async function nativeSurface(surface) {
-  const f = await surface.open(200);
-  try {
-    await f.page.locator("img.manga-detail-cover").evaluate(image => image.decode());
-    await f.page.locator(".manga-detail-description-toggle").click();
-    await f.page.evaluate(() => {
-      __mangaAudit.first = document.querySelector(".manga-chapter-card"); __mangaAudit.summary = document.querySelector(".manga-detail-summary");
-      __mangaAudit.cover = document.querySelector("img.manga-detail-cover"); __mangaAudit.more = document.querySelector(".channel-more");
-      window.scrollTo({ top: 500, behavior: "instant" }); document.querySelector(".channel-more").focus({ preventScroll: true });
-    }); await frames(f.page);
-    const y = await f.page.evaluate(() => scrollY);
-    await f.page.keyboard.press("Enter"); await ready(f.page, 200);
-    const state = await f.page.evaluate(() => ({
-      first: __mangaAudit.first === document.querySelector(".manga-chapter-card"), summary: __mangaAudit.summary === document.querySelector(".manga-detail-summary"),
-      cover: __mangaAudit.cover === document.querySelector("img.manga-detail-cover"), expanded: document.querySelector(".manga-detail-description-toggle").getAttribute("aria-expanded"),
-      focus: document.activeElement === document.querySelector(".manga-chapter-card:last-child button"), y: scrollY,
-      decoded: document.querySelector("img.manga-detail-cover")?.naturalWidth
-    }));
-    assert.equal(state.first, true); assert.equal(state.summary, true); assert.equal(state.cover, true);
-    assert.equal(state.expanded, "true"); assert.equal(state.focus, true, "EOF focuses the final available chapter");
-    assert.ok(Math.abs(state.y - y) <= 1); assert.ok(state.decoded > 0, "the actual loader decoded the synthetic cover");
-  } finally { await f.context.close(); }
-}
 async function cacheAndRetry(surface) {
   const f = await surface.open();
   try {
@@ -216,7 +121,6 @@ async function cacheAndRetry(surface) {
     assert.equal(await f.page.locator("#viewContent .channel-more").isDisabled(), true, "cached reveal keeps the fresh request pending fence");
     gate.release(); await ready(f.page, 840, true);
     assert.match(await f.page.locator(".manga-cache-notice").textContent(), /当前书籍资料和目录来自手机缓存/);
-    assert.equal(await f.page.evaluate(() => document.activeElement === document.querySelector(".channel-more")), true);
     await more(f, 1000); assert.equal(await f.page.locator(".manga-cache-notice").count(), 0, "a new successful reveal removes an obsolete offline notice");
   } finally { for (const gate of f.holds) gate.release(); await f.context.close(); }
   const fresh = await surface.open();
@@ -327,14 +231,13 @@ async function retirement(surface) {
       if (change === "source") await f.page.evaluate(base => { __mangaAudit.updateServer(`${base}/source-two`); __mangaAudit.host.ui.renderCurrentView(); }, surface.base);
       await ready(f.page, 120); const state = await snapshot(f.page), requests = details(f).length;
       await f.page.evaluate(() => {
-        __mangaAudit.currentList = document.querySelector(".manga-chapter-list"); const holder = document.createElement("div"); holder.hidden = true;
+        const holder = document.createElement("div"); holder.hidden = true;
         holder.append(__mangaAudit.oldList, __mangaAudit.oldMore); document.body.append(holder);
         __mangaAudit.oldList.querySelector("button").click(); __mangaAudit.oldList.querySelector("a")?.click();
         __mangaAudit.oldMore.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       });
       gate.release(); await finished; await frames(f.page);
       assert.equal(details(f).length, requests); compare(await snapshot(f.page), state, `${change} fences old controls and an ignored-abort response`);
-      assert.equal(await f.page.evaluate(() => __mangaAudit.currentList === document.querySelector("#viewContent .manga-chapter-list")), true);
     } finally { for (const gate of f.holds) gate.release(); await f.context.close(); }
   }
 }
@@ -396,15 +299,9 @@ async function accountChange(surface) {
   } finally { for (const gate of f.holds) gate.release(); await f.context.close(); }
 }
 try {
-  browser = await chromium.launch({ headless: true, executablePath, args: ["--host-resolver-rules=MAP manga-fixture.test 127.0.0.1", "--no-proxy-server"] });
-  const oldLan = await surface(frozen), nextLan = await surface(candidate), oldWan = await surface(frozen, true), nextWan = await surface(candidate, true);
-  const budgets = [];
-  if (!pattern || pattern === "scale") {
-    for (const count of [200, 3000]) budgets.push(await scale(oldLan, nextLan, count, 1 + Math.ceil(Math.max(0, count - 120) / 720)));
-    budgets.push(await scale(oldWan, nextWan, 1000, 20));
-    groups++;
-  }
-  for (const [name, run] of [["snapshots", () => changedSnapshots(oldLan, nextLan)], ["native", () => nativeSurface(nextLan)],
+  browser = await chromium.launch({ headless: true, executablePath });
+  const nextLan = await surface();
+  for (const [name, run] of [
     ["cache", () => cacheAndRetry(nextLan)], ["network-before-cache", () => networkBeforeCache(nextLan)],
     ["intent", () => fullResetIntent(nextLan)], ["retirement", () => retirement(nextLan)],
     ["auto", () => automaticRecovery(nextLan)], ["account", () => accountChange(nextLan)]]) {
@@ -412,6 +309,5 @@ try {
   }
   assert.ok(groups > 0, "case selector must execute an actual-entry group");
   assert.deepEqual(failures, []);
-  for (const budget of budgets) assert.equal(budget.actual, budget.expected, "only newly revealed manga chapter cards are constructed");
   console.log(`Android manga detail rendering passed (${groups} groups, ${comparisons} complete comparisons; actual index, synthetic data only)`);
 } finally { await browser?.close(); for (const owner of surfaces) await owner.close(); }

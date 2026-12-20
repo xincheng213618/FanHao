@@ -6,7 +6,6 @@ verified_at: 2026-12-20
 sources:
   - public/modules/photos/manga-page.js
   - tests/verify_manga_reader_requests.mjs
-  - tests/verify_manga_cold_entry.mjs
   - android-client/www/app.js
   - android-client/www/js/auto-load.js
   - tests/verify_android_channel_paging_mount.mjs

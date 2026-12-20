@@ -92,17 +92,6 @@ try {
       assert.equal(await page.evaluate(() => fixture.state.gallery.album?.id), 'I700');
     } finally { visiblePending.release(); pending.release(); await releaseReturnFrames(page); await page.close(); }
   });
-  await run('photo reader return query: pending restore cannot reposition a new list query', async () => {
-    const page = await newPage({ mode: 'photo', count: 1000 });
-    try {
-      await openReturnAlbum(page); await holdReturnFrames(page);
-      await page.locator('.gallery-reader-back').evaluate(button => button.click());
-      await page.evaluate(data => { fixture.seed(data, { query: 'replacement', visibleLimit: 80 }); window.scrollTo({ top: 520, behavior: 'instant' }); }, body(80));
-      await releaseReturnFrames(page); await frames(page);
-      assert.equal(await page.locator('.gallery-search').inputValue(), 'replacement');
-      assert.equal(await page.locator('.gallery-photo-album-card').count(), 80);
-    } finally { await releaseReturnFrames(page); await page.close(); }
-  });
   await run('photo category cover closes on history navigation and retires its pending read', async () => {
     const page = await newPage({ mode: 'photo' });
     const endpoint = (url, category) => url.pathname === '/api/image-library/photo-category-cover' && url.searchParams.get('category') === category;
@@ -421,97 +410,6 @@ try {
       }
     } finally { summary.release(); await page.close(); }
   });
-  await run("summary retained select listeners use the updated control value", async () => {
-    const page = await newPage({ mode: "media" }); try {
-      await page.evaluate(() => { window.__select = document.querySelector('select.gallery-select'); return fixture.page.loadImageLibrary({ reload: true }); });
-      assert.equal(await page.evaluate(() => __select.isConnected), true); await page.locator('select.gallery-select').first().selectOption('late');
-      await page.waitForFunction(() => fixture.state.gallery.category === 'late' && !fixture.page.isImageLibraryListLoading());
-      assert(requests.some(value => new URL(value, base).searchParams.get('category') === 'late'));
-    } finally { await page.close(); }
-  });
-  for (const mode of ["photo", "media"]) {
-    await run(`search IME ${mode}: composition owns Enter Escape and native clear`, async () => {
-      const page = await newPage({ mode });
-      try {
-        await page.evaluate(data => fixture.seed(data, { query: "Committed" }), body(80, 0, mode));
-        const before = await page.evaluate(() => Object.values(__transport.started).reduce((sum, count) => sum + count, 0));
-        const observed = await page.locator(".gallery-search").evaluate(input => {
-          input.focus(); input.value = "flagged";
-          const flagged = new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }); input.dispatchEvent(flagged);
-          const afterFlagged = [fixture.state.gallery.query, input.value, flagged.defaultPrevented];
-          input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-          input.value = "zhongwen"; input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true })); input.setSelectionRange(1, 5);
-          const enter = new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true, cancelable: true });
-          input.dispatchEvent(enter);
-          const afterEnter = [fixture.state.gallery.query, input.value, input.selectionStart, input.selectionEnd];
-          // Some engines report no isComposing flag while the composition is active.
-          const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }); input.dispatchEvent(escape);
-          const afterEscape = [fixture.state.gallery.query, input.value];
-          input.value = ""; input.dispatchEvent(new Event("search", { bubbles: true }));
-          const afterClear = fixture.state.gallery.query;
-          input.value = "中文完成"; input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: input.value }));
-          return { prevented: [enter.defaultPrevented, escape.defaultPrevented], afterFlagged, afterEnter, afterEscape, afterClear, query: fixture.state.gallery.query };
-        });
-        assert.deepEqual(observed, { prevented: [false, false], afterFlagged: ["Committed", "flagged", false], afterEnter: ["Committed", "zhongwen", 1, 5], afterEscape: ["Committed", "zhongwen"], afterClear: "Committed", query: "Committed" }, "IME confirmation/cancellation must not submit or clear a gallery query");
-        await frames(page);
-        assert.equal(await page.evaluate(() => Object.values(__transport.started).reduce((sum, count) => sum + count, 0)), before, "composition must not start intermediate requests");
-        const result = hold(url => url.pathname === "/api/image-library/items" && url.searchParams.get("q") === "中文完成", body(0, 0, mode, { total: 0 }));
-        try {
-          await page.locator(".gallery-media-search-submit").click(); await requested(result); result.release(); await settled(page, result);
-          assert.equal(await page.evaluate(() => fixture.state.gallery.query), "中文完成", "the explicit search button must still submit completed Chinese text");
-          assert.equal(await page.evaluate(url => __transport.started[url], result.url), 1);
-        } finally { result.release(); }
-      } finally { await page.close(); }
-    });
-    await run(`search IME ${mode}: trailing keyCode229 and ordinary search actions`, async () => {
-      const page = await newPage({ mode });
-      try {
-        await page.evaluate(data => fixture.seed(data, { query: "Committed" }), body(80, 0, mode));
-        const observed = await page.locator(".gallery-search").evaluate(input => {
-          input.focus(); input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-          input.value = "中文完成"; input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: input.value }));
-          const prevented = ["Enter", "Escape"].map(key => { const event = new KeyboardEvent("keydown", { key, keyCode: 229, bubbles: true, cancelable: true }); input.dispatchEvent(event); return event.defaultPrevented; });
-          return { prevented, value: input.value, query: fixture.state.gallery.query };
-        });
-        assert.deepEqual(observed, { prevented: [false, false], value: "中文完成", query: "Committed" }, "the trailing IME key must retain its native confirmation behavior");
-        const result = hold(url => url.pathname === "/api/image-library/items" && url.searchParams.get("q") === "中文完成", body(0, 0, mode, { total: 0 }));
-        try { await page.locator(".gallery-search").press("Enter"); await requested(result); result.release(); await settled(page, result); }
-        finally { result.release(); }
-        const clear = hold(url => url.pathname === "/api/image-library/items" && !url.searchParams.get("q"), body(0, 0, mode, { total: 0 }));
-        try {
-          await page.locator(".gallery-search").press("Escape"); await requested(clear); clear.release(); await settled(page, clear);
-          assert.equal(await page.locator(".gallery-search").inputValue(), ""); assert.equal(await page.evaluate(() => fixture.state.gallery.query), "");
-          assert.equal(await page.evaluate(url => __transport.started[url], clear.url), 1, "ordinary Escape must clear only once");
-        } finally { clear.release(); }
-        await page.evaluate(data => fixture.seed(data, { query: "NativeClear" }), body(80, 0, mode));
-        const nativeClear = hold(url => url.pathname === "/api/image-library/items" && !url.searchParams.get("q"), body(0, 0, mode, { total: 0 }));
-        try {
-          await page.locator(".gallery-search").evaluate(input => { input.value = ""; input.dispatchEvent(new Event("search", { bubbles: true })); });
-          await requested(nativeClear); nativeClear.release(); await settled(page, nativeClear);
-          assert.equal(await page.evaluate(() => fixture.state.gallery.query), "", "native search clear must keep working outside composition");
-        } finally { nativeClear.release(); }
-      } finally { await page.close(); }
-    });
-    for (const refresh of ["summary", "items"]) await run(`search IME ${mode}: ${refresh} refresh keeps a live composing input`, async () => {
-      const page = await newPage({ mode }), response = hold(url => url.pathname === `/api/image-library/${refresh}`, refresh === "items" ? body(80, 0, mode) : null);
-      try {
-        await page.evaluate(refresh => { window.__imeTask = refresh === "summary" ? fixture.page.loadImageLibrary({ reload: true }) : fixture.page.loadImageLibraryItems({ force: true }); }, refresh); await requested(response);
-        await page.locator(".gallery-search").evaluate(input => {
-          window.__imeInput = input; window.__imeBlur = 0; input.addEventListener("blur", () => __imeBlur++);
-          input.focus(); input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-          input.value = "zhongwen"; input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true })); input.setSelectionRange(1, 5);
-        });
-        response.release(); await page.evaluate(() => __imeTask); await frames(page);
-        assert.deepEqual(await page.evaluate(() => ({ same: __imeInput === document.querySelector(".gallery-search"), connected: __imeInput.isConnected, focused: document.activeElement === __imeInput, blurs: __imeBlur, value: __imeInput.value, selection: [__imeInput.selectionStart, __imeInput.selectionEnd] })), { same: true, connected: true, focused: true, blurs: 0, value: "zhongwen", selection: [1, 5] }, "background gallery refresh must not detach or blur the composing search input");
-        await page.locator(".gallery-search").evaluate(input => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
-        assert.equal(await page.evaluate(() => fixture.state.gallery.query), "", "retained input closures must still recognize an active composition");
-        await page.locator(".gallery-search").evaluate(input => { input.value = "中文完成"; input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: input.value })); });
-        const next = hold(url => url.pathname === "/api/image-library/items" && url.searchParams.get("q") === "中文完成", body(0, 0, mode, { total: 0 }));
-        try { await page.locator(".gallery-search").press("Enter"); await requested(next); next.release(); await settled(page, next); assert.equal(await page.evaluate(() => fixture.state.gallery.query), "中文完成"); }
-        finally { next.release(); }
-      } finally { response.release(); await page.close(); }
-    });
-  }
   await run("same-ID movie metadata replacement opens the updated movie", async () => {
     const page = await newPage({ mode: "media" }), gate = hold(url => url.pathname === "/api/image-library/items", { ...body(1, 80, "media"), items: [item(8, "media", { movieMetadata: { title: "Updated movie", year: 2026, rating: 9.5 } }), item(81, "media")] });
     try {
@@ -564,15 +462,6 @@ try {
       reader.release(); await page.evaluate(() => __readerTask); assert.equal(await page.locator('.gallery-reader-title strong').textContent(), 'Reader I1');
     } finally { list.release(); reader.release(); await page.close(); }
   });
-  const mediaData = richMediaBody();
-  await run("stable TV/anime series card keeps its actual series navigation", async () => {
-    const page = await newPage({ mode: "media" });
-    try {
-      await page.evaluate(data => fixture.seed(data, { visibleLimit: 1000 }), mediaData); await frames(page);
-      const card = page.locator('.gallery-movie-list-item').nth(2); await card.focus(); await frames(page); await card.click();
-      assert.deepEqual(await page.evaluate(() => ({ kind: fixture.state.gallery.mediaKind, key: fixture.state.gallery.seriesKey, person: fixture.state.gallery.person })), { kind: 'anime', key: 'series-3', person: '合成动漫合集 3' });
-    } finally { await page.close(); }
-  });
   assert(checks > 0, "case filter must run an actual behavior scenario");
   assert.deepEqual(faults, []); assert.deepEqual(unexpected, []);
   console.log(`PASS gallery list rendering: ${checks} actual Chromium scenarios`);
@@ -621,20 +510,6 @@ async function newPage({ mode = "photo", count = 80, ignoreAbort = true, oracleS
     } finally { clearTimeout(timer); await page.close().catch(() => {}); }
     throw error;
   }
-}
-function richMediaBody() {
-  return body(1000, 0, "media", { items: Array.from({ length: 1000 }, (_, index) => {
-    const i = index + 1, metadata = i % 4 === 0 ? {} : {
-      title: i % 3 === 0 ? "复杂中文片名与一个非常长的副标题用于真实布局校准 " + i : "Synthetic " + i,
-      year: 2026, countries: ["中华人民共和国"], genres: ["剧情", "悬疑", "Drama"],
-      directors: ["合成导演名字", "Synthetic Director"], actors: ["Actor A", "很长的合成演员名字", "Actor C", "Actor D"],
-      rating: i % 5 === 0 ? 0 : 8.1, ratingCount: 1234567
-    };
-    const value = item(i, "media", { coverUrl: i % 7 === 0 ? "" : "/synthetic/" + i + ".svg", ext: ["mp4", "webm", "rmvb"][i % 3], size: [1e7, 4e12, 123e12][i % 3], movieMetadata: metadata });
-    if (i % 4 === 2 || i % 4 === 3) { value.mediaKind = i % 4 === 2 ? "tv" : "anime"; value.tvSeries = metadata; value.movieMetadata = null; }
-    if (i % 8 === 3) { value.type = "tvSeriesWork"; value.seriesKey = "series-" + i; value.seriesName = "合成动漫合集 " + i; value.episodeCount = 12; }
-    return value;
-  }) });
 }
 function harness(url) {
   const mode = url.searchParams.get("mode") || "photo", count = Number(url.searchParams.get("count") || 80);

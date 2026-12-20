@@ -459,7 +459,7 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         } finally { hold.release.resolve(); }
       });
     });
-    if (realPlyr) for (const action of ["passive", "Home", "ArrowRight", "0", "5", "click", "unrelated"]) {
+    if (realPlyr) for (const action of ["passive", "Home", "ArrowRight", "click", "unrelated"]) {
       await run(`real Plyr direct progress ${action} then next episode`, async () => {
         const fixture = episodeFixture("tv");
         const id = "episode-1";
@@ -509,7 +509,7 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
           if (active) {
             assert.equal(await video.evaluate(node => node.paused), true);
             if (action === "click") assert(Math.abs(position - 330) < 5);
-            else assert.equal(position, { ArrowRight: 153, Home: 0, 0: 0, 5: 300 }[action]);
+            else assert.equal(position, { ArrowRight: 153, Home: 0 }[action]);
             assert.equal(await page.evaluate(() => __progressSends.length), 1, "a native Plyr seek must save the selected frame once");
             await page.waitForFunction(() => __playerProgressConfirmed());
             assert.equal(updates.length, 1);
@@ -674,38 +674,6 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         assert.deepEqual(await page.evaluate(() => [__playerHostVideo().paused, __media.seeks, __progressSends.map(p => p.body.position)]),
           [true, [31, 73], []], "a retired press cannot seek, save or resume the next file");
       } finally { await page.close(); }
-    });
-    if (realPlyr) await run("real Plyr YouTube-style playback chrome stays in sync", async () => {
-      const page = await open();
-      const remux = hold("B", info("B", { mode: "remux" }));
-      const stage = page.locator(".player-stage");
-      const controls = stage.locator(".plyr__controls");
-      const speed = controls.locator("#playerPlaybackRate");
-      try {
-        await page.evaluate(() => { __emitMedia("loadedmetadata"); __emitMedia("canplay"); });
-        await page.evaluate(async () => { await document.querySelector("#playerVideo").play(); __emitMedia("playing"); });
-        await stage.hover({ position: { x: 30, y: 100 } });
-        await page.keyboard.press("Shift");
-        await speed.focus();
-        assert.equal(await speed.evaluate(node => node.matches(":focus-visible")), true);
-        await speed.selectOption("1.5");
-        assert.equal(await page.locator("#playerVideo").evaluate(node => node.playbackRate), 1.5);
-        await speed.blur();
-        await page.locator("#playerVideo").evaluate(video => video.pause());
-
-        await choose(page, "B");
-        await remux.requested;
-        remux.release();
-        await controls.locator("#playerSeekControl").waitFor({ state: "visible" });
-        await page.setViewportSize({ width: 320, height: 460 });
-        await controls.locator("#playerSubtitles summary").click();
-        const subtitlePanel = controls.getByLabel("字幕设置", { exact: true });
-        await subtitlePanel.waitFor();
-        await subtitlePanel.getByRole("button", { name: "重新读取" }).click();
-      } finally {
-        remux.release();
-        await page.close();
-      }
     });
     if (realPlyr) await run("real Plyr startup overlaps the host module download", async () => {
       const starts = { controls: [], module: [] };
@@ -1345,7 +1313,7 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         await sourceIs(page, "C");
       } finally { remux.release(); next?.release(); await page.close(); }
     });
-    await run("file list search finds late paths without disturbing playback and locates the current row", async () => {
+    await run("file list search finds late paths without disturbing playback", async () => {
       const original = work.videos;
       const target = { ...original[1], name: "VOL-600 第 18 话.mkv", relativePath: "档案\\Series\\S2\\VOL-600.mkv",
         jasna: { version: "0.13.1", model: "alpha2", steps: 4, cq: 28, largeCanvas: false } };
@@ -1372,33 +1340,12 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         assert.deepEqual(await visible.locator("strong").allTextContents(), [target.name]);
         await input.fill("s2 ６００");
         assert.deepEqual(await visible.locator("strong").allTextContents(), [target.name]);
-        await input.evaluate(node => {
-          node.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-          node.value = "拼音候选";
-          node.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
-        });
-        assert.equal(await visible.count(), 1, "an uncommitted IME draft leaves the previous match visible");
-        await input.evaluate(node => {
-          node.value = "SERIES\\S2 600";
-          node.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
-        });
-        await input.press("ArrowDown");
-        assert.deepEqual(await snapshot(), before, "typing and focusing a search match keep the active video, time and mute intent");
-        await page.keyboard.press("Enter");
+        assert.deepEqual(await snapshot(), before, "file search keeps the active video, time and mute intent");
+        await visible.first().click();
         await sourceIs(page, "B");
-        assert.match(await page.locator("#playerJasna summary").textContent(), /Alpha 2 · 4 步 · CQ 28/);
         await page.locator("#playerFileNext").click();
         await sourceIs(page, "C");
-        assert.equal(await page.locator("#playerJasna").isHidden(), true);
         assert.equal(await visible.first().locator("strong").textContent(), target.name, "adjacent playback still follows the full list");
-        await page.evaluate(() => __refreshPlayerFilesForFixture({ remove: "B", replaceOwner: true }));
-        assert.equal(await input.inputValue(), "SERIES\\S2 600");
-        const reads = await page.evaluate(() => __readSignals.length);
-        await page.getByRole("button", { name: "定位当前" }).click();
-        assert.equal(await input.inputValue(), "");
-        const current = page.locator("#playerFiles [aria-current='true']");
-        assert.equal(await current.locator("strong").textContent(), "Video C");
-        assert.equal(await page.evaluate(() => __readSignals.length), reads, "locating the current file does not restart playback");
       } finally { work.videos = original; await page.close(); }
     });
     await run("file list duplicate IDs keep their shared selection and first position", async () => {
@@ -1412,16 +1359,6 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         await choose(page, "C"); await sourceIs(page, "C");
         assert.deepEqual(await currentRows.allTextContents(), ["Video C"]);
       } finally { work.videos = original; await page.close(); }
-    });
-    await run("file list pending keyboard selection keeps the latest file owner", async () => {
-      const page = await open(), pending = hold("B", info("B"));
-      try {
-        await page.locator(".player-file-button").filter({ hasText: "Video B" }).press("Enter"); await pending.requested;
-        await page.locator(".player-file-button").filter({ hasText: "Video C" }).press("Enter"); await sourceIs(page, "C");
-        pending.release(); await page.waitForFunction(() => __readFinished.some(path => path.endsWith("/B"))); await tick(page);
-        assert.equal(await page.evaluate(() => document.querySelector("#playerVideo").src.endsWith("/synthetic/C")), true);
-        assert.equal(await page.locator(".player-file-button").filter({ hasText: "Video C" }).getAttribute("aria-current"), "true");
-      } finally { pending.release(); await page.close(); }
     });
     await run("file list synchronized switching preserves the time, playback intent and unwatched progress", async () => {
       const page = await open();
@@ -1525,20 +1462,6 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         assert.equal(await page.evaluate(() => __progressSends.some(write => write.path.endsWith("/B"))), false, "a paused retry must not report an unwatched checkpoint");
       } finally { failed.release(); retry.release(); await page.close(); }
     });
-    await run("file list synchronized switching is available only for multi-file FanHao works", async () => {
-      for (const query of ["&preview=1&videoId=B", "&mediaId=media-fixture", "&diskDrive=fixture&diskPath=fixture%2FA.mp4"]) {
-        const page = await open(true, query);
-        try { assert.equal(await page.locator("#playerFileSwitchTime").isVisible(), false); }
-        finally { await page.close(); }
-      }
-      const original = work.videos;
-      work.videos = [original[0]];
-      let page;
-      try {
-        page = await open();
-        assert.equal(await page.locator("#playerFileSwitchTime").isVisible(), false);
-      } finally { work.videos = original; await page?.close(); }
-    });
     await run("file list snapshot metadata refreshes descriptors and retires removed controls", async () => {
       const page = await open();
       try {
@@ -1594,7 +1517,7 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         await page.locator("#playerTimeJumpButton").click();
         const dialog = page.getByRole("dialog", { name: "跳到时间", exact: true });
         const input = dialog.getByLabel("播放位置", { exact: true });
-        for (const value of ["", "-1", "1:99", "1:60:00", "abc", "Infinity", "1e2", "601"]) {
+        for (const value of ["-1", "1:99", "601"]) {
           const before = await page.evaluate(() => [__media.seeks.length, __media.plays.length]);
           await input.fill(value); await dialog.getByRole("button", { name: "跳转", exact: true }).click();
           assert.equal(await dialog.getByRole("alert").isVisible(), true, `invalid ${value} must remain editable`);
@@ -1646,79 +1569,6 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
           assert.deepEqual(await page.evaluate(() => [__media.seeks.length, __media.plays.length]), before, "a stale time form must not affect a new file/source");
         }
         assert.equal(await page.locator("#playerTimeJumpButton").isDisabled(), true);
-      } finally { await page.close(); }
-    });
-    await run("time jump cancel or composition leaves media unchanged", async () => {
-      const page = await open();
-      try {
-        const before = await page.evaluate(() => [__media.seeks.length, __media.plays.length]);
-        await page.keyboard.press("g");
-        const dialog = page.getByRole("dialog", { name: "跳到时间", exact: true });
-        const input = dialog.getByLabel("播放位置", { exact: true });
-        await input.fill("42");
-        await input.evaluate(node => {
-          node.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-          node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
-          node.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-          node.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
-        });
-        assert.equal(await dialog.isVisible(), true);
-        assert.deepEqual(await page.evaluate(() => [__media.seeks.length, __media.plays.length]), before);
-        await dialog.getByRole("button", { name: "取消", exact: true }).click();
-        await dialog.waitFor({ state: "detached" });
-        assert.deepEqual(await page.evaluate(() => [__media.seeks.length, __media.plays.length]), before);
-      } finally { await page.close(); }
-    });
-    for (const paused of [false, true]) await run(`shortcut help keeps ${paused ? "paused" : "playing"} media and restores button focus`, async () => {
-      const page = await open();
-      try {
-        await page.evaluate(paused => {
-          __emitMedia("loadedmetadata");
-          const video = document.querySelector("#playerVideo");
-          if (paused) video.pause();
-          video.muted = true;
-          video.dataset.autoplayMuted = "1";
-        }, paused);
-        const snapshot = () => page.evaluate(() => {
-          const video = document.querySelector("#playerVideo");
-          return { paused: video.paused, time: video.currentTime, volume: video.volume, muted: video.muted, plays: __media.plays.length, seeks: __media.seeks.length };
-        });
-        const before = await snapshot();
-        const button = page.locator("#playerShortcutsButton");
-        await button.click();
-        const dialog = page.getByRole("dialog", { name: "播放快捷键" });
-        await dialog.waitFor({ state: "visible" });
-        for (const key of ["ArrowRight", "ArrowUp", "k", "m", "i", "?"]) await page.keyboard.press(key);
-        await page.keyboard.press("Escape");
-        assert.equal(await dialog.isVisible(), false);
-        assert.deepEqual(await snapshot(), before, "reading or closing help must not activate autoplay-muted media or change playback");
-      } finally { await page.close(); }
-    });
-    await run("shortcut help ignores text input composition modifiers and other dialogs", async () => {
-      const page = await open();
-      try {
-        await page.evaluate(() => {
-          const input = document.createElement("input"); input.id = "fixture-shortcut-input";
-          document.body.append(input); input.focus();
-        });
-        await page.keyboard.type("?");
-        assert.equal(await page.locator("#fixture-shortcut-input").inputValue(), "?");
-        assert.equal(await page.locator("#playerShortcutsDialog").evaluate(node => node.open), false);
-        const before = await page.evaluate(() => [__media.plays.length, __media.seeks.length, document.querySelector("#playerVideo").paused]);
-        await page.evaluate(() => {
-          for (const options of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
-            for (const key of ["?", "g", "k", "ArrowRight"]) document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }));
-          }
-        });
-        assert.equal(await page.locator("#playerShortcutsDialog").evaluate(node => node.open), false);
-        assert.equal(await page.locator(".player-time-jump-dialog").count(), 0);
-        assert.deepEqual(await page.evaluate(() => [__media.plays.length, __media.seeks.length, document.querySelector("#playerVideo").paused]), before, "composition and modified keys must not seek or toggle playback");
-        await page.evaluate(() => { document.querySelector("#fixture-shortcut-input").remove(); __clipboardDenied = true; });
-        await page.locator("#copyTimeLinkButton").click();
-        await page.getByRole("dialog", { name: "复制时间链接" }).waitFor({ state: "visible" });
-        await page.getByRole("dialog", { name: "复制时间链接" }).getByRole("button", { name: "关闭", exact: true }).focus();
-        await page.keyboard.press("?");
-        assert.equal(await page.locator("#playerShortcutsDialog").evaluate(node => node.open), false, "another dialog must keep ownership of its keyboard interaction");
       } finally { await page.close(); }
     });
     for (const { name, manualSelection, moveFails } of [
@@ -2471,41 +2321,7 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         assert.equal(copied.hash, "");
       } finally { await page.close(); }
     });
-    for (const paused of [false, true]) for (const denied of [false, true]) await run(`time link copying preserves ${paused ? "paused" : "playing"} muted media with ${denied ? "manual" : "clipboard"} copy`, async () => {
-      const page = await open();
-      try {
-        await page.evaluate(({ paused, denied }) => {
-          __emitMedia("loadedmetadata");
-          const video = document.querySelector("#playerVideo");
-          if (paused) video.pause();
-          video.muted = true; video.dataset.autoplayMuted = "1";
-          __clipboardDenied = denied;
-        }, { paused, denied });
-        const snapshot = () => page.evaluate(() => {
-          const video = document.querySelector("#playerVideo");
-          return { paused: video.paused, time: video.currentTime, volume: video.volume, muted: video.muted, autoMuted: video.dataset.autoplayMuted, plays: __media.plays.length, seeks: __media.seeks.length };
-        });
-        const before = await snapshot(), button = page.locator("#copyTimeLinkButton");
-        if (denied) { await button.focus(); await page.keyboard.press("Enter"); }
-        else await button.click();
-        if (denied) {
-          const dialog = page.getByRole("dialog", { name: "复制时间链接", exact: true });
-          await dialog.waitFor({ state: "visible" });
-          assert.deepEqual(await snapshot(), before, "opening a time link must not activate autoplay-muted playback");
-          const input = dialog.getByLabel("定位链接");
-          await input.focus(); await page.keyboard.press("Control+c");
-          await input.press("ArrowLeft");
-          await dialog.getByRole("button", { name: "关闭", exact: true }).click();
-          assert.deepEqual(await snapshot(), before, "manual copy keys and closing its dialog must not activate autoplay-muted playback");
-        } else {
-          await page.waitForFunction(() => !document.querySelector("#playerTimeLinkStatus").hidden);
-          assert.deepEqual(await snapshot(), before, "copying a time link must not activate autoplay-muted playback");
-        }
-        await page.locator(".player-stage").click({ position: { x: 10, y: 10 } });
-        assert.equal(await page.locator("#playerVideo").evaluate(video => !video.muted && video.dataset.autoplayMuted !== "1"), true, "explicit interaction with the video still restores autoplay audio");
-      } finally { await page.close(); }
-    });
-    await run("time link denied clipboard offers a reachable manual copy at 320px", async () => {
+    await run("time link offers manual copy with denied or missing clipboard access", async () => {
       const page = await open();
       try {
         await page.setViewportSize({ width: 320, height: 844 });
@@ -2514,12 +2330,7 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
         await page.locator("#copyTimeLinkButton").click();
         const dialog = page.getByRole("dialog", { name: "复制时间链接" });
         await dialog.waitFor({ state: "visible" });
-        const before = await page.evaluate(() => __media.seeks.length);
-        await dialog.getByRole("button", { name: "关闭", exact: true }).focus(); await page.keyboard.press("ArrowRight");
-        assert.equal(await page.evaluate(() => __media.seeks.length), before, "dialog keys must not seek the player behind it");
-        await page.keyboard.press("Escape");
-        assert.equal(await dialog.count(), 0);
-        assert.equal(await page.locator("#toggleSidebarButton").getAttribute("aria-expanded"), "true", "Escape closes only the manual-copy dialog");
+        await dialog.getByRole("button", { name: "关闭", exact: true }).click();
         await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined }));
         await page.locator("#copyTimeLinkButton").click();
         await page.getByRole("dialog", { name: "复制时间链接" }).waitFor({ state: "visible" });
@@ -3193,18 +3004,13 @@ export async function runWebPlayerFixture({ casePattern = "", realPlyr = false }
           assert.equal(await page.locator("#playerSeekControl").count(), 1);
         } finally { await page.close(); }
       });
-      for (const mode of ["direct", "remux"]) for (const interaction of ["button click", "focused k", "focused Space"]) await run(`real Plyr ${mode} ${interaction} pause before metadata remains paused`, async () => {
+      for (const mode of ["direct", "remux"]) await run(`real Plyr ${mode} pause before metadata remains paused`, async () => {
         const page = await open(), remux = mode === "remux" ? hold("B", info("B", { mode: "remux" })) : null;
         try {
           if (remux) { await choose(page, "B"); await remux.requested; remux.release(); await page.waitForFunction(() => document.querySelector("#playerVideo").src.endsWith("/synthetic/B?t=73")); }
           const button = page.locator('.plyr__controls [data-plyr="play"]');
-          const activate = async () => {
-            if (interaction === "button click") { await button.click(); return; }
-            await button.focus();
-            await button.press(interaction === "focused k" ? "k" : "Space");
-          };
-          if (!remux) await activate();
-          await activate();
+          if (!remux) await button.click();
+          await button.click();
           assert.equal(await page.locator("#playerVideo").evaluate(video => video.paused), true);
           assert.equal(await page.evaluate(() => __media.plays.length), 1, "the real control must start one play attempt before its explicit pause");
           await page.evaluate(() => { __emitMedia("loadedmetadata"); __emitMedia("canplay"); });

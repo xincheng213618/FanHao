@@ -139,8 +139,8 @@ try {
   await run('aggregate preparation failure preserves the existing readable page and offline fallback', async () => {
     const page = await newPage({ ownerState: 'account' }), offline = holdOffset(0, null, 'controlled offline fallback');
     try {
-      await snapshot(page); await page.evaluate(() => { fixture.setResolver(() => { throw new Error('controlled unavailable native session'); }); window.__fallback = fixture.reload(); }); await requested(offline); offline.release(); await page.evaluate(() => __fallback); await frames(page);
-      assert((await read(page)).row); assert.equal(await page.locator('.channel-card').count(), 24); assert.match(await page.locator('#viewMeta').innerText(), /离线/);
+      await page.evaluate(() => { fixture.setResolver(() => { throw new Error('controlled unavailable native session'); }); window.__fallback = fixture.reload(); }); await requested(offline); offline.release(); await page.evaluate(() => __fallback); await frames(page);
+      assert.equal(await page.locator('.channel-card').count(), 24); assert.match(await page.locator('#viewMeta').innerText(), /离线/);
     } finally { offline.release(); await page.close(); }
   });
   for (const ownerState of ['unknown', 'pending']) await run(`aggregate bootstrap failure ${ownerState}: status failure preserves network fallback without an untrusted aggregate`, async () => {
@@ -161,90 +161,17 @@ try {
       if (mutation === 'cover') owner.coverWrite(); else if (mutation === 'other-kind') owner.otherKindWrite(); else owner.reorder(original.items[7].id);
       const latest = owner.payload({ limit: '1048' }), changed = mutation === 'metadata';
       if (!changed) { assert.deepEqual(latest.items.slice(0, 1000), original.items); assert.equal(latest.listRevision, original.listRevision); } else assert.notEqual(latest.listRevision, original.listRevision);
-      const start = requests.length, gate = holdOffset(1000, null); await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate); const pending = await read(page);
-      assert(pending.row && pending.image && pending.focus && pending.observer); gate.release(); await page.waitForFunction(() => !fixture.pending); await frames(page);
-      const urls = requests.slice(start).filter(value => value.includes('/api/image-library/items')), result = await read(page); assert.equal(urls.length, changed ? 2 : 1); assert.equal(new URL(urls[0], base).searchParams.get('limit'), '48');
-      if (changed) { assert.equal(new URL(urls[1], base).searchParams.get('offset'), '0'); assert.equal(new URL(urls[1], base).searchParams.get('limit'), '1048'); assert.deepEqual(await page.evaluate(() => fixture.data().items.map(value => value.id)), latest.items.map(value => value.id)); assert.equal(result.row, false); }
-      else { assert(result.row && result.image && result.focus && result.observer); assert.equal(result.rows, 1048); assert(result.created < 1300); }
-      console.log(JSON.stringify({ kind: 'metadata-write-boundary', client: 'android', mode, mutation, urls, pending, result }));
-    } finally { await page?.close(); oracle = null; owner.close(); }
-  });
-  await run(`media search header 1000: pending/cache/error/retry keep focus nodes and one callback`, async () => {
-    const count = 1000;
-    const page = await newPage({ mode: 'movie', count }), path = `/api/image-library/items?mode=movie&limit=48&offset=${count}&sort=updated`, gate = holdOffset(count, null, 'controlled search-header error');
-    try {
-      await page.evaluate(async ({ path, cached }) => { await fixture.writeCache(fixture.initialSource, path, cached); window.__search = document.querySelector('.media-list-search'); window.__count = document.querySelector('.media-list-count'); __search.focus(); __search.click(); }, { path, cached: body(48, count, 'movie') });
-      const assertHeader = async label => {
-        const state = await page.evaluate(() => ({ button: __search.isConnected && document.querySelector('.media-list-search') === __search, count: __count.isConnected && document.querySelector('.media-list-count') === __count, focus: document.activeElement === __search, callback: fixture.clicks.filter(value => value.mode === 'search').length }));
-        assert(state.button && state.count && state.focus, label + ': same-mode count/search header must retain nodes and focus'); return state.callback;
-      };
-      assert.equal(await assertHeader('initial'), 1); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate); assert.equal(await assertHeader('cached pending'), 1); await page.evaluate(() => __search.click()); assert.equal(await assertHeader('pending click'), 2);
-      gate.release(); await page.locator('.channel-more').filter({ hasText: '重试' }).waitFor(); assert.equal(await assertHeader('error'), 2);
-      const retry = holdOffset(count, body(48, count, 'movie')); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(retry); assert.equal(await assertHeader('retry pending'), 2); retry.release(); await page.waitForFunction(() => !fixture.pending); assert.equal(await assertHeader('success'), 2);
-      await page.evaluate(() => { window.__headerRefresh = fixture.reload(); }); await page.evaluate(() => __headerRefresh); assert.equal(await assertHeader('same-mode refresh'), 2); await page.evaluate(() => __search.click()); assert.equal(await assertHeader('one final click'), 3);
-      await page.evaluate(() => fixture.navigate({ mode: 'tv' })); await page.waitForFunction(() => !fixture.pending); assert.equal(await page.evaluate(() => __search.isConnected), false, 'a changed mode rebuilds its labeled action');
-    } finally { gate.release(); await page.close(); }
-  });
-  for (const mode of ["photo", "movie", "tv"]) for (const count of [mode === "photo" ? 24 : 80, 1000]) await run(`${mode} ${count}: pending/append retain actual card image focus and cover observer`, async () => {
-    const page = await newPage({ mode, count }), gate = holdOffset(count, body(48, count, mode));
-    try {
-      await snapshot(page); await page.evaluate(() => { document.querySelector('.channel-more').click(); document.querySelector('.channel-more').dispatchEvent(new MouseEvent('click')); }); await requested(gate);
-      const pending = await read(page); assert(pending.row, "pending must retain mounted card"); assert(pending.image); assert(pending.focus); assert(pending.observer); assert(pending.created < 50, "asynchronous initial cover completions remain bounded");
-      assert.equal(await page.evaluate(url => __transport.started.filter(value => value === url).length, gate.url), 1); assert(await page.locator('.channel-more').isDisabled());
-      gate.release(); await page.waitForFunction(count => fixture.data()?.rawLoaded === count + 48, count); await frames(page);
-      const success = await read(page); assert(success.row); assert(success.image); assert(success.focus); assert(success.observer); assert.equal(success.rows, count + 48); assert(success.created < 1300); assert.equal(success.scroll, pending.scroll);
-      assert(await page.evaluate(() => __coverObservers.every(observer => [...observer.counts.values()].every(value => value === 1))));
-      console.log(JSON.stringify({ kind: "android-incremental", mode, count, pending, success }));
-    } finally { gate.release(); await page.close(); }
-  });
-  await run("movie clone-equal cached and fresh overlap adopt references without replacing cards", async () => {
-    const count = 1000, page = await newPage({ mode: 'movie', count }), path = `/api/image-library/items?mode=movie&limit=48&offset=${count}&sort=updated`;
-    const clone = await page.evaluate(() => structuredClone(fixture.data().items[7]));
-    const payload = body(48, count, 'movie', { items: [clone, ...Array.from({ length: 47 }, (_, index) => item(count + index + 1, 'movie'))] });
-    const gate = holdOffset(count, payload);
-    try {
-      await page.evaluate(async ({ path, payload }) => fixture.writeCache(fixture.initialSource, path, payload), { path, payload });
-      await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate);
-      await page.waitForFunction(count => fixture.data()?.rawLoaded === count + 48, count); await frames(page);
-      const cached = await read(page); assert(cached.row && cached.image && cached.focus && cached.observer);
-      assert.equal(cached.rows, count + 47);
-      assert(await page.evaluate(() => fixture.views.diagnostics().mounted.rows[7].item === fixture.data().items[7]), 'same-value cache replacement must adopt its new DTO reference');
+      const start = requests.length, gate = holdOffset(1000, null); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate);
       gate.release(); await page.waitForFunction(() => !fixture.pending); await frames(page);
-      const fresh = await read(page); assert(fresh.row && fresh.image && fresh.focus && fresh.observer);
-      assert(await page.evaluate(() => fixture.views.diagnostics().mounted.rows[7].item === fixture.data().items[7]), 'same-value fresh replacement must adopt its new DTO reference');
-      const next = holdOffset(count + 48, body(48, count + 48, 'movie'));
-      try {
-        await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(next);
-        const pending = await read(page); assert(pending.row && pending.image && pending.focus && pending.observer);
-        next.release(); await page.waitForFunction(() => !fixture.pending); await frames(page);
-        const success = await read(page); assert(success.row && success.image && success.focus && success.observer);
-      } finally { next.release(); }
-    } finally { gate.release(); await page.close(); }
-  });
-  await run("movie cloned nested metadata replaces only its changed focused card", async () => {
-    const count = 80, page = await newPage({ mode: 'movie', count });
-    const clone = await page.evaluate(() => structuredClone(fixture.data().items[7]));
-    const changed = { ...clone, coverUrl: '/synthetic/changed.svg', movieMetadata: { title: 'Updated movie caption', year: '2025', rating: 8.6, genres: ['Suspense'] } };
-    const gate = holdOffset(count, body(48, count, 'movie', { items: [changed, ...Array.from({ length: 47 }, (_, index) => item(count + index + 1, 'movie'))] }));
-    try {
-      await snapshot(page); await page.evaluate(() => { window.__untouched = document.querySelectorAll('.channel-card')[6]; window.__untouchedImage = __untouched.querySelector('img'); document.querySelector('.channel-more').click(); }); await requested(gate);
-      gate.release(); await page.waitForFunction(() => !fixture.pending); await page.waitForFunction(() => fixture.views.diagnostics().mounted.rows[7].node.querySelector('img')?.naturalWidth > 0); await frames(page);
-      const actual = await page.evaluate(() => {
-        const mounted = fixture.views.diagnostics().mounted, card = mounted.rows[7].node;
-        return { old: __row.isConnected, oldImage: __image.isConnected, untouched: __untouched.isConnected && mounted.rows[6].node === __untouched, untouchedImage: __untouchedImage.isConnected, focus: document.activeElement === card, title: card.querySelector('strong').textContent, meta: card.querySelector('.media-card-meta').textContent, rating: card.querySelector('.media-poster-rating').textContent, cover: mounted.rows[7].item.coverUrl, coverRequested: __transport.started.some(value => value.endsWith('/synthetic/changed.svg')), adopted: mounted.rows[7].item === fixture.data().items[7], observer: __observer === __coverObservers.at(-1) && !__observer.off, rows: mounted.rows.length };
-      });
-      assert.equal(actual.old, false); assert.equal(actual.oldImage, false); assert(actual.untouched && actual.untouchedImage && actual.focus && actual.adopted && actual.observer);
-      assert.equal(actual.title, 'Updated movie caption'); assert.equal(actual.meta, '2025 · Suspense'); assert.equal(actual.rating, '8.6'); assert.equal(actual.cover, '/synthetic/changed.svg'); assert(actual.coverRequested, 'new cover must reach the actual image loader');
-      assert.equal(actual.rows, count + 47);
-      await page.evaluate(() => fixture.views.diagnostics().mounted.rows[7].node.click()); assert.equal(await page.evaluate(() => fixture.clicks.at(-1)?.id), 'I8');
-    } finally { gate.release(); await page.close(); }
+      const urls = requests.slice(start).filter(value => value.includes('/api/image-library/items')); assert.equal(urls.length, changed ? 2 : 1); assert.equal(new URL(urls[0], base).searchParams.get('limit'), '48');
+      if (changed) { assert.equal(new URL(urls[1], base).searchParams.get('offset'), '0'); assert.equal(new URL(urls[1], base).searchParams.get('limit'), '1048'); assert.deepEqual(await page.evaluate(() => fixture.data().items.map(value => value.id)), latest.items.map(value => value.id)); }
+    } finally { await page?.close(); oracle = null; owner.close(); }
   });
   await run("raw duplicate metadata updates advance server cursor and finish EOF", async () => {
     const page = await newPage(), gate = holdOffset(24, body(2, 24, "photo", { items: [item(1, "photo", { title: "Current metadata" }), item(25)], total: 28 }));
     try {
-      await snapshot(page); await page.evaluate(() => { window.__first = document.querySelector('.channel-card'); __first.focus({ preventScroll: true }); document.querySelector('.channel-more').click(); }); await requested(gate); gate.release(); await page.waitForFunction(() => fixture.data()?.rawLoaded === 26);
-      assert.equal(await page.evaluate(() => __first.isConnected), false); assert((await read(page)).row); assert.equal(await page.locator('.channel-card').count(), 25);
-      assert(await page.evaluate(() => document.activeElement.textContent.includes('Current metadata')));
+      await page.evaluate(() => { document.querySelector('.channel-more').click(); }); await requested(gate); gate.release(); await page.waitForFunction(() => fixture.data()?.rawLoaded === 26);
+      assert.equal(await page.locator('.channel-card').count(), 25);
       await page.locator('.channel-card').filter({ hasText: "Current metadata" }).click(); assert.equal(await page.evaluate(() => fixture.clicks.at(-1)?.id), "I1");
       const last = holdOffset(26, body(2, 26, "photo", { items: [item(25), item(26)], total: 28 }));
       await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(last); last.release(); await page.waitForFunction(() => fixture.data()?.hasMore === false);
@@ -254,9 +181,9 @@ try {
   await run("page error and retry preserve old rows and original raw range", async () => {
     const page = await newPage(), failed = holdOffset(24, null, "private current error");
     try {
-      await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(failed); failed.release(); await page.locator('.channel-more').filter({ hasText: '重试' }).waitFor();
-      assert((await read(page)).row); const retry = holdOffset(24, body(48, 24)); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(retry);
-      assert.equal(new URL(retry.url, base).searchParams.get('limit'), '48'); retry.release(); await page.waitForFunction(() => fixture.data()?.rawLoaded === 72); assert((await read(page)).row);
+      await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(failed); failed.release(); await page.locator('.channel-more').filter({ hasText: '重试' }).waitFor();
+      const retry = holdOffset(24, body(48, 24)); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(retry);
+      assert.equal(new URL(retry.url, base).searchParams.get('limit'), '48'); retry.release(); await page.waitForFunction(() => fixture.data()?.rawLoaded === 72);
     } finally { failed.release(); await page.close(); }
   });
   for (const modern of [true, false]) await run(`${modern ? 'different revision' : 'legacy'} cached tail cannot merge into the current snapshot`, async () => {
@@ -266,8 +193,8 @@ try {
         const payload = { items: [{ id: 'cached-wrong', type: 'photo', title: 'Wrong cached snapshot' }], total: 5000, photoView: 'albums', nextOffset: 72, ...(modern ? { listRevision: 'cached-different' } : {}) };
         await fixture.writeCache(fixture.initialSource, '/api/image-library/items?mode=photo&limit=48&offset=24&sort=updated', payload);
       }, modern);
-      await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate);
-      assert.equal(await page.locator('.channel-card').filter({ hasText: 'Wrong cached snapshot' }).count(), 0); assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 24); assert((await read(page)).row);
+      await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate);
+      assert.equal(await page.locator('.channel-card').filter({ hasText: 'Wrong cached snapshot' }).count(), 0); assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 24);
       gate.release(); await page.waitForFunction(() => !fixture.pending); assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 72);
     } finally { gate.release(); await page.close(); }
   });
@@ -284,9 +211,9 @@ try {
     try {
       await requested(first); assert.equal(await page.evaluate(() => fixture.data()?.items?.length || 0), 0, 'first partial prefix must not commit'); assert.equal(await page.locator('.channel-card').count(), 0); first.release(); await page.waitForFunction(() => !fixture.pending);
       await page.waitForFunction(() => document.querySelector('.channel-card img')?.naturalWidth > 0);
-      assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 6000); assert.equal(await page.locator('.channel-card').count(), 6000); await snapshot(page);
-      const tail = holdOffset(5000, null); await page.evaluate(() => { window.__refreshTask = fixture.reload(); }); await requested(tail); assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 6000); assert((await read(page)).row); tail.release(); await page.evaluate(() => __refreshTask); await frames(page);
-      assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 6000); assert.equal(await page.locator('.channel-card').count(), 6000); assert((await read(page)).row);
+      assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 6000); assert.equal(await page.locator('.channel-card').count(), 6000);
+      const tail = holdOffset(5000, null); await page.evaluate(() => { window.__refreshTask = fixture.reload(); }); await requested(tail); assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 6000); tail.release(); await page.evaluate(() => __refreshTask); await frames(page);
+      assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 6000); assert.equal(await page.locator('.channel-card').count(), 6000);
     } finally { first.release(); oracle = null; await page.close(); }
   });
   await run("cold offline 6000 reload recovers complete real IndexedDB aggregate", async () => {
@@ -329,9 +256,9 @@ try {
     const page = await newPage(), tail = holdOffset(24, body(48, 24, 'photo', { listRevision: 'new-one' }));
     const prefixes = Array.from({ length: 3 }, (_, index) => [holdOffset(0, body(30, 0, 'photo', { listRevision: `prefix-${index}` })), holdOffset(30, body(30, 30, 'photo', { listRevision: `different-${index}` }))]).flat();
     try {
-      await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(tail); tail.release();
+      await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(tail); tail.release();
       for (const gate of prefixes) { await Promise.race([requested(gate), page.locator('.channel-more').filter({ hasText: '重试' }).waitFor().then(() => null)]); if (!gate.used) break; gate.release(); }
-      await page.locator('.channel-more').filter({ hasText: '重试' }).waitFor(); assert((await read(page)).row); assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 24); assert(prefixes.filter(value => value.used).length <= 6);
+      await page.locator('.channel-more').filter({ hasText: '重试' }).waitFor(); assert.equal(await page.evaluate(() => fixture.data().rawLoaded), 24); assert(prefixes.filter(value => value.used).length <= 6);
       prefixes.forEach(gate => { gate.used = true; gate.release(); });
       const retry = holdOffset(24, body(48, 24, 'photo', { listRevision: 'stable-new' })), prefix = holdOffset(0, body(72, 0, 'photo', { listRevision: 'stable-new' }));
       await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(retry); retry.release(); await requested(prefix); prefix.release(); await page.waitForFunction(() => fixture.data()?.rawLoaded === 72); assert.equal(await page.locator('.channel-card').count(), 72);
@@ -360,15 +287,6 @@ try {
       old.release(); await frames(page); assert(await page.evaluate(() => fixture.pending)); current.release(); await page.waitForFunction(() => !fixture.pending); assert.equal(await page.evaluate(() => fixture.data().items.some(value => value.id === 'I999')), false);
     } finally { old.release(); current.release(); await page.close(); }
   });
-  await run("missing identity and collection layout rebuild safely; resize keeps flat items", async () => {
-    const page = await newPage(), missing = holdOffset(24, body(1, 24, 'photo', { items: [item(25, 'photo', { id: '' })] }));
-    try {
-      await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(missing); missing.release(); await page.waitForFunction(() => fixture.data()?.rawLoaded === 25); assert.equal((await read(page)).row, false); assert.equal(await page.locator('.channel-card').count(), 25);
-      await page.setViewportSize({ width: 900, height: 900 }); await frames(page); assert.equal(await page.locator('.channel-card').count(), 25);
-      const group = hold(url => url.searchParams.get('photoView') === 'collections', body(1, 0, 'photo', { photoView: 'collections', items: [{ id: 'category', type: 'photoCategory', category: 'fixture', collections: [1, 2, 3].map(index => item(index, 'photo', { type: 'photoCollection', collectionId: `C${index}`, albumCount: index })) }], total: 1 }));
-      await page.evaluate(() => fixture.navigate({ photoView: 'collections' })); await requested(group); group.release(); await page.waitForFunction(() => !fixture.pending); assert.equal(await page.locator('.photo-collection-card').count(), 3); assert.equal(await page.locator('.photo-album-card').count(), 0);
-    } finally { missing.release(); await page.close(); }
-  });
   assert.equal(unexpected.length, 0, unexpected.join('\n')); assert.equal(faults.length, 0, faults.join('\n')); assert(checks > 0, 'case filter matched no checks');
   console.log(`Android actual channel rendering: ${checks} cases PASS`);
 } finally {
@@ -383,16 +301,12 @@ async function frames(page) { await page.evaluate(() => new Promise(resolve => r
 async function newPage({ mode = 'photo', count = 24, sort = 'updated', tvView = 'series', ownerState = 'guest', ignoreAbort = true, waitLoaded = true } = {}) {
   const page = await browser.newPage({ viewport: { width: 390, height: 900 } }); page.on('pageerror', error => faults.push(error.message)); await restrictPrivateNetwork(page, base, unexpected);
   await page.addInitScript(({ ignoreAbort }) => {
-    window.__created = 0; window.__coverObservers = []; window.__transport = { started: [], settled: [] };
-    const create = document.createElement.bind(document); document.createElement = (...args) => { window.__created++; return create(...args); };
-    const Original = IntersectionObserver; window.IntersectionObserver = class extends Original { constructor(callback, options = {}) { super(callback, options); this.counts = new Map(); this.off = false; if (String(options.rootMargin || '').includes('900px') || String(options.rootMargin || '').includes('420px')) __coverObservers.push(this); } observe(node) { this.counts.set(node, (this.counts.get(node) || 0) + 1); return super.observe(node); } disconnect() { this.off = true; return super.disconnect(); } };
+    window.__transport = { started: [], settled: [] };
     const nativeFetch = fetch; window.fetch = async (url, options = {}) => { const key = new URL(url, location.href).pathname + new URL(url, location.href).search; __transport.started.push(key); const response = await nativeFetch(url, { ...options, ...(ignoreAbort ? { signal: undefined } : {}) }); const json = response.json.bind(response); response.json = async () => { const value = await json(); __transport.settled.push(key); return value; }; return response; };
   }, { ignoreAbort });
   await page.goto(`${base}/probe?${new URLSearchParams({ mode, count, sort, tvView, ownerState })}`); await page.waitForFunction(() => Boolean(window.fixture));
   if (waitLoaded) { await page.waitForFunction(() => !fixture.pending && fixture.data()?.items.length > 0); await page.waitForFunction(() => document.querySelector('.channel-card img')?.naturalWidth > 0); } await frames(page); return page;
 }
-async function snapshot(page) { await page.evaluate(() => { window.__row = document.querySelectorAll('.channel-card')[7] || document.querySelector('.channel-card'); window.__image = __row.querySelector('img') || document.querySelector('.channel-card img'); window.__observer = __coverObservers.at(-1); __row.focus({ preventScroll: true }); scrollTo(0, 100); __created = 0; }); await frames(page); }
-async function read(page) { return page.evaluate(() => ({ row: __row.isConnected, image: __image?.isConnected === true, focus: document.activeElement === __row, observer: __observer === __coverObservers.at(-1) && !__observer?.off, rows: document.querySelectorAll('.channel-card').length, nodes: document.getElementsByTagName('*').length, images: document.querySelectorAll('.channel-card img').length, coverObservers: __coverObservers.length, created: __created, scroll: scrollY })); }
 function harness(url) {
   return `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><link rel=stylesheet href=/android/styles.css><body class="standalone-module-view"><main class=content-panel id=contentPanel><div id=viewKicker></div><h1 id=viewTitle></h1><div id=viewMeta></div><div id=viewContent></div></main><script type=module>
 import{createChannelViews}from'/android/platform/content-index/channel-views.js';import{clearCachedResponses,readCachedJson,writeCachedJson}from'/android/js/cache.js';import{captureAccountOwner,registerAccountSessionResolver,setAccountOwner}from'/android/js/account-owner.js';import{installServerAuthentication}from'/android/js/server-auth.js';

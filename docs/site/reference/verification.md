@@ -113,10 +113,10 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:video-probe-cache` | 视频来源更新、缓存容量、缓存锁回退、统一调度、前台优先、慢文件查询预算、实际进程关闭和停止/重启竞态。 | 合成来源、受控进程和私有 SQLite；响应和停机验证使用实际 Node 子进程与动态 HTTP，不运行 FFprobe 或读取真实媒体。 |
 | `npm run verify:media-images` | 共享图片 Worker 的任务/参数容量、串行派发、冷读取合并、逐请求头像撤销、实际退出及启停竞态；远程图片的流式大小限制、统一预热准入、完成缓存权重与条目上限、长 URL 边界。 | 受控 Worker/网络、私有 SQLite 与实际图片 Worker、动态 loopback 分块响应；不读取真实图片或连接外部图片源。 |
 | `npm run verify:media-streams` | 转码任务容量、首字节和排队超时、背压、输出后失败、断连、管道错误及实际进程关闭。 | 受控管道、私有 Node 子进程及动态 HTTP/Host 停机 fixture；不运行 FFmpeg 或读取真实视频。 |
-| `npm run verify:photo-reader-browser` | 图库概览、相册、章节和媒体读取的取消与乱序，失败重试、深链接、分页去重和返回位置。`verify:gallery-reader-progress` 另查图片解码、调宽、追加和跳页时的位置记录，以及退出后取消待执行的保存。 | 使用私有 Chromium、合成图片及受控响应。检查阅读进度与实际可见图片的对应关系。 |
+| `npm run verify:photo-reader-browser` | 图库概览、相册、章节和媒体读取的取消与乱序，失败重试、深链接、分页去重和返回位置。 | 使用私有 Chromium、合成图片及受控响应。检查阅读进度与实际可见图片的对应关系。 |
 | `npm run verify:gallery-rendering`、`npm run verify:android-channel-rendering`、`npm run verify:android-channel-paging-mount` | 检查 Web 和 Android 图库列表的分页、筛选和重试。按服务器原始偏移续读，版本变化时补齐结果。核对重复条目、排序变化和同 ID 更新后打开的目标。详见[图库列表](../architecture/gallery-lists.md)。 | 当前客户端、私有 Chromium、临时 SQLite 和合成 API 或图片。Android 同步可能更新缓存引用，设备性能需另测。 |
 | `npm run verify:android-cache` | 服务统计与旧完整结果对照、索引巡检/历史回退、预算及淘汰集合、升级与事务回滚、跨页面并发；图片清空后的迟到写入、跨服务与账号、访问更新、取消。 | 当前缓存与图片模块、合成 IndexedDB 及私有 Chromium 的实际 IndexedDB/DOM；动态 loopback 与合成图片，不读取真实缓存。同步生成缓存引用，已纳入全 Android 门禁。 |
-| `npm run verify:manga-reader-browser`、`npm run verify:manga-cold-entry` | 独立漫画馆的深链接、无旧界面时省去临时目录及当前失败恢复、历史导航、作品/章节乱序、进度归属、后台目录/作业刷新，以及删除结果与新导航交错。 | 独立宿主与漫画阅读页、私有 Chromium、合成 API 和图片；冷入口另对照完整旧模块、创建预算，计时仅诊断；更新与删除仅由 fixture 模拟，不操作正式资料。 |
+| `npm run verify:manga-reader-browser` | 独立漫画馆的深链接、首次读取失败恢复、历史导航、作品/章节乱序、进度归属、后台目录/作业刷新，以及删除结果与新导航交错。 | 独立宿主与漫画阅读页、私有 Chromium、合成 API 和图片。更新与删除仅由 fixture 模拟，不操作正式资料。 |
 | `npm run verify:manga-lookup`、`npm run verify:manga-metadata-cache`、`npm run verify:manga-detail-first-images` | 漫画及封面的读取、旧 ID 与 JSON 回退、WAL 提交、结构变化及同时间戳替库。检查按章节批读首图，旧结构或批读错误时逐章回退。文件变化后重新合并最新字段，覆盖读取和解析失败后的恢复、响应隔离及容量限制。 | 临时 SQLite、合成目录和受控图片。检查查询结果与兼容性，计时只用于诊断。 |
 | `npm run verify:android-fanhao-player` | 普通作品视频快速点选、离页、服务器与账号切换；原生失败后的网页回退、兼容播放定时器、旧媒体回调、进度节流、拒绝未就绪零进度和退出前最终进度；同路由缓存刷新保留仍可用的已选作品，作品移除时取消播放。 | 完整播放工厂、真实请求与账号归属模块，以及受控 DOM、网络响应和媒体对象；不访问真实视频，不代表真机解码与播放验收。 |
 | `npm run verify:android-mobile-sheets` | 通用操作面板和设置的返回顺序、确认框退出、同页历史返回及切换路由、账号后的旧回调。已经接受的异步操作仍可完成。 | 使用实际共享组件和 JavaScript 返回分发，控制 DOM、导航与完成顺序，不访问真实资料或执行真实写入。 |
