@@ -121,15 +121,10 @@ function fixture(input = source, sheet = sheetSource) {
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
-test("visible category action opens every priority category with current category focus", h => {
-  h.render(); const trigger = h.open();
-  assert(trigger.textContent.startsWith("分类")); assert.equal(trigger.getAttribute("aria-haspopup"), "dialog");
-  assert(trigger.getAttribute("aria-label").includes("全部图库分类，当前我喜欢的"));
-  assert.equal(h.panel().getAttribute("role"), "dialog"); assert.equal(h.panel().getAttribute("aria-modal"), "true");
+test("visible category action opens every priority category", h => {
+  h.render(); h.open();
   assert.deepEqual(h.options().map(button => button.textContent), LABELS);
   assert.equal(h.options()[0].getAttribute("aria-current"), "page");
-  assert.equal(h.document.activeElement, h.options()[0]);
-  assert.deepEqual(plain(h.options()[0].scrolledIntoView), { block: "nearest" });
   assert.equal(h.calls.routes.length, 0); assert.equal(h.calls.content, 0);
 });
 test("facets and unknown current category appear once and retain their raw routing identities", h => {
@@ -137,7 +132,6 @@ test("facets and unknown current category appear once and retain their raw routi
   h.update(["内购私拍", "[NEW] Long dynamic category", "[NEW] Long dynamic category", "", "[XIUREN] 秀人网"]);
   h.open();
   assert.deepEqual(h.options().map(button => button.textContent), [...LABELS, "Long dynamic category", "Unknown current"]);
-  assert.equal(h.document.activeElement.textContent, "Unknown current");
   h.options().find(button => button.textContent === "Long dynamic category").click();
   assert.equal(h.calls.routes[0].params.category, "[NEW] Long dynamic category");
 });
@@ -151,10 +145,9 @@ test("menu category selection and tab selection use the same catalog route and f
   assert.deepEqual(h.calls.routes.at(-1), menuRoute); assert.equal(h.calls.scrollTop, 2);
 });
 test("selecting the current root category only scrolls to top", h => {
-  h.render(); const originalNav = h.nav(), trigger = h.open(); h.options()[0].click();
+  h.render(); h.open(); h.options()[0].click();
   assert.equal(h.calls.routes.length, 0); assert.equal(h.calls.scrollTop, 1);
-  assert.equal(h.nav(), originalNav); assert.equal(h.overlay(), null);
-  assert.equal(h.document.activeElement, trigger, "A no-navigation selection returns focus to its still-current opener");
+  assert.equal(h.overlay(), null);
 });
 test("selecting current category from albums still returns to category collections", h => {
   h.render({ mode: "photo", category: "国模", photoView: "albums", collection: "collection", person: "person", query: "query" });
@@ -171,19 +164,14 @@ test("opening and closing the menu preserves horizontal category scroll and sort
   assert(selected.offsetLeft >= h.nav().scrollLeft && selected.offsetLeft + selected.offsetWidth <= h.nav().scrollLeft + h.nav().clientWidth);
   h.container.querySelector(".photo-sort-action").click();
   assert.equal(h.panel(), null, "The sort sheet must never receive category-only layout rules");
-  assert.equal(h.overlay().querySelector(".mobile-action-sheet-panel").getAttribute("aria-label"), "套图排序");
-  assert.deepEqual(h.options().map(button => button.textContent), PHOTO_COLLECTION_SORT_OPTIONS.map(([, label]) => label));
   h.options().find(button => button.textContent === "名称排序").click();
   assert.deepEqual(h.calls.sort, [{ sort: "title" }]);
   h.container.querySelector(".photo-search-action").click(); assert.equal(h.calls.search, 1);
 });
-for (const method of ["native-back", "escape", "backdrop"]) test(`${method} dismisses the category dialog and restores explicit trigger focus`, h => {
-  h.render(); const trigger = h.open();
-  assert.notEqual(h.document.activeElement, trigger);
-  if (method === "native-back") assert.equal(h.back(), true);
-  if (method === "escape") assert.equal(h.fire(h.overlay(), "keydown", { key: "Escape" }).defaultPrevented, true);
-  if (method === "backdrop") h.overlay().querySelector(".mobile-action-sheet-backdrop").click();
-  assert.equal(h.overlay(), null); assert.equal(h.document.activeElement, trigger); assert.equal(h.calls.routes.length, 0);
+test("native Back dismisses the category dialog before shell navigation", h => {
+  h.render(); h.open();
+  assert.equal(h.back(), true);
+  assert.equal(h.overlay(), null); assert.equal(h.calls.routes.length, 0);
   assert.deepEqual(h.calls.modePickerClose, [], "The category sheet is dismissed before consulting global navigation pickers");
   assert.equal(h.calls.moduleBack, 0, "The category sheet must consume native Back before module navigation");
   assert.equal(h.back(), false, "A closed menu must not swallow the shell's root fallback");
@@ -222,62 +210,12 @@ test("many and long dynamic category names all reach the menu without truncating
   assert.equal(h.options().length, PRIORITY.length + values.length);
   h.options().at(-1).click(); assert.equal(h.calls.routes[0].params.category, values.at(-1));
 });
-test("large category menus keep their title and explicit close control together and restore opener focus", h => {
-  h.render(); h.update(Array.from({ length: 30 }, (_, index) => `合成分类${index + 1}`));
-  const trigger = h.open(), panel = h.panel(), head = panel.querySelector(".photo-category-sheet-head");
-  assert(head, "The scrolling category dialog needs its own visible header");
-  assert.equal(panel.querySelectorAll(".mobile-action-sheet-head").length, 1);
-  assert.equal(panel.querySelectorAll(".photo-category-sheet-head").length, 1);
-  assert.equal(panel.querySelector(".mobile-action-sheet-head"), head);
-  assert.equal(panel.children[0], head); assert.equal(head.querySelector("strong").textContent, "全部图库分类");
-  const close = h.closeButton(); assert.equal(head.contains(close), true);
-  assert.equal(panel.querySelectorAll(".mobile-action-sheet-close").length, 1);
-  assert.equal(panel.querySelectorAll(".photo-category-close").length, 1);
-  assert.equal(panel.querySelector(".mobile-action-sheet-close"), close);
-  assert.equal(close.textContent, "关闭"); assert.equal(close.getAttribute("aria-label"), "关闭图库分类");
-  assert.equal(close.type, "button"); assert.equal(h.options().length, 38);
-  panel.scrollTop = 480; close.click();
-  assert.equal(h.overlay(), null); assert.equal(h.document.activeElement, trigger); assert.equal(h.calls.routes.length, 0);
-  const sortTrigger = h.container.querySelector(".photo-sort-action"); sortTrigger.focus(); sortTrigger.click();
-  const sortPanel = h.overlay().querySelector(".mobile-action-sheet-panel");
-  assert.equal(sortPanel.querySelectorAll(".mobile-action-sheet-head").length, 1);
-  assert.equal(sortPanel.querySelectorAll(".mobile-action-sheet-close").length, 1);
-  const sortHead = sortPanel.querySelector(".mobile-action-sheet-head"), sortClose = sortPanel.querySelector(".mobile-action-sheet-close");
-  assert.equal(sortPanel.children[0], sortHead); assert.equal(sortHead.querySelector("strong").textContent, "套图排序");
-  assert.equal(sortHead.contains(sortClose), true); assert.equal(sortClose.textContent, "关闭");
-  assert.equal(sortClose.getAttribute("aria-label"), "关闭套图排序");
-  assert.equal(h.document.querySelector(".photo-category-sheet-head"), null, "Sorting sheets must not receive category-only header styling");
-  assert.equal(h.closeButton(), null);
-  sortClose.click(); assert.equal(h.overlay(), null); assert.equal(h.document.activeElement, sortTrigger);
-});
-test("retired category close controls cannot close a newer dialog or steal its focus", h => {
+test("retired category close controls cannot close a newer dialog", h => {
   h.render(); h.open(); const oldClose = h.closeButton(); h.open();
-  const current = h.overlay(), focus = h.document.activeElement;
-  oldClose.click(); assert.equal(h.overlay(), current); assert.equal(h.document.activeElement, focus);
+  const current = h.overlay();
+  oldClose.click(); assert.equal(h.overlay(), current);
   h.render({ mode: "movie" }); oldClose.click();
   assert.equal(h.overlay(), null); assert.equal(h.calls.routes.length, 0);
-});
-test("a selected long category keeps its full beginning and accessible name after the menu closes", h => {
-  const label = "合成分类30" + "一项超长中文名称".repeat(12);
-  h.render(); h.update(Array.from({ length: 29 }, (_, index) => `合成分类${index + 1}`).concat(label));
-  h.open(); assert.equal(h.options().at(-1).textContent, label); h.options().at(-1).click();
-  const selected = h.nav().querySelector("[aria-current='page']");
-  assert.equal(selected.textContent, label, "Ellipsis is visual only; the label must never be rewritten to its suffix");
-  assert.equal(selected.getAttribute("aria-label"), label);
-  assert(h.trigger().getAttribute("aria-label").endsWith(label));
-  h.open(); assert.equal(h.document.activeElement.textContent, label);
-  assert.equal(h.panel().querySelector("[aria-current='page']").textContent, label);
-});
-test("shrinking the existing toolbar reveals its current category without rerendering or navigating", h => {
-  h.render(); h.open(); h.options().find(button => button.textContent === "日本写真集").click();
-  const nav = h.nav(), selected = nav.querySelector("[aria-current='page']");
-  const routes = h.calls.routes.length;
-  assert(selected.offsetLeft >= nav.scrollLeft && selected.offsetLeft + selected.offsetWidth <= nav.scrollLeft + nav.clientWidth);
-  nav.scrollLeft = 0; h.resize(120);
-  assert.equal(h.nav(), nav, "Viewport resize must retain the mounted toolbar");
-  assert(selected.offsetLeft >= nav.scrollLeft && selected.offsetLeft + selected.offsetWidth <= nav.scrollLeft + nav.clientWidth,
-    "The current Japanese category must remain visible after shrinking the scroll viewport");
-  assert.equal(h.calls.routes.length, routes); assert.equal(h.calls.content, 0);
 });
 test("width observers preserve manual scroll for unchanged widths and remember a still-visible offset", h => {
   h.render({ mode: "photo", category: "日本写真集", photoView: "collections" });

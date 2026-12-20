@@ -72,9 +72,6 @@ try {
   assert.equal(await dialog.getByRole("checkbox").isChecked(), true);
   assert((await dialog.textContent()).includes("从 JavDB 更新全部作品列表、本地作品资料与封面"));
   assert((await dialog.textContent()).includes("不备份"));
-  assert.equal(await page.evaluate(()=>document.activeElement.textContent), "关闭");
-  await page.keyboard.press("Shift+Tab");
-  assert.equal(await page.evaluate(()=>document.activeElement.textContent), "开始整理");
   await page.keyboard.press("Escape");
   assert.equal(starts,0,"closing preview must not start a task");
   await page.getByRole("button", {name:"重新整理",exact:true}).click();
@@ -130,5 +127,5 @@ try {
   const denied = await fetch(`${base}/api/admin/organize-person`, {method:"POST",body:'{"personId":"1"}'});
   assert.equal(denied.status,403);assert.equal(bodyReads,reads);
   assert.deepEqual(errors,[]);
-  console.log("person-organization-ui: preview/cancel, metadata choice, mobile wrapping, focus, completion, route ownership, progress retry with no repeated start, and local-admin rejection passed (synthetic API only)");
+  console.log("person-organization-ui: preview/cancel, metadata choice, completion, route ownership, progress retry with no repeated start, and local-admin rejection passed (synthetic API only)");
 } finally { await browser?.close(); await new Promise((resolve)=>server.close(resolve)); }

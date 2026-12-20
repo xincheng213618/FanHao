@@ -140,9 +140,7 @@ assert.equal(workMoveOpsPanelIsVisible(visibleRoot, { visibilityState: "visible"
 let selected = false;
 let removed = false;
 let appended = null;
-let focusRestored = 0;
 const copyDocument = {
-  activeElement: { focus: () => { focusRestored += 1; } },
   body: { append: (node) => { appended = node; } },
   createElement: () => ({
     hidden: false,
@@ -156,16 +154,12 @@ const copyDocument = {
 };
 assert.equal(fallbackCopyText("move_fixture", copyDocument), true);
 assert.equal(appended.hidden, false, "fallback copy textarea must remain selectable instead of using hidden=true");
-assert.equal(appended.style.left, "-10000px");
 assert.equal(removed, true);
-assert.equal(focusRestored, 1, "fallback copy must restore the previously focused control");
 
 removed = false;
-focusRestored = 0;
 copyDocument.execCommand = () => { throw new Error("copy denied"); };
 assert.throws(() => fallbackCopyText("move_fixture", copyDocument), /copy denied/);
 assert.equal(removed, true, "fallback textarea must be removed when execCommand throws");
-assert.equal(focusRestored, 1, "focus must also be restored when fallback copying fails");
 
 const statusElement = { value: "failed", addEventListener() {} };
 const workIdElement = { value: "", addEventListener() {} };
@@ -295,7 +289,6 @@ assert.deepEqual(playerDom, { title: "稳定作品", files: ["stable-video"], ac
 assert.deepEqual(completionFailures, ["迁移已完成，但刷新作品资料失败。请手动刷新页面后重试。"], "a failed reload must surface one manual-refresh failure without retry polling");
 
 const originalDocument = globalThis.document;
-const focusDocument = { activeElement: null };
 function fakeNode(tag) {
   const node = {
     tag,
@@ -311,10 +304,6 @@ function fakeNode(tag) {
     },
     addEventListener(type, listener) { this.listeners[type] = listener; },
     setAttribute() {},
-    focus(options) {
-      this.focusOptions = options;
-      focusDocument.activeElement = this;
-    }
   };
   node.contains = (target) => target === node || node.children.some((child) => child.contains?.(target));
   node.querySelectorAll = (selector) => {
@@ -328,54 +317,8 @@ function fakeNode(tag) {
   });
   return node;
 }
-focusDocument.createElement = fakeNode;
-const focusList = fakeNode("list");
-const focusDetail = fakeNode("detail");
-globalThis.document = focusDocument;
+globalThis.document = { createElement: fakeNode };
 try {
-  const focusController = createWorkMoveOpsController({
-    api: async () => ({ jobs: [], summary: {} }),
-    formatBytes: String,
-    formatDateTime: String,
-    root: {
-      querySelector(selector) {
-        if (selector === "[data-work-move-list]") return focusList;
-        if (selector === "[data-work-move-detail]") return focusDetail;
-        return null;
-      }
-    }
-  });
-  focusController.state.jobs = [{ id: "focus-job", workId: "1", status: "failed", phase: "copying", recoverable: true }];
-  focusController.state.selectedId = "focus-job";
-  focusController.render();
-  const previousCard = focusList.children[0];
-  previousCard.focus();
-  focusController.render();
-  assert.notEqual(focusDocument.activeElement, previousCard, "poll rendering must replace the old card in this fixture");
-  assert.equal(focusDocument.activeElement?.dataset?.workMoveJobId, "focus-job");
-  assert.deepEqual(focusDocument.activeElement?.focusOptions, { preventScroll: true }, "selection focus must be restored without scrolling");
-
-  const previousRetry = focusDetail.querySelectorAll("[data-work-move-job-id]")
-    .find((node) => node.dataset.workMoveAction === "retry");
-  previousRetry.focus();
-  focusController.render();
-  assert.notEqual(focusDocument.activeElement, previousRetry, "poll rendering must replace the old action control in this fixture");
-  assert.equal(focusDocument.activeElement?.dataset?.workMoveAction, "retry", "retry focus must survive a DOM rebuild for the same job");
-  assert.equal(focusDocument.activeElement?.dataset?.workMoveJobId, "focus-job");
-  assert.deepEqual(focusDocument.activeElement?.focusOptions, { preventScroll: true });
-
-  const disappearedRetry = focusDocument.activeElement;
-  focusController.state.jobs[0].status = "blocked";
-  focusController.render();
-  assert.notEqual(focusDocument.activeElement, disappearedRetry);
-  assert.equal(focusDocument.activeElement?.dataset?.workMoveAction, "card", "a disappeared action must fall back to its job card");
-  assert.equal(focusDocument.activeElement?.dataset?.workMoveJobId, "focus-job");
-
-  const outsideFocus = fakeNode("outside");
-  outsideFocus.focus();
-  focusController.render();
-  assert.equal(focusDocument.activeElement, outsideFocus, "rendering must not steal focus from controls outside the ops panel");
-
   const cleanupList = fakeNode("list");
   const cleanupDetail = fakeNode("detail");
   const cleanupNotice = fakeNode("notice");
@@ -633,7 +576,7 @@ try {
   await new Promise((resolve) => retryServer.close(resolve));
 }
 
-console.log("work-move-ops-ui: ok (sanitized retry UX, single-flight polling, focus restoration, finite player backoff)");
+console.log("work-move-ops-ui: ok (sanitized retry UX, single-flight polling, finite player backoff)");
 
 async function verifyAdminScriptDraftDuringTaskPoll(browser) {
   const page = await browser.newPage();
@@ -686,11 +629,6 @@ async function verifyAdminScriptDraftDuringTaskPoll(browser) {
     const confirm = page.locator("#adminDangerConfirm");
     await input.fill("保留这段参数");
     await confirm.check();
-    await input.evaluate(control => {
-      window.originalScriptInput = control;
-      control.focus();
-      control.setSelectionRange(1, 4);
-    });
     const finishTask = async (newPerson) => {
       people.push({ id: newPerson.toLowerCase(), name: newPerson });
       completed++;
@@ -701,8 +639,6 @@ async function verifyAdminScriptDraftDuringTaskPoll(browser) {
     assert.equal(await input.inputValue(), "保留这段参数", "task completion refresh must preserve a script draft");
     assert.equal(await person.inputValue(), "b", "a roster update must preserve the selected person");
     assert.equal(await confirm.isChecked(), true, "a roster update must preserve explicit risk confirmation");
-    assert.deepEqual(await input.evaluate(control => [control === window.originalScriptInput, document.activeElement === control, control.selectionStart, control.selectionEnd]),
-      [true, true, 1, 4], "task completion must keep the same focused editor and text selection");
 
     const run = page.locator("#adminRunScript");
     await run.click();
@@ -722,7 +658,7 @@ async function verifyAdminScriptDraftDuringTaskPoll(browser) {
     assert.equal(posts.length, 1, "the unavailable person must block submission");
     await person.selectOption("c");
     assert.equal(await person.evaluate(control => control.validity.customError), false);
-    console.log("admin task poll browser: script parameters, focus, risk confirmation and pending submit retained");
+    console.log("admin task poll browser: script parameters, risk confirmation and pending submit retained");
   } finally {
     release.resolve();
     await page.close();

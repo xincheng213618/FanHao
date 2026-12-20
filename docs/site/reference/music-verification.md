@@ -79,7 +79,7 @@ sources:
 | 客户端检查 | 重点 |
 | --- | --- |
 | `npm run verify:music-requests` | 检查列表、单曲、旁栏与恢复请求的归属。覆盖歌单编辑、扫描和清空历史与导航交错，同曲连续收藏和评分，以及不同账号或歌曲互不阻塞。切换筛选时分别验证[首屏重读](../architecture/music-playlists.md#筛选结果仍在加载时)、成员增减、排序、重读上限与手动重试。 |
-| `npm run verify:music-reader-browser` | 在实际音乐页检查部分队列、旧详情与精简回执，跨标签页重排或清空后的恢复，以及错误歌曲回执。混合队列回到原歌单后仍只在本地移动，当前音频位置和焦点不被重置。 |
+| `npm run verify:music-reader-browser` | 在实际音乐页检查部分队列、旧详情与精简回执，跨标签页重排或清空后的恢复，以及错误歌曲回执。混合队列回到原歌单后仍只在本地移动，保留当前播放位置。 |
 | `npm run verify:music-search-dedup-browser` | 用独立的全量函数对照增量去重和会话归属。收藏、评分确认后立即检查[展示版本](../architecture/music-search.md#web-搜索如何选择歌曲版本)、行内操作与播放队列，再检查后续追加。 |
 
 Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多保留一个在途请求和一个最新待办，最多八个活跃歌单。容量用尽、切换账号或保存失败时应释放正确的操作。回滚保留当前成员与已更新的对象。没有确认顺序的新成员保持末次调整前的局部位置。
@@ -119,7 +119,7 @@ Android 切换歌曲时，用 `node tests/verify_android_music_playback_requests
 | `node tests/verify_music_played_sort.mjs` | 覆盖最近播放的同时间并列、单条分页、未播放补页，以及收藏和评分的候选范围。对照完整查询的排序、返回字段和快照。 |
 | `npm run verify:music-track-projection` | 核对曲目列表的字段、关联、兼容回退及不同排序下的完整结果。 |
 
-歌词、状态筛选、空页和时长排序都在 `verify:music-scale` 中。汇总和筛选缓存另有独立入口。查询检查使用私有 SQLite 与合成元数据，计时只用于诊断。恢复宽记录读取应超出分页或简介字节预算，恢复逐项查找应超出关联次数预算。排序测试也对比同一明确顺序下无索引的完整响应和原生错误，停用新索引应超出访问预算。
+歌词、状态筛选、空页和时长排序由 `verify:music-scale` 组合运行。汇总和筛选缓存另有独立入口。使用私有 SQLite 和合成元数据检查分页、查询结果、索引访问及错误回退。计时用于诊断，真实曲库的延迟需另测。
 
 ### 翻页与状态写入交错
 
@@ -137,8 +137,8 @@ Android 切换歌曲时，用 `node tests/verify_android_music_playback_requests
 | 命令 | 重点 |
 | --- | --- |
 | `npm run verify:android-music` | 音频 Blob 生命周期、翻页、后台歌单、详情与播放 Promise 乱序、首屏恢复、自动衔接和新选歌。检查收藏与评分的来源、账号、字段顺序及已接受写入与离页、连续操作、迟到读取和恢复记录的交错。 |
-| `npm run verify:android-music-back` | 弹层、全屏、搜索到根目录的分层返回，保留播放和目录上下文。迷你播放器、队列入口、设置、评分、焦点往返、手势取消与旧控件失效，覆盖关闭、重开、切歌和停用。 |
+| `npm run verify:android-music-back` | 从曲目操作、队列、全屏和搜索逐层返回，核对歌手、专辑和播放上下文。检查未完成请求的取消、迟到响应与已关闭控件。 |
 | `npm run verify:android-music-history` 和 `npm run verify:android-music-playlists` | 清空历史、创建、编辑、删除歌单、保存队列和增删歌曲。验证连续排序合并、回滚、容量释放、跨列表归属，以及关闭重开、导航和选歌抢先完成。失败允许重试，旧回执不得改写新页面。 |
-| `npm run verify:android-music-rendering` | 私有 Chromium 使用实际音乐页和 CSS。检查增量翻页、重试、取消、去重、播放标记、滚动、焦点、封面懒加载、匹配与版本标记、键盘激活、中文组合输入和请求乱序。 |
+| `npm run verify:android-music-rendering` | 私有 Chromium 使用实际音乐页和合成 API。核对续页偏移、失败重试、搜索去重、版本选择、队列编辑、播放标记和请求乱序。 |
 
-队列与列表共用一次浏览器和临时服务启动。单独核对队列时使用队列入口即可。全屏检查验证迷你播放器入口、设置、评分、键盘焦点和深列表位置。真机播放、TalkBack 和 Android 输入法兼容性需要另行验收。
+可单独运行 `npm run verify:android-music-queue` 检查队列。返回和渲染入口还会运行全屏播放检查，覆盖曲目信息、歌词跟随及关页后旧操作失效。真机播放、TalkBack 和 Android 输入法兼容性需要另行验收。

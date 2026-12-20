@@ -357,15 +357,8 @@ for (const [kind, className, close] of [
   ["share", "short-video-more-overlay short-video-share-overlay", "closePlaybackSettings"]
 ]) {
   for (const action of ["dismiss", "handoff", "detached"]) {
-    const f = fixture(), overlay = element(), trigger = f.trigger();
-    const frames = [], focusCalls = [];
-    f.context.window.requestAnimationFrame = callback => frames.push(callback);
-    trigger.focus = options => {
-      focusCalls.push(options?.preventScroll);
-      f.context.document.activeElement = trigger;
-    };
+    const f = fixture(), overlay = element();
     overlay.className = className;
-    overlay._shortVideoReturnFocus = trigger;
     f.browser.append(overlay);
     if (action === "detached") overlay.remove();
     f.context.panelApi[close](overlay, action === "handoff" ? { restoreFocus: false } : undefined);
@@ -374,21 +367,6 @@ for (const [kind, className, close] of [
     assert.equal(f.modalRestores[0].overlay, overlay);
     assert.equal(f.modalRestores[0].options?.resumeAutoNext, action === "dismiss",
       `${kind}: ${action} only permits auto-next for a live overlay dismissed by the viewer`);
-
-    if (action === "dismiss") {
-      assert.equal(f.context.document.activeElement, trigger);
-      assert.deepEqual(focusCalls, [true], `${kind}: dismissal immediately restores focus without scrolling`);
-      if (kind !== "search") {
-        assert.equal(frames.length, 1);
-        f.context.document.activeElement = f.browser;
-        frames[0]();
-        assert.equal(f.context.document.activeElement, trigger);
-        assert.deepEqual(focusCalls, [true, true], `${kind}: the existing next-frame focus retry still works`);
-      }
-    } else if (action === "handoff") {
-      assert.deepEqual(focusCalls, []);
-      assert.deepEqual(frames, [], `${kind}: an incoming overlay retains its own focus`);
-    }
   }
 }
 

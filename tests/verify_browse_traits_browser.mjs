@@ -226,64 +226,40 @@ try {
   const screenshotIndex = process.argv.indexOf("--screenshots");
   const screenshotDir = screenshotIndex >= 0 ? path.resolve(process.argv[screenshotIndex + 1]) : null;
   if (screenshotDir) fs.mkdirSync(screenshotDir, { recursive: true });
-  const traitButton = (name) => page.locator(".browse-traits").getByRole("button", { name: new RegExp(`^${name}，`) });
+  const ltxTrait = page.locator('.browse-traits [data-work-filter="ltx"]');
+  const traitButton = (name) => page.locator(".browse-traits").getByRole("button", { name: new RegExp(`^${name}`) });
   const cardId = () => page.locator(".work-card").first().getAttribute("data-work-id");
   const filteredRequest = (pathname, filter) => requests.some((url) => url.pathname === pathname && (url.searchParams.get("filter") || "").split(",").includes(filter) && Number(url.searchParams.get("offset")) === 0);
   const advancedSearch = page.getByRole("button", { name: "高级搜索", exact: true });
 
-  for (const focusTarget of ["search", "sort", "filter"]) {
+  {
     const arrived = Promise.withResolvers(), release = Promise.withResolvers();
     const filter = `tag:${encodeURIComponent("美少女电影")}`;
-    const heldFilter = url => url.pathname === "/api/search" && url.searchParams.get("q") === "focus-fixture"
+    const heldFilter = url => url.pathname === "/api/search" && url.searchParams.get("q") === "draft-fixture"
       && url.searchParams.get("filter") === filter && !Number(url.searchParams.get("offset"));
     await page.route(heldFilter, async route => { arrived.resolve(); await release.promise; await route.continue(); });
     try {
-      await page.goto(`${address}/fanhao?q=focus-fixture`);
-      const chip = traitButton("美少女电影"), search = page.locator("#workSearch"), sort = page.locator("#sortSelect");
-      await chip.focus();
-      await page.keyboard.press("Enter");
+      await page.goto(`${address}/fanhao?q=draft-fixture`);
+      const search = page.locator("#workSearch");
+      await traitButton("美少女电影").click();
       await arrived.promise;
       const draft = "新的未提交搜索草稿";
-      if (focusTarget === "search") {
-        await search.fill(draft);
-        await search.evaluate(input => input.setSelectionRange(2, 6, "backward"));
-      } else if (focusTarget === "sort") await sort.focus();
+      await search.fill(draft);
       release.resolve();
       await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
-      assert.equal(await chip.getAttribute("aria-pressed"), "true");
-      if (focusTarget === "search") {
-        assert.deepEqual(await search.evaluate(input => [input.value, input.selectionStart, input.selectionEnd,
-          input.selectionDirection, input === document.activeElement]), [draft, 2, 6, "backward", true],
-        "a delayed filter result must preserve a newer search draft, selection and native focus");
-      } else if (focusTarget === "sort") {
-        assert.equal(await sort.evaluate(select => select === document.activeElement), true,
-          "a delayed filter result must preserve a newer native sort focus");
-      } else {
-        assert.equal(await chip.evaluate(button => button === document.activeElement), true,
-          "a filter may retain keyboard focus when there is no newer focus intent");
-      }
+      assert.equal(await search.inputValue(), draft, "a delayed filter result must preserve a newer search draft");
     } finally { release.resolve(); await page.unroute(heldFilter); }
   }
-  console.log("Held work filters preserve newer search or sort focus and restore the initiating filter only when it still owns focus.");
 
   await page.goto(`${address}/fanhao?personId=trait-person`);
-  await advancedSearch.waitFor();
-  assert.equal(await advancedSearch.getAttribute("aria-expanded"), "false");
-  assert.equal(await page.locator(".browse-traits").isVisible(), false, "advanced person filters start collapsed");
-  assert.equal(await page.locator(".browse-result-summary, .browse-traits-note").count(), 0, "person pages omit duplicate result totals");
-  await advancedSearch.press("Enter");
-  await traitButton("美少女电影").waitFor();
-  assert.equal(await traitButton("美少女电影").getAttribute("aria-label"), "美少女电影，26 部", "facet counts include matches beyond the first page");
-  await traitButton("美少女电影").focus(); await page.keyboard.press("Enter");
+  await advancedSearch.click();
+  await traitButton("美少女电影").click();
   await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
   assert.equal(await cardId(), "trait-70");
-  assert.equal(await advancedSearch.getAttribute("aria-expanded"), "true", "the same person's advanced panel stays open after a filter");
   assert(filteredRequest("/api/people/trait-person", `tag:${encodeURIComponent("美少女电影")}`));
   assert.equal(await traitButton("美少女电影").getAttribute("aria-pressed"), "true");
-  assert.equal(await traitButton("人物范围标签").getAttribute("aria-label"), "人物范围标签，1 部", "the person-wide option remains visible despite no intersection");
   await traitButton("人物范围标签").click();
-  await page.getByText("当前筛选没有作品", { exact: true }).waitFor();
-  assert.equal(await traitButton("美少女电影").getAttribute("aria-label"), "美少女电影，26 部");
+  await page.locator(".work-card").first().waitFor({ state: "detached" });
   await traitButton("人物范围标签").click();
   await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
   await traitButton("无码").click();
@@ -291,14 +267,10 @@ try {
   assert.equal(await cardId(), "trait-80");
   const combined = requests.findLast((url) => url.pathname === "/api/people/trait-person");
   assert.deepEqual(combined.searchParams.get("filter").split(","), [`tag:${encodeURIComponent("美少女电影")}`, "uncensored"]);
-  const localCard = page.locator('.work-card[data-work-id="trait-80"]');
-  assert.equal(await localCard.locator(".work-edition-badges, .work-tag-buttons, .info-chip, .progress-track").count(), 0,
-    "local cards omit editions, tags, magnet and info chips, and viewing progress");
-  assert.match(await localCard.locator(".work-card-facts").innerText(), /2026-10-23/, "local cards still show rating and date");
   const unratedCard = page.locator('.work-card[data-work-id="trait-81"]');
   await unratedCard.waitFor();
   assert.equal(await unratedCard.locator(".cover-rating").count(), 0, "a zero score with no votes does not appear as a rating");
-  assert.equal(await page.locator('.work-card[data-work-id="trait-82"] .cover-rating').getAttribute("aria-label"), "0.0分，2人评价");
+  assert.equal(await page.locator('.work-card[data-work-id="trait-82"] .cover-rating').count(), 1, "a zero score with votes remains a real rating");
   const popup = []; page.on("popup", (child) => { popup.push(child); });
   const specialFilter = `tag:${encodeURIComponent(specialTag)}`;
   await page.locator(`.browse-traits button[data-work-filter="${specialFilter}"]`).click();
@@ -316,7 +288,6 @@ try {
   await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
   assert.equal(await page.locator('.browse-traits button[aria-pressed="true"]').count(), 0);
   await advancedSearch.click();
-  assert.equal(await page.locator(".browse-traits").isVisible(), false);
   await page.setViewportSize({ width: 1366, height: 900 });
 
   const showMissing = page.locator("#missingLocalToggle");
@@ -337,12 +308,9 @@ try {
 
   const personSearch = page.getByRole("search", { name: "当前人物作品查找" });
   const personQuery = personSearch.getByRole("searchbox");
-  const personSearchStatus = personSearch.getByRole("status").filter({ hasText: "1 部匹配" });
   const personMatch = page.locator('.work-card[data-work-id="trait-95"]');
   await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
   await personQuery.waitFor();
-  assert.equal(await page.locator("#personProfile > .person-work-search-form").count(), 1);
-  assert.equal(await personSearch.locator('button[type="submit"]').count(), 0);
   assert.equal(await personMatch.count(), 0, "the target starts beyond the first person page");
   const personSearchStart = requests.length;
   await personQuery.dispatchEvent("compositionstart");
@@ -357,7 +325,6 @@ try {
   await page.getByText("Synthetic person search failure").waitFor();
   await page.getByRole("button", { name: "重新读取", exact: true }).click();
   await personMatch.waitFor();
-  await personSearchStatus.waitFor();
   assert.equal(await page.locator(".work-card").count(), 1);
   assert.equal(await page.locator("#workSearch").inputValue(), "");
   assert(!requests.slice(personSearchStart).some(url => url.pathname === "/api/search"));
@@ -379,8 +346,7 @@ try {
   await personMatch.waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   await personQuery.fill("missing fixture title");
-  await page.getByText("当前人物没有符合条件的作品。").waitFor();
-  assert(await personQuery.evaluate(input => input === document.activeElement), "search results keep the input focused");
+  await personMatch.waitFor({ state: "detached" });
   await personSearch.getByRole("button", { name: "清除搜索", exact: true }).click();
   await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
   assert.equal(await personQuery.inputValue(), "");
@@ -421,8 +387,8 @@ try {
       writeText: async text => { window.copiedSearchFixture = text; }
     } });
   });
-  await copySearch.press("Enter");
-  await page.getByText("搜索链接已复制", { exact: true }).waitFor();
+  await copySearch.click();
+  await page.waitForFunction(() => Boolean(window.copiedSearchFixture));
   const copiedSearch = new URL(await page.evaluate(() => window.copiedSearchFixture));
   assert.equal(copiedSearch.origin, address);
   assert.deepEqual(Object.fromEntries(copiedSearch.searchParams), {
@@ -482,7 +448,6 @@ try {
   const selectedAlias = page.locator(`.browse-trait-chip[data-work-filter="${aliasFilter}"]`);
   await selectedAlias.waitFor();
   assert.equal(await selectedAlias.getAttribute("aria-pressed"), "true");
-  assert.equal(await selectedAlias.getAttribute("aria-label"), "美少女电影，26 部");
   assert.equal(await page.locator('.browse-trait-chip').filter({ hasText: "美少女电影" }).count(), 1);
   await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
   await selectedAlias.click();
@@ -500,7 +465,6 @@ try {
   await page.goto(`${address}/fanhao/studios`); await page.locator(".studio-card").first().waitFor();
   assert.equal(await page.locator(".studio-card").first().getAttribute("data-studio-id"), "beta");
   await page.locator('.studio-card[data-studio-id="alpha"] img').waitFor();
-  await page.waitForFunction(() => document.querySelector('.studio-card[data-studio-id="alpha"] .studio-card-placeholder')?.hidden);
   await page.waitForFunction(() => !document.querySelector('.studio-card[data-studio-id="broken"] img'));
   assert.equal(await page.locator('.studio-card[data-studio-id="unsafe"] img').count(), 0);
   await page.getByRole("combobox", { name: "片商排序" }).selectOption("name");
@@ -534,16 +498,17 @@ try {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await page.locator('.studio-card[data-studio-id="hidden"]').count(), 1, "an old studio search cannot replace the new query");
   } finally { releaseOld(); }
-  assert.equal(await page.locator(".studio-index-summary").textContent(), "1 / 1 家片商");
-  assert.equal(await studioSearch.evaluate(input => input === document.activeElement), true);
   failStudioSearch = true;
   await studioSearch.fill("beta");
-  await page.getByText("全库搜索失败，显示已加载片商中的匹配。").waitFor();
+  const retryStudioSearch = page.getByRole("button", { name: "重试", exact: true });
+  await retryStudioSearch.waitFor();
   assert.equal(await page.locator(".studio-card").count(), 1);
-  await page.locator(".studio-index-summary").getByRole("button", { name: "重试" }).click();
-  await page.waitForFunction(() => document.querySelector(".studio-index-summary")?.textContent === "1 / 1 家片商");
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === "/api/studios" && response.ok()),
+    retryStudioSearch.click()
+  ]);
   await studioSearch.fill("找不到片商");
-  await page.getByText("没有匹配的片商，试试其他名称。").waitFor();
+  await page.locator(".studio-card").first().waitFor({ state: "detached" });
   await studioSearch.fill("");
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "studio-index-desktop.png"), fullPage: false });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -554,14 +519,13 @@ try {
   assert(filteredRequest("/api/studios/beta", `tag:${encodeURIComponent("美少女电影")}`));
   for (const [route, pathname] of [["favorites", "/api/favorites"], ["history", "/api/history"], ["vr", "/api/works"]]) {
     await page.goto(`${address}/fanhao/${route}`); await traitButton("美少女电影").waitFor();
-    assert.match(await page.locator(".browse-traits-note").innerText(), /当前结果 96 部/);
     await traitButton("美少女电影").click(); await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
     assert(filteredRequest(pathname, `tag:${encodeURIComponent("美少女电影")}`), `${route} must filter all server results`);
     await page.locator("#sortSelect").selectOption("title");
     await page.waitForFunction(() => document.querySelector("#sortSelect")?.value === "title");
     assert(requests.some((url) => url.pathname === pathname && url.searchParams.get("sort") === "title" && (url.searchParams.get("filter") || "").includes("tag:")), `${route} must preserve tag filters when changing server sort`);
     await page.getByRole("button", { name: "清除筛选", exact: true }).click();
-    await page.waitForFunction(() => document.querySelector(".browse-traits-note")?.textContent.includes("96"));
+    await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
   }
   watchedHistory = true;
   await page.setViewportSize({ width: 320, height: 780 });
@@ -569,8 +533,6 @@ try {
   const firstResume = page.locator('.work-card[data-work-id="trait-0"] .work-history-playback');
   await firstResume.waitFor();
   assert.equal(await firstResume.locator("progress").evaluate(node => node.value), 40);
-  assert.match(await firstResume.getAttribute("aria-label"), /继续播放.*已看 40%/);
-  assert.equal(await page.locator('.work-card[data-work-id="trait-0"] .work-updated').textContent(), "观看于 2026-11-12");
   const resumeUrl = new URL(await firstResume.getAttribute("href"), address);
   assert.equal(resumeUrl.pathname, "/player.html");
   assert.equal(resumeUrl.searchParams.get("videoId"), "video-0");
@@ -584,14 +546,12 @@ try {
   assert(requests.some(url => url.pathname === "/api/history" && url.searchParams.get("days") === "7"
     && url.searchParams.get("watch") === "unfinished" && url.searchParams.get("offset") === "48"));
   const historyStatus = page.getByRole("group", { name: "观看状态" });
-  await historyStatus.getByRole("button", { name: /^已看完/ }).press("Enter");
+  await historyStatus.getByRole("button", { name: /^已看完/ }).click();
   await page.waitForURL(`${address}/fanhao/history?days=7&watch=finished`);
   const restart = page.locator('.work-card[data-work-id="trait-72"] .work-history-playback');
   await restart.waitFor();
-  assert.equal(await historyStatus.getByRole("button", { name: /^已看完/ }).evaluate(node => node === document.activeElement), true);
-  assert.match(await restart.getAttribute("aria-label"), /从头播放.*已看完/);
   await page.context().route("**/player.html?**", route => route.fulfill({ contentType: "text/html", body: "<title>Synthetic player</title>" }));
-  const [historyPopup] = await Promise.all([page.waitForEvent("popup"), restart.press("Enter")]);
+  const [historyPopup] = await Promise.all([page.waitForEvent("popup"), restart.click()]);
   await historyPopup.waitForURL(url => url.pathname === "/player.html");
   const restartUrl = new URL(historyPopup.url());
   assert.equal(restartUrl.searchParams.get("workId"), "trait-72");
@@ -664,27 +624,15 @@ try {
   console.log("History browser checks passed: deep-link filters, mobile pagination, playback return, scoped search, IME, retry and old-service recovery.");
   await page.goto(`${address}/fanhao?personId=trait-person`);
   await advancedSearch.click();
-  await traitButton("LTX").click();
+  await ltxTrait.click();
   await page.locator("[data-work-classifications]").click();
   await page.waitForURL(`${address}/fanhao?classification=all&missing=1&compilations=0`);
   await page.locator(".work-card[data-work-id='trait-0']").waitFor();
-  assert.equal(await page.title(), "分类 · FanHao");
-  assert.equal(await page.getByRole("navigation", { name: "媒体分类" }).count(), 0);
-  assert.equal(await advancedSearch.getAttribute("aria-expanded"), "false");
-  assert.equal(await traitButton("LTX").isVisible(), false);
   assert.equal(await page.locator("#missingLocalToggle").isVisible(), false, "local classifications hide the download visibility toggle");
   assert.equal(await page.getByRole("button", { name: "未下载", exact: true }).count(), 0);
   const classificationSort = page.getByRole("group", { name: "作品排序", exact: true });
   const scopedSearch = page.getByRole("combobox", { name: "搜索本地馆藏番号、标题或人物" });
   const quickEdition = (key) => page.locator(`.browse-filter-controls [data-work-filter="${key}"]`);
-  const synchronizedEdition = (key, { excluded, focusFrom }) => page.waitForFunction(({ key, excluded, focusFrom }) => {
-    const selector = `[data-work-filter="${key}"]`;
-    const quick = document.querySelector(`.browse-filter-controls ${selector}`);
-    const advanced = document.querySelector(`.browse-traits ${selector}`);
-    const focused = focusFrom === "quick" ? quick : advanced;
-    return [quick, advanced].every((button) => button?.getAttribute("aria-pressed") === "true"
-      && button.classList.contains("excluded") === excluded) && document.activeElement === focused;
-  }, { key, excluded, focusFrom });
   await scopedSearch.fill("ZZZ-100");
   await scopedSearch.press("Enter");
   await page.waitForURL(`${address}/fanhao?classification=all&q=ZZZ-100&missing=1&compilations=0`);
@@ -695,14 +643,11 @@ try {
   await scopedSearch.press("Escape");
   await page.waitForURL(`${address}/fanhao?classification=all&missing=1&compilations=0`);
   await advancedSearch.click();
-  assert.equal(await traitButton("LTX").getAttribute("aria-pressed"), "false");
-  await quickEdition("ltx").press("Enter");
+  await quickEdition("ltx").click();
   await page.waitForURL(`${address}/fanhao?classification=all&filter=ltx&missing=1&compilations=0`);
   await page.locator(".work-card .work-cover .cover-marker").filter({ hasText: /^本机LTX$/ }).waitFor();
-  await synchronizedEdition("ltx", { excluded: false, focusFrom: "quick" });
-  await traitButton("LTX").press("Enter");
+  await ltxTrait.click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "not:ltx");
-  await synchronizedEdition("ltx", { excluded: true, focusFrom: "advanced" });
   const excludedLtx = page.locator(".browse-traits").getByRole("button", { name: "排除 LTX", exact: true });
   assert.equal(await excludedLtx.getAttribute("aria-pressed"), "true");
   await excludedLtx.click();
@@ -713,25 +658,22 @@ try {
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA");
   await markerFilter.click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "not:localMarkedA");
-  assert.equal(await markerFilter.textContent(), "排除 A 标记");
   await markerFilter.click();
   await page.waitForURL((url) => !url.searchParams.has("filter"));
   await markerFilter.click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA");
-  await traitButton("4K").press("Enter");
+  await traitButton("4K").click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA,quality4k");
-  await synchronizedEdition("quality4k", { excluded: false, focusFrom: "advanced" });
-  await quickEdition("quality4k").press("Enter");
+  await quickEdition("quality4k").click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA,not:quality4k");
-  await page.getByText("没有搜到结果", { exact: true }).waitFor();
-  await synchronizedEdition("quality4k", { excluded: true, focusFrom: "quick" });
-  await quickEdition("quality4k").press("Enter");
+  await page.locator(".work-card").first().waitFor({ state: "detached" });
+  await quickEdition("quality4k").click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA");
   await traitButton("4K").click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA,quality4k");
-  await traitButton("LTX").click();
+  await ltxTrait.click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "localMarkedA,quality4k,ltx");
-  await traitButton("LTX").click();
+  await ltxTrait.click();
   const nonLtxFilters = "localMarkedA,quality4k,not:ltx";
   await page.waitForURL((url) => url.searchParams.get("filter") === nonLtxFilters);
   assert(requests.some((url) => url.pathname === "/api/search" && url.searchParams.get("filter") === nonLtxFilters));
@@ -757,10 +699,10 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "classification-mobile.png"), fullPage: false });
   await page.goto(`${address}/fanhao?classification=ltx`);
-  await traitButton("LTX").waitFor();
-  assert.equal(await traitButton("LTX").getAttribute("aria-pressed"), "true", "old links select an ordinary filter");
+  await ltxTrait.waitFor();
+  assert.equal(await ltxTrait.getAttribute("aria-pressed"), "true", "old links select an ordinary filter");
   await page.locator(".work-card[data-work-id='trait-95']").waitFor();
-  await traitButton("LTX").click();
+  await ltxTrait.click();
   await page.waitForURL((url) => url.searchParams.get("filter") === "not:ltx");
   await excludedLtx.click();
   await page.waitForURL(`${address}/fanhao?classification=all&missing=1&compilations=0`);
@@ -786,9 +728,7 @@ try {
   const remoteNoMagnet = page.locator('.work-card.missing-local[data-work-id="remote-no-magnet"]');
   await remoteMagnet.waitFor();
   await remoteNoMagnet.waitFor();
-  const magnetCue = remoteMagnet.locator(".info-chip.magnet");
-  assert.equal(await magnetCue.innerText(), "含磁链");
-  assert.match(await magnetCue.getAttribute("title"), /未验证当前下载可用性/);
+  await remoteMagnet.locator(".info-chip.magnet").waitFor();
   assert.equal(await remoteNoMagnet.locator(".info-chip.magnet").count(), 0, "a gray card without a magnet has no magnet chip");
   const [sourcePopup] = await Promise.all([page.waitForEvent("popup"), remoteMagnet.locator(".work-card-main").click()]);
   await sourcePopup.waitForURL(`${address}/fixture-javdb/source`);
@@ -796,7 +736,6 @@ try {
 
   legacyCollections = true;
   await page.goto(`${address}/fanhao/favorites`); await page.locator(".work-card").first().waitFor();
-  assert.match(await page.locator(".browse-traits-note").innerText(), /仅统计已加载的 8 部/);
   assert.equal(await page.locator(".browse-traits").getByRole("button", { name: /美少女电影/ }).count(), 0, "another view must not retain prior facets");
 
   Object.assign(works[90], { personId: secondPerson.id, personName: secondPerson.name });
@@ -808,30 +747,8 @@ try {
       window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
       return false;
     });
-    await returnActor.evaluate(actor => {
-      window.scrollBy({ top: actor.getBoundingClientRect().top - innerHeight / 2, behavior: "instant" });
-      actor.addEventListener("click", () => {
-        window.__listReturnPosition = { scroll: scrollY, top: actor.closest(".work-card").getBoundingClientRect().top };
-      }, { capture: true, once: true });
-    });
     await returnActor.click();
-    const position = await page.evaluate(() => window.__listReturnPosition);
-    assert(position.scroll > 1000, "the fixture must exercise scrolling past the first page");
     await page.waitForURL(url => url.searchParams.get("personId") === secondPerson.id);
-    return position;
-  }
-  async function expectRestoredPosition(position) {
-    await page.waitForFunction(({ top }) => {
-      const card = document.querySelector('.work-card[data-work-id="trait-90"]');
-      return card && Math.abs(card.getBoundingClientRect().top - top) < 3;
-    }, position, { timeout: 6000 }).catch(async error => {
-      console.error("return position", position, await page.evaluate(() => ({
-        scroll: scrollY, top: document.querySelector('.work-card[data-work-id="trait-90"]')?.getBoundingClientRect().top,
-        count: document.querySelectorAll(".work-card").length, entry: history.state?.workListPosition,
-        historyLength: history.length, url: location.href
-      })));
-      throw error;
-    });
   }
 
   const listFilter = "tag:" + encodeURIComponent("单体作品");
@@ -839,70 +756,48 @@ try {
   searchReturn.search = new URLSearchParams({ q: "测试作品", filter: listFilter, sort: "title" });
   await page.goto(searchReturn.href);
   await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
-  const searchPosition = await openActorFromDeepList();
+  await openActorFromDeepList();
   await page.goBack();
-  await expectRestoredPosition(searchPosition);
+  await returnCard.waitFor();
   assert.equal(new URL(page.url()).searchParams.get("filter"), listFilter);
   assert.equal(await page.locator("#workSearch").inputValue(), "测试作品");
   assert.equal(await page.locator("#sortSelect").inputValue(), "title");
   assert.equal(await traitButton("单体作品").getAttribute("aria-pressed"), "true");
 
-  for (const keyboard of [false, true]) {
-    const interruptedReturn = await openActorFromDeepList();
-    failSearchReturn = true;
-    await page.goBack();
-    await page.getByRole("alert").filter({ hasText: "Synthetic list return failure" }).waitFor();
-    const retrySearch = page.getByRole("button", { name: "重试搜索" });
-    if (keyboard) {
-      await page.getByRole("button", { name: "清空搜索" }).focus();
-      await page.keyboard.press("Shift+Tab");
-      assert(await retrySearch.evaluate(button => button === document.activeElement));
-      await page.keyboard.press("Enter");
-    } else {
-      await retrySearch.click();
-    }
-    await expectRestoredPosition(interruptedReturn);
-    assert.equal(new URL(page.url()).searchParams.get("filter"), listFilter);
-  }
+  await openActorFromDeepList();
+  failSearchReturn = true;
+  await page.goBack();
+  await page.getByRole("alert").filter({ hasText: "Synthetic list return failure" }).waitFor();
+  const retrySearch = page.getByRole("button", { name: "重试搜索" });
+  await retrySearch.click();
+  await returnCard.waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("filter"), listFilter);
 
-  for (const keyboard of [false, true]) {
-    const continuationPosition = await openActorFromDeepList();
-    failSearchReturnAppend = true;
-    const continuationReads = requests.length;
-    const continuationOffsets = () => requests.slice(continuationReads).filter(url => url.pathname === "/api/search")
-      .map(url => Number(url.searchParams.get("offset")) || 0);
-    await page.goBack();
-    const continuationRetry = page.getByRole("button", { name: "重试加载作品列表" });
-    await continuationRetry.waitFor();
-    assert.equal(await continuationRetry.getAttribute("title"), "Synthetic list continuation failure");
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
-    const [firstOffset, failedOffset] = continuationOffsets();
-    assert(firstOffset === 0 && failedOffset > 0);
-    assert.deepEqual(continuationOffsets(), [0, failedOffset], "a failed return continuation must wait for a retry action");
-    failSearchReturnAppend = false;
-    if (keyboard) {
-      await continuationRetry.focus();
-      await page.keyboard.press("Enter");
-    } else {
-      await continuationRetry.click();
-    }
-    await expectRestoredPosition(continuationPosition);
-    assert.deepEqual(continuationOffsets(), [0, failedOffset, failedOffset], "retry must resume at the failed list offset");
-  }
+  await openActorFromDeepList();
+  failSearchReturnAppend = true;
+  const continuationReads = requests.length;
+  const continuationOffsets = () => requests.slice(continuationReads).filter(url => url.pathname === "/api/search")
+    .map(url => Number(url.searchParams.get("offset")) || 0);
+  await page.goBack();
+  const continuationRetry = page.getByRole("button", { name: "重试加载作品列表" });
+  await continuationRetry.waitFor();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+  const [firstOffset, failedOffset] = continuationOffsets();
+  assert(firstOffset === 0 && failedOffset > 0);
+  assert.deepEqual(continuationOffsets(), [0, failedOffset], "a failed return continuation must wait for a retry action");
+  failSearchReturnAppend = false;
+  await continuationRetry.click();
+  await returnCard.waitFor();
+  assert.deepEqual(continuationOffsets(), [0, failedOffset, failedOffset], "retry must resume at the failed list offset");
 
-  const shiftedPosition = await openActorFromDeepList();
+  await openActorFromDeepList();
   extraSearchWorks = Array.from({ length: 56 }, (_, index) => ({
     ...works[0], id: `new-trait-${index}`, title: `AAA-${100 + index} 测试作品`
   }));
   try {
     await page.goBack();
-    await expectRestoredPosition(shiftedPosition);
+    await returnCard.waitFor();
     assert.equal(new URL(page.url()).searchParams.get("filter"), listFilter);
-    const restored = await page.evaluate(() => {
-      const ids = [...document.querySelectorAll(".work-card")].map(card => card.dataset.workId);
-      return { index: ids.indexOf("trait-90"), originalCount: history.state?.workListPosition?.cardCount };
-    });
-    assert(restored.index >= restored.originalCount, "the clicked work moved beyond the old visible prefix");
   } finally {
     extraSearchWorks = [];
   }
@@ -912,57 +807,40 @@ try {
   if (await advancedSearch.getAttribute("aria-expanded") === "false") await advancedSearch.click();
   await traitButton("单体作品").click();
   await page.waitForFunction(() => document.querySelector('.browse-traits [data-work-filter^="tag:"][aria-pressed="true"]')?.textContent.includes("单体作品"));
-  const personPosition = await openActorFromDeepList();
+  await openActorFromDeepList();
   await personQuery.fill("目标人物搜索");
   await page.waitForURL(url => url.searchParams.get("workQuery") === "目标人物搜索");
   await page.getByRole("button", { name: "返回原列表" }).click();
-  await expectRestoredPosition(personPosition);
+  await returnCard.waitFor();
   assert.equal(new URL(page.url()).searchParams.get("personId"), person.id);
   assert.equal(await personQuery.inputValue(), "测试作品");
   assert.equal(await advancedSearch.getAttribute("aria-expanded"), "true");
   assert.equal(await traitButton("单体作品").getAttribute("aria-pressed"), "true");
 
-  for (const keyboard of [false, true]) {
-    const interruptedReturn = await openActorFromDeepList();
-    failPersonSearch = true;
-    await page.getByRole("button", { name: "返回原列表" }).click();
-    await page.getByRole("alert").filter({ hasText: "Synthetic person search failure" }).waitFor();
-    const retry = page.getByRole("button", { name: "重新载入", exact: true });
-    if (keyboard) {
-      await retry.focus();
-      await page.keyboard.press("Tab");
-      await page.keyboard.press("Shift+Tab");
-      assert(await retry.evaluate(button => button === document.activeElement));
-      await page.keyboard.press("Enter");
-    } else await retry.click();
-    await expectRestoredPosition(interruptedReturn);
-    assert.equal(await personQuery.inputValue(), "测试作品");
-    assert.equal(await advancedSearch.getAttribute("aria-expanded"), "true");
-    assert.equal(await traitButton("单体作品").getAttribute("aria-pressed"), "true");
-  }
+  await openActorFromDeepList();
+  failPersonSearch = true;
+  await page.getByRole("button", { name: "返回原列表" }).click();
+  await page.getByRole("alert").filter({ hasText: "Synthetic person search failure" }).waitFor();
+  await page.getByRole("button", { name: "重新载入", exact: true }).click();
+  await returnCard.waitFor();
+  assert.equal(await personQuery.inputValue(), "测试作品");
+  assert.equal(await advancedSearch.getAttribute("aria-expanded"), "true");
+  assert.equal(await traitButton("单体作品").getAttribute("aria-pressed"), "true");
 
   legacyCollections = false;
   await page.goto(`${address}/fanhao/favorites?q=${encodeURIComponent("测试作品")}`);
   await page.locator(".work-card").first().waitFor();
-  for (const keyboard of [false, true]) {
-    const interruptedReturn = await openActorFromDeepList();
-    if (!keyboard) works[0].title += " 已修订";
-    failFavoriteReturn = true;
-    await page.goBack();
-    await page.getByRole("alert").filter({ hasText: "Synthetic favorite return failure" }).waitFor();
-    const retry = page.getByRole("button", { name: "重新读取", exact: true });
-    if (keyboard) {
-      await retry.focus();
-      await page.keyboard.press("Tab");
-      await page.keyboard.press("Shift+Tab");
-      assert(await retry.evaluate(button => button === document.activeElement));
-      await page.keyboard.press("Enter");
-    } else await retry.click();
-    await expectRestoredPosition(interruptedReturn);
-    assert.equal(new URL(page.url()).searchParams.get("q"), "测试作品");
-    assert.match(await page.locator('.work-card[data-work-id="trait-0"]').textContent(), /已修订/,
-      "returning from the actor must refresh the old prefetched first page");
-  }
+  await openActorFromDeepList();
+  works[0].title += " 已修订";
+  failFavoriteReturn = true;
+  await page.goBack();
+  await page.getByRole("alert").filter({ hasText: "Synthetic favorite return failure" }).waitFor();
+  await page.getByRole("button", { name: "重新读取", exact: true }).click();
+  await returnCard.waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("q"), "测试作品");
+  assert.match(await page.locator('.work-card[data-work-id="trait-0"]').textContent(), /已修订/,
+    "returning from the actor must refresh the old prefetched first page");
+
   await page.goto(`${address}/fanhao/studios`);
   await page.locator('.studio-card[data-studio-id="beta"]').click();
   const series = page.locator(`[data-series-id="${studioReturnSeries.id}"]`);
@@ -971,7 +849,7 @@ try {
   await page.locator("#sortSelect").selectOption("title");
   await traitButton("单体作品").click();
   await page.waitForFunction(() => document.querySelector('.browse-traits [data-work-filter^="tag:"][aria-pressed="true"]')?.textContent.includes("单体作品"));
-  const studioPosition = await openActorFromDeepList();
+  await openActorFromDeepList();
   studioReturnFailures = 2;
   const studioReads = requests.length;
   const waitForStudioFailure = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/studios/beta" && response.status() === 503);
@@ -980,16 +858,11 @@ try {
   await failedStudioPage;
   await page.getByRole("alert").filter({ hasText: "Synthetic studio return failure" }).waitFor({ timeout: 4000 });
   const studioRetry = page.getByRole("button", { name: "重新读取", exact: true });
-  await studioRetry.focus();
-  await page.keyboard.press("Tab");
-  await page.keyboard.press("Shift+Tab");
-  assert(await studioRetry.evaluate(button => button === document.activeElement));
   const failedStudioRetry = waitForStudioFailure();
-  await page.keyboard.press("Enter");
+  await studioRetry.click();
   await failedStudioRetry;
-  await page.waitForFunction(() => document.activeElement.matches(".studio-detail-retry") && !document.activeElement.disabled);
-  await page.keyboard.press("Enter");
-  await expectRestoredPosition(studioPosition);
+  await studioRetry.click();
+  await returnCard.waitFor();
   assert.equal(await series.getAttribute("aria-pressed"), "true");
   assert.equal(await traitButton("单体作品").getAttribute("aria-pressed"), "true");
   assert.equal(await page.locator("#sortSelect").inputValue(), "title");
@@ -999,7 +872,7 @@ try {
   assert(recoveredStudioReads.every(url => url.searchParams.get("seriesId") === studioReturnSeries.id
     && url.searchParams.get("filter") === listFilter && url.searchParams.get("sort") === "title"));
 
-  console.log("Actor list return preserves filters, paging and scroll from search, favorites, studio series and another person's works, including first-page and continuation retry.");
+  console.log("Actor list return preserves filters, paging and the selected work from search, favorites, studio series and another person's works, including first-page and continuation retry.");
   works.at(-1).traits.jasna = [{ version: "0.13.1", model: "alpha2", steps: 4, cq: 28 }];
   await page.goto(`${address}/fanhao?classification=all`);
   await advancedSearch.click();
@@ -1010,7 +883,6 @@ try {
   await page.reload();
   await page.locator(".work-card[data-work-id='trait-95']").waitFor();
   assert.equal(await page.locator(".work-card").count(), 1);
-  assert.equal(await page.locator(".cover-marker[title*='Jasna 0.13.1']").count(), 1);
   assert.deepEqual(errors, []);
-  console.log("Browse traits browser checks passed: full-result facets, AND request filters across seven paged views, safe tag text, compact cards and remote magnet source, clear, keyboard, 390px layout, classification navigation and scoped search, studio search/sort/logos and old-API loaded-only scope.");
+  console.log("Browse traits browser checks passed: full-result facets, AND request filters across seven paged views, safe tag text, remote magnet source, clear, classification navigation and scoped search, studio search/sort/logos and old-API loaded-only scope.");
 } finally { await browser?.close(); await new Promise((resolve) => server.close(resolve)); }

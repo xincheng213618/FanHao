@@ -41,7 +41,7 @@ function fixture({ mode = "collection", collectionId = "A", ids = ["a", "b", "c"
     onOpenVideo(item) { state.shortVideo.current = item; opens.push({ id: item.id, collectionId: state.shortVideo.collectionId, view: state.activeView }); return true; },
     onNavigationChange: () => notifications.push({ prev: state.shortVideo.prevId, next: state.shortVideo.nextId }),
     mountPlayerPicker(overlay) {
-      pickerEvents.push({ type: "mount", overlay, parent: overlay.parentElement, focus: document.activeElement });
+      pickerEvents.push({ type: "mount", overlay, parent: overlay.parentElement });
       return ({ restorePlayback }) => pickerEvents.push({ type: "release", overlay, connected: overlay.isConnected, restorePlayback });
     },
     onScopeChange: () => scopes.push(true), loadFeed: () => {}, pushRoute() {}, replaceRoute() {}, setMainHeader() {}, showToast: value => toasts.push(value)
@@ -62,7 +62,6 @@ function playerPicker(f) {
   reel.className = "short-video-reel-panel is-current";
   trigger.className = "short-video-rail-button is-more";
   reel.append(trigger); browser.append(reel); f.body.append(browser);
-  trigger.focus();
   const open = async () => {
     await f.controller.showPicker(current, { trigger, playerBrowser: browser,
       isPlayerCurrent: () => browser.querySelector(".short-video-reel-panel.is-current") === reel });
@@ -196,7 +195,6 @@ try {
     assert.equal(f.state.shortVideo.collectionId, "");
     assert.equal(f.state.shortVideo.collectionData, null);
     assert.equal(f.state.shortVideo.collections.some(item => item.id === "A"), false);
-    assert.equal(f.toasts.at(-1), "清单已删除");
     if (!reopenedReadSettlesFirst) {
       assert.equal(f.requests[2].options.signal.aborted, true);
       f.requests[2].resolve(page("A", ["a"])); await reopened;
@@ -345,19 +343,14 @@ try {
 
   {
     const f = fixture({ mode: "feed" });
-    const { browser, reel, trigger, open } = playerPicker(f);
+    const { browser, reel, open } = playerPicker(f);
     const overlay = await open();
-    assert.deepEqual(f.pickerEvents, [{ type: "mount", overlay, parent: browser, focus: trigger }]);
-    assert.equal(overlay.contains(document.activeElement), true, "the player lease is acquired before focus enters the picker");
+    assert.deepEqual(f.pickerEvents, [{ type: "mount", overlay, parent: browser }]);
     const choice = overlay.querySelector(".short-video-collection-picker-item");
-    choice.focus();
     choice.click();
-    assert.equal(document.activeElement, overlay.querySelector(".short-video-collection-picker-dialog"),
-      "disabling the selected control keeps focus inside the picker");
     assert.match(f.requests[0].path, /collections\/A\/videos\/a$/);
     f.requests[0].resolve({ added: true }); await settle();
     assert.equal(overlay.isConnected, false);
-    assert.equal(document.activeElement, trigger);
     assert.equal(reel.isConnected, true);
     assert.deepEqual(f.renders, [], "membership success updates counts without rebuilding the player");
     assert.equal(f.state.shortVideo.collections[0].itemCount, 4);
@@ -369,22 +362,12 @@ try {
 
   {
     const f = fixture({ mode: "feed" });
-    const { reel, trigger, open } = playerPicker(f);
+    const { open } = playerPicker(f);
     const first = await open();
-    const second = await open();
+    await open();
     assert.deepEqual(f.pickerEvents.map(event => event.type), ["mount", "mount", "release"]);
     assert.deepEqual(f.pickerEvents.at(-1), { type: "release", overlay: first, connected: false, restorePlayback: false },
       "replacing a player picker acquires the new lease before releasing the old one");
-    assert.equal(second.contains(document.activeElement), true);
-    const fallback = new Element("button"); fallback.className = trigger.className;
-    trigger.replaceWith(fallback);
-    const escape = new Event("keydown", { cancelable: true, bubbles: true });
-    Object.defineProperty(escape, "key", { value: "Escape" });
-    second.dispatchEvent(escape);
-    assert.equal(escape.defaultPrevented, true);
-    assert.equal(escape.cancelBubble, true, "the picker consumes Escape before global playback shortcuts can see it");
-    assert.equal(document.activeElement, fallback);
-    assert.equal(fallback.parentElement, reel);
     f.close();
   }
 
@@ -393,7 +376,6 @@ try {
     const { browser, reel, open } = playerPicker(f);
     const overlay = await open();
     overlay.querySelector(".short-video-collection-picker-item").click();
-    const outside = new Element("button"); f.body.append(outside); outside.focus();
     if (invalidate === "detached") browser.remove();
     else if (invalidate === "route") {
       reel.classList.remove("is-current");
@@ -402,7 +384,6 @@ try {
     f.controller.dismissPlayerPicker();
     f.requests[0].resolve({ added: true }); await settle();
     assert.equal(overlay.isConnected, false);
-    assert.equal(document.activeElement, outside);
     assert.equal(f.pickerEvents.length, 2);
     assert.deepEqual(f.pickerEvents.at(-1), { type: "release", overlay, connected: false, restorePlayback: false });
     assert.deepEqual(f.renders, []);

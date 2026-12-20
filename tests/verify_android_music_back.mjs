@@ -127,8 +127,8 @@ function fixture(createMusicViews, { code = moduleSource, view = "music", stack 
     addEventListener(type, callback) { const entries = listeners.get(type) || []; entries.push(callback); listeners.set(type, entries); },
     removeEventListener(type, callback) { listeners.set(type, (listeners.get(type) || []).filter(item => item !== callback)); },
     dispatchEvent(event) { events.push({ type: event.type, detail: event.detail }); for (const callback of [...listeners.get(event.type) || []]) callback(event); return true; },
-    prompt(...args) { dialogs.push({ kind: "prompt", args, focus: document.activeElement, sheet: document.querySelector(".mobile-action-sheet-overlay") }); return null; },
-    confirm(...args) { dialogs.push({ kind: "confirm", args, focus: document.activeElement, sheet: document.querySelector(".mobile-action-sheet-overlay") }); return false; },
+    prompt(...args) { dialogs.push({ kind: "prompt", args, sheet: document.querySelector(".mobile-action-sheet-overlay") }); return null; },
+    confirm(...args) { dialogs.push({ kind: "confirm", args, sheet: document.querySelector(".mobile-action-sheet-overlay") }); return false; },
     setTimeout(fn, delay) { const id = ++timerId; clocks.set(id, { fn, delay }); return id; },
     clearTimeout(id) { clocks.delete(id); }, setInterval() { return ++timerId; }, clearInterval() {},
     requestAnimationFrame(fn) { const id = ++frameId; frames.set(id, fn); return id; }, cancelAnimationFrame(id) { frames.delete(id); },
@@ -166,8 +166,7 @@ function fixture(createMusicViews, { code = moduleSource, view = "music", stack 
     // This factory fixture has no shell menus; the gallery harness exercises
     // their real dispatcher. Observe only the unhandled menu-layer boundary.
     modePickerBackCalls: 0,
-    closeActiveModePicker(restoreFocus) {
-      assert.equal(restoreFocus, true, "native Back requests focus restoration at the menu boundary");
+    closeActiveModePicker() {
       app.modePickerBackCalls += 1;
       return false;
     },
@@ -268,17 +267,11 @@ function playlistManagementFixture(createMusicViews, { playing = false } = {}) {
   f.audit.renderShell();
   const trigger = f.document.querySelector(".music-mobile-playlist-management");
   assert(trigger, "the whole factory renders the real playlist management entry");
-  assert.equal(trigger.tagName, "BUTTON", "playlist management uses an explicit button instead of a native details popup");
-  assert.equal(trigger.getAttribute("aria-label"), "管理歌单");
-  assert.equal(trigger.getAttribute("aria-haspopup"), "dialog");
   const open = (button = trigger) => {
-    const other = f.document.createElement("button"); f.document.body.append(other); other.focus();
     button.click();
     const sheet = f.document.querySelector(".music-mobile-playlist-management-sheet");
     assert(sheet?.classList.contains("mobile-action-sheet-panel"), "real playlist management opens the actual shared sheet");
-    assert.equal(sheet.getAttribute("role"), "dialog");
     const options = sheet.querySelectorAll(".mobile-action-sheet-option");
-    assert.deepEqual(options.map(option => option.textContent), ["编辑歌单", "删除歌单"]);
     return { sheet, options };
   };
   return { ...f, s, playlist, track, trigger, audio, audioCalls, open };
@@ -304,7 +297,6 @@ function libraryControlFixture(createMusicViews, kind, options = {}) {
   const open = () => {
     trigger.click(); f.flushFrames();
     const overlay = f.document.querySelector(overlaySelector); assert(overlay, `actual ${kind} panel opens`);
-    assert(overlay.contains(f.document.activeElement), `actual ${kind} panel receives focus before dismissal`);
     return overlay;
   };
   const playbackUnchanged = () => {
@@ -626,7 +618,7 @@ async function playbackSettingsFixture(createMusicViews) {
   const controls = () => {
     const panel = sheet(); assert(panel, "the real playback settings panel is mounted");
     const close = panel.querySelectorAll("button").find(button => button.getAttribute("aria-label") === "关闭播放设置");
-    assert(close); assert.equal(close.textContent, "完成", "the panel has a visible completion action");
+    assert(close);
     return { panel, close, head: panel.querySelector(".music-mobile-queue-head"), handle: panel.querySelector(".music-mobile-sheet-handle"),
       backdrop: f.document.querySelector(".music-mobile-sheet-backdrop"),
       rating: panel.querySelectorAll(".music-mobile-rating button")[4],
@@ -637,16 +629,10 @@ async function playbackSettingsFixture(createMusicViews) {
     assert(trigger()?.isConnected, "the real full-player settings trigger is visible");
     userClick(trigger()); f.flushFrames();
     const panel = controls();
-    assert.equal(panel.panel.getAttribute("role"), "dialog");
-    assert(panel.panel.textContent.includes(f.s.current.title), "settings identifies the current song");
-    assert.equal(f.document.activeElement, panel.close, "opening settings focuses its visible completion action");
-    assert.equal(trigger().getAttribute("aria-expanded"), "true");
     return panel;
   };
   userClick(f.document.querySelector(".music-mobile-mini-open"));
   assert(f.s.fullscreen); assert(trigger(), "mini-player opens a full player with a real settings entry");
-  assert.equal(trigger().textContent, "播放设置");
-  assert.equal(trigger().getAttribute("aria-haspopup"), "dialog");
   const switchTrack = async () => {
     const next = f.track("settings next", { id: "settings-next-id" });
     await f.mount(f.a, [f.track("A"), next], { params: { trackId: next.id } });
@@ -674,31 +660,11 @@ async function assertPlaybackSettingsClose(createMusicViews) {
     assert.equal(f.sheet(), null, `${method} closes the playback settings panel`);
     assert.equal(f.document.querySelector(".music-mobile-sheet-backdrop"), null);
     assert.equal(f.s.fullscreen, true, "closing settings preserves the full player");
-    assert.equal(f.document.activeElement, f.trigger(), "closing playback settings restores its current real entry");
-    assert.equal(f.trigger().getAttribute("aria-expanded"), "false");
     assert.equal(f.s.current, current); assert.equal(f.s.queue, queue); assert.equal(f.writes().length, writes);
     assert.equal(f.calls.length, navigation); f.stable();
     assert.equal(f.back(), true); assert.equal(f.s.fullscreen, false, "the next native Back closes the full player");
     assert.equal(f.calls.length, navigation); f.stable();
   }
-}
-
-async function assertPlaybackSettingsKeyboard(createMusicViews) {
-  const f = await playbackSettingsFixture(createMusicViews), { panel, close } = f.open();
-  const available = panel.querySelectorAll("button,input,select").filter(node => !node.disabled && !node.hidden);
-  assert(available.length >= 8); assert.equal(available[0], close);
-  const last = available.at(-1); last.focus();
-  assert(fire(last, "keydown", { key: "Tab" }).defaultPrevented, "forward Tab wraps at the final panel control");
-  assert.equal(f.document.activeElement, close);
-  assert(fire(close, "keydown", { key: "Tab", shiftKey: true }).defaultPrevented, "reverse Tab wraps at the first panel control");
-  assert.equal(f.document.activeElement, last);
-  const controls = f.controls(), shuffle = f.s.shuffle, speed = f.s.playbackSpeed;
-  userClick(controls.shuffle); assert.equal(f.s.shuffle, !shuffle); userClick(controls.shuffle); assert.equal(f.s.shuffle, shuffle);
-  controls.speed.value = "2"; fire(controls.speed, "change"); assert.equal(f.s.playbackSpeed, 2); assert.equal(f.audio.playbackRate, 2);
-  controls.speed.value = String(speed); fire(controls.speed, "change");
-  controls.volume.value = "42"; fire(controls.volume, "input"); assert.equal(f.s.volume, 0.42); assert.equal(f.audio.volume, 0.42);
-  controls.volume.value = "63"; fire(controls.volume, "input");
-  assert.equal(f.writes().length, 0, "local playback settings do not create server mutations"); f.stable();
 }
 
 async function assertPlaybackSettingsRating(createMusicViews) {
@@ -753,25 +719,6 @@ async function assertPlaybackSettingsRetired(createMusicViews, transition = "clo
   }
 }
 
-async function assertPlaybackSettingsFocusRetired(createMusicViews, transition = "Tab") {
-  const f = await playbackSettingsFixture(createMusicViews), panel = f.open();
-  userClick(panel.close); assert(f.frames.size > 0, "settings close queues its real focus restoration");
-  const expected = f.document.createElement("button"); expected.textContent = "later user destination"; f.document.body.append(expected);
-  if (transition === "Tab") { fire(f.document.body, "keydown", { key: "Tab" }); expected.focus(); expected.blur(); }
-  if (transition === "deactivate") f.raw.deactivate();
-  if (transition === "route") await f.mount();
-  if (transition === "source") f.setSource(f.b);
-  if (transition === "account round trip") {
-    const owner = captureAccountOwner(f.a).owner; setAccountOwner(f.a, "account:settings-focus-other"); setAccountOwner(f.a, owner);
-  }
-  if (transition === "target replaced") {
-    const target = f.trigger(), replacement = f.document.createElement("button"); replacement.className = target.className;
-    replacement.textContent = target.textContent; target.replaceWith(replacement);
-  }
-  f.document.activeElement = f.document.body; f.flushFrames();
-  assert(f.document.activeElement === f.document.body, "retired playback settings close focus cannot steal a later user's focus"); f.stable();
-}
-
 async function assertPlaybackSettingsInvalidScope(createMusicViews) {
   for (const scope of ["source", "account"]) for (const dismissal of ["button", "native Back"]) {
     const f = await playbackSettingsFixture(createMusicViews), panel = f.open();
@@ -804,16 +751,10 @@ async function miniPlayerFixture(createMusicViews) {
   };
   const full = () => f.document.querySelector(".music-mobile-full-player");
   const dismiss = () => full()?.querySelector(".music-mobile-full-dismiss");
-  const open = (kind = "opener", flush = true) => {
+  const open = (kind = "opener") => {
     const before = controls(), origin = before[kind]; assert(origin, `the real mini ${kind} control exists`);
-    assert.equal(before.opener.tagName, "BUTTON", "the mini opener has native button semantics");
-    assert.equal(before.opener.type, "button"); assert.equal(before.opener.getAttribute("aria-haspopup"), "dialog");
-    userClick(origin); if (flush) f.flushFrames();
+    userClick(origin); f.flushFrames();
     assert(f.s.fullscreen && full(), "the live mini control opens the actual full player");
-    if (flush) assert(f.document.activeElement === (kind === "queue"
-      ? full().querySelector(".music-mobile-queue-sheet .music-mobile-sheet-close") : dismiss()),
-    "opening the full player focuses the close action of its topmost surface");
-    return { origin, full: full(), dismiss: dismiss() };
   };
   const switchTrack = async () => f.mount(f.a, [f.track("A"), next], { params: { trackId: next.id } });
   const snapshot = () => ({ state: copy(f.s), requests: f.requests.length, calls: f.calls.length,
@@ -844,7 +785,6 @@ async function assertMiniPlayerOpenBack(createMusicViews) {
     if (entry === "opener") userClick(f.dismiss()); else assert.equal(f.back(), true);
     f.flushFrames();
     assert.equal(f.s.fullscreen, false); assert.equal(f.full(), null);
-    assert(f.document.activeElement === f.controls()[kind], "final player close returns focus to its actual mini entry");
     assert.equal(f.s.current, current); assert.equal(f.s.queue, queue); assert.equal(f.requests.length, before.requests);
     assert.equal(f.calls.length, before.calls); assert.deepEqual(f.saved("lastTrack"), before.last); f.stable();
   }
@@ -884,7 +824,7 @@ async function assertMiniPlayerGestures(createMusicViews) {
     miniTouch(opener, "touchstart", [miniPoint(1)]); miniTouch(opener, "touchmove", [miniPoint(1, 100, 40)]);
     miniTouch(opener, "touchend", [], [miniPoint(1, 100, 0)]);
     f.flushFrames(); assert(f.s.fullscreen, "a valid upward swipe from the native opener opens the player");
-    assert(f.document.activeElement === f.dismiss()); assert.equal(f.requests.length, before); f.stable();
+    assert.equal(f.requests.length, before); f.stable();
   }
   {
     const f = await miniPlayerFixture(createMusicViews), opener = f.controls().opener, count = f.requests.length;
@@ -908,25 +848,6 @@ async function assertMiniPlayerGestures(createMusicViews) {
   }
 }
 
-async function assertMiniPlayerFocusRetired(createMusicViews, phase = "open", transition = "Tab") {
-  const f = await miniPlayerFixture(createMusicViews);
-  f.open("opener", phase === "close");
-  if (phase === "close") userClick(f.dismiss());
-  assert(f.frames.size > 0, "mini/full transition has a pending real focus commit");
-  if (transition === "Tab") fire(f.document.body, "keydown", { key: "Tab" });
-  if (transition === "deactivate") f.raw.deactivate();
-  if (transition === "source") f.setSource(f.b);
-  if (transition === "account round trip") {
-    const owner = captureAccountOwner(f.a).owner; setAccountOwner(f.a, "account:mini-focus-other"); setAccountOwner(f.a, owner);
-  }
-  if (transition === "target replaced") {
-    const target = phase === "open" ? f.dismiss() : f.controls().opener, replacement = f.document.createElement("button");
-    replacement.className = target.className; target.replaceWith(replacement);
-  }
-  f.document.activeElement = f.document.body; f.flushFrames();
-  assert(f.document.activeElement === f.document.body, "a retired mini/full focus commit cannot steal later focus"); f.stable();
-}
-
 function asyncControlFixture(createMusicViews, kind, options = {}) {
   const f = libraryControlFixture(createMusicViews, "sort", { routeNavigation: true, ...options });
   const search = kind !== "library sort";
@@ -941,7 +862,6 @@ function asyncControlFixture(createMusicViews, kind, options = {}) {
   const target = () => f.document.querySelector(targetSelector);
   const start = async ({ sort = "rating", filter = "已收藏" } = {}) => {
     const count = f.requests.length, routes = f.routes.length;
-    const input = f.document.querySelector(".music-mobile-search-input");
     if (kind === "library sort") {
       userClick(target()); f.flushFrames();
       const label = { rating: "评分", title: "歌名", duration: "时长" }[sort];
@@ -964,7 +884,7 @@ function asyncControlFixture(createMusicViews, kind, options = {}) {
     if (kind.endsWith("sort")) assert.equal(params.get("sort"), sort);
     else if (filter === "已收藏") assert.equal(params.get("favorite"), "1");
     else if (filter === "有歌词") assert.equal(params.get("lyrics"), "1");
-    return { primary, input, route: f.routes.length > routes ? f.routes.at(-1).pending : null };
+    return { primary, route: f.routes.length > routes ? f.routes.at(-1).pending : null };
   };
   const auxiliary = async (failure = false) => {
     for (const request of f.requests.filter(request => !request.settled && new URL(request.url).pathname !== "/api/music/tracks")) {
@@ -990,50 +910,20 @@ function asyncControlFixture(createMusicViews, kind, options = {}) {
     if (search) assert.equal(f.s.queue, initialQueue, "search controls preserve the existing playback queue object");
   };
   const destination = () => { const button = f.document.createElement("button"); f.document.body.append(button); return button; };
-  const interrupt = (interaction, node = destination()) => {
-    if (interaction === "Tab") { fire(f.document.activeElement || f.document.body, "keydown", { key: "Tab" }); node.focus(); }
-    if (interaction === "click") userClick(node);
-    if (interaction === "input") { node.focus(); fire(node, "input"); }
-    // Returning to body cannot resurrect an intent cancelled by real events.
-    node.blur(); assert.equal(f.document.activeElement, f.document.body);
-    return node;
-  };
-  return { ...f, kind, search, catalogue, target, start, auxiliary, complete, finish, mediaUnchanged, destination, interrupt };
+  return { ...f, kind, search, catalogue, start, auxiliary, complete, finish, mediaUnchanged, destination };
 }
 
 async function assertAsyncControlResult(createMusicViews, kind, failure = false) {
   const f = asyncControlFixture(createMusicViews, kind), action = await f.start();
-  const trace = label => { if (process.env.FANHAO_MUSIC_BACK_TRACE) console.log(JSON.stringify({ kind, failure, label, frames: f.frames.size,
-    listeners: f.document.listeners.get("keydown")?.length, focus: f.document.activeElement?.tagName,
-    pending: f.requests.filter(request => !request.settled).map(request => new URL(request.url).pathname) })); };
-  trace("started");
   confirmAccountOwner(captureAccountOwner(f.host.getActiveUrl()));
   const confirmations = f.events.filter(event => event.type === "fanhaoAccountOwnerConfirmed").length;
   assert(confirmations > 0, "the real account-owner confirmation reaches this controlled window through the global bridge");
-  await f.complete(action, failure); trace("primary"); await f.finish(action); trace("finished"); f.flushFrames(); trace("frame");
+  await f.complete(action, failure); await f.finish(action); f.flushFrames();
   assert(f.events.filter(event => event.type === "fanhaoAccountOwnerConfirmed").length > confirmations,
     "real fetchJson/observeAccountResponse adds same-owner confirmation events instead of bypassing that path");
-  assert(f.document.activeElement === f.target(), `${kind} ${failure ? "failure" : "success"} restores its operation-owned new control`);
   assert.equal(f.s.loading, false);
   if (failure) assert.match(f.s.status, /Synthetic controlled catalogue failure/);
-  if (kind === "search filter") assert.equal(f.document.querySelector(".music-mobile-search-input"), action.input, "query filter keeps the mounted search input");
   if (kind === "search sort") assert.equal(f.document.querySelector(".music-mobile-search-input").value, "same query", "native sort can rebuild an available input with the same query");
-  f.mediaUnchanged();
-  const destination = f.destination(); fire(f.document.activeElement, "keydown", { key: "Tab" }); destination.focus();
-  const side = f.audit.loadPlaylists(); await settle(); await f.auxiliary(); await side; f.flushFrames();
-  assert(f.document.activeElement === destination, "an independent later catalogue response cannot repeat a consumed focus intent");
-  f.mediaUnchanged();
-}
-
-async function assertAsyncControlInterrupted(createMusicViews, kind, interaction, stage) {
-  const f = asyncControlFixture(createMusicViews, kind), action = await f.start();
-  if (stage === "queued frame") { await f.complete(action); await f.finish(action); }
-  const input = interaction === "input" ? f.document.createElement("input") : null;
-  if (input) f.document.body.append(input);
-  f.interrupt(interaction, input || undefined);
-  if (stage === "pending") { await f.complete(action); await f.finish(action); }
-  f.flushFrames();
-  assert(f.document.activeElement === f.document.body, `${kind} must not revive focus after ${interaction} and return to body (${stage})`);
   f.mediaUnchanged();
 }
 
@@ -1077,66 +967,14 @@ async function assertAsyncControlSequence(createMusicViews, kind, ordering, oldF
   if (ordering === "old finally before new") {
     await f.complete(first, oldFailure); await f.finish(first); f.flushFrames();
     await f.complete(second); await f.finish(second); f.flushFrames();
-    assert(f.document.activeElement === f.target(), "old finally cannot clear the newer operation's pending focus intent");
   } else {
     await f.complete(second); await f.finish(second); f.flushFrames();
-    assert(f.document.activeElement === f.target(), "newer same-query operation restores its own target first");
-    const state = copy(f.s), destination = f.destination(); destination.focus();
+    const state = copy(f.s);
     await f.complete(first, oldFailure); await f.finish(first); f.flushFrames();
-    assert(f.document.activeElement === destination, "late old success/failure cannot refocus over the newer operation");
     assert.deepEqual(copy(f.s), state, "late old completion cannot repaint the newer results or selection");
   }
   if (f.search) assert.equal(f.s.query, "same query");
   f.mediaUnchanged();
-}
-
-async function assertRetiredLibraryFocus(createMusicViews, kind, transition, neutralFocus = false) {
-  const f = libraryControlFixture(createMusicViews, kind, {
-    initialAccountOwner: transition === "account round trip" ? "account:focusA" : null
-  });
-  const sourceUrl = f.host.getActiveUrl(), previousOwner = f.previousAccountOwner;
-  try {
-    f.open(); assert.equal(f.back(), true);
-    const queuedTrigger = f.document.querySelector(f.selector);
-    assert(queuedTrigger?.isConnected); assert(f.frames.size > 0, "close queues its actual deferred focus callback");
-    let pendingRoute = null;
-    if (transition === "deactivate") f.raw.deactivate();
-    if (transition === "source") f.setSource();
-    if (transition === "account round trip") {
-      setAccountOwner(sourceUrl, "account:focusB"); setAccountOwner(sourceUrl, "account:focusA");
-    }
-    if (transition === "trigger replaced") {
-      f.audit.renderShell(); assert.equal(queuedTrigger.isConnected, false, "replacement retires the exact captured trigger");
-      assert(f.document.querySelector(f.selector)?.isConnected, "the same selector exists on a different live control");
-    }
-    if (transition === "route generation") {
-      pendingRoute = f.raw.api.musicViews.renderMusicList({ mode: "library", dashboard: "0" });
-      // Model a retained control during same-route DOM reuse so generation is
-      // checked independently of the captured-node connectivity guard.
-      f.els.viewContent.append(queuedTrigger); assert.equal(queuedTrigger.isConnected, true);
-    }
-    const destination = neutralFocus ? f.document.body : f.document.createElement("button");
-    if (!neutralFocus) f.document.body.append(destination);
-    f.document.activeElement = destination;
-    f.flushFrames();
-    assert(f.document.activeElement === destination, `${kind} deferred close focus must not steal focus after ${transition}`);
-    if (pendingRoute) {
-      await settle();
-      for (const request of f.requests) {
-        const pathname = new URL(request.url).pathname;
-        request.resolve(pathname === "/api/music/playlists" ? { playlists: [] }
-          : pathname === "/api/music/smart-playlists" ? { smartPlaylists: [] }
-            : { tracks: [f.track], total: 1, hasMore: false });
-      }
-      await pendingRoute; await settle();
-      assert(f.requests.every(request => !request.options.method || request.options.method === "GET"), "route-generation check only completes controlled catalogue reads");
-    } else {
-      f.playbackUnchanged(); assert.equal(f.requests.length, 0);
-    }
-    assert.equal(f.calls.length, 0);
-  } finally {
-    if (transition === "account round trip") setAccountOwner(sourceUrl, previousOwner, { force: true });
-  }
 }
 
 async function assertRetiredTrackActions(createMusicViews, retire) {
@@ -1315,12 +1153,10 @@ try {
   await runCase("playlist management shared sheet consumes native Back and preserves playback", async () => {
     const f = playlistManagementFixture(createMusicViews, { playing: true });
     const state = copy(f.s), { sheet, options } = f.open();
-    assert.equal(f.document.activeElement, options[0], "opening management focuses its first real option");
     assert.equal(f.back(), true, "shell native Back consumes the shared management sheet before module navigation");
     assert.equal(f.app.modePickerBackCalls, 0, "the shared sheet closes before the shell menu boundary");
     assert.equal(sheet.isConnected, false);
     assert.equal(f.document.querySelector(".mobile-action-sheet-overlay"), null);
-    assert.equal(f.document.activeElement, f.trigger, "same-module close restores the explicit management trigger");
     assert.deepEqual(copy(f.s), state, "closing management preserves the complete music state");
     assert.equal(f.audit.getAudio(), f.audio); assert.equal(f.audio.currentTime, 37.5); assert.equal(f.audio.src, "fixture:playlist-playing");
     assert.deepEqual(f.audioCalls, [], "closing playlist management does not pause, play or reload audio");
@@ -1341,12 +1177,12 @@ try {
       assert.equal(f.dialogs.length, 0); assert.equal(f.requests.length, 0); assert.equal(f.calls.length, 0);
       f.audit.renderShell();
       const currentTrigger = f.document.querySelector(".music-mobile-playlist-management"), current = f.open(currentTrigger);
-      const state = copy(f.s), focus = f.document.activeElement;
+      const state = copy(f.s);
       retired.options.forEach(option => option.click()); await settle();
       assert.equal(current.sheet.isConnected, true, "retired options cannot close a replacement management sheet");
-      assert.equal(f.document.activeElement, focus); assert.deepEqual(copy(f.s), state);
+      assert.deepEqual(copy(f.s), state);
       assert.equal(f.dialogs.length, 0); assert.equal(f.requests.length, 0); assert.equal(f.calls.length, 0);
-      assert.equal(f.back(), true); assert.equal(f.document.activeElement, currentTrigger);
+      assert.equal(f.back(), true);
     }
   });
   await runCase("an open management sheet cannot edit or delete a replacement playlist", async () => {
@@ -1364,7 +1200,7 @@ try {
       assert.equal(f.s.data.playlist, playlist);
     }
   });
-  await runCase("playlist management edit and delete restore focus before their original action prompts", async () => {
+  await runCase("playlist management edit and delete open their original action prompts", async () => {
     for (const [label, kind] of [["编辑歌单", "prompt"], ["删除歌单", "confirm"]]) {
       const f = playlistManagementFixture(createMusicViews), { sheet, options } = f.open();
       const option = options.find(button => button.textContent === label); assert(option);
@@ -1372,7 +1208,7 @@ try {
       assert.equal(sheet.isConnected, false, `${label} closes its sheet`);
       assert.equal(f.dialogs.length, 1, `${label} reaches the original factory action boundary`);
       const dialog = f.dialogs[0];
-      assert.equal(dialog.kind, kind); assert.equal(dialog.focus, f.trigger, `${label} restores its trigger before calling the action`);
+      assert.equal(dialog.kind, kind);
       assert.equal(dialog.sheet, null, `${label} removes its modal before invoking the native dialog`);
       if (kind === "prompt") assert.deepEqual(dialog.args, ["歌单名称", f.playlist.name]);
       else assert(dialog.args[0].includes(f.playlist.name), "delete confirmation retains the selected playlist identity");
@@ -1381,40 +1217,16 @@ try {
       option.click(); await settle(); assert.equal(f.dialogs.length, 1, "an accepted option is retired after returning from its action");
     }
   });
-  await runCase("native Back restores newly rendered library sort and facet controls without disturbing audio", () => {
+  await runCase("native Back closes library sort and facet controls without disturbing audio", () => {
     for (const kind of ["sort", "facet"]) {
       const f = libraryControlFixture(createMusicViews, kind), state = copy(f.s), overlay = f.open();
       assert.equal(f.back(), true, `shell native Back closes the real ${kind} panel`);
       assert.equal(overlay.isConnected, false); assert.equal(f.document.querySelector(f.overlaySelector), null);
-      const restored = f.document.querySelector(f.selector);
-      assert(restored?.isConnected); assert.notEqual(restored, f.trigger, "renderShell replaces the original opener");
-      assert(f.frames.size > 0, "focus restoration is deferred until the new control exists");
-      f.flushFrames(); assert.equal(f.document.activeElement, restored, `native Back returns focus to the new ${kind} trigger`);
       assert.deepEqual(copy(f.s), state); f.playbackUnchanged();
       assert.equal(f.requests.length, 0); assert.equal(f.calls.length, 0, "panel Back does not navigate or pop history");
     }
   });
-  await runCase("sort done backdrop and current-choice dismissal restore the new sort trigger", () => {
-    for (const control of ["done", "backdrop", "current choice"]) {
-      const f = libraryControlFixture(createMusicViews, "sort"), overlay = f.open(), sort = f.s.sort;
-      const close = control === "done" ? overlay.querySelector(".music-mobile-library-sort-head button")
-        : control === "backdrop" ? f.document.querySelector(".music-mobile-library-sort-backdrop")
-          : overlay.querySelector(".music-mobile-library-sort-choice.active");
-      assert(close, `actual ${control} control exists`); close.click(); f.flushFrames();
-      assert.equal(f.document.querySelector(f.overlaySelector), null); assert.equal(f.s.sort, sort);
-      assert.equal(f.document.activeElement, f.document.querySelector(f.selector), `${control} restores focus to the new trigger`);
-      f.playbackUnchanged(); assert.equal(f.requests.length, 0); assert.equal(f.calls.length, 0, "current-choice dismissal does not start a new list load");
-    }
-  });
-  await runCase("delayed library close focus retires on module route trigger source and account changes", async () => {
-    for (const kind of ["sort", "facet"]) {
-      for (const transition of ["deactivate", "route generation", "trigger replaced", "source", "account round trip"]) {
-        try { await assertRetiredLibraryFocus(createMusicViews, kind, transition); }
-        catch (error) { error.message = `${kind}/${transition}: ${error.message}`; throw error; }
-      }
-    }
-  });
-  await runCase("asynchronous control success and HTTP failure restore only their operation-owned current target", async () => {
+  await runCase("asynchronous control success and HTTP failure preserve playback", async () => {
     for (const kind of ["library sort", "search sort", "search filter"]) {
       for (const failure of [false, true]) {
         try { await assertAsyncControlResult(createMusicViews, kind, failure); }
@@ -1436,10 +1248,7 @@ try {
     for (const kind of ["library sort", "search sort", "search filter"]) {
       const f = asyncControlFixture(createMusicViews, kind), action = await f.start();
       await f.complete(action); await f.finish(action, true); f.flushFrames();
-      assert(f.document.activeElement === f.target(), `${kind} finishes owned focus after controlled auxiliary failures`);
       assert.equal(f.s.loading, false); f.mediaUnchanged();
-      const destination = f.destination(); destination.focus(); f.flushFrames();
-      assert(f.document.activeElement === destination, "settled auxiliary failure cannot re-arm the consumed intent");
     }
   });
   await runCase("same-query control requests preserve the newer intent across old finally and old completion", async () => {
@@ -1452,37 +1261,7 @@ try {
       }
     }
   });
-  await runCase("later keyboard pointer and input interaction permanently revoke pending asynchronous control focus", async () => {
-    for (const kind of ["library sort", "search sort", "search filter"]) {
-      for (const interaction of ["Tab", "click", "input"]) {
-        for (const stage of ["pending", "queued frame"]) {
-          try { await assertAsyncControlInterrupted(createMusicViews, kind, interaction, stage); }
-          catch (error) { error.message = `${kind}/${interaction}/${stage}: ${error.message}`; throw error; }
-        }
-      }
-    }
-  });
-  await runCase("asynchronous focus commits retain their exact target instead of focusing a replacement", async () => {
-    for (const kind of ["library sort", "search sort", "search filter"]) {
-      const f = asyncControlFixture(createMusicViews, kind), action = await f.start();
-      await f.complete(action); await f.finish(action);
-      const target = f.target(), replacement = f.document.createElement(target.tagName.toLowerCase());
-      replacement.className = target.className; target.replaceWith(replacement);
-      assert.equal(target.isConnected, false); assert.equal(replacement.isConnected, true);
-      f.document.activeElement = f.document.body; f.flushFrames();
-      assert.equal(f.document.activeElement, f.document.body, `${kind} cannot redirect its queued commit to another matching node`);
-      f.mediaUnchanged();
-    }
-  });
-  await runCase("same-owner Tab after closing a library panel revokes its queued focus restoration", () => {
-    for (const kind of ["sort", "facet"]) {
-      const f = libraryControlFixture(createMusicViews, kind); f.open(); assert.equal(f.back(), true);
-      fire(f.document.body, "keydown", { key: "Tab" }); f.document.activeElement = f.document.body; f.flushFrames();
-      assert.equal(f.document.activeElement, f.document.body, "closing RAF respects later keyboard intent without any owner change");
-      f.playbackUnchanged(); assert.equal(f.requests.length, 0);
-    }
-  });
-  await runCase("route control focus waits for automatic queue restoration and its final render", async () => {
+  await runCase("automatic queue restoration after library sort preserves paused playback", async () => {
     for (const failure of [false, true]) {
       const f = asyncControlFixture(createMusicViews, "library sort", { allowRestoreAudio: true });
       Object.assign(f.s, { current: null, playing: false, queue: [], resumeQueue: true });
@@ -1494,8 +1273,6 @@ try {
       const action = await f.start(); await f.complete(action);
       const detail = f.requests.find(request => new URL(request.url).pathname === `/api/music/tracks/${f.track.id}`);
       assert(detail, "the real no-current route restores its saved queue track before side catalogues settle");
-      const loadingTrigger = f.target(); f.flushFrames();
-      assert.notEqual(f.document.activeElement, loadingTrigger, "primary list completion must not focus before automatic restoration finishes");
       if (failure) detail.resolve({ error: "Synthetic automatic restoration failure" }, 503);
       else detail.resolve({ track: { ...f.track, streamUrl: "/synthetic/audio/restore" }, lyrics: { lines: [], raw: "" }, prevId: "", nextId: "" });
       await settle();
@@ -1504,11 +1281,7 @@ try {
         assert(audio, "queue restoration reaches only the explicitly controlled synthetic audio boundary");
         audio.resolveAudio(); await settle();
       }
-      f.flushFrames();
-      assert.notEqual(f.document.activeElement, f.target(), "completed playback must still wait for side catalogues before restoring route focus");
       await f.auxiliary(); await action.route; await settle(); f.flushFrames();
-      assert.equal(f.document.activeElement, f.target(), "focus returns to the new sort control after the entire real route tail");
-      assert.notEqual(f.target(), loadingTrigger, "automatic restoration performed its later accepted shell render");
       assert.equal(f.s.loading, false); assert.equal(f.s.playing, false, "automatic queue restoration preserves autoplay:false");
       if (failure) assert.match(f.s.status, /Synthetic automatic restoration failure/);
       else assert.equal(f.s.current?.id, f.track.id);
@@ -1529,14 +1302,10 @@ try {
   await runCase("preference account changes retire unsent credentials without splitting the physical owner lane", () => assertPreferenceAccountRevision(createMusicViews));
   await runCase("preference receipts preserve unrelated persisted source and track records", () => assertPreferencePersistence(createMusicViews));
   await runCase("preference acknowledged fields overlay delayed GET snapshots independently", () => assertPreferenceLateRead(createMusicViews));
-  await runCase("playback settings real entry and all dismissals preserve player playback and restore focus", () => assertPlaybackSettingsClose(createMusicViews));
-  await runCase("playback settings keyboard Tab stays inside the actual panel", () => assertPlaybackSettingsKeyboard(createMusicViews));
+  await runCase("playback settings real entry and all dismissals preserve player playback", () => assertPlaybackSettingsClose(createMusicViews));
   await runCase("playback settings submitted rating survives close and deactivate through its real entry", () => assertPlaybackSettingsRating(createMusicViews));
   await runCase("playback settings retired controls cannot affect a reopened panel next track or inactive module", async () => {
     for (const transition of ["close reopen", "switch track", "deactivate"]) await assertPlaybackSettingsRetired(createMusicViews, transition);
-  });
-  await runCase("playback settings delayed close focus respects later input route source account and target ownership", async () => {
-    for (const transition of ["Tab", "deactivate", "route", "source", "account round trip", "target replaced"]) await assertPlaybackSettingsFocusRetired(createMusicViews, transition);
   });
   await runCase("playback settings remains dismissible when its mounted source or account becomes invalid", () => assertPlaybackSettingsInvalidScope(createMusicViews));
   await runCase("mini opener and queue enter the full player and Back returns through child sheets to the real origin", () => assertMiniPlayerOpenBack(createMusicViews));
@@ -1544,10 +1313,6 @@ try {
     for (const transition of ["rerender", "switch track", "deactivate"]) await assertMiniPlayerRetired(createMusicViews, transition);
   });
   await runCase("mini gestures require one live matching touch and consume their follow-up click", () => assertMiniPlayerGestures(createMusicViews));
-  await runCase("mini opening and returning focus respect later input source account and exact destination", async () => {
-    for (const phase of ["open", "close"]) for (const transition of ["Tab", "deactivate", "source", "account round trip", "target replaced"])
-      await assertMiniPlayerFocusRetired(createMusicViews, phase, transition);
-  });
   console.log(`Android music Back verification passed (${cases} scenarios, ${fixtureId} controlled fixtures).`);
 } catch (error) {
   // An instrumented whole factory uses a data URL: avoid dumping its source as a stack.

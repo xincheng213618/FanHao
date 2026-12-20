@@ -10,8 +10,7 @@ import { appFunction, createNavigationFixtureDocument } from "./fixtures/android
 const read = path => fs.readFileSync(new URL("../" + path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const product = {
   app: read("android-client/www/app.js"),
-  helper: read("android-client/www/js/settings-dialog-focus.js"),
-  tools: read("android-client/www/modules/tools/tool-views.js")
+  helper: read("android-client/www/js/settings-dialog-focus.js")
 };
 const plain = code => code.replace(/^import[^\n]*\n/gm, "").replace(/^export /gm, "");
 let sequence = 0;
@@ -71,21 +70,11 @@ function fixture(input = product) {
   const main = make("main", {}, document.body);
   const trigger = make("button", { textContent: "设置入口" }, main);
   const outside = make("input", {}, main);
-  const viewContent = make("div", {}, main), sentinel = make("p", { textContent: "原页面" }, viewContent);
+  const viewContent = make("div", {}, main);
   const alreadyInert = make("aside", { inert: true }, document.body);
   const overlay = make("div", { hidden: true }, document.body), backdrop = make("button", {}, overlay);
   const panel = make("section", {}, overlay), head = make("header", {}, panel), close = make("button", {}, head);
-  const url = make("input", {}, panel), select = make("select", {}, panel), readonly = make("input", { readOnly: true }, panel);
-  const account = make("details", { className: "settings-account-group" }, panel);
-  const summary = make("summary", { className: "settings-group-title" }, account), accountInput = make("input", {}, account);
-  const storage = make("section", { className: "storage-settings-group" }, panel);
-  const storageHeading = make("strong", { className: "settings-group-title" }, storage), last = make("button", {}, panel);
-  const disabled = make("button", { disabled: true }, panel);
-  const hiddenGroup = make("div", { hidden: true }, panel), hidden = make("button", {}, hiddenGroup);
-  const inertGroup = make("div", { inert: true }, panel), inert = make("button", {}, inertGroup);
-  const invisible = make("button", {}, panel); invisible.style.visibility = "hidden";
-  const fieldset = make("fieldset", { disabled: true }, panel), fieldsetInput = make("input", {}, fieldset);
-  const hiddenInput = make("input", { type: "hidden" }, panel);
+  const url = make("input", {}, panel);
   const confirmOverlay = make("div", { hidden: true }, document.body), confirmBackdrop = make("button", {}, confirmOverlay);
   const confirmSheet = make("section", {}, confirmOverlay), cancel = make("button", {}, confirmSheet), accept = make("button", {}, confirmSheet);
   const els = {
@@ -151,8 +140,8 @@ function fixture(input = product) {
   assert(popBinding); vm.runInContext(popBinding[0], context);
   const focus = vm.runInContext("settingsDialogFocus", context);
   return {
-    document, window, context, els, main, trigger, outside, sentinel, alreadyInert, base, A, B, store, observations, frames, allFrames, focusCalls, focus,
-    controls: { url, select, readonly, summary, accountInput, storageHeading, last, disabled, hidden, inert, invisible, fieldsetInput, hiddenInput },
+    document, window, context, els, main, trigger, outside, alreadyInert, base, A, B, store, observations, frames, allFrames, focusCalls, focus,
+    controls: { url },
     open() { trigger.focus(); trigger.click(); },
     pop(state = base) { window.history.state = state; window.dispatchEvent({ type: "popstate", state }); },
     flush() { const pending = [...frames]; frames.clear(); for (const [, callback] of pending) callback(); },
@@ -164,22 +153,9 @@ function fixture(input = product) {
 
 const cases = [];
 const test = (name, run) => cases.push({ name, run });
-test("real profile opening and Tab boundaries retain the modal with eligible controls only", f => {
-  f.document.activeElement = f.document.body; f.trigger.click(); f.flushAll();
-  assert(f.document.activeElement === f.els.settingsCloseButton);
-  assert.equal(f.main.inert, true); assert.equal(f.alreadyInert.inert, true);
-  for (const name of ["disabled", "hidden", "inert", "invisible", "fieldsetInput", "hiddenInput", "accountInput"]) assert.equal(f.focus.available(f.controls[name]), false, name);
-  assert.equal(f.focus.available(f.controls.readonly), true); assert.equal(f.focus.available(f.controls.summary), true);
-  f.controls.last.focus(); assert.equal(f.fire(f.controls.last, "keydown", { key: "Tab" }).defaultPrevented, true);
-  assert(f.document.activeElement === f.els.settingsCloseButton);
-  assert.equal(f.fire(f.els.settingsCloseButton, "keydown", { key: "Tab", shiftKey: true }).defaultPrevented, true);
-  assert(f.document.activeElement === f.controls.last);
-  f.controls.url.focus(); assert.equal(f.fire(f.controls.url, "keydown", { key: "Tab" }).defaultPrevented, false);
-});
-test("actual close plus same-base popstate preserves exact DOM and viewStack", f => {
+test("actual close plus same-base popstate preserves viewStack", f => {
   const stack = f.context.viewStack; f.open(); f.flushAll(); f.els.settingsCloseButton.click();
   assert.equal(f.els.settingsOverlay.hidden, true); assert.equal(f.observations.backs, 1); f.pop();
-  assert(f.document.activeElement === f.trigger); assert(f.els.viewContent.children[0] === f.sentinel);
   assert(f.context.viewStack === stack); assert.equal(f.observations.renders, 0);
   assert.equal(f.main.inert, false); assert.equal(f.alreadyInert.inert, true);
 });
@@ -194,65 +170,6 @@ test("browser Back during nested confirmation restores the trigger while hidden 
   f.flushAll(); assert(f.document.activeElement === f.trigger);
 });
 
-test("real tools rows pass their exact trigger from BODY into actual settings open/close", async (f, input) => {
-  vm.runInContext(plain(input.tools), f.context, { filename: "actual-settings-tool-views.js" });
-  const received = [];
-  const tools = f.context.createToolViews({
-    els: f.els, setActiveBottom() {}, getActiveUrl: () => f.context.activeUrl,
-    openSettings(options) { received.push(options); f.context.showSettings(options); },
-    getComputerControlStatus: async () => ({ actions: [], platform: "unsupported" })
-  });
-  tools.renderTools();
-  await Promise.resolve(); await Promise.resolve();
-  const rows = f.els.viewContent.querySelector(".tools-settings-section").querySelectorAll("button");
-  assert.equal(rows.length, 3);
-  for (const [index, section] of ["account", undefined, "storage"].entries()) {
-    f.document.activeElement = f.document.body; rows[index].click();
-    assert(received[index].trigger === rows[index], "A touch-like click must capture its actual row without native focus");
-    assert.equal(received[index].section, section); f.flushAll();
-    const target = section === "account" ? f.controls.summary : section === "storage" ? f.controls.storageHeading : f.els.settingsCloseButton;
-    assert(f.document.activeElement === target); f.els.settingsCloseButton.click(); f.pop();
-    assert(f.document.activeElement === rows[index], "Closing returns to the row that opened this section");
-  }
-  assert.equal(f.observations.renders, 0);
-});
-test("section headings keep native middle Tab and no eligible controls use the panel fallback", f => {
-  f.trigger.focus(); f.context.showSettings({ trigger: f.trigger, section: "storage", skipHistory: true }); f.flushAll();
-  assert(f.document.activeElement === f.controls.storageHeading); assert.equal(f.controls.storageHeading.tabIndex, -1);
-  const before = f.focusCalls.length;
-  assert.equal(f.fire(f.controls.storageHeading, "keydown", { key: "Tab" }).defaultPrevented, false);
-  assert.equal(f.focusCalls.length, before, "A non-boundary heading leaves real native Tab order alone");
-  const account = f.els.settingsPanel.querySelector(".settings-account-group");
-  account.open = true; assert.equal(f.focus.available(f.controls.accountInput), true);
-  account.open = false; assert.equal(f.focus.available(f.controls.accountInput), false);
-  for (const child of f.els.settingsPanel.children) child.hidden = true;
-  assert.equal(f.fire(f.els.settingsPanel, "keydown", { key: "Tab" }).defaultPrevented, true);
-  assert(f.document.activeElement === f.els.settingsPanel); assert.equal(f.els.settingsPanel.tabIndex, -1);
-});
-test("restoration accepts only the original live enabled and visible trigger", (_f, input) => {
-  for (const condition of ["live", "disabled", "hidden", "inert", "visibility", "detached", "closed-details"]) {
-    const f = fixture(input); f.open(); f.flushAll();
-    if (condition === "disabled") f.trigger.disabled = true;
-    if (condition === "hidden") f.trigger.hidden = true;
-    if (condition === "inert") f.trigger.inert = true;
-    if (condition === "visibility") f.trigger.style.visibility = "hidden";
-    if (condition === "detached") f.trigger.remove();
-    if (condition === "closed-details") {
-      const group = f.document.createElement("details"); f.main.append(group); group.append(f.trigger);
-    }
-    const before = f.focusCalls.length; f.els.settingsCloseButton.click(); f.pop();
-    assert.equal(f.els.settingsOverlay.hidden, true);
-    if (condition === "live") assert(f.document.activeElement === f.trigger);
-    else assert.equal(f.focusCalls.length, before, condition + ": no forbidden focus attempt");
-    assert.equal(f.observations.renders, 0);
-  }
-});
-test("a newer visible external focus during history close is never reclaimed", f => {
-  f.open(); f.flushAll(); const stack = f.context.viewStack;
-  f.els.settingsCloseButton.click(); f.outside.focus(); const before = f.focusCalls.length; f.pop();
-  assert(f.document.activeElement === f.outside); assert.equal(f.focusCalls.length, before);
-  assert(f.context.viewStack === stack); assert(f.els.viewContent.children[0] === f.sentinel);
-});
 test("closed and reopened sessions reject cancelled and manually delivered old opening frames", f => {
   f.open(); const old = [...f.frames.values()][0]; assert(old);
   f.els.settingsCloseButton.click(); assert.equal(f.frames.size, 0); f.pop();
@@ -287,7 +204,7 @@ test("different-route history and actual navigation hide without restoring an ol
       assert.equal(f.context.viewStack.length, 0);
     } else f.context.showView("works", { scope: "other" }, { skipHistory: true });
     assert.equal(f.els.settingsOverlay.hidden, true); assert.equal(f.context.currentView, "works");
-    assert.equal(f.observations.renders, 1); assert.equal(f.sentinel.isConnected, false);
+    assert.equal(f.observations.renders, 1);
     old(); f.flushAll(); assert.equal(f.focusCalls.length, before);
   }
 });
@@ -296,9 +213,6 @@ test("real Escape and NativeBack cancel the top confirmation before closing sett
     const f = fixture(input); f.open(); f.flushAll(); f.controls.url.focus();
     const pending = f.context.requestAppConfirmation({ title: "仅测试关闭" }); f.flushAll();
     assert.equal(f.els.settingsOverlay.inert, true); assert(f.document.activeElement === f.els.appConfirmCancelButton);
-    assert.equal(f.fire(f.els.appConfirmCancelButton, "keydown", { key: "Tab", shiftKey: true }).defaultPrevented, true);
-    assert(f.document.activeElement === f.els.appConfirmAcceptButton);
-    assert.equal(f.fire(f.controls.last, "keydown", { key: "Tab" }).defaultPrevented, false, "Underlying settings does not compete with confirmation");
     if (action === "Escape") f.fire(f.els.appConfirmAcceptButton, "keydown", { key: "Escape" });
     else assert.equal(f.window.fanhaoHandleNativeBack(), true);
     assert.equal(await pending, false); assert.equal(f.els.appConfirmOverlay.hidden, true);

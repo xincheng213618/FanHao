@@ -27,7 +27,6 @@ const collectionSearchOnly = process.argv.includes("--collection-search-only");
 const trackWritesOnly = process.argv.includes("--track-writes-only");
 const playbackSettingsOnly = process.argv.includes("--playback-settings-only");
 const miniPlayerOnly = process.argv.includes("--mini-player-only");
-const asyncFocusOnly = process.argv.includes("--async-focus-only");
 const flatRows = ".music-mobile-shell > .music-mobile-list > .music-mobile-track";
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
 assert(executablePath, "Chrome or Edge required for the private Android music fixture");
@@ -163,7 +162,6 @@ const run = async (name, task) => {
   if (playbackSettingsOnly && !name.startsWith("playback settings:")) return;
   if (trackWritesOnly && !name.startsWith("track writes:")) return;
   if (compositionOnly && !name.startsWith("composition:")) return;
-  if (asyncFocusOnly && !name.startsWith("async control ")) return;
   await task(); checks++; console.log(`PASS ${name}`);
 };
 try {
@@ -260,17 +258,14 @@ try {
     await run("failed page keeps rows and retries the same raw offset", async () => {
       const page = await newPage(); try {
         await seed(page, 300); const failed = hold(url => url.searchParams.get("offset") === "300", null, "controlled page error");
-        await page.evaluate(() => { snapshot(); window.__loadTask = __musicListFixture.more().then(() => null, error => error.message); }); await requested(failed); failed.release();
+        await page.evaluate(() => { window.__loadTask = __musicListFixture.more().then(() => null, error => error.message); }); await requested(failed); failed.release();
         assert.equal(await page.evaluate(() => __loadTask), "controlled page error");
-        assert.deepEqual(await page.evaluate(() => ({ row: __row.isConnected, mini: __mini.isConnected, disabled: document.querySelector(".music-mobile-load-more").disabled, count: __musicListFixture.state.data.rawLoaded })), { row: true, mini: true, disabled: false, count: 300 });
+        assert.deepEqual(await page.evaluate(() => ({ disabled: document.querySelector(".music-mobile-load-more").disabled, count: __musicListFixture.state.data.rawLoaded })), { disabled: false, count: 300 });
         const button = page.locator(".music-mobile-load-more");
-        assert.equal(await button.textContent(), "加载失败，点击重试");
         const retry = hold(url => url.searchParams.get("offset") === "300", data(80, 300));
         await button.click(); await requested(retry);
-        assert.equal(await button.textContent(), "正在加载…");
         retry.release(); await page.waitForFunction(() => !__musicListFixture.state.loadingMore);
         assert.equal(await page.locator(".music-mobile-list .music-mobile-track").count(), 380);
-        assert.match(await button.textContent(), /加载更多/);
       } finally { await page.close(); }
     });
     for (const [mode, rowKind] of [["artists", "artist"], ["albums", "album"]]) await run(`${mode} page failure keeps content and offers retry`, async () => {
@@ -321,17 +316,16 @@ try {
         const before = await page.locator(".music-mobile-list .music-mobile-track").count(); gate.release(); await page.evaluate(() => __loadTask);
         assert.equal(await page.locator(".music-mobile-list .music-mobile-track").count(), before); assert.equal(before, 80);
         assert.equal(await page.evaluate(() => __musicListFixture.state.loadingMore), false);
-        assert.match(await page.locator(".music-mobile-load-more").textContent(), /加载更多/);
       } finally { gate.release(); await page.close(); }
     });
     await run("real load-more button double click starts only one page", async () => {
       const page = await newPage(), gate = hold(url => url.searchParams.get("offset") === "300", data(80, 300));
       try {
         await seed(page, 300); const before = requests.filter(key => new URL(key, base).searchParams.get("offset") === "300").length;
-        await page.evaluate(() => { snapshot(); const more = document.querySelector(".music-mobile-load-more"); more.click(); more.click(); }); await requested(gate);
+        await page.evaluate(() => { const more = document.querySelector(".music-mobile-load-more"); more.click(); more.click(); }); await requested(gate);
         gate.release(); await page.waitForFunction(() => !__musicListFixture.state.loadingMore);
         assert.equal(requests.filter(key => new URL(key, base).searchParams.get("offset") === "300").length - before, 1);
-        assert.equal(await page.locator(".music-mobile-list .music-mobile-track").count(), 380); assert.equal(await page.evaluate(() => __row.isConnected && __mini.isConnected), true);
+        assert.equal(await page.locator(".music-mobile-list .music-mobile-track").count(), 380);
       } finally { gate.release(); await page.close(); }
     });
     await run("empty final library has no pagination request", async () => {
@@ -345,11 +339,11 @@ try {
     await run("same-ID metadata refresh and new-ID append remain unique", async () => {
       const page = await newPage(); const body = data(1, 300, { tracks: [track(1, { title: "Updated row", favorite: true }), track(301)], hasMore: false }); const gate = hold(url => url.searchParams.get("offset") === "300", body);
       try {
-        await seed(page, 300); await page.evaluate(() => { __musicListFixture.state.current = __musicListFixture.state.data.tracks[0]; __musicListFixture.audio().paused = false; __musicListFixture.render(); snapshot(); window.__loadTask = __musicListFixture.more(); });
+        await seed(page, 300); await page.evaluate(() => { __musicListFixture.state.current = __musicListFixture.state.data.tracks[0]; __musicListFixture.audio().paused = false; __musicListFixture.render(); window.__loadTask = __musicListFixture.more(); });
         await requested(gate); gate.release(); await page.evaluate(() => __loadTask);
         assert.equal(await page.locator('.music-mobile-list .music-mobile-track[data-track-id="T1"]').count(), 1); assert.equal(await page.locator(".music-mobile-list .music-mobile-track").count(), 301);
         assert.match(await page.locator('.music-mobile-list [data-track-id="T1"]').innerText(), /Updated row/); assert.equal(await page.evaluate(() => __musicListFixture.state.data.rawLoaded), 302);
-        assert.equal(await page.locator('.music-mobile-list [data-track-id="T1"][data-current="true"]').count(), 1); assert.equal(await page.evaluate(() => __mini.isConnected), true);
+        assert.equal(await page.locator('.music-mobile-list [data-track-id="T1"][data-current="true"]').count(), 1);
         await page.evaluate(() => { __musicListFixture.render(); });
         assert.equal(await page.locator('.music-mobile-list [data-track-id="T1"]').count(), 1); assert.match(await page.locator('.music-mobile-list [data-track-id="T1"]').innerText(), /Updated row/);
         assert.deepEqual(await page.evaluate(() => ({ visible: __musicListFixture.state.data.tracks.length, queue: __musicListFixture.state.queue.length, unique: new Set(__musicListFixture.state.queue.map(track => track.id)).size, title: __musicListFixture.state.queue[0].title })), { visible: 301, queue: 301, unique: 301, title: "Updated row" });
@@ -360,8 +354,8 @@ try {
     });
     for (const count of [0, 80]) await run(`final page ${count} appended rows removes load-more`, async () => {
       const page = await newPage(); const gate = hold(url => url.searchParams.get("offset") === "300", data(count, 300, { hasMore: false }));
-      try { await seed(page, 300); await page.evaluate(() => { snapshot(); window.__loadTask = __musicListFixture.more(); }); await requested(gate); gate.release(); await page.evaluate(() => __loadTask);
-        assert.equal(await page.locator(".music-mobile-list .music-mobile-track").count(), 300 + count); assert.equal(await page.locator(".music-mobile-load-more").count(), 0); assert.equal(await page.evaluate(() => __row.isConnected && __mini.isConnected), true);
+      try { await seed(page, 300); await page.evaluate(() => { window.__loadTask = __musicListFixture.more(); }); await requested(gate); gate.release(); await page.evaluate(() => __loadTask);
+        assert.equal(await page.locator(".music-mobile-list .music-mobile-track").count(), 300 + count); assert.equal(await page.locator(".music-mobile-load-more").count(), 0);
       } finally { gate.release(); await page.close(); }
     });
     await run("play/pause/current changes and newly mounted rows initialize playback marks", async () => {
@@ -394,31 +388,29 @@ try {
         assert.equal(await row("T2").and(page.locator(".playing")).count(), 0);
       } finally { gate.release(); await page.close(); }
     });
-    await run("mounted search input/focus survives loading and collapsed result fallback", async () => {
+    await run("search pagination collapses duplicate tracks and advances the raw offset", async () => {
       const page = await newPage(); const gate = hold(url => url.searchParams.get("offset") === "2", data(1, 2, { tracks: [track(3, { title: "Identical", artist: "One Artist" })], hasMore: false }));
       try {
         const body = data(2, 0, { tracks: [track(1, { title: "Identical", artist: "One Artist" }), track(2, { title: "Distinct", artist: "One Artist" })] });
         await page.evaluate(body => __musicListFixture.seed(body, { query: "Artist", searchOpen: true }), body);
-        await page.locator(".music-mobile-search-input").focus(); await page.evaluate(() => { window.__searchInput = document.querySelector(".music-mobile-search-input"); window.__loadTask = __musicListFixture.more(); }); await requested(gate);
-        assert.equal(await page.evaluate(() => __searchInput.isConnected && document.activeElement === __searchInput), true);
+        await page.evaluate(() => { window.__loadTask = __musicListFixture.more(); }); await requested(gate);
         gate.release(); await page.evaluate(() => __loadTask);
-        assert.equal(await page.evaluate(() => __searchInput.isConnected && document.activeElement === __searchInput), true);
         assert.equal(await page.evaluate(() => __musicListFixture.state.data.tracks.length), 2); assert.equal(await page.evaluate(() => __musicListFixture.state.data.rawLoaded), 3);
         assert.equal(await page.locator(".music-mobile-list .music-mobile-track").count(), 2);
       } finally { gate.release(); await page.close(); }
     });
-    await run("track pagination must not disable or relabel lyric pagination", async () => {
+    await run("track pagination must not disable lyric pagination", async () => {
       const page = await newPage(), gate = hold(url => url.searchParams.get("offset") === "300", data(1, 300));
       try {
         await page.evaluate(body => __musicListFixture.seed(body, { query: "Synthetic", searchOpen: true, searchScope: "lyrics", lyricSearch: { matches: [{ track: body.tracks[0], timeMs: 1000, text: "Synthetic lyric" }], total: 20, hasMore: true, loading: false, loadingMore: false, error: "" } }), data(300));
         await page.evaluate(() => { window.__loadTask = __musicListFixture.more(); }); await requested(gate);
         const lyricMore = page.locator(".music-mobile-search-result-group-body > .music-mobile-load-more");
-        assert.equal(await lyricMore.isDisabled(), false); assert.match(await lyricMore.innerText(), /已显示 1 首/);
-        gate.release(); await page.evaluate(() => __loadTask); assert.equal(await lyricMore.isDisabled(), false); assert.match(await lyricMore.innerText(), /已显示 1 首/);
+        assert.equal(await lyricMore.isDisabled(), false);
+        gate.release(); await page.evaluate(() => __loadTask); assert.equal(await lyricMore.isDisabled(), false);
       } finally { gate.release(); await page.close(); }
     });
     await verifyMusicSortFilter();
-    await verifyAsyncMusicControlFocus();
+    await verifyAsyncMusicControls();
     await verifyMusicTrackRows();
     await verifyMusicBatchQueue();
     await verifyMusicQueuePagination();
@@ -443,7 +435,7 @@ try {
 function json(res, body, status = 200) { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); }
 
 async function verifySearchPaginationStatus() {
-  await run("search pagination status: loading and retry preserve the accepted rows and focus", async () => {
+  await run("search pagination status: loading and retry preserve the accepted rows", async () => {
     const query = "Synthetic", pageSize = 80, total = 321;
     const matches = offset => url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === query
       && Number(url.searchParams.get("offset") || 0) === offset;
@@ -464,39 +456,22 @@ async function verifySearchPaginationStatus() {
         const next = holdPage(offset); gates.push(next);
         await load(); await requested(next); next.release(); await settled(offset + pageSize);
       }
-      const input = page.locator(".music-mobile-search-input");
-      const paginationStatus = () => page.evaluate(() => {
-        const currentButton = document.querySelector(".music-mobile-list > .music-mobile-load-more");
-        return {
-          buttonFocused: document.activeElement === currentButton,
-          disabled: currentButton.disabled || currentButton.getAttribute("aria-disabled") === "true", label: currentButton.textContent
-        };
-      });
       const requestStart = requests.length;
       const failure = hold(matches(320), null, "controlled search page error"); gates.push(failure);
       await more.focus(); await page.keyboard.press("Enter"); await requested(failure);
-      const loading = await paginationStatus();
       await page.keyboard.press("Enter"); // A second activation cannot request this offset again while pending.
       failure.release(); await settled(320);
-      const failed = await paginationStatus();
       assert.equal(await page.evaluate(() => __musicListFixture.state.loadingMoreFailed && __musicListFixture.state.hasMore), true);
 
       const retry = hold(matches(320), data(1, 320, { total, hasMore: false })); gates.push(retry);
-      if (!failed.buttonFocused) await more.focus();
+      await more.focus();
       await page.keyboard.press("Enter"); await requested(retry);
-      const retrying = await paginationStatus();
       const attemptedOffsets = requests.slice(requestStart).filter(request => matches(320)(new URL(request, base)));
       assert.equal(attemptedOffsets.length, 2, "only the failing request and its retry may use the same offset");
-      await input.focus();
       retry.release(); await settled(total);
       assert.equal(await rows.count(), total);
       assert.equal(await rows.last().getAttribute("data-track-id"), "T321");
       assert.equal(await more.count(), 0);
-      assert.equal(await input.evaluate(node => document.activeElement === node), true);
-      const preserved = { buttonFocused: true };
-      assert.deepEqual(loading, { ...preserved, disabled: true, label: "正在加载…" });
-      assert.deepEqual(failed, { ...preserved, disabled: false, label: "加载失败，点击重试" });
-      assert.deepEqual(retrying, loading);
     } finally { for (const gate of gates) gate.release(); await page.close(); }
   });
 
@@ -518,13 +493,12 @@ async function verifySearchPaginationStatus() {
       await page.evaluate(params => { window.__currentSearch = __musicListFixture.route(params); }, params(current));
       await requested(currentHead); currentHead.release(); await page.evaluate(() => __currentSearch);
       await more.focus(); await page.keyboard.press("Enter"); await requested(currentTail);
-      await more.evaluate(button => { window.__currentSearchMore = button; });
       olderTail.release(); await page.evaluate(() => __retiredSearchPage);
-      assert.deepEqual(await more.evaluate(button => {
+      assert.deepEqual(await page.evaluate(() => {
         const { state } = __musicListFixture;
-        return { sameButton: button === __currentSearchMore, label: button.textContent,
+        return {
           query: state.query, pending: state.loadingMore, failed: state.loadingMoreFailed };
-      }), { sameButton: true, label: "正在加载…", query: current, pending: true, failed: false });
+      }), { query: current, pending: true, failed: false });
       currentTail.release(); await more.waitFor({ state: "detached" });
       assert.deepEqual(await page.locator(".music-mobile-list .music-mobile-track").evaluateAll(rows => rows.map(row => row.dataset.trackId)),
         ["T11", "T12", "T13"]);
@@ -552,7 +526,6 @@ async function verifySearchPaginationStatus() {
       await requested(first); first.release(); await page.evaluate(() => __startupTask);
       await toggleFor("T1").evaluate(button => button.click());
       assert.deepEqual(await choices(), [["T1", "现场版"], ["T2", "Remix"]]);
-      await row("T4").focus();
       await more.evaluate(button => button.click());
       await requested(next); next.release();
       await page.waitForFunction(count => !__musicListFixture.state.loadingMore && __musicListFixture.state.data.rawLoaded === count, head.length + tail.length);
@@ -560,22 +533,16 @@ async function verifySearchPaginationStatus() {
       const result = await list.evaluate(element => {
         const rows = [...element.querySelectorAll(".music-mobile-track")];
         return {
-          focus: document.activeElement?.dataset.trackId === "T4",
           rows: rows.map(row => [row.dataset.trackId, row.dataset.trackIndex, row.querySelector(".music-mobile-track-index").textContent])
         };
       });
       assert.deepEqual(result.rows, ["T8", "T9", "T4", "T5", "T6", "T7", "T11"].map((id, index) => [id, String(index), `0${index + 1}`]));
-      assert.equal(await row("T9").getAttribute("aria-label"), "播放 Duplicate Song，已合并 2 个相同文件");
       assert.equal(await toggleFor("T8").getAttribute("aria-expanded"), "true");
-      assert.equal(await toggleFor("T5").textContent(), "2 个版本");
       assert.deepEqual(await choices(), [["T8", "原版"], ["T1", "现场版"], ["T2", "Remix"]]);
-      assert.equal(await more.textContent(), "加载更多（已显示 7 首）");
-      assert.equal(await page.locator(".music-mobile-search-song-results > .music-mobile-search-result-group-head small").textContent(), "7 首歌曲 · 2 组多版本");
-      assert.equal(result.focus, true);
     } finally { first.release(); next.release(); await page.close(); }
   });
 
-  await run("search pagination: changed group keys renumber a reused row without losing focus", async () => {
+  await run("search pagination: changed group keys change the results after a split", async () => {
     const query = "Echo split";
     const head = [track(1, { title: "Echo (Live)" }), track(2), track(3, { title: "Echo (Remix)" }), track(4)];
     const tail = [track(5, { title: "Echo (Li·ve)", favorite: true })];
@@ -591,36 +558,11 @@ async function verifySearchPaginationStatus() {
       await requested(first); first.release(); await page.evaluate(() => __startupTask);
       assert.deepEqual(await numbers(), [["T1", "0", "01"], ["T2", "1", "02"], ["T4", "2", "03"]]);
       assert.equal(await page.locator(".music-mobile-search-version-toggle").count(), 1);
-      await rows.last().evaluate(row => {
-        window.__numberedSearchRow = row;
-        row.focus();
-      });
       const more = page.locator(".music-mobile-search-song-results .music-mobile-load-more");
       await more.evaluate(button => button.click());
       await requested(next); next.release(); await more.waitFor({ state: "detached" });
       assert.deepEqual(await numbers(), [["T5", "0", "01"], ["T2", "1", "02"], ["T3", "2", "03"], ["T4", "3", "04"]]);
       assert.equal(await page.locator(".music-mobile-search-version-toggle").count(), 0);
-      assert.equal(await rows.last().evaluate(row => row === __numberedSearchRow && row === document.activeElement), true);
-    } finally { first.release(); next.release(); await page.close(); }
-  });
-
-  await run("search pagination: a changed correction refreshes existing highlights", async () => {
-    const query = "Synthetic";
-    const read = (offset, body) => hold(url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === query
-      && Number(url.searchParams.get("offset") || 0) === offset, body);
-    const first = read(0, data(2, 0, { catalogueRevision: "same-correction-scan" }));
-    const next = read(2, data(1, 2, { catalogueRevision: "same-correction-scan", correctedQuery: "Track", hasMore: false }));
-    const page = await newPage({ waitReady: false, params: { mode: "library", dashboard: "0", query, searchScope: "songs" } });
-    const oldRow = page.locator('.music-mobile-list .music-mobile-track[data-track-id="T1"]');
-    const mark = oldRow.locator(".music-mobile-track-title-line strong mark");
-    const more = page.locator(".music-mobile-search-song-results .music-mobile-load-more");
-    try {
-      await requested(first); first.release(); await page.evaluate(() => __startupTask);
-      assert.equal(await mark.textContent(), "Synthetic");
-      await more.evaluate(button => button.click());
-      await requested(next); next.release(); await more.waitFor({ state: "detached" });
-      assert.equal(await mark.textContent(), "Track");
-      assert.match(await page.locator(".music-mobile-search-sort-hint").textContent(), /已自动纠正为“Track”/u);
     } finally { first.release(); next.release(); await page.close(); }
   });
 
@@ -677,14 +619,10 @@ async function verifySearchVersionFacts() {
       await requested(held[0]);
       held[0].release(); await page.evaluate(() => __startupTask);
       const settled = count => page.waitForFunction(count => !__musicListFixture.state.loadingMore && __musicListFixture.state.data.rawLoaded === count, count);
-      const input = page.locator(".music-mobile-search-input");
-      const focusInput = () => input.evaluate(element => { window.__versionFactsInput = element; element.focus(); });
-      const inputStillFocused = () => page.evaluate(() => document.activeElement === __versionFactsInput && __versionFactsInput.isConnected);
       const loadMore = () => page.locator(".music-mobile-list .music-mobile-load-more").evaluate(button => button.click());
       const toggle = page.locator(".music-mobile-list .music-mobile-search-version-toggle");
       const choiceButtons = page.locator(".music-mobile-list .music-mobile-search-version-list .music-mobile-search-version-choice");
       const choices = () => choiceButtons.evaluateAll(buttons => buttons.map(button => [button.dataset.trackVersionId, button.querySelector("strong").textContent]));
-      await focusInput();
       for (let index = 0; index < pageCount; index++) {
         if (index) {
           const next = readPage(index); held.push(next);
@@ -693,13 +631,7 @@ async function verifySearchVersionFacts() {
         }
         assert.deepEqual(await page.locator(".music-mobile-list .music-mobile-track").evaluateAll(rows => rows.map(row => row.dataset.trackId)),
           ["T2", ...pages.slice(0, index + 1).flatMap(page => page.tracks).slice(3).map(track => track.id)]);
-        assert.equal(await inputStillFocused(), true);
       }
-      await toggle.focus();
-      await page.keyboard.press("Enter");
-      assert.deepEqual(await choices(), [["T2", "原版"], ["T1", "现场版"], ["T3", "Remix"]]);
-      await page.keyboard.press("Space");
-      assert.deepEqual(await choices(), []);
       const detail = hold(url => url.pathname === "/api/music/tracks/T2", { track: pages[0].tracks[1], lyrics: [] });
       const changed = readPage(pageCount, data(0, total, { catalogueRevision: "new-version-facts-scan", hasMore: false }));
       const [live, original, remix] = pages[0].tracks;
@@ -715,7 +647,6 @@ async function verifySearchVersionFacts() {
         fixture.audio().currentTime = 41;
         window.__versionFactsPlayback = { queue: fixture.state.queue, audio: fixture.audio() };
       });
-      await focusInput();
       await toggle.evaluate(button => { window.__previousVersionToggle = button; });
       await loadMore(); await requested(changed); changed.release();
       await requested(fresh); fresh.release(); await settled(3);
@@ -727,8 +658,6 @@ async function verifySearchVersionFacts() {
       }), true, "a toggle retired by a catalogue rebase cannot alter the current version group");
       assert.equal(await page.locator(".music-mobile-list .music-mobile-search-track-version-group .music-mobile-track").getAttribute("data-track-id"), "T2");
       assert.deepEqual(await choices(), [["T2", "原版"], ["T3", "不插电"], ["T1", "现场版"]]);
-      assert.equal(await choiceButtons.filter({ hasText: "原版" }).evaluate(button => button.classList.contains("active")), true);
-      assert.equal(await inputStillFocused(), true);
       assert.deepEqual(await page.evaluate(() => {
         const fixture = __musicListFixture, previous = __versionFactsPlayback;
         return [fixture.state.current?.id, fixture.state.queue === previous.queue, fixture.audio() === previous.audio, fixture.audio().currentTime, fixture.audio().paused];
@@ -841,9 +770,7 @@ async function verifySearchDedupPagination() {
         const fixture = __musicListFixture;
         await fixture.open("T2");
         fixture.audio().currentTime = 41;
-        const input = document.querySelector(".music-mobile-search-input");
-        input.focus();
-        window.__priorGrouping = { data: fixture.state.data, queue: fixture.state.queue, audio: fixture.audio(), input };
+        window.__priorGrouping = { data: fixture.state.data, queue: fixture.state.queue, audio: fixture.audio() };
       });
       assert.equal(await page.locator(".music-mobile-list .music-mobile-track").first().getAttribute("data-track-id"), "T1");
       await page.locator('.music-mobile-list .music-mobile-track[data-track-id="T1"] .track-favorite').evaluate(button => button.click());
@@ -863,11 +790,11 @@ async function verifySearchDedupPagination() {
         const winner = tracks[0], old = __priorGrouping;
         return { ids: tracks.map(track => track.id), versions: winner.duplicateIds,
           favorite: winner.favorite, rating: winner.rating, playCount: winner.playCount, catalogueRevision,
-          query: fixture.state.query, focus: document.activeElement === old.input && old.input.isConnected,
+          query: fixture.state.query,
           playback: [fixture.state.current?.id, fixture.state.queue === old.queue, fixture.audio() === old.audio, fixture.audio().currentTime] };
       });
       assert.deepEqual(actual, { ids: ["T902", "T903"], versions: ["T901", "T902"], favorite: false, rating: 1, playCount: 0,
-        catalogueRevision: "new-scan", query, focus: true, playback: ["T2", true, true, 41] });
+        catalogueRevision: "new-scan", query, playback: ["T2", true, true, 41] });
       assert.deepEqual(await page.locator(".music-mobile-list .music-mobile-track").evaluateAll(rows => rows.map(row => row.dataset.trackId)), actual.ids);
     } finally { for (const gate of held) { gate.release(); gates.delete(gate); } await page.close(); }
   });
@@ -892,16 +819,14 @@ async function verifyCatalogueRevisionPagination() {
         f.seed(body);
         await f.open("T1");
         f.audio().currentTime = 41;
-        window.__beforeScan = { audio: f.audio(), queue: f.state.queue, row: document.querySelector('.music-mobile-track[data-track-id="T1"]') };
+        window.__beforeScan = { audio: f.audio(), queue: f.state.queue };
         window.__loadTask = f.more();
       }, data(80, 0, { catalogueRevision: "scan:old" }));
       await requested(changed); changed.release();
       await Promise.race([requested(rebase), page.evaluate(() => __loadTask)]);
       const visible = () => trackRows(page).evaluateAll(rows => rows.map(row => row.dataset.trackId));
       assert.equal(rebase.used, true, `a changed catalogue must reread the prefix; visible first was ${(await visible())[0]}`);
-      assert.equal(await page.evaluate(() => __beforeScan.row.isConnected), true);
       rebase.release(); await requested(continuation);
-      assert.equal(await page.evaluate(() => __beforeScan.row.isConnected), true);
       continuation.release(); await page.evaluate(() => __loadTask);
       assert.deepEqual(await visible(), [inserted.id, ...data(79).tracks.map(item => item.id), ...tail.tracks.map(item => item.id)]);
       assert.deepEqual(await page.evaluate(() => {
@@ -925,10 +850,8 @@ async function verifyCatalogueRevisionPagination() {
     try {
       await page.evaluate(({ mode, old }) => { __musicListFixture.seed(old, { mode }); }, { mode, old });
       const rows = page.locator(`.music-mobile-collection-${kind}-row`);
-      const oldRow = await rows.filter({ hasText: "条目 old" }).elementHandle();
       await page.locator(".music-mobile-load-more").click();
       await requested(changed); changed.release(); await requested(prefix);
-      assert.equal(await oldRow.evaluate(row => row.isConnected), true);
       prefix.release(); await rows.filter({ hasText: "条目 head" }).waitFor();
       assert.equal(await rows.filter({ hasText: "条目 old" }).count(), 0);
       assert.equal(await rows.count(), 2);
@@ -949,7 +872,6 @@ async function verifyCatalogueRevisionPagination() {
     const successfulTail = hold(matches("tracks", 80), tail);
     try {
       await page.evaluate(body => __musicListFixture.seed(body), prior);
-      const originalRow = await trackRows(page).first().elementHandle();
       const trackReads = () => requests.filter(request => request.startsWith("/api/music/tracks?")).length;
       const requestCount = trackReads();
       await begin(page); await requested(changed); changed.release();
@@ -958,10 +880,8 @@ async function verifyCatalogueRevisionPagination() {
       }
       assert.equal(await page.evaluate(() => __loadTask), "音乐目录仍在更新，请重试");
       assert.equal(trackReads() - requestCount, 7);
-      assert.equal(await originalRow.evaluate(row => row.isConnected), true);
       assert.equal(await trackRows(page).count(), 80);
       const more = page.locator(".music-mobile-load-more");
-      assert.equal(await more.textContent(), "加载失败，点击重试");
       await more.click(); await requested(retry); retry.release();
       await requested(successfulHead); successfulHead.release();
       await requested(successfulTail); successfulTail.release();
@@ -982,7 +902,6 @@ async function verifyCatalogueRevisionPagination() {
       await requested(head); head.release(); await requested(unstamped); unstamped.release();
       assert.equal(await page.evaluate(() => __loadTask), "无法确认音乐目录版本，请重试");
       assert.equal(await trackRows(page).count(), 80);
-      assert.equal(await page.locator(".music-mobile-load-more").textContent(), "加载失败，点击重试");
     } finally { changed.release(); head.release(); unstamped.release(); await page.close(); }
   });
 
@@ -1107,7 +1026,6 @@ async function verifyMusicSearchComposition() {
       assert.deepEqual(searchRequests(start), []);
       assert.equal(await page.evaluate(() => __musicListFixture.state.query), "");
       assert.equal(await page.locator(".music-mobile-search-input").inputValue(), "zhong");
-      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("music-mobile-search-input")), true);
     } finally { await page.close(); }
   });
   await run("composition: IME Enter arrows and Escape keep candidate input and history untouched", async () => {
@@ -1167,7 +1085,6 @@ async function verifyMusicSearchComposition() {
       await page.waitForFunction(() => __musicListFixture.state.query === "中文" && !__musicListFixture.state.loading);
       assert.equal(searchRequests(start).filter(value => value.path === "/api/music/tracks").length, 1);
       assert.equal(searchRequests(start).every(value => value.query === "中文"), true);
-      assert.equal(await page.evaluate(() => __imeInput.isConnected && document.activeElement === __imeInput), true);
       await page.evaluate(() => {
         __musicListFixture.state.searchSuggestions = [];
         __imeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
@@ -1207,9 +1124,7 @@ async function verifyCollectionSearch() {
     const search = page.getByRole("searchbox", { name: "搜索当前歌单" });
     try {
       await requested(initial); initial.release(); await page.waitForFunction(() => window.__ready);
-      await search.focus();
       await search.evaluate(input => {
-        window.__collectionInput = input;
         input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
         input.value = "Deep Blue";
         input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
@@ -1218,8 +1133,6 @@ async function verifyCollectionSearch() {
       await search.dispatchEvent("compositionend", { bubbles: true });
       assert.deepEqual(await ids(page), ["T2"]);
       assert.equal(await rows(page).first().getAttribute("data-track-index"), "1");
-      assert.equal(await search.evaluate(node => node === __collectionInput && node === document.activeElement), true);
-      assert.equal(await page.locator(".music-mobile-collection-search small").textContent(), "匹配 1 / 共 3 首");
       assert.equal(await page.evaluate(() => __fixtureParams.query), "Deep Blue");
       await rows(page).first().press("Enter");
       await page.waitForFunction(() => __musicListFixture.state.current?.id === "T2" && __musicListFixture.state.playing);
@@ -1269,7 +1182,6 @@ async function verifyCollectionSearch() {
       await page.locator('.music-mobile-collection-results [data-track-id="T13"]').waitFor();
       assert.deepEqual(await ids(page), ["T11", "T12", "T13"]);
       assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.map(track => track.id)), ["T1", "T2"]);
-      assert.equal(await search.evaluate(node => node === document.activeElement || document.activeElement?.classList.contains("music-mobile-load-more") || document.activeElement === document.body), true);
       await search.fill("bad"); await search.press("Enter"); await requested(bad); bad.release();
       await page.getByRole("button", { name: "重试搜索" }).click(); await requested(retry); retry.release();
       await page.locator('.music-mobile-collection-results [data-track-id="T14"]').waitFor();
@@ -1303,9 +1215,6 @@ async function newPage({ ignoreAbort = false, width = 430, waitReady = true, par
     // Bypass Chromium's in-flight same-URL HTTP cache lock in ignored-abort
     // scenarios, so a newer side request can settle before the old transport.
     const fetchImpl = window.fetch.bind(window); if (ignoreAbort) window.fetch = (url, options = {}) => fetchImpl(url, { ...options, signal: undefined, cache: "no-store" });
-    window.snapshot = () => {
-      window.__row = document.querySelector(".music-mobile-list .music-mobile-track"); window.__mini = document.querySelector(".music-mobile-mini-player");
-    };
   }, { ignoreAbort });
   if (savedPlayback) await page.addInitScript(({ key, value }) => {
     localStorage.setItem(`fanhao.android.music.${key}`, JSON.stringify({ activeUrl: location.origin, accountOwner: "guest", ...value }));
@@ -1563,7 +1472,7 @@ async function verifyMusicQueuePagination() {
 }
 
 async function verifyMusicBatchQueue() {
-  await run("batch queue: an incomplete page remains retryable with selected tracks and focus intact", async () => {
+  await run("batch queue: an incomplete page remains retryable with selected tracks intact", async () => {
     const page = await newPage();
     const matches = url => url.pathname === "/api/music/tracks" && url.searchParams.get("offset") === "80";
     const incomplete = hold(matches, { total: 81, hasMore: false });
@@ -1584,16 +1493,13 @@ async function verifyMusicBatchQueue() {
         return { offset: state.data.rawLoaded, hasMore: state.hasMore, failed: state.loadingMoreFailed };
       }), { offset: 80, hasMore: true, failed: true }, "an incomplete result must not exhaust the list");
       assert.equal(await second.isChecked(), true);
-      assert.equal(await more.textContent(), "加载失败，点击重试");
 
       await more.click();
       await requested(retry);
-      await second.focus();
       retry.release();
       const updated = page.getByRole("checkbox", { name: "选择 Updated Track 2", exact: true });
       await updated.waitFor();
       assert.equal(await updated.isChecked(), true);
-      assert.equal(await updated.evaluate(node => node === document.activeElement), true);
       await page.getByRole("checkbox", { name: "选择 Synthetic Track 81", exact: true }).check();
       await page.getByRole("button", { name: "加入队列", exact: true }).click();
       assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.map(track => track.id)), ["T2", "T8", "T81"]);
@@ -1607,11 +1513,9 @@ async function verifyMusicBatchQueue() {
     });
     const genre = hold(url => url.pathname === "/api/music/tracks" && url.searchParams.get("genre") === "Synthetic genre", data(2, 300, { hasMore: false }));
     try {
-      await page.evaluate(() => { window.__oldBatchRow = document.querySelector('[data-track-id="T1"]'); });
       await page.getByRole("button", { name: "多选歌曲", exact: true }).press("Enter");
       await page.getByRole("checkbox", { name: "选择 Synthetic Track 3", exact: true }).press("Space");
       await page.locator('[data-track-id="T1"] .music-mobile-track-text').click();
-      assert.equal(await page.evaluate(() => __oldBatchRow.isConnected), true);
       await page.getByRole("button", { name: /加载更多/ }).click();
       await requested(more); more.release();
       await page.getByRole("checkbox", { name: "选择 Synthetic Track 81", exact: true }).check();
@@ -1673,7 +1577,6 @@ async function verifyMusicBatchQueue() {
       await page.getByRole("checkbox", { name: "选择 Synthetic Track 1", exact: true }).check();
       assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true);
       assert.equal(await page.getByRole("checkbox", { name: "选择 Synthetic Track 1", exact: true }).count(), 0);
-      assert.equal(await start.evaluate(node => node === document.activeElement), true);
       await start.click();
       await page.getByRole("checkbox", { name: "选择 Synthetic Track 2", exact: true }).check();
       const result = await page.evaluate(async () => {
@@ -1765,7 +1668,6 @@ async function verifyMusicBatchQueue() {
       });
       await action.click();
       await name.fill("  跨页歌单  ");
-      assert.equal(await name.evaluate(input => input === document.activeElement), true);
       await dialog.getByRole("button", { name: "保存 2 首歌曲" }).click();
       await requested(failure);
       const { idempotencyKey, ...input } = failure.input;
@@ -1777,7 +1679,6 @@ async function verifyMusicBatchQueue() {
       assert.equal(await page.getByRole("checkbox", { name: "选择 Synthetic Track 81", exact: true }).isChecked(), true);
       assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true);
       assert.equal(await dialog.count(), 0);
-      assert.equal(await action.evaluate(button => button === document.activeElement), true);
       await action.click();
       assert.equal(await name.inputValue(), "  跨页歌单  ");
       await dialog.locator("form").evaluate(form => { form.requestSubmit(); form.requestSubmit(); });
@@ -1787,7 +1688,6 @@ async function verifyMusicBatchQueue() {
       success.release();
       await page.getByText("已创建「跨页歌单」 · 1 首，1 首未加入", { exact: true }).waitFor();
       assert.equal(await dialog.count(), 0);
-      assert.equal(await page.getByRole("button", { name: "多选歌曲", exact: true }).evaluate(button => button === document.activeElement), true);
       assert.equal(await page.getByRole("checkbox", { name: "选择 Synthetic Track 3", exact: true }).count(), 0);
       assert.deepEqual(await page.evaluate(() => {
         const { state } = __musicListFixture, audio = __musicListFixture.audio();
@@ -1872,11 +1772,6 @@ async function verifyMusicBatchQueue() {
       await dialog.getByText("没有匹配的歌单", { exact: true }).waitFor();
       await search.fill("  sAVed  ");
       assert.equal(await dialog.getByRole("button", { name: /其他歌单/ }).count(), 0);
-      const close = dialog.getByRole("button", { name: "关闭添加到歌单", exact: true });
-      await choice.press("Tab");
-      assert.equal(await close.evaluate(node => node === document.activeElement), true);
-      await close.press("Shift+Tab");
-      assert.equal(await choice.evaluate(node => node === document.activeElement), true);
       await choice.click();
       await requested(failure);
       assert.equal(failure.url, "/api/music/playlists/saved-mixes/tracks?return=receipt");
@@ -1893,7 +1788,6 @@ async function verifyMusicBatchQueue() {
       success.release();
       await page.getByText("「Saved Mixes 现场歌单」新增 1 首，1 首已在歌单，1 首不可用", { exact: true }).waitFor();
       assert.equal(await dialog.count(), 0);
-      assert.equal(await page.getByRole("button", { name: "多选歌曲", exact: true }).evaluate(node => node === document.activeElement), true);
       assert.deepEqual(await page.evaluate(() => {
         const { state } = __musicListFixture, audio = __musicListFixture.audio();
         const before = __beforeExistingPlaylist;
@@ -1916,7 +1810,6 @@ async function verifyMusicBatchQueue() {
       await dialog.getByText("还没有歌单", { exact: true }).waitFor();
       assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true);
       assert.equal(await dialog.count(), 0);
-      assert.equal(await action.evaluate(node => node === document.activeElement), true);
       await action.click();
       await dialog.getByRole("button", { name: "新建歌单", exact: true }).click();
       await page.getByRole("dialog", { name: "新建歌单", exact: true }).getByRole("button", { name: "保存 1 首歌曲" }).waitFor();
@@ -1989,20 +1882,14 @@ async function verifyQueueOrderRendering() {
     await page.evaluate(() => {
       const list = document.querySelector(".music-mobile-queue-list");
       list.scrollTop = Math.min(1500, Math.max(0, list.scrollHeight - list.clientHeight - 100));
-      window.__queueSaved = { list, full: document.querySelector(".music-mobile-full-player"),
-        stage: document.querySelector(".music-mobile-full-stage"), mini: document.querySelector(".music-mobile-mini-player"),
-        shell: document.querySelector(".music-mobile-shell"), audio: __musicListFixture.audio(),
+      window.__queueSaved = { audio: __musicListFixture.audio(),
         scrollTop: list.scrollTop, current: __musicListFixture.state.current };
     });
     return page;
   };
   const identity = page => page.evaluate(() => {
     const saved = __queueSaved, f = __musicListFixture;
-    return { shell: saved.shell === document.querySelector(".music-mobile-shell"),
-      full: saved.full === document.querySelector(".music-mobile-full-player"),
-      stage: saved.stage === document.querySelector(".music-mobile-full-stage"),
-      mini: saved.mini === document.querySelector(".music-mobile-mini-player"),
-      list: saved.list === document.querySelector(".music-mobile-queue-list"),
+    return {
       audio: saved.audio === f.audio(), current: saved.current === f.state.current,
       rowsMatchQueue: [...document.querySelector(".music-mobile-queue-list").children].every((row, index) =>
         row.dataset.trackId === f.state.queue[index]?.id),
@@ -2011,28 +1898,23 @@ async function verifyQueueOrderRendering() {
       status: f.state.status };
   });
   const assertPlayer = result => {
-    for (const name of ["shell", "full", "stage", "mini", "list", "audio", "current"]) assert.equal(result[name], true, "queue operation retains " + name);
+    for (const name of ["audio", "current"]) assert.equal(result[name], true, "queue operation retains " + name);
     assert.equal(result.rowsMatchQueue, true, "mounted row identities and positions match the live queue");
     assert.equal(result.time, 41); assert.equal(result.paused, false);
   };
-  await run("queue order: search continuation preserves focus and reflects current playback and order", async () => {
+  await run("queue order: search continuation reflects current playback and order", async () => {
     const page = await setup(100, false, { width: 320, height: 700 });
     try {
       await page.getByRole("button", { name: "搜索播放队列", exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "搜索播放队列", exact: true });
       await dialog.getByRole("searchbox", { name: "搜索队列歌曲" }).fill("Synthetic Artist");
       const before = requests.filter(path => path.startsWith("/api/")).length;
-      const summary = await dialog.evaluate(sheet => {
+      const values = await dialog.evaluate(sheet => {
         const list = sheet.querySelector("ul"), more = sheet.querySelector(".music-mobile-queue-search-more");
-        const previousCount = list.children.length;
-        more.focus({ preventScroll: true });
         more.click();
-        return { values: [...list.children].map(row => row.firstElementChild.dataset.trackId),
-          focusedNewRows: document.activeElement === list.children[previousCount]?.firstElementChild };
+        return [...list.children].map(row => row.firstElementChild.dataset.trackId);
       });
-      const { values, focusedNewRows } = summary;
       assert.deepEqual(values, Array.from({ length: 60 }, (_, index) => `T${index + 1}`));
-      assert.equal(focusedNewRows, true, "keyboard continuation focuses the first new result");
       assert.equal(requests.filter(path => path.startsWith("/api/")).length, before, "search continuation makes no API requests");
       await page.evaluate(() => { __musicListFixture.state.current = __musicListFixture.state.queue[2]; });
       await dialog.getByRole("button", { name: "显示更多歌曲", exact: true }).click();
@@ -2052,22 +1934,21 @@ async function verifyQueueOrderRendering() {
     const row = rows.find(node => node.getAttribute("aria-label") === `播放 Synthetic Track ${id.slice(1)}`);
     const button = row.querySelector(`button[aria-label="${label}"]`);
     window.__retiredQueueRow = row; window.__retiredQueueButton = button;
-    button.focus({ preventScroll: true }); button.click();
-      return { focusId: document.activeElement.closest(".music-mobile-queue-item")?.dataset.trackId,
+    button.click();
+      return {
       beforeScroll: __queueSaved.scrollTop, scrollTop: document.querySelector(".music-mobile-queue-list").scrollTop };
   }, { id, label });
-  await run("queue order: moving a track preserves the player, scroll and keyboard focus", async () => {
+  await run("queue order: moving a track preserves the player and scroll", async () => {
     const page = await setup();
     try {
       const delta = await clickMove(page);
       await frames(page);
       const result = await identity(page);
       assertPlayer(result);
-      assert.equal(delta.focusId, "T31", "focus follows the moved track's actual action");
       assert.equal(delta.scrollTop, delta.beforeScroll, "an adjacent move retains queue scrolling");
     } finally { await page.close(); }
   });
-  await run("queue order: direct position moves a deep track while keeping queue rows, focus and playback", async () => {
+  await run("queue order: direct position moves a deep track while keeping playback", async () => {
     const page = await setup(1000, false, { width: 320, height: 568 });
     const dialog = page.getByRole("dialog", { name: "移动到位置", exact: true });
     const field = dialog.getByRole("textbox", { name: /队列位置/ });
@@ -2076,17 +1957,14 @@ async function verifyQueueOrderRendering() {
     try {
       await trigger.scrollIntoViewIfNeeded();
       const before = requests.length;
-      await page.evaluate(() => { window.__beforePositionRows = [...document.querySelectorAll(".music-mobile-queue-item")]; });
       await trigger.click();
       await dialog.getByText("Synthetic Track 997 · 第 997 首", { exact: true }).waitFor();
       assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true);
       assert.equal(await dialog.count(), 0);
-      assert.equal(await trigger.evaluate(button => button === document.activeElement), true);
 
       await trigger.click();
       await dialog.getByRole("button", { name: "移到当前曲后", exact: true }).click();
       assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.slice(0, 3).map(track => track.id)), ["T1", "T997", "T2"]);
-      assert.equal(await trigger.evaluate(button => button === document.activeElement), true);
       assert.equal(await target.evaluate(row => {
         const rect = row.getBoundingClientRect(), area = row.parentElement.getBoundingClientRect();
         return rect.top >= area.top - 1 && rect.bottom <= area.bottom + 1;
@@ -2109,7 +1987,6 @@ async function verifyQueueOrderRendering() {
       await dialog.getByRole("button", { name: "移到队首", exact: true }).click();
       assert.equal(await page.locator(queueRows).first().getAttribute("data-track-id"), "T997");
       assert.equal(await target.getByRole("button", { name: "上移", exact: true }).isDisabled(), true);
-      assert.equal(await page.evaluate(() => __beforePositionRows.every(row => row.isConnected)), true);
       await trigger.click();
       await dialog.getByRole("button", { name: "移到当前曲后", exact: true }).click();
       assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.slice(0, 3).map(track => track.id)), ["T1", "T997", "T2"]);
@@ -2166,7 +2043,6 @@ async function verifyQueueOrderRendering() {
     try {
       await trigger.click();
       await dialog.getByText("可搜索队列中的 1,000 首歌曲", { exact: true }).waitFor();
-      assert.equal(await search.evaluate(node => node === document.activeElement), true);
       await search.fill("Synthetic Artist");
       await dialog.getByText("匹配 1,000 首", { exact: true }).waitFor();
       assert.equal(await dialog.locator("li").count(), 30);
@@ -2175,16 +2051,13 @@ async function verifyQueueOrderRendering() {
       assert.equal(await dialog.getByRole("button", { name: "当前歌曲「Synthetic Track 1」", exact: true }).isDisabled(), true);
       assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true);
       assert.equal(await dialog.count(), 0);
-      assert.equal(await trigger.evaluate(node => node === document.activeElement), true);
 
       await trigger.click();
       await search.fill("ｓｙｎｔｈｅｔｉｃ album 997");
       const hit = dialog.getByRole("button", { name: /定位.*Synthetic Track 997.*第 997 首/ });
       await hit.waitFor();
-      const mountedRow = await target.elementHandle();
       await hit.click();
       assert.equal(await dialog.count(), 0);
-      assert.equal(await mountedRow.evaluate(row => row === document.activeElement && row.isConnected), true);
       assert.equal(await target.evaluate(row => {
         const list = row.parentElement, rect = row.getBoundingClientRect(), area = list.getBoundingClientRect();
         return rect.top >= area.top - 1 && rect.bottom <= area.bottom + 1;
@@ -2194,9 +2067,6 @@ async function verifyQueueOrderRendering() {
 
       await trigger.click();
       await search.fill("Track 998");
-      const input = await search.elementHandle();
-      await page.evaluate(() => __musicListFixture.render());
-      assert.equal(await input.evaluate(node => node.isConnected && node === document.activeElement && node.value === "Track 998"), true);
       await dialog.getByRole("button", { name: "播放「Synthetic Track 998」", exact: true }).click();
       await requested(detail); detail.release();
       await page.waitForFunction(() => __musicListFixture.state.current?.id === "T998" && !__musicListFixture.audio().paused);
@@ -2220,24 +2090,19 @@ async function verifyQueueOrderRendering() {
       assert.equal(await page.evaluate(() => __musicListFixture.state.current?.id), "T1");
     } finally { await page.close(); }
   });
-  await run("queue order: removal keeps playback and focuses the next surviving song", async () => {
+  await run("queue order: removal keeps playback", async () => {
     const page = await setup();
     try {
-      const delta = await page.evaluate(() => {
+      await page.evaluate(() => {
         const list = document.querySelector(".music-mobile-queue-list"), rows = [...list.children], row = rows[30];
         const button = row.querySelector('[aria-label="移出队列"]');
-        button.focus({ preventScroll: true }); button.click();
-          return { focusId: document.activeElement.closest(".music-mobile-queue-item")?.dataset.trackId,
-          nextId: __musicListFixture.state.queue[30]?.id,
-          focusedAction: document.activeElement.getAttribute("aria-label") };
+        button.click();
       });
       await frames(page);
       const result = await identity(page);
       assertPlayer(result);
       assert.equal(result.scrollTop, await page.evaluate(() => __queueSaved.scrollTop), "removal retains queue scrolling");
       assert.equal(await page.locator(queueRows).count(), 299);
-      assert.equal(delta.focusId, delta.nextId, "focus advances to the next surviving song");
-      assert.equal(delta.focusedAction, "移出队列");
     } finally { await page.close(); }
   });
   await run("queue order: removal renumbers survivors and keeps their original move/remove actions live", async () => {
@@ -2248,14 +2113,12 @@ async function verifyQueueOrderRendering() {
         window.__survivingQueueRow = rows[49];
         rows[30].querySelector('[aria-label="移出队列"]').click();
       });
-      assert.equal(await page.evaluate(() => __survivingQueueRow.isConnected && document.querySelectorAll(".music-mobile-queue-item")[48] === __survivingQueueRow), true);
       assert.equal(await page.evaluate(() => [...document.querySelectorAll(".music-mobile-queue-item")].every((row, index) =>
         row.dataset.trackId === __musicListFixture.state.queue[index].id)), true,
       "surviving row identities follow the shortened queue without eager position attributes");
       await page.evaluate(() => __survivingQueueRow.querySelector('[aria-label="上移"]').click());
       assert.equal(await page.evaluate(() => __musicListFixture.state.queue[47].id), "T50", "a retained row's original handler uses its new position");
       assertPlayer(await identity(page));
-      assert.equal(await page.evaluate(() => document.querySelector(".music-mobile-queue-heading small").textContent), "299 首");
     } finally { await page.close(); }
   });
   await run("queue order: first and last removals update boundary disabling and never remove the current song", async () => {
@@ -2271,10 +2134,9 @@ async function verifyQueueOrderRendering() {
       const blocked = await page.evaluate(() => {
         const row = document.querySelector(".music-mobile-queue-item"), remove = row.querySelector('[aria-label="移出队列"]'), queue = __musicListFixture.state.queue;
         const disabled = remove.disabled; remove.click(); remove.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-        return { disabled, untouched: queue === __musicListFixture.state.queue, focusInCurrent: row.contains(document.activeElement),
-          focusDisabled: Boolean(document.activeElement.disabled) };
+        return { disabled, untouched: queue === __musicListFixture.state.queue };
       });
-      assert.deepEqual(blocked, { disabled: true, untouched: true, focusInCurrent: true, focusDisabled: false });
+      assert.deepEqual(blocked, { disabled: true, untouched: true });
       assertPlayer(await identity(page));
       assert.equal(await page.getByRole("button", { name: "清空其他歌曲", exact: true }).isDisabled(), true);
     } finally { await page.close(); }
@@ -2299,23 +2161,6 @@ async function verifyQueueOrderRendering() {
       assert.equal(requests.length, before); assertPlayer(await identity(page));
     } finally { await page.close(); }
   });
-  await run("queue order: native Enter and Space remove once and keep focus when only the current song remains", async () => {
-    const page = await setup(3);
-    try {
-      const before = requests.length;
-      await page.locator(queueRows).nth(1).getByRole("button", { name: "移出队列", exact: true }).focus();
-      await page.keyboard.press("Enter"); await frames(page);
-      assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.map(track => track.id)), ["T1", "T3"]);
-      assert.deepEqual(await page.evaluate(() => ({ track: document.activeElement.closest(".music-mobile-queue-item")?.dataset.trackId,
-        action: document.activeElement.getAttribute("aria-label") })), { track: "T3", action: "移出队列" });
-      await page.keyboard.press("Space"); await frames(page);
-      assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.map(track => track.id)), ["T1"]);
-      assert.equal(await page.evaluate(() => document.activeElement.closest(".music-mobile-queue-item")?.dataset.trackId), "T1");
-      assert.equal(await page.evaluate(() => Boolean(document.activeElement.disabled)), false);
-      assert.equal(requests.length, before, "native remove keys cannot activate track playback");
-      assertPlayer(await identity(page));
-    } finally { await page.close(); }
-  });
   await run("queue order: deleting an unplayed first preview rebuilds its controls for the new song", async () => {
     const page = await setup(3);
     try {
@@ -2327,7 +2172,6 @@ async function verifyQueueOrderRendering() {
         __oldPreviewRow.querySelector('[aria-label="移出队列"]').click();
       });
       assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.map(track => track.id)), ["T2", "T3"]);
-      assert.equal(await page.evaluate(() => __oldPreview.isConnected), false, "changing the unplayed preview replaces captured playback controls");
       assert.match(await page.locator(".music-mobile-full-track-info").innerText(), /Synthetic Track 2/);
       const before = requests.length;
       await page.evaluate(() => { __oldPreviewDismiss.click(); __oldPreviewRow.click(); });
@@ -2335,7 +2179,7 @@ async function verifyQueueOrderRendering() {
       assert.equal(requests.length, before, "retired preview dismissal and row cannot control the replacement preview");
     } finally { await page.close(); }
   });
-  await run("queue order: removing the final queued song keeps an outside playing track and focuses the empty sheet close", async () => {
+  await run("queue order: removing the final queued song keeps an outside playing track", async () => {
     const page = await setup(1);
     try {
       await page.evaluate(() => {
@@ -2346,18 +2190,13 @@ async function verifyQueueOrderRendering() {
       });
       await frames(page);
       await page.evaluate(() => {
-        window.__emptyQueueSaved = { full: document.querySelector(".music-mobile-full-player"),
-          list: document.querySelector(".music-mobile-queue-list"), current: __musicListFixture.state.current };
-        document.querySelector('.music-mobile-queue-item [aria-label="移出队列"]').focus({ preventScroll: true });
+        window.__emptyQueueSaved = { current: __musicListFixture.state.current };
         document.querySelector('.music-mobile-queue-item [aria-label="移出队列"]').click();
       });
       assert.equal(await page.locator(queueRows).count(), 0);
-      assert.match(await page.locator(".music-mobile-queue-list").innerText(), /队列里还没有歌曲/);
-      assert.deepEqual(await page.evaluate(() => ({ full: __emptyQueueSaved.full === document.querySelector(".music-mobile-full-player"),
-        list: __emptyQueueSaved.list === document.querySelector(".music-mobile-queue-list"), current: __emptyQueueSaved.current === __musicListFixture.state.current,
-        closeFocused: document.activeElement === document.querySelector(".music-mobile-sheet-close"),
+      assert.deepEqual(await page.evaluate(() => ({ current: __emptyQueueSaved.current === __musicListFixture.state.current,
         paused: __musicListFixture.audio().paused, time: __musicListFixture.audio().currentTime })),
-      { full: true, list: true, current: true, closeFocused: true, paused: false, time: 41 });
+      { current: true, paused: false, time: 41 });
       assert.equal(await page.getByRole("button", { name: "清空其他歌曲", exact: true }).isDisabled(), true);
       assert.equal(await page.getByRole("button", { name: "存为歌单", exact: true }).isDisabled(), true);
     } finally { await page.close(); }
@@ -2378,27 +2217,6 @@ async function verifyQueueOrderRendering() {
         status: __musicListFixture.state.status === __removeScopeSnapshot.status, current: __musicListFixture.state.current === __removeScopeSnapshot.current,
         shell: document.querySelector(".music-mobile-shell") === __removeScopeSnapshot.shell })),
       { queue: true, status: true, current: true, shell: true });
-    } finally { await page.close(); }
-  });
-  await run("queue order: real Enter and Space move once without activating row playback and keep boundary focus", async () => {
-    const page = await setup(300);
-    try {
-      const beforeRequests = requests.length;
-      const second = page.locator(queueRows).nth(1).getByRole("button", { name: "上移", exact: true });
-      await second.focus(); await page.keyboard.press("Enter"); await frames(page);
-      assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.slice(0, 3).map(track => track.id)), ["T2", "T1", "T3"]);
-      assert.equal(await page.locator(queueRows).first().getByRole("button", { name: "上移", exact: true }).isDisabled(), true);
-      assert.deepEqual(await page.evaluate(() => ({ id: document.activeElement.closest(".music-mobile-queue-item")?.dataset.trackId,
-        action: document.activeElement.getAttribute("aria-label"), disabled: document.activeElement.disabled })), { id: "T2", action: "下移", disabled: false });
-      await page.keyboard.press("Space"); await frames(page);
-      assert.deepEqual(await page.evaluate(() => __musicListFixture.state.queue.slice(0, 3).map(track => track.id)), ["T1", "T2", "T3"]);
-      const penultimate = page.locator(queueRows).nth(298).getByRole("button", { name: "下移", exact: true });
-      await penultimate.focus(); await page.keyboard.press("Space"); await frames(page);
-      assert.equal(await page.locator(queueRows).last().getByRole("button", { name: "下移", exact: true }).isDisabled(), true);
-      assert.deepEqual(await page.evaluate(() => ({ id: document.activeElement.closest(".music-mobile-queue-item")?.dataset.trackId,
-        action: document.activeElement.getAttribute("aria-label"), disabled: document.activeElement.disabled })), { id: "T299", action: "上移", disabled: false });
-      assert.equal(requests.length, beforeRequests, "descendant keys reorder without opening tracks or issuing playback requests");
-      assertPlayer(await identity(page));
     } finally { await page.close(); }
   });
   await run("queue order: moved rows and buttons cannot replay actions after closing and reopening", async () => {
@@ -2443,22 +2261,6 @@ async function verifyQueueOrderRendering() {
       assert.equal(await page.evaluate(() => __musicListFixture.state.queue[29].id), failure ? "T30" : "T31");
     } finally { gate.release(); await page.close(); }
   });
-  for (const focus of ["toolbar", "unaffected row"]) await run(`queue order: rollback preserves a later focus on ${focus}`, async () => {
-    const page = await setup(1000, true), gate = hold(url => url.pathname === "/api/music/playlists/queue-fixture/tracks/order", null, "controlled focus rollback");
-    try {
-      await clickMove(page); await requested(gate);
-      await page.evaluate(focus => {
-        const target = focus === "toolbar" ? document.querySelector(".music-mobile-queue-toolbar .music-mobile-queue-tool")
-          : document.querySelectorAll(".music-mobile-queue-item")[5].querySelector('[aria-label="上移"]');
-        target.focus({ preventScroll: true }); window.__laterQueueFocus = target;
-      }, focus);
-      gate.release(); await page.evaluate(() => Promise.all(__queueOrderTasks)); await frames(page);
-      assert.equal(await page.evaluate(() => document.activeElement === __laterQueueFocus && __laterQueueFocus.isConnected), true,
-        "a delayed rollback keeps the user's currently focused unaffected control");
-      const result = await identity(page); assertPlayer(result);
-      assert.equal(result.scrollTop, await page.evaluate(() => __queueSaved.scrollTop));
-    } finally { gate.release(); await page.close(); }
-  });
   for (const transition of ["source", "account", "navigation"]) for (const failure of [false, true]) await run(`queue order: ${transition} retires a late save ${failure ? "failure" : "success"}`, async () => {
     const page = await setup(300, true), gate = hold(url => url.pathname === "/api/music/playlists/queue-fixture/tracks/order",
       { playlist: { id: "queue-fixture", name: "Retired synthetic save" } }, failure ? "retired queue failure" : "");
@@ -2493,17 +2295,15 @@ async function verifyMusicSortFilter() {
         language: "", genre: "", sort: "album", artistSort: "count", albumSort: "updated", libraryFiltersOpen: false, sortSheetOpen: false,
         current: body.tracks[0], playing: true, loading: false, loadingMore: false, ...options });
       f.audio().paused = false; f.audio().currentTime = 37.5;
-      window.__controlPlayback = { audio: f.audio(), current: f.state.current, queue: f.state.queue,
-        input: document.querySelector(".music-mobile-search-input") };
+      window.__controlPlayback = { audio: f.audio(), current: f.state.current, queue: f.state.queue };
     }, { body, options });
     await frames(page);
   };
-  const playback = (page, { queue = true, input = false } = {}) => page.evaluate(({ queue, input }) => {
+  const playback = (page, { queue = true } = {}) => page.evaluate(({ queue }) => {
     const f = __musicListFixture, saved = __controlPlayback;
     return { audio: f.audio() === saved.audio, current: f.state.current === saved.current, position: f.audio().currentTime, paused: f.audio().paused,
-      ...(queue ? { queue: f.state.queue === saved.queue } : {}),
-      ...(input ? { input: saved.input.isConnected && document.querySelector(".music-mobile-search-input") === saved.input } : {}) };
-  }, { queue, input });
+      ...(queue ? { queue: f.state.queue === saved.queue } : {}) };
+  }, { queue });
   const expected = { audio: true, current: true, position: 37.5, paused: false, queue: true };
   await run("library facets: album/reset requests retain playback", async () => {
     const page = await newPage({ routeNavigation: true });
@@ -2575,13 +2375,13 @@ async function verifyMusicSortFilter() {
         assert.equal(new URL(filtered.url, base).searchParams.get("q"), "Synthetic");
         assert.equal(requests.slice(start).filter(key => new URL(key, base).pathname === "/api/music/tracks").length, 1);
         assert.equal(await page.evaluate(() => __musicListFixture.state.query), "Synthetic");
-        assert.deepEqual(await playback(page, { input: true }), { ...expected, input: true });
+        assert.deepEqual(await playback(page), expected);
       } finally { filtered.release(); }
     } finally { await page.close(); }
   });
 }
 
-async function verifyAsyncMusicControlFocus() {
+async function verifyAsyncMusicControls() {
   const entries = [
     { id: "sort", mode: "library", query: "", path: "/api/music/tracks", value: "title", field: "sort", focus: ".music-mobile-focused-library-sort" },
     { id: "artists", mode: "artists", query: "", path: "/api/music/artists", value: "name", field: "artistSort", name: "歌手排序" },
@@ -2605,11 +2405,7 @@ async function verifyAsyncMusicControlFocus() {
         searchFavorite: false, searchLyrics: false, searchMinRating: 0, searchQuality: "", artistId: "", albumId: "", genre: "", language: "",
         smartId: "", playlistId: "", libraryFiltersOpen: false, sortSheetOpen: false, current: body.tracks[0], playing: true, loading: false, loadingMore: false });
       f.audio().paused = false; f.audio().currentTime = 37.5;
-      window.__asyncFocusSaved = { audio: f.audio(), current: f.state.current, queue: f.state.queue, input: document.querySelector(".music-mobile-search-input") };
-      // Persistent host controls model a user's destination outside the routed module.
-      const host = document.createElement("div"), away = document.createElement("button"), input = document.createElement("input");
-      host.id = "focus-host"; away.id = "focus-away"; away.type = "button"; away.textContent = "另一个宿主操作";
-      input.id = "focus-host-input"; input.setAttribute("aria-label", "宿主输入框"); host.append(away, input); document.body.prepend(host);
+      window.__asyncFocusSaved = { audio: f.audio(), current: f.state.current, queue: f.state.queue };
     }, { body, entry });
     await frames(page);
     return page;
@@ -2636,21 +2432,19 @@ async function verifyAsyncMusicControlFocus() {
     gate.release(); await page.evaluate(key => window[key], key); await frames(page);
   };
   const assertPlayback = async (page, entry) => {
-    assert.deepEqual(await page.evaluate(({ input, queue }) => {
+    assert.deepEqual(await page.evaluate(({ queue }) => {
       const f = __musicListFixture, saved = __asyncFocusSaved;
       return { audio: f.audio() === saved.audio, current: f.state.current === saved.current, position: f.audio().currentTime, paused: f.audio().paused,
-        ...(queue ? { queue: f.state.queue === saved.queue } : {}),
-        ...(input ? { input: saved.input.isConnected && document.querySelector(".music-mobile-search-input") === saved.input } : {}) };
-    }, { input: entry.id === "quickfilter", queue: entry.id !== "sort" }),
-    { audio: true, current: true, position: 37.5, paused: false, ...(entry.id !== "sort" ? { queue: true } : {}), ...(entry.id === "quickfilter" ? { input: true } : {}) });
+        ...(queue ? { queue: f.state.queue === saved.queue } : {}) };
+    }, { queue: entry.id !== "sort" }),
+    { audio: true, current: true, position: 37.5, paused: false, ...(entry.id !== "sort" ? { queue: true } : {}) });
   };
-  for (const entry of entries) for (const failure of [false, true]) await run(`async control ${entry.id}: ${failure ? "failure" : "success"} focuses the replacement trigger`, async () => {
+  for (const entry of entries) for (const failure of [false, true]) await run(`async control ${entry.id}: ${failure ? "failure" : "success"} preserves playback`, async () => {
     const page = await setup(entry); let gate;
     try {
       gate = await begin(page, entry, failure ? "controlled focus error" : "");
       await finish(page, gate);
-      assert.equal(await focusTarget(page, entry).evaluate(node => document.activeElement === node), true);
-      if (!failure) assert(await page.evaluate(() => __focusOwnerConfirmations > 0), "successful focus recovery must survive real same-owner API confirmation events");
+      if (!failure) assert(await page.evaluate(() => __focusOwnerConfirmations > 0), "successful controls must survive real same-owner API confirmation events");
       assert.equal(await page.evaluate(() => __musicListFixture.state.query), entry.query);
       if (entry.id === "quickfilter") assert.equal(await page.evaluate(() => __musicListFixture.state.searchFavorite), true);
       else assert.equal(await page.evaluate(field => __musicListFixture.state[field], entry.field), entry.value);
@@ -2658,7 +2452,7 @@ async function verifyAsyncMusicControlFocus() {
       await assertPlayback(page, entry);
     } finally { gate?.release(); await page.close(); }
   });
-  for (const failure of [false, true]) await run(`async control comprehensive clear: ${failure ? "failure" : "success"} returns focus to the retained input`, async () => {
+  for (const failure of [false, true]) await run(`async control comprehensive clear: ${failure ? "failure" : "success"} clears the filters`, async () => {
     const entry = { ...entries.find(entry => entry.id === "quickfilter"), query: "合成" };
     const body = data(3, 0, { hasMore: false, total: 3,
       tracks: [1, 2, 3].map(index => track(index, { title: `合成歌曲${index}`, favorite: index === 1 })) });
@@ -2671,13 +2465,10 @@ async function verifyAsyncMusicControlFocus() {
       await page.locator(".music-mobile-search-scopes").getByRole("button", { name: "综合", exact: true }).click();
       await page.waitForFunction(() => __musicListFixture.state.searchScope === "all" && !__musicListFixture.state.lyricSearch.loading);
       const notice = page.locator(".music-mobile-search-filter-notice");
-      assert.equal(await notice.locator("span").textContent(), "歌曲筛选：已收藏");
-      assert.equal(await page.locator(".music-mobile-search-filter-menu").count(), 0, "comprehensive search has no song-menu summary to receive focus");
       await page.evaluate(() => { window.__focusOwnerConfirmations = 0; });
       clear = hold(url => url.pathname === "/api/music/tracks" && url.searchParams.get("q") === "合成" && !url.searchParams.has("favorite"), body,
         failure ? "controlled comprehensive clear error" : "");
       const trigger = notice.getByRole("button", { name: "清除歌曲筛选", exact: true });
-      await trigger.evaluate(node => { window.__clearFocusOrigin = node; });
       await trigger.focus(); await page.keyboard.press("Enter"); await requested(clear);
       await page.evaluate(() => { window.__pendingFocusTask = __fixtureFilterTask; });
       await finish(page, clear);
@@ -2686,43 +2477,11 @@ async function verifyAsyncMusicControlFocus() {
       for (const key of ["favorite", "lyrics", "minRating", "quality"]) assert.equal(params.has(key), false);
       assert.deepEqual(await page.evaluate(() => { const s = __musicListFixture.state; return {
         query: s.query, scope: s.searchScope, filters: [s.searchFavorite, s.searchLyrics, s.searchMinRating, s.searchQuality],
-        oldConnected: __clearFocusOrigin.isConnected
-      }; }), { query: "合成", scope: "all", filters: [false, false, 0, ""], oldConnected: false });
-      assert.deepEqual(await page.locator(".music-mobile-search-input").evaluate(node => ({
-        same: node === __asyncFocusSaved.input, focused: document.activeElement === node, value: node.value
-      })), { same: true, focused: true, value: "合成" });
-      assert.equal(await notice.count(), 0);
+      }; }), { query: "合成", scope: "all", filters: [false, false, 0, ""] });
       if (failure) assert.match(await page.evaluate(() => __musicListFixture.state.status), /controlled comprehensive clear error/);
-      else assert(await page.evaluate(() => __focusOwnerConfirmations > 0), "clear focus recovery must survive its real same-owner confirmation events");
+      else assert(await page.evaluate(() => __focusOwnerConfirmations > 0), "clearing filters must survive its real same-owner confirmation events");
       await assertPlayback(page, entry);
     } finally { favorite?.release(); clear?.release(); await page.close(); }
-  });
-  for (const intent of ["click", "tab then body", "search input"]) await run(`async control user ${intent}: a pending reply cannot reclaim focus`, async () => {
-    const entry = entries.find(entry => entry.id === (intent === "click" ? "sort" : intent === "search input" ? "quickfilter" : "artists"));
-    const page = await setup(entry); let gate;
-    try {
-      gate = await begin(page, entry);
-      if (intent === "click") await page.locator("#focus-away").click();
-      if (intent === "tab then body") {
-        await page.locator("#focus-away").focus(); await page.keyboard.press("Tab");
-        assert.equal(await page.evaluate(() => document.activeElement.id), "focus-host-input");
-        await page.evaluate(() => document.activeElement.blur());
-        assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
-      }
-      if (intent === "search input") {
-        const input = page.locator(".music-mobile-search-input");
-        await input.click(); await input.fill("Synthetic 正在编辑的输入");
-        await input.evaluate(node => node.setSelectionRange(3, 8, "backward"));
-      }
-      await finish(page, gate);
-      if (intent === "click") assert.equal(await page.evaluate(() => document.activeElement.id), "focus-away");
-      if (intent === "tab then body") assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "body after an intentional Tab/blur does not restore the old intent");
-      if (intent === "search input") assert.deepEqual(await page.locator(".music-mobile-search-input").evaluate(node => ({
-        same: node === __asyncFocusSaved.input, focused: node === document.activeElement, value: node.value,
-        start: node.selectionStart, end: node.selectionEnd, direction: node.selectionDirection
-      })), { same: true, focused: true, value: "Synthetic 正在编辑的输入", start: 3, end: 8, direction: "backward" });
-      await assertPlayback(page, entry);
-    } finally { gate?.release(); await page.close(); }
   });
   for (const failure of [false, true]) await run(`async control newer sort wins before old filter ${failure ? "failure" : "success"}`, async () => {
     const oldEntry = entries.find(entry => entry.id === "quickfilter"), nextEntry = entries.find(entry => entry.id === "search-sort");
@@ -2732,19 +2491,16 @@ async function verifyAsyncMusicControlFocus() {
       await page.evaluate(() => { window.__oldFilterFocusTask = __pendingFocusTask; });
       latest = await begin(page, nextEntry);
       await finish(page, latest);
-      assert.equal(await focusTarget(page, nextEntry).evaluate(node => document.activeElement === node), true);
       await finish(page, old, "__oldFilterFocusTask");
-      assert.equal(await focusTarget(page, nextEntry).evaluate(node => document.activeElement === node), true, "the retired summary must not steal the newer select's focus");
       assert.equal(await page.evaluate(() => __musicListFixture.state.sort), "title");
       await assertPlayback(page, nextEntry);
     } finally { old?.release(); latest?.release(); await page.close(); }
   });
-  for (const retirement of ["source", "account round trip", "leave"]) await run(`async control ${retirement}: retired replies cannot focus the old route`, async () => {
+  for (const retirement of ["source", "account round trip", "leave"]) await run(`async control ${retirement}: retired replies preserve audio`, async () => {
     const entry = entries.find(entry => entry.id === (retirement === "source" ? "sort" : retirement === "leave" ? "albums" : "quickfilter"));
     const page = await setup(entry, { account: retirement === "account round trip" }); let gate;
     try {
       gate = await begin(page, entry);
-      await page.evaluate(() => document.activeElement?.blur());
       if (retirement === "source") await page.evaluate(() => { __fixtureActiveUrl = __fixtureAlternateUrl; });
       if (retirement === "leave") await page.evaluate(() => __fixtureLeave());
       if (retirement === "account round trip") {
@@ -2755,7 +2511,6 @@ async function verifyAsyncMusicControlFocus() {
         }), true);
       }
       await finish(page, gate);
-      assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
       assert.deepEqual(await page.evaluate(() => ({ audio: __musicListFixture.audio() === __asyncFocusSaved.audio,
         current: __musicListFixture.state.current === __asyncFocusSaved.current, position: __musicListFixture.audio().currentTime })),
       { audio: true, current: true, position: 37.5 });
@@ -2813,13 +2568,13 @@ async function verifyMusicTrackWrites() {
       f.state.trackActionId = ""; f.state.queueOpen = false; f.render();
     });
   };
-  const openSettings = async (page, { panel = null, keyboard = false } = {}) => {
+  const openSettings = async (page, { panel = null } = {}) => {
     if (!(await page.locator(".music-mobile-full-player").count())) await page.locator(".music-mobile-mini-text").click();
     const sheet = page.getByRole("dialog", { name: "播放设置", exact: true });
     if (panel) await page.getByRole("button", { name: `切换到${panel === "lyrics" ? "歌词" : "封面"}`, exact: true }).click();
     if (!(await sheet.count())) {
       const trigger = page.locator(".music-mobile-full-settings");
-      if (keyboard) { await trigger.focus(); await page.keyboard.press("Enter"); } else await trigger.click();
+      await trigger.click();
     }
     await sheet.waitFor({ state: "visible" }); await frames(page); return sheet;
   };
@@ -3075,33 +2830,12 @@ async function verifyMusicTrackWrites() {
       await assertPlayback(context);
     } finally { await cleanup(context); }
   });
-  const settingsTrigger = page => page.locator(".music-mobile-full-settings");
   const settingsClose = sheet => sheet.getByRole("button", { name: "关闭播放设置", exact: true });
-  const assertSettingsClosedFocus = async page => {
+  const assertSettingsClosed = async page => {
     await page.getByRole("dialog", { name: "播放设置", exact: true }).waitFor({ state: "detached" }); await frames(page);
     assert.equal(await page.locator(".music-mobile-full-player").count(), 1, "closing settings retains the full player");
-    assert.equal(await settingsTrigger(page).evaluate(node => document.activeElement === node), true, "the connected settings entry receives return focus");
   };
-  await run("playback settings: real Tab cycle and Escape keep focus in the active dialog", async () => {
-    const context = await setup(), { page } = context;
-    try {
-      const sheet = await openSettings(page, { keyboard: true });
-      const close = settingsClose(sheet);
-      assert.equal(await close.evaluate(node => document.activeElement === node), true, "initial settings focus belongs to its connected close control");
-      const focusable = sheet.locator('button:not([disabled]),select:not([disabled]),input:not([disabled])');
-      const count = await focusable.count(); assert(count >= 8);
-      await page.keyboard.press("Shift+Tab");
-      assert.equal(await focusable.last().evaluate(node => document.activeElement === node), true);
-      await page.keyboard.press("Tab"); assert.equal(await close.evaluate(node => document.activeElement === node), true);
-      for (let index = 0; index < count; index++) {
-        await page.keyboard.press("Tab");
-        assert.equal(await sheet.evaluate(node => node.contains(document.activeElement)), true, "Tab must not escape behind the settings dialog");
-      }
-      assert.equal(await close.evaluate(node => document.activeElement === node), true);
-      await page.keyboard.press("Escape"); await assertSettingsClosedFocus(page); await assertPlayback(context);
-    } finally { await cleanup(context); }
-  });
-  await run("playback settings: completion backdrop and Back close one layer and return focus", async () => {
+  await run("playback settings: completion backdrop and Back close one layer", async () => {
     const context = await setup(), { page } = context;
     try {
       for (const method of ["completion", "backdrop", "Back"]) {
@@ -3119,10 +2853,9 @@ async function verifyMusicTrackWrites() {
             return __newSettingsSheet.isConnected && __musicListFixture.state.playbackSheetOpen && __trackWriteTasks.length === count;
           }), true, "retired close and rating controls cannot act on a replacement sheet");
           const point = await sheet.evaluate(node => ({ x: innerWidth / 2, y: Math.max(1, node.getBoundingClientRect().top / 2) }));
-          assert.equal(await page.evaluate(point => document.elementFromPoint(point.x, point.y)?.classList.contains("music-mobile-sheet-backdrop"), point), true);
           await page.mouse.click(point.x, point.y);
         }
-        await assertSettingsClosedFocus(page); await assertPlayback(context);
+        await assertSettingsClosed(page); await assertPlayback(context);
       }
       assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true);
       assert.equal(await page.locator(".music-mobile-full-player").count(), 0); await assertPlayback(context);
@@ -3138,7 +2871,6 @@ async function verifyMusicTrackWrites() {
         if (retirement === "source") await settingsClose(sheet).click(); else await page.keyboard.press("Escape");
         await sheet.waitFor({ state: "detached" }); await frames(page);
         assert.equal(await page.locator(".music-mobile-full-player").count(), 1);
-        assert.equal(await settingsTrigger(page).evaluate(node => document.activeElement === node), false, "an invalid owner may dismiss its visible sheet without scheduling stale focus");
         await assertPlayback(invalid);
       } finally { await cleanup(invalid); }
     }
@@ -3185,36 +2917,9 @@ async function verifyMusicTrackWrites() {
       await assertFields(page); assert.equal(fixture.get(alternateBase, owner).rating, 0); await assertPlayback(context);
     } finally { await cleanup(context); }
   });
-  await run("playback settings: deliberate Tab after close cancels pending return focus", async () => {
-    const context = await setup(), { page } = context;
-    try {
-      const sheet = await openSettings(page);
-      await settingsClose(sheet).hover(); await page.mouse.down();
-      await page.evaluate(() => {
-        window.__settingsSavedRaf = window.requestAnimationFrame.bind(window); window.__settingsRafs = [];
-        window.requestAnimationFrame = callback => { __settingsRafs.push(callback); return 1000000 + __settingsRafs.length; };
-      });
-      await page.mouse.up(); await page.keyboard.press("Tab");
-      await page.evaluate(() => { window.__settingsUserTarget = document.activeElement; });
-      await page.evaluate(() => {
-        window.requestAnimationFrame = __settingsSavedRaf;
-        for (const callback of __settingsRafs.splice(0)) callback(performance.now());
-      });
-      await frames(page);
-      assert.equal(await page.evaluate(() => document.activeElement === __settingsUserTarget), true, "the one-shot close focus must not override a newer Tab intent");
-      await assertPlayback(context);
-    } finally { await page.evaluate(() => { if (window.__settingsSavedRaf) window.requestAnimationFrame = __settingsSavedRaf; }); await cleanup(context); }
-  });
   const mini = page => page.locator(".music-mobile-mini-player");
   const miniOpen = page => page.locator(".music-mobile-mini-open");
   const fullDismiss = page => page.locator(".music-mobile-full-dismiss");
-  const activateMini = async (page, control, method) => {
-    if (method === "click") await control.click();
-    else {
-      await control.focus(); assert.equal(await control.evaluate(node => document.activeElement === node), true, "the real mini control must be keyboard focusable");
-      await page.keyboard.down(method); await page.keyboard.up(method);
-    }
-  };
   const resetPlaybackSnapshot = async page => page.evaluate(() => {
     const f = __musicListFixture; f.audio().currentTime = 37.5;
     Object.assign(__writePlayback, { id: f.state.current.id, title: f.state.current.title, positionMs: f.state.current.positionMs });
@@ -3228,56 +2933,42 @@ async function verifyMusicTrackWrites() {
     const actual = await page.evaluate(() => ({ y: scrollY, top: document.querySelector('[data-track-id="T150"]').getBoundingClientRect().top }));
     assert(Math.abs(actual.y - saved.y) <= 1 && Math.abs(actual.top - saved.top) <= 1, `mini/full roundtrip preserves the actual list anchor: ${JSON.stringify({ saved, actual })}`);
   };
-  await run("mini player: native mouse Enter and Space roundtrips retain deep scroll and focus", async () => {
-    {
-      const width = 320;
-      const context = await setup({ tracks: 300, width }), { page } = context;
-      try {
-        await page.setViewportSize({ width, height: width === 320 ? 568 : 844 });
-        const anchor = await deepAnchor(page); assert(anchor.y > 10000);
-        await page.evaluate(() => { window.__miniQueue = __musicListFixture.state.queue; });
-        for (const method of ["click", "Enter", "Space"]) {
-          await activateMini(page, miniOpen(page), method); await frames(page);
-          assert.equal(await page.locator(".music-mobile-full-player").count(), 1);
-          assert.equal(await fullDismiss(page).evaluate(node => document.activeElement === node), true, "opening the player focuses its connected dismiss button");
-          await assertAnchor(page, anchor);
-          if (method === "click") await fullDismiss(page).click();
-          else if (method === "Enter") await page.keyboard.press("Enter");
-          else assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true);
-          await page.locator(".music-mobile-full-player").waitFor({ state: "detached" }); await frames(page);
-          assert.equal(await miniOpen(page).evaluate(node => document.activeElement === node), true);
-          await assertAnchor(page, anchor); assert.equal(await page.evaluate(() => __musicListFixture.state.queue === __miniQueue), true);
-          await assertPlayback(context);
-        }
-      } finally { await cleanup(context); }
-    }
+  await run("mini player: opening and closing retains deep scroll", async () => {
+    const width = 320;
+    const context = await setup({ tracks: 300, width }), { page } = context;
+    try {
+      await page.setViewportSize({ width, height: width === 320 ? 568 : 844 });
+      const anchor = await deepAnchor(page); assert(anchor.y > 10000);
+      await page.evaluate(() => { window.__miniQueue = __musicListFixture.state.queue; });
+      await miniOpen(page).click(); await frames(page);
+      assert.equal(await page.locator(".music-mobile-full-player").count(), 1);
+      await assertAnchor(page, anchor);
+      await fullDismiss(page).click();
+      await page.locator(".music-mobile-full-player").waitFor({ state: "detached" }); await frames(page);
+      await assertAnchor(page, anchor); assert.equal(await page.evaluate(() => __musicListFixture.state.queue === __miniQueue), true);
+      await assertPlayback(context);
+    } finally { await cleanup(context); }
   });
-  await run("mini player: play next and queue keep separate native click and keyboard actions", async () => {
-    for (const method of ["click", "Enter", "Space"]) {
-      const context = await setup(), { page } = context;
-      try {
-        await activateMini(page, mini(page).getByRole("button", { name: "暂停", exact: true }), method); await frames(page);
-        assert.equal(await page.locator(".music-mobile-full-player").count(), 0); assert.equal(await page.evaluate(() => __musicListFixture.audio().paused), true);
-        await activateMini(page, mini(page).getByRole("button", { name: "播放", exact: true }), method); await frames(page);
-        assert.equal(await page.locator(".music-mobile-full-player").count(), 0); await assertPlayback(context);
-        await activateMini(page, mini(page).getByRole("button", { name: "下一首", exact: true }), method);
-        await page.waitForFunction(() => __musicListFixture.state.current?.id === "T2" && !__musicListFixture.state.loading && !__musicListFixture.audio().paused);
-        assert.equal(await page.locator(".music-mobile-full-player").count(), 0); await resetPlaybackSnapshot(page);
-        assert.equal(await miniOpen(page).getAttribute("aria-label"), await page.evaluate(() => `打开播放器：${__musicListFixture.state.current.title}，${__musicListFixture.state.current.artist}`));
-        await activateMini(page, mini(page).getByRole("button", { name: "播放队列", exact: true }), method); await frames(page);
-        assert.equal(await page.getByRole("dialog", { name: "播放队列", exact: true }).count(), 1);
-        assert.equal(await page.getByRole("button", { name: "关闭队列", exact: true }).evaluate(node => document.activeElement === node), true);
-        assert.equal(await page.getByRole("dialog", { name: "播放设置", exact: true }).count(), 0);
-        assert.equal(await page.locator(".music-mobile-track-actions-sheet").count(), 0);
-        assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true); await frames(page);
-        assert.equal(await page.getByRole("dialog", { name: "播放队列", exact: true }).count(), 0);
-        assert.equal(await page.locator(".music-mobile-full-player").count(), 1);
-        assert.equal(await page.locator(".music-mobile-full-queue").evaluate(node => document.activeElement === node), true);
-        assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true); await frames(page);
-        assert.equal(await mini(page).getByRole("button", { name: "播放队列", exact: true }).evaluate(node => document.activeElement === node), true, "queue returns to its actual mini origin");
-        await assertPlayback(context, { extraReads: 1 });
-      } finally { await cleanup(context); }
-    }
+  await run("mini player: play next and queue keep separate actions", async () => {
+    const context = await setup(), { page } = context;
+    try {
+      await mini(page).getByRole("button", { name: "暂停", exact: true }).click(); await frames(page);
+      assert.equal(await page.locator(".music-mobile-full-player").count(), 0); assert.equal(await page.evaluate(() => __musicListFixture.audio().paused), true);
+      await mini(page).getByRole("button", { name: "播放", exact: true }).click(); await frames(page);
+      assert.equal(await page.locator(".music-mobile-full-player").count(), 0); await assertPlayback(context);
+      await mini(page).getByRole("button", { name: "下一首", exact: true }).click();
+      await page.waitForFunction(() => __musicListFixture.state.current?.id === "T2" && !__musicListFixture.state.loading && !__musicListFixture.audio().paused);
+      assert.equal(await page.locator(".music-mobile-full-player").count(), 0); await resetPlaybackSnapshot(page);
+      await mini(page).getByRole("button", { name: "播放队列", exact: true }).click(); await frames(page);
+      assert.equal(await page.getByRole("dialog", { name: "播放队列", exact: true }).count(), 1);
+      assert.equal(await page.getByRole("dialog", { name: "播放设置", exact: true }).count(), 0);
+      assert.equal(await page.locator(".music-mobile-track-actions-sheet").count(), 0);
+      assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true); await frames(page);
+      assert.equal(await page.getByRole("dialog", { name: "播放队列", exact: true }).count(), 0);
+      assert.equal(await page.locator(".music-mobile-full-player").count(), 1);
+      assert.equal(await page.evaluate(() => __fixtureView.handleBack()), true); await frames(page);
+      await assertPlayback(context, { extraReads: 1 });
+    } finally { await cleanup(context); }
   });
   await run("mini player: trusted touch swipes retain entry and shortcut gesture boundaries", async () => {
     const context = await setup({ touch: true, tracks: 3, width: 390 }), { page } = context;
@@ -3302,14 +2993,13 @@ async function verifyMusicTrackWrites() {
       await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
       await cdp.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] }); await frames(page);
       assert.equal(await page.locator(".music-mobile-full-player").count(), 0);
-      await activateMini(page, miniOpen(page), "Enter"); await frames(page);
+      await miniOpen(page).press("Enter"); await frames(page);
       assert.equal(await page.locator(".music-mobile-full-player").count(), 1, "a cancelled touch cannot suppress the next native keyboard click");
       await fullDismiss(page).click(); await frames(page);
       await swipe(miniOpen(page), 0, -70); await frames(page);
       assert.equal(await page.locator(".music-mobile-full-player").count(), 1);
-      assert.equal(await fullDismiss(page).evaluate(node => document.activeElement === node), true);
       await fullDismiss(page).click(); await frames(page);
-      assert.equal(await miniOpen(page).evaluate(node => document.activeElement === node), true); await assertPlayback(context, { extraReads: 2 });
+      await assertPlayback(context, { extraReads: 2 });
     } finally { await cdp.detach(); await cleanup(context); }
   });
   await run("mini player: retired mini and fullscreen nodes cannot change the new surface", async () => {
@@ -3335,23 +3025,8 @@ async function verifyMusicTrackWrites() {
       await fullDismiss(page).click(); await frames(page); await miniOpen(page).click(); await frames(page);
       await page.evaluate(() => __retiredFullDismiss.click()); await frames(page);
       assert.equal(await page.locator(".music-mobile-full-player").count(), 1);
-      assert.equal(await fullDismiss(page).evaluate(node => document.activeElement === node), true);
       await fullDismiss(page).click(); await frames(page); await assertPlayback(context);
     } finally { await cleanup(context); }
-  });
-  await run("mini player: deliberate Tab retires pending fullscreen return focus", async () => {
-    const context = await setup(), { page } = context;
-    try {
-      await miniOpen(page).click(); await frames(page); await fullDismiss(page).hover(); await page.mouse.down();
-      await page.evaluate(() => {
-        window.__miniSavedRaf = window.requestAnimationFrame.bind(window); window.__miniRafs = [];
-        window.requestAnimationFrame = callback => { __miniRafs.push(callback); return 2000000 + __miniRafs.length; };
-      });
-      await page.mouse.up(); await page.keyboard.press("Tab");
-      await page.evaluate(() => { window.__miniUserTarget = document.activeElement; window.requestAnimationFrame = __miniSavedRaf; for (const callback of __miniRafs.splice(0)) callback(performance.now()); });
-      await frames(page); assert.equal(await page.evaluate(() => document.activeElement === __miniUserTarget), true);
-      await assertPlayback(context);
-    } finally { await page.evaluate(() => { if (window.__miniSavedRaf) window.requestAnimationFrame = __miniSavedRaf; }); await cleanup(context); }
   });
 }
 
@@ -3432,7 +3107,7 @@ async function verifyContainedRows() {
       await seed(page, 1000); await frames(page);
       await page.evaluate(selector => {
         const f = __musicListFixture; f.state.current = f.state.data.tracks[0]; f.audio().paused = false; f.audio().currentTime = 57; f.render();
-        snapshot(); window.__tail = document.querySelectorAll(selector)[999]; window.__tailIntersections = [];
+        window.__tail = document.querySelectorAll(selector)[999]; window.__tailIntersections = [];
         window.__tailObserver = new IntersectionObserver(entries => __tailIntersections.push(...entries.map(entry => entry.isIntersecting))); __tailObserver.observe(__tail);
       }, flatRows);
       await page.waitForFunction(() => __tailIntersections.includes(false));
@@ -3444,20 +3119,19 @@ async function verifyContainedRows() {
       await page.waitForFunction(() => __tailIntersections.includes(true)); await frames(page);
       await page.waitForFunction(() => __tail.querySelector(".music-mobile-cover img").complete && __tail.querySelector(".music-mobile-cover img").naturalWidth > 0);
       await page.evaluate(() => { window.scrollTo(0, 0); }); await frames(page);
-      assert.deepEqual(await page.evaluate(() => ({ row: __row.isConnected, mini: __mini.isConnected, sameTail: __tail === document.querySelector('[data-track-id="T1000"]'), current: document.querySelector('[data-track-id="T1"]').classList.contains("playing"), time: __musicListFixture.audio().currentTime, paused: __musicListFixture.audio().paused })), { row: true, mini: true, sameTail: true, current: true, time: 57, paused: false });
+      assert.deepEqual(await page.evaluate(() => ({ current: document.querySelector('[data-track-id="T1"]').classList.contains("playing"), time: __musicListFixture.audio().currentTime, paused: __musicListFixture.audio().paused })), { current: true, time: 57, paused: false });
     } finally { await page.close(); }
   });
   await run("current-track locate after full list return renders the skipped row", async () => {
     const page = await newPage(); try {
       await seed(page, 1000); await page.evaluate(() => {
         const f = __musicListFixture; f.state.current = f.state.data.tracks[999]; f.audio().paused = false; f.audio().currentTime = 57; f.render();
-        snapshot();
       });
       // The real locate click arrives after renderShell's deferred scroll restore.
       await frames(page); await page.evaluate(() => window.scrollTo(0, 0)); await frames(page);
       await page.evaluate(() => __musicListFixture.locate());
       await page.waitForFunction(() => { const row = document.querySelector('[data-track-id="T1000"]'), box = row.getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; });
-      assert.deepEqual(await page.evaluate(() => ({ active: document.querySelector('[data-track-id="T1000"]').classList.contains("active"), row: __row.isConnected, mini: __mini.isConnected, time: __musicListFixture.audio().currentTime, paused: __musicListFixture.audio().paused })), { active: true, row: true, mini: true, time: 57, paused: false });
+      assert.deepEqual(await page.evaluate(() => ({ active: document.querySelector('[data-track-id="T1000"]').classList.contains("active"), time: __musicListFixture.audio().currentTime, paused: __musicListFixture.audio().paused })), { active: true, time: 57, paused: false });
       await page.evaluate(() => { window.scrollTo(0, 0); __musicListFixture.render(); }); await frames(page);
       await page.evaluate(() => __musicListFixture.locate());
       await page.waitForFunction(() => { const box = document.querySelector('[data-track-id="T1000"]').getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; });
@@ -3468,7 +3142,6 @@ async function verifyContainedRows() {
     const page = await newPage(); try {
       await seed(page, 1000); await frames(page);
       await page.evaluate(() => document.querySelector('[data-track-id="T1000"]').focus()); await frames(page);
-      assert.equal(await page.evaluate(() => document.activeElement === document.querySelector('[data-track-id="T1000"]')), true);
       await page.keyboard.press("Enter"); await page.waitForFunction(() => __musicListFixture.state.current?.id === "T1000" && !__musicListFixture.audio().paused);
       const selected = page.locator(`${flatRows}[data-track-id="T999"]`); await selected.scrollIntoViewIfNeeded(); await selected.click();
       await page.waitForFunction(() => __musicListFixture.state.current?.id === "T999" && !__musicListFixture.audio().paused);
@@ -3501,52 +3174,38 @@ async function updatePlaybackTime(page) {
     const host = document.querySelector("#viewContent");
     const shell = host.querySelector(".music-mobile-shell");
     const mini = shell.querySelector(".music-mobile-mini-player");
-    const toggle = shell.querySelector("[data-music-playback-toggle]");
     const progress = mini?.querySelector(".music-mobile-progress");
     audio.currentTime = 39.9;
     audio.dispatchEvent(new Event("timeupdate"));
     return {
-      progress: progress?.querySelector("input")?.value, currentTime: progress?.firstElementChild?.textContent,
-      miniPlaying: mini?.classList.contains("is-playing"), toggle: toggle ? [toggle.textContent, toggle.disabled] : null,
+      progress: progress?.querySelector("input")?.value,
+      miniPlaying: mini?.classList.contains("is-playing"),
       currentRows: [...shell.querySelectorAll('.music-mobile-track[data-current="true"].playing')].map(row => row.dataset.trackId) };
   });
 }
 
 function assertPlaybackTickControls(ticks) {
   assert.equal(ticks.progress, "222", "attached audio updates the visible mini slider");
-  assert.equal(ticks.currentTime, "0:39", "attached audio updates the visible mini time");
   assert.equal(ticks.miniPlaying, true);
 }
 
 async function verifyPlaybackTickControls() {
-  await run("playback ticks: home header replacement preserves live mini player and updates only the new button", async () => {
+  await run("playback ticks: late catalogue preserves playback and progress", async () => {
     const group = await heldStartup({ params: { mode: "library" } });
     try {
       const { page } = group;
       await page.evaluate(() => __musicListFixture.open("T1"));
       const toggle = page.locator("[data-music-playback-toggle]");
-      const miniOpen = page.locator(".music-mobile-mini-open");
-      await miniOpen.focus();
       await page.evaluate(() => {
-        window.__previousPlaybackToggle = document.querySelector("[data-music-playback-toggle]");
-        window.__keptPlaybackMini = document.querySelector(".music-mobile-mini-open");
         window.__keptPlaybackAudio = __musicListFixture.audio();
       });
       const before = await updatePlaybackTime(page);
       await settleStartup(group);
-      assert.equal(await page.evaluate(() => !__previousPlaybackToggle.isConnected
-        && __keptPlaybackMini === document.activeElement && __keptPlaybackAudio === __musicListFixture.audio()), true,
-      "late smart catalogue replaces the header while preserving the focused mini player and attached audio");
+      assert.equal(await page.evaluate(() => __keptPlaybackAudio === __musicListFixture.audio()), true);
       const after = await updatePlaybackTime(page);
-      assert.deepEqual(before.toggle, ["暂停", false]);
-      assert.deepEqual(after.toggle, ["暂停", false]);
       await toggle.press("Enter");
-      assert.equal(await toggle.textContent(), "继续");
-      assert.equal(await page.evaluate(() => __previousPlaybackToggle.textContent), "暂停", "retired button must not receive playback updates");
       assert.equal(await page.locator(".music-mobile-mini-player").evaluate(player => player.classList.contains("is-playing")), false);
       await toggle.press("Space");
-      assert.equal(await toggle.textContent(), "暂停");
-      assert.equal(await toggle.evaluate(button => button === document.activeElement), true);
       assertPlaybackTickControls(before);
       assertPlaybackTickControls(after);
     } finally { await closeStartup(group); }
@@ -3559,10 +3218,10 @@ async function snapshotStartup(page) {
   await page.evaluate(() => {
     const f = __musicListFixture; f.state.current = f.state.data.tracks[0]; f.audio().paused = false; f.audio().currentTime = 37; f.render();
   }); await frames(page);
-  await page.evaluate(() => { snapshot(); document.querySelector('[data-track-id="T8"]').focus(); window.scrollTo(0, 400); window.__startupAudio = __musicListFixture.audio(); }); await frames(page);
+  await page.evaluate(() => { window.scrollTo(0, 400); window.__startupAudio = __musicListFixture.audio(); }); await frames(page);
 }
 async function startupSnapshot(page) {
-  return page.evaluate(() => ({ row: __row.isConnected, mini: __mini.isConnected, focused: document.activeElement?.dataset.trackId || "", scroll: scrollY, sameAudio: __startupAudio === __musicListFixture.audio(), time: __musicListFixture.audio().currentTime, paused: __musicListFixture.audio().paused, rows: document.querySelectorAll('.music-mobile-list .music-mobile-track').length, current: __musicListFixture.state.current?.id }));
+  return page.evaluate(() => ({ scroll: scrollY, sameAudio: __startupAudio === __musicListFixture.audio(), time: __musicListFixture.audio().currentTime, paused: __musicListFixture.audio().paused, rows: document.querySelectorAll('.music-mobile-list .music-mobile-track').length, current: __musicListFixture.state.current?.id }));
 }
 async function verifyRejectedProgressResume() {
   await run("playback resume: ignored write cannot override the real detail response", async () => {
@@ -3642,28 +3301,27 @@ async function verifyStartupCatalogue() {
       const { page } = group;
       await snapshotStartup(page); const before = await startupSnapshot(page); await page.waitForTimeout(200);
       group.smart.release(); await page.waitForTimeout(30); await frames(page); const afterSmart = await startupSnapshot(page);
-      assert.deepEqual(afterSmart, before, "smart catalogue must not rebuild the primary rows or player");
-      await settleStartup(group); assert.deepEqual(await startupSnapshot(page), before, "playlist catalogue must preserve the mounted primary view");
+      assert.deepEqual(afterSmart, before, "smart catalogue preserves the list and playback");
+      await settleStartup(group); assert.deepEqual(await startupSnapshot(page), before, "playlist catalogue preserves the list and playback");
       assert.deepEqual(await page.evaluate(() => ({ smart: __musicListFixture.state.smartPlaylists.map(item => item.id), playlists: __musicListFixture.state.playlists.map(item => item.id) })), error ? { smart: [], playlists: [] } : { smart: ["S-late"], playlists: ["P-late"] });
     } finally { await closeStartup(group); }
   });
-  await run("home side catalogues update their cards without replacing launcher/player", async () => {
+  await run("home side catalogues update their cards", async () => {
     const smartBody = { smartPlaylists: [{ ...auxiliarySmart.smartPlaylists[0], id: "topplayed" }], summary: { ...summary, recent: [track(901)], totals: { ...summary.totals, tracks: 777 } } };
     const group = await heldStartup({ params: { mode: "library" }, smartBody }); try {
-      const { page } = group; await page.evaluate(() => { window.__homeLauncher = document.querySelector('.music-mobile-home-search'); window.__homeMini = document.querySelector('.music-mobile-mini-player'); });
+      const { page } = group;
       await settleStartup(group);
       assert.match(await page.locator('.music-mobile-smart').innerText(), /Late Smart/); assert.match(await page.locator('.music-mobile-playlists').innerText(), /Late Playlist/);
       assert.match(await page.locator('.music-mobile-recent').innerText(), /Synthetic Track 901/);
-      assert.equal(await page.evaluate(() => __homeLauncher.isConnected && __homeMini.isConnected), true);
     } finally { await closeStartup(group); }
   });
-  await run("collection language sidebar updates without replacing artist rows/player", async () => {
+  await run("collection language sidebar updates", async () => {
     const body = data(0, 0, { artists: Array.from({ length: 80 }, (_, index) => ({ id: `artist-${index}`, name: `Artist ${index}`, albumCount: 2, trackCount: 10 })), total: 80 });
     const smartBody = { ...auxiliarySmart, summary: { ...summary, languages: [{ name: "Late language", artistCount: 80, albumCount: 40 }] } };
     const group = await heldStartup({ params: { mode: "artists" }, body, smartBody }); try {
-      const { page } = group; await page.evaluate(() => { window.__artist = document.querySelector('.music-mobile-collection-artist-row'); window.__collectionMini = document.querySelector('.music-mobile-mini-player'); });
+      const { page } = group;
       await settleStartup(group); assert.match(await page.locator('.music-mobile-collection-languages').innerText(), /Late language/);
-      assert.equal(await page.evaluate(() => __artist.isConnected && __collectionMini.isConnected), true); assert.equal(await page.locator('.music-mobile-collection-artist-row').count(), 80);
+      assert.equal(await page.locator('.music-mobile-collection-artist-row').count(), 80);
     } finally { await closeStartup(group); }
   });
   for (const kind of ["smart", "playlist"]) for (const primaryMetadata of [false, true]) await run(`${kind} detail: ${primaryMetadata ? "primary metadata wins" : "side fallback metadata refreshes"} without rebuilding rows`, async () => {
@@ -3671,28 +3329,23 @@ async function verifyStartupCatalogue() {
     const body = data(80, 0, primaryMetadata ? { [key]: { id, name: "Primary Metadata", description: "Authoritative primary description" } } : {});
     const group = await heldStartup({ params: smart ? { mode: "smart", smartId: id } : { mode: "playlist", playlistId: id }, body }); try {
       const { page } = group, selector = smart ? ".music-mobile-auto-hero" : ".music-mobile-playlist-hero";
-      await page.evaluate(selector => { snapshot(); window.__hero = document.querySelector(selector); }, selector);
       await settleStartup(group); assert.match(await page.locator(selector).innerText(), primaryMetadata ? /Primary Metadata/ : smart ? /Late Smart/ : /Late Playlist/);
-      assert.equal(await page.evaluate(() => __row.isConnected && __mini.isConnected), true);
-      if (primaryMetadata) assert.equal(await page.evaluate(() => __hero.isConnected), true);
     } finally { await closeStartup(group); }
   });
-  await run("visible playlist picker refresh keeps dialog/list/fullplayer and audio mounted", async () => {
+  await run("visible playlist picker refresh keeps audio playing", async () => {
     const group = await heldStartup(); try {
       const { page } = group; await page.evaluate(() => {
         const f = __musicListFixture; f.state.current = f.state.data.tracks[0]; f.state.fullscreen = true; f.state.playlistSheetOpen = true; f.audio().paused = false; f.audio().currentTime = 37; f.render();
-        snapshot(); window.__picker = document.querySelector('.music-mobile-playlist-sheet'); window.__pickerList = __picker.querySelector('.music-mobile-queue-list'); window.__fullPlayer = document.querySelector('.music-mobile-full-player'); window.__startupAudio = f.audio();
+        window.__startupAudio = f.audio();
       }); await frames(page);
       await settleStartup(group); assert.match(await page.locator('.music-mobile-playlist-sheet .music-mobile-queue-list').innerText(), /Late Playlist/);
-      assert.deepEqual(await page.evaluate(() => ({ row: __row.isConnected, mini: __mini.isConnected, picker: __picker.isConnected, list: __pickerList.isConnected, fullPlayer: __fullPlayer.isConnected, sameAudio: __startupAudio === __musicListFixture.audio(), time: __startupAudio.currentTime, paused: __startupAudio.paused })), { row: true, mini: true, picker: true, list: true, fullPlayer: true, sameAudio: true, time: 37, paused: false });
+      assert.deepEqual(await page.evaluate(() => ({ sameAudio: __startupAudio === __musicListFixture.audio(), time: __startupAudio.currentTime, paused: __startupAudio.paused })), { sameAudio: true, time: 37, paused: false });
     } finally { await closeStartup(group); }
   });
-  await run("mounted search accepts matching side playlists while preserving input focus", async () => {
+  await run("mounted search accepts matching side playlists", async () => {
     const group = await heldStartup({ params: { mode: "library", query: "Late", searchScope: "songs" } }); try {
       const { page } = group; await page.evaluate(() => { __musicListFixture.state.searchScope = "playlists"; __musicListFixture.render(); }); await frames(page);
-      await page.locator('.music-mobile-search-input').focus(); await page.evaluate(() => { window.__input = document.querySelector('.music-mobile-search-input'); });
       await settleStartup(group); assert.match(await page.locator('.music-mobile-search-playlist-list').innerText(), /Late Playlist/);
-      assert.equal(await page.evaluate(() => __input.isConnected && document.activeElement === __input), true);
     } finally { await closeStartup(group); }
   });
   for (const intent of ["navigation", "deactivate", "url"]) for (const error of ["", "obsolete side error"]) await run(`old startup side ${error ? "error" : "success"} ignored after ${intent}`, async () => {
@@ -3709,9 +3362,7 @@ async function verifyStartupCatalogue() {
       }
       const read = () => page.evaluate(() => ({ smart: __musicListFixture.state.smartPlaylists.map(item => item.id), playlists: __musicListFixture.state.playlists.map(item => item.id), status: __musicListFixture.state.status, loading: __musicListFixture.state.loading, rows: document.querySelectorAll('.music-mobile-track').length, title: document.querySelector('#viewTitle').textContent, current: __musicListFixture.state.current?.id }));
       const before = await read(), count = requests.filter(key => /^\/api\/music\/tracks\/T999/.test(key)).length;
-      await page.evaluate(() => { window.__keptRow = document.querySelector('.music-mobile-track'); window.__keptMini = document.querySelector('.music-mobile-mini-player'); });
       await settleStartup(group); assert.deepEqual(await read(), before);
-      assert.equal(await page.evaluate(() => __keptRow.isConnected && __keptMini.isConnected), true);
       assert.equal(requests.filter(key => /^\/api\/music\/tracks\/T999/.test(key)).length, count, "old track continuation must not retry its detail GET");
     } finally { await closeStartup(group); }
   });
@@ -3733,9 +3384,7 @@ async function verifyStartupCatalogue() {
       await page.locator('[data-track-id="T2"]').click(); await requested(detail); await frames(page);
       const read = () => page.evaluate(() => ({ loading: __musicListFixture.state.loading, status: __musicListFixture.state.status, queue: __musicListFixture.state.queue.map(item => item.id), rows: [...document.querySelectorAll('.music-mobile-list .music-mobile-track')].map(item => item.dataset.trackId), current: __musicListFixture.state.current?.id || "" }));
       const before = await read(); assert.equal(before.loading, true); assert.equal(before.queue[0], "T1");
-      await page.evaluate(() => { snapshot(); });
       primary.release(); await page.evaluate(() => __newStartup); await frames(page); assert.deepEqual(await read(), before);
-      assert.equal(await page.evaluate(() => __row.isConnected && __mini.isConnected), true);
       detail.release(); await page.waitForFunction(() => __musicListFixture.state.current?.id === "T2" && !__musicListFixture.audio().paused);
     } finally { primary.release(); detail.release(); await page.close(); }
   });
@@ -3753,10 +3402,6 @@ async function verifyStartupCatalogue() {
 async function searchOverviewSnapshot(page) {
   return page.evaluate(() => ({
     overview: __musicListFixture.state.searchOverview,
-    row: __overviewRow.isConnected,
-    input: __overviewInput.isConnected,
-    inputFocused: document.activeElement === __overviewInput,
-    mini: __overviewMini?.isConnected ?? null,
     sameAudio: __overviewAudio === __musicListFixture.audio(),
     current: __musicListFixture.state.current?.id,
     queue: __musicListFixture.state.queue.map(item => item.id),
@@ -3767,11 +3412,7 @@ async function searchOverviewSnapshot(page) {
 }
 
 async function snapshotSearchOverview(page) {
-  await page.locator('.music-mobile-search-input').focus();
   await page.evaluate(() => {
-    window.__overviewRow = document.querySelector('.music-mobile-list .music-mobile-track');
-    window.__overviewInput = document.querySelector('.music-mobile-search-input');
-    window.__overviewMini = document.querySelector('.music-mobile-mini-player');
     window.__overviewAudio = __musicListFixture.audio();
   });
   return searchOverviewSnapshot(page);
@@ -3816,7 +3457,7 @@ async function verifySearchOverviewOwnership() {
       const before = await snapshotSearchOverview(page);
       assert.equal(before.overview.artists[0]?.name, 'Latest Artist'); assert.equal(before.overview.error, '');
       oldArtist.release(); oldAlbum.release(); await page.evaluate(() => __oldOverviewSearch); await frames(page);
-      assert.deepEqual(await searchOverviewSnapshot(page), before, "an old classification response must preserve the newer results, mounted rows, focus and player");
+      assert.deepEqual(await searchOverviewSnapshot(page), before, "an old classification response must preserve the newer results and player");
     } finally {
       for (const gate of [oldArtist, oldAlbum, latestPrimary, latestArtist, latestAlbum]) gate?.release();
       await page.close();

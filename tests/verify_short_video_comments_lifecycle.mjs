@@ -107,7 +107,7 @@ async function assertLateReadIsSilent(factory = createShortVideoCommentsView) {
 await assertLateReadIsSilent();
 
 async function assertNewMutationSurvivesOldRead(factory = createShortVideoCommentsView) {
-  const f = fixture({ factory }); f.textarea.focus(); f.post();
+  const f = fixture({ factory }); f.post();
   f.requests[1].resolve({ comment: comment("new"), comments: [comment("new")] }); await settle();
   assert.deepEqual(f.localIds(), ["new"], "a successful post becomes visible before the initial read finishes");
   f.requests[0].resolve({ comments: [comment("old")], remoteComments: [comment("remote")] }); await settle();
@@ -232,37 +232,27 @@ for (const kind of ["post", "delete", "sync"]) {
       if (kind === "delete") { const remove = f.wrap.querySelector(".short-video-local-comment-delete"); remove.click(); remove.click(); }
       assert.equal(f.requests.length, 2);
       if (closing) f.panel.dataset.closing = "1"; else f.close();
-      const focused = f.externalFocus(), before = f.snapshot();
+      const before = f.snapshot();
       f.requests[1][completion](completion === "resolve" ? { comments: [comment("late")], remoteComments: [comment("late-remote")] } : new Error("late failure"));
       await settle(); assert.deepEqual(f.snapshot(), before, `${kind} ${completion} cannot update a closed/closing view`);
-      assert.equal(document.activeElement, focused); f.close();
+      f.close();
     }
   }
 }
 
-async function assertFocusRemainsWithUser(factory = createShortVideoCommentsView) {
-  const f = fixture({ factory }); f.requests[0].resolve({ comments: [] }); await settle();
-  f.textarea.focus(); f.post(); const other = f.externalFocus();
-  f.requests[1].resolve({ comments: [comment("saved")] }); await settle();
-  assert.equal(document.activeElement === other, true, "late submit cannot steal the user's new focus");
-  assert.equal(f.textarea.value, ""); assert.deepEqual(f.localIds(), ["saved"]); f.close();
-}
-await assertFocusRemainsWithUser();
-
 {
   const f = fixture(); f.requests[0].resolve({ comments: [] }); await settle();
-  f.submit.focus(); f.post(); f.requests[1].resolve({ comments: [comment("saved")] }); await settle();
-  assert.equal(document.activeElement, f.textarea, "normal completed submission returns focus from its own send control");
-  f.textarea.focus(); f.post("submitted"); f.textarea.value = "next draft";
+  f.post(); f.requests[1].resolve({ comments: [comment("saved")] }); await settle();
+  f.post("submitted"); f.textarea.value = "next draft";
   f.requests[2].resolve({ comments: [comment("again")] }); await settle();
   assert.equal(f.textarea.value, "next draft", "typing during the pending save preserves the next draft");
   assert.equal(f.submit.disabled, false); f.close();
 }
 {
-  const f = fixture(); f.requests[0].resolve({ comments: [] }); await settle(); f.textarea.focus(); f.post("retry draft");
+  const f = fixture(); f.requests[0].resolve({ comments: [] }); await settle(); f.post("retry draft");
   f.requests[1].reject(new Error("save failed")); await settle();
   assert.equal(f.textarea.value, "retry draft"); assert.equal(f.submit.disabled, false);
-  assert.equal(document.activeElement, f.textarea); assert.match(f.toasts.at(-1), /save failed/); f.close();
+  assert.match(f.toasts.at(-1), /save failed/); f.close();
 }
 
 {
@@ -276,7 +266,6 @@ await assertFocusRemainsWithUser();
   other.unmount();
   const restored = f.mount("A");
   assert.equal(restored.textarea.value, original, "returning to a work restores the exact unsent text");
-  assert.equal(restored.form.querySelector("small").textContent, "6/500");
   assert.equal(restored.submit.disabled, false, "a restored nonempty draft can be submitted explicitly");
   assert.deepEqual(f.requests.map(({ options }) => options.method || "GET"), ["GET", "GET", "GET"],
     "restoring drafts never generates a mutation");
@@ -366,4 +355,4 @@ for (const action of ["dispose", "rerender", "timeout"]) {
 }
 
 delete globalThis.document; delete globalThis.window;
-console.log("short-video-comments-lifecycle: passed actual disposal/cancellation, stale reads and concurrent post/delete ownership, confirmation cleanup, draft/focus preservation");
+console.log("Short-video comments cancellation, stale reads, concurrent post and delete, confirmation cleanup and draft preservation passed.");

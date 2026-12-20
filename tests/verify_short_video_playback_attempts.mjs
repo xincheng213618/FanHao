@@ -60,8 +60,7 @@ function element() {
 function fixture() {
   const pending = deferred(), frames = [], calls = [], playStates = [], timers = new Map();
   let timerId = 0;
-  const stage = element(), incoming = element(), outgoing = element(), outgoingStage = element();
-  outgoing.append(outgoingStage);
+  const stage = element(), incoming = element(), outgoing = element();
   const player = {
     ...element(), paused: true, ended: false, muted: false, volume: 0.5,
     readyState: 2, currentTime: 2, currentSrc: "/fixture/a", playCalls: 0,
@@ -138,13 +137,9 @@ function fixture() {
     clearPlayerSoundBlocked: () => calls.push("clear-sound-blocked"), syncActiveControlBar: () => calls.push("sync-control-bar"),
     markPlayerSoundBlocked: () => calls.push("sound-blocked")
   });
-  stage.focus = ({ preventScroll }) => {
-    calls.push(["focus-stage", preventScroll, Boolean(outgoing.inert), Boolean(incoming.inert)]);
-    context.document.activeElement = stage;
-  };
   vm.runInContext(`${implementation}\nglobalThis.playbackApi = { renderBrowser, restorePlayerSound, promoteAdjacentPanelDom, captureShortVideoPlaybackOwner, ownsShortVideoPlaybackOwner, bindShortVideoPlaybackStatus, toggleActiveMute, resumeActiveSound, toggleActivePlayer };`, context);
   return {
-    context, state, player, stage, outgoingStage, outgoing, frames, calls, playStates, api: context.playbackApi,
+    context, state, player, stage, outgoing, frames, calls, playStates, api: context.playbackApi,
     setVisiblePlayer(value) { visiblePlayer = value; },
     reject(name = "NotAllowedError") { player.paused = true; pending.reject(Object.assign(new Error(name), { name })); },
     firstFrame() { assert(frames.length, "renderer must queue a frame"); frames.shift()(); },
@@ -164,16 +159,9 @@ function fixture() {
   };
 }
 
-for (const focusOwner of ["outgoing-stage", "global-navigation"]) {
+{
   const f = fixture();
-  const displaced = focusOwner === "outgoing-stage";
-  const initialFocus = displaced ? f.outgoingStage : element();
-  f.context.document.activeElement = initialFocus;
   f.start("promote");
-  assert.equal(f.context.document.activeElement, displaced ? f.stage : initialFocus,
-    `${focusOwner}: only focus owned by the outgoing reel follows the promoted stage`);
-  assert.deepEqual(f.calls.find(call => call[0] === "focus-stage"), displaced ? ["focus-stage", true, false, false] : undefined,
-    `${focusOwner}: focus moves before the outgoing reel becomes inert without scrolling`);
   assert.equal(f.outgoing.inert, true);
 }
 

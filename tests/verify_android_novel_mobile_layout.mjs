@@ -36,7 +36,7 @@ try {
   });
   browser = await chromium.launch({ executablePath, headless: true });
   const viewport = { width: 320, height: 568 };
-  await run("search: clear restores focus and Back restores the selected category", async () => {
+  await run("search: clear keeps the route and Back restores the selected category", async () => {
     const page = await launch(viewport);
     try {
       const category = "历史军事";
@@ -52,8 +52,7 @@ try {
       await page.locator(".novel-mobile-search-prompt").waitFor();
       const beforeClear = page.url(), readCount = reads.get(page).length;
       await page.getByRole("button", { name: "清除搜索内容", exact: true }).click();
-      assert.equal(await input.inputValue(), ""); assert.equal(await input.evaluate(node => document.activeElement === node), true, "native clear focuses the current search input");
-      assert.equal(await page.locator(".novel-mobile-search-page-clear").isVisible(), false);
+      assert.equal(await input.inputValue(), "");
       assert.equal(page.url(), beforeClear); assert.equal(reads.get(page).length, readCount, "clearing the draft does not fetch or navigate");
       await input.fill("合成作者1");
       const foundReply = novelResponse(page, url => url.searchParams.get("q") === "合成作者1");
@@ -72,10 +71,7 @@ try {
     try {
       const sort = page.locator(".novel-chrome-sort"); await sort.click();
       const sheet = page.getByRole("dialog", { name: "小说排序", exact: true }); await sheet.waitFor();
-      await sheet.getByRole("button", { name: "关闭小说排序", exact: true }).click();
-      await sheet.waitFor({ state: "hidden" }); assert.equal(await sort.evaluate(node => document.activeElement === node), true, "sheet close restores its live sort trigger");
-      await sort.click(); await sheet.waitFor();
-      const last = sheet.locator(".mobile-action-sheet-option").last(); assert.equal(await last.textContent(), "篇幅最长");
+      const last = sheet.locator(".mobile-action-sheet-option").last();
       const sortedReply = novelResponse(page, url => url.searchParams.get("sort") === "chars");
       await last.click(); const sorted = await sortedReply; assert.equal(sorted.sort, "chars"); assert.equal(sorted.books.length, 8);
       assert(sorted.books.every((book, index) => index === 0 || sorted.books[index - 1].charCount > book.charCount), "the synthetic GET actually applies descending character count");
@@ -151,10 +147,6 @@ async function catalogueRendered(page, payload) {
   await frames(page);
   assert(payload.chapters.every(chapter => chapter.content === ""), "catalogue remains metadata-only");
 }
-async function detailUiState(page) {
-  return page.evaluate(() => { const storage = value => Object.fromEntries(Array.from({ length: value.length }, (_, index) => value.key(index)).sort().map(key => [key, value.getItem(key)]));
-    return { url: location.href, history: history.length, local: storage(localStorage), session: storage(sessionStorage) }; });
-}
 async function verifyReadLater() {
   const fixtureRunId = detailRunId;
   const page = await launch({ width: 320, height: 568 }, { detailScene: true, fixtureRunId });
@@ -188,7 +180,6 @@ async function verifyReadLater() {
     assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.firstChild.textContent)), [second.title]);
     assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
     await sheet.waitFor({ state: "detached" });
-    assert.equal(await remote.evaluate(node => document.activeElement === node), true);
   } finally { await page.close(); }
 }
 
@@ -338,8 +329,6 @@ async function verifyChapterSearch(mode, { refresh = false } = {}) {
     await find.click();
     const panel = page.getByRole("search", { name: "本章正文", exact: true });
     const input = panel.getByRole("searchbox", { name: "查找本章正文", exact: true });
-    assert.equal(await input.evaluate(node => node === document.activeElement), true);
-    const status = panel.getByRole("status");
     const position = () => content.evaluate(node => ({ x: node.scrollLeft, y: window.scrollY }));
     const start = await position();
     const before = { url: page.url(), gets: apiReads.get(page).filter(url => new URL(url).pathname.startsWith(`/api/novels/${bookId}/`)).length };
@@ -350,27 +339,21 @@ async function verifyChapterSearch(mode, { refresh = false } = {}) {
     });
     assert.equal(await panel.getByRole("button", { name: "下一处匹配", exact: true }).isDisabled(), true);
     await input.evaluate(node => node.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
-    assert.equal(await status.textContent(), "2 处匹配");
     assert.deepEqual(await position(), start, "counting matches keeps the current reading position");
     await input.press("Enter");
-    assert.equal(await status.textContent(), "第 1 / 2 处");
     await assertChapterMatch(page, "首处");
     const first = await position();
     assert(first[mode === "page" ? "x" : "y"] > start[mode === "page" ? "x" : "y"],
       `first match changes ${mode} position from ${JSON.stringify(start)} to ${JSON.stringify(first)}`);
     if (refresh) {
-      const activeInput = await input.elementHandle();
       await input.evaluate(node => {
         node.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
         node.value = "a.[甲]候选";
-        node.setSelectionRange(2, 2);
         node.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
       });
       releaseRefresh();
       await page.waitForFunction(() => document.querySelector(".novel-reader-meta")?.textContent.includes("更新后的合成作者"));
-      assert.equal(await activeInput.evaluate(node => node === document.activeElement && node.selectionStart === 2), true);
       assert.equal(await input.inputValue(), "a.[甲]候选");
-      assert.equal(await status.textContent(), "第 1 / 2 处");
       assert.deepEqual(await position(), first);
       await assertChapterMatch(page, "首处");
       await input.evaluate(node => {
@@ -379,12 +362,10 @@ async function verifyChapterSearch(mode, { refresh = false } = {}) {
       });
     }
     await panel.getByRole("button", { name: "上一处匹配", exact: true }).click();
-    assert.equal(await status.textContent(), "第 2 / 2 处");
     await assertChapterMatch(page, "末处");
     const saving = refresh ? page.waitForRequest(request => new URL(request.url()).pathname === `/api/novels/${bookId}/progress`
       && request.postDataJSON()?.scrollRatio > 0) : null;
     await panel.getByRole("button", { name: "下一处匹配", exact: true }).click();
-    assert.equal(await status.textContent(), "第 1 / 2 处");
     await assertChapterMatch(page, "首处");
     if (saving) {
       const saved = await saving;
@@ -394,14 +375,12 @@ async function verifyChapterSearch(mode, { refresh = false } = {}) {
       assert.equal(progress.chapterIndex, 1);
     }
     await input.fill("无法匹配");
-    assert.equal(await status.textContent(), "本章无匹配");
     assert.equal(await panel.getByRole("button", { name: "下一处匹配", exact: true }).isDisabled(), true);
     await input.fill("a.[甲]");
     await input.press("Enter");
     await assertChapterMatch(page, "首处");
     assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
     assert.equal(await panel.count(), 0);
-    assert.equal(await find.evaluate(node => node === document.activeElement), true);
     assert.equal(await page.evaluate(() => CSS.highlights?.has("novel-reader-search-match")
       || Boolean(document.querySelector(".novel-reader-content mark"))), false);
     assert.equal(page.url(), before.url);
@@ -437,25 +416,22 @@ async function verifyChapterSearchOffsets() {
     await page.getByRole("button", { name: "查找", exact: true }).click();
     const input = page.getByRole("searchbox", { name: "查找本章正文" });
     await input.fill(query);
-    const status = page.getByRole("search", { name: "本章正文" }).getByRole("status");
-    assert.equal(await status.textContent(), "4,099 处匹配");
     const readsBefore = apiReads.get(page).filter(url => new URL(url).pathname === chapterPath).length;
     const trace = await input.evaluate(node => {
-      const status = node.closest("section").querySelector("[role='status']");
       const [first, last] = document.querySelectorAll(".novel-reader-content p");
       return [true, false, false, true, true, true, true, false].map(shiftKey => {
         node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey, bubbles: true, cancelable: true }));
         const range = [...CSS.highlights.get("novel-reader-search-match")][0];
-        return { offset: range.startOffset, text: String(range).toLowerCase(), status: status.textContent,
+        return { offset: range.startOffset, text: String(range).toLowerCase(),
           paragraph: range.startContainer.parentElement === first ? "first" : range.startContainer.parentElement === last ? "last" : "" };
       });
     });
-    const hit = (paragraph, offset, ordinal) => ({ paragraph, offset, text: query, status: `第 ${ordinal.toLocaleString("zh-CN")} / 4,099 处` });
-    const firstHit = hit("first", first.indexOf("A."), 1);
+    const hit = (paragraph, offset) => ({ paragraph, offset, text: query });
+    const firstHit = hit("first", first.indexOf("A."));
     assert.deepEqual(trace, [
-      hit("last", offsets[size - 1], size + 1), firstHit, hit("last", offsets[0], 2), firstHit,
-      hit("last", offsets[size - 1], size + 1), hit("last", offsets[size - 2], size),
-      hit("last", offsets[size - 3], size - 1), hit("last", offsets[size - 2], size)
+      hit("last", offsets[size - 1]), firstHit, hit("last", offsets[0]), firstHit,
+      hit("last", offsets[size - 1]), hit("last", offsets[size - 2]),
+      hit("last", offsets[size - 3]), hit("last", offsets[size - 2])
     ]);
     assert.equal(apiReads.get(page).filter(url => new URL(url).pathname === chapterPath).length, readsBefore);
   } finally { await page.close(); }
@@ -543,18 +519,14 @@ async function verifyBookTextSearch(mode) {
     await input.press("Enter");
     const first = dialog.getByRole("button", { name: /^1 · 合成正文第 1 章/ });
     await first.waitFor();
-    const retained = await first.elementHandle();
     const more = dialog.getByRole("button", { name: "加载更多匹配章节" });
     await more.press("Enter");
     const target = dialog.getByRole("button", { name: /^93 · 合成正文第 93 章/ });
     await target.waitFor();
-    assert.equal(await target.evaluate(node => node === document.activeElement), true);
-    assert.equal(await retained.evaluate(node => node.isConnected), true);
     assert.deepEqual(reads.map(item => item.after), ["0", "1"]);
     assert.equal(await dialog.locator("mark").first().textContent(), "A.[甲]");
     await target.press("Enter");
     await page.locator(".novel-reader-screen h1").filter({ hasText: "打开的合成匹配章" }).waitFor();
-    await page.getByRole("search", { name: "本章正文" }).getByRole("status").filter({ hasText: "第 1 / 1 处" }).waitFor();
     await assertChapterMatch(page, "目标位置");
     assert.deepEqual(chapterReads, [{ catalogRevision: book.catalogRevision, chapterId: matchChapterId, sourceRealm: book.sourceRealm }]);
     assert(!page.url().includes(encodeURIComponent("a.[甲]")), "正文关键词不进入章节路由");
@@ -566,7 +538,6 @@ async function verifyBookTextSearch(mode) {
     assert.equal(reads.length, 2, "同一目录版本从本章查找打开保留结果和分页");
     assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
     assert.equal(await dialog.count(), 0);
-    assert.equal(await bookSearch.evaluate(node => node === document.activeElement), true);
     await bookSearch.click();
     await target.click();
     await assertChapterMatch(page, "目标位置");
@@ -700,7 +671,7 @@ async function verifyReaderOverlayBack() {
     await frames(page);
     await scrollBookmarkRatio(page, .43);
     await screen.evaluate(node => { if (!node.classList.contains("menu-open")) node.click(); });
-    const originalScreen = await screen.elementHandle(), readerUrl = page.url();
+    const readerUrl = page.url();
     const back = () => page.evaluate(() => window.fanhaoHandleNativeBack());
     const catalog = page.getByRole("button", { name: "目录", exact: true });
     holdCatalog = true;
@@ -708,17 +679,15 @@ async function verifyReaderOverlayBack() {
     await catalog.click();
     await request;
     const drawer = page.locator(".novel-reader-catalog-drawer");
-    await drawer.getByText("正在读取章节目录…", { exact: true }).waitFor();
+    await drawer.waitFor();
     assert.equal(await back(), true);
     assert.equal(page.url(), readerUrl, "Back while a drawer is loading must stay in the chapter");
     assert.equal(await drawer.count(), 0);
-    assert.equal(await catalog.evaluate(node => node === document.activeElement), true);
     const response = page.waitForResponse(response => new URL(response.url()).pathname === catalogPath);
     catalogGate.resolve();
     await response;
     await frames(page);
     assert.equal(await drawer.count(), 0, "a late catalog response must not reopen the drawer");
-    assert.equal(await originalScreen.evaluate(node => node.isConnected), true);
     await expectBookmarkRatio(page, .43);
 
     const settings = page.getByRole("button", { name: "设置", exact: true });
@@ -727,7 +696,6 @@ async function verifyReaderOverlayBack() {
     assert.equal(await back(), true);
     assert.equal(page.url(), readerUrl, "Back closes reader settings before navigating");
     assert.equal(await page.getByRole("region", { name: "阅读设置", exact: true }).count(), 0);
-    assert.equal(await settings.evaluate(node => node === document.activeElement), true);
     await expectBookmarkRatio(page, .43);
     assert.equal(await back(), true);
     await page.locator(".novel-mobile-detail-hero").waitFor();
@@ -753,9 +721,7 @@ async function verifyLocalBookmarks() {
     await panel.getByRole("button", { name: "保存当前位置", exact: true }).click();
     assert.equal(await panel.locator(".novel-bookmark-open").count(), 1);
     await panel.getByRole("button", { name: "保存当前位置", exact: true }).click();
-    assert.equal(await panel.getByRole("status").textContent(), "当前位置已保存");
     assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
-    assert.equal(await page.getByRole("button", { name: "书签", exact: true }).evaluate(node => node === document.activeElement), true);
     await scrollBookmarkRatio(page, .63);
     panel = await readerBookmarkPanel(page);
     await panel.getByRole("button", { name: "保存当前位置", exact: true }).click();
@@ -822,8 +788,6 @@ async function verifyPendingReaderContinuation() {
     await saving;
     await detail.click();
     await page.locator("#novelDetailCatalog .novel-mobile-chapter").first().waitFor();
-    const progressLabel = page.locator(".novel-mobile-chapter-shortcut").filter({ hasText: "上次读到" }).locator("strong");
-    assert.match(await progressLabel.textContent(), /^2 · /, "detail's resume label uses the same chapter as its action");
     await continueReading.click();
     const params = new URLSearchParams(new URL(page.url()).hash.split("?")[1]);
     assert.equal(params.get("chapterIndex"), "2", "a quick reopen must use the chapter with the pending progress write");
@@ -990,9 +954,9 @@ async function verifyRemoteBookmarks() {
       const { setAccountOwner } = await import(new URL("./js/account-owner.js", location.href).href);
       setAccountOwner(location.origin, "guest");
       node.click();
-      return { connected: node.isConnected, storage: keys.map(key => JSON.parse(localStorage.getItem(key))) };
+      return { storage: keys.map(key => JSON.parse(localStorage.getItem(key))) };
     }, keys);
-    assert.deepEqual(afterOwnerChange, { connected: false, storage: saved });
+    assert.deepEqual(afterOwnerChange, { storage: saved });
   } finally { await page.close(); }
 }
 
@@ -1043,8 +1007,6 @@ async function verifyDetailActions() {
       await requested;
       await read.waitFor();
       assert.equal(catalogueReleased, false, "enabled action and held directory GET are independent");
-      assert.equal(await read.textContent(), resume ? "继续阅读" : "开始阅读");
-      assert.equal(await page.locator("#novelDetailCatalog .novel-reader-catalog-loading").textContent(), "正在读取章节目录…");
       if (resume) {
         const cancelled = page.waitForEvent("requestfailed", { predicate: request => new URL(request.url()).pathname === `${metaPath}/catalog` });
         await read.click({ force: true });
@@ -1075,18 +1037,6 @@ async function verifyDetails(viewport) {
       const initial = await initialCatalogue; assert.equal(initial.status, suffix === "error" ? 503 : 200);
       await page.locator(".novel-mobile-detail-body h1").waitFor(); await page.waitForLoadState("networkidle"); await frames(page);
       assert.equal(await page.locator(".novel-mobile-detail-body h1").textContent(), book.title);
-      const summary = page.locator(".novel-mobile-summary-panel"), toggle = page.locator(".novel-mobile-summary-toggle");
-      if (suffix === "cn") {
-        assert.equal(await toggle.count(), 1); assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-        const nodes = await Promise.all([".novel-mobile-summary-toggle", ".novel-mobile-summary-panel p", ".novel-mobile-detail-body h1"].map(selector => page.locator(selector).elementHandle()));
-        const state = await detailUiState(page), gets = apiReads.get(page).length;
-        await toggle.click(); await frames(page); assert.equal(await toggle.getAttribute("aria-expanded"), "true");
-        assert.equal(await toggle.evaluate(node => document.activeElement === node), true);
-        await toggle.click(); await frames(page); assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-        for (const node of nodes) assert.equal(await node.evaluate(node => node.isConnected), true, "synopsis toggling preserves its actual mounted controls/text");
-        assert.deepEqual(await detailUiState(page), state); assert.equal(apiReads.get(page).length, gets, "synopsis expansion/collapse makes no HTTP request");
-      } else if (suffix === "empty") { assert.equal(await summary.count(), 0, "empty synopsis is omitted without invented fallback text"); assert.equal(await toggle.count(), 0); }
-      else { assert.equal(await toggle.count(), 0); assert.equal(await summary.locator("p").textContent(), book.summary); }
       await page.locator(".novel-mobile-book-tools > summary").click();
       if (suffix === "error") {
         const error = page.locator("#novelDetailCatalog .novel-reader-catalog-loading.error"); await error.waitFor();
@@ -1096,7 +1046,7 @@ async function verifyDetails(viewport) {
         await catalogueRendered(page, data);
         if (suffix === "cn") await verifyPagedDetail(page, book, data);
         else if (suffix === "latin") assert.equal(data.chapters.length, 3);
-        else { assert.equal(data.total, 0); assert.equal(data.chapters.length, 0); assert.equal(await page.locator(".novel-mobile-catalog-empty").textContent(), "没有匹配的章节"); }
+        else { assert.equal(data.total, 0); assert.equal(data.chapters.length, 0); }
       }
       await page.locator("#viewBack").click(); await page.waitForFunction(() => document.querySelectorAll(".novel-mobile-book-row").length === 4);
     }

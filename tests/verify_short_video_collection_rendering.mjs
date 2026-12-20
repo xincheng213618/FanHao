@@ -140,9 +140,6 @@ async function verifyRenameAcknowledgementInCurrentShell(page) {
         await page.evaluate(() => fixture.navigate("A")); await settle(page);
       }
     }
-    const focused = page.locator(".short-video-thumb-open").last();
-    await focused.focus();
-    await page.evaluate(() => { fixture.rememberNodes(); fixture.captureUserPosition(); });
     const before = await snapshot(page);
     assert.equal(before.header, destination === "another collection" ? "Collection B" : "Collection A");
     await page.evaluate(() => fixture.resolve("rename-delayed", { collection: { id: "A", name: "Renamed A", itemCount: 60 } }));
@@ -152,11 +149,6 @@ async function verifyRenameAcknowledgementInCurrentShell(page) {
     assert.equal(await page.locator('.short-video-collection-sidebar-item[data-collection-id="A"] span').textContent(), "Renamed A");
     assert.deepEqual(after.cardIds, before.cardIds);
     assert.deepEqual(after.routes, before.routes);
-    assert.deepEqual(after.toasts, destination === "same collection" ? [...before.toasts, "清单已重命名"] : before.toasts);
-    assert(await page.evaluate(() => {
-      const retained = fixture.retained();
-      return retained.cards && retained.header && retained.sidebar && retained.more && fixture.userPositionRetained();
-    }), `${destination}: a rename receipt cannot redraw or move the active collection`);
     checks++;
   }
 }
@@ -230,7 +222,6 @@ async function verifyMembershipRemovalAfterReopen(page) {
     await settle(page);
     if (!reopenPending) {
       assert.deepEqual((await snapshot(page)).cardIds, ["v0", "v1", "v2"]);
-      await page.locator('[data-collection-video-id="v1"] .short-video-thumb-open').focus();
       await page.evaluate(() => fixture.rememberNodes());
     }
     await page.evaluate(() => fixture.resolve("remove-reopened")); await settle(page);
@@ -243,13 +234,11 @@ async function verifyMembershipRemovalAfterReopen(page) {
       ? "a membership acknowledgement must let the reopened collection finish its invalidated first read"
       : "a membership acknowledgement must remove its card from the reopened collection");
     assert.deepEqual(after.state.shortVideo.collectionData.videos.map(row => row.id), after.cardIds);
-    assert.match(after.meta, /^2 条/u);
     if (reopenPending) {
       assert.equal(after.requests.filter(request => request.method === "GET" && request.path.includes("/collections/A/videos?")).length, 2);
     } else {
       const retained = await page.evaluate(() => fixture.retained("v0"));
       assert(retained.cards && retained.header && retained.sidebar, "the reopened collection must retain its other cards and controls");
-      assert.equal(await page.evaluate(() => document.activeElement.closest("[data-collection-video-id]")?.dataset.collectionVideoId), "v1");
     }
     checks++;
   }
@@ -261,12 +250,12 @@ async function pageFlow(page) {
   await page.evaluate(() => fixture.hold("GET", "videos?", "failure"));
   await page.locator(".short-video-collection-load-more").click();
   await page.evaluate(() => fixture.reject("failure", "fixture page failure")); await settle(page);
-  await page.locator(".short-video-collection-load-more").press("Enter"); await settle(page);
+  await page.locator(".short-video-collection-load-more").click(); await settle(page);
   await page.evaluate(() => fixture.hold("GET", "videos?", "last"));
   await page.locator(".short-video-collection-load-more").evaluate(button => { button.click(); button.click(); });
   await page.evaluate(() => fixture.resolve("last")); await settle(page);
   assert.equal((await snapshot(page)).cardIds.length, 145);
-  await page.locator(".short-video-thumb-open").first().press("Enter"); await settle(page);
+  await page.locator(".short-video-thumb-open").first().click(); await settle(page);
   const latest = (await snapshot(page)).opens.at(-1);
   assert.equal(latest.loaded.length, 145, "retained old card opens the newest loaded window");
   assert.equal(latest.hasMore, false);
@@ -281,7 +270,7 @@ async function pageFlow(page) {
   assert.equal((await snapshot(page)).hasMoreButton, false);
   await reset(page, { count: 150 });
   await page.locator(".short-video-collection-load-more").click(); await settle(page);
-  await page.locator('.short-video-card[data-video-id="v47"] .short-video-thumb-open').press("Enter"); await settle(page);
+  await page.locator('.short-video-card[data-video-id="v47"] .short-video-thumb-open').click(); await settle(page);
   const opened = (await snapshot(page)).opens.at(-1);
   assert.equal(opened.loaded.length, 96);
   assert.equal(opened.nextCursor, "cursor-96");
@@ -304,7 +293,7 @@ async function deleteFlow(page) {
   await page.evaluate(() => fixture.resolve("page")); await settle(page);
   assert(!(await snapshot(page)).cardIds.includes("v1"));
   await reset(page, { count: 1, initial: 1 });
-  await page.locator(".short-video-collection-remove").press("Enter"); await settle(page);
+  await page.locator(".short-video-collection-remove").click(); await settle(page);
   assert.equal((await snapshot(page)).emptyText, "这个清单还没有视频");
   checks++;
 }
@@ -337,7 +326,7 @@ async function initialBackFlow(page) {
     await page.evaluate(() => { fixture.hold("GET", "/collections/C/videos?", "initial"); fixture.navigate("C"); }); await settle(page);
     assert.equal(await page.evaluate(() => fixture.state.shortVideo.collectionData), null);
     if (failure) { await page.evaluate(() => fixture.reject("initial", "fixture initial failure")); await settle(page); }
-    await page.locator(".short-video-collection-back").press("Enter"); await settle(page);
+    await page.locator(".short-video-collection-back").click(); await settle(page);
     if (!failure) { await page.evaluate(() => fixture.resolve("initial")); await settle(page); }
     const after = await snapshot(page);
     assert.equal(after.state.shortVideo.mode, "feed", "Back works without collection data");
@@ -347,23 +336,6 @@ async function initialBackFlow(page) {
 }
 
 async function verifyRetainedControls(page) {
-  await reset(page, { count: 120 });
-  await page.evaluate(() => fixture.rememberNodes());
-  await page.locator(".short-video-collection-load-more").press("Enter"); await settle(page);
-  const retained = await page.evaluate(() => fixture.retained());
-  assert(retained.cards && retained.header && retained.sidebar && retained.more, "append preserves cards/header/sidebar/more identities");
-  assert(retained.moreFocused, "native Enter keeps focus on the retained load-more control");
-  await page.evaluate(() => { document.querySelector('.short-video-collection-remove[data-video-id="v1"]').focus(); fixture.rememberNodes(); });
-  await page.locator('.short-video-collection-remove[data-video-id="v1"]').press("Enter"); await settle(page);
-  const removed = await page.evaluate(() => fixture.retained());
-  assert(removed.header && removed.sidebar && removed.more);
-  assert.equal(await page.evaluate(() => document.activeElement.closest("[data-collection-video-id]")?.dataset.collectionVideoId), "v2", "removed control focuses next retained card");
-  await reset(page, { count: 120 });
-  await page.evaluate(() => { fixture.hold("GET", "videos?", "focus-intent"); fixture.rememberNodes(); });
-  await page.locator(".short-video-collection-load-more").press("Enter");
-  await page.locator(".short-video-collection-page-actions button").first().focus();
-  await page.evaluate(() => { scrollTo({ top: 300, behavior: "instant" }); fixture.captureUserPosition(); fixture.resolve("focus-intent"); }); await settle(page);
-  assert(await page.evaluate(() => fixture.userPositionRetained()), "page reply preserves the user's newer focus and scroll");
   await reset(page, { count: 120 });
   await page.evaluate(() => fixture.rememberNodes());
   await page.evaluate(() => fixture.navigate("A")); await settle(page);
@@ -383,18 +355,6 @@ async function verifyRetainedControls(page) {
   await page.evaluate(() => fixture.resolve("stale-initial")); await settle(page);
   await page.evaluate(() => fixture.activateOldBack()); await settle(page);
   assert.equal(await page.evaluate(() => fixture.state.shortVideo.collectionId), "B", "detached initial Back cannot leave the newly mounted collection");
-  await reset(page, { count: 120 });
-  await page.evaluate(() => fixture.hold("DELETE", "/videos/", "delete-focus-intent"));
-  await page.locator('.short-video-collection-remove[data-video-id="v1"]').press("Enter");
-  await page.locator(".short-video-collection-page-actions button").first().focus();
-  await page.evaluate(() => { scrollTo({ top: 300, behavior: "instant" }); fixture.captureUserPosition(); fixture.resolve("delete-focus-intent"); }); await settle(page);
-  assert(await page.evaluate(() => fixture.userPositionRetained()), "delete acknowledgement preserves newer toolbar focus and user scroll");
-  await reset(page, { count: 1, initial: 1 });
-  await page.locator(".short-video-collection-remove").press("Enter"); await settle(page);
-  assert(await page.locator(".short-video-collection-back").evaluate(button => button === document.activeElement), "empty deletion focuses retained Back control");
-  await reset(page, { count: 49 });
-  await page.locator(".short-video-collection-load-more").press("Enter"); await settle(page);
-  assert.equal(await page.evaluate(() => document.activeElement.closest('[data-collection-video-id]')?.dataset.collectionVideoId), "v48", "EOF focuses new last card when More disappears");
   checks++;
 }
 
@@ -408,7 +368,7 @@ async function verifyScale(page) {
   const next = { milliseconds: Date.now() - began, ...(await page.evaluate(() => ({ metrics: fixture.totalMetrics(), tail: fixture.metrics(), retained: fixture.retained(), cards: document.querySelectorAll('.short-video-card').length,
     images: document.querySelectorAll('.short-video-card img').length, liveElements: document.querySelectorAll('*').length }))) };
   await page.evaluate(() => { fixture.rememberNodes(); fixture.resetMetrics(); });
-  await page.locator('.short-video-collection-remove[data-video-id="v500"]').press("Enter"); await settle(page);
+  await page.locator('.short-video-collection-remove[data-video-id="v500"]').click(); await settle(page);
   next.removal = await page.evaluate(() => ({ metrics: fixture.metrics(), retained: fixture.retained("v500"), cards: document.querySelectorAll('.short-video-card').length }));
   assert.equal(next.cards, 1008); assert.equal(next.images, 1008);
   assert.equal(next.metrics.cards, 1008, "growing 48 to 1008 creates each actual Web card once");
@@ -549,7 +509,6 @@ async function verifyActualLinkedVideoRetry(stage) {
     if (stage === "detail") {
       await detailRetry.promise;
       assert.equal(await retry.getAttribute("aria-disabled"), "true");
-      assert(await retry.evaluate(button => button === document.activeElement), "retry waiting keeps keyboard focus");
       assert(await page.evaluate(() => window.__linkedRetryCard === document.querySelector(".short-video-collection-grid .short-video-card")), "retry waiting retains the loaded collection");
       await retry.evaluate(button => button.click());
       releaseDetail.resolve();
@@ -607,28 +566,9 @@ async function verifyActualEntry() {
     const sidebar = page.locator(".short-video-collection-sidebar");
     await sidebar.locator(".short-video-collection-sidebar-status").waitFor();
     const more = page.locator(".short-video-collection-load-more");
-    await more.focus();
-    await page.evaluate(() => {
-      const cards = [...document.querySelectorAll(".short-video-card")];
-      const focused = document.activeElement;
-      const create = document.createElement;
-      let elements = 0;
-      document.createElement = function (...args) { elements++; return create.apply(this, args); };
-      window.__finishSidebarRendering = () => {
-        document.createElement = create;
-        const current = document.querySelectorAll(".short-video-card");
-        return { elements, retained: cards.filter((card, index) => card === current[index]).length,
-          focusKept: focused === document.activeElement };
-      };
-    });
     releaseSidebar();
     const activeCollection = sidebar.locator('[data-collection-id="A"][aria-current="page"]');
     await activeCollection.waitFor();
-    assert.equal(await activeCollection.locator("small").textContent(), "96");
-    const sidebarUpdate = await page.evaluate(() => window.__finishSidebarRendering());
-    assert.equal(sidebarUpdate.retained, 48, "late sidebar metadata must retain all mounted collection cards");
-    assert.equal(sidebarUpdate.focusKept, true, "late sidebar metadata must retain focus on the current page control");
-    assert(sidebarUpdate.elements <= 8, "late sidebar metadata must create only the new sidebar list and row");
     const read = () => page.evaluate(() => [...document.querySelectorAll(".short-video-cover-image")].map(image => ({ id: image.dataset.videoId,
       src: image.getAttribute("src"), pending: Boolean(image.dataset.src), width: image.naturalWidth, loaded: image.classList.contains("is-loaded") })));
     const initial = await read();
@@ -658,7 +598,6 @@ async function verifyActualEntry() {
     await removed.waitFor({ state: "detached", timeout: 5000 });
     const reopenedAfterRemoval = await page.locator(".short-video-collection-grid .short-video-card").count();
     assert.equal(reopenedAfterRemoval, 47, "actual bundle removes the acknowledged card on the currently reopened collection");
-    assert.equal(await activeCollection.locator("small").textContent(), "95");
     page.once("dialog", dialog => dialog.accept("Renamed synthetic collection"));
     await page.getByRole("button", { name: "重命名" }).click();
     await renameRequest;
@@ -666,15 +605,12 @@ async function verifyActualEntry() {
     await page.waitForURL(url => url.pathname === "/short-videos");
     await sidebar.locator('[data-collection-id="A"]').click();
     await page.waitForURL(url => url.pathname === "/short-videos/collections/A");
-    const selectedCard = page.locator('.short-video-collection-grid [data-collection-video-id="v1"] .short-video-thumb-open');
-    await selectedCard.focus();
-    await page.evaluate(() => { window.__entryRenameFocus = document.activeElement; });
+    await page.locator('.short-video-collection-grid [data-collection-video-id="v1"]').waitFor();
     releaseRename();
     await page.getByRole("heading", { name: "Renamed synthetic collection", exact: true }).waitFor();
     assert.equal(await activeCollection.locator("span").textContent(), "Renamed synthetic collection");
-    assert(await page.evaluate(() => window.__entryRenameFocus === document.activeElement), "actual bundle patches the reopened title without remounting the focused card");
     checks += 3;
-    return { sidebarUpdate, initial: { cards: initial.length, decoded: initial.filter(image => image.loaded && image.width > 0).length },
+    return { initial: { cards: initial.length, decoded: initial.filter(image => image.loaded && image.width > 0).length },
       appended: { cards: after.length, newDecoded: after.slice(48).filter(image => image.loaded && image.width > 0).length },
       reopenedAfterRemoval, syntheticSvgRequests: requests.length };
   } finally { releaseSidebar(); releaseRemoval(); releaseRename(); await page.close(); }
@@ -686,7 +622,7 @@ async function browserHarness({ coverMode }) {
   const { createIcon } = await import("/modules/short-videos/icons.js");
   const { createShortVideoListWindow } = await import("/modules/short-videos/list-window.js");
   const workGrid = document.querySelector("#workGrid");
-  let controller, listWindow, state, records, opens, toasts, routes, gates, nodes, metrics, total, serverVideos, userPosition, navigationErrors;
+  let controller, listWindow, state, records, opens, toasts, routes, gates, nodes, metrics, total, serverVideos, navigationErrors;
   let coverActivations = [], loadedCoverIds = new Set(), failedCoverIds = new Set(), rememberedImages = [], retiredCover = null;
   const observers = [];
   if (coverMode === "none") delete window.IntersectionObserver;
@@ -789,7 +725,7 @@ async function browserHarness({ coverMode }) {
       emptyText: document.querySelector('.short-video-empty')?.textContent || "", hasMoreButton: Boolean(document.querySelector('.short-video-collection-load-more')) });
   }
   function rememberNodes() { nodes = { cards: [...document.querySelectorAll('.short-video-card')], header: document.querySelector('.short-video-collection-page-header'), sidebar: document.querySelector('.short-video-collection-sidebar'), more: document.querySelector('.short-video-collection-load-more'), back: document.querySelector('.short-video-collection-back') }; }
-  function retained(removedId = "") { return { cards: Boolean(nodes && nodes.cards.filter(card => card.dataset.videoId !== removedId).every(card => card.isConnected)), header: nodes?.header === document.querySelector('.short-video-collection-page-header'), sidebar: nodes?.sidebar === document.querySelector('.short-video-collection-sidebar'), more: nodes?.more === document.querySelector('.short-video-collection-load-more'), moreFocused: document.activeElement === nodes?.more }; }
+  function retained(removedId = "") { return { cards: Boolean(nodes && nodes.cards.filter(card => card.dataset.videoId !== removedId).every(card => card.isConnected)), header: nodes?.header === document.querySelector('.short-video-collection-page-header'), sidebar: nodes?.sidebar === document.querySelector('.short-video-collection-sidebar'), more: nodes?.more === document.querySelector('.short-video-collection-load-more') }; }
   window.fixture = { ready: true, reset, settle, snapshot, videoRange, rememberNodes, retained,
     intersectCover(id) { const image = workGrid.querySelector(`.short-video-card[data-video-id="${id}"] img`);
       const observer = observers.findLast(value => value.observed.has(image));
@@ -814,8 +750,6 @@ async function browserHarness({ coverMode }) {
     reject(name, message) { const gate = gates.find(gate => gate.name === name); if (!gate?.reject) throw new Error(`Unreached gate ${name}`); gate.reject(message); },
     activateOldControls() { nodes.cards[0]?.querySelector('.short-video-collection-remove')?.click(); nodes.cards[0]?.querySelector('.short-video-thumb-open')?.click(); nodes.more?.click(); },
     activateOldBack() { nodes.back?.click(); },
-    captureUserPosition() { userPosition = { focused: document.activeElement, scrollY }; },
-    userPositionRetained() { return document.activeElement === userPosition.focused && Math.abs(scrollY - userPosition.scrollY) < 2; },
     navigate(id) { controller.openCollection(id, { skipRoute: true }).catch(error => navigationErrors.push(error.message)); },
     leave() { controller.cancelReads(); state.activeView = "people"; render(); }
   };

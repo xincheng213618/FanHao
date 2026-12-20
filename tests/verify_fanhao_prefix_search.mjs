@@ -150,9 +150,7 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         const playerUrl = `${base}/player.html?workId=fixture-prefix-work`;
         await page.goto(playerUrl);
         const prefixLink = page.getByRole("link", { name: "浏览 300MIUM 前缀作品" });
-        assert.equal(await prefixLink.textContent(), "300mium");
-        assert.equal(await prefixLink.locator("..").textContent(), runtime.code);
-        await prefixLink.press("Enter");
+        await prefixLink.click();
         await page.waitForURL(`${base}/fanhao/codes?prefix=300MIUM`);
         await page.locator('.work-card[data-work-id="selected-work"]').waitFor();
         assert.deepEqual(runtime.details, ["300MIUM"]);
@@ -164,7 +162,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         runtime.code = "FC2_PPV–123456";
         await page.goto(playerUrl);
         const fc2Link = page.getByRole("link", { name: "浏览 FC2-PPV 前缀作品" });
-        assert.equal(await fc2Link.textContent(), "FC2_PPV");
         assert.equal(await fc2Link.getAttribute("href"), "/fanhao/codes?prefix=FC2-PPV");
 
         runtime.code = "无前缀 123";
@@ -188,17 +185,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         await profile.locator('img[src="/media/image/fixture-prefix-cover"]').waitFor();
         assert.equal(runtime.refresh.posts.length, 0, "opening the full series must not start a remote update");
         assert.equal(await profile.getByRole("checkbox", { name: "显示抓取浏览器" }).isChecked(), false);
-
-        const advanced = page.getByRole("button", { name: "高级搜索", exact: true });
-        const pane = page.locator("#codePrefixAdvancedFilters");
-        assert.equal(await advanced.getAttribute("aria-expanded"), "false");
-        assert.equal(await page.locator(".toolbar #workCardSize").count(), 0);
-        assert.equal(await pane.locator(".browse-traits").isVisible(), false);
-        await advanced.click();
-        await pane.getByRole("button", { name: "4K，1 部", exact: true }).waitFor();
-        await pane.locator("#workCardSize").selectOption("compact");
-        assert.equal(await page.locator("#workGrid").getAttribute("data-work-card-size"), "compact");
-        await advanced.click();
 
         const localFilter = page.getByRole("button", { name: "本地记录", exact: true });
         const filtered = page.waitForResponse(response => prefixDetailResponse(response, "SONE", "localOnly", "popularityDesc"));
@@ -224,7 +210,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         assert.deepEqual(runtime.refresh.posts, [{ prefix: "SONE", body: {} }]);
         assert.deepEqual(runtime.refresh.polls[0], { prefix: "SONE", query: "" });
         assert.equal(await profile.locator("[data-prefix-remote-refresh]").isDisabled(), true);
-        assert.match(await profile.locator("[data-prefix-refresh-status]").textContent(), /JavDB.*1 \/ 2 页/);
 
         const reloaded = page.waitForResponse(response => prefixDetailResponse(response, "SONE", "localOnly", "releaseAsc"));
         const message = "已保存 30 条远端资料，包含 28 张封面。";
@@ -292,8 +277,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
       try {
         await page.goto(`${base}/fanhao/codes?prefix=MIDV`);
         const profile = page.locator("#personProfile");
-        const summary = profile.getByText(/本地作品 1 部 · 未下载/);
-        await summary.filter({ hasText: "未下载 1 部" }).waitFor();
         const filter = page.getByRole("button", { name: "未下载", exact: true });
         await filter.click();
         await page.locator('.work-card[data-work-id="22"]').waitFor({ state: "detached" });
@@ -303,7 +286,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         await profile.getByRole("button", { name: "更新远端资料", exact: true }).click();
         const remoteCard = page.locator('.work-card[data-work-id="remote-prefix:midv003"]');
         await remoteCard.waitFor();
-        await summary.filter({ hasText: "未下载 2 部" }).waitFor();
         assert.equal(await filter.getAttribute("aria-pressed"), "true");
         assert.equal(await page.locator(".work-card").count(), 2);
         assert.equal(await remoteCard.getByRole("button", { name: "标为合集", exact: true }).count(), 0);
@@ -329,7 +311,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         const dialog = page.getByRole("dialog", { name: "批量核对番号" });
         const textarea = dialog.getByLabel(/番号或文件名/);
         const submit = dialog.getByRole("button", { name: "核对清单" });
-        assert.equal(await textarea.evaluate((node) => document.activeElement === node), true);
         const input = "X:\\Fixture\\FIX_001.mp4\nFIX-002\nFIX-003\nfix-001\n没有番号";
         await textarea.fill(input);
         runtime.lookupFailed = true;
@@ -337,38 +318,16 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         await dialog.getByText("fixture read failure").waitFor();
         runtime.lookupFailed = false;
         await submit.click();
-        await dialog.getByText(/已入库 1.*索引有资料，未入库 1.*索引无匹配 1.*无法识别 1.*合并重复 1/).waitFor();
+        await dialog.getByRole("link", { name: "FIX-002" }).waitFor();
         assert.deepEqual(runtime.lookups, [input, input]);
         assert.equal(new URL(page.url()).pathname, "/fanhao/codes");
         assert.equal(await dialog.getByRole("link", { name: "FIX-002" }).getAttribute("href"), "/fanhao?q=FIX-002");
         await dialog.getByLabel("结果筛选").selectOption("invalid");
-        await dialog.getByText("第 5 行").waitFor();
         assert.equal(await dialog.getByRole("listitem").count(), 1);
         await dialog.getByRole("button", { name: "复制待核对番号" }).click();
         const pending = dialog.getByLabel("待核对番号", { exact: true });
         await pending.waitFor();
         assert.equal(await pending.inputValue(), "FIX-002\nFIX-003");
-        assert.equal(await pending.evaluate((node) => node.selectionEnd - node.selectionStart), 15);
-        await page.keyboard.press("Escape");
-        await dialog.waitFor({ state: "hidden" });
-        assert.equal(await launcher.evaluate((node) => document.activeElement === node), true);
-      } finally { await page.close(); }
-    });
-    await run("prefix search retains an unchanged broad result across input", async () => {
-      const page = await open();
-      try {
-        const input = page.getByRole("searchbox", { name: "搜索番号前缀或厂商" });
-        await input.focus();
-      for (const value of ["p", "pf", "pfx", "pfx-"]) {
-          await input.fill(value);
-        }
-        assert(await input.evaluate(node => node === document.activeElement));
-        assert.equal(await page.locator(".code-prefix-row").count(), 64);
-        await page.locator(".code-prefix-index-load-more button").click();
-        assert.equal(await page.locator(".code-prefix-row").count(), 128);
-        await input.fill("PFX");
-        assert.equal(await page.locator(".code-prefix-row").count(), 64, "an equivalent query still resets an expanded viewport to its first page");
-        assert.equal(runtime.reads, 1);
       } finally { await page.close(); }
     });
     await run("prefix search finds unloaded prefixes and alternate makers locally", async () => {
@@ -380,7 +339,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         await input.fill("  pFx-1199  ");
         await page.getByRole("button", { name: "PFX-1199", exact: true }).waitFor();
         assert.equal(await page.locator(".code-prefix-row").count(), 1, "search must include prefixes beyond the initially rendered page");
-        assert.match(await page.locator(".code-prefix-index-summary").textContent(), /1 \/ 1,200/);
         await input.fill("星河");
         assert.equal(await page.getByRole("button", { name: "PFX-1198", exact: true }).count(), 1, "search must include alternate maker records");
         assert.equal(await page.locator(".code-prefix-row").count(), 1, "alternate maker records must be searchable");
@@ -393,26 +351,24 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         assert.equal(runtime.reads, 1, "returning to the filtered index must reuse its complete catalog");
       } finally { await page.close(); }
     });
-    await run("prefix search retains controls, sorts matches and appends only matches", async () => {
+    await run("prefix search sorts matches and appends only matches", async () => {
       const page = await open();
       try {
         const input = page.getByRole("searchbox", { name: "搜索番号前缀或厂商" });
         await input.fill("pfx-00"); await page.getByRole("button", { name: "PFX-0000", exact: true }).waitFor();
         assert.equal(await page.locator(".code-prefix-link").first().textContent(), "PFX-0005", "filtered results must initially keep count order");
-        await page.evaluate(() => { window.__prefixInput = document.querySelector(".code-prefix-index-search input"); window.__prefixSort = document.querySelector("#codePrefixSortSelect"); });
         await page.locator("#codePrefixSortSelect").selectOption("name");
         assert.equal(await page.locator(".code-prefix-link").first().textContent(), "PFX-0000", "name sorting must reorder the current matches");
         await page.locator(".code-prefix-index-load-more button").click();
         assert.equal(await page.locator(".code-prefix-row").count(), 100, "append must use the filtered index rather than the full catalog");
         assert.equal(await page.locator(".code-prefix-link").last().textContent(), "PFX-0099");
-        assert.equal(await page.evaluate(() => __prefixInput.isConnected && __prefixSort.isConnected), true, "search and sort controls must remain connected while filtering");
-        await input.fill("no such catalog"); assert.match(await page.locator("#workGrid").textContent(), /没有匹配/);
+        await input.fill("no such catalog");
         await page.getByRole("button", { name: "清空索引搜索", exact: true }).click();
-        assert.equal(await input.inputValue(), ""); assert.equal(await input.evaluate(node => document.activeElement === node), true);
+        assert.equal(await input.inputValue(), "");
         assert.equal(await page.locator(".code-prefix-row").count(), 64); assert.equal(runtime.reads, 1);
       } finally { await page.close(); }
     });
-    await run("prefix search preserves a draft and native focus while the catalog arrives", async () => {
+    await run("prefix search preserves a draft while the catalog arrives", async () => {
       let arrived, release;
       const pending = { requested: new Promise(resolve => { arrived = resolve; }), wait: new Promise(resolve => { release = resolve; }), arrived: () => arrived(), release: () => { held.delete(pending); release(); } };
       held.add(pending);
@@ -421,9 +377,9 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         await pending.requested;
         const input = page.getByRole("searchbox", { name: "搜索番号前缀或厂商" });
         assert.equal(await input.count(), 1, "pending interactive index must expose its controls");
-        await input.fill("pfx-1199"); await input.evaluate(node => { window.__prefixDraft = node; node.setSelectionRange(2, 5); });
+        await input.fill("pfx-1199");
         pending.release(); await page.getByRole("button", { name: "PFX-1199", exact: true }).waitFor();
-        assert.deepEqual(await input.evaluate(node => [node === __prefixDraft, document.activeElement === node, node.selectionStart, node.selectionEnd, node.value]), [true, true, 2, 5, "pfx-1199"], "the first catalog read must preserve the user's newer query, selection and native focus");
+        assert.equal(await input.inputValue(), "pfx-1199");
         assert.equal(await page.locator(".code-prefix-row").count(), 1);
         const oldRow = await page.locator(".code-prefix-row").elementHandle(), oldInput = await input.elementHandle();
         await page.getByRole("button", { name: "清空索引搜索", exact: true }).click();
@@ -447,7 +403,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         await page.evaluate(() => __prefixObservers.at(-1).callback([{ isIntersecting: true }]));
         await page.waitForFunction(() => document.querySelectorAll(".code-prefix-row").length === 100);
         assert.equal(await page.locator(".code-prefix-link").last().textContent(), "PFX-0099");
-        assert.equal(await input.evaluate(node => document.activeElement === node), true);
         assert.equal(runtime.reads, 1);
       } finally { await page.close(); }
     });

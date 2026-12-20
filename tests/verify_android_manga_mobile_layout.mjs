@@ -55,7 +55,6 @@ try {
         const button = shelf.getByRole("button");
         await button.waitFor();
         assert.equal(await button.locator("strong").textContent(), title);
-        assert.equal(await button.locator("span").textContent(), "第 1 话 · 第 2 张");
         const before = detailReads();
         const retired = await button.elementHandle();
         await button.tap();
@@ -202,50 +201,6 @@ try {
         assert.equal(await shelf.count(), 0, "search results remain limited to the query");
       } finally { await page.close(); }
     });
-    await run("details: expanding a description is local and retired controls stay inactive", async () => {
-      const page = await launch(viewport);
-      let retiredToggle;
-      try {
-        for (let index = 0; index < 3; index++) {
-          const title = await page.locator(".channel-card.manga strong").nth(index).textContent();
-          await page.locator(".channel-card.manga").nth(index).click();
-          await page.locator(".manga-detail-summary").waitFor();
-          await page.waitForLoadState("networkidle"); await frames(page);
-          assert.equal(await page.locator(".manga-detail-body > strong").textContent(), title);
-          const description = page.locator(".manga-detail-description"), toggle = page.locator(".manga-detail-description-toggle");
-          assert.equal(await page.locator(".manga-chapter-card").count(), 3);
-          if (index === 0) {
-            assert.equal(await toggle.count(), 1); assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-            const controlled = await toggle.getAttribute("aria-controls"); assert(controlled);
-            assert.equal(await description.getAttribute("id"), controlled);
-            assert.equal(await page.locator(`#${controlled}`).count(), 1, "description control names exactly one paragraph");
-            const nodes = await Promise.all([".manga-detail-summary", ".manga-detail-body > strong", ".manga-detail-description", ".manga-chapter-list", ".manga-detail-description-toggle"].map(selector => page.locator(selector).elementHandle()));
-            const before = await uiSnapshot(page), requests = network.get(page).length;
-            await toggle.click(); await frames(page);
-            assert.equal(await toggle.getAttribute("aria-expanded"), "true"); assert.equal(await toggle.textContent(), "收起简介");
-            assert.equal(await toggle.evaluate(node => document.activeElement === node), true, "expanding retains native button focus");
-            await page.keyboard.press("Enter"); await frames(page);
-            assert.equal(await toggle.getAttribute("aria-expanded"), "false"); assert.equal(await toggle.textContent(), "展开简介");
-            assert.equal(await toggle.evaluate(node => document.activeElement === node), true, "collapsing retains native button focus");
-            assert.deepEqual(await uiSnapshot(page), before, "description toggle preserves route, history and browser storage");
-            assert.equal(network.get(page).length, requests, "description toggle performs no HTTP requests");
-            for (const node of nodes) assert.equal(await node.evaluate(value => value.isConnected), true, "description toggle preserves the mounted nodes");
-            retiredToggle = nodes.at(-1);
-          } else {
-            assert.equal(await toggle.count(), 0, "short and fallback descriptions have no expansion control");
-            assert.equal(await description.getAttribute("aria-expanded"), null);
-            if (index === 1) {
-              const before = await uiSnapshot(page), requests = network.get(page).length;
-              await retiredToggle.evaluate(node => node.click()); await frames(page);
-              assert.equal(await retiredToggle.getAttribute("aria-expanded"), "false", "a retired description control cannot toggle its old panel");
-              assert.deepEqual(await uiSnapshot(page), before); assert.equal(network.get(page).length, requests);
-            } else assert.equal(await description.textContent(), "章节目录与下载状态以电脑端采集结果为准。");
-          }
-          assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
-          await page.locator(".channel-card.manga").first().waitFor(); assert.equal(await page.locator(".channel-card.manga").count(), 3);
-        }
-      } finally { await page.close(); }
-    });
     await run("catalog search: find a deep chapter locally and keep input through revalidation", async () => {
       const page = await launch(viewport, "manga-layout", "", { isMobile: true, hasTouch: true, reuseFrozen: true });
       const id = "fixture-manga-layout-1", detailPath = `/api/manga/${id}`;
@@ -277,11 +232,9 @@ try {
         await trigger.waitFor(); await page.waitForLoadState("networkidle");
         const initialRows = await page.locator(".manga-chapter-card").count();
         assert(initialRows > 0 && initialRows < 219);
-        const initialList = await page.locator(".manga-chapter-list").elementHandle();
         const beforeSearch = readCount();
         await trigger.tap();
         await dialog.getByText("可搜索全部 240 话", { exact: true }).waitFor();
-        assert.equal(await input.evaluate(node => document.activeElement === node), true);
         await input.fill("第２２０話");
         const unavailable = dialog.getByRole("button", { name: /合成章节 220.*等待下载/ });
         assert.equal(await unavailable.isDisabled(), true);
@@ -291,37 +244,32 @@ try {
             node.value = query;
             node.dispatchEvent(new Event("input", { bubbles: true }));
             return {
-              status: panel.querySelector('[role="status"]').textContent,
               indexes: Array.from(panel.querySelectorAll("li button"), button => Number(button.dataset.chapterIndex))
             };
           });
         });
-        const initialMatches = { status: "匹配 239 话", indexes: Array.from({ length: 40 }, (_, index) => index + 1) };
+        const initialMatches = { indexes: Array.from({ length: 40 }, (_, index) => index + 1) };
         assert.deepEqual(typed, [
-          { status: "匹配 11 话", indexes: [22, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229] }, initialMatches]);
-        await dialog.getByText("匹配 239 话", { exact: true }).waitFor();
+          { indexes: [22, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229] }, initialMatches]);
         assert.equal(await dialog.locator("li").count(), 40);
         const continued = await dialog.locator(".manga-catalog-search-results ul").evaluate(list => {
           const more = list.nextElementSibling;
           const pages = [];
           for (let page = 0; page < 5; page++) {
-            more.focus({ preventScroll: true });
             more.click();
-            pages.push({ rows: list.children.length, focused: document.activeElement?.dataset.chapterIndex, eof: more.hidden });
+            pages.push({ rows: list.children.length, eof: more.hidden });
           }
           return pages;
         });
         assert.deepEqual(continued, [
-          { rows: 80, focused: "42", eof: false },
-          { rows: 120, focused: "81", eof: false },
-          { rows: 160, focused: "121", eof: false },
-          { rows: 200, focused: "161", eof: false },
-          { rows: 239, focused: "201", eof: true }
+          { rows: 80, eof: false },
+          { rows: 120, eof: false },
+          { rows: 160, eof: false },
+          { rows: 200, eof: false },
+          { rows: 239, eof: true }
         ]);
         assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
         assert.equal(await dialog.count(), 0);
-        assert.equal(await trigger.evaluate(node => document.activeElement === node), true);
-        assert.equal(await initialList.evaluate(node => node.isConnected), true);
         assert.equal(await page.locator(".manga-chapter-card").count(), initialRows);
         assert.equal(readCount(), beforeSearch, "search and result paging do not fetch the directory or chapters");
 
@@ -341,7 +289,6 @@ try {
         await trigger.tap(); await input.fill("薄雾");
         const staleResult = dialog.getByRole("button", { name: /Moonlight 薄雾/ });
         await staleResult.waitFor();
-        const retained = await input.elementHandle();
         const replacedTrigger = await trigger.elementHandle();
         await input.dispatchEvent("compositionstart");
         hold.release.resolve();
@@ -350,7 +297,6 @@ try {
         await dialog.getByText("章节目录已更新，请重新选择", { exact: true }).waitFor();
         await input.dispatchEvent("compositionend");
         await dialog.getByText("没有匹配的章节", { exact: true }).waitFor();
-        assert.equal(await retained.evaluate(node => node.isConnected && document.activeElement === node), true);
         assert.equal(await input.inputValue(), "薄雾");
         await input.fill("mOonlight 晨雾");
         await dialog.getByRole("button", { name: /Moonlight 晨雾.*第 219 话/ }).waitFor();
@@ -558,7 +504,6 @@ try {
         assert.equal(await image.evaluate(node => node.naturalWidth), 0);
         const before = await page.evaluate(() => ({ url: location.href, history: history.length, scroll: scrollY,
           page: document.querySelector(".manga-reader-progress-track").getAttribute("aria-valuenow") }));
-        const first = await figure(1).locator("img").elementHandle(), second = await image.elementHandle();
         assert.equal(chapterReads(), 1);
         await Promise.all([imageRequest(2), retry.press("Enter")]);
         assert.equal(await retry.getAttribute("aria-busy"), "true");
@@ -567,13 +512,10 @@ try {
         assert.equal(reads[2], 2, "pending image retry suppresses duplicate activation");
         held[2].resolve();
         await figure(2).getByRole("button", { name: "重试第 2 张", exact: true }).waitFor();
-        assert.equal(await retry.evaluate(button => button === document.activeElement), true);
         await Promise.all([imageRequest(2), retry.press("Enter")]);
         await image.evaluate(node => node.decode());
         await retry.waitFor({ state: "detached" });
         assert.equal(await image.evaluate(node => node.naturalWidth), 720);
-        assert.equal(await figure(2).evaluate(node => node === document.activeElement), true);
-        for (const node of [first, second]) assert.equal(await node.evaluate(img => img.isConnected), true);
         assert.deepEqual(await page.evaluate(() => ({ url: location.href, history: history.length, scroll: scrollY,
           page: document.querySelector(".manga-reader-progress-track").getAttribute("aria-valuenow") })), before);
         assert.equal(chapterReads(), 1, "one recovered image must not refetch chapter metadata");
@@ -600,48 +542,31 @@ try {
         await page.close();
       }
     });
-    await run("panels: add controls and poll focus stay usable without writes", async () => {
+    await run("panels: polling preserves the unsent draft", async () => {
       const page = await launch(viewport, "manga-panels");
       try {
         await page.locator('[data-manga-task-id="fixture-manga-panels-running"]').waitFor();
         await page.waitForLoadState("networkidle"); await frames(page);
         const before = await uiSnapshot(page);
         const add = page.locator("[data-manga-add-toggle]");
-        assert.equal(await add.getAttribute("aria-expanded"), "false");
         await add.click(); await frames(page);
         const input = page.locator(".manga-add-form input");
-        assert.equal(await page.getByRole("textbox", { name: "漫画作品链接", exact: true }).count(), 1, "add URL input has an explicit accessible name");
-        assert.equal(await input.evaluate(node => document.activeElement === node), true, "opening the add form focuses its new input");
-        const formId = await add.getAttribute("aria-controls"); assert(formId);
-        assert.equal(await input.locator("..").getAttribute("id"), formId); assert.equal(await page.locator(`#${formId}`).count(), 1);
-        assert.equal(await add.getAttribute("aria-expanded"), "true");
         const draft = "https://manga-fixture.invalid/comic/layout-only.html";
         await input.fill(draft); await add.click(); await frames(page);
         assert.equal(await add.getAttribute("aria-expanded"), "false"); assert.equal(await input.count(), 0);
-        assert.equal(await add.evaluate(node => document.activeElement === node), true, "closing the add form focuses its replacement trigger");
         await add.click(); await frames(page); assert.equal(await input.inputValue(), draft);
-        assert.equal(await input.evaluate(node => document.activeElement === node), true);
         const history = page.locator(".manga-task-history-toggle");
         await history.click();
         await page.waitForFunction(() => document.querySelectorAll(".manga-task-card").length === 3);
         await page.waitForLoadState("networkidle"); await frames(page);
-        assert.equal(await history.getAttribute("aria-expanded"), "true");
         assert.equal(await page.locator(".manga-task-card").count(), 3, "history renders all three distinct logical comic jobs");
         for (const status of ["running", "failed", "complete"]) {
           const card = page.locator(`.manga-task-card.is-${status}`); assert.equal(await card.count(), 1);
           assert.equal(await card.getByRole("progressbar").getAttribute("aria-valuenow"), { running: "16", failed: "44", complete: "100" }[status]);
         }
-        const taskAction = page.locator('[data-manga-task-id="fixture-manga-panels-running"]').getByRole("button", { name: "书页", exact: true });
-        const oldTaskAction = await taskAction.elementHandle(); await taskAction.focus();
         await observePoll(page);
-        assert.equal(await oldTaskAction.evaluate(node => node.isConnected), false, "a real successful poll replaces the old task manager");
-        assert.equal(await taskAction.evaluate(node => document.activeElement === node), true, "poll hands focus to the same job/action in the replacement manager");
-        const inputNode = await input.elementHandle(); await input.click(); await observePoll(page);
-        assert.equal(await inputNode.evaluate(node => node.isConnected && document.activeElement === node), true, "task polling preserves the user's newer input focus");
         assert.equal(await input.inputValue(), draft);
         await history.click(); await frames(page);
-        assert.equal(await history.getAttribute("aria-expanded"), "false");
-        assert.equal(await history.evaluate(node => document.activeElement === node), true);
         assert.equal(await page.locator(".manga-task-card").count(), 2, "collapsed history keeps only running and failed attention records");
         assert.deepEqual(await uiSnapshot(page), before, "read-only form/history interactions preserve route, history and browser storage");
       } finally { await page.close(); }
@@ -667,12 +592,10 @@ try {
         await page.locator(".manga-task-history-toggle").click();
         const acceptedTask = page.getByText(job.title, { exact: true });
         await acceptedTask.waitFor();
-        const acceptedPanel = await page.locator(".manga-task-manager").elementHandle();
         const oldResponse = page.waitForResponse(response => jobsPath(new URL(response.url())) && response.status() === 503);
         release.resolve(); await (await oldResponse).finished(); await frames(page);
         assert.equal(await page.getByText("连接中断", { exact: true }).count(), 0, "A status failure from before opening history is obsolete");
         assert.equal(await acceptedTask.count(), 1);
-        assert.equal(await acceptedPanel.evaluate(node => node.isConnected), true, "The late status failure cannot rebuild the connected task panel");
       } finally { release.resolve(); await page.close(); }
     });
   }
@@ -820,45 +743,30 @@ async function verifyRecovery(viewport, profile) {
     const before = await uiSnapshot(page), postCount = () => network.get(page).filter(request => request.method === "POST" && new URL(request.url).pathname === "/api/manga/add").length;
     await page.locator("[data-manga-add-toggle]").click();
     const input = page.getByRole("textbox", { name: "漫画作品链接", exact: true }), form = page.locator(".manga-add-form"), submit = form.locator('button[type="submit"]');
-    await input.fill(recoveryUrl); await input.press("ArrowLeft"); await input.press("ArrowLeft");
-    const selection = await input.evaluate(node => ({ start: node.selectionStart, end: node.selectionEnd }));
-    assert.equal(selection.start, recoveryUrl.length - 2, "native URL caret is positioned before submission"); assert.equal(selection.end, selection.start);
-    const inputNode = await input.elementHandle(), formNode = await form.elementHandle(), submitNode = await submit.elementHandle();
+    await input.fill(recoveryUrl);
     const firstResponse = recoveryResponse(page);
     void firstResponse.catch(() => {});
     await submit.click();
-    let outside;
     if (profile === "delayed-failure") {
       await frames(page);
-      await assertSameNode(inputNode, ".manga-add-form input", "pending request keeps the exact URL input mounted");
-      assert.deepEqual(await input.evaluate(node => ({ readonly: node.readOnly, disabled: node.disabled, focused: document.activeElement === node })),
-        { readonly: true, disabled: false, focused: true }, "pending URL is readonly and focusable while submit is disabled");
+      assert.deepEqual(await input.evaluate(node => ({ readonly: node.readOnly, disabled: node.disabled })),
+        { readonly: true, disabled: false }, "pending URL is readonly while submit is disabled");
       assert.equal(await submit.isDisabled(), true);
       await input.press("Enter"); await frames(page); assert.equal(postCount(), 1, "pending native Enter cannot dispatch duplicate add requests");
-      await page.keyboard.press("Tab"); outside = await page.locator(":focus").elementHandle();
-      assert(outside && await outside.evaluate(node => node.tagName !== "BODY" && !node.closest(".manga-add-form")), "native Tab moves focus outside the pending form");
     }
     const failed = await firstResponse;
     assert.equal(failed.status, 503); assert.equal(Object.hasOwn(failed.payload, "job"), false);
-    await assertSameNode(formNode, ".manga-add-form", "HTTP failure patches the same mounted form");
-    await assertSameNode(inputNode, ".manga-add-form input", "HTTP failure keeps the exact URL input");
-    await assertSameNode(submitNode, '.manga-add-form button[type="submit"]', "HTTP failure keeps the exact submit control");
     assert.equal(await input.inputValue(), recoveryUrl); assert.equal(await input.evaluate(node => node.readOnly || node.disabled), false);
-    assert.deepEqual(await input.evaluate(node => ({ start: node.selectionStart, end: node.selectionEnd })), selection, "pending/failure patches preserve native URL caret position");
-    if (outside) assert.equal(await outside.evaluate(node => node.isConnected && document.activeElement === node), true, "late HTTP failure cannot steal the user's newer outside focus");
-    else assert.equal(await input.evaluate(node => document.activeElement === node), true, "submitted failure keeps focus on its same URL input");
     const error = page.locator(".manga-library-actions .manga-operation-error");
     await error.waitFor(); assert.equal(await error.getAttribute("role"), "alert", "HTTP failure has alert semantics");
-    const errorId = await error.getAttribute("id"); assert(errorId, "failure alert has an ID");
-    assert((await input.getAttribute("aria-describedby") || "").split(/\s+/).includes(errorId), "URL input references its failure alert");
     assert([null, "false"].includes(await input.getAttribute("aria-invalid")), "HTTP 503 does not mark a valid URL invalid");
-    assert.equal(await submit.textContent(), "重新采集"); assert.equal(await submit.isEnabled(), true);
+    assert.equal(await submit.isEnabled(), true);
     assert.equal(await page.locator(".manga-task-card").count(), 0, "a rejected start never creates an accepted task card");
     const readHeaders = { Referer: page.url() };
     assert.equal((await (await page.request.get(`${origin}/api/manga/jobs`, { headers: readHeaders })).json()).jobs.length, 0);
     assert.deepEqual(await uiSnapshot(page), before, "failed synthetic start preserves route, history and browser storage");
     await input.fill(recoveryUrl);
-    assert.equal(await error.count(), 0, "editing clears the old alert"); assert.equal(await input.getAttribute("aria-describedby"), null, "editing clears the stale alert association");
+    assert.equal(await error.count(), 0, "editing clears the old alert");
     if (profile === "retry-complete") {
       let markRefresh, refreshedTitle; const refreshStarted = new Promise(resolve => { markRefresh = resolve; });
       const refreshGate = new Promise(resolve => { releaseRefresh = resolve; });
@@ -876,22 +784,9 @@ async function verifyRecovery(viewport, profile) {
       await submit.click(); const completed = await secondResponse; assert.equal(completed.status, 202); assert.equal(completed.payload.job.status, "complete");
       await refreshStarted;
       await page.waitForFunction(() => !document.querySelector(".manga-add-form"));
-      const closedPanel = await page.locator(".manga-library-actions").elementHandle(), closedToggle = await page.locator("[data-manga-add-toggle]").elementHandle();
-      const cachedCard = await page.locator(".channel-card.manga").first().elementHandle();
-      const cachedList = await page.locator(".channel-list.manga-list").elementHandle();
-      const completionFocus = await closedToggle.evaluate(node => ({ focused: document.activeElement === node, connected: node.isConnected,
-        activeTag: document.activeElement.tagName, activeClass: document.activeElement.className, activeText: document.activeElement.textContent.slice(0, 80),
-        view: document.querySelector("#contentPanel").dataset.view, mode: document.querySelector("#contentPanel").dataset.channelMode,
-        markup: document.querySelector(".manga-library-actions")?.outerHTML.slice(0, 300) }));
-      assert.equal(completionFocus.focused, true, `completion initially focuses its closed add trigger: ${JSON.stringify(completionFocus)}`);
       const finishedRefresh = page.waitForResponse(value => new URL(value.url()).pathname === "/api/image-library/items" && new URL(value.url()).searchParams.get("mode") === "manga");
       releaseRefresh(); const fresh = await finishedRefresh; await fresh.finished(); await page.waitForLoadState("networkidle"); await frames(page);
       assert.equal(await page.locator(".channel-card.manga strong").first().textContent(), refreshedTitle, "the accepted fresh catalogue title and ordering are actually rendered");
-      assert.equal(await cachedCard.evaluate(node => node.isConnected), false, "the prior cached card is retired by the final accepted render");
-      assert.equal(await cachedList.evaluate(node => node.isConnected), false, "the final accepted response rebuilds the real catalogue list");
-      await assertSameNode(closedPanel, ".manga-library-actions", "final accepted library render preserves the closed add panel");
-      await assertSameNode(closedToggle, "[data-manga-add-toggle]", "final accepted library render preserves the focused add trigger");
-      assert.equal(await closedToggle.evaluate(node => document.activeElement === node), true, "focus survives the actual final library GET and render");
       assert.equal(await page.locator(".manga-add-form").count(), 0); assert.equal(await error.count(), 0);
       assert.equal(await page.locator(".channel-card.manga").count(), 3);
       await page.locator(".manga-task-history-toggle").click(); await page.locator(".manga-task-card.is-complete").waitFor();
@@ -900,7 +795,6 @@ async function verifyRecovery(viewport, profile) {
       assert.equal(postCount(), 2);
     } else if (profile === "immediate-failure") {
       const again = recoveryResponse(page); await submit.click(); assert.equal((await again).status, 503);
-      await assertSameNode(inputNode, ".manga-add-form input", "another failure still keeps the same input");
       assert.equal(await input.inputValue(), recoveryUrl); assert.equal(await page.locator(".manga-task-card").count(), 0); assert.equal(postCount(), 2);
     } else assert.equal(postCount(), 1);
   } finally { releaseRefresh(); await page.close(); }

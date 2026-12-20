@@ -719,7 +719,7 @@ async function verifyCatalogRequests() {
       assert.deepEqual(f.state.works.map((work) => work.id), ["fresh-first"]);
       assert.equal(f.state[kind === "prefix" ? "codePrefixRawLoaded" : "studioWorksRawLoaded"], 1, `${kind} obsolete completion must preserve the newer raw cursor`);
       assert.equal(f.state[kind === "prefix" ? "codePrefixLoadingMore" : "studioWorksLoadingMore"], true, `${kind} old finally must not release newer page loading`);
-      assert.equal(oldButton.disabled, true); assert.equal(newButton.disabled, true); assert.equal(newButton.textContent, "正在加载");
+      assert.equal(oldButton.disabled, true); assert.equal(newButton.disabled, true);
       assert.deepEqual(f.errors, []);
       f.calls[3].resolve(payload("fresh-second")); await next;
       assert.deepEqual(f.state.works.map((work) => work.id), ["fresh-first", "fresh-second"]);

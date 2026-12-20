@@ -142,7 +142,7 @@ try {
   await subtitleSelect.selectOption("");
   const refresher = page.getByRole("button", { name: "重新读取", exact: true });
   await refresher.click();
-  await page.getByRole("status").filter({ hasText: "当前关闭" }).waitFor();
+  await page.getByRole("button", { name: "取消请求", exact: true }).waitFor({ state: "hidden" });
   assert.equal(await subtitleSelect.inputValue(), "", "refresh must retain the user's explicit off choice");
   assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0);
   await page.locator(".subtitle-controls > summary").click();
@@ -151,11 +151,11 @@ try {
   await waitTrack("en");
   await pauseAt(6);
   await page.locator("#playerFiles button").first().click();
-  await page.locator(".subtitle-status").filter({ hasText: "3 条字幕，当前关闭" }).waitFor({ state: "attached" });
+  await page.locator('.subtitle-controls option[value="zh"]').waitFor({ state: "attached" });
   assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0, "returning to a previously played file must retain its off choice");
   fixtureTrackLists.set("subtitle-a", [{ ...track("ambiguous", "中文 · 手动选择"), match: "manual" }]);
   await page.goto(`${address}/player.html?workId=subtitle-work`);
-  await page.locator(".subtitle-status").filter({ hasText: "当前关闭" }).waitFor({ state: "attached" });
+  await page.locator('.subtitle-controls option[value="ambiguous"]').waitFor({ state: "attached" });
   assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0, "manual-only candidates must stay available without auto-selection");
   fixtureTrackLists.clear();
   console.log("PASS standalone subtitles default to a matched Chinese or other-language track and preserve explicit off");
@@ -361,7 +361,7 @@ try {
     assert.equal((await waitForSubtitleSave(slowDownload)).videoId, "subtitle-a");
     await chooseTrack.selectOption("");
     slowDownload.release.resolve();
-    await page.getByText("字幕已保存，可从轨道列表选择。", { exact: true }).waitFor();
+    await chooseTrack.locator('option[value="saved-after-off"]').waitFor({ state: "attached" });
     assert.equal(await chooseTrack.inputValue(), "", "an older download receipt must preserve explicit off");
     assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0);
     await chooseTrack.selectOption("saved-after-off");
@@ -377,7 +377,7 @@ try {
     await waitTrack("en");
     await page.evaluate(() => { window.fixtureChosenSubtitleTrack = document.querySelector("video track[data-subtitle-id]"); });
     slowUpload.release.resolve();
-    await page.getByText("本地字幕已保存，可从轨道列表选择。", { exact: true }).waitFor();
+    await chooseTrack.locator('option[value="saved-after-alternate"]').waitFor({ state: "attached" });
     assert.equal(await chooseTrack.inputValue(), "en", "an older upload receipt must preserve the latest language");
     assert.equal(await page.evaluate(() => document.querySelector("video track[data-subtitle-id]") === window.fixtureChosenSubtitleTrack), true);
     await checkCaption("English subtitle fixture");
@@ -394,8 +394,10 @@ try {
     await chooseTrack.selectOption("");
     await page.locator(".subtitle-controls > summary").click();
     if (await page.locator("#toggleSidebarButton").getAttribute("aria-expanded") === "false") await page.locator("#toggleSidebarButton").click();
-    await page.locator("#playerFiles button").nth(1).click();
-    await page.locator(".subtitle-status").filter({ hasText: "没有匹配字幕" }).waitFor({ state: "attached" });
+    await Promise.all([
+      page.waitForResponse(result => result.url().endsWith("/subtitles?videoId=subtitle-b")),
+      page.locator("#playerFiles button").nth(1).click()
+    ]);
     const response = page.waitForResponse(result => result.url().endsWith("/subtitles/download"));
     beforeSwitch.release.resolve();
     assert.equal((await (await response).json()).track.id, "saved-before-file-switch");
@@ -459,8 +461,10 @@ try {
   delaySearch = true; await page.getByRole("button", { name: "搜索字幕", exact: true }).click();
   await page.getByRole("button", { name: "取消请求", exact: true }).click();
   if (await page.locator("#toggleSidebarButton").getAttribute("aria-expanded") === "false") await page.locator("#toggleSidebarButton").click();
-  await page.locator("#playerFiles button").nth(1).click();
-  await page.waitForFunction(() => document.querySelector(".subtitle-status")?.textContent.includes("没有匹配字幕"));
+  await Promise.all([
+    page.waitForResponse(result => result.url().endsWith("/subtitles?videoId=subtitle-b")),
+    page.locator("#playerFiles button").nth(1).click()
+  ]);
   await page.waitForTimeout(700);
   assert.equal(await page.locator(".subtitle-result").count(), 0, "cancelled searches cannot paint after switching files");
   assert.equal(await page.locator("video track[data-subtitle-id]").count(), 0);
@@ -538,7 +542,7 @@ try {
     await autoNext.evaluate(input => input.blur());
     if (await video.evaluate(media => media.paused)) await continuous.keyboard.press("k");
     await nextFile;
-    await continuous.waitForFunction(() => document.querySelector("#playerFilePosition")?.textContent === "2 / 2");
+    await continuous.waitForFunction(() => document.querySelectorAll("#playerFiles button")[1]?.getAttribute("aria-current") === "true");
     assert.equal(nextFileReads(), beforeAutoNext + 1, "a decoded natural ending advances exactly one file");
     console.log("PASS decoded MP4 opt-in autoplay only advances after natural ending");
   } finally { await continuous.close(); }

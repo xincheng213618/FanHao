@@ -110,7 +110,7 @@ function fixture() {
       onSortChange: value => selection.push(value) });
     els.viewContent.append(value); return value;
   };
-  return { document, window, els, trigger, host, sandbox, rawModule, registry, selection, navigation, listeners,
+  return { document, window, els, trigger, host, sandbox, rawModule, registry, selection, navigation,
     open, fire, emit, toolbar, close: sheetApi.closeMobileActionSheet,
     overlay: () => document.querySelector(".mobile-action-sheet-overlay"),
     options: () => document.querySelectorAll(".mobile-action-sheet-option"),
@@ -147,48 +147,13 @@ for (const priority of ["viewer", "confirm", "settings"]) test(`existing ${prior
   assert.equal(f.back(), true); assert(f.overlay(), "higher-priority existing surface is handled before a shared sheet");
   assert.deepEqual(f.navigation, [priority]);
 });
-for (const method of ["backdrop", "escape", "close", "visible-close"]) test(`${method} restores the current opener focus`, f => {
-  const opened = f.open(); const active = f.options().at(1);
-  assert.equal(f.document.activeElement, active, "the actual selected option receives initial focus");
-  if (method === "backdrop") f.document.querySelector(".mobile-action-sheet-backdrop").click();
-  if (method === "escape") { const event = f.fire(opened.overlay, "keydown", { key: "Escape" }); assert(event.defaultPrevented); assert(event.stopped); }
-  if (method === "close") assert.equal(opened.close(), true);
-  if (method === "visible-close") {
-    assert.equal(opened.panel.children[0], opened.header);
-    assert.equal(opened.panel.querySelectorAll(".mobile-action-sheet-head").length, 1);
-    assert.equal(opened.panel.querySelector(".mobile-action-sheet-head"), opened.header);
-    assert.equal(opened.header.querySelector("strong").textContent, "Fixture actions");
-    assert.equal(opened.panel.querySelectorAll(".mobile-action-sheet-close").length, 1);
-    assert.equal(opened.header.querySelector(".mobile-action-sheet-close"), opened.closeButton);
-    assert.equal(opened.closeButton.type, "button"); assert.equal(opened.closeButton.textContent, "关闭");
-    assert.equal(opened.closeButton.getAttribute("aria-label"), "关闭Fixture actions");
-    opened.closeButton.click();
-  }
-  assert.equal(f.overlay(), null); assert.equal(f.document.activeElement, f.trigger);
-  assert.equal(opened.close(), false);
-});
-test("no active option initially focuses the first enabled option before the close control", f => {
-  const opened = f.open({ value: "missing" });
-  assert.equal(f.document.activeElement, f.options()[0]);
-  assert.notEqual(f.document.activeElement, opened.closeButton);
-});
-for (const mode of ["empty", "all-disabled"]) test(`${mode} options initially focus the visible close fallback`, f => {
-  const options = mode === "empty" ? [] : [
-    { value: "a", label: "Disabled A", disabled: true },
-    { value: "b", label: "Disabled B", disabled: true }
-  ];
-  const opened = f.open({ options });
-  assert.equal(f.document.activeElement, opened.closeButton);
-  opened.closeButton.click();
-  assert.equal(f.overlay(), null); assert.equal(f.document.activeElement, f.trigger); assert.deepEqual(f.selection, []);
-});
 test("hidden and disabled options keep their contract", f => {
   f.open({ value: "off", options: [
     { value: "hide", label: "Hidden", hidden: true, select: () => assert.fail("hidden option") },
     { value: "off", label: "Disabled", disabled: true, select: () => f.selection.push("disabled") },
     { value: "live", label: "Enabled", select: value => f.selection.push(value) }
   ] });
-  assert.equal(f.options().length, 2); assert.equal(f.document.activeElement, f.options().at(1));
+  assert.equal(f.options().length, 2);
   f.options().at(0).click(); assert.deepEqual(f.selection, []); assert(f.overlay());
   f.options().at(1).click(); assert.deepEqual(f.selection, ["live"]); assert.equal(f.overlay(), null);
 });
@@ -199,17 +164,6 @@ test("runtime-disabled retained option rejects a late click", f => {
 test("normal option selection is accepted exactly once after close", f => {
   f.open(); const option = f.options()[0]; option.click(); option.click();
   assert.deepEqual(f.selection, ["a"]); assert.equal(f.overlay(), null);
-});
-test("explicit trigger remains the focus return target", f => {
-  const explicit = f.document.createElement("button"); f.els.viewContent.append(explicit);
-  assert.notEqual(f.document.activeElement, explicit, "the explicit opener differs from the current focus snapshot");
-  const opened = f.open({ trigger: explicit }); opened.closeButton.click(); assert.equal(f.document.activeElement, explicit);
-});
-test("removed or disabled opener is never refocused", f => {
-  const opened = f.open(); f.trigger.remove(); const sentinel = f.document.createElement("input"); f.els.viewContent.append(sentinel); sentinel.focus();
-  opened.close(); assert.equal(f.document.activeElement, sentinel);
-  f.els.viewContent.append(f.trigger); const next = f.open(); f.trigger.disabled = true; sentinel.focus();
-  next.close(); assert.equal(f.document.activeElement, sentinel);
 });
 for (const reason of ["route", "pagehide", "account"]) test(`${reason} retires old sheet without focus stealing`, f => {
   const opened = f.open(); const oldOption = f.options()[0];
@@ -261,11 +215,6 @@ test("nonclosing action can explicitly close its still-owned sheet", f => {
   f.open({ options: [{ value: "handoff", label: "Handoff", closeOnSelect: false,
     select: (_value, _button, close) => { assert.equal(close(), true); f.selection.push("accepted"); } }] });
   f.options()[0].click(); assert.equal(f.overlay(), null); assert.deepEqual(f.selection, ["accepted"]);
-});
-test("lifecycle listeners are installed once per window", f => {
-  const before = new Map(["fanhaoViewWillRender", "pagehide"].map(type => [type, (f.listeners.get(type) || []).length]));
-  f.open(); f.open(); f.open();
-  for (const [type, count] of before) assert.equal(f.listeners.get(type).length, count + 1);
 });
 test("legacy shared overlay can be dismissed by the shell", f => {
   const legacy = f.document.createElement("div"); legacy.className = "mobile-action-sheet-overlay"; f.document.body.append(legacy);

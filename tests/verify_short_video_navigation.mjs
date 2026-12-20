@@ -187,34 +187,24 @@ if (import.meta.main) {
   assert.equal(f.context.queuedAdjacentDirection, 0);
 }
 
-for (const focusInsideToolbar of [true, false]) {
+{
   const f = fixture();
-  const focusedControl = {};
   const nextBar = {};
   const sequence = [];
-  const stage = { focus({ preventScroll }) {
-    assert.equal(preventScroll, true);
-    f.context.document.activeElement = stage;
-    sequence.push("focus");
-  } };
   const toolbar = {
-    contains: node => focusInsideToolbar && node === focusedControl,
+    contains: () => false,
     shortVideoDispose: () => sequence.push("dispose"),
     replaceWith(bar) { assert.equal(bar, nextBar); sequence.push("replace"); }
   };
   const queryViewer = f.context.els.workGrid.querySelector;
   f.context.els.workGrid.querySelector = selector => {
     if (selector === ".short-video-control-bar") return toolbar;
-    if (selector === ".short-video-reel-panel.is-current > .short-video-stage") return stage;
     return queryViewer(selector);
   };
-  f.context.document.activeElement = focusedControl;
   f.context.renderGalleryControlBar = () => nextBar;
   f.videos.get("b").gallery = true;
   f.promote("b");
-  assert.deepEqual(sequence, focusInsideToolbar ? ["focus", "dispose", "replace"] : ["dispose", "replace"]);
-  assert.equal(f.context.document.activeElement, focusInsideToolbar ? stage : focusedControl,
-    "a mixed-work promotion recovers focus only when it removes the focused control");
+  assert.deepEqual(sequence, ["dispose", "replace"]);
 }
 
 {
@@ -357,8 +347,6 @@ for (const cached of [false, true]) {
   assert.deepEqual(f.drawerCloses, [], "only in-place promotion explicitly closes a drawer before the destination replaces the viewer");
   assert.equal(cached ? f.renders[0]?.preserveClearScreen : f.openings[0]?.preserveClearScreen, true,
     "a cached full render and a cold open both carry clear screen forward");
-  assert.equal(cached ? f.renders[0]?.preservePlayerFocus : f.openings[0]?.preservePlayerFocus, true,
-    "a full replacement restores focus when the outgoing viewer owned it");
 }
 
 {

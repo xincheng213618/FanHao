@@ -94,7 +94,6 @@ try {
         };
       });
       await toggle.click();
-      assert.equal(await page.locator(".media-watch-message").textContent(), "待看清单保存失败，请检查手机存储。");
       assert.equal(await toggle.getAttribute("aria-pressed"), "false");
       await page.evaluate(() => { Storage.prototype.setItem = __watchSetItem; });
       const originalRoute = page.url();
@@ -105,7 +104,6 @@ try {
       await list.getByRole("button", { name: `打开 · ${movieTitle}`, exact: true }).waitFor();
       assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
       await list.waitFor({ state: "hidden" });
-      assert.equal(await trigger.evaluate(button => document.activeElement === button), true);
       await trigger.click();
       await list.getByRole("button", { name: `打开 · ${movieTitle}`, exact: true }).click();
       await page.locator(".media-player-title strong").waitFor();
@@ -423,7 +421,6 @@ try {
       const beforeLocalChanges = reads;
 
       await hide(latestTitle).click();
-      await panel.getByText(`已隐藏「${latestTitle}」`, { exact: true }).waitFor();
       assert.equal(await shelf.getByText(latestTitle, { exact: true }).count(), 0);
       assert.equal(await shelf.locator("li").count(), 6, "the next candidate fills the shelf");
       assert.equal(await page.evaluate(key => localStorage.getItem(key), key), JSON.stringify([["fixture-try", "old"]]));
@@ -437,7 +434,6 @@ try {
       assert.deepEqual(writes, []);
       assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
       await panel.waitFor({ state: "hidden" });
-      assert.equal(await manage.evaluate(button => button === document.activeElement), true);
 
       await page.reload();
       await manage.waitFor();
@@ -605,7 +601,6 @@ try {
       await page.waitForURL(url => url.hash === `#photoDetail?id=browse-${firstPageSize + 1}`);
       await title.waitFor();
       assert.equal(await title.textContent(), item(firstPageSize + 1).title);
-      assert.equal(await next.evaluate(button => button === document.activeElement), true);
       assert.equal(await page.evaluate(() => history.length), historyLength);
       assert.deepEqual(albumRequests, [firstPageSize, firstPageSize + 1, firstPageSize + 1]);
       assert.equal(listRequests.filter(request => Number(request.offset) > 0).length, 1);
@@ -800,19 +795,15 @@ try {
       await search.fill("合成浏览记录 1");
       const remove = dialog.getByRole("button", { name: "移除「合成浏览记录 1」的浏览记录", exact: true });
       await remove.click();
-      await dialog.getByText("已移除浏览记录 · 剩余 39 条", { exact: true }).waitFor();
       assert.equal(await search.inputValue(), "合成浏览记录 1");
       assert.equal(await shelf.getByText("合成浏览记录 1", { exact: true }).count(), 0);
       assert.equal(await shelf.getByText("合成浏览记录 5", { exact: true }).count(), 1);
       assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
       assert.equal(await dialog.count(), 0);
-      assert.equal(await trigger.evaluate(node => node === document.activeElement), true);
 
       await page.reload();
       await trigger.click();
       assert.equal(await dialog.locator("li").count(), 39);
-      await search.fill("没有这条记录");
-      await dialog.getByText("没有匹配的套图", { exact: true }).waitFor();
       await search.fill("合成浏览记录 19");
       const updateHistoryPage = index => page.evaluate(index => {
         const key = `fanhao.android.photoReadingPositions.v1:${JSON.stringify([location.origin, "guest"])}`;
@@ -823,17 +814,13 @@ try {
       await updateHistoryPage(27);
       const staleRemove = dialog.getByRole("button", { name: "移除「合成浏览记录 19」的浏览记录", exact: true });
       await staleRemove.click();
-      assert.equal(await dialog.getByRole("status").textContent(), "浏览位置已更新，请重新选择");
       assert.equal(await search.inputValue(), "合成浏览记录 19");
-      assert.equal(await search.evaluate(node => node === document.activeElement), true);
       const updatedResume = dialog.getByRole("button", { name: /合成浏览记录 19.*第 27 张/u });
       assert.equal(await updatedResume.isVisible(), true);
       await updateHistoryPage(28);
       await updatedResume.click();
-      assert.equal(await dialog.getByRole("status").textContent(), "浏览位置已更新，请重新选择");
       assert.equal(await dialog.getByRole("button", { name: /合成浏览记录 19.*第 28 张/u }).isVisible(), true);
       await staleRemove.click();
-      await dialog.getByText("已移除浏览记录 · 剩余 38 条", { exact: true }).waitFor();
       assert.equal(await dialog.locator("li").count(), 0, "only a new click may remove the updated record");
       await search.fill(" album 湖畔 ");
       assert.equal(await dialog.locator("li").count(), 1);

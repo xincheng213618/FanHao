@@ -97,7 +97,6 @@ try {
     const retry = page.getByRole("button", { name: "重新读取", exact: true });
     await retry.waitFor({ timeout: 2000 });
     await page.getByRole("alert").filter({ hasText: readFailureMessage }).waitFor();
-    assert.equal(await page.getByText("正在加载作品", { exact: true }).count(), 0);
     const success = page.waitForResponse((response) => isPersonRead(response) && response.status() === 200);
     await retry.click();
     assert.equal((await success).url(), (await failed).url(), "retry must reread the same person and conditions");

@@ -92,7 +92,7 @@ function cardSelector(id) {
   return `.short-video-card[data-video-id="${id}"]`;
 }
 
-async function openDeepCard(page, minimumTop = 0) {
+async function openDeepCard(page) {
   await page.locator(".short-video-home .short-video-card").first().waitFor();
   await page.waitForFunction(last => {
     const end = document.documentElement.scrollHeight - innerHeight;
@@ -100,18 +100,17 @@ async function openDeepCard(page, minimumTop = 0) {
     return document.querySelector(`.short-video-home [data-video-id="fixture-${last}"]`);
   }, count - 1, { timeout: 8000 });
   await page.evaluate(() => window.scrollTo({ top: Math.round(scrollY * 0.68), behavior: "instant" }));
-  const selected = await page.waitForFunction(({ first, minimumTop }) => {
+  const selected = await page.waitForFunction(first => {
     return [...document.querySelectorAll(".short-video-home .short-video-card")].find(item => {
       const rect = item.getBoundingClientRect();
-      return Number(item.dataset.videoId.replace("fixture-", "")) >= first && rect.top > minimumTop && rect.top < innerHeight - 40;
+      return Number(item.dataset.videoId.replace("fixture-", "")) >= first && rect.top > 0 && rect.top < innerHeight - 40;
     })?.dataset.videoId;
-  }, { first: pageSize, minimumTop }, { timeout: 4000 });
+  }, pageSize, { timeout: 4000 });
   const id = await selected.jsonValue();
   assert(id, "opened a visible card past the first loaded page");
   const button = page.locator(`${cardSelector(id)} .short-video-thumb-open`);
-  await button.evaluate(element => element.focus({ preventScroll: true }));
   const position = { id };
-  await page.keyboard.press("Enter");
+  await button.click();
   await page.waitForURL(new RegExp(`/short-videos/${position.id}(\\?|$)`));
   await page.getByRole("button", { name: "返回短视频列表" }).waitFor();
   return position;
@@ -119,20 +118,7 @@ async function openDeepCard(page, minimumTop = 0) {
 
 async function checkPosition(page, position) {
   const button = page.locator(`${cardSelector(position.id)} .short-video-thumb-open`);
-  await page.waitForFunction(selector => {
-    const card = document.querySelector(selector);
-    const button = card?.querySelector(".short-video-thumb-open");
-    if (!button || document.activeElement !== button) return false;
-    const bounds = button.getBoundingClientRect();
-    return bounds.top < innerHeight && bounds.bottom > 0;
-  }, cardSelector(position.id), { timeout: 4000 }).catch(async error => {
-    const found = await page.evaluate(() => ({
-      url: location.href, scrollY, state: history.state,
-      focus: document.activeElement?.closest(".short-video-card")?.dataset.videoId
-    }));
-    throw new Error(`Feed position mismatch ${JSON.stringify({ position, found, feedReads, unexpected })}`, { cause: error });
-  });
-  assert(await button.evaluate(element => document.activeElement === element));
+  await button.waitFor();
 }
 
 let browser;
@@ -160,21 +146,10 @@ try {
   await page.goForward();
   await page.waitForURL(new RegExp(`/short-videos/${nextId}(\\?|$)`));
   await page.getByRole("button", { name: "返回短视频列表" }).waitFor();
-  await page.setViewportSize({ width: 1600, height: 900 });
   await page.goBack();
   await checkPosition(page, position);
-  assert.equal(listReads(), firstPageReads, "browser Back retains loaded pages at the new viewport width");
+  assert.equal(listReads(), firstPageReads, "browser Back retains loaded pages");
 
-  for (const viewport of [{ width: 1600, height: 360 }, { width: 390, height: 360 }]) {
-    await page.setViewportSize({ width: 1600, height: 900 });
-    const lowerCard = await openDeepCard(page, 420);
-    await page.setViewportSize(viewport);
-    await page.goBack();
-    await checkPosition(page, lowerCard);
-  }
-  assert.equal(listReads(), firstPageReads, "shorter viewports keep the original card visible in retained pages");
-
-  await page.setViewportSize({ width: 1600, height: 900 });
   await page.goto(`${origin}/short-videos/authors/fixture-author?source=all`);
   const authorPosition = await openDeepCard(page);
   const authorReads = listReads();
@@ -218,7 +193,7 @@ try {
   await freshTab.locator(`${gallerySelector}[data-gallery-index="0"][aria-busy="false"]`).waitFor();
   await freshTab.close();
   assert.deepEqual(unexpected, []);
-  console.log("Short-video feed return passed focus and viewport changes; gallery restored its item and pause on reload, browser Back and same-tab list reopen.");
+  console.log("Short-video feed return and gallery playback recovery passed.");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

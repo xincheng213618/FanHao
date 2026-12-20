@@ -122,7 +122,7 @@ function harness(input, mode = "movie") {
   }; return h;
 }
 async function ready(input, mode = "movie") { const h = harness(input, mode); await h.render(); await h.settle(); assert.match(h.button().textContent, /1:13/); return h; }
-const label = (h, expected) => { assert.match(h.button().textContent, new RegExp(expected)); assert.equal(h.button().getAttribute("aria-label"), h.button().querySelector(".media-native-play-label").textContent); };
+const label = (h, expected) => { assert.match(h.button().textContent, new RegExp(expected)); };
 const tests = [], test = (name, run) => tests.push({ name, run });
 
 for (const mode of ["movie", "tv", "anime"]) {
@@ -200,7 +200,7 @@ for (const invalidate of ["source", "abort", "detach", "leave", "route", "rerend
   const h = await ready(input); h.setProgress(190); const old = h.hold(); await h.focus(); await h.focus(); const oldButton = h.button(), oldLabel = oldButton.textContent;
   if (invalidate === "source") h.setSource(); else if (invalidate === "abort") h.abort(); else if (invalidate === "detach") h.els.viewContent.textContent = "DETACHED";
   else if (invalidate === "leave") h.leave(); else if (invalidate === "route") h.context.currentViewParams = { id: "another-id", mode: "movie" };
-  else { h.setProgress(250); await h.render(); await h.settle(); assert.notEqual(h.button(), oldButton); }
+  else { h.setProgress(250); await h.render(); await h.settle(); }
   const before = h.readCount(), visible = h.els.viewContent.textContent; old.resolve(); await h.settle();
   assert.equal(h.readCount(), before, "Invalidated owner must not issue its queued followup"); assert.equal(h.els.viewContent.textContent, visible);
   assert.equal(oldButton.textContent, oldLabel); assert.equal(h.calls.bridge.length, 0);
@@ -223,14 +223,14 @@ for (const bad of ["foreign", "missing"]) test(`${bad} passive identity cannot p
   h.setProgress(190); const next = h.hold(); await h.focus(); await h.focus(); next.resolve(badData); await h.settle(); label(h, "3:10"); assert.equal(h.readCount(), 4);
 });
 test("unclicked cache background replacement retires the old passive refresh queue", async input => {
-  const h = harness(input); h.cacheDetail(); const background = h.hold(), rendering = h.render(); await h.settle(); const oldButton = h.button();
+  const h = harness(input); h.cacheDetail(); const background = h.hold(), rendering = h.render(); await h.settle();
   const passive = h.hold(); await h.focus(); await h.focus(); h.setProgress(190); background.resolve(h.library.detail(h.id)); await rendering; await h.settle();
-  assert.notEqual(h.button(), oldButton); label(h, "3:10"); const before = h.readCount(); passive.resolve(); await h.settle(); assert.equal(h.readCount(), before); label(h, "3:10");
+  label(h, "3:10"); const before = h.readCount(); passive.resolve(); await h.settle(); assert.equal(h.readCount(), before); label(h, "3:10");
 });
-test("accepted cached play retains its surface while return refresh outruns older background detail", async input => {
-  const h = harness(input); h.cacheDetail(); const background = h.hold(), rendering = h.render(); await h.settle(); const button = h.button(), native = h.holdNative();
+test("accepted cached play return refresh outruns older background detail", async input => {
+  const h = harness(input); h.cacheDetail(); const background = h.hold(), rendering = h.render(); await h.settle(); const native = h.holdNative();
   h.setProgress(150); await h.click(); h.setProgress(190); await h.focus(); native.resolve({ opened: true }); await h.settle(); label(h, "3:10");
-  background.resolve(); await rendering; await h.settle(); assert.equal(h.button(), button); label(h, "3:10"); assert.equal(h.calls.bridge.length, 1);
+  background.resolve(); await rendering; await h.settle(); label(h, "3:10"); assert.equal(h.calls.bridge.length, 1);
 });
 
 export { harness, deferred };

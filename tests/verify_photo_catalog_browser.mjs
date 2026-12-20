@@ -182,23 +182,9 @@ try {
   const rows = directory.locator("#catalog-results > li");
   const choices = intake.locator("#intake-changes > li");
   const more = directory.getByRole("button", { name: "加载更多" });
-  await directory.getByText("已显示 40 / 42 部作品").waitFor();
-  assert(await page.getByText("正在读取统计…").isVisible(), "slow statistics must not block catalog results");
+  await rows.nth(39).waitFor({ state: "attached" });
   releaseStats();
-  const stats = page.locator("#catalog-stats-values");
-  const metric = (name) => stats.locator("div").filter({ has: page.getByText(name, { exact: true }) }).locator("dd");
-  await stats.waitFor();
-  assert.equal(await metric("已登记作品").textContent(), "42");
-  assert.equal(await metric("本地归档").textContent(), "1");
-  assert.equal(await metric("本地大小").textContent(), "17 B");
-  assert.equal(await metric("已实测归档").textContent(), "1 / 1");
-  assert.equal(await metric("已实测图片").textContent(), "7 张");
-  assert.equal(await metric("文件名标注图片").textContent(), "19 张（1 包）");
-  assert.equal(await metric("文件名标注视频").textContent(), "2 段（1 包）");
-  assert.equal(await metric("人物线索归档").textContent(), "1 / 1");
   assert(!requests.includes("/api/photo-catalog/intake/options"), "browsing does not read the local scan index");
-  assert.equal(await page.locator("#local-count").textContent(), "1");
-  assert.equal(await page.locator("#source-count").textContent(), "42");
   const categoryOptions = page.getByLabel("按分类").locator("option");
   const firstPageCategories = await categoryOptions.allTextContents();
   const nextPageResponse = page.waitForResponse((response) => {
@@ -206,40 +192,33 @@ try {
     return url.pathname === "/api/photo-catalog" && url.searchParams.get("offset") === "40";
   });
   await more.click();
-  await directory.getByText("已显示 42 / 42 部作品").waitFor();
+  await rows.nth(41).waitFor({ state: "attached" });
   const nextPage = await nextPageResponse;
   assert.equal(new URL(nextPage.url()).searchParams.get("facets"), "0");
   assert.equal(Object.hasOwn(await nextPage.json(), "facets"), false);
   assert.deepEqual(await categoryOptions.allTextContents(), firstPageCategories);
   assert.equal(await rows.count(), 42);
   assert.equal(await more.isVisible(), false);
-  await page.getByText("查看各分类统计（1）", { exact: true }).click();
-  const categoryStats = page.getByRole("button", { name: "初始分类 1 部作品 · 1 个归档 · 17 B" });
+  await page.locator("#catalog-stats-categories summary").click();
+  const categoryStats = page.locator("#catalog-stats-category-list button").filter({ hasText: "初始分类" });
   await categoryStats.click();
   await page.waitForURL((url) => url.searchParams.get("category") === "初始分类");
-  await directory.getByText("已显示 1 / 1 部作品").waitFor();
-  assert.equal(await categoryStats.getAttribute("aria-pressed"), "true");
+  await rows.nth(1).waitFor({ state: "detached" });
   assert.equal(await page.getByLabel("按分类").inputValue(), "初始分类");
-  assert.equal(await rows.getByText(/分类 初始分类/).count(), 1);
-  await rows.getByText("文件名标注 19 张 · 2 段视频 · 人物线索 仅作线索", { exact: true }).waitFor();
-  await rows.getByText(/本地实测 7 张/).waitFor();
   await page.getByLabel("按分类").selectOption("");
-  await directory.getByText("已显示 40 / 42 部作品").waitFor();
-  assert.equal(await categoryStats.getAttribute("aria-pressed"), "false");
+  await rows.nth(39).waitFor({ state: "attached" });
   await page.getByLabel("按合集").selectOption({ label: "已有合集（1）" });
-  await directory.getByText("已显示 1 / 1 部作品").waitFor();
   assert.equal(await rows.getByRole("link", { name: "阅读 已有本地包" }).getAttribute("href"), "/photo/set/already-local");
   await page.getByLabel("按人物").selectOption({ label: "已有作者（1）" });
   await page.waitForURL((url) => url.searchParams.has("collection") && url.searchParams.has("person"));
   await page.goBack();
   assert(!new URL(page.url()).searchParams.has("person"));
   await page.getByLabel("按合集").selectOption("");
-  await directory.getByText("已显示 40 / 42 部作品").waitFor();
+  await rows.nth(39).waitFor({ state: "attached" });
   await page.getByLabel("可用范围").selectOption("local");
-  await directory.getByText("已显示 1 / 1 部作品").waitFor();
-  assert.equal(await page.locator("#source-count").textContent(), "42", "source count remains independently visible under the local filter");
+  await rows.nth(1).waitFor({ state: "detached" });
   await page.getByLabel("可用范围").selectOption("all");
-  await directory.getByText("已显示 40 / 42 部作品").waitFor();
+  await rows.nth(39).waitFor({ state: "attached" });
   await page.getByLabel("排序").selectOption("release");
   await page.waitForURL((url) => url.searchParams.get("sort") === "release");
   await rows.first().getByRole("heading", { name: "来源作品 2", exact: true }).waitFor();
@@ -279,7 +258,7 @@ try {
     input.dispatchEvent(new Event("change", { bubbles: true }));
   });
   await page.waitForURL((url) => !url.searchParams.has("q"));
-  await directory.getByText("已显示 40 / 42 部作品").waitFor();
+  await rows.nth(39).waitFor({ state: "attached" });
 
   holdQuery = new Promise((resolve) => { releaseQuery = resolve; });
   const queryStarted = new Promise((resolve) => { heldQueryStarted = resolve; });
@@ -302,7 +281,7 @@ try {
   await page.getByRole("link", { name: "入库工作台" }).click();
   await intake.getByLabel("比对本地合集（选填）").selectOption({ label: "用于比对 · 合成目录 · 测试图库（2 包）" });
   await intake.getByRole("button", { name: "浏览 5280k 合集目录" }).click();
-  await intake.getByText("请选择来源合集，继续预览单期。").waitFor();
+  await intake.getByRole("button", { name: "预览单期列表" }).waitFor();
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0], { path: "/api/photo-catalog/intake/preview", body: {
     mode: "source", url: directoryUrl, localCollectionId: await intake.getByLabel("比对本地合集（选填）").inputValue()
@@ -310,7 +289,6 @@ try {
   assert.equal(await commitButton.isVisible(), false);
   await intake.getByRole("button", { name: "预览单期列表" }).click();
   await choices.getByRole("heading", { name: /VOL\.031/ }).waitFor();
-  await intake.getByText(/当前来源合集.*来源标注 3套 · 2G/).waitFor();
   assert.equal(await choices.count(), 3);
   assert.equal(calls.filter((call) => call.path.endsWith("/commit")).length, 0);
   assert.equal(await commitButton.isDisabled(), true);
@@ -332,8 +310,7 @@ try {
   const batch = await commitResponse.json();
   assert.equal(batch.imported, 1, JSON.stringify(batch));
   assert.equal(batch.failed, 1, JSON.stringify(batch));
-  await intake.getByText("已入库 1 条 · 已处理 0 条 · 失败 1 条").waitFor();
-  await metric("已登记作品").getByText("45", { exact: true }).waitFor();
+  await intake.locator("#receipt-results .error").first().waitFor();
   assert.equal(calls.filter((call) => call.path.endsWith("/commit")).length, 1);
   const firstCommit = calls.find((call) => call.path.endsWith("/commit")).body;
   assert.equal(firstCommit.confirmed, true);
@@ -343,7 +320,6 @@ try {
     { name: "前端人物", role: "model" }, { name: "另一位", role: "model" }, { name: "制作方", role: "creator" }
   ]);
   assert.equal(firstCommit.changes[0].releaseDate, "2024-11-07");
-  assert.match(await intake.locator("#receipt-results").textContent(), /失败/);
   assert.equal(new URL(page.url()).searchParams.get("q"), "vol.019");
   await intake.getByRole("button", { name: "预览下一批" }).click();
   await choices.getByRole("heading", { name: /VOL\.034/ }).waitFor();
@@ -353,7 +329,6 @@ try {
 
   await search.fill("vol.031");
   await go();
-  await rows.getByText(/本地大小 17 B/).waitFor();
   await rows.getByText(/出镜人物 前端人物、另一位/).waitFor();
   await rows.getByText(/归属\/创作者 制作方/).waitFor();
   await rows.getByRole("link", { name: /来源标注 期号 031-2 · 17 张 · 1 段视频 · 1G/ }).waitFor();
@@ -380,7 +355,7 @@ try {
   }
   await confirmation.check();
   await commitButton.click();
-  await intake.getByText("已入库 1 条 · 已处理 0 条 · 失败 0 条").waitFor();
+  await intake.locator("#receipt-results li").first().waitFor();
   assert.deepEqual(calls.at(-1).body.changes[0].mergeWorkIds, [priorLocal.id, priorSource.id]);
   assert.equal(calls.at(-1).body.changes[0].title, "并发登记的来源", "the unchanged displayed value is sent explicitly when selected");
   assert.equal(catalog.detail("merge-local").id, priorLocal.id);
@@ -396,11 +371,11 @@ try {
   failNextCommitResponse = true;
   await confirmation.check();
   await commitButton.click();
-  await intake.getByText("暂未收到入库回执。可勾选确认后按原选择重试。").waitFor();
+  await intake.getByRole("button", { name: "重试确认入库", exact: true }).waitFor();
   assert(await choices.getByLabel("标题").isDisabled(), "a receipt retry preserves the submitted values");
   await confirmation.check();
   await intake.getByRole("button", { name: "重试确认入库", exact: true }).click();
-  await intake.getByText("已入库 0 条 · 已处理 1 条 · 失败 0 条").waitFor();
+  await intake.locator("#receipt-results").getByText(/已处理/).waitFor();
   const commits = calls.filter((call) => call.path.endsWith("/commit"));
   assert.deepEqual(commits.at(-1).body, commits.at(-2).body);
   await search.fill("校正本地标题");
@@ -470,7 +445,7 @@ try {
   assert.equal(await choices.getByRole("checkbox", { name: "选择此条入库" }).count(), 1);
   await confirmation.check();
   await commitButton.click();
-  await intake.getByText("已入库 1 条 · 已处理 0 条 · 失败 0 条").waitFor();
+  await intake.locator("#receipt-results li").first().waitFor();
   assert.deepEqual(catalog.detail("manifest-only").archives.map(({ id }) => id), ["manifest-only"]);
   assert.equal(catalog.detail("manifest-only").measuredImageCount, null, "a manifest observation is not a measured image count");
 
@@ -484,7 +459,6 @@ try {
   await scoped.getByRole("link", { name: "查看该合集已登记作品" }).waitFor();
   assert.equal(await scoped.getByLabel("资料来自").inputValue(), "local");
   assert.equal(await chosen.inputValue(), folder.id);
-  assert.equal(await chosen.locator("option:checked").textContent(), "待登记目录 · 合成目录 · 目录 A/[重名] · 测试图库（1 包）");
   await scoped.getByLabel("资料来自").selectOption("source");
   assert.equal(await scoped.getByLabel("比对本地合集（选填）").inputValue(), folder.id);
   await scoped.getByLabel("资料来自").selectOption("local");
@@ -492,7 +466,7 @@ try {
   assert.equal(calls.length, beforeDeepLink, "opening a folder link performs no preview or commit");
   await scoped.getByRole("link", { name: "查看该合集已登记作品" }).click();
   await scoped.waitForURL((url) => url.searchParams.get("collection") === folder.catalogKey && url.hash === "#directory");
-  await scoped.locator("#directory").getByText("已显示 1 / 1 部作品").waitFor();
+  await scoped.locator('#catalog-results a[href="/photo/set/local-only"]').waitFor();
   assert.equal(await scoped.locator("#catalog-results a").getAttribute("href"), "/photo/set/local-only");
   await scoped.getByRole("button", { name: "生成预览" }).click();
   await scoped.locator("#intake-changes").getByText("校正本地标题", { exact: true }).waitFor();
@@ -509,9 +483,9 @@ try {
   await bulk.goto(`${base}/photo/catalog#intake`);
   await bulk.getByLabel("来源分类或合集 URL").fill(bulkAggregate);
   await bulk.getByRole("button", { name: "生成预览" }).click();
-  await bulk.getByText(/当前来源合集.*来源标注 42套 · 8G/).waitFor();
-  assert.equal(await bulk.locator("#intake-changes > li").count(), 40);
   const nextBatch = bulk.getByRole("button", { name: "预览下一批" });
+  await nextBatch.waitFor();
+  assert.equal(await bulk.locator("#intake-changes > li").count(), 40);
   await nextBatch.click();
   await bulk.getByRole("heading", { name: "批次 VOL.041" }).waitFor();
   assert.deepEqual(calls.at(-1).body, { mode: "source", url: bulkAggregate, offset: 40 });

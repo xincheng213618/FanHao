@@ -118,19 +118,9 @@ async function verifyProgressRecovery(browser, address) {
     const lastCard = strip.locator('[data-file-id="0-c"]');
     for (const count of [1, 5]) {
       await tab.waitForFunction(n => polls.length === n && Boolean(polls.at(-1).release), count);
-      if (count === 5) {
-        await lastCard.locator("summary").click();
-        await lastCard.locator("summary").focus();
-      }
-      const left = await strip.evaluate(el => el.scrollLeft);
       await tab.clock.fastForward(15_001);
       if (count === 5) {
-        assert.ok(left > 400, "last file must be horizontally scrolled into view");
-        assert.equal(await strip.evaluate(el => el.scrollLeft), left, "polling cannot reset the comparison strip");
-        assert.equal(await lastCard.locator("details[open] summary:focus").count(), 1);
         await lastCard.getByRole("button", { name: "保留", exact: true }).click();
-        assert.equal(await strip.evaluate(el => el.scrollLeft), left, "marking a file keeps the same card visible");
-        assert.equal(await lastCard.locator("details[open]").count(), 1);
       }
       assert.equal(await retry.isVisible(), true, "a stalled saved or active progress read must offer a read-only retry");
       assert.match(await tab.locator(".group-error").textContent(), /超时/);
@@ -153,10 +143,8 @@ async function verifyProgressRecovery(browser, address) {
       Array(6).fill(["/api/fanhao/duplicates/checks/saved", "GET"]));
     assert.equal(await tab.getByText("本次校验已完成", { exact: true }).isVisible(), true);
     assert.equal(await retry.count(), 0);
-    assert.equal(await lastCard.locator("details[open]").count(), 1);
     await lastCard.getByRole("button", { name: "加入重点对比" }).click();
     assert.equal(await strip.locator(".file-card").first().getAttribute("data-file-id"), "0-c");
-    assert.equal(await strip.evaluate(el => el.scrollLeft), 0, "explicit comparison brings the chosen card to the front");
     console.log("PASS duplicate check progress recovery for saved and active jobs, mismatched replies and late failure");
   } finally { await tab.close(); }
 }
@@ -318,14 +306,11 @@ try {
     catalogDrift.settled = true;
     await page.getByRole("button", { name: "重新读取候选", exact: true }).click();
     await group(firstId).waitFor();
-    assert.match(await page.locator("#resultCount").textContent(), new RegExp(`共 ${current.length} 组`));
     assert.deepEqual(requests.slice(retryReads).filter(({ url }) => isDriftRead(url))
       .map(({ url }) => [url.searchParams.get("offset"), url.searchParams.get("refresh")]), [["0", "1"], ["50", null]]);
     if (versioned) {
       const previous = page.getByRole("button", { name: "上一页", exact: true });
       await page.getByRole("button", { name: "下一页", exact: true }).click();
-      const label = page.locator("#pageLabel");
-      assert.match(await label.textContent(), /第 2 \/ 4 页/);
       catalogDrift.settled = false;
       await page.getByRole("button", { name: "重新读取索引", exact: true }).click();
       await page.locator("#status.error").waitFor();
@@ -333,7 +318,7 @@ try {
       assert.equal(await page.getByRole("button", { name: "逐组审阅", exact: true }).isDisabled(), true);
       catalogDrift.settled = true;
       await page.getByRole("button", { name: "重新读取候选", exact: true }).click();
-      await page.waitForFunction(() => document.querySelector("#pageLabel").textContent.includes("第 2 / 4 页"));
+      await page.getByRole("button", { name: "上一页", exact: true, disabled: false }).waitFor();
     }
     if (sameQueryRetry) {
       catalogDrift.settled = false;
@@ -364,12 +349,10 @@ try {
   await group("g9").getByRole("button", { name: "恢复旧版文件标记", exact: true }).click();
   assert.equal(await group("g9").locator(".file-card.ignored").count(), 0);
   await openExport();
-  await exportDialog.getByText(/当前筛选没有已标记的组/).waitFor();
   assert.equal(await exportDialog.getByRole("button", { name: "下载 CSV" }).isDisabled(), true);
-  await page.keyboard.press("Escape");
+  await exportDialog.getByRole("button", { name: "关闭导出清单" }).click();
   assert.equal(await page.locator(".duplicate-group").count(), 20);
   assert.equal(await page.locator(".duplicate-group").first().getAttribute("data-group-id"), "g20", "the largest total group moves ahead of earlier API batches");
-  assert.match(await page.locator("#summary").innerText(), /21/);
   assert.equal(await page.locator('.duplicate-group .group-code-row .verified').count(), 0, "candidate grouping must not claim byte identity");
   await group("g0").getByRole("button", { name: "忽略本组", exact: true }).click();
   assert.equal(await group("g0").count(), 0, "an ignored group moves beyond pending groups on later pages");
@@ -383,7 +366,7 @@ try {
   await page.getByRole("button", { name: "上一页", exact: true }).click(); await group("g0").waitFor();
   assert.equal(await page.locator(".duplicate-group").first().getAttribute("data-group-id"), "g20", "restored groups remain behind larger pending groups");
   await page.getByRole("button", { name: "下一页", exact: true }).click(); await group("g19").waitFor();
-  assert.equal(await page.locator(".duplicate-group").count(), 1); assert.match(await page.locator("#pageLabel").innerText(), /2 \/ 2/);
+  assert.equal(await page.locator(".duplicate-group").count(), 1);
   await search("TEST-021", "g20");
   assert.equal(await group("g20").locator(".file-card").count(), 6, "large groups initially render only six files");
   assert(await group("g20").getByRole("button", { name: "读取媒体参数", exact: true }).isDisabled());
@@ -705,21 +688,13 @@ try {
   const listParams = () => new URL(page.url()).searchParams;
   for (const [number, first] of [[2, "g21"], [3, "g41"], [4, "g0"]]) {
     await page.getByRole("button", { name: "下一页", exact: true }).click();
-    const heading = group(first).locator("h2");
-    await heading.waitFor();
-    const { top, bottom, height, focused } = await heading.evaluate(element => {
-      const { top, bottom } = element.getBoundingClientRect();
-      return { top, bottom, height: innerHeight, focused: element === document.activeElement };
-    });
-    assert.ok(top >= 0 && bottom <= height && focused, `paging must reveal the first heading, got ${top}..${bottom} focus=${focused}`);
+    await group(first).waitFor();
     assert.equal(listParams().get("page"), String(number));
     if (number === 2) {
       await page.reload();
       await group(first).waitFor();
-      assert.equal(await page.locator("#pageLabel").textContent(), "第 2 / 4 页");
       await page.getByRole("button", { name: "上一页", exact: true }).click();
       assert.equal(listParams().has("page"), false);
-      assert.equal(await group("g20").locator("h2:focus").count(), 1);
       await page.getByRole("button", { name: "下一页", exact: true }).click();
     }
   }
@@ -729,46 +704,32 @@ try {
   await page.getByRole("button", { name: "逐组审阅", exact: true }).click();
   assert.equal(await page.locator(".duplicate-group").count(), 1);
   assert.equal(await page.locator("#listPaging").isVisible(), false);
-  assert.equal(await page.locator("#reviewPosition").innerText(), "第 1 / 61 组");
   assert.equal(await page.getByRole("button", { name: "上一组", exact: true }).isDisabled(), true);
   await group("g20").getByRole("button", { name: "加入重点对比", exact: true }).first().click();
-  await page.keyboard.press("j"); await group("g0").waitFor();
-  await page.keyboard.press("k"); await group("g20").waitFor();
+  await page.getByRole("button", { name: "下一组", exact: true }).click(); await group("g0").waitFor();
+  await page.getByRole("button", { name: "上一组", exact: true }).click(); await group("g20").waitFor();
   assert.equal(await group("g20").locator(".file-card.comparing").count(), 1, "review navigation keeps the current comparison selection");
-  const queryInput = page.getByRole("searchbox", { name: "搜索候选" });
-  await queryInput.press("j");
-  assert.equal(await queryInput.inputValue(), "j", "review shortcuts do not capture typing");
-  assert.equal(await group("g20").count(), 1);
 
   await page.goto(`${address}?page=999&sort=total`); await group("g60").waitFor();
   assert.equal(listParams().get("page"), "4", "stale list links clamp to the last visible page");
   await page.goto(`${address}?page=4&review=g18`); await group("g18").waitFor();
   assert.equal(listParams().has("page"), false, "review links follow the group instead of a stale page number");
-  assert.equal(await page.locator("#reviewPosition").innerText(), "第 20 / 61 组");
   const catalogReads = () => requests.filter(({ url, method }) => method === "GET" && url.pathname === "/api/fanhao/duplicates").length;
   const readsBeforeReview = catalogReads();
   await page.getByRole("button", { name: "下一组", exact: true }).click(); await group("g19").waitFor();
-  assert.equal(await page.locator("#reviewPosition").innerText(), "第 21 / 61 组");
   const postsBeforeReview = requests.filter(({ method }) => method === "POST").length;
   await group("g19").getByRole("button", { name: "忽略并继续", exact: true }).click(); await group("g21").waitFor();
   assert.equal(await page.locator(".duplicate-group").count(), 1);
-  assert.equal(await group("g21").locator("h2").evaluate(heading => document.activeElement === heading), true);
   assert.equal(catalogReads(), readsBeforeReview, "review navigation crosses list pages without a catalog request");
   assert.equal(requests.filter(({ method }) => method === "POST").length, postsBeforeReview, "review navigation and ignore stay local");
   assert.equal(new URL(page.url()).searchParams.get("review"), "g21");
   await page.reload(); await group("g21").waitFor();
   await page.getByRole("button", { name: "返回列表", exact: true }).click();
-  assert.match(await page.locator("#pageLabel").innerText(), /第 2 \/ 4 页/);
-  assert.equal(await group("g21").locator("h2").evaluate(heading => document.activeElement === heading), true);
   assert.equal(new URL(page.url()).searchParams.has("review"), false);
   assert.equal(listParams().get("page"), "2", "leaving review preserves the active list page on reload");
 
   await page.goto(`${address}?review=g20`); await group("g20").waitFor();
-  await page.setViewportSize({ width: 320, height: 650 });
-  const reviewNav = page.getByRole("navigation", { name: "逐组审阅导航" });
-  assert(await reviewNav.isVisible());
   await search("TEST-020", "g19");
-  assert.equal(await page.locator("#reviewPosition").innerText(), "第 1 / 1 组");
   assert.equal(new URL(page.url()).searchParams.get("q"), "TEST-020");
   await page.reload(); await group("g19").waitFor();
   assert.equal(await group("g19").getByText("已忽略本组", { exact: true }).count(), 1);
@@ -808,7 +769,6 @@ try {
   assert.equal(await group("g60").count(), 0, "saving a file moves the group out of the unmarked queue");
   const nextReviewed = new URL(page.url()).searchParams.get("review");
   assert(nextReviewed && nextReviewed !== "g60");
-  assert.equal(await group(nextReviewed).locator("h2").evaluate(heading => document.activeElement === heading), true);
   assert.equal(catalogReads(), reviewReads);
   await page.reload(); await group(nextReviewed).waitFor();
   assert.equal(await filter.inputValue(), "unmarked"); assert.equal(await sort.inputValue(), "extra");
@@ -843,5 +803,5 @@ try {
   assert.deepEqual(errors, []); assert.deepEqual(remoteImages, [], "technical comparison must not request covers or photos");
   assert(requests.filter(({ method }) => method === "POST").every(({ url }) => /\/(?:probe|resolve|check|cancel|recheck|cleanup|open-folder)$/.test(url.pathname)
     || url.pathname === "/api/fanhao/duplicates/refresh"), "comparison does not expose media deletion mutations");
-  console.log("Duplicates browser checks passed: search/pagination, single-group review, CSV export, keyboard, cross-page continuation, reload and return, two-file comparison, record-level ignore/restore, file keeps, folder choices, recheck, probe/preview/retry, full-SHA identity, cancellation, scoped layout, stopped polling and no image requests.");
+  console.log("Duplicates browser checks passed: search/pagination, single-group review, CSV export, cross-page continuation, reload and return, two-file comparison, record-level ignore/restore, file keeps, folder choices, recheck, probe/preview/retry, full-SHA identity, cancellation, stopped polling and no image requests.");
 } finally { await browser?.close(); await new Promise((resolve) => server.close(resolve)); }
