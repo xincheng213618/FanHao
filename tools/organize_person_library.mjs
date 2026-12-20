@@ -4,7 +4,11 @@ import { spawn } from "node:child_process";
 import { parseArgs } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { attachCoreImageStore } from "../src/platform/server/core-image-store.js";
-import { organizeGroup, saveOrganizationPlan, refreshOrganizationCatalogueSnapshot, syncOrganizationMetadata, reserveOrganizationPaths, releaseOrganizationPaths, cleanupOrganizationSidecars, cleanupOrganizationWorkCovers, setOrganizationFolderReleaseDate } from "../src/modules/fanhao/server/people/person-organization-service.js";
+import {
+  organizeGroup, saveOrganizationPlan, refreshOrganizationCatalogueSnapshot, syncOrganizationMetadata,
+  reserveOrganizationPaths, releaseOrganizationPaths, organizationMetadataSnapshot, reserveOrganizationMetadata,
+  cleanupOrganizationSidecars, cleanupOrganizationWorkCovers, setOrganizationFolderReleaseDate
+} from "../src/modules/fanhao/server/people/person-organization-service.js";
 
 const { values } = parseArgs({ options: { plan: { type: "string" }, db: { type: "string" }, "image-db": { type: "string" } } });
 const planFile = path.resolve(values.plan);
@@ -32,13 +36,50 @@ function runPython(args) {
   });
 }
 
-function runMetadata() {
+async function runMetadata(groups) {
   fs.mkdirSync(taskDir, { recursive: true });
-  return runPython(["tools/fetch_person_organization_metadata.py", "--plan", planFile, "--output", taskDir]);
+  const pendingFile = path.join(taskDir, "pending.json");
+  saveOrganizationPlan(pendingFile, { personId: plan.personId, groups });
+  try { await runPython(["tools/fetch_person_organization_metadata.py", "--plan", pendingFile, "--output", taskDir]); }
+  finally { fs.unlinkSync(pendingFile); }
+}
+
+function finishFolder(group) {
+  const cleaned = cleanupOrganizationWorkCovers(db, group, plan);
+  for (const file of cleaned.removed) console.log(`旧封面已清理：${file}`);
+  for (const file of cleaned.retained) console.log(`WARN 旧封面仍被引用或已改变，保留：${file}`);
+  // Set last: writing or removing sidecars changes the containing directory's mtime.
+  group.releaseDate ||= db.prepare("SELECT release_date FROM works WHERE id = ?").get(group.workId)?.release_date || "";
+  const applied = setOrganizationFolderReleaseDate(group);
+  console.log(applied ? `目录修改日期：${group.code} → ${group.releaseDate} 00:00`
+    : `目录修改日期未调整：${group.code} · 未登记有效发布日期`);
+}
+
+function applyMetadata(group, meta, warnings) {
+  if (meta.metadataError) warnings.push(`${group.code}: 作品资料更新失败 · ${meta.metadataError}`);
+  const coverFile = path.join(taskDir, `${group.localWorkId}.jpg`);
+  const bytes = !meta.coverError && fs.existsSync(coverFile) ? fs.readFileSync(coverFile) : null;
+  syncOrganizationMetadata(db, group, plan, meta, bytes);
+  // Remove the duplicate only after the canonical info.txt has been written.
+  const javdbInfo = path.join(group.target, "javdb-info.txt");
+  if (!meta.metadataError && fs.existsSync(javdbInfo) && fs.lstatSync(javdbInfo).isFile() && !fs.lstatSync(javdbInfo).isSymbolicLink()) fs.unlinkSync(javdbInfo);
+  if (!bytes) warnings.push(`${group.code}: 封面下载失败 · ${meta.coverError || "未生成有效封面文件"}`);
+  const complete = !meta.metadataError && Boolean(bytes);
+  finishFolder({ ...group, metadataDone: complete });
+  group.metadataDone = complete;
+  saveOrganizationPlan(planFile, plan);
+  if (group.metadataDone) {
+    fs.unlinkSync(coverFile);
+    fs.unlinkSync(path.join(taskDir, `${group.localWorkId}.json`));
+  }
+  console.log(`${group.metadataDone ? "资料已更新" : "资料部分更新，失败项待重试"}：${group.code}`);
 }
 
 try {
   const warnings = [];
+  const needsMoves = plan.groups.some((group) => !group.done);
+  // A previous process may have stopped after its last directory checkpoint.
+  if (!needsMoves) releaseOrganizationPaths(db, plan);
   if (plan.refreshMetadata && plan.refreshActorMovies && !plan.actorRefreshDone) {
     console.log("正在更新人物全部作品列表（包含后续分页）");
     plan.actorRefreshStartedAt = new Date().toISOString();
@@ -57,57 +98,58 @@ try {
     plan.metadataVersion = 2;
     saveOrganizationPlan(planFile, plan);
   }
-  if (plan.groups.some((group) => !group.done || (plan.refreshMetadata && !group.metadataDone))) reserveOrganizationPaths(db, plan);
+  if (needsMoves || !plan.refreshMetadata) reserveOrganizationPaths(db, plan);
   plan.status = "running";
   saveOrganizationPlan(planFile, plan);
   for (const group of plan.groups) {
     if (!group.done) await organizeGroup(db, group, plan, planFile);
     console.log(`目录已整理：${group.code}`);
   }
+  if (plan.refreshMetadata) releaseOrganizationPaths(db, plan);
   console.log("PERSON_ORGANIZATION_PATHS_SYNCED");
   if (plan.refreshMetadata) {
     if (plan.refreshActorMovies) {
       refreshOrganizationCatalogueSnapshot(db, plan);
       saveOrganizationPlan(planFile, plan);
     }
-    await runMetadata();
-    for (const group of plan.groups) {
-      if (group.metadataDone) continue;
-      const meta = JSON.parse(fs.readFileSync(path.join(taskDir, `${group.localWorkId}.json`), "utf8"));
-      if (meta.error) { warnings.push(`${group.code}: ${meta.error}`); continue; }
-      if (meta.metadataError) warnings.push(`${group.code}: 作品资料更新失败 · ${meta.metadataError}`);
-      const coverFile = path.join(taskDir, `${group.localWorkId}.jpg`);
-      const bytes = !meta.coverError && fs.existsSync(coverFile) ? fs.readFileSync(coverFile) : null;
-      syncOrganizationMetadata(db, group, plan, meta, bytes);
-      // Remove the duplicate only after the canonical info.txt has been written.
-      const javdbInfo = path.join(group.target, "javdb-info.txt");
-      if (!meta.metadataError && fs.existsSync(javdbInfo) && fs.lstatSync(javdbInfo).isFile() && !fs.lstatSync(javdbInfo).isSymbolicLink()) fs.unlinkSync(javdbInfo);
-      if (!bytes) warnings.push(`${group.code}: 封面下载失败 · ${meta.coverError || "未生成有效封面文件"}`);
-      group.metadataDone = !meta.metadataError && Boolean(bytes);
-      saveOrganizationPlan(planFile, plan);
-      if (group.metadataDone) {
-        if (fs.existsSync(coverFile)) fs.unlinkSync(coverFile);
-        fs.unlinkSync(path.join(taskDir, `${group.localWorkId}.json`));
-      }
-      console.log(`${group.metadataDone ? "资料已更新" : "资料部分更新，失败项待重试"}：${group.code}`);
+    const snapshots = new Map();
+    for (const group of plan.groups.filter((g) => !g.metadataDone)) {
+      try { snapshots.set(group, organizationMetadataSnapshot(db, group)); }
+      catch (error) { warnings.push(`${group.code}: ${error.message}`); }
     }
+    if (snapshots.size) await runMetadata([...snapshots.keys()]);
+    let skipped = 0;
+    for (const [group, snapshot] of snapshots) {
+      const meta = JSON.parse(fs.readFileSync(path.join(taskDir, `${group.localWorkId}.json`), "utf8"));
+      if (meta.skipped) skipped++;
+      if (meta.error) { warnings.push(`${group.code}: ${meta.error}`); continue; }
+      try { reserveOrganizationMetadata(db, plan, group, snapshot); }
+      catch (error) {
+        if (error.statusCode !== 409 && error.code !== "ENOENT") throw error;
+        warnings.push(`${group.code}: ${error.message}`);
+        continue;
+      }
+      try {
+        if (meta.skipped) finishFolder(group);
+        else applyMetadata(group, meta, warnings);
+      }
+      catch (error) {
+        if (error.code !== "ORGANIZATION_METADATA_CONFLICT") throw error;
+        warnings.push(`${group.code}: ${error.message}`);
+      } finally { releaseOrganizationPaths(db, plan); }
+    }
+    if (skipped) warnings.push(`外部访问连续失败，已暂停剩余 ${skipped} 部，网络恢复后可继续整理`);
+    if (plan.obsolete?.length && plan.groups.every((group) => group.metadataDone)) {
+      reserveOrganizationPaths(db, plan);
+    }
+  } else {
+    for (const group of plan.groups) finishFolder(group);
   }
   plan.warnings = warnings;
-  for (const group of plan.groups) {
-    const cleaned = cleanupOrganizationWorkCovers(db, group, plan);
-    for (const file of cleaned.removed) console.log(`旧封面已清理：${file}`);
-    for (const file of cleaned.retained) console.log(`WARN 旧封面仍被引用或已改变，保留：${file}`);
-  }
+  delete plan.error;
   plan.cleanup = cleanupOrganizationSidecars(db, plan);
   for (const file of plan.cleanup.removed) console.log(`遗留资料已清理：${file}`);
   for (const file of plan.cleanup.retained) console.log(`WARN 遗留资料仍被引用、已改变或根目录仍有视频，保留：${file}`);
-  // Set last: writing or removing sidecars changes the containing directory's mtime.
-  for (const group of plan.groups) {
-    group.releaseDate ||= db.prepare("SELECT release_date FROM works WHERE id = ?").get(group.workId)?.release_date || "";
-    const applied = setOrganizationFolderReleaseDate(group);
-    console.log(applied ? `目录修改日期：${group.code} → ${group.releaseDate} 00:00`
-      : `目录修改日期未调整：${group.code} · 未登记有效发布日期`);
-  }
   plan.status = warnings.length ? "error" : "done";
   // Path work is finished even if the external metadata request failed.
   releaseOrganizationPaths(db, plan);

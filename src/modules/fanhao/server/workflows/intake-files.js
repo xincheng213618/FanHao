@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { jasnaProbeFields } from "../../../../../lib/jasna-metadata.js";
 import { splitLocalWorkTitle } from "../../../../../lib/local-work-marker.js";
 import { parseVideoMarkerStem } from "../../../../../lib/video-marker-name.js";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
@@ -237,12 +238,13 @@ export async function sameIntakeFileContent(left, right, { leftSignature, rightS
 export async function probeIntakeVideo(executable, file) {
   try {
     const { stdout } = await runFile(executable, ["-v", "error", "-show_entries",
-      "stream=codec_type,codec_name,width,height:stream_disposition=attached_pic:format=duration", "-of", "json", file],
+      "stream=codec_type,codec_name,width,height:stream_disposition=attached_pic:format=duration:format_tags=comment", "-of", "json", file],
     { windowsHide: true, timeout: 10000, maxBuffer: 256 * 1024 });
     const data = JSON.parse(stdout);
     const video = data.streams?.find((stream) => stream.codec_type === "video" && !stream.disposition?.attached_pic);
     if (!video?.width || !video.height) return null;
     return { width: video.width, height: video.height, videoCodec: video.codec_name || "",
+      ...jasnaProbeFields(data.format, { path: file }),
       audioCodec: data.streams.find((stream) => stream.codec_type === "audio")?.codec_name || "", duration: Number(data.format?.duration) || null };
   } catch { return null; }
 }
@@ -321,14 +323,38 @@ export function nameWithIntakeMarks(file, tags, existing) {
   return `${stem}${editionSuffix({ ltx, u, c })}${quality}${ext}`;
 }
 
-export function nameForIntake(folder, code, title, tags, ext, part = 0) {
+// Inclusive UTF-16 length of the final path, including directories,
+// separators and extension. Keep in sync with tools/repair_long_media_paths.py.
+export const INTAKE_PATH_LIMIT = 240;
+
+export function fitsIntakeName(folder, name, suffixes = []) {
+  const stem = path.parse(name).name;
+  return path.join(folder, name).length <= INTAKE_PATH_LIMIT
+    && suffixes.every((suffix) => path.join(folder, stem + suffix).length <= INTAKE_PATH_LIMIT);
+}
+
+export function compactIntakeName(folder, name, code, suffixes = [], part = 0) {
+  if (!part && fitsIntakeName(folder, name, suffixes)) return name;
+  const { name: base, ext } = path.parse(name);
+  const { stem } = parseVideoMarkerStem(base);
+  const prefix = /^\[A\]\./i.test(base) ? "[A]." : "";
+  const marker = base.slice(stem.length);
+  const compact = prefix + code + (part ? "-CD" + part : "") + marker + ext;
+  if (!code || safeName(code, "") !== code || !fitsIntakeName(folder, compact, suffixes)) {
+    throw intakeError("完整路径超过 240 个字符，请缩短作品目录或字幕后缀", 400);
+  }
+  return compact;
+}
+
+export function nameForIntake(folder, code, title, tags, ext, part = 0, suffixes = [], variant = "") {
   const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const leadingCode = new RegExp("^" + escaped + "(?=$|[ ._\\s-]|\\[A\\.?\\])[ ._\\s-]*", "i");
   const clean = safeName(splitLocalWorkTitle(title, leadingCode).title, "");
-  const suffix = `${part ? `-CD${part}` : ""}${editionSuffix(tags)}${tags.quality4k ? "-4K" : ""}`;
-  const length = Math.min(175, 244 - folder.length - suffix.length - ext.length);
-  if (length < code.length) throw intakeError("目标目录路径过长，请先缩短目录");
-  const stem = safeName(`${code}${clean ? ` ${clean}` : ""}`.slice(0, length), code);
+  const suffix = variant + (part ? "-CD" + part : "") + editionSuffix(tags) + (tags.quality4k ? "-4K" : "");
+  const longest = Math.max(ext.length, ...suffixes.map((side) => side.length));
+  const length = Math.min(175, INTAKE_PATH_LIMIT - path.join(folder, "_").length + 1 - suffix.length - longest);
+  if (length < code.length) throw intakeError("完整路径超过 240 个字符，请缩短作品目录或字幕后缀");
+  const stem = safeName((code + (clean ? " " + clean : "")).slice(0, length).replace(/[\uD800-\uDBFF]$/, ""), code);
   return `${stem}${suffix}${ext.toLowerCase()}`;
 }
 
@@ -446,9 +472,11 @@ async function verifyIntakeCopy(item, copiedHash, onChunk, signal) {
   }
 }
 
-export async function stageIntakeFile(item, persist, onProgress = () => {}, windowsCopy = process.platform === "win32" ? copyWithWindows : null, signal) {
+export async function stageIntakeFile(item, persist, onProgress = () => {},
+  windowsCopy = process.platform === "win32" ? copyWithWindows : null, signal, { verifyExisting = false } = {}) {
   signal?.throwIfAborted();
   if (item.staged && same(signature(lstat(item.temp)), item.staged)) return;
+  const interruptedCopy = verifyExisting && item.tempIdentity && !item.staged;
   if (item.source && !same(signature(regular(item.source)), item.sourceSignature)) throw intakeError("源文件已改变，请重新核对");
   if (!item.tempIdentity) {
     if (item.source) {
@@ -501,6 +529,7 @@ export async function stageIntakeFile(item, persist, onProgress = () => {}, wind
     const matches = item.tempExactIdentity ? same(exactIntakeIdentity(opened), item.tempExactIdentity) : same(identity(opened), item.tempIdentity);
     if (!matches) throw intakeError("暂存文件已被替换");
     if (item.source) {
+      if (Number(opened.nlink) > 1) throw intakeError("暂存文件有多个硬链接，已停止传输，请重新核对");
       let copiedHash;
       let copiedWithHelper = false;
       let reported = 0;
@@ -509,7 +538,11 @@ export async function stageIntakeFile(item, persist, onProgress = () => {}, wind
         onProgress("copy", transferred - reported);
         reported = transferred;
       }
-      if (windowsCopy) {
+      // Only an interrupted job can resume verification. Length alone never authorizes publication.
+      const resume = interruptedCopy && item.tempExactIdentity && Number(opened.size) === item.sourceSignature[2];
+      if (resume) {
+        reportCopy(item.sourceSignature[2]);
+      } else if (windowsCopy) {
         try {
           await windowsCopy(item, reportCopy, signal);
           copiedWithHelper = true;
@@ -521,12 +554,12 @@ export async function stageIntakeFile(item, persist, onProgress = () => {}, wind
           if (!same(identity(regular(item.temp)), item.tempIdentity)) throw intakeError("暂存文件已被替换");
         }
       }
-      if (!copiedWithHelper) {
+      if (!resume && !copiedWithHelper) {
         await handle.truncate(0);
         const hash = createHash("sha256");
         let transferred = 0;
         async function* chunks() {
-        for await (const chunk of fs.createReadStream(item.source, { signal })) {
+          for await (const chunk of fs.createReadStream(item.source, { signal })) {
             hash.update(chunk);
             yield chunk;
             transferred += chunk.length;
@@ -540,9 +573,12 @@ export async function stageIntakeFile(item, persist, onProgress = () => {}, wind
       const tempStat = regular(item.temp);
       if (!same(identity(tempStat), item.tempIdentity)) throw intakeError("暂存文件已被替换");
       const [sourceHash, targetHash] = await verifyIntakeCopy(item, copiedHash, (size) => onProgress("verify", size), signal);
+      signal?.throwIfAborted();
       if (!same(signature(regular(item.source)), item.sourceSignature)) throw intakeError("传输期间源文件被改动，请等下载或其他程序结束后重试");
-      if (sourceHash !== targetHash) throw intakeError("目标盘上的副本与源文件内容不一致，可重试传输");
       if (!same(signature(regular(item.temp)), signature(tempStat))) throw intakeError("校验期间暂存文件被改动，可重试传输");
+      if (sourceHash !== targetHash) {
+        throw Object.assign(intakeError("目标盘上的副本与源文件内容不一致，可重试传输"), { code: "INTAKE_COPY_MISMATCH" });
+      }
       const mtime = new Date(item.sourceSignature[3]);
       await handle.utimes(mtime, mtime);
     } else {

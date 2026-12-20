@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -12,11 +13,12 @@ import { createPersonWorkMatcher, isVrWork, peopleCountChineseSidecar, peopleCou
 import { createLtxCatalogService } from "../src/modules/fanhao/server/catalog/ltx-catalog-service.js";
 import { createCoreLibraryService } from "../src/modules/fanhao/server/library/core-library-service.js";
 import { createLibraryPathServices } from "../src/modules/fanhao/server/library/library-paths.js";
+import { reserveOrganizationPaths } from "../src/modules/fanhao/server/people/person-organization-service.js";
 import { assertWorkTagCorrectionIdle, createWorkLocalMutationService } from "../src/modules/fanhao/server/works/work-local-mutation-service.js";
 import { createSubtitlecatProvider } from "../src/modules/fanhao/server/playback/subtitlecat-provider.js";
 import { createMediaIntakeService } from "../src/modules/fanhao/server/workflows/media-intake-service.js";
 import { intakeLibraryPartGroups } from "../src/modules/fanhao/server/workflows/intake-catalog.js";
-import { classifyIntakeAds, collectIntakeFiles, fetchIntakeMetadataBatch, inside, nameForIntake, stageIntakeFile, signature, videoMarkerName } from "../src/modules/fanhao/server/workflows/intake-files.js";
+import { classifyIntakeAds, collectIntakeFiles, compactIntakeName, fetchIntakeMetadataBatch, fitsIntakeName, inside, nameForIntake, stageIntakeFile, signature, videoMarkerName } from "../src/modules/fanhao/server/workflows/intake-files.js";
 import { routeFileWorkflows, routeVideoMarkers } from "../src/modules/fanhao/server/workflows/routes.js";
 import { createRequestHandler } from "../src/platform/server/http-app.js";
 import { createStaticFileServer } from "../src/platform/server/static-files.js";
@@ -41,6 +43,9 @@ const fixtureChineseSubtitle = [
   "2\n00:15:00,000 --> 00:15:03,000\n这是一条中文测试字幕，我现在可以看到了。",
   "3\n00:29:55,000 --> 00:29:58,000\n请把字幕和这个视频一起放到正确的目录里。"
 ].join("\n\n") + "\n";
+const translatedSrt = fixtureChineseSubtitle
+  .replace("00:00:01,000 --> 00:00:04,000", "00:00:01.000->00:00:04.000")
+  .replace("00:15:00,000 --> 00:15:03,000", "00：15：00.000-> 00：15：03.0\u200b00");
 let indexReads = 0, intakeSearches = 0, browser, server;
 let accessMode = "local";
 const bytes = (file) => fs.readFileSync(file, "utf8");
@@ -81,10 +86,23 @@ function oldVideo(id, code, marker, contents, actorDir = actor, folderPrefix = "
   return file;
 }
 
+function sharedVideo(folder, code, suffix = "", flat = false) {
+  const { id } = db.prepare(`SELECT max(n)+1 AS id FROM (
+    SELECT max(id) n FROM works UNION ALL SELECT max(id) FROM local_works UNION ALL SELECT max(id) FROM local_files
+  )`).get();
+  const file = write(path.join(folder, code + suffix + ".mp4"), "fixture library 1080p");
+  db.prepare("INSERT INTO works(id,code,code_search,title,source) VALUES(?,?,?,?,'fixture')").run(id, code, code.replace("-", "").toLowerCase(), code);
+  db.prepare("INSERT INTO local_works(id,work_id,local_path) VALUES(?,?,?)").run(id, id, flat ? file : folder);
+  db.prepare("INSERT INTO local_files(id,work_id,local_work_id,file_id,file_type,file_path,name,size) VALUES(?,?,?,?,'video',?,?,?)")
+    .run(id, id, id, "shared-" + id, file, path.basename(file), fs.statSync(file).size);
+  return { id, file };
+}
+
 const snapshotItem = { title: "LTX fixture title", title_zh: "Translated title", actors: ["Fixture Person"], links: [] };
 const restoredName = "ABC-943_restored.mp4";
 const restoredLink = `ed2k://|file|${restoredName}|${Buffer.byteLength("fixture incoming 1080p")}|00112233445566778899aabbccddeeff|/`;
 const directSubtitle = "https://www.subtitlecat.com/subs/1/ABC-943-zh-CN.srt";
+const datedSubtitle = "https://www.subtitlecat.com/subs/1/" + encodeURIComponent("IPZZ-048 [zh-TW] (2023)-zh-CN.srt");
 const mismatchedSubtitle = "https://www.subtitlecat.com/subs/1/ABC-999-zh-CN.srt";
 const fallbackCode = "ABC-946", brokenSubtitle = `https://www.subtitlecat.com/subs/1/${fallbackCode}-zh-CN.srt`;
 const fixtureAss = ["[Script Info]", "ScriptType: v4.00+", "[Events]",
@@ -99,16 +117,16 @@ const { findIntakeMetadata } = createLtxCatalogService({ snapshotPath: write(pat
   schema_version: 1, items: [{ ...snapshotItem, code: "ABC-937" }, { ...snapshotItem, code: "ABC-938" }, { ...snapshotItem, code: "ABC-0938" },
     { ...snapshotItem, code: "ABC-943", subtitle: directSubtitle, links: [restoredLink] }, { ...snapshotItem, code: "ABC-944", subtitle: mismatchedSubtitle },
     { ...snapshotItem, code: batchCode, subtitle: batchSubtitle }, { ...snapshotItem, code: correctedCode, subtitle: correctedSubtitle },
-    { ...snapshotItem, code: fallbackCode, subtitle: brokenSubtitle }]
+    { ...snapshotItem, code: "IPZZ-048", subtitle: datedSubtitle }, { ...snapshotItem, code: fallbackCode, subtitle: brokenSubtitle }]
 })) });
 const subtitleRequests = [];
 const directProvider = createSubtitlecatProvider({ fetchImpl: async (url) => {
   if (url === brokenSubtitle) return new Response("<html>Unavailable</html>", { headers: { "Content-Type": "text/html" } });
-  if (url === batchSubtitle || url === correctedSubtitle) return new Response(fixtureChineseSubtitle, { headers: { "Content-Type": "application/x-subrip" } });
+  if ([batchSubtitle, correctedSubtitle, datedSubtitle].includes(url)) return new Response(fixtureChineseSubtitle, { headers: { "Content-Type": "application/x-subrip" } });
   assert([directSubtitle, mismatchedSubtitle].includes(url));
   subtitleRequests.push(url);
   if (subtitleRequests.length === 1) return new Response("temporary outage", { status: 503 });
-  return new Response(fixtureChineseSubtitle, { headers: { "Content-Type": "application/x-subrip" } });
+  return new Response(translatedSrt, { headers: { "Content-Type": "application/x-subrip" } });
 } });
 let resolveIntakeWork = () => null;
 const batchMetadataCalls = [];
@@ -138,7 +156,7 @@ const serviceOptions = { getDb: () => db, resolveWork: (id) => resolveIntakeWork
         return { bytes: Buffer.from(fixtureAss), name: `${fallbackCode}-2-en.ass`, language: "en" };
       }
       assert.deepEqual([resultId, fileId], ["fixture-subtitle", "fixture-zh-cn"]);
-      return { bytes: Buffer.from(fixtureChineseSubtitle), name: "ABC-935-zh-CN.srt", language: "zh-CN" };
+      return { bytes: Buffer.from(translatedSrt), name: "ABC-935-zh-CN.srt", language: "zh-CN" };
     }
   },
   searchRoots: async () => { intakeSearches++; return [outside, library]; },
@@ -150,7 +168,7 @@ const serviceOptions = { getDb: () => db, resolveWork: (id) => resolveIntakeWork
     const contents = bytes(file);
     if (contents.includes("unreadable metadata")) return null;
     const fourK = contents.includes("2160p");
-    const duration = Number(/duration=(\d+)/.exec(contents)?.[1] || 1800);
+    const duration = Number(/duration=(\d+(?:\.\d+)?)/.exec(contents)?.[1] || 1800);
     return { width: fourK ? 3840 : 1920, height: fourK ? 2160 : 1080, duration, videoCodec: "h264", audioCodec: "aac" };
   },
   fetchMetadata: async (code, detailUrl) => {
@@ -175,13 +193,105 @@ const serviceOptions = { getDb: () => db, resolveWork: (id) => resolveIntakeWork
 };
 const service = createMediaIntakeService(serviceOptions);
 
-async function settle(job, owner = service) {
-  for (let i = 0; i < 160; i += 1) {
-    const current = owner.detail(job.id);
+async function settle(job, owner = service, { expectedAttempts = 1 } = {}) {
+  let current;
+  for (let i = 0; i < 160 * expectedAttempts; i += 1) {
+    current = owner.detail(job.id);
     if (!current.active) return current;
     await delay(30);
   }
-  throw new Error("Intake did not settle");
+  throw new Error(`Intake did not settle (state=${current?.state}, phase=${current?.progress?.phase || "none"})`);
+}
+
+async function verifyExistingNetworkFolder() {
+  const originalShare = "\\\\fixture\\old-library";
+  let share = originalShare, capacity = 100n;
+  const network = createMediaIntakeService({ ...serviceOptions, targetShare: () => share,
+    targetDevice: (folder) => fs.statSync(folder).dev, targetCapacity: () => capacity });
+  const readPlan = (id) => JSON.parse(db.prepare("SELECT plan_json FROM media_intake_jobs WHERE id=?").get(id).plan_json);
+  const saveBlocked = (id, plan) => db.prepare("UPDATE media_intake_jobs SET state='blocked',plan_json=? WHERE id=?")
+    .run(JSON.stringify(plan), id);
+  async function changedDevice(number, action = "replace") {
+    const code = `NET-${number}`, oldId = 50000 + 10 * number;
+    const old = oldVideo(oldId, code, "-LTX", "old library video");
+    const input = source(code + ".mkv");
+    const job = await network.prepare({ action, path: input, oldId });
+    const plan = readPlan(job.id);
+    const previous = plan.folderIdentity[0] + 1;
+    const file = plan.old || plan.retained;
+    file.signature[0] = plan.folderIdentity[0] = previous;
+    file.libraryExactIdentity[0] = plan.folderExactIdentity[0] = String(previous);
+    return { input, old, job, plan };
+  }
+  try {
+    for (const [number, action] of [[701, "replace"], [702, "keep"]]) {
+      const { input, old, job, plan } = await changedDevice(number, action);
+      saveBlocked(job.id, plan);
+      network.run(job.id);
+      const result = await settle(job, network);
+      assert.equal(result.state, "completed", result.error);
+      assert.equal(bytes(result.target), "fixture incoming 1080p");
+      assert.equal(fs.existsSync(old), action === "keep");
+      assert(!fs.existsSync(input));
+    }
+    // Legacy plans have a queued disk and numeric IDs only. Model safe SMB IDs even on high-inode NTFS hosts.
+    const legacy = await changedDevice(712);
+    const { plan, job, old } = legacy;
+    plan.disk = plan.libraryDisk;
+    delete plan.libraryDisk;
+    delete plan.folderExactIdentity;
+    delete plan.old.libraryExactIdentity;
+    plan.folderIdentity[1] = 101;
+    plan.old.signature[1] = 102;
+    saveBlocked(job.id, plan);
+    const nativeLstat = fs.lstatSync;
+    fs.lstatSync = (file, options) => {
+      const stat = nativeLstat(file, options);
+      const ino = file === old ? 102 : file === plan.folder ? 101 : 0;
+      if (stat && ino) stat.ino = options?.bigint ? BigInt(ino) : ino;
+      return stat;
+    };
+    try {
+      share = "\\\\fixture\\different";
+      assert.throws(() => network.run(job.id), /目标网络共享已改变/);
+      share = originalShare;
+      network.run(job.id);
+      const result = await settle(job, network);
+      assert.equal(result.state, "completed", result.error);
+      assert.equal(bytes(result.target), "fixture incoming 1080p");
+      assert(!fs.existsSync(old));
+    } finally { fs.lstatSync = nativeLstat; }
+    for (const [index, change] of ["folder", "file", "mtime", "capacity", "share", "local", "staged", "index", "unsafe"].entries()) {
+      const { input, old, job, plan } = await changedDevice(703 + index);
+      if (change === "folder") plan.folderExactIdentity[1] = "1";
+      if (change === "file") plan.old.libraryExactIdentity[1] = "1";
+      if (change === "mtime") plan.old.signature[3]--;
+      if (change === "capacity") capacity++;
+      if (change === "share") share = "\\\\fixture\\different";
+      if (change === "local") { share = ""; delete plan.libraryDisk; }
+      if (change === "staged") plan.files[0].tempIdentity = [plan.folderIdentity[0], 123];
+      if (change === "index") plan.localId = -1;
+      if (change === "unsafe") {
+        plan.disk = plan.libraryDisk;
+        delete plan.libraryDisk;
+        delete plan.old.libraryExactIdentity;
+        plan.old.signature[1] = Number.MAX_SAFE_INTEGER + 1;
+      }
+      saveBlocked(job.id, plan);
+      if (change === "share") assert.throws(() => network.run(job.id), /目标网络共享已改变/);
+      else {
+        network.run(job.id);
+        assert.equal((await settle(job, network)).state, "blocked", change);
+      }
+      assert.deepEqual(readPlan(job.id).folderIdentity, plan.folderIdentity, change);
+      assert.equal(bytes(old), "old library video");
+      assert.equal(bytes(input), "fixture incoming 1080p");
+      assert(!fs.existsSync(plan.files[0].temp) && !fs.existsSync(plan.files[0].target));
+      share = originalShare;
+      capacity = 100n;
+      network.cancel(job.id);
+    }
+  } finally { await network.close(); }
 }
 
 async function verifyPrepareReplay() {
@@ -317,32 +427,229 @@ async function verifyPrepareReplay() {
   }
 }
 
-async function verifySubtitleIndexRefresh() {
+async function verifyIntakeLibraryRefresh(address, useIntake) {
+  const workId = 71001;
+  const old = oldVideo(workId, "RFH-711", "", "retained fixture");
+  const incomingFile = source("RFH-711.mp4", "published fixture");
+  const pair = oldVideo(71002, "RFH-712", "", "discarded pair");
+  const incomingPair = source("RFH-712.mp4");
+  let store, intake, fail = "null", refreshes = 0, favorites = 0, volumeChecks = 0;
+  const open = () => {
+    store = new DatabaseSync(path.join(root, "fixture.sqlite"));
+    intake = createMediaIntakeService({ ...serviceOptions, getDb: () => store, subtitleProvider: {},
+      targetDevice(folder) { volumeChecks++; return serviceOptions.targetDevice(folder); },
+      onIndexChanged() {
+        refreshes++;
+        if (fail === "null") return null;
+        if (fail === "throw") throw new Error("private fixture error");
+      },
+      markFavorite(id) { assert.equal(id, workId); favorites++; }
+    });
+    useIntake(intake);
+  };
+  const close = async () => { await intake.close(); store.close(); };
+  const restart = async () => { await close(); open(); intake.start(); };
+  const pending = { state: "pending", pending: true }, current = { state: "current", pending: false };
+  const expectPending = async job => {
+    const receipt = await settle(job, intake);
+    assert.equal(receipt.state, "committed");
+    assert.deepEqual(receipt.libraryRefresh, pending);
+    assert.match(receipt.error, /馆藏刷新失败/);
+    assert(!receipt.error.includes("private fixture error"));
+    return receipt;
+  };
+  open();
+  try {
+    const upload = await intake.prepare({ action: "keep", path: incomingFile, oldId: workId, tags: { a: true } });
+    const refreshUrl = `${address}/api/fanhao/file-workflows/intake/jobs/${upload.id}/refresh`;
+    const postRefresh = () => fetch(refreshUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal((await postRefresh()).status, 409);
+    const published = await expectPending(intake.run(upload.id));
+    assert.equal((await fetch(refreshUrl, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ discardDecision: {} }) })).status, 400);
+    assert.equal(refreshes, 1);
+    assert(!fs.existsSync(incomingFile));
+    assert.equal(bytes(published.target), "published fixture");
+    const files = () => db.prepare("SELECT * FROM local_files WHERE work_id=? ORDER BY id").all(workId);
+    const savedFiles = files();
+    assert.equal(savedFiles.length, 2);
+    write(incomingFile, "new file in old location");
+    await restart();
+    assert.deepEqual(intake.list().find(job => job.id === upload.id).libraryRefresh, pending);
+    accessMode = "lan";
+    assert.equal((await postRefresh()).status, 403);
+    accessMode = "local";
+    assert.equal((await fetch(refreshUrl)).status, 404);
+    assert.equal(refreshes, 1, "opening the task list must not retry a refresh");
+    fail = "throw";
+    await expectPending(intake.refresh(upload.id));
+    assert.equal(favorites, 0);
+    fail = "";
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(8000);
+    try {
+      const writes = [];
+      page.on("request", request => { if (request.method() !== "GET") writes.push(request.url()); });
+      await page.goto(`${address}/fanhao/file-workflows/intake`);
+      const task = page.locator("#tasks .task").filter({ hasText: upload.id });
+      const refresh = task.getByRole("button", { name: "仅刷新馆藏", exact: true });
+      await refresh.waitFor();
+      assert.match(await task.textContent(), /不会再次入库、移动或删除文件/);
+      assert.deepEqual(await task.locator("button").allTextContents(), ["仅刷新馆藏"]);
+      await refresh.evaluate(button => { button.click(); button.click(); });
+      await task.getByRole("button", { name: "继续设置 A 标记", exact: true }).waitFor();
+      assert.match(await task.textContent(), /可能会重命名作品目录/);
+      assert.deepEqual(writes, [refreshUrl]);
+    } finally { await page.close(); }
+    const markedLater = await settle(upload, intake);
+    assert.deepEqual(markedLater.libraryRefresh, current);
+    assert.equal(markedLater.favoritePending, true);
+    assert.equal(markedLater.state, "committed");
+    await restart();
+    assert.equal(intake.refresh(upload.id).favoritePending, true);
+    assert.equal(favorites, 0, "a refresh-only request must not rename the directory");
+    assert.equal((await settle(intake.run(upload.id), intake)).state, "completed");
+    assert.equal(favorites, 1);
+    assert.equal(refreshes, 3);
+    assert.deepEqual(files(), savedFiles);
+    assert.equal(bytes(incomingFile), "new file in old location");
+    assert.equal(bytes(old), "retained fixture");
+
+    const video = resolveIntakeWork(String(workId)).videos.find(item => item.path === published.target);
+    const single = await intake.prepare({ action: "discardLibraryVideo", workId: String(workId), videoId: video.id,
+      path: video.path, size: video.size, modifiedAt: video.modifiedAt });
+    const both = await intake.prepare({ action: "discardBoth", path: incomingPair, oldId: 71002,
+      sourceSignature: signature(fs.statSync(incomingPair)), oldSignature: signature(fs.statSync(pair)) });
+    fail = "throw";
+    await expectPending(intake.run(single.id));
+    fail = "null";
+    await expectPending(intake.run(both.id));
+    assert(!fs.existsSync(video.path) && !fs.existsSync(pair) && !fs.existsSync(incomingPair));
+    assert.equal(files().length, 1);
+    const sentinels = [single, both].map(job => {
+      const plan = JSON.parse(db.prepare("SELECT plan_json FROM media_intake_jobs WHERE id=?").get(job.id).plan_json);
+      assert.equal(plan.cleaned, true);
+      const trash = plan.sourceTrash || plan.libraryRemoval.incoming[0].quarantine;
+      assert(!fs.existsSync(trash));
+      return write(trash, "unrelated quarantine file");
+    });
+    await restart();
+    fail = "";
+    for (const job of [single, both]) {
+      assert.deepEqual(intake.detail(job.id).libraryRefresh, pending);
+      assert((job === single ? intake.refresh(job.id) : intake.run(job.id)).active);
+      assert(intake.refresh(job.id).active);
+      const done = await settle(job, intake);
+      assert.equal(done.state, "completed");
+      assert.deepEqual(done.libraryRefresh, current);
+      assert.equal(intake.refresh(job.id).active, false);
+    }
+    assert.equal(refreshes, 7, "replaying completed receipts must not trigger another refresh");
+    // Upgrade from the release that recorded this failure only in finishDiscard.
+    // Exercise the actual stored single-video and paired deletion plans.
+    const legacyFailure = "删除已写入数据库，馆藏刷新失败，可重试收尾";
+    const upgrade = store.prepare(`UPDATE media_intake_jobs SET state='committed',error=?,
+      plan_json=json_remove(plan_json,'$.cleaned','$.libraryRefreshed') WHERE id=?`);
+    for (const job of [single, both]) {
+      upgrade.run("文件操作失败", job.id);
+      assert.throws(() => intake.refresh(job.id), /尚未完成文件收尾/);
+      upgrade.run(legacyFailure, job.id);
+      store.prepare("UPDATE media_intake_jobs SET plan_json=json_set(plan_json,'$.cleaned',json('false')) WHERE id=?").run(job.id);
+      assert.throws(() => intake.refresh(job.id), /尚未完成文件收尾/);
+      upgrade.run(legacyFailure, job.id);
+      store.prepare("UPDATE media_intake_jobs SET plan_json=json_set(plan_json,'$.libraryRefreshed',json('false')) WHERE id=?").run(job.id);
+      assert.throws(() => intake.refresh(job.id), /尚未完成文件收尾/);
+      upgrade.run(legacyFailure, job.id);
+      const original = store.prepare("SELECT result_json FROM media_intake_jobs WHERE id=?").get(job.id).result_json;
+      const saveResult = store.prepare("UPDATE media_intake_jobs SET result_json=? WHERE id=?");
+      for (const wrong of [{ discarded: false }, { workId: -1 }, job === single ? { videoId: "other" } : { localId: -1 }]) {
+        saveResult.run(JSON.stringify({ ...JSON.parse(original), ...wrong }), job.id);
+        assert.throws(() => intake.refresh(job.id), /尚未完成文件收尾/);
+      }
+      saveResult.run(original, job.id);
+    }
+    await restart();
+    const readPlan = store.prepare("SELECT plan_json FROM media_intake_jobs WHERE id=?");
+    for (const job of [single, both]) {
+      assert.deepEqual(intake.list().find(row => row.id === job.id).libraryRefresh, pending);
+      assert.equal(JSON.parse(readPlan.get(job.id).plan_json).cleaned, undefined, "listing never rewrites legacy plans");
+      assert.equal((await settle(intake.refresh(job.id), intake)).state, "completed");
+      assert.equal(JSON.parse(readPlan.get(job.id).plan_json).cleaned, true);
+    }
+    assert.equal(refreshes, 9);
+    for (const file of sentinels) assert.equal(bytes(file), "unrelated quarantine file");
+    assert.equal(bytes(old), "retained fixture");
+
+    // A legacy receipt may no longer carry transfer signatures. Another live
+    // task with the same code must keep its claim while this one refreshes.
+    const legacy = randomUUID(), live = randomUUID(), date = new Date().toISOString();
+    const legacyPlan = { action: "new", code: "RFH-713", source: incomingFile, cleaned: true };
+    const seed = store.prepare(`INSERT INTO media_intake_jobs(id,state,plan_json,owner,created_at,updated_at)
+      VALUES(?,'committed',?,?,?,?)`);
+    const liveOwner = `${process.pid}:active-fixture`;
+    seed.run(live, JSON.stringify(legacyPlan), liveOwner, date, date);
+    seed.run(legacy, JSON.stringify({ ...legacyPlan, files: [{ source: incomingFile }] }), "", date, date);
+    const priorChecks = volumeChecks;
+    assert(intake.refresh(live).active);
+    assert.deepEqual((await settle(intake.refresh(legacy), intake)).libraryRefresh, current);
+    assert.equal(volumeChecks, priorChecks);
+    assert.equal(refreshes, 10);
+    assert.equal(store.prepare("SELECT owner FROM media_intake_jobs WHERE id=?").get(live).owner, liveOwner);
+    store.prepare("UPDATE media_intake_jobs SET owner='' WHERE id=?").run(live);
+    assert.equal((await settle(intake.refresh(live), intake)).state, "completed");
+    assert.equal(refreshes, 11);
+    console.log("media intake refresh: reopen, retries, favorite continuation and deletion receipts verified");
+  } finally {
+    accessMode = "local";
+    useIntake(service);
+    await close();
+  }
+}
+
+async function verifySubtitleIndexRefresh(address, useIntake) {
   const workId = 40001, code = "ABC-970";
   const video = oldVideo(workId, code, "", "fixture indexed video");
   const input = { path: video, code, subtitleMode: true };
   const request = { ...input, name: `${code}.zh-CN.srt`, contentBase64: Buffer.from(fixtureChineseSubtitle).toString("base64") };
   const subtitles = db.prepare("SELECT file_path FROM local_files WHERE local_work_id=? AND file_type='info'");
-  let visible = [], refreshes = 0, failNextRefresh = true;
-  const intake = createMediaIntakeService({ ...serviceOptions, onIndexChanged() {
-    refreshes += 1;
-    if (failNextRefresh) {
-      failNextRefresh = false;
-      return null;
-    }
-    visible = subtitles.all(workId).map(({ file_path }) => file_path);
-  } });
+  const dbPath = path.join(root, "fixture.sqlite"), api = address + "/api/fanhao/file-workflows/intake/";
+  const retry = (revision, extra) => fetch(api + "subtitle-refresh", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ revision, ...extra })
+  });
+  let store, intake, visible = [], refreshes = 0, failNextRefresh = true, throwOnRefresh = false, opens = 0;
+  const open = () => {
+    store = new DatabaseSync(dbPath);
+    intake = createMediaIntakeService({ ...serviceOptions, dbPath, getDb: () => { opens++; return store; }, subtitleProvider: {},
+      onIndexChanged() {
+        refreshes++;
+        if (throwOnRefresh) throw new Error("private subtitle fixture failure");
+        if (failNextRefresh) { failNextRefresh = false; return null; }
+        visible = subtitles.all(workId).map(({ file_path }) => file_path);
+      }
+    });
+    useIntake(intake);
+  };
+  const close = async () => { await intake.close(); store.close(); };
+  const restart = async () => { await close(); open(); };
+  const status = () => intake.config().subtitleLibraryRefresh;
+  open();
   try {
+    const previous = status().revision;
     const imported = await intake["subtitle-import"](request);
     assert.equal(imported.created, true);
     assert.equal(bytes(imported.path), fixtureChineseSubtitle);
     assert.equal(subtitles.all(workId).length, 1);
     assert.deepEqual(visible, []);
     assert.equal(refreshes, 1);
+    assert.equal(imported.libraryRefresh.pending, true);
+    assert.equal(imported.libraryRefresh.revision, previous + 1);
+    assert.equal(imported.libraryRefresh.reference, "字幕保存");
 
     const replay = await intake["subtitle-import"](request);
     assert.equal(replay.path, imported.path);
     assert.equal(replay.created, false);
+    assert.equal(replay.libraryRefresh.pending, false);
+    assert.equal(replay.libraryRefresh.revision, imported.libraryRefresh.revision);
     assert.equal(subtitles.all(workId).length, 1);
     assert.deepEqual(visible, [imported.path], "replaying an indexed subtitle retries a failed catalog refresh");
     await intake["subtitle-import"](request);
@@ -350,6 +657,8 @@ async function verifySubtitleIndexRefresh() {
 
     failNextRefresh = true;
     const removed = await intake["subtitle-remove"]({ ...input, name: imported.name });
+    assert.equal(removed.libraryRefresh.revision, previous + 2);
+    assert.equal(removed.libraryRefresh.pending, true);
     assert.equal(bytes(removed.backupPath), fixtureChineseSubtitle);
     assert.equal(fs.existsSync(imported.path), false);
     assert.equal(subtitles.all(workId).length, 0);
@@ -358,17 +667,222 @@ async function verifySubtitleIndexRefresh() {
     for (let attempt = 0; refreshes < 4 && attempt < 100; attempt += 1) await delay(30);
     assert.deepEqual(visible, [], "a committed removal becomes visible without repeating the file operation");
     assert.equal(refreshes, 4);
+    assert.equal(status().pending, false);
 
     failNextRefresh = true;
     assert.equal((await intake["subtitle-import"](request)).created, true);
+    const pending = status();
+    assert.equal(pending.pending, true);
+    assert.equal(pending.revision, previous + 3);
     intake.beginStop();
+    assert.throws(() => intake["subtitle-refresh"]({ revision: pending.revision }), { statusCode: 503 });
     await delay(1100);
     assert.equal(refreshes, 5, "stopping the intake service cancels its scheduled refresh");
     assert.equal(subtitles.all(workId).length, 1);
+    await restart();
+    const initialOpens = opens;
+    assert.deepEqual((await (await fetch(api + "config")).json()).subtitleLibraryRefresh, pending);
+    accessMode = "lan";
+    assert.equal((await retry(pending.revision)).status, 403);
+    accessMode = "local";
+    assert.equal((await fetch(api + "subtitle-refresh")).status, 404);
+    for (const invalid of [undefined, null, "1", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal((await retry(invalid)).status, 400);
+    }
+    assert.equal((await retry(pending.revision, { name: imported.name })).status, 400);
+    assert.deepEqual((await (await retry(removed.libraryRefresh.revision)).json()).libraryRefresh, pending);
+    assert.equal(opens, initialOpens, "reading or rejecting a stale request must not open a writable database");
+    assert.equal(refreshes, 5);
+    const original = signature(fs.statSync(imported.path)), backup = signature(fs.statSync(removed.backupPath));
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    try {
+      page.setDefaultTimeout(8000);
+      await page.route("**/api/library", route => route.fulfill({ json: { totals: { works: 0 }, people: [] } }));
+      await page.route("**/api/works?*", route => route.fulfill({ json: { works: [], total: 0 } }));
+      const requests = [];
+      page.on("request", request => {
+        if (request.method() === "POST" && request.url().includes("/intake/subtitle-")) requests.push(request.url());
+      });
+      const desk = address + "/fanhao/file-workflows/intake";
+      const notice = page.locator("#subtitleRefreshNotice"), button = notice.getByRole("button", { name: "仅刷新馆藏" });
+      throwOnRefresh = true;
+      await page.goto(desk);
+      await page.route(api + "subtitle-refresh", route => route.fulfill({
+        json: { libraryRefresh: { state: "unavailable", pending: false, revision: 0 } }
+      }), { times: 1 });
+      await button.click();
+      await notice.filter({ hasText: "暂不可读" }).waitFor();
+      assert(await button.isEnabled());
+      await button.evaluate(control => { control.click(); control.click(); });
+      await notice.filter({ hasText: "馆藏刷新失败" }).waitFor();
+      assert.equal(refreshes, 6);
+      assert.deepEqual(status(), pending);
+      throwOnRefresh = false;
+      await page.goto(desk + "?mode=subtitle");
+      await button.click();
+      await notice.waitFor({ state: "hidden" });
+      assert.deepEqual(requests, Array(3).fill(api + "subtitle-refresh"));
+      assert.equal((await (await retry(pending.revision)).json()).libraryRefresh.pending, false);
+      assert.equal(refreshes, 7);
+      assert.deepEqual(signature(fs.statSync(imported.path)), original);
+      assert.deepEqual(signature(fs.statSync(removed.backupPath)), backup);
+
+      // An indexed removal reports pending immediately. Its one automatic
+      // retry updates the existing notice without another file request.
+      await page.locator("#filePicker").setInputFiles(video);
+      failNextRefresh = true;
+      const removal = page.waitForResponse(api + "subtitle-remove");
+      await page.getByRole("button", { name: "移除外挂 " + imported.name, exact: true }).click();
+      const receipt = await (await removal).json();
+      assert.equal(receipt.libraryRefresh.pending, true);
+      await notice.waitFor();
+      await notice.waitFor({ state: "hidden" });
+      assert.equal(bytes(receipt.backupPath), fixtureChineseSubtitle);
+      assert(!fs.existsSync(imported.path));
+      assert.equal(refreshes, 9);
+      assert.equal(requests.filter(url => url.endsWith("/subtitle-remove")).length, 1);
+    } finally { await page.close(); }
+
+    const copyVideo = source(code + ".mp4"), copySidecar = source(code + ".zh-CN.srt", fixtureChineseSubtitle);
+    const copy = { path: copyVideo, code, name: path.basename(copySidecar), oldId: workId,
+      sourceSignature: signature(fs.statSync(copyVideo)), oldSignature: signature(fs.statSync(video)) };
+    const refuseReceipt = () => store.exec(`CREATE TEMP TRIGGER fail_subtitle_receipt BEFORE UPDATE OF revision
+      ON library_refresh_receipts WHEN NEW.scope='intake-subtitles'
+      BEGIN SELECT RAISE(ABORT,'fixture receipt rejected'); END`);
+    const previousRemoval = status();
+    refuseReceipt();
+    await assert.rejects(intake["subtitle-copy"](copy), /fixture receipt rejected/);
+    assert.equal(subtitles.all(workId).length, 0);
+    assert.deepEqual(status(), previousRemoval);
+    store.exec("DROP TRIGGER fail_subtitle_receipt");
+    throwOnRefresh = true;
+    const copied = await intake["subtitle-copy"](copy);
+    assert.equal(copied.libraryRefresh.pending, true);
+    assert.equal(copied.libraryRefresh.revision, previousRemoval.revision + 1);
+    assert.equal(copied.libraryRefresh.reference, "字幕复制");
+    assert.equal(bytes(copied.path), fixtureChineseSubtitle);
+    const remove = { ...input, name: copied.name };
+    refuseReceipt();
+    await assert.rejects(intake["subtitle-remove"](remove), /fixture receipt rejected/);
+    assert.equal(subtitles.all(workId).length, 1);
+    assert.equal(bytes(copied.path), fixtureChineseSubtitle);
+    assert.deepEqual(status(), copied.libraryRefresh);
+    store.exec("DROP TRIGGER fail_subtitle_receipt");
+    const discarded = await intake["subtitle-remove"](remove);
+    assert.equal(discarded.libraryRefresh.revision, copied.libraryRefresh.revision + 1);
+    await restart();
+    const before = refreshes;
+    assert.deepEqual((await (await retry(copied.libraryRefresh.revision)).json()).libraryRefresh, discarded.libraryRefresh);
+    assert.equal(refreshes, before);
+    throwOnRefresh = false;
+    write(copied.path, "new unrelated sidecar");
+    assert.equal((await (await retry(discarded.libraryRefresh.revision)).json()).libraryRefresh.pending, false);
+    assert.equal(refreshes, before + 1);
+    assert.equal(bytes(copied.path), "new unrelated sidecar");
+    assert.equal(bytes(copySidecar), fixtureChineseSubtitle);
+    assert.equal(bytes(discarded.backupPath), fixtureChineseSubtitle);
+    assert.equal(subtitles.all(workId).length, 0);
+    const confirmed = status();
+    const incomingResult = await intake["subtitle-import"]({ ...request, path: copyVideo, subtitleMode: false });
+    assert.equal(incomingResult.libraryRefresh, undefined);
+    assert.equal(refreshes, before + 1);
+    const unindexed = write(video.replace(/\.mp4$/, ".en.srt"), fixtureChineseSubtitle);
+    const unindexedRemoval = await intake["subtitle-remove"]({ ...input, name: path.basename(unindexed) });
+    assert.equal(bytes(unindexedRemoval.backupPath), fixtureChineseSubtitle);
+    assert.equal(refreshes, before + 2, "an unindexed removal still invalidates the library cache");
+    assert.deepEqual(status(), confirmed, "file-only operations must not create a subtitle index revision");
   } finally {
-    await intake.close();
+    accessMode = "local";
+    useIntake(service);
+    await close();
   }
-  console.log("media-intake-subtitle-index-refresh: ok (committed writes, idempotent replay, automatic refresh after removal, shutdown cancellation)");
+  console.log("media-intake-subtitle-index-refresh: ok (transactional receipts, rollback, replay, delayed retry, restart, both workbenches)");
+}
+
+async function verifyTransferRetry() {
+  const nativeLink = fsp.link;
+  for (const [oldId, fault] of [[6101, "twice"], [6102, "cancel"], [6103, "source-changed"],
+    [6104, "interrupted"], [6105, "interrupted-damaged"]]) {
+    const code = `COPY-${oldId}`, old = oldVideo(oldId, code, "", "existing library copy");
+    const input = source(code + ".mp4", "incoming video");
+    const plan = await service.prepare({ action: "replace", path: input, oldId });
+    const temp = path.join(path.dirname(plan.target), `.fh-${plan.id}-0.part`);
+    const interrupted = fault.startsWith("interrupted");
+    if (interrupted) {
+      fs.copyFileSync(input, temp);
+      const stat = fs.statSync(temp, { bigint: true });
+      const ids = [stat.dev, stat.ino];
+      db.prepare(`UPDATE media_intake_jobs SET state='working',plan_json=json_set(plan_json,
+        '$.files[0].tempIdentity',json(?),'$.files[0].tempExactIdentity',json(?)) WHERE id=?`)
+        .run(JSON.stringify(ids.map(Number)), JSON.stringify(ids.map(String)), plan.id);
+    }
+    const followers = [];
+    if (fault === "twice") {
+      for (const id of [6111, 6112]) {
+        oldVideo(id, `COPY-${id}`, "", "old video");
+        followers.push(await service.prepare({ action: "replace", path: source(`COPY-${id}.mp4`), oldId: id }));
+      }
+    }
+    const nativeOpen = fsp.open;
+    const attempts = [], positions = [];
+    fsp.link = async (from, to) => {
+      if (from === input && to === temp) throw Object.assign(new Error("fixture EXDEV"), { code: "EXDEV" });
+      if (followers.some((next) => next.source === from)) {
+        const queued = service.detail(plan.id);
+        positions.push([attempts.length, queued.state, queued.position, queued.copyRetryQueued]);
+      }
+      return nativeLink(from, to);
+    };
+    fsp.open = async (file, flags, ...rest) => {
+      const handle = await nativeOpen(file, flags, ...rest);
+      if (file !== temp || flags !== "r+") return handle;
+      attempts.push(service.detail(plan.id).progress);
+      if (interrupted && attempts.length === 1) handle.truncate = () => assert.fail("verify the existing copy before retransmitting");
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        handle.sync = sync;
+        if (fault === "source-changed") fs.appendFileSync(input, " changed");
+        if (attempts.length <= (fault === "twice" ? 2 : 1) && fault !== "interrupted") await handle.write(Buffer.from("!"), 0, 1, 0);
+        await sync();
+      };
+      return handle;
+    };
+    try {
+      service.run(plan.id);
+      for (const next of followers) assert.equal(service.run(next.id).state, "queued");
+      if (fault === "cancel") {
+        for (let i = 0; i < 250 && !service.detail(plan.id).copyRetryQueued; i++) await delay(20);
+        assert.equal(service.detail(plan.id).copyRetryQueued, true);
+        assert.equal(service.run(plan.id).state, "queued", "duplicate submission keeps the retry's position");
+        assert.equal(service.cancel(plan.id).state, "blocked");
+        assert.equal(service.detail(plan.id).active, false);
+        assert.equal(bytes(old), "existing library copy");
+        assert.equal(bytes(input), "incoming video");
+        service.cancel(plan.id, { remove: true });
+        continue;
+      }
+      // Each retransmission starts a fresh Windows copy helper after the queue delay.
+      const expectedAttempts = fault === "twice" ? 3 : fault === "interrupted-damaged" ? 2 : 1;
+      const result = await settle(plan, service, { expectedAttempts });
+      if (fault === "twice") {
+        assert.deepEqual(positions, [[1, "queued", 2, true], [1, "queued", 1, true]]);
+        for (const next of followers) assert.equal(service.detail(next.id).state, "completed");
+      }
+      assert.equal(attempts.length, expectedAttempts);
+      for (const progress of attempts) assert.equal(progress.copied + progress.verified, 0);
+      if (fault !== "source-changed") {
+        assert.equal(result.state, "completed");
+        assert.equal(bytes(plan.target), "incoming video");
+      } else {
+        assert.equal(result.state, "blocked");
+        assert.match(result.error, /源文件被改动/);
+        assert.equal(bytes(old), "existing library copy");
+        assert.equal(bytes(input), "incoming video changed");
+        service.cancel(plan.id);
+      }
+    } finally { fsp.open = nativeOpen; fsp.link = nativeLink; }
+  }
+  console.log("media intake: repeated tail requeue, FIFO order, cancellation, source changes and interrupted verification passed");
 }
 
 try {
@@ -549,6 +1063,25 @@ try {
     "ABC-123 Fixture-CD2-LTXC-4K.mp4");
   assert.equal(nameForIntake(actor, "ABC-123", "ABC-1234 Fixture mentions ABC-123", {}, ".mp4"),
     "ABC-123 ABC-1234 Fixture mentions ABC-123.mp4");
+  {
+    const folder = path.join(root, "[A]." + "测".repeat(135 - root.length - 5));
+    const title = "标题".repeat(140);
+    const marks = { ltx: true, quality4k: true, u: true, c: true };
+    const exact = nameForIntake(folder, "ABC-123", title, marks, ".mp4", 2);
+    assert.equal(path.join(folder, exact).length, 240);
+    assert.ok(exact.endsWith("-CD2-LTXC-U-4K.mp4"));
+    assert.equal(fitsIntakeName(folder, exact), true);
+    assert.equal(fitsIntakeName(folder, "a" + exact), false);
+    const subs = [".srt", ".zh-CN.srt"];
+    const variant = nameForIntake(folder, "ABC-123", title, marks, ".mp4", 0, subs, " 版本 2");
+    assert.ok(variant.endsWith(" 版本 2-LTXC-U-4K.mp4"));
+    assert.equal(path.join(folder, path.parse(variant).name + subs[1]).length, 240);
+    assert.equal(compactIntakeName(folder, exact, "ABC-123"), exact);
+    assert.equal(compactIntakeName(folder, "x".repeat(152) + "-LTX-4K.mp4", "ABC-123", subs, 2), "ABC-123-CD2-LTX-4K.mp4");
+    assert.equal(compactIntakeName(folder, "x".repeat(152) + "-LTXC-U.mp4", "ABC-123", subs), "ABC-123-LTXC-U.mp4");
+    assert.throws(() => nameForIntake(folder, "ABC-123", title, {}, ".mp4", 0, ["." + "s".repeat(150)]), /240/);
+    assert.ok(!nameForIntake(folder, "ABC-123", "🟢".repeat(90), {}, ".mp4").includes("\uFFFD"));
+  }
   const existing = oldVideo(1, "ABC-123", "-LTX", "fixture library old 1080p", actor, "[A.]");
   db.prepare("UPDATE works SET title=? WHERE id=1").run("[A.]ABC-123 [A].ABC-123 Fixture");
   const replacement = source("ABC-123.mp4");
@@ -574,11 +1107,37 @@ try {
   assert.equal((await service.compare(draftComparison)).code, "ZZZ-991");
   assert.equal((await service.compare({ ...draftComparison, draftCodeSignature: undefined, confirmSubtitleCode: true })).code, "ZZZ-992");
   fs.unlinkSync(draftSource);
-  const sourceLabel = source("ABC-937-ltx-98t.mp4");
-  const twoCodes = source("ABC-938 DEF-418-LTX-98T.mp4");
-  const labelScan = await service.scan({ files: [descriptor(sourceLabel), descriptor(twoCodes)] });
-  assert.deepEqual(labelScan.unmatched, []);
-  assert.deepEqual(new Map(labelScan.items.map(({ path, code }) => [path, code])), new Map([[sourceLabel, "ABC-937"], [twoCodes, ""]]));
+  {
+    const labeled = source("IPX-206_LTX_98T.mp4");
+    const expected = new Map([
+      [labeled, "IPX-206"],
+      [source("ABC-937-ltx-98t.mp4"), "ABC-937"],
+      [source("ipx-380LTX_98t.mkv"), "IPX-380"],
+      [source("IPX-395_restored_wmLTX.98T-1080p.mp4"), "IPX-395"],
+      [source("IPX-886_LTX_60FPS.VFI_98T.mp4"), "IPX-886"],
+      [source("IPX-935_restored_11.2 LTX.mp4"), "IPX-935"],
+      [source("IPX-566_LTX_98T DEF-418.mp4"), ""],
+      [source("ABC-938 DEF-418-LTX-98T.mp4"), ""],
+      [source("ABC-938_LTX_123.mp4"), ""]
+    ]);
+    const labelScan = await service.scan({ files: [...expected.keys()].map((file) => descriptor(file)) });
+    assert.deepEqual(labelScan.unmatched, []);
+    assert.deepEqual(new Map(labelScan.items.map(({ path, code }) => [path, code])), expected);
+    const indexed = await service.compare({ path: source("labels/ABC-123_LTX_98T.mp4"), phase: "index" });
+    assert.equal(indexed.files[0].id, 1);
+    const subtitle = { path: labeled, contentBase64: Buffer.from(fixtureChineseSubtitle).toString("base64") };
+    await assert.rejects(service["subtitle-import"]({ ...subtitle, name: "IPX-206 DEF-418_LTX_98T.zh-CN.srt" }),
+      /字幕文件名中的番号与所选视频不一致/);
+    const saved = await service["subtitle-import"]({ ...subtitle, name: "IPX-206_LTX_98T.zh-CN.srt" });
+    assert.equal(bytes(saved.path), fixtureChineseSubtitle);
+    const dated = await service["subtitle-download-direct"]({ path: source("ipzz-048LTX.mp4"), automatic: true });
+    assert.equal(bytes(dated.path), fixtureChineseSubtitle);
+    await assert.rejects(service["subtitle-import"]({ ...subtitle, name: "IPX-206 TW-2023-zh-CN.srt" }),
+      /字幕文件名中的番号与所选视频不一致/);
+    const transcribed = await service["subtitle-import"]({ ...subtitle, path: source("IPX-566_LTX_98T.mp4"),
+      name: "IPX-566 (transcribed on 12-Dec-2024 12-30-00)-zh-CN.srt" });
+    assert.equal(bytes(transcribed.path), fixtureChineseSubtitle);
+  }
   const compared = await service.compare({ path: replacement });
   assert.equal(compared.code, "ABC-123");
   assert.equal(compared.files[0].id, 1);
@@ -1089,11 +1648,14 @@ try {
   assert.equal(bytes(cross), "fixture incoming 1080p");
   const tempIdentity = item.tempIdentity;
   const moved = { copy: 0, verify: 0 };
+  let usedNativeCopy = false;
   await stageIntakeFile(item, () => {}, (phase, size) => { moved[phase] += size; }, async (file, report) => {
+    usedNativeCopy = true;
     fs.writeFileSync(file.temp, "incomplete");
     report(10);
     throw Object.assign(new Error("fixture Windows copy crash"), { code: 3221225477 });
   });
+  assert.equal(usedNativeCopy, true, "a retry uses the original Windows copy path");
   assert.equal(bytes(item.temp), bytes(cross));
   assert.deepEqual(item.staged.slice(0, 2), tempIdentity);
   assert.deepEqual(moved, { copy: crossSize, verify: crossSize });
@@ -1160,7 +1722,9 @@ try {
         if (stat && inode !== undefined) stat.ino = options?.bigint ? (sameExactIdentity ? preciseInodes.get(firstSource) : inode) : roundedInode;
         return stat;
       };
-      assert.throws(() => service.run(secondJob.id), { statusCode: 409, message: "这个视频已在执行队列中" });
+      assert.throws(() => service.run(secondJob.id), {
+        statusCode: 409, message: `这个视频已在执行队列中。请在迁移记录中定位任务 ${firstJob.id}`
+      });
       assert.equal(db.prepare("SELECT 1 FROM media_intake_queue WHERE job_id=?").get(secondJob.id), undefined);
       sameExactIdentity = false;
       assert.equal(service.run(secondJob.id).state, "queued", "different exact inodes must not conflict when their Number IDs round together");
@@ -1908,6 +2472,36 @@ try {
   assert.deepEqual(groupedReplace.items.map(({ target }) => bytes(target)), ["new first segment", "new second segment"]);
   assert(!fs.existsSync(vrFirst) && !fs.existsSync(vrSecond));
 
+  const vrOriginal = oldVideo(181, "SIVR-137", "", "duration=1556.822");
+  const vrTriple = ["A", "B", "C"].map((letter) => path.join(path.dirname(vrOriginal), `SIVR-137-${letter}.mp4`));
+  fs.renameSync(vrOriginal, vrTriple[0]);
+  db.prepare("UPDATE local_files SET file_path=?,name=? WHERE id=181").run(vrTriple[0], path.basename(vrTriple[0]));
+  for (const index of [1, 2]) {
+    const file = write(vrTriple[index], `duration=${index === 1 ? 1643.244 : 1218.966}`);
+    db.prepare(`INSERT INTO local_files(id,work_id,local_work_id,file_id,file_type,file_path,name,size,sort_order)
+      VALUES(?,181,181,?,'video',?,?,?,?)`).run(181 + index, `vr-part-${index}`, file, path.basename(file), fs.statSync(file).size, index);
+  }
+  const vrComplete = source("fixture.test@SIVR-137.restored.mp4", "duration=4418.875");
+  const vrMatched = await service.compare({ path: vrComplete, phase: "library" });
+  for (const file of vrMatched.files) assert.deepEqual(file.partIds, [181, 182, 183]);
+  assert(!vrMatched.files[2].labels.includes("中字"));
+  const tripleParts = vrMatched.files.map(({ id, signature }) => ({ id, signature }));
+  const tripleInput = { action: "replace", path: vrComplete, oldId: 183, oldParts: tripleParts };
+  await assert.rejects(service.prepare({ ...tripleInput, oldParts: tripleParts.slice(0, 2) }), /第三段/);
+  const vrShort = source("SIVR-137-LTX.mp4", "duration=3200");
+  const vrAmbiguous = await service.compare({ path: vrShort });
+  assert.deepEqual(vrAmbiguous.files[0].partIds, [181, 182]);
+  assert.equal(vrAmbiguous.files[2].partIds, undefined);
+  await assert.rejects(service.prepare({ ...tripleInput, path: vrShort }), /合计时长/);
+  const triplePreview = await service.prepare(tripleInput);
+  assert.deepEqual(triplePreview.oldPaths, vrTriple);
+  db.exec("CREATE TRIGGER fixture_vr_third BEFORE DELETE ON local_files WHEN old.id=183 BEGIN SELECT RAISE(ABORT,'fixture third segment failure'); END");
+  service.run(triplePreview.id);
+  assert.equal((await settle(triplePreview)).state, "blocked");
+  assert(vrTriple.every(fs.existsSync) && fs.existsSync(vrComplete));
+  db.exec("DROP TRIGGER fixture_vr_third");
+  service.cancel(triplePreview.id);
+
   const plainVr = [1, 2, 3].map(part => source(`IPVR-399/4k2.me@ipvr00399_${part}_8k.mp4`, `regular segment ${part}`));
   source("IPVR-399/三 上 悠 亚 想 要 跟 你 决 胜 负.mp4", "fixture classified promo");
   const plainScan = await service.scan({ path: path.dirname(plainVr[0]) });
@@ -1968,6 +2562,84 @@ try {
   assert(!db.prepare("SELECT 1 FROM local_works WHERE id=65").get());
   assert(db.prepare("SELECT 1 FROM local_works WHERE id=66").get());
   assert(db.prepare("SELECT 1 FROM works WHERE id=65").get());
+
+  {
+    const folder = path.join(library, "Shared Person");
+    const first = sharedVideo(folder, "APKH-042", " Fixture-A");
+    const other = sharedVideo(folder, "SIRO-3089");
+    const nested = sharedVideo(path.join(folder, "SQTE-193"), "SQTE-193");
+    const addFile = (owner, file, type) => db.prepare(`INSERT INTO local_files(work_id,local_work_id,file_id,file_type,file_path,name,size)
+      VALUES(?,?,?,?,?,?,?)`).run(owner.id, owner.id, "shared-" + owner.id + path.basename(file), type, file, path.basename(file), fs.statSync(file).size);
+    const put = name => write(path.join(folder, name), name);
+    const second = put("APKH-042 Fixture-B.mp4");
+    addFile(first, second, "video");
+    const subtitle = put("APKH-042 Fixture-A.zh-CN.srt");
+    const cover = put("APKH-042 Fixture-B-poster.jpg");
+    const info = put("APKH-042.nfo");
+    addFile(first, cover, "image");
+    addFile(first, info, "info");
+    const foreign = put("APKH-042 Fixture-A.jpg");
+    addFile(other, foreign, "image");
+    const sharedInfo = put("APKH-042.json");
+    db.prepare("UPDATE local_works SET source_info_path=? WHERE id=?").run(sharedInfo, other.id);
+    const keep = [other.file, nested.file, foreign, sharedInfo, put("APKH-0420.mp4"), put("APKH-0420.zh.srt"),
+      put("SIRO-3089.srt"), put("cover.jpg"), put("info.txt"), put("APKH-042 notes.txt"), put("unrelated.part"),
+      write(path.join(folder, "art", "APKH-042.jpg"), "nested poster"), source("APKH-0420.zh.srt")];
+    const contents = keep.map(bytes);
+    const pending = source("APKH-042.mp4");
+    const sourceSub = source("APKH-042.zh-CN.srt");
+    const input = { action: "discardBoth", path: pending, oldId: first.id,
+      sourceSignature: signature(fs.statSync(pending)), oldSignature: signature(fs.statSync(first.file)) };
+    const job = await service.prepare(input);
+    assert.equal(job.libraryRemoval.mode, "files");
+    assert.equal(job.libraryRemoval.videos, 2);
+    assert.equal(job.libraryRemoval.files, 5);
+    assert.deepEqual(new Set(job.libraryRemoval.paths), new Set([first.file, second, subtitle, cover, info]));
+    assert.deepEqual(job.libraryRemoval.sourceCompanions, [sourceSub]);
+    const removed = [...job.libraryRemoval.paths, pending, sourceSub];
+    const restored = removed.map(bytes);
+    const before = () => db.prepare("SELECT * FROM local_files WHERE local_work_id IN (?,?) ORDER BY id").all(other.id, nested.id);
+    const untouched = before();
+    // A new matching companion can't silently join an approved deletion.
+    const newSub = put("APKH-042 Fixture-A.en.srt");
+    service.run(job.id);
+    assert.equal((await settle(job)).state, "blocked");
+    assert.deepEqual(removed.map(bytes), restored);
+    assert(fs.existsSync(newSub));
+    fs.unlinkSync(newSub);
+    db.exec(`CREATE TRIGGER fixture_shared_refusal BEFORE DELETE ON local_works WHEN OLD.id=${first.id}
+      BEGIN SELECT RAISE(ABORT,'shared delete failure'); END`);
+    service.run(job.id);
+    assert.equal((await settle(job)).state, "blocked");
+    assert.deepEqual(removed.map(bytes), restored);
+    assert.deepEqual(keep.map(bytes), contents);
+    assert.equal(db.prepare("SELECT count(*) n FROM local_files WHERE local_work_id=?").get(first.id).n, 4);
+    db.exec("DROP TRIGGER fixture_shared_refusal");
+    // Emulate a crash in the middle of isolating files, before the DB commit.
+    const { libraryRemoval } = JSON.parse(db.prepare("SELECT plan_json FROM media_intake_jobs WHERE id=?").get(job.id).plan_json);
+    for (const item of [libraryRemoval.incoming[0], libraryRemoval.targets[0]]) fs.renameSync(item.original, item.quarantine);
+    service.run(job.id);
+    const completed = await settle(job);
+    assert.equal(completed.state, "completed", completed.error);
+    assert(removed.every(file => !fs.existsSync(file)));
+    assert([...libraryRemoval.incoming, ...libraryRemoval.targets].every(item => !fs.existsSync(item.quarantine)));
+    assert.deepEqual(keep.map(bytes), contents);
+    assert.deepEqual(before(), untouched);
+    assert(!db.prepare("SELECT 1 FROM local_works WHERE id=?").get(first.id));
+    assert(!db.prepare("SELECT 1 FROM local_files WHERE local_work_id=?").get(first.id));
+    assert(db.prepare("SELECT 1 FROM works WHERE id=?").get(first.id));
+    const flat = sharedVideo(folder, "SHR-735", "", true);
+    const incomingFile = source("SHR-735.mp4");
+    const changedJob = await service.prepare({ action: "discardBoth", path: incomingFile, oldId: flat.id,
+      sourceSignature: signature(fs.statSync(incomingFile)), oldSignature: signature(fs.statSync(flat.file)) });
+    assert.deepEqual(changedJob.libraryRemoval.paths, [flat.file]);
+    fs.writeFileSync(flat.file, "changed since preview");
+    service.run(changedJob.id);
+    assert.equal((await settle(changedJob)).state, "blocked");
+    assert.equal(bytes(flat.file), "changed since preview");
+    assert(fs.existsSync(incomingFile));
+    service.cancel(changedJob.id);
+  }
 
   for (const [code, folderPrefix] of [["PFM-761", "[A].[T]."], ["PFM-763", "[4K]."]]) {
     const { nextId } = db.prepare(`SELECT coalesce(max(id), 0) + 1 AS nextId FROM (
@@ -2161,14 +2833,15 @@ try {
     } finally { await network.close(); }
   }
 
+  let workflowIntake = service;
   server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
-    if (await routeVideoMarkers(req, res, url, { intake: service, requireLocalAdmin: (_req, response) => {
+    if (await routeVideoMarkers(req, res, url, { intake: workflowIntake, requireLocalAdmin: (_req, response) => {
       if (accessMode !== "remote") return true;
       sendJson(response, 403, { error: "Fixture requires local admin" });
       return false;
     }, readJsonBody, sendJson })) return;
-    if (await routeFileWorkflows(req, res, url, { intake: service, requestAccess: () => ({ mode: accessMode }), requireLocalAdmin: () => true, readJsonBody, sendJson })) return;
+    if (await routeFileWorkflows(req, res, url, { intake: workflowIntake, requestAccess: () => ({ mode: accessMode }), requireLocalAdmin: () => true, readJsonBody, sendJson })) return;
     await staticFiles.serveStatic(req, res, url.pathname);
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
@@ -2237,17 +2910,52 @@ try {
     let refreshes = 0;
     const recovery = createMediaIntakeService({ ...serviceOptions, onIndexChanged: () => ++refreshes === 1 ? null : undefined });
     try {
+      workflowIntake = recovery;
       const next = { videoId, name: submitted.name, tags: { ltx: true, c: false, u: true } };
       const partial = recovery.correctVideoMarkers("2460", next);
       assert.equal((await settle(partial.job, recovery)).state, "committed");
       assert.throws(() => assertWorkTagCorrectionIdle(db, 2460), (error) => error.statusCode === 409);
+      const jobUrl = markerUrl + "?jobId=" + partial.job.id;
+      const resume = (body = { action: "refresh", videoId }, url = jobUrl) => fetch(url,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const status = await (await fetch(jobUrl)).json();
+      assert.deepEqual(status.job.libraryRefresh, { state: "pending", pending: true });
+      assert(!JSON.stringify(status).includes(library), "player receipts do not expose local paths");
+      accessMode = "remote";
+      assert.equal((await resume()).status, 403);
+      accessMode = "lan";
+      assert.equal((await resume({ action: "refresh", videoId: "wrong" })).status, 404);
+      assert.equal((await resume(undefined, jobUrl.replace("/2460/", "/999/"))).status, 404);
+      assert.equal((await resume(next)).status, 400, "a job-specific retry cannot accept a new correction");
+      assert.equal((await resume({ action: "refresh", videoId, tags: next.tags })).status, 400);
+      assert.equal(refreshes, 1);
+      const refreshed = await resume();
+      assert.equal(refreshed.status, 202);
+      assert.equal((await refreshed.json()).job.id, partial.job.id);
+      assert.equal((await settle(partial.job, recovery)).state, "completed");
       const resumed = recovery.correctVideoMarkers("2460", next);
       assert.equal(resumed.job.id, partial.job.id);
       assert.equal((await settle(resumed.job, recovery)).state, "completed");
       assert.doesNotThrow(() => assertWorkTagCorrectionIdle(db, 2460));
       assert.equal(refreshes, 2);
       assert.equal(bytes(resolveIntakeWork("2460").videos[0].path), "fixture player video");
-    } finally { await recovery.close(); }
+      // A different tab now restores the previous file name. The old dialog
+      // must never start a third rename when its acknowledgement was lost.
+      const restored = recovery.correctVideoMarkers("2460", { videoId, name: resumed.name, tags: input.tags });
+      assert.equal((await settle(restored.job, recovery)).state, "completed");
+      assert.equal((await (await readMarkers()).json()).name, submitted.name);
+      const latest = db.prepare("SELECT count(*) AS n FROM media_intake_jobs").get().n;
+      for (const action of ["refresh", "resume"]) {
+        const result = await resume({ action, videoId });
+        assert.equal(result.status, 200);
+        assert.equal((await result.json()).job.id, partial.job.id);
+      }
+      assert.equal(db.prepare("SELECT count(*) AS n FROM media_intake_jobs").get().n, latest);
+      assert.equal(refreshes, 3);
+      assert.equal((await (await readMarkers()).json()).name, submitted.name);
+      assert.equal(bytes(updated.path), "fixture player video");
+      assert.equal(bytes(updated.path.replace(/\.mp4$/, ".zh.srt")), "fixture player subtitle");
+    } finally { workflowIntake = service; await recovery.close(); }
   }
   accessMode = "lan";
   assert.equal((await fetch(`${address}/api/fanhao/file-workflows/intake/config`)).status, 403);
@@ -2278,6 +2986,125 @@ try {
   const executablePath = process.env.FANHAO_CHROME_PATH || ["C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "/usr/bin/chromium"].find(fs.existsSync);
   assert(executablePath, "Chromium is required");
   browser = await chromium.launch({ headless: true, executablePath });
+  {
+    // Simulate a cold service with no live owner or browser state.
+    const store = new DatabaseSync(":memory:");
+    const options = { ...serviceOptions, getDb: () => store, subtitleProvider: {} };
+    const prior = createMediaIntakeService(options);
+    prior.list();
+    const add = store.prepare(`INSERT INTO media_intake_jobs(id,state,plan_json,error,owner,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?)`);
+    let sequence = 0;
+    const seed = (state, code, extra = {}, owner = "") => {
+      const id = randomUUID(), date = new Date(Date.UTC(2026, 0, 1, 0, 0, sequence++)).toISOString();
+      const plan = { action: "new", code, source: path.join(incoming, code + ".mp4"), folder: path.join(library, code),
+        files: [], disk: { key: "fixture", label: library }, ...extra };
+      add.run(id, state, JSON.stringify(plan), state === "blocked" ? "fixture conflict" : "", owner, date, date);
+      return id;
+    };
+    // A queued retry can fail before the dead owner's claim gets replaced.
+    const staleOwner = `${process.pid}:different-generation:1`;
+    const retry = seed("working", "BLK-100", {}, staleOwner);
+    store.prepare("INSERT INTO media_intake_queue(job_id) VALUES (?)").run(retry);
+    store.exec(`CREATE TRIGGER fail_claim BEFORE UPDATE OF owner ON media_intake_jobs WHEN NEW.owner<>''
+      BEGIN SELECT RAISE(ABORT, 'fixture failed claim'); END`);
+    prior.start();
+    assert.equal(prior.detail(retry).state, "blocked");
+    await prior.close();
+    store.exec("DROP TRIGGER fail_claim");
+    store.prepare("UPDATE media_intake_jobs SET updated_at=created_at WHERE id=?").run(retry);
+    const folder = path.join(library, "REC-001");
+    const interrupted = seed("working", "REC-001", { action: "mark", workId: 33000, correction: { videoId: "fixture" } },
+      staleOwner);
+    const unowned = seed("working", "REC-002");
+    const cleanup = seed("committed", "REC-003");
+    const queued = seed("blocked", "REC-004");
+    store.prepare("INSERT INTO media_intake_queue(job_id) VALUES (?)").run(queued);
+    const blocked = [retry, ...Array.from({ length: 30 }, (_, i) => seed("blocked", `BLK-${101 + i}`))];
+    for (let i = 0; i < 35; i++) seed("completed", `END-${100 + i}`);
+    workflowIntake = createMediaIntakeService(options);
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(8000);
+    const writes = [];
+    page.on("request", request => { if (request.method() !== "GET") writes.push(request.url()); });
+    try {
+      const jobs = `${address}/api/fanhao/file-workflows/intake/jobs`;
+      const include = `${jobs}?include=${blocked[0]}`;
+      accessMode = "remote";
+      for (const url of [include, jobs + "/blocked"]) assert.equal((await fetch(url)).status, 403);
+      accessMode = "local";
+      const listed = (await (await fetch(jobs)).json()).jobs;
+      assert.equal(listed.length, 34);
+      const states = new Map(listed.map(job => [job.id, job.state]));
+      assert.equal(states.get(interrupted), "interrupted");
+      assert.equal(states.get(unowned), "interrupted");
+      assert.equal(states.get(cleanup), "committed");
+      assert.equal((await fetch(`${jobs}/${cleanup}/refresh`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+      })).status, 409, "a refresh must never skip unfinished file cleanup");
+      assert.equal(states.get(queued), "queued");
+      assert(!blocked.some(id => states.has(id)));
+      const selected = (await (await fetch(include)).json()).jobs;
+      assert.deepEqual(selected.filter(job => job.state === "blocked").map(job => job.id), [blocked[0]]);
+      assert.equal((await fetch(jobs + "?include=invalid")).status, 400);
+      const first = await (await fetch(jobs + "/blocked?page=1")).json();
+      const last = await (await fetch(jobs + "/blocked?page=999")).json();
+      assert.deepEqual([first.total, first.records.length, last.page, last.records.length], [31, 30, 2, 1]);
+      assert.deepEqual([...first.records, ...last.records].map(row => row.id), blocked.toReversed());
+      assert(!("items" in first.records[0]));
+      let conflict;
+      const matchesTask = error => error.statusCode === 409 && error.message.includes(interrupted);
+      assert.throws(() => reserveOrganizationPaths(store, { id: "fixture-plan", groups: [{ root: folder }] }), matchesTask);
+      assert.throws(() => assertWorkTagCorrectionIdle(store, 33000), error => {
+        conflict = error.message;
+        return matchesTask(error);
+      });
+      await page.goto(`${address}/fanhao/file-workflows/intake`);
+      const task = code => page.locator("#tasks .task").filter({ hasText: code });
+      const history = page.locator(".open-history:visible").first();
+      await task("REC-001").getByRole("button", { name: "重试", exact: true }).waitFor();
+      assert.deepEqual(await task("REC-003").locator("button").allTextContents(), ["重试收尾"]);
+      await history.click();
+      await page.locator("#taskNumber").fill(conflict);
+      await page.locator("#locateJob button").click();
+      await page.locator("#tasks .task:focus").filter({ hasText: "REC-001" }).waitFor();
+      assert.equal(await page.locator("#tasks .task:focus .task-reference").textContent(), `任务编号 ${interrupted}`);
+      await history.click();
+      await page.locator("#blockedHistory summary").click();
+      await page.locator("#blockedNext").click();
+      await page.locator("#blockedRecords .job-row").filter({ hasText: "BLK-100" }).getByRole("button").click();
+      await page.locator("#tasks .task:focus").filter({ hasText: "BLK-100" }).waitFor();
+      await page.waitForResponse(include);
+      assert.equal(await task("BLK-").count(), 1);
+      // Closing a lookup while a read is pending must leave the selected receipt alone.
+      await history.click();
+      const other = jobs + "?include=" + blocked[1];
+      const release = Promise.withResolvers();
+      await page.route(other, async route => {
+        await release.promise;
+        await route.continue();
+      });
+      try {
+        await page.locator("#taskNumber").fill(blocked[1]);
+        const pending = page.waitForRequest(other);
+        await page.locator("#locateJob button").click();
+        await pending;
+        await page.locator("#history form[method=dialog] button").click();
+        await page.locator("#history").waitFor({ state: "hidden" });
+      } finally { release.resolve(); }
+      await page.waitForResponse(include);
+      assert.equal(await task("BLK-100").count(), 1);
+      assert.equal(await task("BLK-101").count(), 0);
+      assert.deepEqual(writes, [], "locating a receipt must not submit, retry or remove a task");
+      console.log("media intake cold start: interrupted claims stay visible, conflicts locate a task and failures page without writes");
+    } finally {
+      await page.close();
+      await workflowIntake.close();
+      workflowIntake = service;
+      accessMode = "local";
+      store.close();
+    }
+  }
   {
     const file = source("CNL-757.mp4", "fixture video committed while cancellation was in transit");
     const page = await browser.newPage();
@@ -2422,7 +3249,14 @@ try {
         finally { if (id === plan.id) cancelEntered.resolve(); }
       };
 
+      // The initial task list can switch the visible history trigger from the
+      // drop zone to the sidebar. Wait for that first render before clicking.
+      const listing = executionPage.waitForResponse(r => r.url().endsWith("/intake/jobs") && r.ok());
       await executionPage.goto(intakeUrl);
+      const { jobs } = await (await listing).json();
+      if (jobs.some(job => job.active || ["committed", "interrupted", "blocked"].includes(job.state))) {
+        await executionPage.locator("#tasksPanel").waitFor();
+      }
       await executionPage.locator(".open-history:visible").click();
       const historicalPlan = executionPage.locator("#jobs .job-row").filter({ hasText: "PRE-608" });
       await historicalPlan.getByRole("button", { name: "查看确认", exact: true }).click();
@@ -2662,7 +3496,20 @@ try {
   } finally { await loosePage.close(); }
   console.log("media intake: active cancel/remove preserve sources, then group intake archives all 3 original-name files");
 
+  // Both drop-zone scenarios start with an empty tray. The preceding network
+  // recovery cases deliberately leave failed jobs visible in the same service.
+  const jobsRoute = "**/intake/jobs";
+  function hideEarlierJobs() {
+    const priorJobIds = new Set(service.list().map(job => job.id));
+    return async (intercepted) => {
+      const response = await intercepted.fetch();
+      if (!response.ok()) return intercepted.fulfill({ response });
+      const payload = await response.json();
+      return intercepted.fulfill({ response, json: { ...payload, jobs: payload.jobs.filter(job => !priorJobIds.has(job.id)) } });
+    };
+  }
   const batchPage = await browser.newPage();
+  await batchPage.route(jobsRoute, hideEarlierJobs());
   const batchFiles = Array.from({ length: 24 }, (_, index) => source(`ABC-${870 + index}.mp4`));
   const batchVideo = source(`${batchCode}-LTX/${batchCode}-LTX.mp4`);
   const batchFolder = path.dirname(batchVideo);
@@ -2684,7 +3531,10 @@ try {
   });
   const autoRequestFor = (code) => (request) => request.url().endsWith("/intake/subtitle-download-direct") && request.postDataJSON().code === code;
   try {
-    await batchPage.goto(`${address}/fanhao/file-workflows/intake`);
+    await Promise.all([
+      batchPage.waitForResponse(response => response.ok() && response.url().endsWith("/intake/jobs")),
+      batchPage.goto(`${address}/fanhao/file-workflows/intake`)
+    ]);
     await batchPage.getByText("把视频或文件夹拖到这里").waitFor();
     await Promise.all([
       batchPage.waitForRequest(autoRequestFor(firstCode)),
@@ -2763,16 +3613,7 @@ try {
   const shots = process.env.FANHAO_INTAKE_SHOTS;
   const subtitleWindowContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const desk = await subtitleWindowContext.newPage();
-  // This layout scenario starts with an empty tray. Earlier recovery cases
-  // deliberately leave failed jobs visible in the same fixture service.
-  const priorJobIds = new Set(service.list().map(job => job.id));
-  const jobsRoute = "**/intake/jobs";
-  const deskJobs = async (intercepted) => {
-    const response = await intercepted.fetch();
-    if (!response.ok()) return intercepted.fulfill({ response });
-    const payload = await response.json();
-    return intercepted.fulfill({ response, json: { ...payload, jobs: payload.jobs.filter(job => !priorJobIds.has(job.id)) } });
-  };
+  const deskJobs = hideEarlierJobs();
   await desk.route(jobsRoute, deskJobs);
   const fits = (target) => target.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1 && document.documentElement.scrollWidth <= innerWidth + 1);
   await Promise.all([
@@ -2937,6 +3778,20 @@ try {
   assert.equal(bytes(wmvSubtitle), "fixture part subtitle");
   assert.equal(wmvVideoCount.get().count, 2);
   assert.equal(bytes(db.prepare("SELECT file_path FROM local_files WHERE id=101").get().file_path), "fixture incoming 1080p");
+
+  await desk.locator("#filePicker").setInputFiles(vrComplete);
+  await desk.locator("#versions label").filter({ hasText: "3/3 段" }).click();
+  for (const row of ["时长", "大小"]) {
+    await desk.locator("#compareTable tr").filter({ hasText: row }).getByText(/3 段合计/).waitFor();
+  }
+  assert.equal(await desk.locator("#compareTable tr").filter({ hasText: "时长" }).getByText(/相差/).count(), 0);
+  await desk.getByRole("button", { name: "替换整组（3 段）" }).click();
+  for (const file of vrTriple) await desk.getByRole("dialog").getByText(file, { exact: true }).waitFor();
+  await desk.getByRole("dialog").getByRole("button", { name: "确认提交" }).click();
+  await desk.locator("#notice").filter({ hasText: /替换馆藏视频完成.*SIVR-137/ }).waitFor();
+  assert(vrTriple.every((file) => !fs.existsSync(file)) && !fs.existsSync(vrComplete));
+  assert.equal(bytes(db.prepare("SELECT file_path FROM local_files WHERE id=181").get().file_path), "duration=4418.875");
+  console.log("media intake VR ABC: measured three-part duration, complete confirmation and replacement passed");
 
   await desk.locator("#filePicker").setInputFiles(flatSource);
   await desk.locator("#versions label").filter({ hasText: "3/3 段" }).click();
@@ -4545,6 +5400,22 @@ try {
   await page.getByText("两份都删除完成。", { exact: true }).waitFor();
   assert(!fs.existsSync(browserDeleteSource) && !fs.existsSync(path.dirname(browserDeleteOld)));
 
+  const sharedBrowserOld = sharedVideo(actor, "SHR-738");
+  const sharedBrowserOther = sharedVideo(actor, "SHR-7380");
+  const sharedBrowserSub = write(path.join(actor, "SHR-738.zh.srt"), "fixture subtitle");
+  const sharedBrowserSource = source("SHR-738.mp4");
+  await page.locator("#filePicker").setInputFiles(sharedBrowserSource);
+  await page.locator("#compareTable").getByText(sharedBrowserOld.file, { exact: true }).waitFor();
+  await page.getByRole("button", { name: "两份都删除" }).click();
+  await deleteDialog.getByText(/馆藏目录共用/).waitFor();
+  for (const file of [sharedBrowserOld.file, sharedBrowserSub, sharedBrowserSource]) await deleteDialog.getByText(file, { exact: true }).waitFor();
+  assert.equal(await deleteDialog.getByText("将删除的馆藏文件夹", { exact: true }).count(), 0);
+  assert.equal(await deleteDialog.getByText(sharedBrowserOther.file, { exact: true }).count(), 0);
+  await deleteDialog.getByRole("button", { name: "确认提交" }).click();
+  await page.getByText("两份都删除完成。", { exact: true }).waitFor();
+  assert(!fs.existsSync(sharedBrowserOld.file) && !fs.existsSync(sharedBrowserSource) && !fs.existsSync(sharedBrowserSub));
+  assert(fs.existsSync(sharedBrowserOther.file) && fs.existsSync(actor));
+
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   if (shots) await page.screenshot({ path: path.join(shots, "narrow.png") });
   {
@@ -4566,7 +5437,7 @@ try {
       await Promise.race([staging.promise, delay(5000, undefined, { ref: false }).then(() => { throw new Error("Staging did not start"); })]);
       assert(fs.existsSync(path.dirname(job.target)));
       await assert.rejects(service.prepare({ ...input, path: second }),
-        { statusCode: 409, message: "DUP-721 已有任务在执行队列中，等它完成后再提交" });
+        { statusCode: 409, message: `DUP-721 已有任务在执行队列中，等它完成后再提交。请在迁移记录中定位任务 ${job.id}` });
       assert(fs.existsSync(second));
       resume.resolve();
       assert.equal((await settle(job)).state, "completed");
@@ -4578,7 +5449,10 @@ try {
     }
   }
 
-  await verifySubtitleIndexRefresh();
+  await verifyIntakeLibraryRefresh(address, intake => { workflowIntake = intake; });
+  await verifySubtitleIndexRefresh(address, intake => { workflowIntake = intake; });
+  await verifyExistingNetworkFolder();
+  await verifyTransferRetry();
   console.log("media intake: cross-root lookup and migration, replacement, rollback/retry, 4K choices, metadata, discard, renames, per-volume queue and restart, local API and responsive UI verified");
 } finally {
   await browser?.close();

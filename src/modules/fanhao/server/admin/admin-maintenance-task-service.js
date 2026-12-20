@@ -40,7 +40,8 @@ export function createAdminMaintenanceTaskService({
     if (body.preview || !body.planId) {
       const pending = personOrganizationService.pending?.(person.id);
       // A path operation interrupted halfway must finish before any rescan.
-      if (!pending || pending.groups.every((group) => group.done)) {
+      if (!pending || (pending.status !== "running" && pending.groups.every((group) => group.done))) {
+        personOrganizationService.assertScanIdle?.(person.id);
         if (!syncPersonLocal(person.id)) throw httpError("人物本地目录未能同步，请先检查来源目录", 409);
       }
       return { ok: true, plan: personOrganizationService.preview(person.id) };
@@ -87,6 +88,8 @@ export function createAdminMaintenanceTaskService({
           if (!refreshLibrary()) throw new Error("整理后重新加载索引失败");
           const latest = personOrganizationService.read(plan.id);
           if (latest.groups.some((group) => !group.done)) return;
+          // A rescan replaces local file ids. Intake may have started during the download.
+          personOrganizationService.assertScanIdle?.(person.id);
           const result = syncPersonLocal(person.id);
           if (!result) throw new Error("人物本地目录未能同步");
           if (result?.bindingWarnings?.length) throw new Error(result.bindingWarnings.map((w) => w.message).join("；"));

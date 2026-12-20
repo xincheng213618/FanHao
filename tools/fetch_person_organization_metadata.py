@@ -18,6 +18,8 @@ from backfill_javdb_metadata import (
 )
 from code_parser import loose_code_key
 
+MAX_ACCESS_FAILURES = 3
+
 
 def fetch_group(group, session, download=download_remote_image, fetch_metadata=None):
     metadata = group["metadata"]
@@ -53,7 +55,37 @@ def fetch_group(group, session, download=download_remote_image, fetch_metadata=N
             cover = output.getvalue()
     except Exception as error:
         result["coverError"] = str(error)
+        status = getattr(getattr(error, "response", None), "status_code", 0)
+        if status in (401, 403, 429) or status >= 500 or isinstance(error, (requests.ConnectionError, requests.Timeout)):
+            result["coverUnavailable"] = True
     return result, cover
+
+
+def fetch_pending(groups, output, session, fetch_metadata, download=download_remote_image, pause=time.sleep):
+    failures = 0
+    skipped = 0
+    for index, group in enumerate(groups, 1):
+        if group.get("metadataDone"):
+            continue
+        cover_path = output / f'{group["localWorkId"]}.jpg'
+        result_path = output / f'{group["localWorkId"]}.json'
+        # Never let a previous attempt's file masquerade as this batch's result.
+        cover_path.unlink(missing_ok=True)
+        if failures >= MAX_ACCESS_FAILURES:
+            result_path.write_text('{"skipped": true}', encoding="utf-8")
+            skipped += 1
+            continue
+        result, cover = fetch_group(group, session, download=download, fetch_metadata=fetch_metadata)
+        if cover:
+            cover_path.write_bytes(cover)
+        result_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        print(f'[{index}/{len(groups)}] {group["code"]} 资料 {"已获取" if not result["metadataError"] else "失败: " + result["metadataError"]} · 封面 {"已下载" if cover else "失败: " + result["coverError"]}', flush=True)
+        # Missing catalogue entries or a single broken cover are not an outage.
+        failures = failures + 1 if result["metadataError"] and result.get("coverUnavailable") else 0
+        if failures < MAX_ACCESS_FAILURES:
+            pause(1)
+    if skipped:
+        print(f"WARN 资料和封面连续 {failures} 次访问失败，暂停剩余 {skipped} 部，请检查网络后重新整理", flush=True)
 
 
 def main():
@@ -84,18 +116,8 @@ def main():
 
     try:
         with requests.Session() as session:
-            for index, group in enumerate(plan["groups"], 1):
-                if group.get("metadataDone"):
-                    continue
-                cover_path = options.output / f'{group["localWorkId"]}.jpg'
-                cover_path.unlink(missing_ok=True)
-                result, cover = fetch_group(group, session, fetch_metadata=fetch_metadata)
-                if cover:
-                    cover_path.write_bytes(cover)
-                (options.output / f'{group["localWorkId"]}.json').write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-                print(f'[{index}/{len(plan["groups"])}] {group["code"]} 资料 {"已更新" if not result["metadataError"] else "失败: " + result["metadataError"]} · 封面 {"已下载" if cover else "失败: " + result["coverError"]}', flush=True)
-                if not unavailable:
-                    time.sleep(1)
+            fetch_pending(plan["groups"], options.output, session, fetch_metadata,
+                          pause=lambda seconds: None if unavailable else time.sleep(seconds))
     finally:
         client.close()
 

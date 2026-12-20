@@ -24,6 +24,13 @@ const receipt = mergeIntakeQueueDraft({ entries: [], selected: "" }, [file], fil
 assert.equal(receipt.jobId, submitting.id);
 assert.equal(intakeDraftJobOwns(receipt, [{ ...submitting, state: "completed", active: false }]), true);
 assert.equal(intakeDraftJobOwns(receipt, [{ ...submitting, id: "older-job", state: "completed", active: false }]), false);
+for (const stage of [{ libraryRefresh: { state: "pending", pending: true } }, { favoritePending: true }]) {
+  const finishing = { ...submitting, state: "committed", ...stage };
+  const newDraft = mergeIntakeQueueDraft({ entries: [], selected: "" }, [file], file.path, [finishing]).entries[0];
+  assert(!newDraft.jobId, "refresh or marker work cannot claim a new draft at the old path");
+  assert.equal(intakeDraftJobOwns(newDraft, [finishing]), false);
+  assert.equal(intakeDraftJobOwns(receipt, [finishing]), true);
+}
 const secondPart = { path: `${folder}\\FIX-002-CD2.mp4`, name: "FIX-002-CD2.mp4", size: bundle.size };
 const recognizedBundle = { ...bundle, package: { ...bundle.package, videos: [...bundle.package.videos, secondPart] } };
 const restoredParts = await restoreIntakeQueueDraft([bundle, { ...secondPart, code: "FIX-999" }], {

@@ -1,4 +1,4 @@
-"""Shorten indexed FanHao videos that exceed the legacy Windows path limit."""
+"""Shorten indexed FanHao video and companion paths, without changing media."""
 
 import argparse
 from collections import Counter
@@ -19,8 +19,9 @@ from full_scan_core_library import DEFAULT_DB, ROOTS, VIDEO_EXTS, is_excluded_di
 
 
 PREFIX = "\\\\?\\"
-MAX_PATH = 260  # Includes the terminating NUL, counted in UTF-16 code units.
+MAX_PATH = 240  # Full path, inclusive, in UTF-16 code units. See intake-files.js.
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup", ".smi"}
+ARTWORK_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 MEDIA_EXTS = VIDEO_EXTS | {".3gp", ".asf", ".mpeg", ".mpg", ".rmvb", ".vob"}
 PATH_COLUMNS = {
     "local_works": ("local_path", "source_info_path"),
@@ -47,8 +48,25 @@ def within(value, directory):
     return key(value) == key(directory) or key(value).startswith(key(directory).rstrip("\\") + "\\")
 
 
+def units_in(value):
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def too_long(value):
-    return len(value.encode("utf-16-le", "surrogatepass")) // 2 >= MAX_PATH
+    return units_in(value) > MAX_PATH
+
+
+def short_video_stem(stem, code, part, budget):
+    if re.fullmatch(r"(?=[A-Z0-9.-]*\d)[A-Z0-9]+(?:[.-][A-Z0-9]+)+", code):
+        markers = re.search(r"((?:[-_. ](?:LTXC?|UC|U|C|4K|2160P|1080P|720P)|\s*\[(?:LTXC?|U|C|UC|LTX 本地)\])*)$", stem, re.I)
+        prefix = "[A]." if stem.upper().startswith("[A].") else ""
+        return prefix + code + part + markers[1]
+    # For titles without a work code, compact only a redundant encoding
+    # annotation. Never substitute a title from the database as a file name.
+    compact = re.sub(r"\s*\(DVD \d+x(\d+) x26[45] AAC\)$", r" (\1p)", stem, flags=re.I)
+    if compact == stem or units_in(compact) > budget:
+        raise ValueError("Missing or unsafe FanHao work code")
+    return compact
 
 
 def entry(value):
@@ -114,8 +132,6 @@ def plan_video(video, rows, parts, links):
         raise ValueError("Expected one exact FanHao video record")
     row = rows[0]
     code = (row["code"] or "").strip().upper()
-    if not re.fullmatch(r"(?=[A-Z0-9.-]*\d)[A-Z0-9]+(?:[.-][A-Z0-9]+)+", code):
-        raise ValueError("Missing or unsafe FanHao work code")
     plain_path(video, links)
     item = entry(video)
     if not item or not stat.S_ISREG(item.st_mode) or item.st_size != row["size"]:
@@ -126,11 +142,27 @@ def plan_video(video, rows, parts, links):
     part = parts.get(row["id"], "")
     if part is None:
         raise ValueError("Shortening would change the work's playback order")
-    short_stem = code + part
+    companions = []
+    with os.scandir(PREFIX + folder) as siblings:
+        for sibling in siblings:
+            suffix = sibling.name[len(stem):]
+            if (sibling.name.lower().startswith(stem.lower() + ".")
+                    and Path(sibling.name).suffix.lower() in SUBTITLE_EXTS | ARTWORK_EXTS):
+                sidecar = os.path.join(folder, sibling.name)
+                plain_path(sidecar, links)
+                info = entry(sidecar)
+                if not info or not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Invalid companion file")
+                companions.append((sibling.name, suffix, identity(info)))
+    suffix_size = max([units_in(ext)] + [units_in(suffix) for _, suffix, _ in companions])
+    budget = MAX_PATH - units_in(folder) - 1 - suffix_size
+    short_stem = short_video_stem(stem, code, part, budget)
     short_name = short_stem + ext
     new_folder = folder
     folder_id = None
-    if too_long(os.path.join(folder, short_name)):
+    if units_in(short_stem) > budget:
+        if not re.fullmatch(r"(?=[A-Z0-9.-]*\d)[A-Z0-9]+(?:[.-][A-Z0-9]+)+", code):
+            raise ValueError("Missing or unsafe FanHao work code")
         if key(folder) != key(row["local_path"]) or folder == Path(folder).anchor or key(folder) in links:
             raise ValueError("Parent is not the indexed work directory")
         # Preserve the library's folder-based A marker when a directory must move.
@@ -145,16 +177,8 @@ def plan_video(video, rows, parts, links):
         folder_id = identity(entry(folder))
 
     files = [{"name": name, "target": short_name, "identity": identity(item)}]
-    with os.scandir(PREFIX + folder) as siblings:
-        for sibling in siblings:
-            suffix = sibling.name[len(stem):]
-            if (sibling.name.lower().startswith(stem.lower() + ".")
-                    and Path(sibling.name).suffix.lower() in SUBTITLE_EXTS):
-                sidecar = os.path.join(folder, sibling.name)
-                plain_path(sidecar, links)
-                info = entry(sidecar)
-                if stat.S_ISREG(info.st_mode):
-                    files.append({"name": sibling.name, "target": short_stem + suffix, "identity": identity(info)})
+    files.extend({"name": name, "target": short_stem + suffix, "identity": item_id}
+                 for name, suffix, item_id in companions)
     for file in files:
         before = os.path.join(folder, file["name"])
         after = os.path.join(folder, file["target"])
@@ -167,9 +191,17 @@ def plan_video(video, rows, parts, links):
 
 
 def numbered_parts(versions, selected):
+    def proposed(row):
+        if row["id"] not in selected:
+            return None
+        try:
+            return short_video_stem(Path(row["name"]).stem, (row["code"] or "").strip().upper(), "{part}", MAX_PATH)
+        except ValueError:
+            return None
+
     groups = [
         [{"id": row["id"], "name": row["name"], "selected": row["id"] in selected,
-          "code": (row["code"] or "").strip().upper(), "ext": Path(row["file_path"]).suffix}
+          "stem": proposed(row), "ext": Path(row["file_path"]).suffix}
          for row in rows]
         for rows in versions.values()
         if len(rows) > 1 and any(row["id"] in selected for row in rows)
@@ -193,7 +225,8 @@ def numbered_parts(versions, selected):
               const video = ordered[i];
               if (!video.selected) continue;
               const suffix = separator + String(i + 1).padStart(2, '0');
-              current[i] = {...video, name: video.code + suffix + video.ext};
+              if (!video.stem) { stable = false; break; }
+              current[i] = {...video, name: video.stem.replace('{part}', suffix) + video.ext};
               candidates.push([video.id, suffix]);
               if (!current.toSorted(compare).every((row, index) => row.id === ordered[index].id)) {
                 stable = false;
@@ -212,7 +245,7 @@ def numbered_parts(versions, selected):
     return dict(json.loads(result.stdout))
 
 
-def make_plan(db, paths, links=None):
+def make_plan(db, paths, links=None, *, indexed=False):
     links = links if links is not None else scan_links(paths)
     index, versions = {}, {}
     for row in db.execute("""
@@ -227,22 +260,51 @@ def make_plan(db, paths, links=None):
     units, errors, seen = [], [], set()
     long_videos = []
     videos = 0
-    for scope in paths:
-        plain_path(scope, links)
-        candidates = walk(scope, errors) if key(scope) in links or stat.S_ISDIR(entry(scope).st_mode) else [scope]
-        for video in candidates:
-            if key(video) in seen or (key(video) not in index and Path(video).suffix.lower() not in MEDIA_EXTS):
+    if indexed:
+        stems = {}
+        for rows in index.values():
+            raw = rows[0]["file_path"]
+            if not raw or not any(within(raw, scope) for scope in paths):
                 continue
-            seen.add(key(video))
+            video = absolute(raw)
             videos += 1
+            stems.setdefault(key(os.path.splitext(video)[0]), []).append(video)
             if too_long(video):
                 long_videos.append(video)
+        for (other,) in db.execute("SELECT file_path FROM local_files WHERE file_type IN ('info','image')"):
+            if not other or not too_long(other) or Path(other).suffix.lower() not in SUBTITLE_EXTS | ARTWORK_EXTS:
+                continue
+            prefix = key(os.path.splitext(other)[0])
+            while prefix:
+                if prefix in stems:
+                    if len(stems[prefix]) == 1:
+                        long_videos.extend(stems[prefix])
+                    else:
+                        errors.append({"video": other, "reason": "Shared companion file"})
+                    break
+                prefix, extension = os.path.splitext(prefix)
+                if not extension:
+                    break
+        long_videos = list(dict.fromkeys(long_videos))
+    else:
+        for scope in paths:
+            plain_path(scope, links)
+            candidates = walk(scope, errors) if key(scope) in links or stat.S_ISDIR(entry(scope).st_mode) else [scope]
+            for video in candidates:
+                if key(video) in seen or (key(video) not in index and Path(video).suffix.lower() not in MEDIA_EXTS):
+                    continue
+                seen.add(key(video))
+                videos += 1
+                if too_long(video):
+                    long_videos.append(video)
     matches = {video: index.get(key(video), []) for video in long_videos}
     selected = {rows[0]["id"] for rows in matches.values() if len(rows) == 1}
     parts = numbered_parts(versions, selected)
     for video, rows in matches.items():
         try:
-            units.append(plan_video(video, rows, parts, links))
+            unit = plan_video(video, rows, parts, links)
+            if any(too_long(paths_for(unit, f)[0]) for f in unit["files"]):
+                units.append(unit)
         except (ValueError, OSError) as error:
             errors.append({"video": video, "reason": str(error)})
 
@@ -294,7 +356,8 @@ def path_updates(db, unit):
         schema, _, name = table.rpartition(".")
         if not db.execute(f"SELECT 1 FROM {schema or 'main'}.sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone():
             continue
-        if not unit["folder_id"] and table.startswith("fanhao_images."):
+        if not unit["folder_id"] and table.startswith("fanhao_images.") and not any(
+                Path(file["name"]).suffix.lower() in ARTWORK_EXTS for file in unit["files"]):
             continue  # A video or subtitle name does not change a cover path.
         predicate = []
         parameters = []
@@ -339,12 +402,15 @@ def rename_once(source, target, expected, performed):
 def apply_unit(db, unit, scopes, links):
     folder, new_folder = (absolute(unit[name]) for name in ("folder", "new_folder"))
     old_video, new_video = paths_for(unit, unit["files"][0])
-    if (not any(within(old_video, scope) for scope in scopes) or not too_long(old_video)
+    if (not any(within(old_video, scope) for scope in scopes)
+            or not any(too_long(paths_for(unit, f)[0]) for f in unit["files"])
             or os.path.dirname(folder) != os.path.dirname(new_folder)
             or (folder != new_folder) != bool(unit["folder_id"])
             or (unit["folder_id"] and key(folder) in links)):
         raise ValueError("Repair is outside the scanned directory or not a sibling rename")
     for file in unit["files"]:
+        if too_long(paths_for(unit, file)[1]):
+            raise ValueError("Planned path exceeds the current limit")
         if any(not re.fullmatch(r'[^\\/:*?"<>|]+', file[field]) or file[field] in (".", "..") for field in ("name", "target")):
             raise ValueError("Invalid filename in repair plan")
     current_folder = new_folder if unit["folder_id"] and same_entry(new_folder, unit["folder_id"]) and not entry(folder) else folder
@@ -355,6 +421,14 @@ def apply_unit(db, unit, scopes, links):
         row = db.execute("SELECT file_id,file_path FROM local_files WHERE id=? AND file_type='video'", (unit["row_id"],)).fetchone()
         if not row or row["file_id"] != unit["file_id"] or key(row["file_path"]) not in {key(old_video), key(new_video)}:
             raise ValueError("Indexed video changed since planning")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='media_intake_jobs'").fetchone():
+            for (raw,) in db.execute("""SELECT plan_json FROM media_intake_jobs j
+                    WHERE j.owner<>'' OR j.state IN ('working','committed')
+                    OR EXISTS(SELECT 1 FROM media_intake_queue WHERE job_id=j.id)"""):
+                plan = json.loads(raw)
+                if (plan.get("code") == unit["code"] or
+                        any(plan.get(k) and within(plan[k], folder) for k in ("folder", "source"))):
+                    raise ValueError("An active intake task overlaps this work")
         for table, columns, condition in (
             ("work_move_path_reservations", "old_path,new_path", "released_at=''"),
             ("person_folder_operations", "source_path,target_path", "status NOT IN ('completed','failed','rolled_back')"),
@@ -399,6 +473,7 @@ def apply_unit(db, unit, scopes, links):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scan", action="append", help="Absolute Windows drive, directory or video to inspect (repeatable)")
+    parser.add_argument("--indexed", action="store_true", help="Limit scan to indexed videos and their indexed companion paths")
     parser.add_argument("--db", type=Path, default=os.environ.get("FANHAO_CORE_DB", DEFAULT_DB))
     parser.add_argument("--apply", action="store_true", help="Rename and update SQLite (default: preview only)")
     parser.add_argument("--resume", type=Path, help="Reconcile an interrupted repair using its saved plan")
@@ -420,7 +495,7 @@ def main():
         links = scan_links(scopes)
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
-            units, errors, videos = make_plan(db, scopes, links)
+            units, errors, videos = make_plan(db, scopes, links, indexed=args.indexed)
     print(json.dumps({"videos_scanned": videos, "planned": len(units), "skipped": len(errors),
                       "folder_renames": [u["code"] for u in units if u["folder_id"]]}), flush=True)
     for error in errors:

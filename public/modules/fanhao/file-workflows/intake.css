@@ -195,6 +195,9 @@ html:has(> body.subtitle-workbench) { background: #101114; }
 .task-volume h4 { margin: 2px 0 0; font-size: 11px; color: #546b5b; overflow-wrap: anywhere; }
 .task { padding: 8px 9px; border: 1px solid #e0e7df; border-radius: 8px; background: #f8fbf7; font-size: 12px; overflow-wrap: anywhere; }
 .task.failed { border-color: #dba9a5; background: #fdf6f5; }
+.task:focus { outline: 2px solid #286746; outline-offset: -2px; }
+.task-reference { display: none; }
+.task:focus .task-reference { display: block; margin-top: 5px; color: #395142; font-size: 11px; }
 .task-title { display: flex; justify-content: space-between; gap: 8px; }
 .task-title b { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .task progress { display: block; margin: 6px 0 3px; height: 7px; }
@@ -291,6 +294,14 @@ dialog form .actions { justify-content: flex-end; margin-top: 16px; }
 .history-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .history-head h2 { margin: 0; }
 .history-head button { padding: 5px 10px; font-size: 12px; }
+#jobLookup { margin-bottom: 12px; }
+#locateJob { display: flex; gap: 8px; }
+#taskNumber { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid #d4ded4; border-radius: 8px; font: inherit; font-size: 12px; }
+#jobLookup button { padding: 5px 10px; font-size: 12px; }
+#locateStatus { margin: 5px 0; font-size: 12px; }
+#blockedHistory { margin-top: 8px; font-size: 12px; }
+#blockedHistory .discard-controls { margin: 8px 0; }
+#blockedRecords .job-row > button { flex-shrink: 0; }
 .history-read-status:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
 .history-read-status p { margin: 0; color: #a12e2e; font-size: 12px; overflow-wrap: anywhere; }
 .job-list { display: grid; gap: 6px; font-size: 12px; }

@@ -1,12 +1,16 @@
+import json
 import sys
+import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import io
+import requests
 from PIL import Image
-from fetch_person_organization_metadata import fetch_group
+from fetch_person_organization_metadata import fetch_group, fetch_pending
 from backfill_javdb_metadata import JavDbMeta
 
 data = io.BytesIO()
@@ -90,4 +94,46 @@ assert cover and result["metadataError"], "a failed refresh may still restore th
 group["catalogueRefreshed"] = True
 result, cover = fetch_group(group, None, download, failure)
 assert cover and not result["metadataError"], "fresh exact actor-card facts do not require a second logged-in detail request"
-print("person-organization-metadata: exact FC2 refresh, new URLs, stale links, mismatches, failed metadata/cover and stored-cover fallback passed (no network or browser)")
+
+def denied(*args, **kwargs):
+    response = requests.Response()
+    response.status_code = 403
+    response.raise_for_status()
+
+
+with tempfile.TemporaryDirectory(prefix="fanhao-organization-network-") as temp:
+    directory = Path(temp)
+    pending = [dict(group, catalogueRefreshed=False, localWorkId=i, metadataDone=i == 1) for i in range(6)]
+    (directory / "4.jpg").write_bytes(b"stale")
+    (directory / "4.json").write_text('{"metadataError": ""}', encoding="utf-8")
+    attempts = []
+
+    def unavailable(*args):
+        attempts.append(args)
+        raise RuntimeError("synthetic detail unavailable")
+
+    def run_batch(fetch, image):
+        with redirect_stdout(io.StringIO()) as log:
+            fetch_pending(pending, directory, None, fetch, image, pause=lambda _: None)
+        return log.getvalue()
+
+    def result_at(i):
+        return json.loads((directory / f"{i}.json").read_text(encoding="utf-8"))
+
+    assert "暂停剩余 2 部" in run_batch(unavailable, denied)
+    assert len(attempts) == 3 and result_at(3)["coverUnavailable"]
+    assert not (directory / "1.json").exists() and not (directory / "4.jpg").exists()
+    assert result_at(4) == result_at(5) == {"skipped": True}
+    run_batch(fetch_meta, download)
+    assert all(not result_at(i)["metadataError"] and (directory / f"{i}.jpg").is_file() for i in (0, 2, 3, 4, 5))
+
+    attempts.clear()
+    replies = iter([denied, denied, download, denied, denied])
+    run_batch(unavailable, lambda *args, **kwargs: next(replies)(*args, **kwargs))
+    assert len(attempts) == 5 and not result_at(5).get("skipped"), "success resets consecutive failures"
+    run_batch(fetch_meta, denied)
+    assert not result_at(5)["metadataError"], "cover-only failures must not suppress valid metadata"
+    run_batch(unavailable, failure)
+    assert result_at(5)["metadataError"] and not result_at(5).get("skipped"), "individual bad images do not stop the batch"
+
+print("person-organization-metadata: exact refresh, fallback, access failures, stale results and recovery passed (no network or browser)")

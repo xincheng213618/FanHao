@@ -5,7 +5,9 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { attachCoreImageStore } from "../src/platform/server/core-image-store.js";
 import { createWorkMoveReservationService } from "../src/modules/fanhao/server/works/work-move-reservation-service.js";
+import { assertNoIntakeConflict } from "../src/modules/fanhao/server/workflows/intake-catalog.js";
 import { createPersonOrganizationService, organizeGroup, reserveOrganizationPaths, releaseOrganizationPaths,
+  organizationMetadataSnapshot, reserveOrganizationMetadata,
   organizationFolderName, publicPlan, saveOrganizationPlan, writeOrganizationSidecar, refreshOrganizationCatalogueSnapshot, syncOrganizationMetadata, cleanupOrganizationSidecars, cleanupOrganizationWorkCovers, setOrganizationFolderReleaseDate } from "../src/modules/fanhao/server/people/person-organization-service.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 import { createAdminMaintenanceTaskService } from "../src/modules/fanhao/server/admin/admin-maintenance-task-service.js";
@@ -113,6 +115,7 @@ try {
   plan.status = "running";
   saveOrganizationPlan(service.planPath(plan.id), plan);
   reserveOrganizationPaths(db, plan);
+  assert.throws(() => assertNoIntakeConflict(db, plan.groups[0].target, 1), /人物目录正在重新整理/);
   assert.throws(() => db.prepare("UPDATE local_works SET updated_at = 'other' WHERE id = 1").run(), /reserved/);
   assert.throws(() => service.assertIdle("1"), /尚未完成/);
   for (const group of plan.groups) await organizeGroup(db, group, plan, service.planPath(plan.id));
@@ -200,6 +203,91 @@ try {
   reserveOrganizationPaths(db, cliPlan);
   assert.throws(() => db.prepare("UPDATE local_works SET updated_at='other' WHERE id=1").run(), /reserved/, "metadata-only retries reacquire the path reservation");
   releaseOrganizationPaths(db, cliPlan);
+  const afterMoves = service.read(cliPlan.id);
+  const [first, second, third, fourth] = afterMoves.groups;
+  const beforeFetch = organizationMetadataSnapshot(db, first);
+  assert.doesNotThrow(() => assertNoIntakeConflict(db, first.target, first.workId));
+  reserveOrganizationMetadata(db, afterMoves, first, beforeFetch);
+  assert.throws(() => assertNoIntakeConflict(db, first.target, first.workId), /正在写入该作品/);
+  assert.doesNotThrow(() => assertNoIntakeConflict(db, second.target, second.workId));
+  assert.throws(() => db.prepare("UPDATE local_works SET updated_at='other' WHERE id=?").run(first.localWorkId), /reserved/);
+  releaseOrganizationPaths(db, afterMoves);
+  db.exec(`CREATE TABLE media_intake_jobs(id TEXT PRIMARY KEY,plan_json TEXT,state TEXT,owner TEXT);
+    CREATE TABLE media_intake_queue(job_id TEXT PRIMARY KEY);`);
+  db.prepare("INSERT INTO media_intake_jobs VALUES('busy',?,'prepared','')").run(JSON.stringify({ folder: first.target, workId: first.workId }));
+  db.exec("INSERT INTO media_intake_queue VALUES('busy')");
+  assert.throws(() => reserveOrganizationMetadata(db, afterMoves, first, beforeFetch), /排队的入库任务/);
+  db.exec("DELETE FROM media_intake_queue; UPDATE media_intake_jobs SET state='working',owner='fixture'");
+  assert.throws(() => reserveOrganizationMetadata(db, afterMoves, first, beforeFetch), /入库任务/);
+  db.exec("UPDATE media_intake_jobs SET state='completed',owner=''");
+  db.prepare("UPDATE local_works SET local_path=? WHERE id=?").run(second.target, first.localWorkId);
+  assert.throws(() => reserveOrganizationMetadata(db, afterMoves, first, beforeFetch), /归属已改变/);
+  db.prepare("UPDATE local_works SET local_path=? WHERE id=?").run(first.target, first.localWorkId);
+  for (const schema of ["main", "fanhao_images"]) {
+    assert.equal(db.prepare(`SELECT count(*) n FROM ${schema}.work_move_path_reservations WHERE released_at=''`).get().n, 0);
+  }
+
+  // Run the actual CLI with a synthetic network process in an isolated cwd.
+  // It must see no locks and cannot overwrite an edit made during the fetch.
+  const mockTools = path.join(root, "tools");
+  fs.mkdirSync(mockTools);
+  fs.writeFileSync(path.join(mockTools, "fetch_person_organization_metadata.py"), `
+import json, sqlite3, sys
+from pathlib import Path
+plan = json.loads(Path(sys.argv[sys.argv.index("--plan")+1]).read_text(encoding="utf-8"))
+out = Path(sys.argv[sys.argv.index("--output")+1])
+for file in ("fixture.sqlite", "images.sqlite"):
+    with sqlite3.connect(file) as conn:
+        assert not conn.execute("SELECT 1 FROM work_move_path_reservations WHERE released_at=''").fetchone()
+for i, group in enumerate(plan["groups"]):
+    if group["metadataDone"]:
+        continue
+    target = Path(group["target"])
+    if i == 0:
+        (target / "info.txt").write_text("concurrent edit", encoding="utf-8")
+    result = {"skipped": True} if i == 3 else dict(group["metadata"], metadataError="", coverError="")
+    if i == 1:
+        result["detailUrl"] = "https://javdb.com/v/foreign"
+    (out / (str(group["localWorkId"]) + ".json")).write_text(json.dumps(result), encoding="utf-8")
+    (out / (str(group["localWorkId"]) + ".jpg")).write_bytes(b"synthetic download")
+`);
+  const retryFile = path.join(root, "retry.json");
+  db.prepare("INSERT INTO work_external_refs(work_id,provider,external_key) VALUES(9,'javdb-video','foreign')").run();
+  const retry = { ...afterMoves, refreshMetadata: true, metadataVersion: 2, groups: [first, fourth, second, third] };
+  saveOrganizationPlan(retryFile, retry);
+  const runRetry = () => spawnSync(process.execPath, [path.resolve("tools/organize_person_library.mjs"), "--plan", retryFile,
+    "--db", dbPath, "--image-db", imageDbPath], { cwd: root, encoding: "utf8" });
+  const partialRetry = runRetry();
+  assert.equal(partialRetry.status, 1, partialRetry.stdout + partialRetry.stderr);
+  assert.match(partialRetry.stdout, /下载期间作品目录或资料已改变/);
+  assert.match(partialRetry.stdout, /详情已关联其他作品/);
+  assert.match(partialRetry.stdout, /暂停剩余 1 部/);
+  assert.equal(fs.readFileSync(path.join(first.target, "info.txt"), "utf8"), "concurrent edit");
+  assert.equal(fs.readFileSync(path.join(second.target, "cover.jpg"), "utf8"), "synthetic download");
+  assert.deepEqual(JSON.parse(fs.readFileSync(retryFile, "utf8")).groups.map((g) => g.metadataDone), [false, false, true, false]);
+  assert.doesNotThrow(() => assertNoIntakeConflict(db, second.target, second.workId));
+
+  // Only an unbound, exact catalogue duplicate may supply descriptive facts.
+  const detailUrl = "https://javdb.com/v/catalogue";
+  const imageUrl = "https://c0.jdbstatic.com/covers/synthetic.jpg";
+  const title = db.prepare("SELECT title FROM works WHERE id=?").get(fourth.workId).title;
+  const rawText = `番号: ${fourth.code}\n标题: ${title}\n日期: 2024-01-02\n时长: 117 分钟\n封面: ${imageUrl}\nJavDB: ${detailUrl}\n评分: 4.6`;
+  const exactMeta = { rawText, detailUrl, imageUrl };
+  db.prepare("UPDATE works SET release_date='2024-01-02',duration_minutes=117 WHERE id=?").run(fourth.workId);
+  db.prepare("INSERT INTO works(id,code,title,release_date) VALUES(999,?,?,'2024-01-02')").run(fourth.code, title);
+  db.prepare(`INSERT INTO work_external_refs(work_id,provider,external_key,url,source)
+    VALUES(999,'javdb-video','catalogue',?,'actor_movies')`).run(detailUrl);
+  const syncCopy = (meta) => syncOrganizationMetadata(db, fourth, retry, meta, Buffer.from("fresh local cover"));
+  assert.throws(() => syncCopy({ ...exactMeta, rawText: rawText.replace("117 分钟", "116 分钟") }), /已关联其他作品/);
+  assert.throws(() => syncCopy({ ...exactMeta, imageUrl: "https://c0.jdbstatic.com/covers/unrelated.jpg" }), /已关联其他作品/);
+  db.prepare("INSERT INTO local_works VALUES(999,999,?,'','')").run(path.join(root, "other edition"));
+  assert.throws(() => syncCopy(exactMeta), /已关联其他作品/);
+  db.exec("DELETE FROM local_works WHERE id=999");
+  syncCopy(exactMeta);
+  assert.equal(db.prepare("SELECT work_id FROM work_external_refs WHERE external_key='catalogue'").get().work_id, 999);
+  assert.equal(db.prepare("SELECT count(*) n FROM work_external_refs WHERE work_id=?").get(fourth.workId).n, 0);
+  assert.equal(db.prepare("SELECT rating FROM works WHERE id=?").get(fourth.workId).rating, 4.6);
+  assert(!fs.readFileSync(path.join(fourth.target, "info.txt"), "utf8").includes(detailUrl));
   // The real completion hook must contain reload/read failures and refuse false success.
   let captured, reloads = 0, syncs = 0, readFailure = false;
   const maintenance = createAdminMaintenanceTaskService({
@@ -219,6 +307,13 @@ try {
   assert.equal(reloads, 1, "split stdout marker reloads paths before metadata finishes");
   captured.onDone(completed);
   assert.equal(syncs, 1);
+  db.exec("UPDATE media_intake_jobs SET state='working',owner='fixture'");
+  const activeIntake = { status: "done", logs: [] };
+  captured.onDone(activeIntake);
+  assert.equal(activeIntake.status, "error");
+  assert.match(activeIntake.logs.at(-1), /入库任务/);
+  assert.equal(syncs, 1, "do not recreate local file ids while another job owns them");
+  db.exec("UPDATE media_intake_jobs SET state='completed',owner=''");
   readFailure = true;
   assert.doesNotThrow(() => captured.onDone(completed));
   assert.equal(completed.status, "error");

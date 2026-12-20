@@ -1,9 +1,9 @@
-import { extractWorkCodes, workCodeKey } from "../../../../../lib/code-parser.js";
-import { convertSubtitle, isSubtitleFile } from "../../../../../lib/subtitles.js";
+import { workCodeKey } from "../../../../../lib/code-parser.js";
+import { isSubtitleFile, prepareSubtitleForSave } from "../../../../../lib/subtitles.js";
+import { extractIntakeCodes } from "./intake-catalog.js";
 import { intakeError } from "./intake-files.js";
 
 export const MAX_INTAKE_SUBTITLE_BYTES = 2 * 1024 * 1024;
-const subtitleCodes = (name) => new Set(extractWorkCodes(name.replace(/(\d)(?=(?:restored|ltxc?|uc)\b)/ig, "$1 ")).map(workCodeKey));
 const preferredLanguages = new Map([["zh-CN", 0], ["zh-TW", 1]]);
 
 function subtitleChoiceRank(file) {
@@ -36,9 +36,9 @@ export function validateIntakeSubtitle({ name, bytes }, code) {
   if (!isSubtitleFile(name) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > MAX_INTAKE_SUBTITLE_BYTES) {
     throw intakeError("请选择可读取且不超过 2 MiB 的字幕文件", 400);
   }
-  const codes = subtitleCodes(name);
+  const codes = new Set(extractIntakeCodes(name).map(workCodeKey));
   if (codes.size && !(codes.size === 1 && codes.has(workCodeKey(code)))) {
     throw intakeError("字幕文件名中的番号与所选视频不一致", 422);
   }
-  convertSubtitle(bytes, { name });
+  return prepareSubtitleForSave(bytes, { name });
 }

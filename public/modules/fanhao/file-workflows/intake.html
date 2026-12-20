@@ -6,7 +6,7 @@
   <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/modules/fanhao/file-workflows/styles.css">
   <link id="libraryCardStyles" rel="stylesheet" href="/modules/fanhao/work-cards.css" media="not all">
-  <link rel="stylesheet" href="/modules/fanhao/file-workflows/intake.css?v=27">
+  <link rel="stylesheet" href="/modules/fanhao/file-workflows/intake.css?v=28">
 </head>
 <body>
   <main id="bench" class="bench" data-view="drop">
@@ -108,6 +108,10 @@
 
   <div id="unmatched" class="unmatched" hidden></div>
   <div class="toast-stack">
+    <div id="subtitleRefreshNotice" class="toast submission-recovery" hidden>
+      <span id="subtitleRefreshStatus" role="status"></span>
+      <button id="retrySubtitleRefresh" type="button">仅刷新馆藏</button>
+    </div>
     <div id="prepareRecovery" class="toast submission-recovery" hidden>
       <span id="prepareRecoveryStatus" role="status"></span>
       <button id="checkPrepareReceipts" type="button">核对预览回执</button>
@@ -150,6 +154,21 @@
   <dialog id="confirm"><form method="dialog"><h2 id="confirmTitle">确认操作</h2><p id="confirmText"></p><dl id="confirmPaths" class="confirm-paths"></dl><fieldset id="discardReasonFields" class="discard-reasons" hidden><legend>丢弃记录（可选）</legend><div id="discardChoices" class="discard-controls"></div><label><input id="discardLtx" type="checkbox"> 待丢弃的是 LTX</label></fieldset><p id="confirmQueueHint" class="action-hint" role="status" hidden></p><div class="actions"><button id="confirmJobsRetry" type="button" hidden>重试刷新记录</button><button id="confirmBack" value="cancel">返回核对</button><button id="confirmRun" value="run" class="primary">确认提交</button></div></form></dialog>
   <dialog id="history" class="history-dialog">
     <div class="history-head"><h2>迁移记录</h2><div class="job-actions"><button id="discardStatsToggle" type="button" aria-expanded="false">丢弃统计</button><form method="dialog"><button>关闭</button></form></div></div>
+    <section id="jobLookup" aria-label="查找未完成任务">
+      <form id="locateJob">
+        <input id="taskNumber" aria-label="任务编号" placeholder="输入任务编号或粘贴冲突提示" autocomplete="off" required>
+        <button type="submit">定位任务</button>
+      </form>
+      <p id="locateStatus" role="status" hidden></p>
+      <details id="blockedHistory">
+        <summary>查看历史失败记录</summary>
+        <div class="discard-controls">
+          <button id="blockedPrev" type="button">上一页</button><span id="blockedSummary" role="status"></span><button id="blockedNext" type="button">下一页</button>
+          <button id="blockedRefresh" type="button">刷新</button>
+        </div>
+        <div id="blockedRecords" class="job-list"></div>
+      </details>
+    </section>
     <div id="historyReadStatus" class="history-read-status" hidden><p id="historyReadError" role="status"></p><button id="historyJobsRetry" type="button">重试刷新记录</button></div>
     <div id="jobs" class="job-list"></div>
     <section id="discardStats" hidden>
@@ -220,6 +239,6 @@
       </div>
     </div>
   </section>
-  <script type="module" src="/modules/fanhao/file-workflows/intake.js?v=125"></script>
+  <script type="module" src="/modules/fanhao/file-workflows/intake.js?v=133"></script>
 </body>
 </html>

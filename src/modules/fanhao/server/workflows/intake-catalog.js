@@ -27,10 +27,21 @@ export function intakeCode(file, supplied) {
   return "";
 }
 
+export function extractIntakeCodes(name) {
+  const text = String(name || "").normalize("NFKC").replace(/_/g, "-")
+    // LTX_98T and LTX_60FPS.VFI_98T otherwise produce a second code such as LTX-098T.
+    .replace(/\b\d{2,3}fps(?:[-.\s]+vfi)?\b/gi, " ")
+    .replace(/(?<![a-z])(?:wm)?ltxc?[-.\s]*98t\b/gi, " ")
+    .replace(/(?<![a-z])restored[-.\s]+(?:20\d{2}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}|1080|2160)\b/gi, " ")
+    .replace(/(\d)(?=(?:restored|(?:wm)?ltxc?|uc)\b)/gi, "$1 ")
+    // Strip subtitle dates before brackets are flattened, e.g. [zh-TW] (2023) becomes TW-2023.
+    .replace(/(?<!\w)\((?:19|20)\d{2}\)/g, " ")
+    .replace(/\((?:transcribed|translated) on \d{1,2}-[a-z]{3}-\d{4} \d{2}-\d{2}-\d{2}\)/gi, " ");
+  return extractWorkCodes(text);
+}
+
 export function intakeNameCode(name) {
-  const stem = VIDEO.test(name) ? path.parse(name).name : name;
-  const cleanName = stem.replace(/[-_.\s]+LTX-98T$/i, "");
-  const codes = extractWorkCodes(cleanName.replace(/(\d)(?=(?:restored|ltx)\b)/ig, "$1 "));
+  const codes = extractIntakeCodes(VIDEO.test(name) ? path.parse(name).name : name);
   return codes.length === 1 ? codes[0] : "";
 }
 
@@ -56,18 +67,49 @@ export function bareIntakeVideoPart(stem) {
   return { code, part, key: `${base}${separator}${letter ? "letter" : "number"}${suffix}`.toLowerCase() };
 }
 
-export function assertUnambiguousVrReplacement(file) {
+function vrAbcNames(file) {
   const { dir, name, ext } = path.parse(file);
   const match = BARE_VIDEO_PART.exec(name);
   if (!match || !/^[abc]$/i.test(match[3])) return;
   const [, base, separator, , suffix] = match;
   if (!isVrMediaWork({ code: intakeNameCode(base) }, [])) return;
-  // A/B plus a separate C edition has exactly the same names as a three-part
-  // work. Check the disk too, since the third file may not be indexed yet.
+  return { dir, base, names: ["a", "b", "c"].map((letter) => (base + separator + letter + suffix + ext).toLowerCase()) };
+}
+
+export function assertUnambiguousVrReplacement(file) {
+  const abc = vrAbcNames(file);
+  if (!abc) return;
+  // Check the disk too, since the third file may not be indexed yet.
+  const { dir, base } = abc;
   const names = new Set(fs.readdirSync(dir).map((entry) => entry.toLowerCase()));
-  if (["a", "b", "c"].every((letter) => names.has((base + separator + letter + suffix + ext).toLowerCase()))) {
+  if (abc.names.every((name) => names.has(name))) {
     throw intakeError(`${base} 同时有 A、B、C，无法确定 C 是第三段还是独立中字版。请用 CD1、CD2 等标明分段，重新匹配后再替换。`);
   }
+}
+
+// A bare C can mean either part three or a subtitled edition. Keep the
+// filename-only grouping conservative until the full source is measured.
+export function intakeVrTriples(videos, groups) {
+  const triples = [];
+  for (const first of videos) {
+    const pair = groups.get(Number(first.id));
+    if (pair?.length !== 2 || pair[0] !== Number(first.id)) continue;
+    const abc = vrAbcNames(first.file_path);
+    if (!abc || path.basename(first.file_path).toLowerCase() !== abc.names[0]) continue;
+    const siblings = videos.filter((item) => item.work.id === first.work.id
+      && item.local_work_id === first.local_work_id && pathKey(intakeLibraryFolder(item) || ".") === pathKey(abc.dir));
+    const parts = abc.names.map((name) => siblings.filter((item) => path.basename(item.file_path).toLowerCase() === name));
+    if (parts.some((rows) => rows.length !== 1) || Number(parts[1][0].id) !== pair[1]) continue;
+    const ids = parts.map(([item]) => Number(item.id));
+    if (!groups.has(ids[2])) triples.push(ids);
+  }
+  return triples;
+}
+
+export function matchesVrTripleDuration(duration, parts) {
+  // Small container/encoding rounding differences are normal at split points.
+  return Number.isFinite(duration) && parts?.length === 3 && parts.every((n) => Number.isFinite(n) && n > 2)
+    && Math.abs(parts.reduce((sum, n) => sum + n, 0) - duration) <= 2;
 }
 
 export function intakeVideoPart(stem, code) {
@@ -186,7 +228,7 @@ export function findIntakePersonRelink(db, video, roots) {
   return match;
 }
 
-export function assertPackageUnindexed(db, folder, localId = null) {
+export function packageHasOtherIndex(db, folder, localId = null) {
   const prefix = folder.replaceAll("\\", "/").toLowerCase();
   const descendantPrefix = `${prefix}/`;
   const afterDescendants = `${prefix}0`;
@@ -198,16 +240,29 @@ export function assertPackageUnindexed(db, folder, localId = null) {
       (${normalized}>=? AND ${normalized}<? AND instr(${normalized},?)=1))
       AND (? IS NULL OR coalesce(${owner},-1)<>?) LIMIT 1`)
       .get(prefix, descendantPrefix, afterDescendants, descendantPrefix, localId, localId)) {
-      throw intakeError(localId ? "馆藏目录与其他作品共用，请单独核对" : "目录包含已入库文件，请先核对目录");
+      return true;
     }
+  }
+  return false;
+}
+
+export function assertPackageUnindexed(db, folder, localId = null) {
+  if (packageHasOtherIndex(db, folder, localId)) {
+    throw intakeError(localId ? "馆藏目录与其他作品共用，请单独核对" : "目录包含已入库文件，请先核对目录");
   }
 }
 
 export function assertNoIntakeConflict(db, folder, workId) {
   const overlaps = (other) => other && (inside(path.resolve(other), folder) || inside(folder, path.resolve(other)));
   if (hasIdentityTable(db, "work_move_path_reservations")) {
-    const rows = db.prepare("SELECT work_id,old_path,new_path FROM work_move_path_reservations WHERE released_at=''").all();
-    if (rows.some((r) => r.work_id === workId || overlaps(r.old_path) || overlaps(r.new_path))) throw intakeError("该作品正在迁移，请等原任务结束");
+    const rows = db.prepare("SELECT job_id,work_id,old_path,new_path FROM work_move_path_reservations WHERE released_at=''").all();
+    const conflict = rows.find((r) => (workId && String(r.work_id) === String(workId)) || overlaps(r.old_path) || overlaps(r.new_path));
+    if (conflict?.job_id.startsWith("person-organization:")) {
+      throw intakeError(conflict.job_id.includes(":metadata:")
+        ? "正在写入该作品的资料和封面，请稍后重试"
+        : "该人物目录正在重新整理，请等目录整理完成后重试");
+    }
+    if (conflict) throw intakeError("该作品正在迁移，请等原任务结束");
   }
   if (hasIdentityTable(db, "person_folder_operations")) {
     const rows = db.prepare("SELECT source_path,target_path FROM person_folder_operations WHERE status NOT IN ('completed','failed','rolled_back')").all();
@@ -412,9 +467,10 @@ export function indexIntakeSubtitle(db, { workId, localId }, file, relativeFromR
   if (indexedMarkFile(db, file, localId, "info")) return false;
   const stat = regular(file);
   const name = path.basename(file), { name: title, ext } = path.parse(name);
-  db.prepare(`INSERT INTO local_files (work_id,local_work_id,file_id,file_type,file_path,name,title,ext,relative_path,size,modified_at,playable,sort_order)
+  const inserted = db.prepare(`INSERT INTO local_files (work_id,local_work_id,file_id,file_type,file_path,name,title,ext,relative_path,size,modified_at,playable,sort_order)
     VALUES (?,?,?,'info',?,?,?,?,?,?,?,0,0)`).run(workId, localId, makeFileId("info", file), file, name, title, ext.toLowerCase(),
     relativeFromRoot(file), stat.size, new Date(stat.mtimeMs).toISOString());
+  if (!inserted.changes) throw intakeError("字幕索引未写入，请重新核对");
   return true;
 }
 

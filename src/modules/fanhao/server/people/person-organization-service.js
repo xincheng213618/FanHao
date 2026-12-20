@@ -85,33 +85,53 @@ function readOrganizationOwnership(db, roots) {
   };
 }
 
-export function assertNoOrganizationMove(db, roots, ownPlanId = "") {
+export function assertNoOrganizationMove(db, roots, ownPlanId = "", workId = null) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'work_move_path_reservations'").get()) return;
-  const rows = db.prepare("SELECT job_id, old_path, new_path FROM work_move_path_reservations WHERE released_at = ''").all()
+  const rows = db.prepare(`SELECT job_id,work_id,old_path,new_path FROM work_move_path_reservations WHERE released_at = ''
+    UNION ALL SELECT job_id,work_id,old_path,new_path FROM fanhao_images.work_move_path_reservations WHERE released_at = ''`).all()
     .filter((row) => !ownPlanId || !row.job_id.startsWith(`person-organization:${ownPlanId}:`));
-  if (rows.some((row) => roots.some((root) => [row.old_path, row.new_path].filter(Boolean).some((p) => overlap(root, p))))) {
+  if (rows.some((row) => (workId && String(row.work_id) === String(workId))
+    || roots.some((root) => [row.old_path, row.new_path].filter(Boolean).some((p) => overlap(root, p))))) {
     throw fail("这个人物目录还有作品移动任务，请完成后再整理");
   }
 }
 
-export function reserveOrganizationPaths(db, plan) {
-  const roots = [...new Set(plan.groups.map((group) => group.root))];
+// Intake owns its files through a separate queue. Check it under the same
+// write transaction that publishes the reservation to new intake requests.
+function assertNoOrganizationIntake(db, roots, workId) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'media_intake_jobs'").get()) return;
+  const jobs = db.prepare(`SELECT j.id,j.plan_json FROM media_intake_jobs j LEFT JOIN media_intake_queue q ON q.job_id = j.id
+    WHERE q.job_id IS NOT NULL OR j.owner <> '' OR j.state IN ('working', 'committed')`).all();
+  for (const row of jobs) {
+    const job = JSON.parse(row.plan_json);
+    if ((workId && Number(job.workId) === Number(workId))
+      || [job.folder, job.old?.path, job.source].some((p) => p && roots.some((root) => overlap(root, p)))) {
+      throw fail(`该目录有未完成或排队的入库任务。请在洗版工作台的迁移记录中定位任务 ${row.id}`);
+    }
+  }
+}
+
+export function reserveOrganizationPaths(db, plan, metadataGroup = null) {
+  const roots = metadataGroup ? [metadataGroup.target] : [...new Set(plan.groups.map((group) => group.root))];
   db.exec("BEGIN IMMEDIATE");
   try {
-    assertNoOrganizationMove(db, roots, plan.id);
+    assertNoOrganizationMove(db, roots, plan.id, metadataGroup?.workId);
+    assertNoOrganizationIntake(db, roots, metadataGroup?.workId);
     for (const schema of ["main", "fanhao_images"]) for (const [index, root] of roots.entries()) {
-      const id = `person-organization:${plan.id}:${index}`;
-      const existing = db.prepare(`SELECT released_at FROM ${schema}.work_move_path_reservations WHERE job_id = ?`).get(id);
-      if (existing && !existing.released_at) continue;
-      if (existing) {
-        db.prepare(`UPDATE ${schema}.work_move_path_reservations SET released_at = '', terminal_status = '',
-          mutation_mode = '', updated_at = ? WHERE job_id = ? AND owner_id = ?`).run(stamp(), id, plan.id);
-        continue;
-      }
-      db.prepare(`INSERT INTO ${schema}.work_move_path_reservations
+      const scope = metadataGroup ? `metadata:${metadataGroup.localWorkId}` : index;
+      const id = `person-organization:${plan.id}:${scope}`;
+      const pathKey = key(root).replace(/\/$/, "");
+      const result = db.prepare(`INSERT INTO ${schema}.work_move_path_reservations
         (job_id, work_id, local_work_id, old_path, old_path_key, new_path, new_path_key, owner_id, lease_until, created_at, updated_at)
-        VALUES (?, ?, -1, ?, ?, ?, ?, ?, '', ?, ?)`)
-        .run(id, id, root, key(root).replace(/\/$/, ""), root, key(root).replace(/\/$/, ""), plan.id, stamp(), stamp());
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+        ON CONFLICT(job_id) DO UPDATE SET released_at = '', terminal_status = '', mutation_mode = '',
+          updated_at = excluded.updated_at, work_id = excluded.work_id, local_work_id = excluded.local_work_id,
+          old_path = excluded.old_path, old_path_key = excluded.old_path_key,
+          new_path = excluded.new_path, new_path_key = excluded.new_path_key
+        WHERE owner_id = excluded.owner_id AND (released_at <> '' OR
+          (old_path_key = excluded.old_path_key AND new_path_key = excluded.new_path_key AND work_id = excluded.work_id))`)
+        .run(id, String(metadataGroup?.workId ?? id), metadataGroup?.localWorkId ?? -1, root, pathKey, root, pathKey, plan.id, stamp(), stamp());
+      if (!result.changes) throw fail("整理任务的目录预留已改变，请核对原任务");
     }
     db.exec("COMMIT");
   } catch (error) { db.exec("ROLLBACK"); throw error; }
@@ -147,6 +167,13 @@ export function createPersonOrganizationService({ getCoreDb, resolvePerson, sour
     const plan = pending(personId);
     if (plan && (plan.status === "running" || plan.groups.some((g) => !g.done))) throw fail("人物整理尚未完成，请点击重新整理继续该任务");
   }
+  function assertScanIdle(personId) {
+    const person = resolvePerson(personId);
+    if (!person) throw fail("人物不存在");
+    const sources = [...new Set([...(person.sourcePaths || []), person.relativePath].filter(Boolean).map(sourcePathToAbsolute))];
+    assertNoOrganizationMove(getCoreDb(), sources);
+    assertNoOrganizationIntake(getCoreDb(), sources);
+  }
   function preview(personId) {
     const person = resolvePerson(personId);
     if (!person) throw Object.assign(new Error("人物不存在"), { statusCode: 404 });
@@ -166,7 +193,14 @@ export function createPersonOrganizationService({ getCoreDb, resolvePerson, sour
       JOIN work_people wp ON wp.work_id = w.id WHERE wp.person_id = ? ORDER BY lw.id`).all(Number(person.id));
     // Keep completed path work and failed metadata retries, but include local
     // records discovered after the original preview (including the final rescan).
-    const groups = unfinished ? [...unfinished.groups] : [], skipped = [];
+    // A completed directory can be moved, replaced or removed during a metadata retry.
+    // Only reuse checkpoints still bound to the same local work at the same path.
+    const current = new Map(rows.map((row) => [row.id, row]));
+    const groups = (unfinished?.groups || []).filter((group) => {
+      const row = current.get(group.localWorkId);
+      return row?.work_id === group.workId && key(row.local_path) === key(group.target)
+        && workCodeKey(row.code) === workCodeKey(group.code) && sources.some((source) => key(source) === key(group.root));
+    }), skipped = [];
     const knownLocalWorks = new Set(groups.map((group) => Number(group.localWorkId)));
     const targets = new Set(groups.map((group) => key(group.target)));
     const assertOwnership = readOrganizationOwnership(db, sources);
@@ -258,7 +292,7 @@ export function createPersonOrganizationService({ getCoreDb, resolvePerson, sour
     saveOrganizationPlan(planPath(plan.id), plan);
     return publicPlan(plan);
   }
-  return { preview, read, planPath, pending, assertIdle };
+  return { preview, read, planPath, pending, assertIdle, assertScanIdle };
 }
 
 export function publicPlan(plan) {
@@ -397,13 +431,63 @@ export function refreshOrganizationCatalogueSnapshot(db, plan) {
   }
 }
 
+// The network phase holds no path reservations. Compare both the index and
+// files again under the work reservation before publishing anything fetched.
+export function organizationMetadataSnapshot(db, group) {
+  const row = db.prepare(`SELECT l.work_id,l.local_path,l.updated_at AS localUpdated,w.code,w.updated_at AS workUpdated
+    FROM local_works l JOIN works w ON w.id=l.work_id WHERE l.id=?`).get(group.localWorkId);
+  if (!row || row.work_id !== group.workId || key(row.local_path) !== key(group.target)
+    || workCodeKey(row.code) !== workCodeKey(group.code)) throw fail("作品或目录归属已改变，请重新预览");
+  validateGroup(group);
+  const folder = fs.lstatSync(group.target, { bigint: true, throwIfNoEntry: false });
+  if (!folder?.isDirectory() || folder.isSymbolicLink()) throw fail("作品目录发生变化，请重新预览");
+  const files = ["info.txt", "cover.jpg", "javdb-info.txt"].map((name) => {
+    const stat = fs.lstatSync(path.join(group.target, name), { bigint: true, throwIfNoEntry: false });
+    if (!stat) return null;
+    if (!stat.isFile() || stat.isSymbolicLink()) throw fail("资料路径不是普通文件");
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+  });
+  const videos = db.prepare(`SELECT id,file_path,updated_at FROM local_files
+    WHERE local_work_id=? AND work_id=? AND file_type='video' ORDER BY id`).all(group.localWorkId, group.workId);
+  if (!videos.length || videos.some((video) => !within(video.file_path, group.target))) throw fail("馆藏视频已改变，请重新预览");
+  return JSON.stringify([row, videos, `${folder.dev}:${folder.ino}:${folder.mtimeNs}`, files]);
+}
+
+export function reserveOrganizationMetadata(db, plan, group, snapshot) {
+  reserveOrganizationPaths(db, plan, group);
+  try {
+    if (organizationMetadataSnapshot(db, group) !== snapshot) throw fail("下载期间作品目录或资料已改变，已保留现有文件");
+  } catch (error) {
+    releaseOrganizationPaths(db, plan);
+    throw error;
+  }
+}
+
+// A separate catalogue row may own the external key. Never copy its binding
+// or merge histories. Require independent, exact evidence from the local work.
+function matchesCatalogueCopy(db, existing, incoming, owner, merged) {
+  const previous = parseInfoMetadata(existing.raw_text || "");
+  return owner.source === "actor_movies" && owner.url === merged.javdbUrl && incoming.javdbUrl === owner.url
+    && (!previous.javdbUrl || previous.javdbUrl === owner.url)
+    && existing.code === owner.code && incoming.code === existing.code
+    && existing.title && existing.title !== existing.code && owner.title === existing.title && incoming.title === existing.title
+    && existing.release_date && existing.release_date === owner.release_date && incoming.releaseDate === existing.release_date
+    && existing.duration_minutes > 0 && incoming.durationMinutes === existing.duration_minutes
+    && previous.imageUrl && previous.imageUrl === incoming.imageUrl && merged.imageUrl === incoming.imageUrl
+    && !db.prepare("SELECT 1 FROM local_works WHERE work_id=? LIMIT 1").get(owner.work_id)
+    && !db.prepare("SELECT 1 FROM work_external_refs WHERE work_id=? AND provider='javdb-video' LIMIT 1").get(existing.id);
+}
+
+const metadataConflict = (message) => Object.assign(fail(message), { code: "ORGANIZATION_METADATA_CONFLICT" });
+
 export function syncOrganizationMetadata(db, group, plan, meta, coverBytes = null) {
   validateGroup(group);
   const incoming = !meta.metadataError ? parseInfoMetadata(meta.rawText || "") : null;
   const existing = db.prepare("SELECT * FROM works WHERE id = ?").get(group.workId);
   if (!existing || workCodeKey(existing.code) !== workCodeKey(group.code)
-    || (incoming && workCodeKey(incoming.code) !== workCodeKey(group.code))) throw fail("作品番号发生变化，已保留原资料");
+    || (incoming && workCodeKey(incoming.code) !== workCodeKey(group.code))) throw metadataConflict("作品番号发生变化，已保留原资料");
   const merged = parseInfoMetadata(existing.raw_text || group.metadata?.rawText || "");
+  const previousDetailUrl = merged.javdbUrl;
   Object.assign(merged, { code: existing.code, title: existing.title,
     releaseDate: existing.release_date || merged.releaseDate, durationMinutes: existing.duration_minutes ?? merged.durationMinutes,
     rating: existing.rating ?? merged.rating, ratingCount: existing.rating_count ?? merged.ratingCount,
@@ -414,16 +498,21 @@ export function syncOrganizationMetadata(db, group, plan, meta, coverBytes = nul
   }
   merged.imageUrl = meta.imageUrl || merged.imageUrl;
   merged.javdbUrl = meta.detailUrl || merged.javdbUrl;
+  let detailKey = "";
+  if (incoming && merged.javdbUrl) {
+    const url = URL.parse(merged.javdbUrl);
+    if (url?.protocol !== "https:" || url.hostname !== "javdb.com" || !/^\/v\/[a-z0-9]+$/i.test(url.pathname)) throw metadataConflict("作品详情地址无效");
+    detailKey = url.pathname.split("/").at(-1);
+    const owner = db.prepare(`SELECT r.work_id,r.url,r.source,w.code,w.title,w.release_date
+      FROM work_external_refs r LEFT JOIN works w ON w.id=r.work_id WHERE r.provider='javdb-video' AND r.external_key=?`).get(detailKey);
+    if (owner && Number(owner.work_id) !== Number(group.workId)) {
+      if (!matchesCatalogueCopy(db, existing, incoming, owner, merged)) throw metadataConflict("JavDB 详情已关联其他作品，已保留原资料");
+      merged.javdbUrl = previousDetailUrl;
+      detailKey = "";
+    }
+  }
   const rawText = `${renderInfoMetadataText(merged)}${merged.imageUrl ? `\n封面: ${merged.imageUrl}` : ""}`;
   const parsed = incoming ? parseInfoMetadata(rawText) : null;
-  let detailKey = "";
-  if (parsed?.javdbUrl) {
-    const url = new URL(parsed.javdbUrl);
-    if (url.protocol !== "https:" || url.hostname !== "javdb.com" || !/^\/v\/[a-z0-9]+$/i.test(url.pathname)) throw fail("作品详情地址无效");
-    detailKey = url.pathname.split("/").at(-1);
-    const owner = db.prepare("SELECT work_id FROM work_external_refs WHERE provider = 'javdb-video' AND external_key = ?").get(detailKey);
-    if (owner && Number(owner.work_id) !== Number(group.workId)) throw fail("JavDB 详情已关联其他作品，已保留原资料");
-  }
   if (parsed) writeOrganizationSidecar(group, path.join(group.target, "info.txt"), `${rawText}\n`);
   if (coverBytes) writeOrganizationSidecar(group, path.join(group.target, "cover.jpg"), coverBytes);
   db.exec("BEGIN IMMEDIATE");
@@ -434,7 +523,8 @@ export function syncOrganizationMetadata(db, group, plan, meta, coverBytes = nul
       applyParsedInfoToCoreWork(db, group.workId, parsed, { replaceExisting: true, now });
       if (detailKey) db.prepare(`INSERT INTO work_external_refs(work_id, provider, external_key, url, source, created_at, updated_at)
         VALUES (?, 'javdb-video', ?, ?, 'person-organization', ?, ?)
-        ON CONFLICT(provider, external_key) DO UPDATE SET url = excluded.url, updated_at = excluded.updated_at`)
+        ON CONFLICT(provider, external_key) DO UPDATE SET url = excluded.url, updated_at = excluded.updated_at
+        WHERE work_external_refs.work_id = excluded.work_id`)
         .run(group.workId, detailKey, parsed.javdbUrl, now, now);
     }
     if (coverBytes) {

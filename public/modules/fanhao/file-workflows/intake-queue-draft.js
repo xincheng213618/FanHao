@@ -63,6 +63,8 @@ function cleanPendingSubmission(job) {
   const result = { id: job.id, source: job.source, action: job.action, state: job.state, receiptKey: job.receiptKey };
   if (typeof job.code === "string") result.code = job.code;
   if (typeof job.updatedAt === "string") result.updatedAt = job.updatedAt;
+  if (job.libraryRefresh?.pending) result.libraryRefresh = { state: "pending", pending: true };
+  if (job.favoritePending) result.favoritePending = true;
   if (Number.isSafeInteger(job.requestDeadline) && job.requestDeadline > 0) result.requestDeadline = job.requestDeadline;
   if (job.package) {
     const folder = typeof job.package.folder === "string" ? job.package.folder : "";
@@ -143,8 +145,12 @@ export function intakeJobMatchesEntry(job, entry) {
     || (folder && folder === intakeDraftPathKey(job.package?.folder)));
 }
 
+// A refresh or A marker can settle an existing receipt, but must never bind
+// a newly dropped source at a path that was already cleaned.
+const sourceFinished = job => job.libraryRefresh?.pending || job.favoritePending || job.state === "completed";
+
 export function mergeIntakeQueueDraft(draft, queue, selected, jobs) {
-  const running = jobs.filter((job) => job.active && !["mark", "discardLibraryVideo"].includes(job.action));
+  const running = jobs.filter((job) => job.active && !sourceFinished(job) && !["mark", "discardLibraryVideo"].includes(job.action));
   const entries = new Map(draft.entries.map((item) => [intakeDraftPathKey(item.path), item]));
   for (const item of queue) {
     if (item.library || !item.path) continue;
@@ -164,8 +170,8 @@ export function mergeIntakeQueueDraft(draft, queue, selected, jobs) {
 export function intakeDraftJobOwns(entry, jobs) {
   return jobs.some((job) => !["mark", "discardLibraryVideo"].includes(job.action)
     && intakeJobMatchesEntry(job, entry)
-    && (job.active || ["committed", "interrupted", "blocked"].includes(job.state)
-      || entry.jobId && String(job.id) === entry.jobId && job.state === "completed"));
+    && (sourceFinished(job) ? String(job.id) === entry.jobId
+      : job.active || ["committed", "interrupted", "blocked"].includes(job.state)));
 }
 
 export function restoreStandaloneDraftCode(item, ...entries) {
