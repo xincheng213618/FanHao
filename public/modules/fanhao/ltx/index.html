@@ -11,7 +11,7 @@
       const filters = new URLSearchParams(location.search);
       const clm = filters.get("source") === "clm";
       const recent = !clm && filters.get("sort") === "recent"
-        && !["q", "actor", "status", "local", "subtitle", "order"].some((key) => filters.has(key));
+        && !["q", "actor", "status", "local", "subtitle", "jasna", "order"].some((key) => filters.has(key));
       const catalog = document.createElement("link");
       catalog.id = "catalogPreload";
       catalog.rel = "preload";
@@ -23,10 +23,10 @@
   </script>
   <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/modules/fanhao/ltx/source-ui.css">
-  <link rel="stylesheet" href="/modules/fanhao/ltx/styles.css?v=20261210-local-status">
+  <link rel="stylesheet" href="/modules/fanhao/ltx/styles.css?v=20261218-jasna">
   <link rel="stylesheet" href="/modules/fanhao/ltx/growth-chart.css?v=20261127-ltx-growth-time">
-  <link rel="modulepreload" href="/modules/fanhao/ltx/filter-views.js?v=20261212-source-views">
-  <script type="module" src="/modules/fanhao/ltx/page.js?v=20261212-source-views"></script>
+  <link rel="modulepreload" href="/modules/fanhao/ltx/filter-views.js?v=20261218-jasna">
+  <script type="module" src="/modules/fanhao/ltx/page.js?v=20261218-jasna"></script>
 </head>
 <body>
   <div id="app" class="ready">
@@ -104,6 +104,12 @@
               <option value="ltx-c">LTX-C 版本</option>
             </select>
           </label>
+          <label id="jasnaTool" class="tool fanhao-subtitle-filter" data-v-ff5b15bf title="按同一份本地视频已读取的参数筛选，重读本地状态可更新结果">
+            <select id="jasnaFilter" aria-label="LTX 参数筛选">
+              <option value="">LTX 参数</option>
+            </select>
+          </label>
+          <span id="jasnaChips"></span>
           <div class="bar-end" data-v-ff5b15bf>
             <a id="catalogSourceSwitch" class="fanhao-pill" href="/fanhao/ltx?source=clm">种子库</a>
             <a id="clmQualitySwitch" class="fanhao-pill" href="/fanhao/ltx?source=clm&amp;quality=all" hidden>查看全部种子</a>

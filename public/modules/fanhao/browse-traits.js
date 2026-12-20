@@ -1,4 +1,5 @@
 import { baseWorkFilter, excludedWorkFilter } from "./work-filter-condition.js";
+import { createJasnaCounter, jasnaFilterLabel, matchesJasna } from "./jasna.js";
 import { canonicalTag, createWorkTagCounter, matchesWorkTagFilter, tagFilterName } from "./work-tags.js";
 
 export { tagFilterName };
@@ -35,10 +36,11 @@ export function tagFilterValue(name) {
 }
 
 export function traitFilterLabel(filter) {
-  return editionLabels.get(filter) || tagFilterName(filter);
+  return editionLabels.get(filter) || jasnaFilterLabel(filter) || tagFilterName(filter);
 }
 
-export function workMatchesTraitFilter(work, filter, matchTags = matchesWorkTagFilter) {
+export function workMatchesTraitFilter(work, filter, matchTags = matchesWorkTagFilter, matchJasna = matchesJasna) {
+  if (jasnaFilterLabel(filter)) return matchJasna(work?.traits?.jasna, filter);
   if (filter === "ltx") return Boolean(work?.traits?.flags?.ltx || work?.traits?.flags?.ltxLocal);
   if (editionLabels.has(filter)) return work?.traits?.flags?.[filter] === true;
   return String(filter).startsWith("tag:") ? matchTags(work?.traits?.tags, filter) : null;
@@ -46,9 +48,11 @@ export function workMatchesTraitFilter(work, filter, matchTags = matchesWorkTagF
 
 export function loadedTraitFacets(works = []) {
   const tags = createWorkTagCounter();
+  const jasna = createJasnaCounter();
   const editions = new Map();
   for (const work of works) {
     tags.add(work?.traits?.tags);
+    jasna.add(work?.traits?.jasna);
     for (const [key] of EDITION_FILTERS) {
       if (workMatchesTraitFilter(work, key)) editions.set(key, (editions.get(key) || 0) + 1);
     }
@@ -56,6 +60,7 @@ export function loadedTraitFacets(works = []) {
   return {
     total: works.length,
     tags: tags.result(),
+    ...jasna.result(),
     editions: EDITION_FILTERS.filter(([key]) => editions.has(key))
       .map(([key, name]) => ({ key, name, count: editions.get(key) }))
   };
@@ -72,6 +77,7 @@ export function createBrowseTraitControls({ facets, filters = [], toggle, loaded
     tags.set(key, tag);
   }
   const editions = new Map((facets?.editions || []).filter((item) => editionLabels.has(item.key)).map((item) => [item.key, item]));
+  const jasna = new Map((facets?.jasna || []).map(item => [item.key, { ...item, value: item.key }]));
   // Both surfaces keep the shared controls available when their count is zero.
   for (const filter of [...QUICK_EDITION_FILTERS, ...filters.map(baseWorkFilter)]) {
     const name = tagFilterName(filter);
@@ -82,6 +88,8 @@ export function createBrowseTraitControls({ facets, filters = [], toggle, loaded
       tags.set(key, { ...(tags.get(key) || { name, count: 0 }), value: filter });
     }
     if (editionLabels.has(filter) && !editions.has(filter)) editions.set(filter, { key: filter, count: 0 });
+    const parameter = jasnaFilterLabel(filter);
+    if (parameter && !jasna.has(filter)) jasna.set(filter, { name: parameter, value: filter, count: 0 });
   }
   const root = document.createElement("section");
   root.className = "browse-traits";
@@ -136,6 +144,7 @@ export function createBrowseTraitControls({ facets, filters = [], toggle, loaded
     addRow(label, options.filter(([key]) => editions.has(key))
       .map(([key, name]) => ({ ...editions.get(key), name, value: key })));
   }
+  addRow("LTX 参数", [...jasna.values()]);
   addRow("内容标签", [...tags.values()]);
   return root;
 }

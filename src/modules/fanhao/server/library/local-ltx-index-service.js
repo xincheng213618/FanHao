@@ -8,6 +8,8 @@ import { LOCAL_LTX_LEGACY_SUFFIX, LOCAL_LTX_OUTPUT_SUFFIX, localLtxSourceStem } 
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 import { hasIdentityTable } from "../people/person-identity.js";
 import { preserveVideoPlaybackIds } from "./video-playback-ids.js";
+import { backfillJasna } from "./jasna-backfill.js";
+import { tryRefreshLibrary } from "./refresh-receipts.js";
 
 const runFile = promisify(execFile);
 const SETTLE_MS = 30_000;
@@ -106,6 +108,7 @@ function replaceMissingSource(db, source, target, fields) {
 }
 
 export function createLocalLtxIndexer({ getDb, roots, videoExtensions, relativeFromRoot, ffprobePath = "ffprobe",
+  getLibrary, videoProbeService, onMetadataChanged,
   probe = (file, signal) => probeVideo(ffprobePath, file, signal), now = Date.now, onIndexChanged, warn = console.warn }) {
   const extensions = new Set(videoExtensions);
   const rootPaths = [...new Map(roots.map((root) => [pathKey(path.resolve(root)), path.resolve(root)])).values()];
@@ -215,6 +218,7 @@ export function createLocalLtxIndexer({ getDb, roots, videoExtensions, relativeF
   const watchers = new Map();
   const abort = new AbortController();
   let timer, active;
+  let backfill, nextBackfill = 0, lastLibrary;
   let cursor = 0, scanAfter = 0, watchAfter = 0;
   let refreshPending = false;
 
@@ -291,13 +295,23 @@ export function createLocalLtxIndexer({ getDb, roots, videoExtensions, relativeF
       if (result === "indexed" || result === "replaced") refreshPending = true;
       if (++checked >= 4) break;
     }
-    if (refreshPending && !abort.signal.aborted) refreshPending = onIndexChanged?.() === null;
+    // Deferred publication must not prevent discovery of the next directory.
+    if (refreshPending && !abort.signal.aborted) refreshPending = !tryRefreshLibrary(onIndexChanged);
     await sweep();
   }
 
   function start() {
     if (timer || abort.signal.aborted) return;
     timer = setInterval(() => {
+      if (getLibrary && videoProbeService && !backfill && (getLibrary() !== lastLibrary || now() >= nextBackfill)) {
+        lastLibrary = getLibrary();
+        backfill = backfillJasna({ getLibrary, roots: rootPaths, videoProbeService, onMetadataChanged, signal: abort.signal })
+          .catch((error) => warn("[local-ltx] metadata deferred:", error.code || error.message))
+          .then((result) => {
+            backfill = null;
+            nextBackfill = result?.busy ? now() : now() + RESCAN_GAP_MS;
+          });
+      }
       if (active) return;
       active = tick().catch((error) => {
         if (!abort.signal.aborted) warn("[local-ltx] scan deferred:", error.code || error.message);
@@ -315,7 +329,7 @@ export function createLocalLtxIndexer({ getDb, roots, videoExtensions, relativeF
 
   async function stop() {
     beginStop();
-    await active;
+    await Promise.all([active, backfill]);
   }
 
   return { indexOutput, start, beginStop, stop };

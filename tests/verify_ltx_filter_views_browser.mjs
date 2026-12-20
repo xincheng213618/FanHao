@@ -160,6 +160,39 @@ try {
   assert.deepEqual(await independent.locator("#grid .code").allTextContents(), ["FIX-001", "FIX-002"]);
   await independentContext.close();
 
+  const parameters = await browser.newPage({ viewport: { width: 390, height: 800 } });
+  try {
+    const copy = (steps, cq) => ({ source: "library", marked: true, size: 1024, ...fullHd,
+      jasna: { version: "0.13.1", model: "alpha2", steps, cq, largeCanvas: false, threshold: 0.35 } });
+    const sample = [[copy(4, 28), copy(8, 21)], [copy(4, 21)], []].map((copies, i) =>
+      item(i + 1, 1024, { local: { copies, library: copies.length, downloads: 0, marked: copies.length } }));
+    await parameters.route(url => url.origin === origin && url.pathname.startsWith("/api/fanhao/ltx"), route => {
+      const code = new URL(route.request().url()).searchParams.get("code");
+      return route.fulfill({ json: code ? sample.find(entry => entry.code === code).local
+        : { items: sample, libraryChecked: true, downloadsChecked: true, fetchedAt: "2026-12-01T00:00:00Z" } });
+    });
+    await parameters.goto(origin + locationPath);
+    const select = parameters.getByLabel("LTX 参数筛选");
+    await select.selectOption("jasna:steps:4");
+    await select.selectOption("jasna:cq:21");
+    assert.deepEqual(await parameters.locator("#grid .code").allTextContents(), ["FIX-002"]);
+    await parameters.locator(".jasna-details summary").click();
+    await parameters.getByText("阈值 0.35", { exact: true }).waitFor();
+    assert.ok(await parameters.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await parameters.locator("#openFilterViews").click();
+    await parameters.locator("#filterViewName").fill("组合参数");
+    await parameters.getByRole("button", { name: "保存当前筛选" }).click();
+    await parameters.locator("#resetFilterView").click();
+    assert.equal(await parameters.locator("#grid .code").count(), 3);
+    await parameters.locator("#openFilterViews").click();
+    await parameters.getByRole("button", { name: "组合参数", exact: true }).click();
+    await parameters.reload();
+    await parameters.locator("#grid .code").waitFor();
+    assert.deepEqual(await parameters.locator("#grid .code").allTextContents(), ["FIX-002"]);
+    await parameters.locator("#jasnaChips button").last().click();
+    assert.equal(await parameters.locator("#grid .code").count(), 2);
+  } finally { await parameters.close(); }
+
   const resourcePage = await context.newPage();
   const fullResourceReply = Promise.withResolvers();
   try {

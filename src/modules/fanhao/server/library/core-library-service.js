@@ -8,6 +8,19 @@ import { recalculateLibraryTotals } from "./local-library-index-service.js";
 const personNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const FOLDER_NAME_BUCKET_INDEX_THRESHOLD = 16;
 
+// Keep person IDs for the index so it can resolve all empty folders in one
+// read, including works stored in another cast member's folder.
+export function linkedLocalWorkPairsForPeople(db, personIds) {
+  const ids = [...new Set(personIds.map(Number).filter(Number.isSafeInteger))];
+  if (!ids.length) return [];
+  return db.prepare(`
+    SELECT DISTINCT CAST(wp.person_id AS TEXT) AS personId, CAST(wp.work_id AS TEXT) AS workId
+    FROM work_people wp
+    JOIN local_works lw ON lw.work_id = wp.work_id
+    WHERE wp.role = 'actor' AND wp.person_id IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(ids));
+}
+
 export function linkedLocalWorkIdsForPeople(db, personIds = []) {
   const ids = [...new Set((personIds || [])
     .map((personId) => Number(personId))
@@ -35,20 +48,27 @@ function videoSizeKey(filePath, size, modifiedAt) {
   return JSON.stringify([filePath, size, modifiedAt]);
 }
 
-function cachedVideoSizes(db) {
+function cachedVideoInfo(db) {
   const sizes = new Map();
   const columns = new Set(db.prepare("PRAGMA table_info(video_probe_cache)").all().map(({ name }) => name));
   if (!["file_id", "file_path", "source_size", "source_mtime", "probe_json", "schema_version", "status", "updated_at"]
     .every((name) => columns.has(name))) return sizes;
   for (const probe of db.prepare(`
     SELECT file_path, source_size, source_mtime, json_extract(probe_json, '$.width') AS width,
-      json_extract(probe_json, '$.height') AS height
+      json_extract(probe_json, '$.height') AS height, json_extract(probe_json, '$.jasna') AS jasna,
+      json_type(probe_json, '$.jasna') AS jasnaType
     FROM video_probe_cache WHERE schema_version=1 AND status='ok' AND source_mtime LIKE 'library:%'
       AND json_valid(probe_json) ORDER BY updated_at, file_id
   `).all()) {
     if (Number.isSafeInteger(probe.width) && probe.width > 0 && Number.isSafeInteger(probe.height) && probe.height > 0) {
       // Cache entries can use a runtime video ID rather than the stored file ID.
-      sizes.set(videoSizeKey(probe.file_path, probe.source_size, probe.source_mtime), { width: probe.width, height: probe.height });
+      const key = videoSizeKey(probe.file_path, probe.source_size, probe.source_mtime);
+      const info = sizes.get(key) ?? {};
+      info.width = probe.width;
+      info.height = probe.height;
+      if (probe.jasnaType === "object") info.jasna = JSON.parse(probe.jasna);
+      else if (probe.jasnaType === "null") info.jasna = null;
+      sizes.set(key, info);
     }
   }
   return sizes;
@@ -338,7 +358,7 @@ export function createCoreLibraryService({
     return people;
   }
 
-  function fileToMediaFile(row, dimensions) {
+  function fileToMediaFile(row, videoInfo) {
     const filePath = String(row.file_path || "");
     const name = String(row.name || path.basename(filePath));
     const type = String(row.file_type || "");
@@ -352,7 +372,7 @@ export function createCoreLibraryService({
       relativePath: String(row.relative_path || relativeFromRoot(filePath)),
       size: Number(row.size || 0),
       modifiedAt: row.modified_at || null,
-      ...dimensions,
+      ...videoInfo,
       playable: type === "video" ? Boolean(row.playable) : undefined
     };
   }
@@ -392,7 +412,7 @@ export function createCoreLibraryService({
       }
     }
 
-    const videoSizes = cachedVideoSizes(db);
+    const videoInfo = cachedVideoInfo(db);
     const pinnedVideoIds = new Map();
     if (hasIdentityTable(db, "intake_video_playback_ids")) {
       for (const { local_work_id, work_id, file_id, public_id } of db.prepare("SELECT * FROM intake_video_playback_ids").all()) {
@@ -414,10 +434,10 @@ export function createCoreLibraryService({
       .all()) {
       const localWorkId = String(row.local_work_id || "");
       if (!localWorkId) continue;
-      const dimensions = videoSizes.size && row.file_type === "video"
-        ? videoSizes.get(videoSizeKey(row.file_path, row.size, `library:${row.modified_at}`)) : undefined;
+      const probe = videoInfo.size && row.file_type === "video"
+        ? videoInfo.get(videoSizeKey(row.file_path, row.size, `library:${row.modified_at}`)) : undefined;
       if (!filesByLocalWorkId.has(localWorkId)) filesByLocalWorkId.set(localWorkId, []);
-      filesByLocalWorkId.get(localWorkId).push(fileToMediaFile(row, dimensions));
+      filesByLocalWorkId.get(localWorkId).push(fileToMediaFile(row, probe));
     }
 
     const hasMatchMethod = db.prepare("SELECT 1 FROM pragma_table_info('local_works') WHERE name='matched_by'").get();
@@ -686,6 +706,7 @@ export function createCoreLibraryService({
   return {
     backfillLocalWorkPeopleFromFolders,
     fileToMediaFile,
+    localWorkLinksForPeople: ids => hasCoreDb() ? linkedLocalWorkPairsForPeople(getCoreDb(), ids) : [],
     localWorkIdsForPeople,
     loadLibrary,
     localPathPersonName,

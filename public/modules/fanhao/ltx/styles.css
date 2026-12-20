@@ -66,6 +66,12 @@
   opacity: 1; transform: translateX(-50%); transition-delay: .1s;
 }
 .fanhao-subtitle-filter select { background: var(--panel); color: var(--text); border: 0; font: inherit; }
+#jasnaFilter { max-width: 9em; }
+#jasnaChips { display: flex; gap: 5px; flex-wrap: wrap; }
+#jasnaChips:empty { display: none; }
+.jasna-details { line-height: 1.65; overflow-wrap: anywhere; }
+.jasna-details summary { color: var(--text); cursor: pointer; }
+.jasna-details[open] { margin: 4px 0; padding: 6px; border-radius: 6px; background: var(--chip); }
 .fanhao-card-sources { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 9px; font-size: var(--text-xs); }
 .fanhao-card-sources:empty { display: none; }
 .fanhao-added, .fanhao-card-link { color: var(--muted); }

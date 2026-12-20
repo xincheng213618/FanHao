@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { matchesIndexedVideo } from "../../../../platform/server/video-probe-service.js";
 import { workCodeKey } from "../../../../../lib/code-parser.js";
 import { hasLocalWorkMarkerPrefix } from "../../../../../lib/local-work-marker.js";
 import { deriveWorkTraits } from "../../../../../lib/work-traits.js";
@@ -237,7 +238,7 @@ function sameLibraryRootAvailability(before, after) {
   return [...before].every(([root, available]) => after.get(root) === available);
 }
 
-async function collectLibrary(files, keys, db, libraryRoots) {
+async function collectLibrary(files, keys, db, libraryRoots, getLibraryWork) {
   if (!db) return { complete: false, rootAvailability: new Map() };
   const rows = db.prepare(`
     SELECT wanted.value AS key, f.file_path AS file, f.file_id AS id, f.size, f.modified_at AS modifiedAt,
@@ -275,10 +276,11 @@ async function collectLibrary(files, keys, db, libraryRoots) {
         const stat = await getLocalFile(row.file);
         if (!stat) return;
         const indexedSidecars = videoStems.get(row.stem) === 1 ? sidecars.get(row.stem) : undefined;
+        const video = getLibraryWork?.(row.workId)?.videos?.find((file) => file.path === row.file && matchesIndexedVideo(file, stat));
         addLocal(files, {
           ...row, stat, source: "library",
           indexedSidecars, subtitleFlags: await availableSidecars(indexedSidecars),
-          indexedFile: { id: row.id, path: row.file, size: row.size, modifiedAt: row.modifiedAt }
+          indexedFile: video ?? { id: row.id, path: row.file, size: row.size, modifiedAt: row.modifiedAt }
         });
       } catch { complete = false; }
     }));
@@ -363,7 +365,7 @@ async function collectDownloads(files, keys, incomingRoots, libraryRoots) {
   return complete;
 }
 
-export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, incomingRoots, libraryRoots = [], coverUrl, resolveCovers,
+export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, getLibraryWork, incomingRoots, libraryRoots = [], coverUrl, resolveCovers,
   videoProbeService, loadCatalogSnapshot, remoteMetadata, hasLibraryWork, normalizePersonName, createPersonLinkCheck, readStoredActors }) {
   const libraryRootsBySpecificity = libraryRoots.map((root) => path.resolve(root)).sort((a, b) => b.length - a.length);
   let cached;
@@ -560,7 +562,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     const files = new Map();
     const details = catalogDetails(db, keys);
     const covers = catalogCovers(db, keys, resolveCovers);
-    const { complete: libraryChecked, rootAvailability } = await collectLibrary(files, keys, db, libraryRootsBySpecificity);
+    const { complete: libraryChecked, rootAvailability } = await collectLibrary(files, keys, db, libraryRootsBySpecificity, getLibraryWork);
     const downloadsChecked = await collectDownloads(files, keys, incomingRoots, libraryRoots);
     const payload = {
       fetchedAt: snapshot.fetched_at,
@@ -612,6 +614,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
               const { source, size, marked, ltxLocal, markedA, hasSidecar = false, hasChineseSidecar = false } = copy;
               const probe = snapshot.clm && videoProbeService?.peekCached?.(videoProbeFile(copy, true), { verifiedStat: copy.stat });
               return { source, size, marked, ltxLocal, markedA, hasSidecar, hasChineseSidecar,
+                ...(copy.indexedFile?.jasna ? { jasna: copy.indexedFile.jasna } : {}),
                 ...(probe?.width > 0 && probe?.height > 0 ? { width: probe.width, height: probe.height } : {}) };
             })
           },
@@ -688,7 +691,10 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
         if (!allowPartial || error.code !== "PROBE_BUSY") throw error;
         probeBusy = true;
       }
+      const jasna = !probe && copy.indexedFile?.jasna && matchesIndexedVideo(copy.indexedFile, stat)
+        ? copy.indexedFile.jasna : probe?.jasna;
       copies.push({ source, size: stat.size, marked, ltxLocal, markedA, width: probe?.width ?? null, height: probe?.height ?? null,
+        ...(jasna ? { jasna } : {}),
         ...(probeBusy ? { probeBusy: true } : {}),
         ...await availableSidecars(indexedSidecars) });
     }

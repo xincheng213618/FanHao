@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { matchesWorkTraitFilter, mediaClassificationSearch } from "../lib/work-traits.js";
 import { baseWorkFilter } from "../public/modules/fanhao/work-filter-condition.js";
+import { createJasnaCounter } from "../public/modules/fanhao/jasna.js";
 
 const root = fileURLToPath(new URL("../public/", import.meta.url));
 const specialTag = '剧情,组合/"[]<img>';
@@ -68,18 +69,20 @@ const hiddenStudio = { id: "hidden", name: "Hidden Studio", localWorkCount: 0 };
 
 function traitFacets(items) {
   const tagCounts = new Map();
+  const jasna = createJasnaCounter();
   const editions = new Map();
   for (const work of items) {
+    jasna.add(work.traits.jasna);
     for (const name of new Set(work.traits.tags)) tagCounts.set(name, (tagCounts.get(name) || 0) + 1);
     for (const edition of work.traits.editions) editions.set(edition.key, (editions.get(edition.key) || 0) + 1);
   }
-  return { total: items.length, tags: [...tagCounts].map(([name, count]) => ({ name, count })), editions: [...editions].map(([key, count]) => ({ key, name: "无码", count })) };
+  return { total: items.length, ...jasna.result(), tags: [...tagCounts].map(([name, count]) => ({ name, count })), editions: [...editions].map(([key, count]) => ({ key, name: "无码", count })) };
 }
 
 function matches(work, filter) {
   const base = baseWorkFilter(filter);
   if (base !== filter) return !matches(work, base);
-  if (filter.startsWith("tag:")) return matchesWorkTraitFilter(work.traits, filter);
+  if (filter.startsWith("tag:") || filter.startsWith("jasna")) return matchesWorkTraitFilter(work.traits, filter);
   if (filter === "favorite") return work.favorite;
   if (filter === "hasMagnet") return work.availability.hasMagnet;
   if (filter === "localMarkedA") return work.localMarkers?.includes("A") === true;
@@ -1038,6 +1041,17 @@ try {
     && url.searchParams.get("filter") === listFilter && url.searchParams.get("sort") === "title"));
 
   console.log("Actor list return preserves filters, paging and scroll from search, favorites, studio series and another person's works, including first-page and continuation retry.");
+  works.at(-1).traits.jasna = [{ version: "0.13.1", model: "alpha2", steps: 4, cq: 28 }];
+  await page.goto(`${address}/fanhao?classification=all`);
+  await advancedSearch.click();
+  await page.locator('[data-work-filter="jasna:steps:4"]').click();
+  await page.waitForURL(url => url.searchParams.get("filter") === "jasna:steps:4");
+  await page.locator('[data-work-filter="jasna:cq:28"]').click();
+  await page.waitForURL(url => url.searchParams.get("filter") === "jasna:steps:4,jasna:cq:28");
+  await page.reload();
+  await page.locator(".work-card[data-work-id='trait-95']").waitFor();
+  assert.equal(await page.locator(".work-card").count(), 1);
+  assert.equal(await page.locator(".cover-marker[title*='Jasna 0.13.1']").count(), 1);
   assert.deepEqual(errors, []);
   console.log("Browse traits browser checks passed: full-result facets, AND request filters across seven paged views, safe tag text, compact cards and remote magnet source, clear, keyboard, 390px layout, classification navigation and scoped search, studio search/sort/logos and old-API loaded-only scope.");
 } finally { await browser?.close(); await new Promise((resolve) => server.close(resolve)); }

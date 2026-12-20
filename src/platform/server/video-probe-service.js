@@ -1,9 +1,17 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import { isJasnaCandidate, jasnaProbeFields } from "../../../lib/jasna-metadata.js";
 import { createVideoProbeTaskPool } from "./video-probe-task-pool.js";
 
 export const DEFAULT_VIDEO_PROBE_WAIT_MS = 80;
 const DIRECT_STREAM_VERSION = "20260815-range-chunks-01";
+
+export function matchesIndexedVideo(file, stat) {
+  if (Number(file.size) !== Number(stat.size)) return false;
+  const modified = Date.parse(file.modifiedAt);
+  // Intake truncates mtimeMs, while a library scan stores Node's rounded stat.mtime.
+  return modified === Math.trunc(stat.mtimeMs) || modified === stat.mtime?.getTime?.();
+}
 
 export function createVideoProbeService({
   cacheLimit = 512,
@@ -93,7 +101,7 @@ export function createVideoProbeService({
     if (sourceOwners.get(key) === owner) sourceOwners.delete(key);
   }
 
-  function parseProbeOutput(stdout) {
+  function parseProbeOutput(stdout, file) {
     const data = JSON.parse(stdout);
     const video = (data.streams || []).find((stream) => stream.codec_type === "video") || {};
     const audio = (data.streams || []).find((stream) => stream.codec_type === "audio") || {};
@@ -102,7 +110,8 @@ export function createVideoProbeService({
       videoCodec: video.codec_name || "",
       audioCodec: audio.codec_name || "",
       width: video.width || null,
-      height: video.height || null
+      height: video.height || null,
+      ...jasnaProbeFields(data.format, file)
     };
   }
 
@@ -129,12 +138,12 @@ export function createVideoProbeService({
       try {
         child = execFileFn(
           ffprobePath,
-          ["-v", "error", "-show_entries", "format=duration", "-show_streams", "-of", "json", file.path],
+          ["-v", "error", "-show_entries", "format=duration:format_tags=comment", "-show_streams", "-of", "json", file.path],
           { encoding: "utf8", windowsHide: true, timeout: Math.max(1, Number(processTimeoutMs) || 8000), killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024 },
           (error, stdout) => {
             callbackSeen = true;
             if (error || !stdout) invalid = true;
-            else { try { value = parseProbeOutput(stdout); } catch { invalid = true; } }
+            else { try { value = parseProbeOutput(stdout, file); } catch { invalid = true; } }
             if (error) terminate(); else finish();
           }
         );
@@ -287,8 +296,7 @@ export function createVideoProbeService({
 
   function matchingLibrarySignature(file, verifiedStat) {
     const indexed = libraryFileSignature(file);
-    if (!verifiedStat || (indexed?.size === Number(verifiedStat.size) &&
-      Date.parse(file.modifiedAt) === Math.trunc(verifiedStat.mtimeMs))) return indexed;
+    if (!verifiedStat || (indexed && matchesIndexedVideo(file, verifiedStat))) return indexed;
     return null;
   }
 
@@ -315,6 +323,9 @@ export function createVideoProbeService({
     if (!persistentCache?.get) return { hit: false, value: null };
     try {
       const cached = persistentCache.get(file, stat);
+      if (cached?.value && !Object.hasOwn(cached.value, "jasna") && isJasnaCandidate(file)) {
+        return { hit: false, value: null };
+      }
       return cached?.hit ? cached : { hit: false, value: null };
     } catch {
       return { hit: false, value: null };
@@ -535,6 +546,7 @@ export function createVideoProbeService({
         audioCodec,
         width: mediaProbe.width || null,
         height: mediaProbe.height || null,
+        ...(mediaProbe.jasna ? { jasna: mediaProbe.jasna } : {}),
         hasNvenc,
         probePending
       };
@@ -555,6 +567,7 @@ export function createVideoProbeService({
       audioCodec,
       width: mediaProbe.width || null,
       height: mediaProbe.height || null,
+      ...(mediaProbe.jasna ? { jasna: mediaProbe.jasna } : {}),
       hasNvenc,
       probePending
     };

@@ -158,6 +158,26 @@ const modes = {
   history: (env, url) => collectionFor(env).historyPayload(url)
 };
 
+check("Jasna version, steps and CQ use one physical copy in every paged view", () => {
+  const env = fixture(4);
+  const video = (steps, cq) => ({ name: "movie.mp4", jasna: { version: "0.13.1", weights: "model", steps, cq } });
+  env.works[0].videos = [video(4, 28), video(8, 21)];
+  env.works[1].videos = [video(4, 21), video(4, 21)];
+  env.works[2].videos = [{ name: "title-LTX.mp4" }];
+  for (const [name, query] of Object.entries(modes)) {
+    const all = query(env, request("jasna"));
+    assert.equal(all.total, 2, name);
+    assert.equal(all.traitFacets.jasna.find(item => item.key === "jasna:steps:4").count, 2);
+    const selected = query(env, request("jasna:version:0.13.1,jasna:steps:4,jasna:cq:21"));
+    assert.deepEqual(selected.works.map(work => work.id), ["work-1"], name);
+  }
+  const excluded = env.service.searchPayload(request("jasna:steps:4,not:jasna:cq:28", { q: "class:ltx" }));
+  assert.deepEqual(excluded.works.map(work => work.id), ["work-1"]);
+  env.works[3].videos = [video(4, 21)];
+  env.state.stamp++;
+  assert.equal(env.service.listPayload(request("jasna")).total, 3);
+});
+
 check("workbench count projection preserves membership and cursor without card reads", () => {
   const reads = { card: 0, prewarm: 0, presenterFacets: 0 };
   const env = fixture(75, () => true, reads);
@@ -596,16 +616,18 @@ check("library hydration preserves natural person order and reads only version-m
       CREATE TABLE video_probe_cache(file_id, file_path, source_size INTEGER, source_mtime, schema_version,
         status, probe_json, updated_at);`);
     const insert = db.prepare("INSERT INTO video_probe_cache VALUES (?, ?, ?, ?, 1, 'ok', ?, ?)");
-    insert.run("100-1", mediaPath, 1234, "library:one", '{"width":1920,"height":1080}', "2026-11-01");
+    insert.run("100-1", mediaPath, 1234, "library:one", '{"width":1920,"height":1080,"jasna":{"version":"0.13.1","weights":"model","steps":4}}', "2026-11-01");
     insert.run("other-runtime-id", mediaPath, 1234, "library:older", '{"width":3840,"height":2160}', "2026-11-03");
     insert.run("other-size", mediaPath, 1222, "library:one", '{"width":3840,"height":2160}', "2026-11-03");
     insert.run("bad-json", mediaPath, 1234, "library:one", '{"width":', "2026-11-04");
     insert.run("bad-dimensions", mediaPath, 1234, "library:one", '{"width":"3840","height":2160}', "2026-11-04");
     const current = loadWork();
     assert.equal(current.videos[0].width, 1920);
+    assert.equal(current.videos[0].jasna.steps, 4);
     assert.equal(deriveWorkTraits(current).flags.quality1080p, true);
     assert.equal(deriveWorkTraits(current).flags.quality4k, false);
     db.exec("UPDATE local_files SET modified_at = 'new-file-version'");
+    assert.equal(loadWork().videos[0].jasna, undefined);
     assert.equal(loadWork().videos[0].width, undefined, "replace invalidates measurements from previous file contents");
 
     const root = path.resolve("synthetic-library");

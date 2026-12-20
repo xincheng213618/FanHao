@@ -1,5 +1,5 @@
 const STORAGE_KEY = "fanhao.ltx.filterViews";
-export const filterViewKeys = ["q", "actor", "status", "local", "subtitle", "sort", "order"];
+export const filterViewKeys = ["q", "actor", "status", "local", "subtitle", "jasna", "sort", "order"];
 
 export function filterViewUrl(params, keys = filterViewKeys) {
   const url = new URL(location.href);

@@ -1,4 +1,5 @@
-import { filterViewKeys, filterViewUrl, installFilterViews, writeFilterViewUrl } from "./filter-views.js?v=20261212-source-views";
+import { filterViewKeys, filterViewUrl, installFilterViews, writeFilterViewUrl } from "./filter-views.js?v=20261218-jasna";
+import { createJasnaCounter, jasnaDetails, jasnaFilterLabel, prepareJasnaFilters } from "../jasna.js";
 import { fullLtxCatalogRejection } from "./catalog-validation.js";
 import { decodeLocalFilters, encodeLocalFilters, installLocalFilterControls } from "./local-status-filters.js";
 import { installSeriesCards } from "./series-cards.js?v=20261209-series-cards";
@@ -18,6 +19,8 @@ const catalogEndpoint = clmSource ? "/api/fanhao/clm" : "/api/fanhao/ltx";
 const defaultLocalFilter = defaultFilterFor(currentScope);
 const localFilterKey = `fanhao.ltx.localFilters.${currentScope}`;
 let localFilters = [];
+let jasnaFilters = [];
+let jasnaOptionsSource;
 const includesLocalFilter = (key) => localFilters.includes(key);
 const checksLocalCatalog = () => !clmSource &&
   (includesLocalFilter("ltx-local") || includesLocalFilter("not:ltx-local"));
@@ -310,7 +313,7 @@ async function readLocalCatalogPages(signal) {
       const flags = work.traits?.flags;
       const markedA = work.localMarkers?.includes("A") === true;
       const copies = work.videos.filter(({ name, size }) => /\[LTX 本地\]\.[^.]+$/i.test(name) && size > 0)
-        .map(({ id, size }) => ({ videoId: id, source: "library", size, marked: true, ltxLocal: true, markedA,
+        .map(({ id, size, jasna }) => ({ videoId: id, source: "library", size, jasna, marked: true, ltxLocal: true, markedA,
           hasSidecar: work.videos.length === 1 && flags?.hasSidecar,
           hasChineseSidecar: work.videos.length === 1 && flags?.hasChineseSidecar }));
       if (!copies.length) continue;
@@ -664,7 +667,7 @@ function localStateView(item) {
 }
 
 function renderLocalMedia(row, copies, pending = false) {
-  row.replaceChildren(...copies.map(({ source, size, marked, ltxLocal, width, height, probeBusy, hasSidecar, hasChineseSidecar }) => {
+  row.replaceChildren(...copies.map(({ source, size, marked, ltxLocal, width, height, probeBusy, hasSidecar, hasChineseSidecar, jasna }) => {
     const location = source === "library" ? "馆藏" : "下载盘";
     const resolution = width && height ? `${width}×${height}` : pending ? "读取分辨率…"
       : probeBusy ? "分辨率检测繁忙" : "分辨率暂不可读";
@@ -675,6 +678,7 @@ function renderLocalMedia(row, copies, pending = false) {
       badge.title = hasChineseSidecar ? "这份馆藏视频有已入库的独立中文字幕文件" : "这份馆藏视频有已入库的独立字幕文件";
       copy.append(" ", badge);
     }
+    if (jasna) copy.append(jasnaDetails(jasna));
     return copy;
   }));
   if (!copies.length) row.textContent = "本地文件已无法读取";
@@ -740,7 +744,7 @@ function readIndexedMedia(item, signal) {
   const knownDownloads = item.local.copies.filter(({ source }) => source === "download");
   const library = Promise.all(item.local.copies.filter(({ source }) => source === "library").map(async (copy) => {
     const info = await readLibraryJson(`/api/playinfo/${encodeURIComponent(copy.videoId)}`, { signal }).catch(() => ({}));
-    return { ...copy, width: info.width, height: info.height };
+    return { ...copy, width: info.width, height: info.height, jasna: info.jasna ?? copy.jasna };
   }));
   if (!knownDownloads.length) return { result: library };
   const downloads = readCatalogMedia(item.code, signal)
@@ -1370,6 +1374,35 @@ function restoreCurrentPositionOnRender() {
   setPendingPosition(activePositionKey);
 }
 
+function jasnaProfiles(item) {
+  const copies = mediaReadsFor(item).cache.get(itemMediaKey(item)) ?? item.local.copies;
+  return copies?.map(copy => copy.jasna).filter(Boolean);
+}
+
+function refreshJasnaOptions(items, force = false) {
+  if (clmSource) return;
+  // Counts depend on the catalogs, not on each keystroke in the search box.
+  const local = includesLocalFilter("ltx-local") ? state.localItems : null;
+  if (!force && jasnaOptionsSource?.catalog === state.items && jasnaOptionsSource.local === local
+    && jasnaOptionsSource.filters === jasnaFilters) return;
+  if (jasnaOptionsSource?.filters !== jasnaFilters) renderJasnaChips();
+  jasnaOptionsSource = { catalog: state.items, local, filters: jasnaFilters };
+  const counter = createJasnaCounter();
+  items ??= local ? localFilterItems() : state.items;
+  for (const item of items) if (hasLocal(item)) counter.add(jasnaProfiles(item));
+  const { jasna = [{ key: "jasna", name: "有 LTX 参数", count: 0 }] } = counter.result();
+  $("jasnaFilter").replaceChildren(new Option(jasnaFilters.length ? "添加参数" : "LTX 参数", ""),
+    ...jasna.filter(({ key }) => !jasnaFilters.includes(key)).map(({ key, name, count }) => new Option(`${name} · ${count} 部`, key)));
+}
+
+function renderJasnaChips() {
+  $("jasnaChips").replaceChildren(...jasnaFilters.map(filter => button(jasnaFilterLabel(filter) + " ×", () => {
+    jasnaFilters = jasnaFilters.filter(value => value !== filter);
+    updateFilters();
+    $("jasnaFilter").focus();
+  }, "chip", "main")));
+}
+
 function renderResults(resetScroll = false, reuseCards = false, { prioritizeProbes = resetScroll } = {}) {
   cancelRestoreAfterScroll();
   updateCatalogControls();
@@ -1407,6 +1440,8 @@ function renderResults(resetScroll = false, reuseCards = false, { prioritizeProb
   let failedResultProbes = 0;
   const localItems = isLocalFilter || (excludeLtxLocal && !clmSource) ? localFilterItems() : null;
   const items = isLocalFilter ? localItems : state.items;
+  refreshJasnaOptions(items);
+  const matchJasna = prepareJasnaFilters(jasnaFilters);
   const indexedLocalCodes = excludeLtxLocal && localItems ? new Set(localItems.map(({ code }) => code)) : null;
   const localPredicates = {
     video: hasLocal,
@@ -1425,6 +1460,7 @@ function renderResults(resetScroll = false, reuseCards = false, { prioritizeProb
       && !item.local.copies?.some(({ hasChineseSidecar }) => hasChineseSidecar)) return false;
     if (subtitle === "ltx-c" && !hasSubtitledLtx(item)) return false;
     if (!localConditions.every(({ matches, include }) => matches(item) === include)) return false;
+    if (jasnaFilters.length && !matchJasna(jasnaProfiles(item), jasnaFilters[0])) return false;
     if (!filterByResolution) return true;
     if (!hasLocal(item)) return includesLocalFilter("not:uhd");
     const key = itemMediaKey(item);
@@ -1500,6 +1536,7 @@ function renderResults(resetScroll = false, reuseCards = false, { prioritizeProb
   if (pendingResultProbes) notes.push(`正在读取 ${pendingResultProbes} 部的分辨率…`);
   if (failedResultProbes) notes.push(`${failedResultProbes} 部分辨率读取失败，可重读本地状态`);
   if (localError) notes.push(localError);
+  if (jasnaFilters.length) notes.push("仅筛选已读取参数的本地文件");
   const partialCatalog = partialCatalogTotal !== null;
   if (partialCatalog) notes.push(`目录只载入 ${state.items.length} / ${partialCatalogTotal} 部，请重读本地状态`);
   if (!resultsPending) notes.unshift(`${results.length} 部 · 本地 ${results.filter(hasLocal).length} · LTX ${results.filter(({ local }) => local.marked).length}`);
@@ -2021,6 +2058,7 @@ function getFilterParams({ explicitLocal = false } = {}) {
     status: state.status === "all" ? "" : state.status,
     local: !explicitLocal && local === defaultLocalFilter ? "" : local,
     subtitle: $("subtitleFilter").value === "all" ? "" : $("subtitleFilter").value,
+    jasna: jasnaFilters.join(","),
     sort: state.sort === defaultSort ? "" : state.sort
   };
   for (const [key, value] of Object.entries(values)) if (value) params.set(key, value);
@@ -2088,6 +2126,7 @@ function applyFilterParams(params, { render = true, navigate = false } = {}) {
   localFilters = decodeLocalFilters(params.get("local") || defaultLocalFilter);
   renderLocalFilterControls(localFilters);
   setSelectValue("subtitleFilter", params.get("subtitle"));
+  jasnaFilters = clmSource ? [] : [...new Set((params.get("jasna") || "").split(",").filter(jasnaFilterLabel))];
   if (navigate) {
     saveLocalFilters();
     navigateFilters();
@@ -2110,6 +2149,7 @@ function applySearchInput() {
 }
 
 if (clmSource) {
+  $("jasnaTool").hidden = true;
   document.title = "种子库 · FanHao";
   const home = document.querySelector(".brand .home");
   home.href = "/fanhao/ltx?source=clm";
@@ -2215,6 +2255,14 @@ $("search").addEventListener("input", (event) => {
 });
 $("search").addEventListener("compositionend", applySearchInput);
 $("subtitleFilter").addEventListener("change", () => updateFilters());
+$("jasnaFilter").addEventListener("focus", () => refreshJasnaOptions(null, true));
+$("jasnaFilter").addEventListener("change", (event) => {
+  const value = event.target.value;
+  if (!jasnaFilterLabel(value)) return;
+  const field = value.split(":")[1];
+  jasnaFilters = [...jasnaFilters.filter(key => key.split(":")[1] !== field), value];
+  updateFilters();
+});
 const growthDialog = $("growthDialog");
 let growthChart;
 $("openGrowth").addEventListener("click", async () => {

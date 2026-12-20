@@ -9,6 +9,10 @@ import { createLtxCatalogService } from "../src/modules/fanhao/server/catalog/lt
 import { createCatalogRuntime } from "../src/modules/fanhao/server/catalog/runtime.js";
 import { createLocalLtxIndexer } from "../src/modules/fanhao/server/library/local-ltx-index-service.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
+import { parseJasnaComment } from "../lib/jasna-metadata.js";
+import { backfillJasna } from "../src/modules/fanhao/server/library/jasna-backfill.js";
+import { createVideoProbeCacheService } from "../src/platform/server/video-probe-cache-service.js";
+import { createVideoProbeService } from "../src/platform/server/video-probe-service.js";
 
 const temporary = createVerifiedTempDir("fanhao-local-ltx-");
 const root = temporary.tempDir;
@@ -28,6 +32,7 @@ const tagged = JSON.stringify({ jasna: "0.12.3", ltx: { weights: "fixture" } });
 let result = { duration: 123, start: 0, comment: tagged };
 let onProbe;
 let refreshes = 0;
+let attempts = 0, sweptDuringFailure = false;
 let busyProbeFile;
 const snapshotPath = path.join(root, "catalog.json");
 const catalogOptions = { snapshotPath, getDb: () => db, getLibraryStamp: () => refreshes,
@@ -37,14 +42,20 @@ const catalogOptions = { snapshotPath, getDb: () => db, getLibraryStamp: () => r
     return path === output ? { width: 3840, height: 2160 } : null;
   } } };
 const catalog = createLtxCatalogService(catalogOptions);
-const indexer = createLocalLtxIndexer({ getDb: () => db, roots: [root], videoExtensions: [".mkv", ".mp4"],
+const indexer = createLocalLtxIndexer({ getDb() {
+    if (attempts === 1) sweptDuringFailure = true;
+    return db;
+  }, roots: [root], videoExtensions: [".mkv", ".mp4"],
   relativeFromRoot: (file) => path.relative(root, file),
   probe: async (file) => {
     if (file === original) return { duration: 123, start: 0 };
     onProbe?.();
     return result;
   },
-  onIndexChanged: () => { refreshes++; }
+  onIndexChanged() {
+    if (++attempts === 1) throw new Error("synthetic catalog failure");
+    refreshes++;
+  }
 });
 const seed = db.prepare(`INSERT INTO local_files (work_id,local_work_id,file_id,file_type,file_path,name,size,sort_order)
   VALUES (7,1,?,'video',?,?,?,0)`);
@@ -99,8 +110,10 @@ try {
 
   // The output already existed before startup, so the sweep must find it without a new filesystem event.
   indexer.start();
-  const deadline = Date.now() + 18_000;
+  const deadline = Date.now() + 23_000;
   while (refreshes === 0 && Date.now() < deadline) await delay(100);
+  assert(sweptDuringFailure, "failed library publication must not abort the directory sweep");
+  assert.equal(attempts, 2, "retry publication on the next tick without waiting for another file");
   assert.equal(refreshes, 1);
   assert.ok((await catalog.readLocalMedia("AB-123")).copies.some(({ width }) => width === 3840),
     "the media endpoint sees indexed changes before a catalog refresh");
@@ -108,6 +121,7 @@ try {
   assert.equal(afterIndexing.items[0].local.library, 2);
   assert.equal(afterIndexing.items[0].local.ltxLocal, 1);
   assert.equal(afterIndexing.items[0].links[0].sizeMatch, true);
+  await verifyJasnaParameters();
   busyProbeFile = original;
   const runtime = createCatalogRuntime({ ltx: { ...catalogOptions, requireLocalAdmin: () => true },
     sendJson: (res, status, value) => Object.assign(res, { status, value }) });
@@ -205,6 +219,72 @@ try {
   await indexer.stop();
   db.close();
   temporary.cleanup();
+}
+
+async function verifyJasnaParameters() {
+  const comment = JSON.stringify({ jasna: "0.13.1", schema: 1, secret: "ignored",
+    ltx: { weights: "D:\\private\\ltx-restore-alpha2-distill4-int8.safetensors", weights_release: "0.13.0",
+      window_hop: 104, large_canvas: false, seed: 0, super_res: { quality: "high" }, basicvsrpp_below: { percent: 9 } },
+    detection: { model: "rfdetr-v6", threshold: 0.19999999999999996, scene_cuts: true },
+    output: { frame_generation: "none", encoder: "hevc_nvenc", encoder_options: { cq: "28", preset: "p5" } } });
+  const expected = { version: "0.13.1", weights: "ltx-restore-alpha2-distill4-int8.safetensors", release: "0.13.0",
+    model: "alpha2", steps: 4, precision: "int8", windowHop: 104, largeCanvas: false, seed: 0, basicVsr: 9, superRes: "high",
+    detector: "rfdetr-v6", threshold: 0.2, sceneCuts: true, frameGeneration: "none", encoder: "hevc_nvenc", cq: 28, preset: "p5" };
+  assert.deepEqual(parseJasnaComment(comment), expected);
+  const undistilled = parseJasnaComment(comment.replace("alpha2-distill4-int8", "alpha1-int8"));
+  assert.equal(undistilled.model, "alpha1");
+  assert.equal(undistilled.precision, "int8");
+  assert.equal(undistilled.steps, undefined, "a weight without a distill count does not imply a step count");
+  for (const invalid of [null, "null", "{", "ordinary comment", '{"jasna":"0.13.1"}', comment.padEnd(40000)]) {
+    assert.equal(parseJasnaComment(invalid), null);
+  }
+  const stat = fs.statSync(output);
+  const video = { id: "jasna-output", name: path.basename(output), path: output, size: stat.size, modifiedAt: stat.mtime.toISOString() };
+  const untagged = { ...video, id: "untagged", path: original, size: fs.statSync(original).size,
+    modifiedAt: fs.statSync(original).mtime.toISOString(), name: "old-LTX.mkv" };
+  const library = { worksById: new Map([["7", { videos: [video, untagged,
+    { ...video, name: "ordinary.mp4" }, { ...video, size: 500 }, { ...video, path: path.join(root, "..", "outside.mp4") }] }]]) };
+  const cacheDb = new DatabaseSync(":memory:");
+  const cache = createVideoProbeCacheService({ getDb: () => cacheDb });
+  const signature = { size: video.size, cacheMtime: "library:" + video.modifiedAt };
+  cache.set(video, signature, { width: 1920, height: 1080 });
+  let reads = 0, changed = 0;
+  const probes = createVideoProbeService({ directVideoExts: new Set([".mp4"]), persistentCache: cache, ffprobePath: "fixture",
+    execFileFn(exe, args, options, callback) {
+      reads++;
+      assert.ok(args.includes("format=duration:format_tags=comment"));
+      const tags = args.at(-1) === output ? { comment } : { COMMENT: "unrelated" };
+      callback(null, JSON.stringify({ streams: [{ codec_type: "video", width: 1920, height: 1080 }], format: { tags } }));
+    } });
+  try {
+    const options = { getLibrary: () => library, roots: [root], signal: new AbortController().signal,
+      videoProbeService: probes, onMetadataChanged: () => changed++ };
+    const busy = { async probeCachedAsync() { throw Object.assign(new Error("busy"), { code: "PROBE_BUSY" }); } };
+    assert.deepEqual(await backfillJasna({ ...options, videoProbeService: busy }), { busy: true });
+    assert.equal(video.jasna, undefined);
+    await backfillJasna(options);
+    assert.equal(reads, 2);
+    assert.deepEqual(video.jasna, expected);
+    assert.equal(untagged.jasna, null);
+    assert.equal(changed, 1);
+    assert.deepEqual(cache.get(video, signature).value.jasna, expected);
+    probes.clearCache();
+    delete untagged.jasna;
+    delete video.jasna;
+    await backfillJasna(options);
+    assert.equal(reads, 2, "both inspected copies survive cache reload");
+    assert.deepEqual((await probes.playInfoForFileAsync(video, video.id)).jasna, expected);
+    const ltx = createLtxCatalogService({ ...catalogOptions, videoProbeService: probes,
+      getLibraryWork: id => library.worksById.get(String(id)) });
+    const copies = (await ltx.read()).items[0].local.copies;
+    assert.deepEqual(copies.find(copy => copy.ltxLocal).jasna, expected);
+    assert.deepEqual((await ltx.readLocalMedia("AB-123")).copies.find(copy => copy.ltxLocal).jasna, expected);
+    const busyCatalog = createLtxCatalogService({ ...catalogOptions, videoProbeService: busy,
+      getLibraryWork: id => library.worksById.get(String(id)) });
+    const partial = await busyCatalog.readLocalMedia("AB-123", { allowPartial: true });
+    assert.deepEqual(partial.copies.find(copy => copy.ltxLocal).jasna, expected);
+    assert.ok(!JSON.stringify(copies).includes("private"));
+  } finally { await probes.stop(); cacheDb.close(); }
 }
 
 async function verifySnapshotReplacement() {

@@ -1,3 +1,4 @@
+import { prepareJasnaFilters } from "../../../../../public/modules/fanhao/jasna.js";
 import { createWorkTraitSummary, deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, prepareWorkTagFilters, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
 
 export function createWorkFilterService({
@@ -50,10 +51,11 @@ export function createWorkFilterService({
     // every work's tags and edition evidence until a second pass.
     const summary = onTraitFacets && createWorkTraitSummary();
     const matchTags = prepareWorkTagFilters(requested);
+    const matchJasna = prepareJasnaFilters(requested);
     const filtered = works.filter((work) => {
       let workTraits;
       const accepted = requested.every((item) => !isWorkTraitFilter(item) ? matches(work, item)
-        : matchesWorkTraitFilter(workTraits ??= traits(work), item, matchTags) === true);
+        : matchesWorkTraitFilter(workTraits ??= traits(work), item, matchTags, matchJasna) === true);
       if (accepted) summary?.add(work, workTraits);
       return accepted;
     });
