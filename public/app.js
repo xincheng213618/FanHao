@@ -24,7 +24,8 @@ import { createWorkSearchSuggestions } from "./modules/fanhao/search-suggestions
 import { createReadRecoveryPanel, createSearchRecoveryPanel, loadMoreWithKeyboardFocus, showWorkPageFailure } from "./modules/fanhao/search-recovery.js";
 import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261210-quick-filters";
 import { baseWorkFilter, excludedWorkFilter, hasWorkSummaryOrFiles } from "./modules/fanhao/work-filter-condition.js";
-import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, QUICK_EDITION_FILTERS, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261210-quick-filters";
+import { jasnaSummary, prepareJasnaFilters } from "./modules/fanhao/jasna.js";
+import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, QUICK_EDITION_FILTERS, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261218-jasna";
 import { prepareWorkTagFilters } from "./modules/fanhao/work-tags.js";
 import { createPersonWorkSort, syncPersonWorkSort } from "./modules/fanhao/person-work-sort.js?v=20261209-popularity-sort";
 import { createLatestRequestGate } from "./modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
@@ -45,6 +46,7 @@ const state = {
   searchTraitFacets: null,
   searchSupportsFilterExclusion: false,
   searchDisplay: null,
+  searchBulkDelete: null,
   codePrefixTraitFacets: null,
   studioWorksTraitFacets: null,
   collectionTraitFacets: null,
@@ -245,6 +247,7 @@ const personProfilePage = createLazyPersonProfile({
   onLoadError: (error) => console.warn("[person-profile]", error?.message || error)
 });
 const {
+  deleteSearchLocalFiles,
   isFavoriteFolderPending,
   isFavoritePending,
   moveFavoriteToFolder,
@@ -1135,7 +1138,8 @@ function formatLibraryPaths(values) {
 async function loadLibrary(options = {}) {
   const request = libraryRequests.begin();
   const scope = normalizePeopleScope(state.peopleScope);
-  const isCurrent = () => request.isCurrent() && state.peopleScope === scope;
+  const indexChange = state.peopleIndexChange;
+  const isCurrent = () => request.isCurrent() && state.peopleScope === scope && (!options.stillCurrent || options.stillCurrent());
   const params = new URLSearchParams();
   if (scope !== "main") params.set("scope", scope);
   const read = (revision = "") => {
@@ -1185,8 +1189,9 @@ async function loadLibrary(options = {}) {
     state.personPageSize = peoplePage.personIndexPageSize();
     resetWorkPaging();
     state.people = sorted;
+    if (indexChange === state.peopleIndexChange) state.peopleIndexChange = null;
     codePrefixPage.invalidateIndex();
-    resetPersonPaging();
+    if (!options.keepPersonPaging) resetPersonPaging();
 
     if (state.selectedPersonId && !state.people.some((person) => person.id === state.selectedPersonId)) {
       state.selectedPersonId = null;
@@ -1471,6 +1476,18 @@ function setActiveView(view, options = {}) {
 
 function showPeopleIndex(options = {}) {
   peoplePage.showIndex(options);
+  if (state.peopleIndexChange) void refreshPeopleIndexAfterDelete();
+}
+
+async function refreshPeopleIndexAfterDelete() {
+  const owner = navigationSequence;
+  const stillCurrent = () => owner === navigationSequence && state.activeView === "people" && !state.selectedPersonId;
+  try {
+    const data = await loadLibrary({ deferMainRender: true, keepPersonPaging: true, stillCurrent });
+    if (data && stillCurrent()) peoplePage.showIndex({ navigationIntent: owner, skipRoute: true });
+  } catch (error) {
+    if (stillCurrent() && error?.code !== "ACCOUNT_CHANGED") toastInline(null, "人物列表刷新失败，请重试");
+  }
 }
 
 function renderPeopleIndexStats() {
@@ -1797,7 +1814,7 @@ function refreshSearchDisplay() {
   // Until the first page succeeds, state.works may still belong to the previous query.
   if (!Number.isSafeInteger(state.searchRawLoaded)) return;
   const visible = visibleWorks();
-  renderSearchStats(visible.length);
+  renderSearchStats(visible);
   const row = els.workGrid.querySelector(":scope > .load-more-row");
   if (row && (state.searchLoadingMore || row.dataset.autoConsumed === "1")) {
     // A pending append or its retry owns this button. Reconcile the mounted cards
@@ -1810,7 +1827,7 @@ function refreshSearchDisplay() {
   renderWorks(undefined, visible);
 }
 
-function renderSearchStats(visibleCount) {
+function renderSearchStats(visible) {
   const facets = state.searchFacets || {};
   const classification = activeWorkClassification();
   if (classification) {
@@ -1820,15 +1837,44 @@ function renderSearchStats(visibleCount) {
     renderWorkStatsContent([summary], state.works);
     return;
   }
+  // Search pages include rows hidden by client-side filters (notably compilations).
+  // Keep the selection scoped to the same filtered prefix as the card renderer.
+  if (canManageWebLibrary()) {
+    const selection = state.searchBulkDelete ??= { active: false, selectedIds: new Set() };
+    selection.localIds = new Set(localBulkWorks(visible.slice(0, state.workVisibleLimit)).map(work => String(work.id)));
+    for (const id of selection.selectedIds) if (!selection.localIds.has(id)) selection.selectedIds.delete(id);
+    if (!selection.localIds.size && !selection.progress) selection.active = false;
+  } else {
+    state.searchBulkDelete = null;
+  }
   const stats = [
     ["搜索命中", facets.all ?? state.searchTotal],
     [searchFilterLabel(), state.searchTotal],
-    ["已显示", Math.min(visibleCount, state.workVisibleLimit)],
+    ["已显示", Math.min(visible.length, state.workVisibleLimit)],
     ["本地", facets.localOnly ?? state.works.filter((work) => !work.missingLocal).length],
     ["未下载", facets.missingLocal ?? state.works.filter((work) => work.missingLocal).length]
   ];
 
   renderWorkStatsContent(stats.map(([label, value]) => createStatCard(label, value)), state.works);
+}
+
+function createSearchCodeMatch({ code, prefix }) {
+  const group = document.createElement("div");
+  group.className = "stat-filter-group search-code-match";
+  const label = document.createElement("span");
+  label.className = "stat-inline-summary";
+  label.textContent = `已匹配 ${code}`;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "stat-filter-chip";
+  button.textContent = `查看 ${prefix} 开头的作品`;
+  const owner = navigationSequence;
+  button.addEventListener("click", () => {
+    if (!button.isConnected || owner !== navigationSequence || state.activeView !== "search") return;
+    submitWorkSearch(`${prefix}*`);
+  });
+  group.append(label, button);
+  return group;
 }
 
 function createSearchLinkControls() {
@@ -2069,12 +2115,13 @@ function appendWorkControls(works) {
   const traitState = currentTraitFacets(works);
   const allowExclusion = canExcludeWorkFilters();
   const makers = advancedPaneId ? [] : topInfoValues(works, (info) => [info.maker, info.label], 6);
-  const bulkAvailable = isPersonBulkDeleteAvailable();
-  // The person selection button owns the navigation that created it.
+  const bulkAvailable = isBulkDeleteAvailable();
+  // A selection button belongs to the navigation that created it.
   const personOwner = personView && !(bulkAvailable && state.personBulkDeleteActive)
     ? [navigationSequence, state.peopleScope, state.personWorkQuery, bulkAvailable] : null;
-  const controlKey = searchLink || personOwner ? JSON.stringify([wrap.dataset.workStatsContext,
-    Boolean(classification), showMissingLocalForCurrentView(), filters, allowExclusion, traitState, makers, personOwner]) : "";
+  const searchOwner = searchLink && !isBulkDeleteActive() ? [navigationSequence, bulkAvailable, state.searchCodeMatch] : null;
+  const controlKey = searchOwner || personOwner ? JSON.stringify([wrap.dataset.workStatsContext,
+    Boolean(classification), showMissingLocalForCurrentView(), filters, allowExclusion, traitState, makers, personOwner, searchOwner]) : "";
   if (controlKey && renderedWorkControlKeys.get(wrap) === controlKey
       && (!advancedPaneId || !currentWorkListRestore())
       && els.filterList?.parentElement === wrap && sort.parentElement === wrap && (!searchLink || searchLink.parentElement === wrap)) {
@@ -2086,21 +2133,23 @@ function appendWorkControls(works) {
   for (const child of [...wrap.children]) if (child !== sort && child !== advancedToggle && child !== searchLink) child.remove();
   if (sort.parentElement !== wrap) wrap.append(sort);
   if (searchLink && searchLink.parentElement !== wrap) wrap.append(searchLink);
+  if (searchLink && state.searchCodeMatch) wrap.insertBefore(createSearchCodeMatch(state.searchCodeMatch), searchLink);
   if (els.sortSelect.value !== state.sortMode) els.sortSelect.value = state.sortMode;
   syncPersonWorkSort(els.sortSelect);
   wrap.insertBefore(createWorkFilterControls(), advancedToggle || sort);
-  if (bulkAvailable && !state.personBulkDeleteActive) {
+  if (bulkAvailable && !isBulkDeleteActive()) {
     const select = document.createElement("button");
     select.type = "button";
     select.className = "folder-button browse-select-works";
     select.textContent = "多选";
-    const owner = capturePersonBulkDeleteOwner();
+    select.title = "选择要删除本地文件的作品";
+    const owner = captureBulkDeleteOwner();
     select.addEventListener("click", () => {
-      if (isCurrentPersonBulkDeleteControl(select, owner, false)) togglePersonBulkDeleteMode();
+      if (isCurrentBulkDeleteControl(select, owner, false)) toggleBulkDeleteMode();
     });
     wrap.append(select);
   }
-  appendPersonBulkDeleteControls(works, wrap);
+  appendBulkDeleteControls(works, wrap);
   const traits = createBrowseTraitControls({ ...traitState, filters,
     toggle: toggleWorkFilter, showResultTotal: !advancedPaneId, allowExclusion });
   if (advancedPaneId) appendAdvancedWorkFilters(wrap, sort, advancedToggle, traits, advancedPaneId);
@@ -2154,37 +2203,48 @@ function appendAdvancedWorkFilters(wrap, sort, existing, traits, paneId) {
   wrap.append(pane);
 }
 
-function isPersonBulkDeleteAvailable() {
+function isBulkDeleteAvailable() {
+  if (state.activeView === "search") {
+    return Boolean(state.searchBulkDelete?.localIds.size || state.searchBulkDelete?.progress) && canManageWebLibrary();
+  }
   return state.activeView === "people" && Boolean(state.selectedPersonId) && canManageWebLibrary();
 }
 
-function isPersonBulkDeleteActive() {
-  return Boolean(state.personBulkDeleteActive && isPersonBulkDeleteAvailable());
+function isBulkDeleteActive() {
+  const active = state.activeView === "search" ? state.searchBulkDelete?.active : state.personBulkDeleteActive;
+  return Boolean(active && isBulkDeleteAvailable());
 }
 
-function localPersonWorks(works = state.works) {
-  return (works || []).filter((work) => work?.id && !work.missingLocal);
+function bulkDeleteSelectedIds() {
+  return state.activeView === "search" ? state.searchBulkDelete.selectedIds : state.personBulkDeleteSelectedIds;
 }
 
-function personBulkDeleteSelectionState(works = state.works) {
-  const localIds = new Set(localPersonWorks(works).map((work) => String(work.id)));
+function localBulkWorks(works = state.works) {
+  return (works || []).filter((work) => work?.id && !work.missingLocal && !work.remotePrefixOnly);
+}
+
+function bulkDeleteSelectionState(works = state.works) {
+  const localIds = state.activeView === "search" ? state.searchBulkDelete.localIds
+    : new Set(localBulkWorks(works).map((work) => String(work.id)));
+  const selectedIds = bulkDeleteSelectedIds();
   let selectedCount = 0;
-  for (const id of localIds) if (state.personBulkDeleteSelectedIds.has(id)) selectedCount += 1;
-  return { localIds, selectedCount };
+  for (const id of selectedIds) if (localIds.has(id)) selectedCount += 1;
+  return { localIds, selectedIds, selectedCount };
 }
 
-function capturePersonBulkDeleteOwner() {
-  return { navigationIntent: navigationSequence, personId: state.selectedPersonId, scope: state.peopleScope || "main" };
+function captureBulkDeleteOwner() {
+  return { navigationIntent: navigationSequence, view: state.activeView, personId: state.selectedPersonId, scope: state.peopleScope || "main" };
 }
 
-function isCurrentPersonBulkDeleteControl(control, owner, requireActive = true) {
-  return Boolean(control?.isConnected && owner.navigationIntent === navigationSequence
-    && owner.personId === state.selectedPersonId && owner.scope === (state.peopleScope || "main")
-    && (requireActive ? isPersonBulkDeleteActive() : isPersonBulkDeleteAvailable())
+function isCurrentBulkDeleteControl(control, owner, requireActive = true) {
+  return Boolean(control?.isConnected && owner.navigationIntent === navigationSequence && owner.view === state.activeView
+    && (owner.view === "search" ? !state.searchBulkDelete?.progress
+      : owner.personId === state.selectedPersonId && owner.scope === (state.peopleScope || "main"))
+    && (requireActive ? isBulkDeleteActive() : isBulkDeleteAvailable())
     && (els.workGrid.contains(control) || els.statsRow.contains(control)));
 }
 
-function syncPersonBulkDeleteSelectButton(button, selected) {
+function syncBulkDeleteSelectButton(button, selected) {
   button.classList.toggle("active", selected);
   const text = selected ? "✓" : "";
   const label = selected ? "取消选择" : "选择删除";
@@ -2195,9 +2255,9 @@ function syncPersonBulkDeleteSelectButton(button, selected) {
   if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
 }
 
-function syncPersonBulkDeleteSelectionUi(selection = null, changedWorkId = "") {
-  if (!isPersonBulkDeleteActive()) return;
-  const { localIds, selectedCount } = selection || personBulkDeleteSelectionState();
+function syncBulkDeleteSelectionUi(selection = null, changedWorkId = "") {
+  if (!isBulkDeleteActive()) return;
+  const { localIds, selectedCount } = selection || bulkDeleteSelectionState();
   const group = els.statsRow.querySelector(".bulk-delete-controls");
   if (group) {
     const summary = group.querySelector(".stat-inline-summary");
@@ -2215,10 +2275,10 @@ function syncPersonBulkDeleteSelectionUi(selection = null, changedWorkId = "") {
   const cardSelector = changedWorkId ? `.work-card[data-work-id="${CSS.escape(changedWorkId)}"]` : ".work-card";
   for (const card of els.workGrid.querySelectorAll(cardSelector)) {
     const id = String(card.dataset.workId || "");
-    const selected = localIds.has(id) && state.personBulkDeleteSelectedIds.has(id);
+    const selected = localIds.has(id) && bulkDeleteSelectedIds().has(id);
     card.classList.toggle("bulk-delete-selected", selected);
     const button = card.querySelector(".bulk-delete-select");
-    if (button) syncPersonBulkDeleteSelectButton(button, selected);
+    if (button) syncBulkDeleteSelectButton(button, selected);
   }
 }
 
@@ -2226,8 +2286,20 @@ function clearPersonBulkDeleteSelection() {
   state.personBulkDeleteSelectedIds.clear();
 }
 
-function togglePersonBulkDeleteMode(force = undefined) {
-  if (!isPersonBulkDeleteAvailable()) return;
+function toggleBulkDeleteMode(force = undefined) {
+  if (!isBulkDeleteAvailable()) return;
+  if (state.activeView === "search") {
+    const selection = state.searchBulkDelete;
+    selection.active = force ?? !selection.active;
+    selection.selectedIds.clear();
+    if (selection.active) playbackPrefetch.cancel();
+    // Leave the current render batch and any in-flight continuation in place.
+    appendWorkControls(state.works);
+    for (const card of els.workGrid.querySelectorAll(".work-card:not(.missing-local)")) {
+      setWorkCardBulkMode(card, selection.active);
+    }
+    return;
+  }
   state.personBulkDeleteActive = typeof force === "boolean" ? force : !state.personBulkDeleteActive;
   if (state.personBulkDeleteActive) playbackPrefetch.cancel();
   clearPersonBulkDeleteSelection();
@@ -2236,25 +2308,26 @@ function togglePersonBulkDeleteMode(force = undefined) {
   renderWorks();
 }
 
-function togglePersonBulkDeleteSelection(workId) {
+function toggleBulkDeleteSelection(workId) {
   const key = String(workId || "");
-  if (!key || !isPersonBulkDeleteActive()) return;
-  const selection = personBulkDeleteSelectionState();
+  if (!key || !isBulkDeleteActive()) return;
+  const selection = bulkDeleteSelectionState();
   if (!selection.localIds.has(key)) return;
-  if (state.personBulkDeleteSelectedIds.has(key)) {
-    state.personBulkDeleteSelectedIds.delete(key);
+  if (selection.selectedIds.has(key)) {
+    selection.selectedIds.delete(key);
     selection.selectedCount -= 1;
   } else {
-    state.personBulkDeleteSelectedIds.add(key);
+    selection.selectedIds.add(key);
     selection.selectedCount += 1;
   }
-  syncPersonBulkDeleteSelectionUi(selection, key);
+  syncBulkDeleteSelectionUi(selection, key);
 }
 
-function appendPersonBulkDeleteControls(works, wrap) {
-  if (!isPersonBulkDeleteActive()) return;
-  const { localIds, selectedCount } = personBulkDeleteSelectionState(works);
-  if (!localIds.size) return;
+function appendBulkDeleteControls(works, wrap) {
+  if (!isBulkDeleteActive()) return;
+  const { localIds, selectedCount } = bulkDeleteSelectionState(works);
+  const progress = state.activeView === "search" && state.searchBulkDelete.progress;
+  if (!localIds.size && !progress) return;
 
   const group = document.createElement("div");
   group.className = "stat-filter-group bulk-delete-controls";
@@ -2267,45 +2340,91 @@ function appendPersonBulkDeleteControls(works, wrap) {
   selectAll.type = "button";
   selectAll.className = "stat-filter-chip";
   selectAll.dataset.personBulkAction = "all";
+  selectAll.disabled = Boolean(progress);
+  if (state.activeView === "search") selectAll.title = "仅选择当前筛选下已加载的本地作品";
   selectAll.textContent = selectedCount === localIds.size ? "取消全选" : "全选本地";
-  const owner = capturePersonBulkDeleteOwner();
+  const owner = captureBulkDeleteOwner();
   selectAll.addEventListener("click", () => {
-    if (!isCurrentPersonBulkDeleteControl(selectAll, owner)) return;
-    const current = personBulkDeleteSelectionState();
+    if (!isCurrentBulkDeleteControl(selectAll, owner)) return;
+    const current = bulkDeleteSelectionState();
     if (current.selectedCount === current.localIds.size) {
-      clearPersonBulkDeleteSelection();
+      current.selectedIds.clear();
       current.selectedCount = 0;
     } else {
-      for (const id of current.localIds) state.personBulkDeleteSelectedIds.add(id);
+      for (const id of current.localIds) current.selectedIds.add(id);
       current.selectedCount = current.localIds.size;
     }
-    syncPersonBulkDeleteSelectionUi(current);
+    syncBulkDeleteSelectionUi(current);
   });
 
   const deleteSelected = document.createElement("button");
   deleteSelected.type = "button";
   deleteSelected.className = "stat-filter-chip danger";
   deleteSelected.dataset.personBulkAction = "delete";
-  deleteSelected.disabled = selectedCount === 0;
-  deleteSelected.textContent = selectedCount ? `删除已选 ${formatNumber(selectedCount)}` : "删除已选";
+  deleteSelected.disabled = Boolean(progress) || selectedCount === 0;
+  deleteSelected.textContent = progress || (selectedCount ? `删除已选 ${formatNumber(selectedCount)}` : "删除已选");
   deleteSelected.addEventListener("click", () => {
-    if (isCurrentPersonBulkDeleteControl(deleteSelected, owner)) deleteSelectedPersonLocalWorks(deleteSelected);
+    if (!isCurrentBulkDeleteControl(deleteSelected, owner)) return;
+    if (owner.view === "search") void deleteSelectedSearchLocalWorks();
+    else void deleteSelectedPersonLocalWorks(deleteSelected);
   });
 
   const cancel = document.createElement("button");
   cancel.type = "button";
   cancel.className = "stat-filter-chip";
+  cancel.disabled = Boolean(progress);
   cancel.textContent = "退出多选";
   cancel.addEventListener("click", () => {
-    if (isCurrentPersonBulkDeleteControl(cancel, owner)) togglePersonBulkDeleteMode(false);
+    if (isCurrentBulkDeleteControl(cancel, owner)) toggleBulkDeleteMode(false);
   });
 
   group.append(summary, selectAll, deleteSelected, cancel);
   wrap.append(group);
 }
 
+async function deleteSelectedSearchLocalWorks() {
+  const selection = state.searchBulkDelete;
+  if (state.activeView !== "search" || !isBulkDeleteActive() || selection.progress) return;
+  const intent = navigationSequence;
+  const query = state.searchQuery;
+  const isCurrent = () => intent === navigationSequence && state.activeView === "search"
+    && state.searchQuery === query && state.searchBulkDelete === selection;
+  const works = localBulkWorks(visibleWorks().slice(0, state.workVisibleLimit))
+    .filter(work => selection.selectedIds.has(String(work.id)));
+  if (!works.length) return;
+  const titles = works.slice(0, 5).map(work => work.title || work.directoryName || work.id);
+  if (works.length > titles.length) titles.push(`另有 ${works.length - titles.length} 部作品`);
+  if (!window.confirm([
+    `确认删除搜索结果中已选的 ${works.length} 部作品的本地文件夹和文件？`,
+    ...titles, "", "保留资料库记录。删除后无法从页面撤销。",
+    ...(works.length > 1 ? ["逐项删除，离开当前搜索会停止后续删除。"] : [])
+  ].join("\n"))) return;
+
+  const failed = await deleteSearchLocalFiles(works, {
+    isCurrent,
+    onProgress(done, total) {
+      selection.progress = `删除中 ${done}/${total}`;
+      const controls = els.statsRow.querySelector(".bulk-delete-controls");
+      if (!controls) return;
+      if (done === 0) {
+        for (const button of controls.querySelectorAll("button")) button.disabled = true;
+      }
+      controls.querySelector('[data-person-bulk-action="delete"]').textContent = selection.progress;
+    }
+  });
+  invalidatePeopleIndexAfterDelete();
+  invalidateWorkLocalMarkerPrefetches();
+  if (!isCurrent()) return;
+  const refreshing = loadSearchResults(query, { replaceRoute: true, preserveSearchDraft: true });
+  const refreshIntent = navigationSequence;
+  await refreshing;
+  if (refreshIntent === navigationSequence && failed.length) {
+    alert(`有 ${failed.length} 部作品未确认删除成功：${failed.slice(0, 3).join("；")}`);
+  }
+}
+
 async function deleteSelectedPersonLocalWorks(button) {
-  if (!isPersonBulkDeleteActive()) return;
+  if (state.activeView !== "people" || !isBulkDeleteActive()) return;
   if (button?.personBulkDeletePending) return;
   const personId = state.selectedPersonId;
   const peopleScope = state.peopleScope || "main";
@@ -2340,6 +2459,7 @@ async function deleteSelectedPersonLocalWorks(button) {
       failed.push(error.message || "批量删除失败");
     }
 
+    invalidatePeopleIndexAfterDelete();
     if (!isCurrent()) return;
     clearPersonBulkDeleteSelection();
     if (!failed.length) state.personBulkDeleteActive = false;
@@ -2358,6 +2478,13 @@ async function deleteSelectedPersonLocalWorks(button) {
   } finally {
     if (button) button.personBulkDeletePending = false;
   }
+}
+
+function invalidatePeopleIndexAfterDelete() {
+  // A single work may have multiple cast members. Refresh the authoritative
+  // counts once per batch, including partial or unconfirmed deletions.
+  state.peopleIndexChange = {};
+  if (state.activeView === "people" && !state.selectedPersonId) void refreshPeopleIndexAfterDelete();
 }
 
 function appendMetadataQuickFilters(makers, wrap) {
@@ -2482,6 +2609,7 @@ function visibleWorks() {
 
 function selectWorkCards(works, { query = "", filters = [], sortMode = state.sortMode }) {
   const matchTags = prepareWorkTagFilters(filters.map(baseWorkFilter));
+  const matchJasna = prepareJasnaFilters(filters);
   return selectVisibleWorks(works, {
     query,
     filters,
@@ -2491,15 +2619,15 @@ function selectWorkCards(works, { query = "", filters = [], sortMode = state.sor
     includesText,
     workSearchText: (work) => `${workInfoSearchText(work)} ${workPersonSearchText(work)}`,
     isCompilation: isCompilationWork,
-    matchesFilter: (work, filter) => clientWorkMatchesFilter(work, filter, matchTags),
+    matchesFilter: (work, filter) => clientWorkMatchesFilter(work, filter, matchTags, matchJasna),
     compareTitle: compareWorkTitle
   });
 }
 
-function clientWorkMatchesFilter(work, filter, matchTags) {
+function clientWorkMatchesFilter(work, filter, matchTags, matchJasna) {
   const base = baseWorkFilter(filter);
-  if (base !== filter) return !clientWorkMatchesFilter(work, base, matchTags);
-  const traitMatch = workMatchesTraitFilter(work, filter, matchTags);
+  if (base !== filter) return !clientWorkMatchesFilter(work, base, matchTags, matchJasna);
+  const traitMatch = workMatchesTraitFilter(work, filter, matchTags, matchJasna);
   if (traitMatch !== null) return traitMatch;
   if (filter === "playable") return work.playableCount > 0;
   if (filter === "favorite") return work.favorite;
@@ -2547,6 +2675,10 @@ function resetPersonPaging() {
 
 function resetSearchPagination() {
   searchLoadMoreOwner = null;
+  if (state.searchCodeMatch) els.statsRow.querySelector(".search-code-match")?.remove();
+  state.searchCodeMatch = null;
+  if (state.searchBulkDelete) els.statsRow.querySelector(".bulk-delete-controls, .browse-select-works")?.remove();
+  state.searchBulkDelete = null;
   state.searchLoadingMore = false;
   state.searchRawLoaded = null;
   state.searchHasMore = null;
@@ -2685,6 +2817,7 @@ async function loadSearchResults(query, options = {}) {
     state.personWorksTotal = 0;
     state.personWorksFacets = null;
     state.searchPeople = data.people || [];
+    state.searchCodeMatch = data.codeMatch || null;
     const page = applyWorkPage(state, data);
     state.searchRawLoaded = page.rawLoaded;
     state.searchHasMore = page.hasMore;
@@ -2694,7 +2827,7 @@ async function loadSearchResults(query, options = {}) {
     state.searchSupportsFilterExclusion = data.supportsFilterExclusion === true;
     resetWorkPaging();
     const visible = visibleWorks();
-    renderSearchStats(visible.length);
+    renderSearchStats(visible);
     renderWorks(visibleQuery ? `没有搜到「${visibleQuery}」。` : "此分类暂无作品。", visible);
     syncRouteAfterNavigation(routeOptions);
   } catch (error) {
@@ -2735,9 +2868,7 @@ async function loadMoreSearchResults(button) {
     state.searchTraitFacets = data.traitFacets || state.searchTraitFacets || null;
     if (!state.searchPeople.length) state.searchPeople = data.people || [];
     state.workVisibleLimit += state.workPageSize;
-    const visible = visibleWorks();
-    renderSearchStats(visible.length);
-    appendLoadedWorkPage(visible);
+    appendLoadedWorkPage();
   } catch (error) {
     if (searchLoadMoreOwner !== owner || state.activeView !== "search" || state.searchQuery !== query) return;
     if (button) showWorkPageFailure(button, error);
@@ -2804,6 +2935,7 @@ function renderWorks(emptyMessage = "没有匹配的作品。", preparedWorks) {
 }
 
 function appendLoadedWorkPage(works = visibleWorks()) {
+  if (state.activeView === "search") renderSearchStats(works);
   const visible = works.slice(0, state.workVisibleLimit);
   disconnectWorkLoadMoreAutoload();
   els.workGrid.querySelector(".load-more-row")?.remove();
@@ -3061,6 +3193,27 @@ function emptyStateInfo(message) {
   }
 
   if (state.activeView === "search") {
+    const hiddenMissing = !showMissingLocalForCurrentView() && state.works.some(work => work.missingLocal);
+    const hiddenCompilations = !showCompilationsForCurrentView() && state.works.some(isCompilationWork);
+    if (hasFilteredWorks && state.searchRawLoaded > 0 && state.works.every(work =>
+      (hiddenMissing && work.missingLocal) || (hiddenCompilations && isCompilationWork(work)))) {
+      const hidden = [hiddenMissing && "未下载", hiddenCompilations && "合集"].filter(Boolean).join("和");
+      const owner = navigationSequence;
+      actions.push({ label: `显示${hidden}`, primary: true, run() {
+        if (owner !== navigationSequence || state.activeView !== "search") return;
+        // Reveal only this search's results, preserving the saved preferences.
+        if (hiddenMissing) state.searchDisplay.showMissing = true;
+        if (hiddenCompilations) state.searchDisplay.showCompilations = true;
+        syncNavigationState();
+        refreshSearchDisplay();
+      } });
+      actions.push({ label: "清空搜索", run: () => submitWorkSearch("") });
+      return {
+        title: `已找到 ${formatNumber(state.works.length)} 部作品`,
+        detail: `当前已隐藏${hidden}作品。`,
+        actions
+      };
+    }
     actions.push({ label: "清空搜索", primary: true, run: () => submitWorkSearch("") });
     return {
       title: "没有搜到结果",
@@ -3335,12 +3488,9 @@ function loadQueuedCoverImage(img) {
 
 function createWorkCard(work, index = 0) {
   const card = document.createElement("article");
-  const bulkOwner = capturePersonBulkDeleteOwner();
+  const bulkOwner = captureBulkDeleteOwner();
   card.className = `work-card${work.missingLocal ? " missing-local" : ""}`;
   card.dataset.workId = work.id;
-  if (isPersonBulkDeleteActive() && state.personBulkDeleteSelectedIds.has(String(work.id))) {
-    card.classList.add("bulk-delete-selected");
-  }
 
   const cover = document.createElement("button");
   cover.type = "button";
@@ -3382,11 +3532,11 @@ function createWorkCard(work, index = 0) {
   }
   if (!work.missingLocal) {
     coverActions.prepend(createWorkFavoriteButton(work), createLocalMarkerButton(work, "A"));
-    if (isPersonBulkDeleteActive()) coverActions.prepend(createBulkDeleteSelectButton(work));
     const flags = work.traits?.flags || {};
+    const jasna = work.traits?.jasna?.map(jasnaSummary).join("\n");
     const markers = [
-      [flags.ltxLocal, "本机LTX", "本机 LTX 处理完成"],
-      [flags.ltx && !flags.ltxLocal, "LTX", "LTX 版本标记"],
+      [flags.ltxLocal, "本机LTX", jasna || "本机 LTX 处理完成"],
+      [flags.ltx && !flags.ltxLocal, "LTX", jasna || "LTX 版本标记"],
       [flags.embeddedChinese, "C", "视频文件名或目录名标记为内嵌中字"],
       [flags.localUncensoredMarker, "U", "本地视频文件名含 U 标记"],
       [flags.hasChineseSidecar, "中字", "有外挂中文字幕文件"],
@@ -3464,10 +3614,7 @@ function createWorkCard(work, index = 0) {
     flags.append(createFavoriteFolderSelect(work), collectionPage.createFavoriteBatchSelection(work));
     body.append(flags);
   }
-  if (!work.missingLocal && !isPersonBulkDeleteActive()) {
-    cover.dataset.playbackWorkId = String(work.id);
-    body.dataset.playbackWorkId = String(work.id);
-  }
+  if (!work.missingLocal) setWorkCardBulkMode(card, isBulkDeleteActive(), cover, body, coverActions);
   card.append(coverFrame, body);
   return card;
 }
@@ -3554,29 +3701,42 @@ function syncWorkFavoriteCard(card, work) {
   }
 }
 
-function createBulkDeleteSelectButton(work) {
-  const selected = state.personBulkDeleteSelectedIds.has(String(work.id));
+function setWorkCardBulkMode(card, active, cover = card.querySelector(".work-card-main"),
+  body = card.querySelector(".work-body"), actions = card.querySelector(".work-cover-actions")) {
+  const id = card.dataset.workId;
+  if (!active) {
+    cover.dataset.playbackWorkId = id;
+    body.dataset.playbackWorkId = id;
+    if (card.isConnected) {
+      card.classList.remove("bulk-delete-selected");
+      actions.querySelector(".bulk-delete-select")?.remove();
+      cover.setAttribute("aria-label", cover.getAttribute("aria-label").replace("选择作品：", "打开作品："));
+    }
+    return;
+  }
+  delete cover.dataset.playbackWorkId;
+  delete body.dataset.playbackWorkId;
+  cover.setAttribute("aria-label", cover.getAttribute("aria-label").replace("打开作品：", "选择作品："));
+  const selected = bulkDeleteSelectedIds().has(id);
+  card.classList.toggle("bulk-delete-selected", selected);
   const button = document.createElement("button");
   button.type = "button";
-  button.className = `bulk-delete-select${selected ? " active" : ""}`;
-  button.textContent = selected ? "✓" : "";
-  button.title = selected ? "取消选择" : "选择删除";
-  button.setAttribute("aria-label", button.title);
-  button.setAttribute("aria-pressed", String(selected));
-  const owner = capturePersonBulkDeleteOwner();
+  button.className = "bulk-delete-select";
+  syncBulkDeleteSelectButton(button, selected);
+  const owner = captureBulkDeleteOwner();
   button.addEventListener("click", (event) => {
     event.stopPropagation();
-    if (!isCurrentPersonBulkDeleteControl(button, owner)) return;
-    togglePersonBulkDeleteSelection(work.id);
+    if (!isCurrentBulkDeleteControl(button, owner)) return;
+    toggleBulkDeleteSelection(id);
   });
-  return button;
+  actions.prepend(button);
 }
 
 function handleWorkCardPrimaryClick(work, control, owner) {
   if (!control?.isConnected) return;
-  if (isPersonBulkDeleteActive() && !work.missingLocal) {
-    if (!isCurrentPersonBulkDeleteControl(control, owner)) return;
-    togglePersonBulkDeleteSelection(work.id);
+  if (isBulkDeleteActive() && !work.missingLocal) {
+    if (!isCurrentBulkDeleteControl(control, owner)) return;
+    toggleBulkDeleteSelection(work.id);
     return;
   }
   openWorkCard(work, { fromHistory: state.activeView === "history" });
@@ -3729,7 +3889,7 @@ function workLocalMarkerKey(workId, marker) {
 }
 
 function invalidateWorkLocalMarkerPrefetches() {
-  // Renaming can change paths and membership in any prefetched work list.
+  // Renaming or deleting local files can change any prefetched work list.
   // Clear future lookup without cancelling an already adopted foreground read.
   peoplePage.invalidatePrefetches();
   studioPage.invalidatePrefetches();

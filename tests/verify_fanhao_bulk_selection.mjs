@@ -14,8 +14,8 @@ for (const negative of [
   {
     name: "selection DOM retention",
     casePattern: "1000-card person bulk selection",
-    marker: 'function syncPersonBulkDeleteSelectionUi(selection = null, changedWorkId = "") {\n  if (!isPersonBulkDeleteActive()) return;',
-    replacement: 'function syncPersonBulkDeleteSelectionUi(selection = null, changedWorkId = "") {\n  if (!isPersonBulkDeleteActive()) return;\n  renderPersonWorkStats();\n  renderWorks();\n  return;',
+    marker: 'function syncBulkDeleteSelectionUi(selection = null, changedWorkId = "") {\n  if (!isBulkDeleteActive()) return;',
+    replacement: 'function syncBulkDeleteSelectionUi(selection = null, changedWorkId = "") {\n  if (!isBulkDeleteActive()) return;\n  renderPersonWorkStats();\n  renderWorks();\n  return;',
     failure: /bulk selection must retain every original loaded work card/
   },
   {
@@ -28,14 +28,14 @@ for (const negative of [
   {
     name: "reused loaded membership evaluation",
     casePattern: "1000-card person bulk selection",
-    marker: "const { localIds, selectedCount } = selection || personBulkDeleteSelectionState();",
-    replacement: "const { localIds, selectedCount } = personBulkDeleteSelectionState();",
+    marker: "const { localIds, selectedCount } = selection || bulkDeleteSelectionState();",
+    replacement: "const { localIds, selectedCount } = bulkDeleteSelectionState();",
     failure: /a single bulk selection must evaluate loaded membership once/
   },
   {
     name: "retired select-all ownership",
     casePattern: "person bulk selection retired controls",
-    marker: "    if (!isCurrentPersonBulkDeleteControl(selectAll, owner)) return;",
+    marker: "    if (!isCurrentBulkDeleteControl(selectAll, owner)) return;",
     replacement: "",
     failure: /retired select-all must not change the current person selection/
   }

@@ -333,6 +333,8 @@ function searchReader(target) {
     withWorkInfoReadStatus: undefined, workInfoReadCacheable: undefined,
     withWorkSearchReadStatus: undefined, workSearchReadCacheable: undefined,
     rankingMissingSearchResult: process.argv.includes("--legacy-poison") ? undefined : target.service.missingSearchResult,
+    // "Title 1" first probes a short code prefix before falling back to titles.
+    localWorksByCodePrefix: () => [], fastMissingCodeSearch: () => [],
     createWorkSearchMatcher: text => work => work.title.toLowerCase().includes(text),
     searchPeople: () => ({ exact: [], matchedPersonIds: [], people: [] }), prewarmWorkSearch: () => {},
     dedupeWorksForDisplay: rows => rows, defaultWorkLimit: 48, maxWorkLimit: 1000,

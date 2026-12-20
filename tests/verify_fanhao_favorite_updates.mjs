@@ -22,6 +22,20 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       res.setHeader("X-FanHao-Library-Admin", current?.libraryAdmin === false ? "0" : "1");
     }
     try {
+      if (current?.searchDeletes && url.pathname.startsWith("/api/") && req.method !== "GET") {
+        assert.equal(req.method, "POST");
+        assert.match(url.pathname, /^\/api\/works\/f\d+\/local-files\/delete$/);
+        const id = url.pathname.split("/")[3], work = current.works.find(item => item.id === id);
+        assert(work && !work.missingLocal);
+        current.searchDeletes.push(id);
+        const plan = current.deletion?.[id];
+        plan?.arrived?.();
+        if (plan?.wait) await plan.wait;
+        if (plan?.error) { json(res, { error: plan.error }, plan.status || 409); return; }
+        if (plan?.invalid) { json(res, { ok: true }); return; }
+        work.missingLocal = true;
+        json(res, { ok: true, deleted: true, work, clearedWorkIds: [id] }); return;
+      }
       if (current?.favoritePendingOnly && url.pathname.startsWith("/api/")) {
         current.favoritePendingApi.push({ method: req.method, path: url.pathname, query: url.search });
         const favoriteWrite = req.method === "POST" && url.pathname === "/api/favorites/f0000";
@@ -64,7 +78,9 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         current.reads.push({ path: url.pathname });
         const plan = current.libraryRead;
         plan?.arrived?.(); if (plan?.wait) await plan.wait;
-        json(res, { people: [person], works: [], totals: {}, user: {}, access: { mode: "local" } }); return;
+        const people = current.searchDeletes
+          ? [{ ...person, workCount: current.works.filter(work => !work.missingLocal).length }] : [person];
+        json(res, { people, works: [], totals: {}, user: {}, access: { mode: "local" } }); return;
       }
       if (url.pathname === "/api/favorite-folders" && req.method === "GET") {
         current.countReads = (current.countReads || 0) + 1;
@@ -103,11 +119,13 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         const queried = url.pathname === "/api/favorites" ? current.works.filter(work => current.favorites.has(work.id)
           && (!url.searchParams.get("folder") || (current.folderIds.get(work.id) || "default") === url.searchParams.get("folder"))
           && (!query || work.title.toLowerCase().includes(query.toLowerCase())))
-          : query === "same-id" ? current.works.slice(0, 1) : current.works;
+          : query === "same-id" || query === "dsvr 57" ? current.works.slice(0, 1)
+            : query === "DSVR-57*" ? current.works.slice(1) : current.works;
         const all = filterFixtureMarkerRows(url.pathname === "/api/search" && (url.searchParams.get("filter") || "").split(",").includes("favorite")
           ? queried.filter(work => current.favorites.has(work.id)) : queried, url);
         const pageLimit = url.pathname === "/api/favorites" && current.favoriteLimit ? Math.min(current.favoriteLimit, limit) : limit;
         const payload = { works: all.slice(offset, offset + pageLimit).map(work => fixtureWorkDto(work)), people: [], total: all.length, offset, limit: pageLimit, facets: { all: all.length }, folders: folderDtos(current), selectedFolderId: folder };
+        if (url.pathname === "/api/search" && query === "dsvr 57") payload.codeMatch = { code: "DSVR-057", prefix: "DSVR-57" };
         if (url.pathname === "/api/favorites" && query && !current.noFavoriteQueryEcho) payload.query = query;
         const plan = url.pathname === "/api/favorites" && current.favoriteRead?.folder === folder && !current.favoriteRead.used
           && (current.favoriteRead.query === undefined || current.favoriteRead.query === query) ? current.favoriteRead : null;
@@ -282,6 +300,27 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       await run("1000-card person bulk selection keeps native cards and covers", verifyPersonBulkNativeSelection);
       await run("person bulk selection all reads the loaded local prefix through append", verifyPersonBulkLoadedPrefix);
       await run("person bulk selection retired controls cannot change a new person view", verifyPersonBulkRetiredControls);
+      await run("search local deletion selects visible works only and refreshes the same query", verifySearchDelete);
+      await run("search local deletion keeps the loaded selection through pagination and display changes", verifySearchDeletePaging);
+      await run("search local deletion preserves a newer search and stops further writes", verifySearchDeleteNavigation);
+      await run("search local deletion handles partial failures and unavailable controls", verifySearchDeleteFailures);
+      await run("search local deletion resets selection when expanding an exact code to a prefix", verifySearchCodeMatch);
+      await run("search local deletion refreshes the people index after the last work is removed", async () => {
+        const page = await newPage(1, false, 390);
+        runtime.searchDeletes = [];
+        try {
+          await openSearch(page, "single");
+          await page.locator(".browse-select-works").click();
+          await page.getByRole("button", { name: "全选本地" }).click();
+          await page.evaluate(() => { window.confirm = () => true; });
+          await page.locator(".bulk-delete-controls .danger").click();
+          await page.waitForFunction(() => !document.querySelector(".bulk-delete-controls") && document.querySelector("#workGrid .empty-state, #workGrid .work-card"));
+          await page.goBack();
+          await page.locator("#currentPath").filter({ hasText: /^0 位人物/ }).waitFor();
+          assert.equal(await page.locator(".person-index-card").count(), 0);
+          assert.deepEqual(runtime.searchDeletes, ["f0000"]);
+        } finally { await page.close(); }
+      });
       await run("1000-card local marker native roundtrip retains the current grid", verifyLocalMarkerNativeRoundtrip);
       await run("ordinary favorite pending follows same-ID replacement without duplicate toggles", verifyFavoritePendingReplacement);
       await run("favorite rollback preserves a folder move confirmed while toggling", verifyFavoriteRollbackPreservesFolder);
@@ -2226,6 +2265,186 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       assert.equal(await batchGroup.count(), 0, "an older control must yield to the fresh owner of the same person route");
       await select.click(); await batchGroup.waitFor();
       assert.equal(runtime.posts + runtime.puts, 0);
+    } finally { await page.close(); }
+  }
+  async function verifySearchCodeMatch() {
+    const page = await newPage(5, false, 390);
+    runtime.searchDeletes = [];
+    runtime.works[1].missingLocal = true;
+    runtime.works[2].compilation = true;
+    try {
+      await page.goto(`${base}/fanhao?q=dsvr%2057&missing=0&compilations=0&sort=title`);
+      const hint = page.locator(".search-code-match");
+      await hint.waitFor();
+      assert.match(await hint.textContent(), /已匹配 DSVR-057/);
+      assert.equal(await page.locator("#workSearch").inputValue(), "dsvr 57");
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      const entry = page.locator(".browse-select-works");
+      await entry.click();
+      await page.getByRole("button", { name: "全选本地" }).click();
+      await bulkSummary(page, 1, 1);
+      await hint.getByRole("button", { name: "查看 DSVR-57 开头的作品" }).click();
+      await page.locator('[data-work-id="f0003"]').waitFor();
+      const params = new URL(page.url()).searchParams;
+      assert.equal(params.get("q"), "DSVR-57*");
+      assert.equal(params.get("missing"), "0");
+      assert.equal(params.get("compilations"), "0");
+      assert.equal(params.get("sort"), "title");
+      assert.equal(await hint.count(), 0);
+      assert.equal(await page.locator(".bulk-delete-controls").count(), 0);
+      await entry.click();
+      await bulkSummary(page, 0, 2);
+      assert.deepEqual(runtime.searchDeletes, []);
+      await page.goBack();
+      await hint.waitFor();
+      assert.equal(await page.locator("#workSearch").inputValue(), "dsvr 57");
+      for (const work of runtime.works.slice(1)) {
+        work.missingLocal = true;
+        work.compilation = false;
+      }
+      await page.goto(`${base}/fanhao?q=DSVR-57*&missing=0&compilations=0`);
+      const empty = page.locator("#workGrid .empty-state");
+      await empty.getByRole("button", { name: "显示未下载" }).waitFor();
+      assert.match(await empty.textContent(), /已找到 4 部作品/);
+      await empty.getByRole("button", { name: "显示未下载" }).click();
+      await page.locator('[data-work-id="f0001"]').waitFor();
+      assert.equal(new URL(page.url()).searchParams.get("missing"), "1");
+      assert.equal(new URL(page.url()).searchParams.get("compilations"), "0");
+      assert.equal(await entry.count(), 0);
+    } finally { await page.close(); }
+  }
+  async function verifySearchDelete() {
+    const page = await newPage(5, false, 390), pending = deferred();
+    runtime.searchDeletes = [];
+    runtime.deletion = { f0000: pending };
+    runtime.works[1].missingLocal = true;
+    runtime.works[2].compilation = true;
+    runtime.works[0].personId = "person-a";
+    runtime.works[3].personId = "person-b";
+    try {
+      await page.goto(`${base}/fanhao?q=fixture&missing=0&compilations=0&sort=title`);
+      const entry = page.locator(".browse-select-works"), remove = page.locator(".bulk-delete-controls .danger");
+      await entry.click();
+      await bulkSummary(page, 0, 3);
+      assert(await remove.isDisabled());
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.getByRole("button", { name: "全选本地" }).click();
+      await bulkSummary(page, 3, 3);
+      await page.locator('[data-work-id="f0004"] .work-card-main').click();
+      await bulkSummary(page, 2, 3);
+      await page.evaluate(() => { window.confirm = message => { window.__confirmation = message; return false; }; });
+      await remove.click();
+      const prompt = await page.evaluate(() => __confirmation);
+      assert.match(prompt, /2 部作品/);
+      assert.match(prompt, /Synthetic 0000/);
+      assert.match(prompt, /Synthetic 0003/);
+      assert.doesNotMatch(prompt, /Synthetic 000[124]/);
+      assert.deepEqual(runtime.searchDeletes, []);
+      await page.evaluate(() => { window.confirm = () => true; });
+      const url = page.url();
+      await remove.click(); await pending.requested;
+      assert(await remove.isDisabled());
+      await remove.evaluate(button => button.click());
+      await page.locator("#workSearch").fill("new draft");
+      const reload = page.waitForResponse(response => new URL(response.url()).pathname === "/api/search"
+        && new URL(response.url()).searchParams.get("q") === "fixture");
+      pending.release(); await (await reload).finished();
+      await entry.waitFor();
+      assert.deepEqual(runtime.searchDeletes, ["f0000", "f0003"]);
+      assert.deepEqual(await page.locator(".work-card").evaluateAll(cards => cards.map(card => card.dataset.workId)), ["f0004"]);
+      assert.equal(page.url(), url);
+      assert.equal(await page.locator("#workSearch").inputValue(), "new draft");
+      await entry.click();
+      await page.locator(".bulk-delete-select").click();
+      await remove.click();
+      await page.locator("#workGrid .empty-state").filter({ hasText: "当前已隐藏未下载和合集作品" }).waitFor();
+      assert.deepEqual(runtime.searchDeletes, ["f0000", "f0003", "f0004"]);
+      assert.equal(await entry.count(), 0);
+      assert.deepEqual(await page.evaluate(() => __alerts), []);
+    } finally { pending.release(); await page.close(); }
+  }
+  async function verifySearchDeletePaging() {
+    const page = await newBulkPage(52, 390), append = deferred();
+    runtime.searchRead = { ...append, query: "paging", offset: 48 };
+    runtime.works[1].compilation = true;
+    runtime.works[2].missingLocal = true;
+    try {
+      await page.goto(`${base}/fanhao?q=paging&missing=1&compilations=1&sort=title`);
+      await scrollToCardCount(page, 48);
+      const first = await page.locator('[data-work-id="f0000"] .work-card-main').elementHandle();
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await append.requested;
+      await page.locator(".browse-select-works").click();
+      await page.getByRole("button", { name: "全选本地" }).click();
+      await bulkSummary(page, 47, 47);
+      await page.locator("#collectionToggle").uncheck();
+      await bulkSummary(page, 46, 46);
+      await page.locator("#collectionToggle").check();
+      await bulkSummary(page, 46, 47);
+      append.release();
+      await page.locator('[data-work-id="f0051"] .bulk-delete-select').waitFor();
+      await bulkSummary(page, 46, 51);
+      assert.equal(await page.locator(".work-card").count(), 52);
+      assert.equal(await page.locator(".work-card.bulk-delete-selected").count(), 46);
+      assert.equal(await page.locator('[data-work-id="f0051"] .bulk-delete-select').getAttribute("aria-pressed"), "false");
+      assert.equal(await first.evaluate(node => node.isConnected && !node.dataset.playbackWorkId), true);
+      await page.getByRole("button", { name: "退出多选" }).click();
+      assert.equal(await first.evaluate(node => node.isConnected && node.dataset.playbackWorkId), "f0000");
+      assert.equal(await page.locator(".work-card.bulk-delete-selected, .bulk-delete-select").count(), 0);
+      await bulkReadOnly(page);
+    } finally { append.release(); await page.close(); }
+  }
+  async function verifySearchDeleteNavigation() {
+    const page = await newPage(4), pending = deferred();
+    runtime.searchDeletes = [];
+    runtime.deletion = { f0000: { ...pending, error: "old failure" } };
+    try {
+      await openSearch(page, "first");
+      await page.locator(".browse-select-works").click();
+      await page.getByRole("button", { name: "全选本地" }).click();
+      await page.evaluate(() => { window.confirm = () => true; });
+      await page.locator(".bulk-delete-controls .danger").click(); await pending.requested;
+      await openSearch(page, "same-id");
+      await page.locator(".browse-select-works").click();
+      await bulkSummary(page, 0, 1);
+      await page.locator(".work-body").click();
+      const before = await querySurface(page);
+      const receipt = page.waitForResponse(response => response.request().method() === "POST");
+      pending.release(); await (await receipt).finished(); await pendingResponse(page);
+      assert.deepEqual(runtime.searchDeletes, ["f0000"]);
+      assert.deepEqual(await querySurface(page), before);
+      await bulkSummary(page, 1, 1);
+    } finally { pending.release(); await page.close(); }
+  }
+  async function verifySearchDeleteFailures() {
+    const page = await newPage(4);
+    runtime.searchDeletes = [];
+    runtime.deletion = { f0001: { error: "busy fixture" }, f0002: { invalid: true } };
+    runtime.works[3].missingLocal = true;
+    try {
+      runtime.libraryAdmin = false;
+      await openSearch(page, "ordinary");
+      assert.equal(await page.locator(".browse-select-works").count(), 0);
+      runtime.libraryAdmin = true;
+      await page.goto(`${base}/fanhao?q=fixture&missing=1&compilations=0`);
+      await page.locator(".browse-select-works").click();
+      assert.equal(await page.locator(".missing-local .bulk-delete-select").count(), 0);
+      await page.getByRole("button", { name: "全选本地" }).click();
+      await bulkSummary(page, 3, 3);
+      await page.evaluate(() => { window.confirm = () => true; });
+      await page.locator(".bulk-delete-controls .danger").click();
+      await page.waitForFunction(() => __alerts.length === 1);
+      assert.match(await page.evaluate(() => __alerts[0]), /2 部作品.*busy fixture.*核对本地文件/);
+      assert.deepEqual(runtime.searchDeletes, ["f0000", "f0001", "f0002"]);
+      assert.equal(await page.locator(".work-card.missing-local").count(), 2);
+      await page.locator(".browse-select-works").click();
+      await bulkSummary(page, 0, 2);
+      runtime.deletion.f0001 = { status: 403, error: "access denied" };
+      await page.getByRole("button", { name: "全选本地" }).click();
+      await page.locator(".bulk-delete-controls .danger").click();
+      await page.waitForFunction(() => __alerts.length === 2);
+      assert.match(await page.evaluate(() => __alerts[1]), /access denied.*未执行删除/);
+      assert.deepEqual(runtime.searchDeletes, ["f0000", "f0001", "f0002", "f0001"]);
     } finally { await page.close(); }
   }
   async function openBulkPerson(page) {

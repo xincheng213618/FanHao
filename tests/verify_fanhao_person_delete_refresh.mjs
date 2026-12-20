@@ -15,7 +15,7 @@ function takeShellFunction(name) {
   assert(start != null, `actual shell helper must exist: ${name}`);
   return shell.slice(start, shell.indexOf("\n}", start) + 2);
 }
-const selectionUiSource = ["localPersonWorks", "personBulkDeleteSelectionState", "syncPersonBulkDeleteSelectButton", "syncPersonBulkDeleteSelectionUi"].map(takeShellFunction).join("\n");
+const selectionUiSource = ["localBulkWorks", "bulkDeleteSelectedIds", "bulkDeleteSelectionState", "syncBulkDeleteSelectButton", "syncBulkDeleteSelectionUi"].map(takeShellFunction).join("\n");
 const person = id => ({ id, name: `Synthetic ${id}`, sourcePaths: [] });
 const rows = (prefix, count) => Array.from({ length: count }, (_, index) => ({ id: `${prefix}${index}`, missingLocal: false }));
 const response = (id, works, total = works.length) => ({ person: person(id), works, total });
@@ -39,7 +39,7 @@ function fixture(source = actionSource) {
   let page;
   const context = vm.createContext({
     state, api, alert: message => alerts.push(message), window: { confirm: () => true },
-    isPersonBulkDeleteActive: () => state.personBulkDeleteActive && state.activeView === "people" && Boolean(state.selectedPersonId),
+    isBulkDeleteActive: () => state.personBulkDeleteActive && state.activeView === "people" && Boolean(state.selectedPersonId),
     clearPersonBulkDeleteSelection: () => state.personBulkDeleteSelectedIds.clear(),
     renderPersonWorkStats() { renders.push("stats"); }, renderWorks() { renders.push("works"); },
     async selectPerson(id, options) { selections.push({ id, options }); await page.selectPerson(id, options); }
@@ -200,7 +200,7 @@ async function verifyBusySelectionUi(syncSource = selectionUiSource) {
     assert.equal(f.calls.length, 1, "an in-flight delete action must not issue a second synthetic write");
     assert.equal(f.button.personBulkDeletePending, true);
     f.state.personBulkDeleteSelectedIds.add("a1");
-    f.context.syncPersonBulkDeleteSelectionUi();
+    f.context.syncBulkDeleteSelectionUi();
     assert.equal(summary.textContent, "已选 2 / 48");
     assert.equal(f.button.disabled, true, "selection sync must keep an in-flight delete action disabled");
     assert.equal(f.button.textContent, "删除中 0/1", "selection sync must preserve the original in-flight deletion progress");

@@ -90,6 +90,19 @@ export async function runPeopleIndexSnapshot({ casePattern = "", sourceOverride 
           "sorting must inspect each source path field at most once per person");
       } finally { await page.close(); }
     });
+    await run("people index hides profile-only entries in the grid, stats and title", async () => {
+      const people = [
+        { id: "406", name: "Empty", workCount: 0, sourceCount: 2, avatarUrl: "/empty.svg", actorProfile: { gender: "female" } },
+        { id: "local", name: "Local", workCount: 2, sourceCount: 1 },
+        { id: "linked", name: "Linked", workCount: 1, sourceCount: 0 }
+      ];
+      const page = await open({ people });
+      try {
+        assert.deepEqual(await page.locator(".person-index-name").allTextContents(), ["Linked", "Local"]);
+        assert.match(await page.locator("#currentPath").textContent(), /2 位人物/);
+        assert.deepEqual(await page.locator("#statsRow .stat strong").allTextContents(), ["2", "0", "3", "0"]);
+      } finally { await page.close(); }
+    });
     await run("people index appends inspect only the delivered page", async () => {
       const page = await open();
       try {

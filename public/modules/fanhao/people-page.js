@@ -68,10 +68,15 @@ function cancelPendingSelection() {
   personDetailPrefetches.clear();
 }
 
+function visibleInPeopleIndex(person, profile = person?.actorProfile) {
+  // Keep the full catalogue available to direct links and name searches.
+  return profile?.gender !== "male" && (person.workCount == null || Number(person.workCount) > 0);
+}
+
 function filteredPeople(onVisible) {
   return state.people.filter((person) => {
     const profile = person?.actorProfile ?? null;
-    if (profile?.gender === "male") return false;
+    if (!visibleInPeopleIndex(person, profile)) return false;
     onVisible?.(person, profile);
     return true;
   });
@@ -173,7 +178,7 @@ function createPinControl(person) {
   const scope = state.peopleScope || "main";
   const id = String(person?.id || "");
   if (!id || person.detailPending || !personShortcuts.available(scope)
-    || !state.people.some((entry) => String(entry.id) === id && entry.actorProfile?.gender !== "male")) return null;
+    || !state.people.some((entry) => String(entry.id) === id && visibleInPeopleIndex(entry))) return null;
   const pin = document.createElement("button");
   pin.type = "button";
   pin.className = "folder-button person-pin-control";

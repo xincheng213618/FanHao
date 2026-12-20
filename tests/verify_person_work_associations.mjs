@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 
-import { linkedLocalWorkIdsForPeople } from "../src/modules/fanhao/server/library/core-library-service.js";
+import { linkedLocalWorkIdsForPeople, linkedLocalWorkPairsForPeople } from "../src/modules/fanhao/server/library/core-library-service.js";
+import { createPersonListService } from "../src/modules/fanhao/server/people/person-list-service.js";
 import {
   personRecordWithRelatedLocalWorks,
   relatedLocalWorksForPerson
@@ -96,6 +97,38 @@ assert.equal(personRecord.videoCount, 3);
 assert.equal(personRecord.playableCount, 3);
 assert.equal(personRecord.imageCount, 1);
 assert.equal(personRecord.infoCount, 3);
+
+// No owned folders. The first actor still has a local credit via an alias.
+// The other has only a director credit and a remote-only actor credit.
+db.exec(`INSERT INTO work_people VALUES (10, 80, 'actor'), (12, 406, 'director'), (13, 406, 'actor');
+         INSERT INTO local_works (id, work_id) VALUES (4, 10);`);
+library.people = ["80", "406"].map(id => ({ id, workCount: 0, works: [] }));
+let reads = 0, stamp = 0;
+const list = createPersonListService({
+  actorProfileRow: id => ({ id }), actorMovieService: { hasMergedRows: () => false },
+  getStamp: () => String(stamp), getLibrary: () => library,
+  peopleScopeService: {
+    normalize: scope => scope, cacheKey: () => "fixture", personMatches: () => true,
+    personWorkMatcher: scope => work => scope === "main" && work.id === "10"
+  },
+  personMergeService: {
+    record: person => person,
+    maps: () => ({ groupsByCanonical: new Map([["80", ["80", "79"]]]) })
+  },
+  localWorkLinksForPeople(ids) {
+    reads++;
+    return linkedLocalWorkPairsForPeople(db, ids);
+  }
+});
+const people = list.mainLibraryPeople();
+assert.deepEqual(people.map(p => p.workCount), [1, 0], "local credits are scoped and deduplicated");
+assert.equal(list.mainLibraryPeople(), people);
+assert.equal(reads, 1, "one batched read per cold list");
+assert.deepEqual(library.people[0].works, [], "the list cannot change ownership");
+assert.deepEqual(list.mainLibraryPeople("western").map(p => p.workCount), [0, 0]);
+db.exec("DELETE FROM local_works WHERE work_id=10");
+stamp++;
+assert.deepEqual(list.mainLibraryPeople().map(p => p.workCount), [0, 0], "deleting the last linked work retires the actor");
 
 db.close();
 console.log("Person/work association verification passed.");

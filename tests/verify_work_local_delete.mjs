@@ -176,7 +176,126 @@ try {
     assert(!fs.existsSync(remove));
   }
   assert.deepEqual(pending(), []);
-  console.log("work-local-delete: rollback, shared and nested ownership, alias paths, interruption and committed cleanup passed");
+  function register(id, target) {
+    db.prepare("INSERT INTO works(id) VALUES (?)").run(id);
+    local.run(id, id, target);
+  }
+  const personDir = path.join(root, "empty-person");
+  fs.mkdirSync(personDir);
+  const absent = path.join(personDir, "already-removed");
+  register(17, absent);
+  db.exec(`CREATE TRIGGER reject_missing BEFORE DELETE ON local_works ${fault}`);
+  assert.throws(() => service.deleteWorkLocalFiles("17"), /fixture failure/);
+  assert(fs.existsSync(personDir), "a failed transaction must not prune the parent");
+  db.exec("DROP TRIGGER reject_missing");
+  const stale = service.deletePersonLocalFiles("fixture", { workIds: ["17"] });
+  assert.deepEqual(stale.deleted[0].missingPaths, [path.relative(root, absent)]);
+  assert(!fs.existsSync(personDir), "an already missing work must still prune its empty parent");
+  assert.deepEqual(stale.emptyRemovedPaths, [path.basename(personDir)]);
+
+  const nestedRoot = path.join(root, "another-library");
+  fs.mkdirSync(nestedRoot);
+  const nestedFile = path.join(nestedRoot, "only.mp4");
+  fs.writeFileSync(nestedFile, "test");
+  register(18, nestedFile);
+  const nestedService = mutations(db, root, { libraryOpenRoots: () => [root, nestedRoot] });
+  nestedService.deleteWorkLocalFiles("18");
+  assert.deepEqual(fs.readdirSync(nestedRoot), [], "a configured root inside another library must survive");
+
+  const siblings = path.join(root, "preserve-person");
+  fs.mkdirSync(siblings);
+  fs.writeFileSync(path.join(siblings, ".keep"), "unrelated");
+  fs.mkdirSync(path.join(siblings, "unrelated"));
+  register(19, path.join(siblings, "absent"));
+  service.deleteWorkLocalFiles("19");
+  assert.deepEqual(fs.readdirSync(siblings).sort(), [".keep", "unrelated"]);
+
+  const asyncParent = path.join(root, "batch-person");
+  for (const id of [20, 21]) {
+    const target = path.join(asyncParent, "work-" + id);
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, "only.mp4"), "fixture");
+    register(id, target);
+  }
+  const deleted = service.deletePersonLocalFiles("fixture", { workIds: ["20", "21"] });
+  assert.equal(deleted.deletedCount, 2);
+  for (let i = 0; i < 200 && fs.existsSync(asyncParent); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert(!fs.existsSync(asyncParent), "the last completed directory cleanup must remove the empty person folder");
+  assert.deepEqual(pending(), []);
+  // Model a share that briefly holds its last child open or serves a stale
+  // directory listing. Only the temporary fixture directories are affected.
+  const [busy, replaced, refilled, cached] = ["busy", "replaced", "refilled", "cached"].map(name => path.join(root, name));
+  const delays = new Map([[busy, "EBUSY"], [replaced, "EPERM"], [refilled, "ENOTEMPTY"]]);
+  const { rmdirSync, readdirSync } = fs;
+  try {
+    fs.rmdirSync = (dir, ...args) => {
+      const code = delays.get(dir);
+      if (!code) return rmdirSync(dir, ...args);
+      delays.delete(dir);
+      throw Object.assign(new Error("temporary fixture lock"), { code });
+    };
+    fs.readdirSync = (dir, ...args) => dir === cached ? ["old-name.mp4"] : readdirSync(dir, ...args);
+    for (const [index, dir] of [busy, replaced, refilled, cached].entries()) {
+      fs.mkdirSync(dir);
+      const file = path.join(dir, "last.mp4");
+      fs.writeFileSync(file, "fixture");
+      register(22 + index, file);
+      service.deleteWorkLocalFiles(String(22 + index));
+    }
+  } finally {
+    fs.rmdirSync = rmdirSync;
+    fs.readdirSync = readdirSync;
+  }
+  assert.equal(delays.size, 0);
+  assert(!fs.existsSync(cached), "a stale listing must not suppress atomic empty-directory removal");
+  assert(fs.existsSync(busy));
+  fs.rmdirSync(replaced);
+  fs.mkdirSync(replaced);
+  fs.writeFileSync(path.join(refilled, "new.txt"), "keep");
+  for (let i = 0; i < 100 && fs.existsSync(busy); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert(!fs.existsSync(busy), "a transient lock must be retried after commit");
+  assert(fs.existsSync(replaced), "a retry must leave a different directory at the old path alone");
+  assert.equal(read(path.join(refilled, "new.txt")), "keep");
+
+  // After a batch on an SMB share both rmdir and the directory listing can
+  // still report the last staged folder, even after rm has resolved.
+  const delayedParent = path.join(root, "delayed-person");
+  const delayedWork = path.join(delayedParent, "work");
+  fs.mkdirSync(delayedWork, { recursive: true });
+  fs.writeFileSync(path.join(delayedWork, "part.mp4"), "fixture");
+  register(27, delayedWork);
+  let attempts = 0;
+  try {
+    fs.rmdirSync = (dir, ...args) => {
+      if (dir === delayedParent && ++attempts <= 2) {
+        throw Object.assign(new Error("share still busy"), { code: "ENOTEMPTY" });
+      }
+      return rmdirSync(dir, ...args);
+    };
+    fs.readdirSync = (dir, ...args) => dir === delayedParent ? [".fanhao-delete-stale"] : readdirSync(dir, ...args);
+    const batch = service.deletePersonLocalFiles("fixture", { workIds: ["27"] });
+    assert.equal(batch.deletedCount, 1);
+    for (let i = 0; i < 140 && fs.existsSync(delayedParent); i++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert(!fs.existsSync(delayedParent), "a stale nonempty listing must not cancel retries after asynchronous deletion");
+    assert.equal(attempts, 3);
+  } finally {
+    fs.rmdirSync = rmdirSync;
+    fs.readdirSync = readdirSync;
+  }
+
+  const redirected = path.join(root, "redirected"), actual = path.join(root, "actual");
+  fs.mkdirSync(path.join(actual, "empty"), { recursive: true });
+  fs.symlinkSync(actual, redirected, process.platform === "win32" ? "junction" : "dir");
+  try {
+    register(26, path.join(redirected, "empty", "missing.mp4"));
+    service.deleteWorkLocalFiles("26");
+    assert(fs.existsSync(path.join(actual, "empty")), "parent cleanup must not follow a redirected ancestor");
+  } finally {
+    fs.unlinkSync(redirected);
+  }
+  assert.deepEqual(pending(), []);
+  console.log("work-local-delete: rollback, ownership, interruption, empty parents, stale paths and safe retries passed");
 } finally {
   db.close();
   fixture.cleanup();

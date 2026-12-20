@@ -84,11 +84,11 @@ function readDeleteOwnership(db, workIds) {
 export function assertWorkTagCorrectionIdle(db, workId) {
   const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_intake_jobs'").get();
   if (!table) return;
-  const job = db.prepare(`SELECT 1 FROM media_intake_jobs
+  const job = db.prepare(`SELECT id FROM media_intake_jobs
     WHERE state IN ('working','committed') AND json_extract(plan_json,'$.workId')=?
       AND json_extract(plan_json,'$.correction.videoId') IS NOT NULL LIMIT 1`).get(Number(workId));
   if (!job) return;
-  const error = new Error("该作品的视频标签仍在订正，请等任务结束后再修改 A 标记");
+  const error = new Error(`该作品的视频标签订正尚未完成，请在洗版工作台的迁移记录中定位任务 ${job.id}，完成后再修改 A 标记`);
   error.statusCode = 409;
   throw error;
 }
@@ -284,24 +284,69 @@ export function createWorkLocalMutationService({
     return { changed: true, marker: key, enabled: workHasLocalMarker(work, key), work: publicWork(work, true) };
   }
 
-  function removeEmptyLibraryParents(filePath) {
-    const roots = libraryOpenRoots().map((rootPath) => path.resolve(rootPath));
-    let current = path.dirname(path.resolve(filePath));
-    const removed = [];
+  const parentRetries = new Map();
+  const retryDelays = [250, 1000, 3000, 8000, 15000];
 
-    while (current) {
-      const root = roots.find((rootPath) => pathWithinRoot(current, rootPath));
-      if (!root || path.resolve(current).toLowerCase() === path.resolve(root).toLowerCase()) break;
+  function retryParentCleanup(current, directory, attempt, error) {
+    if (error.code === "ENOENT") return;
+    const notEmpty = error.code === "ENOTEMPTY" || error.code === "EEXIST";
+    const busy = ["EBUSY", "EPERM", "EACCES"].includes(error.code);
+    if (!directory || attempt >= retryDelays.length || !(notEmpty || busy)) {
+      if (notEmpty) {
+        try { if (fs.readdirSync(current).length) return; }
+        catch (readError) { if (readError.code === "ENOENT") return; }
+      }
+      console.warn(`[FanHao] 作品上级目录清理失败：${current} (${error.code || error.message})`);
+      return;
+    }
+    const key = deletePathKey(current);
+    // A share can report ENOTEMPTY *and* list the just-deleted child. Only
+    // atomic rmdir decides emptiness. The last sibling gets a fresh retry
+    // window even if an earlier deletion already scheduled this directory.
+    clearTimeout(parentRetries.get(key));
+    const timer = setTimeout(() => {
+      parentRetries.delete(key);
+      pruneEmptyDirectory(current, directory, attempt + 1);
+    }, retryDelays[attempt]).unref();
+    parentRetries.set(key, timer);
+  }
+
+  function removeEmptyLibraryParents(filePath, expected) {
+    return pruneEmptyDirectory(path.dirname(path.resolve(filePath)), expected);
+  }
+
+  function pruneEmptyDirectory(current, expected, attempt = 0) {
+    const roots = libraryOpenRoots().map(root => path.resolve(root));
+    const removed = [];
+    while (current !== path.dirname(current)) {
+      // A configured root may itself be inside a second, broader library.
+      if (roots.some(root => path.relative(root, current) === "" || pathWithinRoot(root, current))) break;
+      const root = roots.find(root => pathWithinRoot(current, root));
+      if (!root) break;
+      let directory;
       try {
-        if (fs.readdirSync(current).length) break;
+        directory = fs.lstatSync(current, { bigint: true, throwIfNoEntry: false });
+        if (!directory?.isDirectory() || directory.isSymbolicLink() || !directory.ino) break;
+        if (expected && (expected.dev !== directory.dev || expected.ino !== directory.ino ||
+          expected.birthtimeNs !== directory.birthtimeNs)) break;
+        // Mapped drives resolve to UNC paths. Reject redirects below the root.
+        const physical = path.resolve(fs.realpathSync.native(root), path.relative(root, current));
+        if (path.relative(physical, fs.realpathSync.native(current)) !== "") break;
+        // Let the filesystem decide atomically. A share can return a cached
+        // directory listing after the last staged child has been removed.
         fs.rmdirSync(current);
-        removed.push(relativeFromRoot(current));
-      } catch {
+      } catch (error) {
+        retryParentCleanup(current, directory, attempt, error);
         break;
       }
+      const key = deletePathKey(current);
+      clearTimeout(parentRetries.get(key));
+      parentRetries.delete(key);
+      removed.push(relativeFromRoot(current));
       current = path.dirname(current);
+      expected = null;
+      attempt = 0;
     }
-
     return removed;
   }
 
@@ -329,7 +374,7 @@ export function createWorkLocalMutationService({
     const stageFile = file => {
       if (ownership.at(file).some(row => row.work_id !== coreWorkId)) return;
       const stat = statOf(file);
-      if (!stat) return missingPaths.push(relativeFromRoot(file));
+      if (!stat) return missingPaths.push(file);
       if (!stat.isFile()) throw Object.assign(new Error("作品文件记录不是普通文件"), { statusCode: 400 });
       stage(file, stat);
       deletedPaths.push(relativeFromRoot(file));
@@ -345,7 +390,7 @@ export function createWorkLocalMutationService({
       }
       const stat = statOf(target);
       if (!stat) {
-        missingPaths.push(relativeFromRoot(target));
+        missingPaths.push(target);
         rowsToClear.push(...ownership.at(target).filter(owner => owner.local_path));
       } else if (stat.isDirectory() && ownership.shared(target, coreWorkId)) {
         for (const { file_path } of workFiles.all(row.id)) {
@@ -400,6 +445,9 @@ export function createWorkLocalMutationService({
       ownership = batch?.ownership ?? readDeleteOwnership(db, [coreWorkId]);
       planLocalDelete(db, coreWorkId, ownership, stage, localWorkRowsToClear, deletedPaths, missingPaths);
     }, () => clearLocalDbRows(db, localWorkRowsToClear));
+    // Missing targets have no staged entry, so the journal cannot prune their
+    // parents. Only do this once the catalog transaction has committed.
+    for (const file of missingPaths) emptyRemovedPaths.push(...removeEmptyLibraryParents(file));
     ownership.forget(localWorkRowsToClear);
     invalidateWorkCodeIndex();
     resetWorkSearch();
@@ -423,7 +471,7 @@ export function createWorkLocalMutationService({
     return {
       deleted: localWorkRowsToClear.length > 0,
       deletedPaths,
-      missingPaths,
+      missingPaths: missingPaths.map(file => relativeFromRoot(file)),
       emptyRemovedPaths: uniqueTextArray(emptyRemovedPaths, { maxLength: 260, maxItems: 80 }),
       clearedWorkIds,
       work: publicWork(missingWork, true)

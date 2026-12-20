@@ -206,7 +206,36 @@ export function createWorkActions({
     for (const item of snapshot.works) Object.assign(item.work, pickFavoriteState(item, confirmedFolder));
   }
 
-  return { isFavoriteFolderPending, isFavoritePending, moveFavoriteToFolder, removeFavorites, syncFavoriteControl, toggleFavorite };
+  // Search results may span people. Send only confirmed work IDs to the
+  // individual file endpoint and never retry an ambiguous write.
+  async function deleteSearchLocalFiles(works, { isCurrent, onProgress }) {
+    const failed = [];
+    const cleared = new Set();
+    for (const [index, work] of works.entries()) {
+      if (!isCurrent()) break;
+      const id = String(work.id);
+      onProgress(index, works.length);
+      if (cleared.has(id)) continue;
+      try {
+        const result = await api(`/api/works/${encodeURIComponent(id)}/local-files/delete`, { method: "POST" });
+        if (result?.ok !== true || result.deleted !== true || String(result.work?.id) !== id || !result.work.missingLocal) {
+          throw new Error("未收到有效的删除结果，请核对本地文件");
+        }
+        for (const clearedId of result.clearedWorkIds || []) cleared.add(String(clearedId));
+      } catch (error) {
+        failed.push(`${work.title || id}：${error.message || "请核对本地文件"}`);
+        if (error.code === "ACCOUNT_CHANGED" || error.status === 401 || error.status === 403) {
+          for (const remaining of works.slice(index + 1)) {
+            if (!cleared.has(String(remaining.id))) failed.push(`${remaining.title || remaining.id}：权限不足，未执行删除`);
+          }
+          break;
+        }
+      }
+    }
+    return failed;
+  }
+
+  return { deleteSearchLocalFiles, isFavoriteFolderPending, isFavoritePending, moveFavoriteToFolder, removeFavorites, syncFavoriteControl, toggleFavorite };
 }
 
 function pickFavoriteState(work, confirmedFolder) {

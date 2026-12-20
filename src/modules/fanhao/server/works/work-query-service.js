@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { parseWorkCode } from "../../../../../lib/code-parser.js";
 import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS } from "./work-category.js";
 import { createPersonWorkMatcher, isVrWork as isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../../../../../public/modules/fanhao/file-workflows/intake-work-matches.js";
 import { baseWorkFilter, hasWorkSummaryOrFiles } from "../../../../../public/modules/fanhao/work-filter-condition.js";
+import { prepareJasnaFilters } from "../../../../../public/modules/fanhao/jasna.js";
 import { createWorkSorter } from "./work-sorter.js";
 import { createWorkSortMetadata } from "./work-sort-metadata.js";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "./work-cache-budget.js";
@@ -185,10 +187,11 @@ export function createWorkQueryService({
   }
 
   function prepareWorkFilters(filters, lightweight = false) {
-    const matchTags = prepareWorkTagFilters(filters);
+    const matchTags = prepareWorkTagFilters(filters.map(baseWorkFilter));
+    const matchJasna = prepareJasnaFilters(filters);
     const matches = lightweight ? lightweightWorkMatchesFilter : workMatchesFilter;
     return (work, filter, stamp) => isTraitFilter(filter)
-      ? matchesWorkTraitFilter(traitsForWork(work, stamp), filter, matchTags) === true
+      ? matchesWorkTraitFilter(traitsForWork(work, stamp), filter, matchTags, matchJasna) === true
       : matches(work, filter, stamp);
   }
 
@@ -862,6 +865,7 @@ export function createWorkQueryService({
       q: rawQuery,
       facets,
       people: source.people,
+      ...(source.codeMatch ? { codeMatch: source.codeMatch } : {}),
       ...(/^class:/i.test(rawQuery) ? { supportsFilterExclusion: true } : {})
     }, { hydrateMissingSearchResults: true, lightweightInfo: true });
     mark("payload");
@@ -936,15 +940,13 @@ export function createWorkQueryService({
 
     const query = rawQuery.toLowerCase();
     const localMarkerQuery = localMarkerFromSearchQuery(rawQuery);
-    const exactCodeKey = /^[a-z]{2,12}[-_\s]?\d{2,}$/i.test(rawQuery) ? storedWorkCodeKey(rawQuery) : "";
-    const codePrefix = storedWorkCodeKey(rawQuery);
-    const codePrefixQuery = codePrefix.length >= 1 && /^[a-z][a-z0-9_-]*$/i.test(rawQuery);
-    const peopleSearch = localMarkerQuery || exactCodeKey || codePrefixQuery
+    const codeSearch = localMarkerQuery ? null : searchByCode(rawQuery, excludeWestern);
+    const peopleSearch = localMarkerQuery || codeSearch
       ? { exact: [], matchedPersonIds: [], people: [] }
       : searchPeople(rawQuery);
     mark("peopleSearch");
     const exactPersonIds = new Set(peopleSearch.matchedPersonIds || peopleSearch.exact.map((person) => person.id));
-    const exactPersonSearch = !exactCodeKey && !codePrefixQuery && peopleSearch.exact.length > 0;
+    const exactPersonSearch = peopleSearch.exact.length > 0;
     const exactPersonLocalWorkIds = exactPersonSearch
       ? new Set(coreLocalWorkIdsForPeople([...exactPersonIds]))
       : new Set();
@@ -969,15 +971,14 @@ export function createWorkQueryService({
     mark("actorEnrich");
     const matchesExactPerson = (work) => exactPersonIds.has(work.personId)
       || exactPersonLocalWorkIds.has(String(work.id || ""));
-    const exactLocalWork = exactCodeKey ? findExactLocalWork(exactCodeKey, excludeWestern) : null;
-    const rankingResult = localMarkerQuery || exactLocalWork || codePrefixQuery || exactPersonSearch
+    const rankingResult = localMarkerQuery || codeSearch || exactPersonSearch
       ? { works: [], cacheable: true }
       : rankingMissingSearchResult ? rankingMissingSearchResult() : { works: rankingMissingSearchWorks(), cacheable: true };
     const rankingMissingWorks = rankingResult.works;
     const rankingMissingKeys = new Set(rankingMissingWorks
       .map((work) => storedWorkCodeKey(work.infoSummary?.code || work.directoryName || work.title))
       .filter(Boolean));
-    const actorResult = localMarkerQuery || exactLocalWork || codePrefixQuery
+    const actorResult = localMarkerQuery || codeSearch
       ? { works: [], cacheable: true }
       : exactPersonSearch
         ? actorMissingSearchResultForPeople
@@ -988,33 +989,21 @@ export function createWorkQueryService({
           : { works: actorMissingSearchWorks(rankingMissingKeys), cacheable: true };
     const actorMissingWorks = actorResult.works;
     mark("missingWorks");
-    const usesTextMatcher = !localMarkerQuery && !exactCodeKey && !codePrefixQuery && !exactPersonSearch;
+    const usesTextMatcher = !localMarkerQuery && !codeSearch && !exactPersonSearch;
     if (usesTextMatcher) prewarmWorkSearch([...rankingMissingWorks, ...actorMissingWorks]);
     const matchesQuery = usesTextMatcher ? createWorkSearchMatcher(query) : null;
-    const localMatches = localMarkerQuery
+    const matches = localMarkerQuery
       ? allWorks().filter((work) => workHasLocalMarker(work, localMarkerQuery))
-      : exactCodeKey
-        ? (exactLocalWork ? [exactLocalWork] : [])
-        : codePrefixQuery
-          ? findLocalWorksByCodePrefix(codePrefix)
-          : exactPersonSearch
-            ? exactPersonLocalWorks.filter(matchesExactPerson)
-            : allWorks().filter((work) => exactPersonIds.has(work.personId) || matchesQuery(work));
-    const fastMissingMatches = codePrefixQuery && !exactLocalWork ? fastMissingCodeSearch(rawQuery) : null;
-    const rankingMissingMatches = exactPersonSearch ? [] : rankingMissingWorks.filter((work) => exactCodeKey
-      ? storedWorkCodeKey(work.infoSummary?.code || work.directoryName || work.title) === exactCodeKey
-      : matchesQuery(work));
-    const actorMissingMatches = localMarkerQuery || exactLocalWork || codePrefixQuery
-      ? []
-      : actorMissingWorks.filter((work) => exactPersonSearch
-        ? exactPersonIds.has(work.personId)
-        : exactCodeKey
-          ? storedWorkCodeKey(work.infoSummary?.code || work.directoryName || work.title) === exactCodeKey
-          : matchesQuery(work));
+      : codeSearch ? codeSearch.works
+        : exactPersonSearch
+          ? exactPersonLocalWorks.filter(matchesExactPerson)
+          : allWorks().filter((work) => exactPersonIds.has(work.personId) || matchesQuery(work));
+    const rankingMissingMatches = usesTextMatcher ? rankingMissingWorks.filter(matchesQuery) : [];
+    const actorMissingMatches = actorMissingWorks.filter((work) => exactPersonSearch
+      ? exactPersonIds.has(work.personId) : matchesQuery(work));
     mark("workMatches");
     const candidates = [
-      ...localMatches,
-      ...(fastMissingMatches || []),
+      ...matches,
       ...rankingMissingMatches,
       ...actorMissingMatches
     ];
@@ -1036,6 +1025,7 @@ export function createWorkQueryService({
     const source = makeSearchSource(matchedWorks, people,
       readProfile?.cacheable !== false && rankingResult.cacheable !== false && actorResult.cacheable !== false
         && actorRowResults.every((result) => result.cacheable !== false));
+    if (codeSearch?.codeMatch) source.codeMatch = codeSearch.codeMatch;
     mark("publicPeople");
     source.cacheable = source.cacheable !== false && workInfoReadCacheable() && workSearchReadCacheable();
     if (source.cacheable) derivedBudget.write(searchSourceCache, cacheKey, source, source.works.length, 48);
@@ -1085,7 +1075,7 @@ export function createWorkQueryService({
       const key = baseWorkFilter(item);
       return { key, excluded: item !== key, known: cacheableFilters.has(key) || isTraitFilter(key) };
     });
-    const matchesFilter = prepareWorkFilters(conditions.map(({ key }) => key), true);
+    const matchesFilter = prepareWorkFilters(filters, true);
     const matchesFilters = (work) => conditions.every(({ key, excluded, known }) =>
       !known || Boolean(matchesFilter(work, key, workStamp)) !== excluded);
     if (!conditions.every(({ known }) => known)) return categoryWorks.filter(matchesFilters);
@@ -1161,6 +1151,45 @@ export function createWorkQueryService({
     return row;
   }
 
+  function searchByCode(rawQuery, excludeWestern) {
+    // Only parse a complete code. Extracting a code from a filename or title
+    // here would lose the rest of the user's search (part, suffix, etc.).
+    const input = rawQuery.normalize("NFKC");
+    const prefixOnly = input.endsWith("*");
+    const value = prefixOnly ? input.slice(0, -1).trimEnd() : input;
+    const parts = /^([a-z]{2,12})[-_\s.–—]*(\d+)$/i.exec(value);
+    if (!parts && !/^[a-z][a-z0-9_-]*$/i.test(value)) return null;
+    const prefix = storedWorkCodeKey(value);
+    if (!prefixOnly && parts && parts[2].length >= 2) {
+      const series = parts[1].toUpperCase();
+      const digits = parts[2];
+      const rawCode = `${series}-${digits}`;
+      const parsed = parseWorkCode(rawCode);
+      // Keep the catalog's original key ahead of any padded alias. Do not
+      // reinterpret special families (FC2, HEYZO, etc.) as standard codes.
+      const codes = [rawCode];
+      if (parsed?.type === "standard" && parsed.key !== prefix) codes.push(parsed.code);
+      for (const code of codes) {
+        const key = storedWorkCodeKey(code);
+        const local = findExactLocalWork(key, excludeWestern);
+        const rows = local ? [local] : fastMissingCodeSearch(key, { exact: true });
+        if (rows.length) {
+          // A scope filter may hide an exact hit. Never broaden that request
+          // to unrelated prefixes just because the matching row was hidden.
+          const works = excludeWestern ? withoutWesternWorks(rows) : rows;
+          if (!works.length) return { works };
+          const shortDigits = digits.replace(/^0+(?=\d{2})/, "");
+          return { works, codeMatch: { code, prefix: `${series}-${shortDigits}` } };
+        }
+      }
+    }
+    // A trailing star always means a literal prefix, including any zeros.
+    // A complete number with no hit must not trigger a full metadata scan
+    // or pick up a different work whose description mentions that number.
+    const works = [...findLocalWorksByCodePrefix(prefix), ...fastMissingCodeSearch(prefix)];
+    return works.length || prefixOnly || parts?.[2].length >= 2 ? { works } : null;
+  }
+
   function findExactLocalWork(codeKey, excludeWestern) {
     const first = localSearchWorkByCodeKey().get(codeKey);
     if (!first || !excludeWestern) return first || null;
@@ -1168,7 +1197,7 @@ export function createWorkQueryService({
     if (!matchesWestern(first)) return first;
     return findLocalWorksByCodePrefix(codeKey).find(work =>
       !matchesWestern(work) && [work.infoSummary?.code, work.directoryName, work.title]
-        .some(value => storedWorkCodeKey(value || "") === codeKey)) || null;
+        .some(value => storedWorkCodeKey(value || "") === codeKey)) || first;
   }
 
   function findLocalWorksByCodePrefix(codePrefix) {

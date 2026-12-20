@@ -60,10 +60,11 @@ export function createWorkDeleteJournal({ ensureLibraryDirectoryPath, removeEmpt
     }
     if (stat?.isDirectory()) {
       // Large exclusive directories must not block the request loop.
+      const parent = lookup(path.dirname(staged));
       fs.promises.rm(staged, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 })
         .then(() => {
           if (db.isOpen) forget(db, entry);
-          removeEmptyLibraryParents(staged);
+          if (parent) removeEmptyLibraryParents(staged, parent);
         }).catch(error => warn(entry, error));
       return [];
     }

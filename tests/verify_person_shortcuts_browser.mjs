@@ -25,6 +25,7 @@ const server = createServer((request, response) => {
     let status = 200, payload = {};
     if (url.pathname === "/api/library") {
       const people = ids.map((id) => makePerson(scope, id, id === "hidden" ? "male" : "female"));
+      people.push({ ...makePerson(scope, "406"), workCount: 0, videoCount: 0, playableCount: 0 });
       payload = { people, works: [], totals: { people: people.length }, scope, user: {}, access: { mode: "local" } };
     }
     if (url.pathname.startsWith("/api/people/")) {
@@ -71,7 +72,7 @@ try {
   await page.goto(`${origin}/blank`);
   const mainKey = `${prefix}${encodeURIComponent(initialOwner)}:main`;
   await page.evaluate((key) => {
-    localStorage.setItem(key, JSON.stringify({ pinned: ["retired"], recent: ["B", "hidden"] }));
+    localStorage.setItem(key, JSON.stringify({ pinned: ["retired", "406"], recent: ["B", "hidden"] }));
   }, mainKey);
   const navigation = page.getByRole("navigation", { name: "人物快捷入口" });
   const pinned = navigation.getByRole("group", { name: "已固定" });
@@ -104,6 +105,7 @@ try {
     assert.equal(await retry.count(), 0);
   }
   await index("/fanhao", "main");
+  assert.equal(await card("main", "406").count(), 0, "profile-only people stay out of the index even when pinned");
   assert.equal(await navigation.count(), 0, "visits and invalid pins must not produce shortcuts");
   assert.deepEqual(await history(), ["B", "hidden"]);
   await recoverPerson(card("main", "A"), "main", "A");

@@ -77,6 +77,45 @@ function verifyLocalWorkCatalogSeeks() {
     }
   }
 }
+function verifyCodeQueries() {
+  const codes = ["DSVR-057", "DSVR-577", "RAW-57", "RAW-057", "DSVR-573", "DSVR-058", "DSVR-581", "DSVR-576"];
+  const owner = fixture({ count: codes.length, localCount: 4 });
+  const update = owner.state.db.prepare("UPDATE works SET code=?,code_search=? WHERE id=?");
+  codes.forEach((code, index) => {
+    update.run(code, code.replace("-", "").toLowerCase(), index + 1);
+    const local = owner.works[index];
+    if (local) local.directoryName = local.code = code;
+  });
+  owner.works[0].videos.push({ name: "dsvr00057_1_8k.mp4" });
+  const search = (query, filter = "all") => owner.query.searchPayload(searchUrl(query, filter));
+  const ids = (query, filter) => search(query, filter).works.map(work => work.id).sort();
+  for (const query of ["dsvr57", "dsvr 57", "dsvr-57", "dsvr057", "dsvr00057", "DSVR_0057", "ＤＳＶＲ　５７", "dsvr - 57", "DSVR-057"]) {
+    assert.deepEqual(ids(query), ["1"], query);
+    assert.equal(search(query).q, query);
+    assert.deepEqual(search(query).codeMatch, { code: "DSVR-057", prefix: "DSVR-57" });
+  }
+  assert.deepEqual(ids("RAW57"), ["3"], "an original unpadded code wins over a different padded work");
+  assert.deepEqual(ids("RAW057"), ["4"]);
+  assert.deepEqual(ids("dsvr 58"), ["6"], "missing exact code wins over longer prefix hits");
+  assert.deepEqual(ids("dsvr 58", "localOnly"), []);
+  assert.deepEqual(ids("dsvr57*"), ["2", "5", "8"]);
+  assert.deepEqual(ids("DSVR-57*", "localOnly"), ["2"]);
+  assert.deepEqual(ids("dsvr 57*"), ["2", "5", "8"]);
+  assert.deepEqual(ids("dsvr057*"), ["1"], "explicit prefixes preserve zeros");
+  assert.deepEqual(ids("dsvr00057*"), [], "explicit prefixes do not fall through to filenames");
+  assert.deepEqual(ids("dsvr5"), ["2", "5", "7", "8"]);
+  assert.deepEqual(ids("dsvr"), ["1", "2", "5", "6", "7", "8"]);
+  assert.deepEqual(ids("dsvr58*"), ["7"]);
+  owner.works[0].title = "Also mentions DSVR -605";
+  const textReads = owner.state.counts.text;
+  assert.deepEqual(ids("DSVR -605"), [], "an absent number must not match a title substring");
+  assert.equal(owner.state.counts.text, textReads, "a code miss should not scan full text");
+  assert.deepEqual(ids("dsvr00057_1_8k.mp4"), ["1"]);
+  for (const query of ["dsvr57*", "dsvr00057_1_8k.mp4", "3DSVR-057", "DSVR-057A", "FC2-PPV-123456"]) {
+    assert.equal(search(query).codeMatch, undefined, query);
+  }
+}
+
 function verifySearchSourceCategories() {
   const target = expected();
   target.works[1].personName = "Anime";
@@ -344,6 +383,7 @@ try {
     verifyConsumerNegativeControl();
   } else {
   if (!legacy) {
+    verifyCodeQueries();
     verifySearchSourceCategories();
     verifySearchPersonProfileRecovery();
     verifySearchReleaseSortReuse();
