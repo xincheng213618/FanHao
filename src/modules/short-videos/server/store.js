@@ -8,6 +8,8 @@ import { authorFacet, authorFacetPage, followingAuthorFacet, parseAuthorProfileH
 import { ensureAuthorFacetIndex } from "./author-facet-index.js";
 import { createShortVideoAuthorCleanupService } from "./author-cleanup-service.js";
 import { createShortVideoAuthorDeleteService } from "./author-delete-service.js";
+import { createShortVideoFollows, ensureFollowOutbox } from "./follow-outbox.js";
+import { queueLocalQualityUpgrades } from "./quality-upgrades.js";
 import { LOCAL_SHORT_VIDEO_USER_ID } from "./constants.js";
 import { ensureShortVideoRecommendationIndex, readShortVideoRecommendationRows } from "./recommendation-query.js";
 import { createShortVideoCommentsRepository } from "./comments-repository.js";
@@ -44,7 +46,6 @@ import {
   ensureShortVideoSearchIndex,
   hasCanonicalShortVideoSearchIndex,
   recreateShortVideoCatalogView,
-  refreshShortVideoAuthorFollowingFlags,
   refreshShortVideoRelationshipFlags
 } from "./schema.js";
 import {
@@ -204,6 +205,11 @@ export function createShortVideoStore(options = {}) {
   const readOnly = Boolean(options.readOnly);
   const busyTimeoutMs = clampInt(options.busyTimeoutMs, 10000, 1, 60000);
   const downloadManagerDbPath = String(options.downloadManagerDbPath || "").trim();
+  const onFollowQueued = options.onFollowQueued;
+  const follows = createShortVideoFollows({
+    withDatabase: withImmediateDatabase, downloadManagerDbPath,
+    resolveVideo: videoCatalogRowByAnyId, publicVideo, onChanged: onFollowChanged
+  });
   const roots = normalizeRoots(options.roots || []);
   const ffmpegPath = options.ffmpegPath || "ffmpeg";
   const coverCacheDir = options.coverCacheDir || path.join(path.dirname(dbPath || "."), "short-video-covers");
@@ -264,13 +270,13 @@ export function createShortVideoStore(options = {}) {
     deleteVideos: (...args) => deleteVideos(...args),
     roots
   });
-  function database() {
+  function database(openBusyTimeout = busyTimeoutMs) {
     if (!db) {
       if (!readOnly) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
       const opened = new DatabaseSync(dbPath, { readOnly });
       try {
         opened.exec(`
-          PRAGMA busy_timeout = ${busyTimeoutMs};
+          PRAGMA busy_timeout = ${openBusyTimeout};
           PRAGMA foreign_keys = ON;
           PRAGMA mmap_size = 268435456;
           PRAGMA cache_size = -65536;
@@ -353,6 +359,7 @@ export function createShortVideoStore(options = {}) {
             ON short_video_playback_issues(active, last_reported_at DESC, video_id);
         `);
         if (!readOnly) {
+          ensureFollowOutbox(opened);
           ensureAuthorFacetIndex(opened);
           ensureShortVideoRecommendationIndex(opened);
         }
@@ -1236,6 +1243,14 @@ function summary() {
     const order = adjacentOrder(urlOrOptions);
     const filter = videoFilter(params);
     const recommended = filter.source === "recommended";
+    // A saved feed entry can leave a list after an unlike, a quality probe
+    // or a recommendation refresh. Direct detail links remain independent.
+    if (params.get("inFeed") === "1") {
+      const matches = recommended ? recommendedVideoIds(database, filter).includes(row.id)
+        : database.prepare(`SELECT 1 FROM short_video_catalog WHERE id = ?${filter.where ? ` AND (${filter.where})` : ""}`)
+          .get(row.id, ...filter.args);
+      if (!matches) return null;
+    }
     const collectNeighbors = (direction) => {
       let fastRows = null;
       if (!recommended) {
@@ -1815,110 +1830,9 @@ function summary() {
   }
 
   function queueQualityUpgrades(videoIds) {
-    const ids = [...new Set((videoIds || []).map((item) => String(item || "").trim()).filter(Boolean))].slice(0, 100);
-    if (!ids.length) {
-      const error = new Error("请选择要高清重下的视频");
-      error.statusCode = 400;
-      throw error;
-    }
-    if (!downloadManagerDbPath || !fs.existsSync(downloadManagerDbPath)) {
-      const error = new Error("下载管理器数据库不可用");
-      error.statusCode = 503;
-      throw error;
-    }
-    const database = databaseOrOpen();
-    const placeholders = ids.map(() => "?").join(",");
-    const videos = database.prepare(`
-      SELECT id, aweme_id, digg_count
-      FROM short_videos
-      WHERE id IN (${placeholders})
-        AND visibility = 'local_only'
-        AND media_type = 'video'
-    `).all(...ids);
-    const foundIds = new Set(videos.map((item) => String(item.id || "")));
-    const missing = ids.filter((id) => !foundIds.has(id));
-    let managerDb = null;
-    try {
-      managerDb = new DatabaseSync(downloadManagerDbPath);
-      managerDb.exec("PRAGMA busy_timeout = 10000");
-      const linkColumns = new Set(managerDb.prepare("PRAGMA table_info(links)").all().map((column) => column.name));
-      const required = ["id", "profile_id", "aweme_id", "status", "download_intent", "digg_count"];
-      if (required.some((column) => !linkColumns.has(column))) {
-        const error = new Error("下载管理器尚未升级到高清重下队列版本");
-        error.statusCode = 503;
-        throw error;
-      }
-      const queueColumns = new Set(managerDb.prepare("PRAGMA table_info(profile_download_queue)").all().map((column) => column.name));
-      if (!queueColumns.has("profile_id")) {
-        const error = new Error("下载管理器缺少主页队列表");
-        error.statusCode = 503;
-        throw error;
-      }
-      const now = new Date().toISOString();
-      const queued = [];
-      const alreadyQueued = [];
-      managerDb.exec("BEGIN IMMEDIATE");
-      try {
-        for (const video of videos) {
-          const link = managerDb.prepare(`
-            SELECT id, profile_id, status, download_intent
-            FROM links
-            WHERE aweme_id = ?
-            ORDER BY
-              CASE WHEN status = 'downloaded' THEN 0 ELSE 1 END,
-              id DESC
-            LIMIT 1
-          `).get(String(video.aweme_id || ""));
-          if (!link?.id) {
-            missing.push(String(video.id || ""));
-            continue;
-          }
-          if (String(link.download_intent || "") === "quality_upgrade" && ["pending", "downloading"].includes(String(link.status || ""))) {
-            alreadyQueued.push(String(video.id || ""));
-          } else {
-            managerDb.prepare(`
-              UPDATE links
-              SET
-                status = 'pending',
-                download_intent = 'quality_upgrade',
-                failed_at = NULL,
-                last_started_at = NULL,
-                last_error = '从 FanHao 内容洞察加入高清重下',
-                digg_count = MAX(COALESCE(digg_count, 0), ?)
-              WHERE id = ?
-            `).run(Math.max(0, Number(video.digg_count || 0)), Number(link.id));
-            queued.push(String(video.id || ""));
-          }
-          managerDb.prepare(`
-            INSERT INTO profile_download_queue(profile_id, sort_order, enabled, created_at, updated_at)
-            VALUES(?, COALESCE((SELECT MAX(sort_order) + 1 FROM profile_download_queue), 0), 1, ?, ?)
-            ON CONFLICT(profile_id) DO UPDATE SET enabled = 1, updated_at = excluded.updated_at
-          `).run(Number(link.profile_id || 0), now, now);
-        }
-        const eventColumns = new Set(managerDb.prepare("PRAGMA table_info(events)").all().map((column) => column.name));
-        if (queued.length && eventColumns.has("ts") && eventColumns.has("level") && eventColumns.has("message")) {
-          managerDb.prepare("INSERT INTO events(ts, level, message) VALUES(?, 'info', ?)")
-            .run(now, `FanHao 内容洞察加入高清重下 ${queued.length} 条`);
-        }
-        managerDb.exec("COMMIT");
-      } catch (error) {
-        try {
-          managerDb.exec("ROLLBACK");
-        } catch {}
-        throw error;
-      }
-      catalogCache.likeDistribution = null;
-      return { ok: true, queued, alreadyQueued, missing: [...new Set(missing)], total: queued.length + alreadyQueued.length };
-    } catch (cause) {
-      if (cause?.statusCode) throw cause;
-      const error = new Error(`高清重下排队失败：${cause?.message || cause}`);
-      error.statusCode = 503;
-      throw error;
-    } finally {
-      try {
-        managerDb?.close();
-      } catch {}
-    }
+    const data = queueLocalQualityUpgrades({ videoIds, managerPath: downloadManagerDbPath, withDatabase: withImmediateDatabase });
+    catalogCache.likeDistribution = null;
+    return data;
   }
 
   function adjacentVideo(id, direction, urlOrOptions = {}) {
@@ -2169,149 +2083,29 @@ function summary() {
     };
   }
 
-  function setAuthorFollow(id, options = {}) {
-    const database = databaseOrOpen();
-    const currentVideo = videoCatalogRowByAnyId(database, id, "id, owner_user_id, author_sec_uid, author_name");
-    if (!currentVideo?.id) {
-      const error = new Error("短视频不存在");
-      error.statusCode = 404;
-      throw error;
-    }
-    const targetUserId = String(currentVideo.owner_user_id || "").trim();
-    if (!targetUserId) {
-      const error = new Error("当前作品没有可关注的作者资料");
-      error.statusCode = 400;
-      throw error;
-    }
-    const existing = database.prepare(`
-      SELECT active, followed_at
-      FROM short_video_follows
-      WHERE local_user_id = ? AND target_user_id = ?
-    `).get(LOCAL_SHORT_VIDEO_USER_ID, targetUserId);
-    const active = Object.prototype.hasOwnProperty.call(options || {}, "active")
-      ? Boolean(options.active)
-      : !Boolean(existing?.active);
-    const now = new Date().toISOString();
-    database.prepare(`
-      INSERT INTO short_video_follows (
-        local_user_id, target_user_id, active, followed_at, updated_at
-      )
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(local_user_id, target_user_id) DO UPDATE SET
-        active = excluded.active,
-        followed_at = CASE
-          WHEN excluded.active = 1 THEN excluded.followed_at
-          ELSE short_video_follows.followed_at
-        END,
-        updated_at = excluded.updated_at
-    `).run(LOCAL_SHORT_VIDEO_USER_ID, targetUserId, active ? 1 : 0, active ? now : (existing?.followed_at || ""), now);
-    refreshShortVideoAuthorFollowingFlags(database, targetUserId);
+  function onFollowChanged(data) {
     catalogCache.authors = null;
     catalogCache.followingAuthors = null;
     invalidateRecommendationCache();
-    const updated = videoCatalogRowByAnyId(database, currentVideo.id);
-    return {
-      ok: true,
-      videoId: currentVideo.id,
-      targetUserId,
-      active,
-      video: publicVideo(updated, { detail: true })
-    };
+    if (data.managerSync?.status === "pending") onFollowQueued?.();
   }
 
-  function setAuthorFollowByUser(id, options = {}) {
-    const database = databaseOrOpen();
-    const requestedId = String(id || "").trim();
-    const user = database.prepare(`
-      SELECT id, sec_uid, nickname
-      FROM short_video_users
-      WHERE id = ? OR sec_uid = ?
-      LIMIT 1
-    `).get(requestedId, requestedId);
-    if (!user?.id) {
-      const error = new Error("关注账号不存在");
-      error.statusCode = 404;
-      throw error;
-    }
-    const existing = database.prepare(`
-      SELECT active, followed_at
-      FROM short_video_follows
-      WHERE local_user_id = ? AND target_user_id = ?
-    `).get(LOCAL_SHORT_VIDEO_USER_ID, user.id);
-    const active = Object.prototype.hasOwnProperty.call(options || {}, "active")
-      ? Boolean(options.active)
-      : !Boolean(existing?.active);
-    const now = new Date().toISOString();
-    const managerUpdated = syncDownloadManagerAuthorFollow(user.sec_uid, active, now);
-    database.prepare(`
-      INSERT INTO short_video_follows (
-        local_user_id, target_user_id, active, followed_at, updated_at
-      )
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(local_user_id, target_user_id) DO UPDATE SET
-        active = excluded.active,
-        followed_at = CASE
-          WHEN excluded.active = 1 THEN COALESCE(NULLIF(short_video_follows.followed_at, ''), excluded.followed_at)
-          ELSE short_video_follows.followed_at
-        END,
-        updated_at = excluded.updated_at
-    `).run(
-      LOCAL_SHORT_VIDEO_USER_ID,
-      user.id,
-      active ? 1 : 0,
-      active ? (existing?.followed_at || now) : (existing?.followed_at || ""),
-      now
-    );
-    refreshShortVideoAuthorFollowingFlags(database, user.id);
-    database.prepare("INSERT OR REPLACE INTO short_video_meta (key, value) VALUES ('download_manager_following_imported_at', ?)")
-      .run(now);
-    catalogCache.authors = null;
-    catalogCache.followingAuthors = null;
-    invalidateRecommendationCache();
-    return {
-      ok: true,
-      targetUserId: user.id,
-      secUid: user.sec_uid || "",
-      name: user.nickname || "未知作者",
-      active,
-      managerUpdated
-    };
-  }
-
-  function syncDownloadManagerAuthorFollow(secUid, active, now) {
-    const resolvedSecUid = String(secUid || "").trim();
-    if (!downloadManagerDbPath || !resolvedSecUid || !fs.existsSync(downloadManagerDbPath)) return false;
-    let managerDb = null;
+  function withImmediateDatabase(work) {
+    // A local writer may be importing a large batch. Give the API a retryable
+    // response and the dispatcher a chance to reschedule instead of blocking JS.
     try {
-      managerDb = new DatabaseSync(downloadManagerDbPath);
-      managerDb.exec("PRAGMA busy_timeout = 10000");
-      const columns = new Set(managerDb.prepare("PRAGMA table_info(profiles)").all().map((column) => column.name));
-      if (!columns.has("is_following")) return false;
-      const assignments = ["is_following = ?"];
-      const values = [active ? 1 : 0];
-      if (active && columns.has("following_discovered_at")) {
-        assignments.push("following_discovered_at = COALESCE(following_discovered_at, ?)");
-        values.push(now);
-      }
-      if (columns.has("updated_at")) {
-        assignments.push("updated_at = ?");
-        values.push(now);
-      }
-      values.push(resolvedSecUid);
-      const result = managerDb.prepare(`
-        UPDATE profiles
-        SET ${assignments.join(", ")}
-        WHERE sec_uid = ? AND tab = 'post'
-      `).run(...values);
-      return Number(result.changes || 0) > 0;
-    } catch (cause) {
-      const error = new Error(`下载管理器关注状态同步失败：${cause?.message || cause}`);
-      error.statusCode = 503;
-      throw error;
-    } finally {
+      const connection = database(0);
+      connection.exec("PRAGMA busy_timeout = 0");
       try {
-        managerDb?.close();
-      } catch {}
+        return work(connection);
+      } finally {
+        connection.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+      }
+    } catch (error) {
+      if ([5, 6].includes(error?.errcode & 255)) {
+        throw Object.assign(new Error("短视频数据库正忙，请稍后重试"), { statusCode: 503, retryable: true });
+      }
+      throw error;
     }
   }
 
@@ -3596,8 +3390,10 @@ function summary() {
     roots,
     scan,
     searchSuggestions,
-    setAuthorFollow,
-    setAuthorFollowByUser,
+    setAuthorFollow: follows.setByVideo,
+    setAuthorFollowByUser: follows.setByUser,
+    authorFollowByUser: follows.get,
+    followOutbox: follows.outbox,
     setUserAction,
     reportSmoothPlaybackIssue,
     smoothPlaybackCandidateCount,

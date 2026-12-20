@@ -1,14 +1,18 @@
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
 import { createShortVideoStore } from "./store.js";
+import { downloadLookup, localVideoIdsForDownloads } from "./download-lookup.js";
 import { normalizeShortVideoStatsFilter, queryShortVideoStats } from "./stats-query.js";
 
 const BUSY_RETRY_DELAYS_MS = [40, 80, 160];
 const CATALOG_READ_METHODS = {
-  list: "listVideos",
-  authors: "listAuthors",
-  facets: "facets",
-  suggestions: "searchSuggestions"
+  list: url => storeOrOpen().listVideos(url),
+  authors: url => storeOrOpen().listAuthors(url),
+  facets: url => storeOrOpen().facets(url),
+  suggestions: url => storeOrOpen().searchSuggestions(url),
+  downloadLookup: url => downloadLookup(workerData.downloadManagerDbPath, url.searchParams.get("q")),
+  downloadMatches: url => runStatsBusyRetry(() =>
+    localVideoIdsForDownloads(statsDatabaseOrOpen(), url.searchParams.getAll("id")))
 };
 const busyWaitState = new Int32Array(new SharedArrayBuffer(4));
 let store = null;
@@ -48,8 +52,7 @@ parentPort?.on("message", (message) => {
   }
   if (!Object.hasOwn(CATALOG_READ_METHODS, message?.type)) return;
   try {
-    const url = new URL(message.url);
-    const data = storeOrOpen()[CATALOG_READ_METHODS[message.type]](url);
+    const data = CATALOG_READ_METHODS[message.type](new URL(message.url));
     parentPort?.postMessage({ ok: true, id: message.id, data });
   } catch (error) {
     parentPort?.postMessage({

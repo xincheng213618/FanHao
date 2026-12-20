@@ -28,6 +28,18 @@ export function createDownloadManagerSyncService({
   let pendingForcedSync = null;
   let journalUpgradeReported = false;
   let catalogRefreshPending = false;
+  let lastRun = null;
+  let lastImportAt = "";
+
+  function status() {
+    return {
+      configured: Boolean(resolvedSourceDbPath),
+      intervalMs: timer ? resolvedIntervalMs : 0,
+      running: running || Boolean(activeWorker),
+      lastImportAt,
+      lastRun: lastRun && { ...lastRun }
+    };
+  }
 
   function start() {
     stopped = false;
@@ -106,7 +118,15 @@ export function createDownloadManagerSyncService({
   async function performSync(options, intent) {
     try {
       const result = await runWorker();
-      if (!result || stopped || intent !== generation) return null;
+      if (stopped || intent !== generation) return null;
+      lastRun = {
+        at: new Date().toISOString(),
+        state: !result ? "missing" : result.requiresJournalUpgrade ? "upgrade" : "ok",
+        imported: Number(result?.imported || 0), updated: Number(result?.updated || 0),
+        hasMore: Boolean(result?.hasMore)
+      };
+      if (!result) return null;
+      if (lastRun.imported > 0) lastImportAt = lastRun.at;
       if (result.requiresJournalUpgrade) {
         if (!journalUpgradeReported) console.warn("[short-video-sync]", result.message);
         journalUpgradeReported = true;
@@ -127,7 +147,10 @@ export function createDownloadManagerSyncService({
       }
       return result;
     } catch (error) {
-      if (!stopped && intent === generation) console.warn("[short-video-sync]", error.message || error);
+      if (!stopped && intent === generation) {
+        lastRun = { at: new Date().toISOString(), state: "error" };
+        console.warn("[short-video-sync]", error.message || error);
+      }
       return null;
     }
   }
@@ -191,6 +214,7 @@ export function createDownloadManagerSyncService({
 
   return {
     start,
+    status,
     stop,
     sync
   };

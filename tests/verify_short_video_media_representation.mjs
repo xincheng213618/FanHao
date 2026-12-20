@@ -98,6 +98,7 @@ function fixture({ metadata = {}, timeout = 60, holdProcess = false, probe = nul
     listCacheFiles: null, listCacheAccepting: true,
     imageAccepting: true, beginStopImageRequests: async () => {}, stopVideoCacheQueue() {},
     downloadManagerSync: { start() {}, stop: async () => {} }, stopListServices: async () => {}, autoSmoothWarmup: false,
+    followSync: { start() {}, stop: async () => {} },
     catalogWorkers: [{ reopen() {} }], smoothWarmupWorker: { reopen() {} }, watchWriter: { start: async () => {} }
   });
   vm.runInContext(`${names.map(take).join("\n")}\nglobalThis.api={${names.join(", ")}};`, context);

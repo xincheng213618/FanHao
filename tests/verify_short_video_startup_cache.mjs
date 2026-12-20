@@ -112,6 +112,7 @@ function fixture({ stage = "", closeFailure = false, rollbackFailure = false } =
     imageAccepting: true, smoothPlaybackAccepting: true, smoothVideoExecutions: new Set(),
     beginStopImageRequests: async () => {}, beginStopSmoothPlaybackRequests: async () => {}, stopSmoothVideoQueue: async () => {},
     downloadManagerSync: { start() {}, stop: () => holdOtherStop ? otherStop.promise : Promise.resolve() }, stopListServices: async () => {},
+    followSync: { start() {}, stop: async () => {} },
     catalogWorkers: [{ reopen() {} }], smoothWarmupWorker: { reopen() {} }, watchWriter: { start: async () => {} }, autoSmoothWarmup: false
   });
   vm.runInContext(`${globals}\n${implementation}\n${names.map(take).join("\n")}\nglobalThis.api = { queueStartupVideoCache, runVideoCacheQueue, stopVideoCacheQueue, stopDownloadManagerSync, startDownloadManagerSync,

@@ -2167,22 +2167,32 @@ try {
   assert.equal(unlikedFollowing.authors[0]?.name, "零点赞关注");
   const removedNoLikeAuthor = store.setAuthorFollowByUser("douyin:MS4wNoLikedVideos", { active: false });
   assert.equal(removedNoLikeAuthor.active, false);
-  assert.equal(removedNoLikeAuthor.managerUpdated, true, "local cleanup should also update the download manager profile");
+  assert.equal(removedNoLikeAuthor.managerUpdated, false, "local commit alone cannot confirm a manager write");
+  assert.equal(removedNoLikeAuthor.managerSync.status, "pending");
   const afterNoLikeRemoval = store.listAuthors({
     searchParams: new URLSearchParams("scope=following&limit=10")
   });
   assert.equal(afterNoLikeRemoval.total, 1, "removed authors should disappear from My Following without deleting media");
   const removedDownloadedAuthor = store.setAuthorFollowByUser("douyin:MS4wTestAuthor", { active: false });
   assert.equal(removedDownloadedAuthor.active, false);
+  assert.equal(removedDownloadedAuthor.managerSync.status, "pending");
+  assert.notEqual(removedDownloadedAuthor.managerSync.operationId, removedNoLikeAuthor.managerSync.operationId);
   assert.equal(store.videoDetail(galleryId)?.video?.id, galleryId, "removing a follow must preserve downloaded videos");
+  // The standalone store does not start a sender. The real HTTP delivery and
+  // both profiles' final states are covered by verify_short_video_follow_sync.
+  const queueCheck = new DatabaseSync(targetDbPath, { readOnly: true });
+  assert.deepEqual(queueCheck.prepare(`
+    SELECT sec_uid FROM short_video_follow_sync WHERE active=0 AND status='pending' ORDER BY revision
+  `).all().map(row => row.sec_uid), ["MS4wNoLikedVideos", "MS4wTestAuthor"]);
+  queueCheck.close();
   const managerCheck = new DatabaseSync(followingManagerDbPath, { readOnly: true });
   assert.equal(
     managerCheck.prepare("SELECT is_following FROM profiles WHERE sec_uid='MS4wNoLikedVideos' AND tab='post'").get()?.is_following,
-    0
+    1
   );
   assert.equal(
     managerCheck.prepare("SELECT is_following FROM profiles WHERE sec_uid='MS4wTestAuthor' AND tab='post'").get()?.is_following,
-    0
+    1
   );
   managerCheck.close();
   store.setUserAction(galleryId, "like", { active: false });

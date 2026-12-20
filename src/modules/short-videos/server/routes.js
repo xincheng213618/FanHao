@@ -50,7 +50,7 @@ export async function routeShortVideoApi(req, res, url, deps) {
       onMutation?.();
       sendJson(res, 200, result);
     } catch (error) {
-      sendShortVideoPublicError(res, sendJson, error, "高清重下排队失败");
+      sendShortVideoPublicError(res, sendJson, error, "高清重下排队失败", { includeRetryable: true });
     }
     return true;
   }
@@ -312,12 +312,20 @@ export async function routeShortVideoApi(req, res, url, deps) {
       onMutation?.();
       sendJson(res, 200, data);
     } catch (error) {
-      sendShortVideoPublicError(res, sendJson, error, "作者关注状态保存失败");
+      sendShortVideoPublicError(res, sendJson, error, "作者关注状态保存失败", { includeRetryable: true });
     }
     return true;
   }
 
   const authorFollowMatch = /^\/api\/short-videos\/authors\/([^/]+)\/follow$/.exec(url.pathname);
+  if (authorFollowMatch && req.method === "GET") {
+    try {
+      sendJson(res, 200, shortVideoStore.authorFollowByUser(decodeURIComponent(authorFollowMatch[1])));
+    } catch (error) {
+      sendShortVideoPublicError(res, sendJson, error, "关注状态读取失败");
+    }
+    return true;
+  }
   if (authorFollowMatch && (req.method === "PUT" || req.method === "POST")) {
     try {
       const body = await readJsonBody(req);
@@ -325,7 +333,7 @@ export async function routeShortVideoApi(req, res, url, deps) {
       onMutation?.();
       sendJson(res, 200, data);
     } catch (error) {
-      sendShortVideoPublicError(res, sendJson, error, "关注账号移除失败");
+      sendShortVideoPublicError(res, sendJson, error, "关注状态保存失败", { includeRetryable: true });
     }
     return true;
   }

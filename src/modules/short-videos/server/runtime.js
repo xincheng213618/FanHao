@@ -8,6 +8,8 @@ import { createShortVideoListStatsService, shortVideoCatalogAdmissionError } fro
 import { createShortVideoSmoothWarmupWorkerClient } from "./smooth-warmup-worker-client.js";
 import { createShortVideoWatchWriteService } from "./watch-write-service.js";
 import { createDownloadManagerSyncService } from "./download-manager-sync-service.js";
+import { createFollowSync } from "./follow-sync.js";
+import { createShortVideoManagement } from "./management.js";
 import { routeShortVideoLocalActionApi } from "./local-action-routes.js";
 import { createShortVideoLocalActions } from "./local-actions.js";
 import { decodeShortVideoDetailSegment, SHORT_VIDEO_RESERVED_DETAIL_SEGMENTS } from "./reserved-routes.js";
@@ -87,9 +89,11 @@ export function createShortVideosRuntime({
     ffmpegPath,
     roots,
     deferDeleteCleanup: true,
+    onFollowQueued: () => followSync.wake(),
     skipStartupMaintenance: true,
     busyTimeoutMs: schemaBusyTimeoutMs
   });
+  const followSync = createFollowSync({ outbox: store.followOutbox, request: downloadManagerRequest });
   const localActions = createShortVideoLocalActions({
     roots,
     getVideoFile: (...args) => store.videoFile(...args)
@@ -175,6 +179,19 @@ export function createShortVideosRuntime({
       if (autoSmoothWarmup) schedule4kSmoothVideoWarmup(250);
     }
   });
+  const routeManagement = createShortVideoManagement({
+    readJsonBody, requireHostAdministrator, sendJson, downloadManagerRequest, downloadManagerSync,
+    followSyncSummary: store.followOutbox.summary,
+    matchLocalVideos(ids) {
+      if (!ids.length) return new Map();
+      ensureCatalogSchema();
+      const url = new URL("http://localhost/api/short-videos");
+      for (const id of ids) url.searchParams.append("id", id);
+      return catalogWorker.query(url, "downloadMatches");
+    },
+    lookupWork: downloadManagerDbPath && /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/?$/i.test(downloadManagerUrl || "http://127.0.0.1:8765")
+      ? url => catalogWorker.query(url, "downloadLookup") : null
+  });
   const syncedCollectorJobs = new Set();
   const pendingCollectorSyncs = new Map();
   const videoCacheQueue = [];
@@ -239,6 +256,7 @@ export function createShortVideosRuntime({
   let smoothPlaybackAccepting = true;
 
   async function routeApi(req, res, url) {
+    if (await routeManagement(req, res, url)) return true;
     if (await routeShortVideoLocalActionApi(req, res, url, {
       localActions,
       readJsonBody,
@@ -826,7 +844,10 @@ export function createShortVideosRuntime({
       return true;
     };
     if (!isCurrent()) return finishStopped();
-    const cachePath = listCacheFiles ? listCachePath(url) : null;
+    // A random one-item offset is effectively unique. It still needs the
+    // generation/overlay checks, but must not create a disk cache per click.
+    const randomEntry = url.searchParams.get("entry") === "random" && url.searchParams.get("limit") === "1";
+    const cachePath = listCacheFiles && !randomEntry ? listCachePath(url) : null;
     const forceRefresh = String(url.searchParams.get("refresh") || "").trim() === "1";
     req.once?.("aborted", onAbort);
     res.once?.("close", onAbort);
@@ -850,7 +871,7 @@ export function createShortVideosRuntime({
       }
 
       try {
-        if (cachePath) {
+        if (cachePath || randomEntry) {
           if (!await sendStableShortVideoList(res, url, cachePath, controller.signal, isCurrent)) return finishStopped();
         } else {
           const data = await listStatsService.list(url, { signal: controller.signal });
@@ -1246,7 +1267,7 @@ export function createShortVideosRuntime({
       const canPublish = () => isCurrent() && generation === shortVideoListCacheGeneration
         && (!watchSensitive || watchGeneration === shortVideoWatchCacheGeneration);
       if (!canPublish()) continue;
-      await writeJsonCache(cachePath, data, generation, watchGeneration, canPublish);
+      if (cachePath) await writeJsonCache(cachePath, data, generation, watchGeneration, canPublish);
       if (!isCurrent()) return false;
       if (!canPublish()) continue;
       sendJson(res, 200, applyMobilePlaybackHints(data));
@@ -1336,6 +1357,7 @@ export function createShortVideosRuntime({
       videoCacheAccepting = true;
       listCacheAccepting = true;
       runtimeStarted = true;
+      followSync.start();
       if (autoSmoothWarmup) schedule4kSmoothVideoWarmup();
       return true;
     })();
@@ -1362,6 +1384,7 @@ export function createShortVideosRuntime({
     const imageDrain = beginStopImageRequests();
     const smoothPlaybackDrain = beginStopSmoothPlaybackRequests();
     const startToDrain = runtimeStartPromise;
+    const followDrain = followSync.stop();
     const deleteDrain = store.beginClose();
     runtimeStarted = false;
     const startupDrain = stopVideoCacheQueue();
@@ -1370,6 +1393,7 @@ export function createShortVideosRuntime({
       let stopError = null;
       try {
         const results = await Promise.allSettled([
+          followDrain,
           Promise.resolve().then(() => downloadManagerSync.stop()),
           stopListServices()
         ]);
@@ -1411,9 +1435,10 @@ export function createShortVideosRuntime({
     try {
       const response = await fetch(`${base}${pathname}`, {
         method: options.method || "GET",
+        redirect: options.redirect || "follow",
         headers: options.body ? { "Content-Type": "application/json" } : undefined,
         body: options.body ? JSON.stringify(options.body) : undefined,
-        signal: controller.signal
+        signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
