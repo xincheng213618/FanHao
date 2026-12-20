@@ -30,7 +30,7 @@ const activity = fs.readFileSync(path.join(nativeRoot, "NativeShortVideoActivity
 const activityMethod = name => {const value=activity.match(new RegExp(`  private [^\\n]+ ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`))?.[0];assert(value,name);return value.replace("private ", "");};
 // Execute the actual cache-hit/single-player reuse prefix; Android player
 // creation remains the existing leaf for each fixture's initial player only.
-const prepare = activityMethod("preparePlayerAt"), builderAt = prepare.indexOf("    ExoPlayer.Builder playerBuilder =");assert(builderAt>0);
+const prepare = activityMethod("preparePlayerAt"), builderAt = prepare.indexOf("    ExoPlayer preparedPlayer = createVideoPlayer();");assert(builderAt>0);
 const reuse = prepare.slice(0,builderAt).replace("ExoPlayer preparePlayerAt(","ExoPlayer prepareReusedPlayerAt(")+`throw new AssertionError("expected the actual reused-player branch");\n  }`;
 const feedPath = "local/fanhao/library/NativeShortVideoFeedPlaybackHost.java";
 // Match Media3's one-argument source replacement starting at position zero.
@@ -45,10 +45,11 @@ doubles[feedPath]=doubles[feedPath].replace("void ensurePlayerViewAt(int index) 
         }`)
  .replace("\n    }\n    class View", `
    final Map<Integer,PlayerView> playerViews=new HashMap<>();
+   ExoPlayer takeStandby(int index,ShortVideoItem item){return null;}
    ${reuse}
    ${activityMethod("setPlayerMedia")}
     }
-    class PlayerView extends Surface {Object getParent(){return null;}}
+    class PlayerView extends Surface {void setKeepContentOnPlayerReset(boolean keep){}}
     class ViewGroup {void removeView(Object view){}}
     class View`);
 doubles["local/fanhao/library/NativeShortVideoOverlayHarness.java"] = `package local.fanhao.library;

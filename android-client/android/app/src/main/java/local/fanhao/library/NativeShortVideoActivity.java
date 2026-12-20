@@ -3,6 +3,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.res.ColorStateList;
 import android.content.Intent;
@@ -60,6 +61,8 @@ import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.ResolvingDataSource;
+import androidx.media3.datasource.cache.CacheDataSink;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.CacheKeyFactory;
 import androidx.media3.datasource.cache.CacheWriter;
@@ -116,7 +119,7 @@ public class NativeShortVideoActivity extends Activity {
   private static final long STAGE_DOUBLE_TAP_MS = 280;
   private static final long GALLERY_IMAGE_AUTO_ADVANCE_MS = 4000;
   private static final float HORIZONTAL_GESTURE_RATIO = 1.25f;
-  private static final int VERTICAL_SWIPE_COMMIT_DISTANCE_DP = 48;
+  private static final PathInterpolator PAGE_SETTLE_INTERPOLATOR = new PathInterpolator(0.22f, 0.66f, 0.32f, 1f);
   private static final int LONG_PRESS_CANCEL_DISTANCE_DP = 6;
   private static final PathInterpolator GALLERY_SETTLE_INTERPOLATOR = new PathInterpolator(0.2f, 0.82f, 0.28f, 1f);
   private static final int FEED_PAGE_LIMIT = 18;
@@ -133,6 +136,12 @@ public class NativeShortVideoActivity extends Activity {
   private final ExecutorService executor = Executors.newFixedThreadPool(4);
   private final NativeShortVideoPrefetchController videoPrefetch = new NativeShortVideoPrefetchController();
   private final NativeShortVideoPlaybackFallback playbackFallback = new NativeShortVideoPlaybackFallback(mainHandler, executor);
+  private final NativeShortVideoStandby standby = new NativeShortVideoStandby(mainHandler, this::createVideoPlayer, playbackFallback);
+  private String cachedPrefixOwner = "";
+  private int videoPrefetchIndex = -1;
+  private int feedDirection = 1;
+  private int dragDestination = -1;
+  private boolean allowStandby;
   private final NativeShortVideoFrameLoader<Bitmap> frameLoading = new NativeShortVideoFrameLoader<>();
   private volatile FrameLoadingWindow frameLoadingWindow = new FrameLoadingWindow(Collections.emptySet(), "");
   private final Set<String> pendingAuthorFollowKeys = Collections.synchronizedSet(new HashSet<>());
@@ -173,7 +182,7 @@ public class NativeShortVideoActivity extends Activity {
   private String gallerySoundUrl = "";
   private long gallerySoundGeneration;
   private NativeShortVideoCacheLifecycle<VideoCacheResource> videoCacheLifecycle;
-  private DataSource.Factory videoPlaybackDataSourceFactory;
+  private NativeShortVideoCacheDataSourceFactory videoPlaybackDataSourceFactory;
   private volatile long videoPrefetchGeneration;
   private volatile String videoPrefetchOwner = "";
   private volatile boolean destroying;
@@ -246,9 +255,6 @@ public class NativeShortVideoActivity extends Activity {
   private long pageSelectedAtMs;
   private long loggedFramePageSelectedAtMs;
   private int pageSelectedIndex = -1;
-  private float pagerGestureStartX;
-  private float pagerGestureStartY;
-  private int pagerGestureStartItem = -1;
   private boolean suppressPagerGestureCommit;
   private int lastStageTapIndex = -1;
   private boolean framePrefetchEnabled;
@@ -620,6 +626,13 @@ public class NativeShortVideoActivity extends Activity {
     super.onPause();
   }
   @Override
+  public void onTrimMemory(int level) {
+    super.onTrimMemory(level);
+    if (level >= TRIM_MEMORY_RUNNING_LOW) standby.clear();
+    if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL) allowStandby = false;
+  }
+
+  @Override
   protected void onDestroy() {
     cancelProgressSeek();
     gallerySearchAdvancePause = null;
@@ -666,6 +679,8 @@ public class NativeShortVideoActivity extends Activity {
     rootView = root;
     root.setBackgroundColor(Color.BLACK);
     feedSearchController = createFeedSearchController();
+    ActivityManager activityManager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+    allowStandby = activityManager != null && !activityManager.isLowRamDevice();
 
     pager = new ViewPager2(this);
     galleryScaleDetector = new ScaleGestureDetector(this, new GalleryScaleListener());
@@ -950,46 +965,90 @@ public class NativeShortVideoActivity extends Activity {
     View child = pager.getChildAt(0);
     if (!(child instanceof RecyclerView)) return;
     RecyclerView recycler = (RecyclerView) child;
-    recycler.addOnItemTouchListener(new RecyclerView.SimpleOnItemTouchListener() {
-      @Override
-      public boolean onInterceptTouchEvent(@NonNull RecyclerView view, @NonNull MotionEvent event) {
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) {
-          pagerGestureStartX = event.getX();
-          pagerGestureStartY = event.getY();
-          pagerGestureStartItem = pager.getCurrentItem();
-          return false;
-        }
-        if (action == MotionEvent.ACTION_UP) {
-          commitShortPagerDragIfNeeded(event.getX(), event.getY());
-        } else if (action == MotionEvent.ACTION_CANCEL) {
-          pagerGestureStartItem = -1;
-        }
-        return false;
+    recycler.setScrollingTouchSlop(RecyclerView.TOUCH_SLOP_DEFAULT);
+    recycler.setOverScrollMode(View.OVER_SCROLL_NEVER);
+    FeedSwipe swipe = new FeedSwipe(recycler);
+    recycler.addOnItemTouchListener(swipe);
+    RecyclerView.OnFlingListener original = recycler.getOnFlingListener();
+    recycler.setOnFlingListener(new RecyclerView.OnFlingListener() {
+      @Override public boolean onFling(int velocityX, int velocityY) {
+        if (swipe.settle(velocityY)) return true;
+        return original != null && original.onFling(velocityX, velocityY);
       }
     });
   }
 
-  private void commitShortPagerDragIfNeeded(float endX, float endY) {
-    int startItem = pagerGestureStartItem;
-    pagerGestureStartItem = -1;
-    if (suppressPagerGestureCommit) {
-      suppressPagerGestureCommit = false;
-      return;
+  // Keep ViewPager2 in charge of tracking, accessibility and selection. Only
+  // replace the final fling of an uninterrupted, single-finger vertical drag.
+  private final class FeedSwipe extends RecyclerView.SimpleOnItemTouchListener {
+    private final RecyclerView recycler;
+    private final float density = getResources().getDisplayMetrics().density;
+    private int start;
+    private ShortVideoItem item;
+    private float startX, startY, distance;
+    private Runnable pendingRelease;
+
+    FeedSwipe(RecyclerView recycler) { this.recycler = recycler; }
+
+    @Override public boolean onInterceptTouchEvent(@NonNull RecyclerView view, @NonNull MotionEvent event) {
+      int action = event.getActionMasked();
+      if (action == MotionEvent.ACTION_DOWN) {
+        pendingRelease = null;
+        suppressPagerGestureCommit = false;
+        dragDestination = -1;
+        start = pager.getCurrentItem();
+        item = start >= 0 && start < videos.size() ? videos.get(start) : null;
+        startX = event.getX();
+        startY = event.getY();
+      } else if (action == MotionEvent.ACTION_CANCEL || event.getPointerCount() != 1) {
+        item = null;
+        pendingRelease = null;
+        dragDestination = -1;
+      } else if (action == MotionEvent.ACTION_MOVE && item != null && !suppressPagerGestureCommit
+        && pager.isUserInputEnabled() && isSelectedPlaybackItem(start, item)) {
+        // On a second flick the preceding page may still be settling. Its
+        // offset is not the direction of the new finger movement.
+        float travel = startY - event.getY();
+        if (Math.abs(travel) >= 6f * density && Math.abs(travel) > Math.abs(event.getX() - startX) * 1.1f) {
+          int destination = start + (travel > 0 ? 1 : -1);
+          if (destination != dragDestination && destination >= 0 && destination < videos.size()) {
+            dragDestination = destination;
+            prepareStandby(destination);
+          }
+        }
+      } else if (action == MotionEvent.ACTION_UP && item != null) {
+        distance = startY - event.getY();
+        if (view.getScrollState() != RecyclerView.SCROLL_STATE_DRAGGING
+          || Math.abs(distance) <= Math.abs(event.getX() - startX) * 1.1f) return false;
+        // onFling consumes this synchronously. A slow release has no fling,
+        // so finish it on the same UI turn, before the default snap animates.
+        pendingRelease = new Runnable() {
+          @Override public void run() { if (pendingRelease == this) settle(0); }
+        };
+        recycler.post(pendingRelease);
+      }
+      return false;
     }
-    if (startItem < 0 || videos.isEmpty()) return;
-    float deltaX = endX - pagerGestureStartX;
-    float deltaY = endY - pagerGestureStartY;
-    if (Math.abs(deltaY) < dp(VERTICAL_SWIPE_COMMIT_DISTANCE_DP)) return;
-    if (Math.abs(deltaY) <= Math.abs(deltaX) * 1.1f) return;
-    int direction = deltaY < 0 ? 1 : -1;
-    int target = startItem + direction;
-    if (target < 0 || target >= videos.size()) return;
-    mainHandler.postDelayed(() -> {
-      if (isFinishing() || authorOverlay != null || pager.getCurrentItem() != startItem) return;
-      Log.i(TAG, "gesture commit " + startItem + " -> " + target + " distance=" + Math.round(Math.abs(deltaY)));
-      pager.setCurrentItem(target, true);
-    }, 64);
+
+    boolean settle(int velocityY) {
+      if (pendingRelease == null) return false;
+      pendingRelease = null;
+      if (suppressPagerGestureCommit || !playbackPageVisible() || playbackToolbarOverlay != null
+        || !isSelectedPlaybackItem(start, item) || !pager.isUserInputEnabled()) return false;
+      RecyclerView.LayoutManager layout = recycler.getLayoutManager();
+      View page = layout == null ? null : layout.findViewByPosition(start);
+      if (page == null || page.getHeight() == 0) return false;
+      int height = page.getHeight();
+      int top = page.getTop() - recycler.getPaddingTop();
+      int direction = NativeShortVideoSwipe.direction(distance / density, velocityY / density, -top / (float) height);
+      if (start + direction < 0 || start + direction >= videos.size()) direction = 0;
+      int remaining = top + direction * height;
+      // An interrupted fling may already span a page. Let the pager resolve it.
+      if (remaining == 0 || Math.abs(remaining) > height) return false;
+      int duration = NativeShortVideoSwipe.durationMs(remaining / (float) height, velocityY / density);
+      recycler.smoothScrollBy(0, remaining, PAGE_SETTLE_INTERPOLATOR, duration);
+      return true;
+    }
   }
 
   private void navigateBack() {
@@ -1076,6 +1135,7 @@ public class NativeShortVideoActivity extends Activity {
   }
 
   private void resetFeedScreen(FeedScreenState screen, boolean syncActions) {
+    feedDirection = 1;
     pauseFrameLoading();
     cancelVideoPrefetch();
     feedRequests.cancel();
@@ -1194,7 +1254,9 @@ public class NativeShortVideoActivity extends Activity {
     pageSelectedIndex = position;
     Log.i(TAG, "page selected " + position);
     requestSelectedPlayback(position, activePlayer == null ? 320 : 120);
-    if (playbackPageVisible()) preparePlayersAround(position);
+    // A warm decoder is handed off by the cancellable selection request. Do
+    // not stop the outgoing page synchronously inside the scrolling callback.
+    if (activePlayer == null && playbackPageVisible()) preparePlayersAround(position);
   }
 
   private void handlePlaybackPageScrollStateChanged(int state) {
@@ -1230,10 +1292,11 @@ public class NativeShortVideoActivity extends Activity {
     if (index < 0 || index >= videos.size()) return;
     if (currentIndex != index) cancelGalleryContinuation();
     if (currentIndex != index) cancelStageGestures();
-    if (currentIndex != index) cancelVideoPrefetch();
+    if (currentIndex != index) selectVideoPrefetch(index);
     invalidateGallerySearchAdvance(index);
     boolean repeatedSelection = currentIndex == index;
     cancelGalleryAutoAdvance();
+    if (!repeatedSelection && currentIndex >= 0) feedDirection = Integer.signum(index - currentIndex);
     currentIndex = index;
     refreshFrameLoadingWindow();
     ShortVideoItem item = videos.get(index);
@@ -1250,7 +1313,6 @@ public class NativeShortVideoActivity extends Activity {
       String previousSegmentUrl = gallerySegmentUrl;
       int previousMediaIndex = gallerySegmentMediaIndex, previousCoverVisibility = holder.cover.getVisibility();
       if (activePlayer != null && (activePlayer != gallerySegmentPlayer || gallerySegmentFeedIndex != index)) {
-        int previousIndex = playerIndex(activePlayer);
         activePlayer.pause();
         activePlayer.setVolume(0f);
       }
@@ -1267,7 +1329,7 @@ public class NativeShortVideoActivity extends Activity {
         && previousSegmentUrl.equals(gallerySegmentUrl)) holder.cover.setVisibility(previousCoverVisibility);
       if (!restoreGalleryPlaybackStatus()) hideStatus();
       loadMoreIfNeeded(index);
-      scheduleVideoPrefetch(index + 1);
+      scheduleVideoPrefetch(index);
       Log.i(TAG, "gallery " + index + " media=" + item.galleryItems.size());
       return;
     }
@@ -1290,12 +1352,11 @@ public class NativeShortVideoActivity extends Activity {
         startActivePlaybackIfVisible();
       } else updateActiveProgress();
       loadMoreIfNeeded(index);
-      scheduleVideoPrefetch(index + 1);
+      scheduleVideoPrefetch(index);
       releaseDistantPlayers(index);
       return;
     }
     if (activePlayer != null && activePlayer != nextPlayer) {
-      int previousIndex = playerIndex(activePlayer);
       activePlayer.pause();
       activePlayer.setVolume(0f);
     }
@@ -1304,12 +1365,13 @@ public class NativeShortVideoActivity extends Activity {
     activePlayer.setVolume(activeVolume());
     ensurePlayerViewAt(index);
     feedPlayback.rewindEndedIfAllowed(activePlayer);
-    holder.cover.setVisibility(View.VISIBLE);
+    // A prepared page already shows its decoded first frame. New bindings
+    // start with the cover visible; never put it back over a ready surface.
     framePrefetchEnabled = true;
     startActivePlaybackIfVisible();
     Log.i(TAG, "play " + index + " " + item.streamUrl);
     loadMoreIfNeeded(index);
-    scheduleVideoPrefetch(index + 1);
+    scheduleVideoPrefetch(index);
     releaseDistantPlayers(index);
   }
 
@@ -1336,7 +1398,7 @@ public class NativeShortVideoActivity extends Activity {
       () -> createVideoCacheResource(network), VideoCacheResource::release,
       resource -> mainHandler.post(() -> {
         if (destroying || videoCacheLifecycle == null || videoCacheLifecycle.ready() != resource) return;
-        if (activityResumed && currentIndex >= 0) scheduleVideoPrefetch(currentIndex + 1);
+        if (activityResumed && currentIndex >= 0) scheduleVideoPrefetch(currentIndex);
       }), error -> Log.w(TAG, "video cache unavailable; a later source may retry", error), SystemClock::elapsedRealtime
     );
     videoCacheLifecycle = owner;
@@ -1353,7 +1415,9 @@ public class NativeShortVideoActivity extends Activity {
       cache = new SimpleCache(cacheDirectory, new LeastRecentlyUsedCacheEvictor(VIDEO_CACHE_MAX_BYTES),
         new StandaloneDatabaseProvider(getApplicationContext()));
       cache.checkInitialization();
+      // Commit the first half of the 4 MiB prefetch while the second half is still loading.
       CacheDataSource.Factory factory = new CacheDataSource.Factory().setCache(cache)
+        .setCacheWriteDataSinkFactory(new CacheDataSink.Factory().setCache(cache).setFragmentSize(2L * 1024L * 1024L))
         .setUpstreamDataSourceFactory(network).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
       Log.i(TAG, "video cache ready bytes=" + cache.getCacheSpace());
       return new VideoCacheResource(cache, factory);
@@ -1397,30 +1461,42 @@ public class NativeShortVideoActivity extends Activity {
       .build();
   }
 
-  private void scheduleVideoPrefetch(int index) {
+  private void scheduleVideoPrefetch(int fromIndex) {
     // An old callback must not cancel the newer current item's speculation.
-    if (index != currentIndex + 1 || index < 0) return;
+    if (fromIndex != currentIndex || fromIndex < 0) return;
+    int preferred = fromIndex + feedDirection;
+    int index = preferred < 0 || preferred >= videos.size() || videos.get(preferred).isGallery()
+      ? fromIndex - feedDirection : preferred;
     VideoCacheResource resource = videoCacheLifecycle == null ? null : videoCacheLifecycle.ready();
-    if (destroying || !activityResumed || authorOverlay != null || currentIndex < 0 || currentIndex >= videos.size()
-      || index >= videos.size() || resource == null) {
+    if (destroying || !activityResumed || authorOverlay != null || currentIndex < 0 || currentIndex >= videos.size() || resource == null) {
       cancelVideoPrefetch();
       return;
     }
-    ShortVideoItem item = videos.get(index);
-    if (item.isGallery() || item.streamUrl.length() == 0 || item.id.length() == 0) {
-      cancelVideoPrefetch();
+    ShortVideoItem item = index < 0 || index >= videos.size() ? null : videos.get(index);
+    String url = item == null || item.isGallery() || item.streamUrl.isEmpty() || item.id.isEmpty()
+      ? "" : playbackFallback.playbackUrl(item);
+    if (url.isEmpty()) {
+      // No next candidate. Leave the selected page's in-flight read alone.
+      if (videoPrefetchIndex >= 0) cancelVideoPrefetch();
       return;
     }
-    String url = playbackFallback.playbackUrl(item);
-    if (url.length() == 0) { cancelVideoPrefetch(); return; }
     Uri mediaUri = cachedMediaUri(url);
+    // Large, non-fast-start MP4s need a small index after mdat. Reserve
+    // space inside the same prefetch budget, never on top of it.
+    long fileSize = url.equals(item.streamUrl) ? item.sizeBytes : 0;
+    long headBytes = fileSize > NEXT_VIDEO_PREFETCH_BYTES
+      ? NEXT_VIDEO_PREFETCH_BYTES - NativeShortVideoMp4Index.MAX_TAIL_BYTES : NEXT_VIDEO_PREFETCH_BYTES;
     DataSpec dataSpec = new DataSpec.Builder()
       .setUri(mediaUri)
-      .setLength(NEXT_VIDEO_PREFETCH_BYTES)
+      .setLength(headBytes)
       .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION | DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
       .build();
     String cacheKey = CacheKeyFactory.DEFAULT.buildCacheKey(dataSpec);
-    String owner = videoPrefetchGeneration + ":" + currentIndex + ":" + videos.get(currentIndex).id + ":" + item.id + ":" + url;
+    String owner = videoPrefetchGeneration + ":" + currentIndex + ":" + videos.get(currentIndex).id + ":" + index + ":" + item.id + ":" + url;
+    // A very fast second flick may expose this page before the delayed
+    // neighbor layout pass. Queue its existing poster alongside the bytes.
+    if (!owner.equals(videoPrefetchOwner) && !item.coverUrl.isEmpty()) bindFrame(index);
+    videoPrefetchIndex = index;
     videoPrefetchOwner = owner;
     SimpleCache cache = resource.cache;
     CacheDataSource.Factory factory = resource.factory;
@@ -1429,24 +1505,44 @@ public class NativeShortVideoActivity extends Activity {
       try {
         if (!lease.isCurrent()) return;
         long contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey));
-        long targetBytes = contentLength < 0 ? NEXT_VIDEO_PREFETCH_BYTES : Math.min(NEXT_VIDEO_PREFETCH_BYTES, contentLength);
-        long beforeBytes = cache.getCachedBytes(cacheKey, 0, NEXT_VIDEO_PREFETCH_BYTES);
-        if (beforeBytes >= targetBytes) {
-          Log.i(TAG, "prefetch hit " + index + " bytes=" + beforeBytes);
-          return;
+        long targetBytes = contentLength < 0 ? headBytes : Math.min(headBytes, contentLength);
+        long beforeBytes = cache.getCachedBytes(cacheKey, 0, headBytes);
+        class Prefix implements CacheWriter.ProgressListener {
+          long tail = -1;
+          @Override public void onProgress(long length, long bytesCached, long added) {
+            long prefix = 2L * 1024L * 1024L;
+            if (tail >= 0 || bytesCached < prefix
+              || cache.getCachedBytes(cacheKey, 0, prefix) < prefix) return;
+            lease.prefixCommitted();
+            if (!lease.isCurrent()) { tail = 0; return; }
+            tail = NativeShortVideoMp4Index.find(cache, dataSpec, fileSize);
+            // Fast-start MP4s can render from the first committed fragment.
+            // Otherwise finish the index before the decoder locks that span.
+            if (tail == 0) mainHandler.post(() -> onVideoPrefixReady(owner));
+          }
         }
-
-        CacheWriter writer = new CacheWriter(
-          factory.createDataSourceForDownloading(),
-          dataSpec,
-          new byte[64 * 1024],
-          null
-        );
-        if (!lease.attach(writer::cancel)) return;
-        writer.cache();
+        Prefix progress = new Prefix();
+        if (beforeBytes < targetBytes) {
+          CacheWriter writer = new CacheWriter(factory.createDataSourceForDownloading(), dataSpec,
+            new byte[64 * 1024], progress);
+          if (!lease.attach(writer::cancel)) return;
+          writer.cache();
+        }
         if (!lease.isCurrent()) return;
-        long afterBytes = cache.getCachedBytes(cacheKey, 0, NEXT_VIDEO_PREFETCH_BYTES);
-        Log.i(TAG, "prefetch ready " + index
+        long afterBytes = cache.getCachedBytes(cacheKey, 0, headBytes);
+        progress.onProgress(targetBytes, afterBytes, 0);
+        if (progress.tail > 0 && lease.isCurrent()) {
+          long size = fileSize - progress.tail;
+          if (cache.getCachedBytes(cacheKey, progress.tail, size) < size) {
+            DataSpec tail = dataSpec.buildUpon().setPosition(progress.tail).setLength(size).build();
+            CacheWriter indexWriter = new CacheWriter(factory.createDataSourceForDownloading(), tail, new byte[64 * 1024], null);
+            if (!lease.attach(indexWriter::cancel)) return;
+            indexWriter.cache();
+          }
+        }
+        if (!lease.isCurrent()) return;
+        if (afterBytes > 0 && progress.tail != 0) mainHandler.post(() -> onVideoPrefixReady(owner));
+        Log.i(TAG, (beforeBytes >= targetBytes ? "prefetch hit " : "prefetch ready ") + index
           + " added=" + Math.max(0, afterBytes - beforeBytes)
           + " bytes=" + afterBytes
           + " in=" + (SystemClock.elapsedRealtime() - startedAtMs) + "ms");
@@ -1457,15 +1553,79 @@ public class NativeShortVideoActivity extends Activity {
   }
 
   private void cancelVideoPrefetch() {
+    selectVideoPrefetch(-1);
+  }
+
+  private void selectVideoPrefetch(int index) {
+    if (index >= 0 && index == videoPrefetchIndex && !cachedPrefixOwner.equals(videoPrefetchOwner)) {
+      videoPrefetch.promote(videoPrefetchOwner);
+    } else videoPrefetch.cancel();
     videoPrefetchGeneration++;
+    videoPrefetchIndex = -1;
     videoPrefetchOwner = "";
-    videoPrefetch.cancel();
   }
 
   private void stopVideoPrefetch() {
     videoPrefetchGeneration++;
+    videoPrefetchIndex = -1;
     videoPrefetchOwner = "";
     videoPrefetch.close();
+  }
+
+  private void onVideoPrefixReady(String owner) {
+    if (!owner.equals(videoPrefetchOwner) || destroying) return;
+    cachedPrefixOwner = owner;
+    int state = pager.getScrollState();
+    // A quick second flick can start before IDLE. The outgoing surface can
+    // retain its buffer while the decoder primes the page beyond this one.
+    // At the end of a feed, avoid resetting the still-visible outgoing page.
+    if (state == ViewPager2.SCROLL_STATE_IDLE
+      || (state == ViewPager2.SCROLL_STATE_SETTLING && videoPrefetchIndex == currentIndex + feedDirection)
+      || (state == ViewPager2.SCROLL_STATE_DRAGGING && dragDestination == videoPrefetchIndex))
+      prepareStandby(videoPrefetchIndex);
+  }
+
+  private void prepareStandby(int index) {
+    if (!allowStandby || !playbackPageVisible() || playbackToolbarOverlay != null
+      || currentIndex < 0 || currentIndex >= videos.size() || pager.getCurrentItem() != currentIndex
+      || Math.abs(currentIndex - index) != 1) return;
+    // A still gallery has no foreground video decoder. It can lend the
+    // adjacent page the same head start as a playing video.
+    if (!videos.get(currentIndex).isGallery() && (activePlayer == null || activePlayer != playerCache.get(currentIndex))) return;
+    if (activePlayer != null && activePlayer.getPlaybackState() != Player.STATE_READY) return;
+    if (index < 0 || index >= videos.size() || videos.get(index).isGallery()) {
+      if (pager.getScrollState() != ViewPager2.SCROLL_STATE_IDLE) return;
+      index = currentIndex - feedDirection;
+      if (index < 0 || index >= videos.size() || videos.get(index).isGallery()) { standby.clear(); return; }
+    }
+    // Follow the last committed direction. On a reversal the opposite page
+    // can use its previously viewed bytes without a second network request.
+    if (videoPrefetchIndex < 0 || (index == videoPrefetchIndex && !cachedPrefixOwner.equals(videoPrefetchOwner))) return;
+    VideoCacheResource resource = videoCacheLifecycle == null ? null : videoCacheLifecycle.ready();
+    ShortVideoItem item = videos.get(index);
+    ShortVideoHolder holder = attachedHolders.get(index);
+    if (resource == null || holder == null || holder.index != index || item.streamUrl.isEmpty()
+      || !holder.itemView.isAttachedToWindow() || failedPlayerIndexes.contains(index)) return;
+    ensurePlayerViewAt(index);
+    standby.prepare(index, item, holder, resource.cache, videoPlaybackDataSourceFactory.upstream());
+  }
+
+  private ExoPlayer takeStandby(int index, ShortVideoItem item) {
+    int previous = playerIndex(activePlayer);
+    ExoPlayer incoming = standby.take(index, item, attachedHolders.get(index));
+    if (incoming == null) return null;
+    ShortVideoHolder outgoing = attachedHolders.get(previous);
+    if (previous >= 0 && previous < videos.size() && outgoing != null && outgoing.galleryVideo.getPlayer() == activePlayer) {
+      playerCache.remove(previous);
+      standby.park(previous, videos.get(previous), outgoing, activePlayer);
+    }
+    playerCache.put(index, incoming);
+    // A prepared player may never repeat its size/ready callbacks when
+    // promoted, since they were delivered before it was the active player.
+    VideoSize size = incoming.getVideoSize();
+    rememberDecodedVideoSize(index, size.width, size.height);
+    if (incoming.getPlaybackState() == Player.STATE_READY) hideStatus();
+    return incoming;
   }
 
   private ExoPlayer preparePlayerAt(int index) {
@@ -1479,36 +1639,49 @@ public class NativeShortVideoActivity extends Activity {
     }
 
     ShortVideoItem item = videos.get(index);
+    ExoPlayer incoming = takeStandby(index, item);
+    if (incoming != null) return incoming;
     if (activePlayer != null && playerCache.containsValue(activePlayer)) {
       int oldIndex = playerIndex(activePlayer);
       PlayerView oldView = oldIndex < 0 ? null : playerViews.remove(oldIndex);
       if (oldIndex >= 0) {
         playerCache.remove(oldIndex);
         failedPlayerIndexes.remove(oldIndex);
-        ShortVideoHolder oldHolder = attachedHolders.get(oldIndex);
-        if (oldHolder != null) oldHolder.cover.setVisibility(View.VISIBLE);
-      }
-      if (oldView != null) {
-        oldView.setPlayer(null);
-        if (oldView.getParent() instanceof ViewGroup) {
-          ((ViewGroup) oldView.getParent()).removeView(oldView);
-        }
+        if (oldView != null) oldView.setKeepContentOnPlayerReset(true);
       }
       playerCache.put(index, activePlayer);
       setPlayerMedia(activePlayer, item);
+      // Bind the prepared destination surface first, so Media3 can switch
+      // outputs directly without tearing down the outgoing surface mid-scroll.
       PlayerView reboundView = ensurePlayerViewAt(index);
-      if (reboundView != null) reboundView.setPlayer(activePlayer);
+      if (oldView != null && oldView != reboundView) oldView.setPlayer(null);
       Log.i(TAG, "reuse " + oldIndex + " -> " + index + " " + item.streamUrl);
       return activePlayer;
     }
 
+    ExoPlayer preparedPlayer = createVideoPlayer();
+    playerCache.put(index, preparedPlayer);
+    setPlayerMedia(preparedPlayer, item);
+    ensurePlayerViewAt(index);
+    Log.i(TAG, "prepare " + index + " " + item.streamUrl);
+    return preparedPlayer;
+  }
+
+  private DataSource.Factory foregroundVideoSource() {
+    return new ResolvingDataSource.Factory(videoPlaybackDataSourceFactory, request -> {
+      if (request.position == 0) videoPrefetch.awaitForeground(CacheKeyFactory.DEFAULT.buildCacheKey(request));
+      return request;
+    });
+  }
+
+  private ExoPlayer createVideoPlayer() {
     ExoPlayer.Builder playerBuilder = new ExoPlayer.Builder(this)
       .setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
       .setHandleAudioBecomingNoisy(true)
       .setLoadControl(new DefaultLoadControl.Builder()
         .setBufferDurationsMs(600, 2000, 100, 220)
         .build());
-    playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(videoPlaybackDataSourceFactory));
+    playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(foregroundVideoSource()));
     ExoPlayer preparedPlayer = playerBuilder.build();
     preparedPlayer.setRepeatMode(activeRepeatMode());
     preparedPlayer.setVolume(0f);
@@ -1532,7 +1705,7 @@ public class NativeShortVideoActivity extends Activity {
         ShortVideoHolder holder = attachedHolders.get(liveIndex);
         if (holder != null) holder.cover.setVisibility(View.GONE);
         hideStatus();
-        scheduleVideoPrefetch(liveIndex + 1);
+        scheduleVideoPrefetch(liveIndex);
         MediaItem frameMediaItem = preparedPlayer.getCurrentMediaItem();
         mainHandler.post(() -> {
           if (!activityResumed || destroying || isFinishing() || authorOverlay != null || commentsOpen() || feedSearchOpen()
@@ -1609,11 +1782,6 @@ public class NativeShortVideoActivity extends Activity {
         });
       }
     });
-    playerCache.put(index, preparedPlayer);
-    setPlayerMedia(preparedPlayer, item);
-    PlayerView preparedView = ensurePlayerViewAt(index);
-    if (preparedView != null) preparedView.setPlayer(preparedPlayer);
-    Log.i(TAG, "prepare " + index + " " + item.streamUrl);
     return preparedPlayer;
   }
 
@@ -1624,8 +1792,6 @@ public class NativeShortVideoActivity extends Activity {
   }
 
   private void setPlayerMedia(ExoPlayer player, ShortVideoItem item) {
-    player.stop();
-    player.clearMediaItems();
     player.setRepeatMode(activeRepeatMode());
     player.setVolume(0f);
     Uri mediaUri = playbackFallback.mediaUri(player, item);
@@ -1828,6 +1994,7 @@ public class NativeShortVideoActivity extends Activity {
     if (gallerySegmentView != holder.galleryVideo) {
       if (gallerySegmentView != null) gallerySegmentView.setPlayer(null);
       gallerySegmentView = holder.galleryVideo;
+      gallerySegmentView.setKeepContentOnPlayerReset(false);
       gallerySegmentView.setPlayer(player);
     }
     gallerySegmentFeedIndex = holder.index;
@@ -1863,6 +2030,9 @@ public class NativeShortVideoActivity extends Activity {
       + " segmentVolume=0 soundPlaying=" + soundPlaying + " soundPosition=" + soundPosition);
   }
   private void stopGallerySegmentPlayback(@Nullable ShortVideoHolder holder, boolean release) {
+    boolean leavingPage = release && holder == null && gallerySegmentView != null
+      && gallerySegmentFeedIndex != currentIndex && gallerySegmentRenderedSource != null;
+    if (leavingPage) gallerySegmentView.setKeepContentOnPlayerReset(true);
     clearGallerySegmentRetryStatus();
     gallerySegmentGeneration++;
     gallerySegmentRenderedSource = null;
@@ -1871,7 +2041,7 @@ public class NativeShortVideoActivity extends Activity {
       try {
         player.pause();
         player.setVolume(0f);
-        if (release) {
+        if (release && !leavingPage) {
           player.clearVideoSurface();
           player.stop();
           player.clearMediaItems();
@@ -1880,7 +2050,7 @@ public class NativeShortVideoActivity extends Activity {
     }
     if (gallerySegmentView != null) {
       gallerySegmentView.setPlayer(null);
-      gallerySegmentView.setVisibility(View.GONE);
+      if (!leavingPage) gallerySegmentView.setVisibility(View.GONE);
     }
     if (holder != null) holder.galleryVideo.setVisibility(View.GONE);
     if (activePlayer == player) activePlayer = null;
@@ -1890,7 +2060,8 @@ public class NativeShortVideoActivity extends Activity {
     gallerySegmentUrl = "";
     gallerySegmentItemId = "";
     if (release && player != null) {
-      player.release();
+      if (leavingPage) releaseVideoAfterSwipe(player);
+      else player.release();
       gallerySegmentPlayer = null;
     }
   }
@@ -2107,7 +2278,7 @@ public class NativeShortVideoActivity extends Activity {
       currentIndex == index && activePlayer == player && playerCache.get(index) == player,
       player
     ))) {
-      scheduleVideoPrefetch(currentIndex + 1);
+      scheduleVideoPrefetch(currentIndex);
       failedPlayerIndexes.remove(index);
       if (currentIndex == index) showStatus(playbackFallback.status());
       return;
@@ -2169,12 +2340,7 @@ public class NativeShortVideoActivity extends Activity {
     ExoPlayer player = playerCache.remove(index);
     failedPlayerIndexes.remove(index);
     PlayerView view = playerViews.remove(index);
-    if (view != null) {
-      view.setPlayer(null);
-      if (view.getParent() instanceof ViewGroup) {
-        ((ViewGroup) view.getParent()).removeView(view);
-      }
-    }
+    if (view != null) view.setPlayer(null);
     if (player != null) {
       if (player == activePlayer) activePlayer = null;
       playbackFallback.releasePlayerResources(player);
@@ -2185,40 +2351,20 @@ public class NativeShortVideoActivity extends Activity {
   private PlayerView ensurePlayerViewAt(int index) {
     if (index < 0 || index >= videos.size()) return null;
     if (videos.get(index).isGallery()) return null;
-    PlayerView view = playerViews.get(index);
-    if (view == null) {
-      int[] dimensions = resolvedVideoSize(index);
-      view = (PlayerView) getLayoutInflater().inflate(R.layout.native_short_player_view, pager, false);
-      view.setClickable(false);
-      view.setFocusable(false);
-      view.setEnabled(false);
-      view.setUseController(false);
-      view.setKeepContentOnPlayerReset(false);
-      view.setResizeMode(resizeModeFor(dimensions[0], dimensions[1]));
-      ExoPlayer cachedPlayer = playerCache.get(index);
-      if (cachedPlayer != null) view.setPlayer(cachedPlayer);
-      playerViews.put(index, view);
-    }
-
     ShortVideoHolder holder = attachedHolders.get(index);
-    if (holder == null) return view;
-    boolean reattached = view.getParent() != holder.stage;
-    if (reattached) {
-      if (view.getParent() instanceof ViewGroup) {
-        ((ViewGroup) view.getParent()).removeView(view);
-      }
-      holder.stage.addView(view, Math.min(1, holder.stage.getChildCount()), new FrameLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        ViewGroup.LayoutParams.MATCH_PARENT
-      ));
-      ExoPlayer cachedPlayer = playerCache.get(index);
-      if (cachedPlayer != null) {
-        view.setPlayer(null);
-        view.setPlayer(cachedPlayer);
-      }
-    }
-    int[] dimensions = resolvedVideoSize(index);
-    applyVideoResizeMode(index, dimensions[0], dimensions[1]);
+    if (holder == null || holder.index != index) return null;
+    // Gallery clips and ordinary videos never share a page simultaneously.
+    // Keep the one SurfaceView inflated by the holder for its entire lifetime.
+    PlayerView view = holder.galleryVideo;
+    ExoPlayer player = playerCache.get(index);
+    if (player == null) player = standby.playerFor(index, videos.get(index), holder);
+    if (playerViews.get(index) == view && view.getPlayer() == player) return view;
+    PlayerView previous = playerViews.put(index, view);
+    view.setResizeMode(activeVideoResizeMode());
+    view.setVisibility(View.VISIBLE);
+    if (view.getPlayer() != player) view.setPlayer(player);
+    if (previous != null && previous != view) previous.setPlayer(null);
+    holder.cover.setScaleType(videoFitMode ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.CENTER_CROP);
     return view;
   }
 
@@ -2251,10 +2397,6 @@ public class NativeShortVideoActivity extends Activity {
     }
   }
 
-  private int resizeModeFor(int width, int height) {
-    return activeVideoResizeMode();
-  }
-
   private int activeVideoResizeMode() {
     return videoFitMode
       ? AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -2281,14 +2423,16 @@ public class NativeShortVideoActivity extends Activity {
   private void preparePlayersAround(int index) {
     loadMoreIfNeeded(index);
     preparePlayerAt(index);
-    scheduleVideoPrefetch(index + 1);
+    scheduleVideoPrefetch(index);
     releaseDistantPlayers(index);
   }
 
   private void runNeighborsDuringDrag(int index) {
     if (!activityResumed || authorOverlay != null) return;
-    bindFrame(index - 1);
-    bindFrame(index + 1);
+    for (int other : new int[] {index - 1, index + 1}) {
+      ShortVideoHolder holder = attachedHolders.get(other);
+      if (holder == null || holder.cover.getDrawable() == null) bindFrame(other);
+    }
   }
 
   private void pauseInactivePlayers(int activeIndex) {
@@ -2299,6 +2443,15 @@ public class NativeShortVideoActivity extends Activity {
       cachedPlayer.pause();
       cachedPlayer.setVolume(0f);
     }
+    dragDestination = -1;
+    if (activeIndex < 0 || activeIndex >= videos.size()) standby.clear();
+    else prepareStandby(activeIndex + feedDirection);
+  }
+
+  private void releaseVideoAfterSwipe(ExoPlayer player) {
+    if (playbackPageVisible() && pager != null && pager.getScrollState() == ViewPager2.SCROLL_STATE_SETTLING)
+      standby.retire(player);
+    else playbackFallback.releasePlayerResources(player);
   }
 
   private void releaseDistantPlayers(int centerIndex) {
@@ -2313,12 +2466,11 @@ public class NativeShortVideoActivity extends Activity {
       }
       PlayerView staleView = playerViews.remove(key);
       if (staleView != null) {
+        // A transition to a gallery can still show part of this page.
+        staleView.setKeepContentOnPlayerReset(true);
         staleView.setPlayer(null);
-        if (staleView.getParent() instanceof ViewGroup) {
-          ((ViewGroup) staleView.getParent()).removeView(staleView);
-        }
       }
-      playbackFallback.releasePlayerResources(stalePlayer);
+      releaseVideoAfterSwipe(stalePlayer);
       Log.i(TAG, "release " + key);
     }
   }
@@ -2333,12 +2485,7 @@ public class NativeShortVideoActivity extends Activity {
     cancelGalleryAutoAdvance();
     dismissPlaybackToolbar();
     stopProgressUpdates();
-    for (PlayerView cachedView : playerViews.values()) {
-      cachedView.setPlayer(null);
-      if (cachedView.getParent() instanceof ViewGroup) {
-        ((ViewGroup) cachedView.getParent()).removeView(cachedView);
-      }
-    }
+    for (PlayerView cachedView : playerViews.values()) cachedView.setPlayer(null);
     for (ExoPlayer cachedPlayer : playerCache.values()) playbackFallback.releasePlayerResources(cachedPlayer);
     stopGallerySegmentPlayback(null, true);
     releaseGallerySoundPlayer();
@@ -4296,7 +4443,7 @@ public class NativeShortVideoActivity extends Activity {
           adapter.notifyItemRangeInserted(videos.size() - inserted, inserted);
           prepareAround(currentIndex);
           preparePlayersAround(currentIndex);
-          scheduleVideoPrefetch(currentIndex + 1);
+          scheduleVideoPrefetch(currentIndex);
         }
         if (!flushGalleryContinuation()) {
           NativeShortVideoFeedAutoAdvance.Action autoAdvance = NativeShortVideoFeedAutoAdvance.resolve(
@@ -4438,7 +4585,23 @@ public class NativeShortVideoActivity extends Activity {
   }
 
   private void prepareAround(int index) {
-    for (int i = index - 1; i <= index + 1; i++) bindFrame(i);
+    for (int i = index - 1; i <= index + 1; i++) {
+      if (i != index) ensurePlayerViewAt(i);
+      bindFrame(i);
+    }
+    if (pager.getScrollState() == ViewPager2.SCROLL_STATE_IDLE) prepareStandby(index + feedDirection);
+    // ViewPager2 requests another full page as soon as a drag starts. Inflate
+    // one unbound holder between gestures, never on the touch/animation path.
+    View child = pager.getChildAt(0);
+    if (child instanceof RecyclerView && videos.size() > 3) {
+      RecyclerView recycler = (RecyclerView) child;
+      recycler.postDelayed(() -> {
+        if (!playbackPageVisible() || pager.getCurrentItem() != index
+          || recycler.getScrollState() != RecyclerView.SCROLL_STATE_IDLE || stageTouchHolder != null) return;
+        RecyclerView.RecycledViewPool pool = recycler.getRecycledViewPool();
+        if (pool.getRecycledViewCount(0) == 0) pool.putRecycledView(adapter.createViewHolder(recycler, 0));
+      }, 180);
+    }
   }
 
   private void schedulePrepareAround(int index, long delayMs) {
@@ -4487,9 +4650,7 @@ public class NativeShortVideoActivity extends Activity {
   private void applyVideoFrame(ShortVideoHolder holder, ShortVideoItem item, Bitmap bitmap) {
     if (bitmap == null || !isBoundVideoFrame(holder, item)) return;
     holder.cover.setImageBitmap(bitmap);
-    holder.videoBackdrop.setImageBitmap(bitmap);
     holder.cover.setScaleType(videoFitMode ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.CENTER_CROP);
-    holder.videoBackdrop.setVisibility(View.GONE);
   }
 
   private void loadCover(int index, ShortVideoItem item) {
@@ -4540,6 +4701,8 @@ public class NativeShortVideoActivity extends Activity {
   }
 
   private void pauseFrameLoading() {
+    standby.clear();
+    dragDestination = -1;
     frameLoadingWindow = new FrameLoadingWindow(Collections.emptySet(), "");
     frameLoading.prune();
   }
@@ -7019,7 +7182,13 @@ public class NativeShortVideoActivity extends Activity {
 
     @Override
     public void onBindViewHolder(@NonNull ShortVideoHolder holder, int position) {
+      if (standby.owns(holder)) standby.clear();
+      holder.galleryVideo.setKeepContentOnPlayerReset(false);
       if (gallerySearchAdvancePause != null && gallerySearchAdvancePause.holder.get() == holder) gallerySearchAdvancePause = null;
+      if (holder.index != position) {
+        attachedHolders.remove(holder.index, holder);
+        playerViews.remove(holder.index, holder.galleryVideo);
+      }
       holder.index = position;
       holder.touchActive = false;
       holder.horizontalGesture = false;
@@ -7051,8 +7220,11 @@ public class NativeShortVideoActivity extends Activity {
       holder.cover.setVisibility(View.VISIBLE);
       holder.videoBackdrop.setImageDrawable(null);
       holder.videoBackdrop.setVisibility(View.GONE);
-      if (gallerySegmentView != holder.galleryVideo) holder.galleryVideo.setPlayer(null);
-      holder.galleryVideo.setVisibility(View.GONE);
+      if (item.isGallery()) {
+        playerViews.remove(position, holder.galleryVideo);
+        if (gallerySegmentView != holder.galleryVideo) holder.galleryVideo.setPlayer(null);
+        holder.galleryVideo.setVisibility(View.GONE);
+      }
       resetGalleryZoom(holder, true);
       resetGalleryDrag(holder, true);
       holder.galleryIndex = Math.max(0, galleryPositions.getOrDefault(item.id, 0));
@@ -7065,11 +7237,17 @@ public class NativeShortVideoActivity extends Activity {
       attachedHolders.put(position, holder);
       if (item.isGallery()) {
         bindGallery(holder, item, holder.galleryIndex, 0);
+      } else if (Math.abs(position - pager.getCurrentItem()) > 1 && !playerCache.containsKey(position)) {
+        // A one-pixel drag makes ViewPager2 lay out a second, fully offscreen
+        // neighbor. Defer its surface and cover until it becomes adjacent.
+        holder.galleryVideo.setPlayer(null);
+        holder.galleryVideo.setVisibility(View.GONE);
+        playerViews.remove(position, holder.galleryVideo);
       } else {
         holder.cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
         ensurePlayerViewAt(position);
-        if (!applyCachedFrame(holder, item) && item.coverUrl.length() > 0) loadCover(position, item);
-        if (framePrefetchEnabled) bindFrame(position);
+        if (framePrefetchEnabled || item.coverUrl.length() > 0) bindFrame(position);
+        else applyCachedFrame(holder, item);
       }
       applyControlsVisibility(holder);
       flushSelectedPlaybackRequest();
@@ -7077,9 +7255,11 @@ public class NativeShortVideoActivity extends Activity {
 
     @Override
     public void onViewRecycled(@NonNull ShortVideoHolder holder) {
+      if (standby.owns(holder)) standby.clear();
       if (gallerySearchAdvancePause != null && gallerySearchAdvancePause.holder.get() == holder) gallerySearchAdvancePause = null;
       if (gallerySegmentView == holder.galleryVideo) stopGallerySegmentPlayback(holder, true);
-      attachedHolders.remove(holder.index);
+      attachedHolders.remove(holder.index, holder);
+      if (playerViews.remove(holder.index, holder.galleryVideo)) holder.galleryVideo.setPlayer(null);
       cancelStageLongPress(holder);
       hideSeekPreview(holder, false);
       holder.touchActive = false;
@@ -7100,8 +7280,6 @@ public class NativeShortVideoActivity extends Activity {
       holder.galleryCounter.setVisibility(View.GONE);
       holder.playIndicator.animate().cancel();
       holder.playIndicator.setVisibility(View.GONE);
-      PlayerView cachedView = playerViews.get(holder.index);
-      if (cachedView != null && cachedView.getParent() == holder.stage) holder.stage.removeView(cachedView);
       resetLikeBurst(holder);
       super.onViewRecycled(holder);
     }

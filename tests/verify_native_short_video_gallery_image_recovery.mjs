@@ -39,6 +39,7 @@ java=java.replace("final Map<String,Bitmap> frameCache=new HashMap<>();","final 
      void setOnClickListener(OnClickListener listener){}void setClickable(boolean value){}
    }
    final TextView statusView=new TextView();
+   int dragDestination; final List<Object> standby=new ArrayList<>();
    static final class ImageRead {final Bitmap value;final boolean throwing;final java.util.concurrent.CountDownLatch entered=new java.util.concurrent.CountDownLatch(1),release=new java.util.concurrent.CountDownLatch(1);ImageRead(Bitmap value,boolean throwing,boolean held){this.value=value;this.throwing=throwing;if(!held)release.countDown();}}
    final java.util.concurrent.BlockingQueue<ImageRead> planned=new java.util.concurrent.LinkedBlockingQueue<>();
    final List<ImageRead> allReads=new ArrayList<>();static final List<SurfaceCoverProbe> fixtures=new ArrayList<>();

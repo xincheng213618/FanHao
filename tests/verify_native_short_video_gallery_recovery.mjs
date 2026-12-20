@@ -37,13 +37,14 @@ function run(label,callback=listener,owner=callbacks,recovery=helpers,segment=me
 import java.util.*;import android.os.*;import android.net.Uri;import android.util.Log;import androidx.annotation.*;import androidx.media3.common.*;import androidx.media3.exoplayer.ExoPlayer;
 public class NativeGalleryRecoveryHarness{
  long screenAwakeRetryGeneration;void refreshScreenAwake(){}
- static final String TAG="fixture";static class View{static final int VISIBLE=0,GONE=8;}static class Surface{int visibility=View.VISIBLE,modeWrites;ExoPlayer player;void setPlayer(ExoPlayer value){player=value;}void setVisibility(int value){visibility=value;}void setResizeMode(int value){modeWrites++;}}
+ static final String TAG="fixture";static class View{static final int VISIBLE=0,GONE=8;}static class Surface{int visibility=View.VISIBLE,modeWrites;ExoPlayer player;void setPlayer(ExoPlayer value){player=value;}void setVisibility(int value){visibility=value;}boolean keep;void setKeepContentOnPlayerReset(boolean value){keep=value;}void setResizeMode(int value){modeWrites++;}}
  static class ShortVideoHolder{final int index;int galleryIndex;float galleryZoomScale=1,lastTapX,lastTapY;final Surface cover=new Surface(),galleryVideo=new Surface();ShortVideoHolder(int value){index=value;}}
  static class Pager{int index;int getCurrentItem(){return index;}}static class Intent{long epoch;long audioInterruptionGeneration(){return epoch;}void start(ExoPlayer player,boolean sound,String id,boolean visible){player.setPlayWhenReady(visible);}boolean allowsAutomaticPlayback(ExoPlayer player){return player.getPlayWhenReady();}}
  static class Fallback{Object bindingOwner(ExoPlayer player){return player.getCurrentMediaItem();}boolean isBound(ExoPlayer player,Object binding){return binding==player.getCurrentMediaItem();}}
  final Handler mainHandler=new Handler();final List<ShortVideoItem> videos=new ArrayList<>();final Map<Integer,ShortVideoHolder> attachedHolders=new HashMap<>();final NativeShortVideoFeedPlayback feedPlayback=new NativeShortVideoFeedPlayback();final Pager pager=new Pager();
  int currentIndex,gallerySegmentFeedIndex=-1,gallerySegmentMediaIndex=-1,progressStarts,progressUpdates,indicatorWrites,advances;long gallerySegmentGeneration;String gallerySegmentUrl="",status="";boolean activityResumed=true,destroying,finishing,comments,search,autoNext;Object authorOverlay,playbackToolbarOverlay;
  ExoPlayer activePlayer,gallerySegmentPlayer=new ExoPlayer(),gallerySoundPlayer;Surface gallerySegmentView;
+ void releaseVideoAfterSwipe(ExoPlayer player){player.release();}
  MediaItem gallerySegmentRenderedSource;long stageGestureGeneration;
  String gallerySegmentItemId="";GallerySegmentCallback gallerySegmentRetryOwner;long gallerySegmentRetryStatusGeneration=-1,statusGeneration;
  final Set<Integer> failedPlayerIndexes=new HashSet<>();final Map<Integer,ExoPlayer> playerCache=new HashMap<>();final Fallback playbackFallback=new Fallback();StageGestureOwner pendingStageTapOwner;Runnable pendingStageTapRunnable;long lastStageTapAt;int lastStageTapIndex=-1,gallerySoundFeedIndex=-1;boolean controlsHidden;static final long STAGE_DOUBLE_TAP_MS=280;
@@ -68,6 +69,21 @@ public class NativeGalleryRecoveryHarness{
  Player.Listener listener(ExoPlayer player){return ${callback};}
  static int cases;static final List<String> failures=new ArrayList<>();static void require(boolean value,String message){if(!value)throw new AssertionError(message);}static void check(String name,Runnable work){cases++;try{work.run();}catch(Throwable error){failures.add(name+": "+error.getMessage());}}
  public static void main(String[]args){
+  check("leaving a rendered gallery segment keeps its outgoing buffer",()->{
+    NativeGalleryRecoveryHarness h=new NativeGalleryRecoveryHarness();
+    Surface old=h.gallerySegmentView;
+    h.listener(h.gallerySegmentPlayer).onRenderedFirstFrame();h.mainHandler.runPending();
+    h.currentIndex=1;h.stopGallerySegmentPlayback(null,true);
+    require(old.keep&&old.visibility==View.VISIBLE&&old.player==null&&h.gallerySegmentPlayer==null,
+      "released segment must retain its last visible surface only while sliding out");
+  });
+  check("a horizontal gallery change still hides the video surface",()->{
+    NativeGalleryRecoveryHarness h=new NativeGalleryRecoveryHarness();
+    Surface old=h.gallerySegmentView;
+    h.listener(h.gallerySegmentPlayer).onRenderedFirstFrame();h.mainHandler.runPending();
+    h.stopGallerySegmentPlayback(h.attachedHolders.get(0),false);
+    require(!old.keep&&old.visibility==View.GONE&&old.player==null,"same-page image must not show the video underneath");
+  });
   check("single LivePhoto tap actually prepares after fatal error",()->{NativeGalleryRecoveryHarness h=new NativeGalleryRecoveryHarness();h.videos.get(0).galleryItems.remove(1);Player.Listener event=h.listener(h.gallerySegmentPlayer);h.fail(event);h.mainHandler.runPending();h.gallerySegmentPlayer.seekTo(8765);int prepares=h.gallerySegmentPlayer.prepares;MediaItem source=h.gallerySegmentPlayer.getCurrentMediaItem();h.tapStage();require(h.gallerySegmentPlayer.prepares==prepares+1&&h.gallerySegmentPlayer.error==null&&h.gallerySegmentPlayer.getPlayWhenReady()&&h.gallerySegmentPlayer.position==8765&&h.gallerySegmentPlayer.getCurrentMediaItem()==source,"tap only changed playWhenReady while fatal segment remained IDLE; no prepare or latest position/intent/source lost");h.tapStage();require(h.gallerySegmentPlayer.prepares==prepares+1&&!h.gallerySegmentPlayer.getPlayWhenReady(),"rapid follow-up tap issued another automatic prepare instead of retaining fresh pause intent");});
   check("known rendered same URL can reveal newly bound view",()->{NativeGalleryRecoveryHarness h=new NativeGalleryRecoveryHarness();h.videos.get(0).galleryItems.set(1,new GalleryMedia(h.videos.get(0).galleryItems.get(0).url));Player.Listener event=h.listener(h.gallerySegmentPlayer);event.onRenderedFirstFrame();MediaItem source=h.gallerySegmentPlayer.getCurrentMediaItem();int prepares=h.gallerySegmentPlayer.prepares;h.bind(0,1);h.mainHandler.runPending();require(h.gallerySegmentPlayer.getCurrentMediaItem()==source&&h.gallerySegmentPlayer.prepares==prepares&&h.attachedHolders.get(0).cover.visibility==View.GONE,"same rendered physical source stayed permanently covered after the old role callback was rejected");});
   check("same rendered source on different work surface",()->{NativeGalleryRecoveryHarness h=new NativeGalleryRecoveryHarness();h.videos.get(1).galleryItems.set(0,new GalleryMedia(h.videos.get(0).galleryItems.get(0).url));Player.Listener event=h.listener(h.gallerySegmentPlayer);event.onRenderedFirstFrame();int prepares=h.gallerySegmentPlayer.prepares;h.bind(1,0);h.mainHandler.runPending();require(h.gallerySegmentView==h.attachedHolders.get(1).galleryVideo&&h.gallerySegmentPlayer.prepares==prepares&&h.attachedHolders.get(1).cover.visibility==View.GONE,"known current source did not reveal its newly bound work surface");});

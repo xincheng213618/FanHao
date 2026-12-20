@@ -19,6 +19,8 @@ final class NativeShortVideoCacheDataSourceFactory implements DataSource.Factory
     this.isOpen = isOpen;
   }
 
+  DataSource.Factory upstream() { return network; }
+
   @Override public DataSource createDataSource() {
     if (!isOpen.getAsBoolean()) throw new IllegalStateException("Video cache owner is closed");
     DataSource.Factory factory = ready.get();

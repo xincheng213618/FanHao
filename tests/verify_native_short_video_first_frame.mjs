@@ -28,16 +28,16 @@ const executable = name => fs.existsSync(path.join(javaHome, "bin", `${name}.exe
 
 function compile(name, callback) {
   const doubles = buildGalleryOwnershipDoubles(shared(), methods, callback);
-  // The unchanged prefix includes all live-cache and single-active-player reuse
-  // branches. New-player construction needs Android and is outside these cases.
-  const reuse = `${take("preparePlayerAt").split("    ExoPlayer.Builder playerBuilder =")[0]}
+  // No standby is available in the cold-path source-ownership cases.
+  const reuse = `ExoPlayer takeStandby(int index,ShortVideoItem item){return null;}
+    ${take("preparePlayerAt").split("    ExoPlayer preparedPlayer = createVideoPlayer();")[0]}
     throw new AssertionError("unexpected new-player construction in bound-player fixture");\n  }`;
   let probe = doubles["local/fanhao/library/SurfaceCoverProbe.java"];
   probe = probe.replace("void preparePlayersAround(int index){}", take("preparePlayersAround"))
     .replace("ExoPlayer preparePlayerAt(int index){return playerCache.get(index);}void ensurePlayerViewAt(int index){}",
       `${reuse}\n${take("setPlayerMedia")}\nPlayerView ensurePlayerViewAt(int index){return playerViews.computeIfAbsent(index,key->new PlayerView());}`)
     .replace("final Map<Integer,ExoPlayer> playerCache=", "final Map<Integer,PlayerView> playerViews=new HashMap<>(); final PlaybackFallback playbackFallback=new PlaybackFallback();\n      final Map<Integer,ExoPlayer> playerCache=")
-    .replace("static class PlayerView extends Visual {", "static class ViewGroup {void removeView(PlayerView view){}} static class PlaybackFallback {Uri mediaUri(ExoPlayer player,ShortVideoItem item){return Uri.parse(item.streamUrl);}}\n      static class PlayerView extends Visual {Object getParent(){return null;}")
+    .replace("static class PlayerView extends Visual {", "static class PlaybackFallback {Uri mediaUri(ExoPlayer player,ShortVideoItem item){return Uri.parse(item.streamUrl);}}\n      static class PlayerView extends Visual {")
     .replace("boolean feedSearchOpen(){return false;}", "boolean search; boolean feedSearchOpen(){return search;}")
     .replace("void loadMoreIfNeeded(int index){}", "final List<Integer> preparations=new ArrayList<>();void loadMoreIfNeeded(int index){preparations.add(index);}")
     .replace("void scheduleVideoPrefetch(int index){}", "final List<Integer> prefetches=new ArrayList<>();void scheduleVideoPrefetch(int index){prefetches.add(index);}");
@@ -52,7 +52,7 @@ function compile(name, callback) {
         check("current_frame_prepares_current_only",()->{
           SurfaceCoverProbe h=initial();ExoPlayer player=h.activePlayer;int prepares=player.prepares;
           h.firstFrame(player);drain(h);
-          require(h.preparations.equals(List.of(3))&&h.prefetches.equals(List.of(4)),"a current first-frame task must still run normal preparation and next prefetch");
+          require(h.preparations.equals(List.of(3))&&h.prefetches.equals(List.of(3)),"a current first-frame task must still run normal preparation and next prefetch");
           require(player.prepares==prepares&&h.playerIndex(player)==3,"current work must retain the already prepared source");
         });
         check("old_frame_cannot_steal_switched_source",()->{
@@ -68,7 +68,7 @@ function compile(name, callback) {
         });
         check("fresh_aba_frame_still_prepares",()->{
           SurfaceCoverProbe h=initial();ExoPlayer player=h.activePlayer;h.firstFrame(player);h.selectForTest(0);h.selectForTest(3);h.firstFrame(player);
-          drain(h);require(h.preparations.equals(List.of(3))&&h.prefetches.equals(List.of(4)),"only the fresh A frame may prepare after ABA");
+          drain(h);require(h.preparations.equals(List.of(3))&&h.prefetches.equals(List.of(3)),"only the fresh A frame may prepare after ABA");
         });
         check("same_role_new_media_invalidates_old_frame",()->{
           SurfaceCoverProbe h=initial();ExoPlayer player=h.activePlayer;h.firstFrame(player);h.setPlayerMedia(player,h.videos.get(3));

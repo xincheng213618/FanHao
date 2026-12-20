@@ -30,11 +30,12 @@ function producer(name, target) {
   assert(begin >= 0 && built);
   return `ExoPlayer ${target}(){${body.slice(begin, begin + built.index + built[0].length).replaceAll(".Builder(this)", ".Builder(context)")}return ${built[1]};}`;
 }
-const producers = [producer("preparePlayerAt", "video"), producer("ensureGallerySegmentPlayer", "segment"), producer("playGallerySound", "sound")].join("\n");
+const producers = [producer("createVideoPlayer", "video"), producer("ensureGallerySegmentPlayer", "segment"), producer("playGallerySound", "sound")].join("\n");
 doubles["local/fanhao/library/NativeShortVideoFocusProducers.java"] = `package local.fanhao.library;
 import android.content.Context;import androidx.media3.common.AudioAttributes;import androidx.media3.common.C;
 import androidx.media3.exoplayer.ExoPlayer;import androidx.media3.exoplayer.DefaultLoadControl;import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 final class NativeShortVideoFocusProducers {final Context context;Object videoCacheDataSourceFactory,videoPlaybackDataSourceFactory;
+  Object foregroundVideoSource(){return videoPlaybackDataSourceFactory;}
 NativeShortVideoFocusProducers(Context context){this.context=context;}${producers}}
 `;
 doubles["android/content/Context.java"] = `package android.content;public class Context {public final android.media.AudioManager audio=new android.media.AudioManager();}`;
@@ -96,7 +97,7 @@ doubles[feed] = doubles[feed]
   .replace("class NativeShortVideoFeedPlaybackHost extends NativeShortVideoPlaybackHost {", `class NativeShortVideoFeedPlaybackHost extends NativeShortVideoPlaybackHost {boolean controlsHidden;final Map<Integer,PlayerView> playerViews=new HashMap<>();
     ${method("syncPlayIndicator")}
     `)
-  .replace("class View { static final int VISIBLE = 0, GONE = 8; }", "class View {static final int VISIBLE=0,GONE=8;}class ViewGroup {void removeView(Object view){}}class PlayerView {void setPlayer(ExoPlayer player){}Object getParent(){return null;}}")
+  .replace("class View { static final int VISIBLE = 0, GONE = 8; }", "class View {static final int VISIBLE=0,GONE=8;}class ViewGroup {void removeView(Object view){}}class PlayerView {void setPlayer(ExoPlayer player){}void setKeepContentOnPlayerReset(boolean keep){}Object getParent(){return null;}}")
   .replace("float alpha, scaleX;", "float alpha, scaleX;Surface animate(){return this;}void cancel(){}void setScaleY(float value){}")
   .replace("final Surface cover = new Surface(), galleryVideo = new Surface();", "final Surface playIndicator=new Surface(),cover = new Surface(), galleryVideo = new Surface();");
 delete doubles["local/fanhao/library/NativeShortVideoPlaybackHarness.java"];

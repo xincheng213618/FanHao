@@ -484,12 +484,17 @@ try {
       ${member("schedulePrepareAround")}
       void prepareAround(int index) {}
       void runNeighborsDuringDrag(int index) {}
+      int dragDestination=-1,feedDirection=1;
+      void releaseVideoAfterSwipe(ExoPlayer player){playbackFallback.releasePlayerResources(player);}
+      final List<Integer> standby=new ArrayList<>();
+      void prepareStandby(int index) { standby.clear(); standby.add(index); }
       ${member("pauseInactivePlayers")}
       void preparePlayersAround(int index) {}
       void releaseDistantPlayers(int index) {}
       void loadMoreIfNeeded(int index) {}
       void scheduleVideoPrefetch(int index) {}
       void cancelVideoPrefetch() {}
+      void selectVideoPrefetch(int index) {}
       void hideSeekPreview(ShortVideoHolder holder, boolean animate) {}
       void applyCachedFrame(ShortVideoHolder holder, ShortVideoItem item) {}
       void ensurePlayerViewAt(int index) {}
@@ -618,7 +623,7 @@ try {
       void setVisibility(int value) { visibility = value; }
       int getVisibility() { return visibility; }
       void setPlayer(ExoPlayer player) {}
-      void setResizeMode(int value) {}
+      void setKeepContentOnPlayerReset(boolean keep) {} void setResizeMode(int value) {}
       void setAlpha(float value) { alpha = value; }
       void setScaleX(float value) { scaleX = value; }
     }

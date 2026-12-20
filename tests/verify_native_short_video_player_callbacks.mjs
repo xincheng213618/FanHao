@@ -12,8 +12,8 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
 const native=path.join(root,"android-client/android/app/src/main/java/local/fanhao/library");
 const activity=fs.readFileSync(path.join(native,"NativeShortVideoActivity.java"),"utf8").replace(/\r\n/g,"\n");
 function member(source,name){const match=new RegExp(`^  private [^\\n]* ${name}\\([^\\n]*`,"m").exec(source);if(!match)return "";const open=source.indexOf("{",match.index);let depth=1,pos=open+1;for(;pos<source.length&&depth;pos++){if(source[pos]==="{")depth++;else if(source[pos]==="}")depth--;}return source.slice(match.index,pos);}
-const prepare=member(activity,"preparePlayerAt");assert(prepare);
-const start=prepare.indexOf("new Player.Listener() {");const end=prepare.indexOf("\n    });\n    playerCache.put(index, preparedPlayer);",start);assert(start>0&&end>start);
+const prepare=member(activity,"createVideoPlayer");assert(prepare);
+const start=prepare.indexOf("new Player.Listener() {");const end=prepare.indexOf("\n    });\n    return preparedPlayer;",start);assert(start>0&&end>start);
 const listener=prepare.slice(start,end)+"\n    }";
 const ownerHelper=member(activity,"ownsPlayerCallback");
 const advanceGate=member(activity,"canAdvanceAfterEnded");assert(advanceGate);

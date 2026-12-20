@@ -16,6 +16,7 @@ function member(name){const found=new RegExp(`^  (?:private|protected) [^\\n]* $
 const resourceIndex=activity.indexOf("  private static final class VideoCacheResource {");assert(resourceIndex>=0);
 const resource=block(resourceIndex);
 const methods=["initializeVideoCache","createVideoCacheResource","releaseVideoCache","stopVideoPrefetch"].map(member).join("\n");
+assert.match(member("scheduleVideoPrefetch"), /\.setFlags\([^)]*DataSpec\.FLAG_ALLOW_CACHE_FRAGMENTATION\b/, "the next-video write must opt into cache fragments");
 const create=member("onCreate"),initCall="    initializeVideoCache();";
 const prelude=create.slice(0,create.indexOf(initCall)+initCall.length).replace("@Nullable ","")+"\n    buildUi();\n  }";
 const destroy=member("onDestroy"),drain=destroy.slice(destroy.indexOf("    releaseAllPlayers();"),destroy.indexOf("    frameCache.evictAll();"));
@@ -35,7 +36,7 @@ function compile(label,factorySource=factory,activityMethods=methods){
 import java.io.*;import java.util.*;import java.util.concurrent.*;import java.util.concurrent.atomic.*;import androidx.media3.datasource.DataSource;
 public final class NativeCacheStartupHarness extends Base {
   static final String TAG="fixture";static final long VIDEO_CACHE_MAX_BYTES=512L*1024L*1024L;
-  long createdAtMs,videoPrefetchGeneration;String videoPrefetchOwner="";volatile boolean destroying,built;boolean activityResumed=true;int currentIndex=0;int prefetches;
+  int videoPrefetchIndex=-1;long createdAtMs,videoPrefetchGeneration;String videoPrefetchOwner="";volatile boolean destroying,built;boolean activityResumed=true;int currentIndex=0;int prefetches;
   final Config config;final Handler mainHandler=new Handler();final NativeShortVideoPrefetchController videoPrefetch=new NativeShortVideoPrefetchController();
   NativeShortVideoCacheLifecycle<VideoCacheResource> videoCacheLifecycle;DataSource.Factory videoPlaybackDataSourceFactory;
   NativeShortVideoRecovery.NativeOwner nativeSession;
@@ -62,6 +63,9 @@ public final class NativeCacheStartupHarness extends Base {
         Source first=source(host);first.open();check(first.kind.equals("network"),"first slow-init source uses network without cache lock");check(config.initializationThreads.stream().noneMatch(value->value.equals("controlled-ui")),"creation is off UI");checks++;
         config.allowInit.countDown();ready(host);check(config.checks.get()==1&&config.spaceReads.get()==1,"checkInitialization and getCacheSpace run before ready");check(config.lockAccessThreads.stream().allMatch(value->value.equals("short-video-cache-init")),"cache init checks and space log never acquire cache monitor on UI");
         Source next=source(host);next.open();check(next.kind.equals("cache"),"next source naturally adopts ready cache");check(first.kind.equals("network")&&first.opens==1,"current opened network source was never replaced or reopened");checks++;
+        VideoCacheResource resource=host.videoCacheLifecycle.ready();
+        CacheDataSink.Factory sink=resource.factory.sink;
+        check(sink!=null&&sink.cache==resource.cache&&sink.fragmentSize==2L*1024L*1024L,"the shared cache must publish 2 MiB fragments during prefetch");checks++;
         waitFor(()->!host.mainHandler.jobs.isEmpty(),"actual ready callback posts its UI continuation");host.mainHandler.runPending();check(host.prefetches==1,"ready callback schedules eligible future speculation without player reload");checks++;
       }finally{cleanup(host);}
     }
@@ -120,7 +124,19 @@ class SimpleCache{
 class Source implements DataSource{final String kind;int opens;Source(String kind){this.kind=kind;}void open(){opens++;}}
 class DefaultHttpDataSource{static class Factory{Factory setConnectTimeoutMs(int value){return this;}Factory setReadTimeoutMs(int value){return this;}Factory setAllowCrossProtocolRedirects(boolean value){return this;}Factory setDefaultRequestProperties(Map<String,String> value){return this;}}}
 class DefaultDataSource{static class Factory implements DataSource.Factory{Factory(Object context,DefaultHttpDataSource.Factory upstream){}public DataSource createDataSource(){return new Source("network");}}}
-class CacheDataSource{static final int FLAG_IGNORE_CACHE_ON_ERROR=1;static class Factory implements DataSource.Factory{SimpleCache cache;Factory setCache(SimpleCache cache){this.cache=cache;return this;}Factory setUpstreamDataSourceFactory(DataSource.Factory upstream){return this;}Factory setFlags(int value){return this;}public DataSource createDataSource(){if(!cache.initialized)throw new AssertionError("unready cache source published");return new Source("cache");}}}
+class CacheDataSink{static class Factory{
+  SimpleCache cache;long fragmentSize;
+  Factory setCache(SimpleCache value){cache=value;return this;}
+  Factory setFragmentSize(long value){fragmentSize=value;return this;}
+}}
+class CacheDataSource{static final int FLAG_IGNORE_CACHE_ON_ERROR=1;static class Factory implements DataSource.Factory{
+  SimpleCache cache;CacheDataSink.Factory sink;
+  Factory setCache(SimpleCache cache){this.cache=cache;return this;}
+  Factory setCacheWriteDataSinkFactory(CacheDataSink.Factory value){sink=value;return this;}
+  Factory setUpstreamDataSourceFactory(DataSource.Factory upstream){return this;}
+  Factory setFlags(int value){return this;}
+  public DataSource createDataSource(){if(!cache.initialized)throw new AssertionError("unready cache source published");return new Source("cache");}
+}}
 class Log{static int i(String tag,String value){return 0;}static int w(String tag,String value,Exception error){return 0;}}
 class SystemClock{static final AtomicLong now=new AtomicLong();static long elapsedRealtime(){return now.get();}}
 class ExtractAar{public static void main(String[]args)throws Exception{try(java.util.zip.ZipFile zip=new java.util.zip.ZipFile(args[0]);InputStream input=zip.getInputStream(zip.getEntry("classes.jar"))){java.nio.file.Files.copy(input,java.nio.file.Path.of(args[1]));}}}
@@ -135,7 +151,9 @@ try{
   const permanentNetwork=run(compile("permanent-network",unsafeFactory));assert.notEqual(permanentNetwork.status,0);assert.match(permanentNetwork.stderr,/next source naturally adopts ready cache/);
   const unsafeReady=methods.replace("      cache.checkInitialization();","").replace('      Log.i(TAG, "video cache ready bytes=" + cache.getCacheSpace());',"");assert.notEqual(unsafeReady,methods);
   const earlyPublish=run(compile("unready-publish",factory,unsafeReady));assert.notEqual(earlyPublish.status,0);assert.match(earlyPublish.stderr,/uninitialised cache must not publish|unready cache source published|checkInitialization and getCacheSpace run before ready/);
-  console.log("native-short-video-cache-startup: permanent network fallback and early cache-publication negative controls rejected");
+  const largeFragment=methods.replace(/\.setFragmentSize\([^)]+\)/,".setFragmentSize(5L * 1024L * 1024L)");assert.notEqual(largeFragment,methods);
+  const lateCommit=run(compile("large-fragment",factory,largeFragment));assert.notEqual(lateCommit.status,0);assert.match(lateCommit.stderr,/shared cache must publish 2 MiB fragments/);
+  console.log("native-short-video-cache-startup: permanent network fallback, early cache publication and oversized fragment negative controls rejected");
   const gradleHome=process.env.GRADLE_USER_HOME||path.join(os.homedir(),".gradle");
   const aarRoot=path.join(gradleHome,"caches/modules-2/files-2.1/androidx.media3/media3-datasource/1.10.1");
   const aar=fs.readdirSync(aarRoot,{withFileTypes:true}).filter(value=>value.isDirectory()).flatMap(value=>fs.readdirSync(path.join(aarRoot,value.name)).filter(name=>name.endsWith(".aar")).map(name=>path.join(aarRoot,value.name,name)))[0];
@@ -147,5 +165,9 @@ try{
   assert.equal(simple.status,0,simple.stderr);assert.equal(init.status,0,init.stderr);
   assert.match(simple.stdout,/public synchronized long getCacheSpace\(\)/);assert.match(simple.stdout,/public synchronized void checkInitialization\(\)/);assert.match(simple.stdout,/java\/io\/File.listFiles/);
   assert.match(init.stdout,/monitorenter[\s\S]*ConditionVariable.open[\s\S]*SimpleCache.access\$000[\s\S]*monitorexit/);
+  const sink=spawnSync(tool("javap"),["-classpath",jar,"-c","-p","androidx.media3.datasource.cache.CacheDataSink"],{encoding:"utf8",timeout:10000});
+  assert.equal(sink.status,0,sink.stderr);
+  assert.match(sink.stdout,/public void write\([\s\S]*?dataSpecFragmentSize[\s\S]*?closeCurrentOutputStream[\s\S]*?openNextOutputStream/);
+  assert.match(sink.stdout,/private void closeCurrentOutputStream\([\s\S]*?Cache\.commitFile/);
   console.log("native-short-video-cache-startup: installed Media3 1.10.1 bytecode confirms init monitor, filesystem scan and synchronized cache access");
 }finally{const resolved=path.resolve(temporary);assert(resolved.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(resolved,{recursive:true,force:true});}

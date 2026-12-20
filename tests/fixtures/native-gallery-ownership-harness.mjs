@@ -17,12 +17,15 @@ export function buildGalleryOwnershipDoubles(doubles, methods, firstFrame) {
     import android.view.View; import android.net.Uri; import android.os.Handler; import android.os.SystemClock; import android.util.Log; import androidx.annotation.Nullable;
     import androidx.media3.common.MediaItem; import androidx.media3.common.Player; import androidx.media3.exoplayer.ExoPlayer; import java.util.*;
     public class SurfaceCoverProbe {
+      int feedDirection=1;
+      void selectVideoPrefetch(int index){}
+      void releaseVideoAfterSwipe(ExoPlayer player){player.release();}
       static class Animator {Animator alpha(float n){return this;}Animator translationX(float n){return this;}Animator setDuration(int n){return this;}void start(){}void cancel(){}}
       static class Visual extends View {Animator animate(){return new Animator();}void setAlpha(float n){}void setTranslationX(float n){}}
       static class Bitmap {}
       static class Color {static final int BLACK=0;}
       static class ImageView extends Visual {enum ScaleType{FIT_CENTER,CENTER_CROP}Object tag,drawable;void setScaleType(ScaleType t){}void setImageDrawable(Object x){drawable=x;}void setBackgroundColor(int c){}void setTag(Object x){tag=x;}Object getTag(){return tag;}void setImageBitmap(Bitmap x){drawable=x;}Object getDrawable(){return drawable;}}
-      static class PlayerView extends Visual { ExoPlayer player; void setPlayer(ExoPlayer p){player=p;} void setResizeMode(int mode){} }
+      static class PlayerView extends Visual { void setKeepContentOnPlayerReset(boolean keep){} ExoPlayer player; void setPlayer(ExoPlayer p){player=p;} void setResizeMode(int mode){} }
       static class ShortVideoHolder { NativeShortVideoGalleryImageReadiness galleryImageReadiness;int index,galleryIndex; ImageView cover=new ImageView(); PlayerView galleryVideo=new PlayerView();Visual playIndicator=new Visual(),galleryCounter=new Visual(),galleryProgress=new Visual(),progressTouch=new Visual(),galleryCurrentLayer=new Visual();boolean touchActive,galleryScaling,galleryPanning,galleryDragActive,galleryDragSettling;float galleryZoomScale=1;ShortVideoHolder(int index){this.index=index;} }
       static class Pager {int index=3;int getCurrentItem(){return index;}void setCurrentItem(int value,boolean smooth){index=value;}void post(Runnable task){throw new AssertionError("unexpected unbound holder");}}
       ${methods.playbackRequestClass ? methods.playbackRequestClass.replace('private ','') : 'static class PlaybackRequest{}'}

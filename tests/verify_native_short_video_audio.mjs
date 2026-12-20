@@ -37,7 +37,7 @@ function builder(name, methodName) {
   assert(begin >= 0 && built);
   return `ExoPlayer ${methodName}() { ${method.slice(begin, begin + built.index + built[0].length)} return ${built[1]}; }`;
 }
-const producers = [builder("preparePlayerAt", "video"), builder("ensureGallerySegmentPlayer", "segment"), builder("playGallerySound", "sound")].join("\n");
+const producers = [builder("createVideoPlayer", "video"), builder("ensureGallerySegmentPlayer", "segment"), builder("playGallerySound", "sound")].join("\n");
 doubles["androidx/media3/exoplayer/ExoPlayer.java"] = doubles["androidx/media3/exoplayer/ExoPlayer.java"].replace("public class ExoPlayer {", `public class ExoPlayer {
   public boolean noisyEnabled;
   public static class Builder {
@@ -89,7 +89,7 @@ public final class NativeShortVideoAudioHarness {
   static int cases;static final List<String> failures=new ArrayList<>();
   static void require(boolean value,String message){if(!value)throw new AssertionError(message);}
   static void check(String name,Runnable test){cases++;try{test.run();}catch(Throwable error){failures.add(name+": "+error.getMessage());}}
-  static final class Producers { Object videoCacheDataSourceFactory,videoPlaybackDataSourceFactory; ${producers} }
+  static final class Producers { Object videoCacheDataSourceFactory,videoPlaybackDataSourceFactory; Object foregroundVideoSource(){return videoPlaybackDataSourceFactory;} ${producers} }
   static final class Delivery implements AutoCloseable {
     final Context context=new Context();final List<Runnable> pending=new ArrayList<>();final AudioBecomingNoisyManager manager;
     Delivery(ExoPlayer player,boolean enabled){

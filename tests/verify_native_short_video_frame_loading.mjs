@@ -25,6 +25,7 @@ assert(windowStart >= 0 && windowEnd > windowStart);
 java = java.slice(0, windowStart) + `
     volatile FrameLoadingWindow frameLoadingWindow=new FrameLoadingWindow(Collections.emptySet(),"");
     int currentIndex=-1;boolean activityResumed=true,finishing,comments,search;Object authorOverlay;
+    int dragDestination; final List<Object> standby=new ArrayList<>();
     boolean isFinishing(){return finishing;}boolean commentsOpen(){return comments;}boolean feedSearchOpen(){return search;}
     ${take("refreshFrameLoadingWindow")}
     ${take("pauseFrameLoading")}

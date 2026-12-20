@@ -59,7 +59,7 @@ function run(label,implementation=source){const folder=path.join(temporary,label
 const activity=fs.readFileSync(path.join(root,"android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoActivity.java"),"utf8").replace(/\r\n/g,"\n");
 function member(name){const found=activity.match(new RegExp(`  (?:private|protected) [^\\n]+ ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`));assert(found,name);return found[0].replace(/(?:private|protected) /,"");}
 function inner(name){const found=activity.match(new RegExp(`  private (?:static )?final class ${name} \\{[\\s\\S]*?\\n  \\}`));assert(found,name);return found[0].replace("private ","");}
-const shared=fs.readFileSync(path.join(root,"tests/verify_native_short_video_playback.mjs"),"utf8");
+const shared=fs.readFileSync(path.join(root,"tests/verify_native_short_video_playback.mjs"),"utf8").replace(/\r\n/g,"\n");
 const leaves=vm.runInNewContext(shared.slice(shared.indexOf("const doubles ="),shared.indexOf("\n\ntry {"))+"\ndoubles;");
 leaves["androidx/media3/common/Player.java"]=leaves["androidx/media3/common/Player.java"].replace("int STATE_IDLE","int PLAYBACK_SUPPRESSION_REASON_NONE=0;int STATE_IDLE");
 leaves["androidx/media3/exoplayer/ExoPlayer.java"]=leaves["androidx/media3/exoplayer/ExoPlayer.java"].replace("public boolean playWhenReady","public int suppression;public int getPlaybackSuppressionReason(){touch();return suppression;}public boolean playWhenReady").replace("return playWhenReady && playbackState == Player.STATE_READY;","return playWhenReady && error==null && suppression==0 && playbackState == Player.STATE_READY;");

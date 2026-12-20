@@ -35,7 +35,11 @@ doubles[feedPath] = doubles[feedPath]
     class PlayerView extends Surface {Object getParent(){return null;}}
     class ViewGroup {void removeView(Object view){}}
     class View`);
+// BasePlayer.setMediaItem(item) replaces the playlist with resetPosition=true,
+// even when the reusable decoder was not stopped and cleared beforehand.
 doubles["androidx/media3/exoplayer/ExoPlayer.java"] = doubles["androidx/media3/exoplayer/ExoPlayer.java"]
+  .replace("public void setMediaItem(MediaItem value) { touch(); media = value; }",
+    "public void setMediaItem(MediaItem value) { touch(); media = value; position = 0; }")
   .replace("public void clearMediaItems() { touch(); }", "public void clearMediaItems() { touch(); media=null; position=0; }");
 doubles["local/fanhao/library/ShortVideoItem.java"] = doubles["local/fanhao/library/ShortVideoItem.java"]
   .replace('ShortVideoItem(String id) { this.id = id; streamUrl = "http://127.0.0.1/media/short-video/" + id; }',
