@@ -23,17 +23,9 @@ sources:
   - android-client/www/modules/music/music-track-preferences.js
   - tests/verify_music_playlist_order.mjs
   - tests/verify_music_summary_reuse.mjs
-  - tests/verify_music_request_ownership.mjs
-  - tests/verify_music_reader_requests.mjs
-  - tests/verify_android_music_playlist_requests.mjs
-  - tests/verify_android_music_list_rendering.mjs
-  - tests/verify_android_music_back.mjs
   - android-client/www/modules/music/music-playlist-view.js
   - android-client/www/modules/music/music-sheets.js
-  - tests/verify_android_music_playback_requests.mjs
-  - tests/verify_android_music_transition_requests.mjs
-  - tests/verify_music_playback_lifecycle.mjs
-  - tests/verify_music_progress_clients.mjs
+  - tests/verify_android_music_selection_overlap.mjs
   - tests/verify_music_progress_requests.mjs
   - tests/verify_music_progress_order.mjs
   - package.json
@@ -149,10 +141,9 @@ SQLite 在同一事务中保存序号、位置和独立播放 UUID 回执。响�
 ```powershell
 npm run verify:music-playlist-order
 npm run verify:music-summary-cache
-npm run verify:music-requests
-npm run verify:music-reader-browser
-npm run verify:android-music-playlists
+npm run verify:android-music
 npm run verify:music-progress
+npm run verify:music-progress-browser
 ```
 
-这些验证使用合成歌单和隔离的 SQLite、浏览器或受控客户端环境。它们覆盖旧接口兼容、部分排序、连续移动失败、跨列表归属及回执乱序。音频解码和 Android 真机操作需要单独验证。其他入口见[音乐验证](../reference/music-verification.md)。
+服务端检查使用合成歌单和临时 SQLite，覆盖旧接口兼容、部分排序和进度回执顺序。Web 进度检查用受控音频事件核对离页保存等请求。`verify:android-music` 先同步缓存引用，再在浏览器中确认列表加载时不下载音频，选曲后取得详情并播放合成音频。真实音频文件和 Android 真机操作需要单独验证。其他入口见[音乐验证](../reference/music-verification.md)。

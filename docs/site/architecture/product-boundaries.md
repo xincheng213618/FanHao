@@ -145,10 +145,12 @@ npm run verify:file-workflows-ui
 npm run verify:library-refresh
 npm run verify:frame-order
 npm run verify:duplicates
-node tests/verify_web_player_lifecycle.mjs '--case=tag correction'
+npm run verify:web-player-browser
 ```
 
 产品验证在临时源码副本、临时 SQLite 和随机端口测试独立启动、聚合启动、模块隔离与停机。文件任务和媒体洗版验证使用合成小文件，覆盖路径校验、冲突、源文件变化与中断恢复。
+
+`verify:web-player-browser` 在独立浏览器中加载播放器，用模拟媒体事件核对直接播放、兼容播放和进度回传。标签订正后的馆藏刷新和真实视频解码需要另行确认。
 
 ### 复测刷新耗时
 

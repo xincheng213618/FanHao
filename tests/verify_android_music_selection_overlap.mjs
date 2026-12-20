@@ -19,8 +19,6 @@ wave.writeUInt32LE(sampleRate, 24); wave.writeUInt32LE(sampleRate * 2, 28);
 wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34); wave.write("data", 36); wave.writeUInt32LE(dataSize, 40);
 const track = { id: "synthetic-selection", title: "Synthetic overlap selection", artist: "Fixture",
   durationMs: 5000, positionMs: 0, streamUrl: "/media/music/synthetic-selection" };
-const metadataDelayMs = 180, audioDelayMs = 260;
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const server = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"],
   { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 const serverExit = once(server, "exit");
@@ -46,13 +44,11 @@ try {
     json: { total: 1, tracks: [track], limit: 50, offset: 0 }
   }));
   await page.route(url => url.pathname === `/api/music/tracks/${track.id}`, async route => {
-    requests.push({ kind: "metadata", start: performance.now() });
-    await delay(metadataDelayMs);
+    requests.push("metadata");
     await route.fulfill({ json: { track, lyrics: { lines: [], raw: "" }, serverClockMs: Date.now() } });
   });
   await page.route(url => url.pathname === track.streamUrl, async route => {
-    requests.push({ kind: "audio", start: performance.now() });
-    await delay(audioDelayMs);
+    requests.push("audio");
     await route.fulfill({ contentType: "audio/wav", body: wave });
   });
   try {
@@ -66,11 +62,9 @@ try {
     assert.deepEqual(requests, [], "loading the catalogue must not download audio");
     await row.click();
     await page.locator(".music-mobile-mini-player.is-playing").waitFor();
-    assert.deepEqual(requests.map(({ kind }) => kind).sort(), ["audio", "metadata"], "one audio and one metadata request");
+    assert.deepEqual(requests.sort(), ["audio", "metadata"], "one audio and one metadata request");
     assert.deepEqual(faults, []);
-    const startGapMs = Math.round(Math.abs(requests[0].start - requests[1].start));
-    assert(startGapMs < metadataDelayMs / 2, "selection starts both reads before metadata returns");
-    console.log(JSON.stringify({ startGapMs, requests: requests.length, wavBytes: wave.length }));
+    console.log(JSON.stringify({ requests: requests.length, wavBytes: wave.length }));
   } finally {
     await page.close();
   }

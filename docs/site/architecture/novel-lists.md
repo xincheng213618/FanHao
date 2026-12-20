@@ -10,8 +10,8 @@ sources:
   - android-client/www/modules/novels/novel-views.js
   - android-client/www/js/local-novels.js
   - src/modules/novels/server/store.js
-  - tests/verify_android_novel_mobile_ui.mjs
-  - tests/verify_android_novel_catalog_filter.mjs
+  - tests/verify_android_novel_list_rendering.mjs
+  - tests/verify_android_novel_import.mjs
   - tests/verify_novel_storage.mjs
   - tests/verify_novel_reading_page.mjs
   - tests/verify_novel_recent_reading.mjs
@@ -86,11 +86,10 @@ Android 离线书架的「目录」用来从设备选择一个文件夹。书籍
 
 ## 隔离验证
 
-以下命令使用合成书籍和独立测试环境，部分检查会写入临时 SQLite。移动端界面测试覆盖窄屏布局和按钮交互。系统文件选择器、设备授权和实际读取速度仍需在 Android 设备上确认。
+以下命令使用合成书籍和独立测试环境，部分检查会写入临时 SQLite。`verify:android-novels` 先同步缓存引用，检查书库分页、本地存储、导入和续读。`verify:novel-reader-browser` 检查 Web 上传和重新导入 TXT 时的编码识别、损坏文件处理与批量导入。系统文件选择器、设备授权和实际读取速度仍需在 Android 设备上确认。
 
 ~~~powershell
-npm run verify:android-novel-ui
-npm run verify:android-novel-catalog-filter
+npm run verify:android-novels
 $env:FANHAO_NOVEL_VERIFY_SYNTHETIC_ONLY = '1'
 node tests/verify_novel_storage.mjs
 npm run verify:novel-reader-browser

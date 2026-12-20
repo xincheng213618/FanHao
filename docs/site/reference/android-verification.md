@@ -12,17 +12,16 @@ sources:
   - tests/verify_android_short_video_back.mjs
   - tests/verify_android_short_video_suggestions.mjs
   - tests/verify_android_storage_metrics.mjs
-  - tests/verify_android_photo_categories.mjs
   - tests/verify_android_mobile_action_sheet.mjs
   - android-client/www/js/mobile-action-sheet.js
   - tests/verify_android_media_viewer.mjs
   - android-client/www/js/media-viewer.js
-  - tests/verify_android_music_list_rendering.mjs
-  - tests/verify_android_music_fullscreen_rendering.mjs
-  - android-client/www/modules/music/music-views.js
-  - tests/verify_android_music_back.mjs
-  - android-client/www/modules/music/music-playlist-view.js
-  - android-client/www/modules/music/music-library-sort.js
+  - tests/verify_android_music_selection_overlap.mjs
+  - tests/verify_android_novel_list_rendering.mjs
+  - tests/verify_android_manga_resume_in_place.mjs
+  - tests/verify_android_photo_collection_paging.mjs
+  - tests/verify_android_photo_viewer_range.mjs
+  - tests/verify_android_channel_rendering.mjs
   - tests/serve_android_gallery_navigation_fixture.mjs
 ---
 
@@ -74,11 +73,10 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 | `npm run verify:android-storage-metrics` | 在受控 DOM 和合成数据中区分已获取的零字节与缺失或异常的存储指标，核对非零值和计数。不读取真实存储。 |
 | `npm run verify:android-mobile-sheets` | 检查共享操作面板和设置面板的关闭顺序、确认框返回、历史导航以及过期回调失效。使用受控 DOM 和导航，不执行真实设置写入。 |
 | `npm run verify:android-media-viewer` | 在私有 Chromium 中操作当前预览器，检查图片加载、失败重试、切换、关闭后旧回调失效及头像预览。仅使用合成图片，读屏与真机体验需另测。 |
-| `npm run verify:android-photo-categories` | 用受控 DOM 和路由核对照片的固定与动态分类，检查快捷标签和菜单是否进入相同分类。 |
-| `npm run verify:android-music-rendering` | 私有 Chromium 加载 Android 音乐页，检查分页、筛选、搜索去重、版本选择、队列编辑、重试和播放状态。使用合成接口与受控音频。 |
-| `npm run verify:android-music-back` | 验证 JavaScript 返回键分发和弹层关闭顺序，核对搜索、歌手或专辑的返回条件。离页或更换账号后旧操作失效。使用受控 DOM 和音频，系统返回键需真机验收。 |
-
-`npm run verify:android-music-fullscreen-rendering` 随音乐返回和渲染检查运行。验证全屏播放时换曲、队列和歌词的更新，核对关闭或重新进入后旧控件不能改动播放状态。设备音频输出和系统手势需另行验收。
+| `npm run verify:android-music` | 打开合成曲库并选曲播放。私有 Chromium 使用内存生成的 WAV。 |
+| `npm run verify:android-novels` | 检查小说列表、阅读位置、本地导入和存储迁移。 |
+| `npm run verify:android-photos` | 查看照片合集与图片，重新进入漫画并续读。 |
+| `npm run verify:android-channel-rendering` | 使用合成索引和隔离的浏览器存储验证列表读取与离线恢复。 |
 
 `node tests/serve_android_gallery_navigation_fixture.mjs` 提供真实 Android 页面和完整 CSS 的只读合成预览，启动器包含以下场景：
 

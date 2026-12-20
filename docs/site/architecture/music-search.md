@@ -23,10 +23,6 @@ sources:
   - tests/verify_music_duration_sort.mjs
   - tests/verify_music_played_sort.mjs
   - tests/verify_music_track_projection.mjs
-  - tests/verify_music_search_deduplication.mjs
-  - tests/verify_music_reader_requests.mjs
-  - tests/verify_music_request_ownership.mjs
-  - tests/verify_android_music_requests.mjs
   - tests/verify_music_active_catalogue.mjs
   - tests/verify_music_facet_cache.mjs
   - tests/verify_music_summary_reuse.mjs
@@ -154,8 +150,6 @@ Web、Android 的时长排序按时长降序、标题 `NOCASE` 升序，完全�
 ## 验证
 
 ```powershell
-npm run verify:music-search-dedup-browser
-npm run verify:music-reader-browser
 node tests/verify_music_played_sort.mjs
 npm run verify:music-track-projection
 npm run verify:music-lyric-search

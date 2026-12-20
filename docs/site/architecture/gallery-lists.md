@@ -8,8 +8,9 @@ sources:
   - tests/verify_manga_reader_requests.mjs
   - android-client/www/app.js
   - android-client/www/js/auto-load.js
-  - tests/verify_android_channel_paging_mount.mjs
-  - tests/verify_android_manga_detail_rendering.mjs
+  - tests/verify_android_photo_collection_paging.mjs
+  - tests/verify_android_photo_viewer_range.mjs
+  - tests/verify_android_manga_resume_in_place.mjs
   - src/modules/content-index/server/image-library-service.js
   - src/modules/content-index/server/image-library-index-service.js
   - src/modules/content-index/server/image-query-cache.js
@@ -38,8 +39,6 @@ sources:
   - tests/verify_photo_library_store.mjs
   - tests/verify_photo_shelf_collections.mjs
   - tests/verify_android_media_header.mjs
-  - tests/verify_photo_search_clients.mjs
-  - tests/verify_gallery_list_rendering.mjs
   - tests/verify_android_channel_rendering.mjs
   - tests/verify_android_image_cache.mjs
   - tests/verify_android_cache_stats.mjs
@@ -149,7 +148,7 @@ Android 影视标题栏在同一频道和标题布局下保留内联搜索按钮
 
 Android 普通列表追加保留旧条目引用，相同引用的已挂载项跳过 JSON 序列化；新引用仍比较内容，同 ID 内容变化时替换卡片，相同内容时更新保存的引用。加载下一页期间不计算不会用于跳过渲染的整页签名；完整刷新仍沿用原有比较。
 
-实际 Android 宿主仅为当前来源、账号、路由和已挂载列表发起的续页保留内容，再交给上述列表复用逻辑。重新进入页面、切换筛选或账号仍按原流程重建；旧控件与迟到响应不得取得新页面归属。`verify:android-channel-paging-mount` 从完整应用入口核对卡片创建预算、原请求序列、封面、滚动、焦点和失败恢复，不以自定义宿主代替实际接线。
+实际 Android 宿主仅为当前来源、账号、路由和已挂载列表发起的续页保留内容，再交给上述列表复用逻辑。重新进入页面、切换筛选或账号仍按原流程重建；旧控件与迟到响应不得取得新页面归属。
 
 Android 相册瀑布流沿用条目索引与列数分配，追加到既有列。列数变化、重排、删除、缺少稳定 ID 或客户端分组时仍使用完整重建。漫画分组与相册集合展开保留原有完整渲染规则，不把展开后的集合数用作服务端 offset。
 
@@ -183,8 +182,6 @@ Web 端将待看清单按账号保存在当前站点的 `localStorage` 中。同
 
 续页归属于原路由、服务地址、账号和详情挂载。离页、换书、重新进入或切换账号后，旧控件与迟到响应不能修改新详情；原章节和下载链接被重新挂回也不能恢复操作归属。纯读取失败保留当前目录并暂停自动加载，手动重试使用原目标范围；已接受缓存后网络失败继续沿用原离线提示。
 
-`verify:android-manga-detail-rendering` 使用完整 Android 入口、冻结的旧宿主与图库实现，以及合成章节响应，对照完整目录数据、原请求序列、失败恢复、滚动、焦点和节点创建量。该专项随 `verify:android-manga-layout` 运行，不连接真实书库或启动采集。
-
 ## Android 本地缓存
 
 查看指定服务的缓存统计时，响应与图片通过已有的 `baseUrl` 索引读取该服务的记录。空服务参数仍统计全库；响应版本过滤、历史条目的大小回退和最新更新时间规则保持不变。
@@ -199,14 +196,14 @@ Web 端将待看清单按账号保存在当前站点的 `localStorage` 中。同
 
 ## 验证与适用范围
 
-复测套图快速前进、跳过列表和补齐相邻导航时，运行 `node tests/verify_web_gallery_requests.mjs --case="photo collection history"`。验证屏幕旋转、图片晚到与阅读位置时，运行 `npm run verify:photo-reader-browser`。
+Web 阅读器使用独立浏览器和合成图片。`verify:photo-reader-browser` 从列表进入相册，翻页后重新打开并核对阅读位置。`verify:manga-reader-browser` 从目录选章，重新进入详情后核对续读章节。`verify:android-photos` 同时覆盖相册集合分页、离线图片范围和漫画续读。Android 命令会先同步缓存引用，不安装或发布 APK。
 
 ```powershell
 npm run verify:image-library
 npm run verify:image-query
 npm run verify:image-query-cache
-npm run verify:photo-search
-npm run verify:gallery-rendering
+npm run verify:photo-reader-browser
+npm run verify:android-photos
 npm run verify:android-channel-rendering
 npm run verify:android-cache
 npm run verify:manga-lookup
@@ -214,8 +211,8 @@ npm run verify:manga-reader-browser
 npm run verify:archive-images
 ```
 
-查询检查使用实际服务、合成索引和私有 SQLite，核对旧字段逐字节一致性、缓存预算及失效、重排、外部提交、连接替换、版本记录与触发器损坏回退及固定探测开销。两端浏览器检查使用本地临时 API 和合成图片，核对漏项补齐、封面缓存写入、服务器响应上限、重复尾页、账号范围冷启动缓存、失败重试与取消。图库列表渲染检查单独加载客户端模块，验证排序、输入法组合输入和异步结果归属，不检查整页样式。Android 命令先同步生成缓存引用，不安装或发布 APK。
+查询检查使用实际服务、合成索引和私有 SQLite，核对旧字段逐字节一致性、缓存预算及失效、重排、外部提交、连接替换、版本记录与触发器损坏回退及固定探测开销。`verify:android-channel-rendering` 在本地测试环境中核对频道分页、列表版本变更及缓存写入。
 
 缓存检查包含合成 IndexedDB 下的清空、迟到写入、访问更新和事务中止，以及私有 Chromium 的实际索引读取、完整统计结果对照和图片清空行为；不读取真实缓存。季集规范化另核对完整旧列表、跨分类与季名、未知元数据、属性及转换异常顺序，以及唯一、单项和重复来源的实际暂存表分配；旧规范化负控应超过解析预算，立即创建暂存表的负控应超过唯一来源的两张规范化暂存表零分配预算。电视剧 JSON-LD 检查对照公开列表、默认原始批量记录、详情和封面，覆盖旧库、DDL、连接更换及原异常；恢复旧公开批量读取应超过 JSON-LD 字节预算，原封面 BLOB 负控继续超过复制预算。漫画检查使用实际采集器 schema 与私有数据库；压缩包检查使用合成 ZIP、受控子进程及私有数据库，保留原生成、发送与停止验证。封面选择核对同分顺序、路径读取阶段、完整响应和记录；字节校验另覆盖内容或额外字段变更及共享存储变更。清单校验对照实际套图详情、旧类型、字段顺序、连接与记录格式切换及原异常；原整行序列化负控应超过清单原文字节预算。读取、解析、编译、评分记录、字节复制和序列化次数作为固定开销门槛，恢复旧算法应在相应预算处失败，计时只作诊断。临时目录清理与替换遵循[数据边界](../ai/safety.md)。
 
-节点数量与计时只描述该私有 Chromium 条件；它们不证明真实资料库耗时或 Android 真机体验。正式服务、真实媒体和设备验收遵循[验证矩阵](../reference/verification.md)与[数据边界](../ai/safety.md)。
+浏览器检查使用合成数据，无法反映真实资料库耗时或 Android 真机体验。正式服务、真实媒体和设备验收遵循[验证矩阵](../reference/verification.md)与[数据边界](../ai/safety.md)。

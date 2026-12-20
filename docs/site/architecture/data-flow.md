@@ -91,7 +91,6 @@ sources:
   - public/modules/content-index/gallery-renderer.js
   - public/modules/content-index/catalog.css
   - public/modules/content-index/styles.css
-  - tests/verify_gallery_list_rendering.mjs
   - public/js/standalone-host.js
   - public/modules/photos/manga-page.js
   - public/modules/music/player/engine.js

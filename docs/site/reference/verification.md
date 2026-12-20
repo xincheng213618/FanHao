@@ -70,7 +70,7 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:mutation-auth`、`npm run verify:json-responses` | 写接口权限与 API 错误边界；JSON 编码权重、明文拒绝、Vary 合并、压缩失败回退和断开后回调。 | 前者调用 mutation 与 error-boundary 检查；后者使用动态 loopback HTTP、实际压缩/解压及门控压缩故障，不启动正式服务。 |
 | `npm run verify:settings` | 模块和应用设置契约。 | 会生成并清理临时模块 fixture。 |
 | `npm run verify:web-bootstrap-browser` | 共同入口及依赖失败、完整 URL 原生重载、迟到归属、样式降级和短视频提前导入。 | 需要 Chrome/Edge；实际共同 HTML、私有服务器与合成错误，不启动正式服务；详见[网页交互验证](web-verification.md)。 |
-| [音乐验证](./music-verification.md) | 歌单顺序与回执、播放进度、曲库分页、Web 和 Android 界面。 | 按改动选择服务端与客户端检查。部分 Android 入口会同步静态资源版本。 |
+| [音乐验证](./music-verification.md) | Web 与 Android 点播、歌单回执、进度写入和曲库查询。 | 使用合成音频与临时数据库。Android 入口会同步静态资源版本。 |
 | `npm run verify:web-settings-browser` | 网页设置草稿、并行分组保存、读取顺序和失败重试。核对回执不覆盖提交后的修改。 | 需要 Chrome/Edge；仅使用私有静态服务器与合成 API，不操作真实设置、凭据或数据库；详见[网页交互验证](web-verification.md)。 |
 | `npm run verify:short-video-build` | bundle 字节与 HTML 版本引用是否一致。 | esbuild 内存构建并比较；`--check` 不写产物。 |
 | `npm run verify:short-video-playback` | 首帧等待和失败恢复、播放切换、拖动和长按、连播取消、进度写入与确认、作者切换、图集和清单恢复、评论加载与转码生命周期。 | 受控网络和媒体对象验证交互与回执。真实解码、画面和音频输出需单独验收。 |
@@ -113,25 +113,20 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:video-probe-cache` | 视频来源更新、缓存容量、缓存锁回退、统一调度、前台优先、慢文件查询预算、实际进程关闭和停止/重启竞态。 | 合成来源、受控进程和私有 SQLite；响应和停机验证使用实际 Node 子进程与动态 HTTP，不运行 FFprobe 或读取真实媒体。 |
 | `npm run verify:media-images` | 共享图片 Worker 的任务/参数容量、串行派发、冷读取合并、逐请求头像撤销、实际退出及启停竞态；远程图片的流式大小限制、统一预热准入、完成缓存权重与条目上限、长 URL 边界。 | 受控 Worker/网络、私有 SQLite 与实际图片 Worker、动态 loopback 分块响应；不读取真实图片或连接外部图片源。 |
 | `npm run verify:media-streams` | 转码任务容量、首字节和排队超时、背压、输出后失败、断连、管道错误及实际进程关闭。 | 受控管道、私有 Node 子进程及动态 HTTP/Host 停机 fixture；不运行 FFmpeg 或读取真实视频。 |
-| `npm run verify:photo-reader-browser` | 图库概览、相册、章节和媒体读取的取消与乱序，失败重试、深链接、分页去重和返回位置。 | 使用私有 Chromium、合成图片及受控响应。检查阅读进度与实际可见图片的对应关系。 |
-| `npm run verify:gallery-rendering`、`npm run verify:android-channel-rendering`、`npm run verify:android-channel-paging-mount` | 检查 Web 和 Android 图库列表的分页、筛选和重试。按服务器原始偏移续读，版本变化时补齐结果。核对重复条目、排序变化和同 ID 更新后打开的目标。详见[图库列表](../architecture/gallery-lists.md)。 | 当前客户端、私有 Chromium、临时 SQLite 和合成 API 或图片。Android 同步可能更新缓存引用，设备性能需另测。 |
+| `npm run verify:photo-reader-browser` | 打开相册、翻图，再次进入后从已保存的图片继续查看。 | 私有 Chromium、合成目录和图片。 |
+| `npm run verify:web-player-browser`、`npm run verify:subtitles` | Plyr 直连续播、兼容模式暂停保存，以及 VTT 显示、字幕原始字节上传和只读预览。 | 前者使用受控媒体事件，后者用 FFmpeg 生成临时 MP4 并实际解码。 |
 | `npm run verify:android-cache` | 服务统计与旧完整结果对照、索引巡检/历史回退、预算及淘汰集合、升级与事务回滚、跨页面并发；图片清空后的迟到写入、跨服务与账号、访问更新、取消。 | 当前缓存与图片模块、合成 IndexedDB 及私有 Chromium 的实际 IndexedDB/DOM；动态 loopback 与合成图片，不读取真实缓存。同步生成缓存引用，已纳入全 Android 门禁。 |
-| `npm run verify:manga-reader-browser` | 独立漫画馆的深链接、首次读取失败恢复、历史导航、作品/章节乱序、进度归属、后台目录/作业刷新，以及删除结果与新导航交错。 | 独立宿主与漫画阅读页、私有 Chromium、合成 API 和图片。更新与删除仅由 fixture 模拟，不操作正式资料。 |
+| `npm run verify:manga-reader-browser` | 从书架进入章节并加载图片，重新打开漫画后继续阅读上次章节。 | 私有 Chromium、合成目录与图片。 |
 | `npm run verify:manga-lookup`、`npm run verify:manga-metadata-cache`、`npm run verify:manga-detail-first-images` | 漫画及封面的读取、旧 ID 与 JSON 回退、WAL 提交、结构变化及同时间戳替库。检查按章节批读首图，旧结构或批读错误时逐章回退。文件变化后重新合并最新字段，覆盖读取和解析失败后的恢复、响应隔离及容量限制。 | 临时 SQLite、合成目录和受控图片。检查查询结果与兼容性，计时只用于诊断。 |
 | `npm run verify:android-fanhao-player` | 普通作品视频快速点选、离页、服务器与账号切换；原生失败后的网页回退、兼容播放定时器、旧媒体回调、进度节流、拒绝未就绪零进度和退出前最终进度；同路由缓存刷新保留仍可用的已选作品，作品移除时取消播放。 | 完整播放工厂、真实请求与账号归属模块，以及受控 DOM、网络响应和媒体对象；不访问真实视频，不代表真机解码与播放验收。 |
 | `npm run verify:android-mobile-sheets` | 通用操作面板和设置的返回顺序、确认框退出、同页历史返回及切换路由、账号后的旧回调。已经接受的异步操作仍可完成。 | 使用实际共享组件和 JavaScript 返回分发，控制 DOM、导航与完成顺序，不访问真实资料或执行真实写入。 |
-| `npm run verify:android-gallery-layout` | 影视详情信息与图库合集返回。 | 私有 Chromium 与合成只读目录，不连接真实媒体或数据库。 |
-| `npm run verify:android-manga-layout` | 漫画详情切换与续页、章节恢复、添加与下载记录。检查提交中的链接保护、失败后编辑和重新采集。 | 在私有 Chromium 中执行 Android 入口，采集请求只对允许的合成链接返回错误或完成回执。其余写入被拒绝，不启动真实采集。 |
-| `npm run verify:android-novel-layout`、`npm run verify:android-novel-catalog-filter`、`npm run verify:android-novel-list-rendering` | 书签、稍后读、全文检索、账号和来源隔离、续读竞态。核对电脑书库续页与重试、目录搜索和反序、分页期间的更新以及切换来源后的缓存和操作归属。 | 使用 Android 入口、私有 Chromium、合成目录及受控存储。检查书库和详情操作，不访问真实书库或数据库。 |
-| `node tests/verify_browser_behavior.mjs --android-manga` | 定向执行既有漫画新增流程、任务提示和阅读进度配置；保留延迟图片、缓存更新、用户移动、恢复阅读及页面生命周期回归。 | 默认随机端口的自有 fixture 服务、临时数据和私有 Chromium；可选服务地址环境变量仅供受控夹具，不得指向真实服务。完整浏览器入口仍包含同一组场景。 |
+| `npm run verify:android-photos`、`npm run verify:android-novels` | 相册与漫画续读、小说列表、本地导入与存储恢复。 | 先同步 Android 静态资源版本。各项执行边界见 [Android 验证](./android-verification.md)。 |
 | `npm run verify:android-media-viewer` | 全屏图片加载和失败重试、切图及关闭重开后的迟到回调、触摸翻页与按压定位。 | 使用 Android 查看器、私有 Chromium、合成 SVG 和受控响应。图片解码与手势体验需在真机上验收。 |
-| `npm run verify:android-photo-viewer` | 全屏相册补齐期间的关闭重开、同 ID、服务器或账号切换、模块退出与旧回调；旧请求不覆盖新查看器或写入新缓存。 | 当前完整图库工厂、真实账号与 URL 模块及受控 DOM、查看器、缓存和 HTTP；不访问实际相册。 |
 | `npm run verify:android-info-preview` | 快速切换资料、收起后重开、离页与切换来源或账号；旧按钮、请求和排队滚动不能覆盖新预览。 | 当前完整资料组件、真实账号 scope 和受控 DOM、HTTP、帧；不读取真实作品资料。 |
 | `npm run verify:android-fanhao-suggestions`、`npm run verify:android-work-list-rendering` | 搜索建议、离页、切换来源或账号后的迟到响应。片库续页核对前缀变化、重复或缺失 ID、失败后重试同一目标，以及缓存与新响应交错。 | 搜索使用受控 DOM 与请求。片库使用实际 Android 入口、私有 Chromium 和合成 API 或图片，不访问真实资料库。 |
-| `npm run verify:android-manga-tasks` | 漫画添加、更新、轮询与详情刷新等待期间的服务器和账号切换，任务列表、重试及清理确认的归属；同 ID 新任务与旧监控结束的交错，删除确认与返回只作用于原详情。 | 当前完整图库工厂、真实账号与缓存 fence 及受控请求、时钟、DOM 和弹窗；已接受任务继续执行，不发起实际采集、清理或删除。 |
-| `npm run verify:novel-reader` | Web 小说章节身份、目录版本变化、续读恢复确认及操作归属。 | 当前完整阅读模块与受控 API、DOM、帧和计时器；使用合成数据，不访问真实数据库。 |
-| `npm run verify:novel-progress` | 高频保存合并与容量、显式确认回执、keepalive；持久序号、合法回读、多会话、过期和时钟回拨、容量背压及 Worker 重启。 | 当前写入器、实际 store/routes/Worker 和临时 SQLite；只使用合成文本，不操作真实书库。 |
-| `npm run verify:novel-progress-browser` | 迟到普通请求与最新 keepalive、真实文档离开、高频保存、跨书位置、恢复确认及会话续期时的新滚动和导航。 | 当前入口与阅读页、私有 Chromium、动态 loopback 及实际临时 SQLite；不证明真实网络卸载送达、排队恢复确认在退出后完成或正式服务已部署。 |
+| `npm run verify:novel-reader-browser` | TXT 上传和重新导入，核对中文编码、损坏文件与混合批次。 | 合成文件、实际网页与临时 SQLite。 |
+| `npm run verify:novel-progress` | 核对服务端写入顺序、回读、会话过期、时钟回拨、容量和 Worker 重启。 | 实际存储、路由与 Worker，使用临时 SQLite。 |
+| `npm run verify:novel-progress-browser` | 章节阅读与切书、离页保存、重载恢复、重试与会话续期。 | 实际阅读页、合成正文和临时 SQLite。 |
 | `npm run verify:archive-images` | 压缩包列表/抽取合并、helper 和响应流的容量及关闭、发送前来源与路径检查；索引的来源/记录/数据库/停机竞态、身份替换、迟到写入、旧库迁移及异步巡检。`verify:archive-list-authority` 核对原生索引快照复用、冷暖A→B→A变更不把清单绑定错版本、一次读取故障及共享列表变更后的计费/异常；保留旧类型和非原生行回退。 | 固定旧服务、实际临时SQLite/WAL、受控helper/文件流、私有Node/Python子进程、合成ZIP和缓存目录；暖读取省一份原生索引JSON，旧封面选择与整行序列化仍分别超过原评分/字节预算，恢复旧版本绑定应触发竞态断言；不操作真实压缩包或缓存。 |
 | `npm run verify:novel-summary-cache`、`npm run verify:novel-empty-pages` | 汇总和作者聚合、分页版本、阅读进度重排、空页与越界、Worker 和外部提交、快照竞态及替库。`verify:novel-recent-reading` 与 `verify:novel-reading-page` 另查并列时间、旧键、空值、查询失败和兼容回退。作者索引及 Node/Python 迁移见[作者查询](../architecture/novel-author-queries.md)。 | 汇总入口包含空页、最近阅读和阅读分页检查。使用当前 store 和 Worker、临时 SQLite 与合成文本核对查询结果、计划和错误处理。 |
 | `npm run verify:novel-write-worker` | 小说写入锁竞争、六类 API、提交/回滚异常、回执恢复/清理、换库与来源、排队容量和停机。 | 临时 SQLite、真实/受控 Worker、HTTP doubles 和仅扫描合成 TXT 的 Python；不访问真实资料库。 |
