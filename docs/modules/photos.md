@@ -47,5 +47,4 @@ Web 页面复用 `public/modules/content-index/` 的图库控制器；套图特�
 npm run verify:image-library
 npm run verify:photo-reader
 npm run verify:archive-images
-npm run verify:photo-search
 ```

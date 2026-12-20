@@ -76,7 +76,7 @@ npm run verify:browser-behavior     # 完整 Web/Android 壳交互回归
 
 本地进度在同一个 IndexedDB 读写事务内读取最新书籍并更新，保留重新导入的正文和元数据；已删除的书籍不会被迟到进度写入复活。进度保存不重复申请持久存储，持久存储请求仍在书籍导入/保存入口执行。书籍保存、进度和删除均以事务提交完成为成功条件，提交前中止会返回失败。
 
-`tests/verify_android_novel_reader.mjs` 与 `tests/verify_android_local_novel_storage.mjs` 已纳入 `verify:android-client`，覆盖会话切换、迟到结果、滚动恢复、进度队列与事务回滚。`node tests/serve_android_novel_reader_fixture.mjs` 提供实际阅读器代码的浏览器隔离夹具，使用独立来源的合成书籍和可延迟操作；测试控制面板可收起以操作底部阅读菜单。桌面浏览器与模拟依赖验证不替代 Android WebView 和真机生命周期验证。
+根目录的 `npm run verify:android-novels` 包含列表加载、导入、本地存储与恢复检查。`node tests/serve_android_novel_reader_fixture.mjs` 提供实际阅读器代码的浏览器隔离夹具，使用独立来源的合成书籍和可延迟操作；测试控制面板可收起以操作底部阅读菜单。桌面浏览器与模拟依赖验证不替代 Android WebView 和真机生命周期验证。
 
 ## 本机 TXT 导入与重复导入
 

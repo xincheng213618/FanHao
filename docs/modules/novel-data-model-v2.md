@@ -196,7 +196,6 @@ IndexedDB 版本现为 2，保留 legacy `books`，新增以下 object stores：
 
 - `verify_android_novel_recovery_storage.mjs`：24 个完整源码模拟 IndexedDB 场景、4 个明确限定的生命周期边界，以及 10 个可执行变异负控；不替代原生引擎证据。
 - 原生浏览器 IndexedDB 夹具已扩至 26 场景、304 项检查，包含缺库不创建、损坏旧库取回、原生类型游标、只读事务和 v2 旧副本隔离；使用随机合成库并清理。
-- `verify_android_novel_recovery.mjs`：39 个当前源码 UI 场景、5 个可执行变异负控和 1 条静态 CSS 主题契约。迟到远端详情目录由已有书籍身份校验拦截；新用例证明既有保护有效，不是新增生产修复。
 - `serve_android_novel_recovery_fixture.mjs` 提供真实页面交互验证，使用固定源码快照、随机合成旧库、合成远端响应和模拟保存。实际文件选择器、Android WebView、磁盘满、强杀及真实书库迁移仍未验证；静态 CSS 契约也不等于渲染或对比度证明。
 
 相关候选产物与完整验证记录集中在 `outputs/android-novel-recovery-20260830-c925f6a8/`，以该目录实际报告为准，不据本节文字推断已安装或发布。
@@ -211,7 +210,7 @@ IndexedDB 版本现为 2，保留 legacy `books`，新增以下 object stores：
 
 目录准备、详情分页和逐章缓存固定操作开始时的来源及地址，每个正文响应校验 realm、书 ID、章序号及正文完整性；来源/页面失效后不保存混合整本或重绘旧页。提交已启动的本机事务可能在离页后完成，但只写捕获的来源键，不会写入新书库。预取键包含 realm；阅读进度请求及远端删除携带可选 realm 前置条件，服务端遇到不匹配返回 409，旧客户端不带字段的共享语义不变。
 
-验证入口：`tests/verify_android_novel_source_identity.mjs` 执行完整页面源码的合成网络/存储场景；`tests/verify_novel_library_identity.mjs` 执行真实临时 SQLite、实际 Python 扫描器和错误实现负控。旧 reader/recovery 中用于测试“已绑定正常缓存”的样本同步改成明确的 realm/来源回执，保留原异步断言；旧未绑定副本的行为由新专项独立覆盖。两项已分别加入安卓与小说回归命令。实际结果以本轮运行记录为准，不把脚本存在视作验证通过。
+`tests/verify_novel_library_identity.mjs` 使用临时 SQLite 和 Python 扫描器验证书库身份，已纳入 `npm run verify:novels`。
 
 仍未完成：稳定作品/版本/章节身份、目录/正文修订校验、独立书架、跨端冲突同步、真实 Android WebView 切库与升级验证。本阶段没有迁移真实小说库、安装手机或发布；此前恢复阶段 APK 不包含本节新实现。
 
@@ -232,6 +231,6 @@ Node、Python 扫描器和安卓本地协调器执行同一组共享合成用例
 
 安卓详情保留旧位置并提示确认。普通“继续”进入确认详情，候选或目录的明确选择才允许建立新位置。主宿主导航、模块路由、读章请求、预取、目录分页和进度写入都传递所打开版本的锚点。整本缓存要求各响应 realm、书 ID、章节 ID、catalogRevision 一致；更新缓存优先协调本机旧进度，首次缓存才按 sourceChapterId/sourceCatalogRevision 精确映射服务端进度。
 
-验证入口：`tests/verify_novel_chapter_identity.mjs`（真实临时 SQLite、Node/Python 协调、实际 routes）、`tests/verify_android_local_novel_chapter_identity.mjs`（生产存储与事务仿真）、`tests/verify_android_novel_chapter_identity.mjs`（完整页面模块及实际导航接线）；这些不是实际 Android WebView。另有 `tests/serve_android_novel_chapter_fixture.mjs`：浏览器原生 IndexedDB、随机合成库、冻结完整存储及纯协调模块，只替换 DB 名，不打开真实书库。具体运行次数、源码哈希与结论以交付报告为准。
+验证入口：`tests/verify_novel_chapter_identity.mjs`（真实临时 SQLite、Node/Python 协调、实际 routes）、`tests/verify_android_local_novel_chapter_identity.mjs`（生产存储与事务仿真）。另有 `tests/serve_android_novel_chapter_fixture.mjs`：浏览器原生 IndexedDB、随机合成库、冻结完整存储及纯协调模块，只替换 DB 名，不打开真实书库。具体运行次数、源码哈希与结论以交付报告为准。
 
 仍待完成：独立书架和缓存生命周期、跨文件/来源作品及版本关系、多设备进度冲突合并、Android 真机存储压力/中断恢复与大库性能。本文不把这一章身份改造称为完整领域模型已完成。
