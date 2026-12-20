@@ -901,8 +901,7 @@ export function createAdminCoreMutationService({
     return { personId: String(plan.personId), avatarPublished: plan.hasAvatarMutation };
   }
 
-  function publishActorProfileMutation(plan) {
-    if (plan.hasActorUrlInput) invalidateActorMovies();
+  function publishActorProfileMutation() {
     invalidateTableStamp("actor_profiles", "actor_movies");
     invalidateActorProfiles();
     invalidateActorMovies();
@@ -1054,13 +1053,7 @@ export function createAdminCoreMutationService({
       throw error;
     }
 
-    if (hasActorUrlInput) {
-      invalidateActorMovies();
-    }
-    invalidateTableStamp("actor_profiles", "actor_movies");
-    invalidateActorProfiles();
-    invalidateActorMovies();
-    invalidatePersonMerge();
+    publishActorProfileMutation();
 
     return publicActorProfile(actorProfileRow(person.id));
   }
@@ -1087,7 +1080,7 @@ export function createAdminCoreMutationService({
     // Completion callbacks are best-effort because the durable transaction is
     // already committed. Re-run invalidation on the synchronous 200 path so a
     // cache callback failure can never turn a completed write into an old payload.
-    publishActorProfileMutation(mutation.plan);
+    publishActorProfileMutation();
     return { completed: true, profile: publicActorProfile(actorProfileRow(person.id)) };
   }
 

@@ -276,7 +276,7 @@ export function createWorkImageService({
     return Number.isSafeInteger(number) && number > 0 ? String(number) : "";
   }
 
-  function prewarmCoreWorkCoverMetadata(workIds = []) {
+  function prewarmCoreWorkCoverMetadata(workIds = [], confirmedMissing) {
     const cache = ensureWorkCoverMetadataCache();
     const scope = coverStateReadScope;
     let failed = scope?.metadataFailures.get(cache);
@@ -292,7 +292,8 @@ export function createWorkImageService({
 
     for (let offset = 0; offset < pending.length; offset += WORK_COVER_METADATA_BATCH_SIZE) {
       const batch = pending.slice(offset, offset + WORK_COVER_METADATA_BATCH_SIZE);
-      if (hasCoreDb()) {
+      const available = hasCoreDb();
+      if (available) {
         let rows;
         try {
           rows = readWorkCoverMetadata(getCoreDb(), batch.map(Number));
@@ -313,15 +314,19 @@ export function createWorkImageService({
         }
       }
       for (const workId of batch) {
-        if (!cache.rows.has(workId)) cache.rows.set(workId, null);
+        if (cache.rows.has(workId)) continue;
+        cache.rows.set(workId, null);
+        // A cached null can predate a catalog update. Only report absence
+        // from this successful read, never a failed or disconnected lookup.
+        if (available) confirmedMissing?.add(workId);
       }
     }
 
     return cache.rows;
   }
 
-  function prewarmCoreWorkCovers(works = []) {
-    return prewarmCoreWorkCoverMetadata((Array.isArray(works) ? works : []).map((work) => work?.id));
+  function prewarmCoreWorkCovers(works = [], { confirmedMissing } = {}) {
+    return prewarmCoreWorkCoverMetadata((Array.isArray(works) ? works : []).map((work) => work?.id), confirmedMissing);
   }
 
   function coreWorkCoverRow(workId) {

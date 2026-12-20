@@ -37,7 +37,25 @@ export function ensureLocalPathIndexes(db) {
   `);
 }
 
+// Both the per-work actor lookup during reload and the first detail page can
+// otherwise scan a link table for every work. Older catalogs use different
+// index names, including composite primary keys. A partial path index only
+// covers exceptional paths and cannot answer the general work_id lookup.
+function ensureWorkLookupIndexes(db) {
+  const indexed = db.prepare(`
+    SELECT 1 FROM pragma_index_list(?, 'main') AS idx
+    JOIN pragma_index_info(idx.name, 'main') AS col ON col.seqno = 0
+    WHERE idx.partial = 0 AND col.name = 'work_id' COLLATE NOCASE
+    LIMIT 1`);
+  for (const table of ["local_works", "work_people"]) {
+    const key = db.prepare(`PRAGMA main.table_info(${table})`).all().find(col => col.name.toLowerCase() === "work_id");
+    if (!key || key.pk === 1 || indexed.get(table)) continue;
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_work_id ON ${table}(work_id)`);
+  }
+}
+
 function ensureCoreTables(db) {
+  ensureWorkLookupIndexes(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_works_updated_at ON works(updated_at);
     CREATE INDEX IF NOT EXISTS idx_works_code_search ON works(code_search);

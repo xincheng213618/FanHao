@@ -148,7 +148,8 @@ function verifyCoreDbInitializationRetry(directory) {
       rating_count INTEGER,
       updated_at TEXT
     );
-    CREATE TABLE work_people (updated_at TEXT);
+    CREATE TABLE work_people (updated_at TEXT, work_id INTEGER);
+    CREATE INDEX fixture_partial_person ON work_people(work_id) WHERE updated_at IS NOT NULL;
     CREATE TABLE collection_items (updated_at TEXT);
     CREATE TABLE local_works (id INTEGER PRIMARY KEY, local_path TEXT, work_id INTEGER REFERENCES works(id));
     CREATE INDEX fixture_local_work_id ON local_works(work_id);
@@ -206,6 +207,7 @@ function verifyCoreDbInitializationRetry(directory) {
     "idx_works_status_code_search",
     "idx_works_status_code_search_nocase",
     "idx_work_people_updated_at",
+    "idx_work_people_work_id",
     "idx_people_updated_at",
     "idx_person_external_refs_updated_at",
     "idx_work_external_refs_updated_at",
@@ -230,6 +232,9 @@ function verifyCoreDbInitializationRetry(directory) {
   const retried = service.getDb();
   assert.equal(service.getDb(), retried, "only a fully initialized connection may be cached");
   assert.equal(retried.isTransaction, false, "schema initialization must release its savepoint before publishing the connection");
+  const indexes = (db, table) => db.prepare("SELECT name FROM pragma_index_list(?) WHERE partial = 0").all(table).map(row => row.name);
+  assert(!indexes(retried, "local_works").includes("idx_local_works_work_id"), "reuse the existing custom-named index");
+  assert(indexes(retried, "work_people").includes("idx_work_people_work_id"), "a partial index cannot cover all actors");
   assert.equal(retried.prepare("SELECT type FROM sqlite_schema WHERE name = 'local_files'").get().type, "table", "a repaired retry must create local_files");
   assert.equal(retried.prepare("SELECT type FROM sqlite_schema WHERE name = 'idx_local_files_video_name_size'").get().type, "index", "a repaired retry must complete the final core index");
   retried.exec("INSERT INTO works(id, code) VALUES (1, 'TST-001')");
@@ -244,11 +249,20 @@ function verifyCoreDbInitializationRetry(directory) {
   retried.prepare(`INSERT INTO local_files(work_id, local_work_id, file_id, file_type, file_path, name)
     VALUES (1, 1, 'owned-file', 'info', ?, 'owned.txt')`).run("F:/Fixture/目录/INTAKE/owned.txt");
   retried.exec("DROP INDEX idx_local_files_normalized_path; DROP INDEX idx_local_files_video_name_size; DROP INDEX idx_local_works_normalized_path;");
+  retried.exec(`DROP INDEX fixture_local_work_id;
+    DROP INDEX idx_work_people_work_id;
+    CREATE INDEX fixture_cast ON work_people(work_id,updated_at);`);
   retried.close();
   assert.equal(closed, 2);
 
   const upgraded = createCoreDbService(options).getDb();
   try {
+    assert(!indexes(upgraded, "work_people").includes("idx_work_people_work_id"), "reuse a composite leading key");
+    assert(indexes(upgraded, "local_works").includes("idx_local_works_work_id"));
+    for (const table of ["local_works", "work_people"]) {
+      const plan = upgraded.prepare(`EXPLAIN QUERY PLAN SELECT rowid FROM ${table} WHERE work_id=?`).all(1);
+      assert.match(plan[0].detail, /SEARCH .*INDEX .*\(work_id=\?\)/i);
+    }
     verifyIntakeLookupIndexes(upgraded);
     verifyMissingCodeSearchPlan(upgraded);
   }

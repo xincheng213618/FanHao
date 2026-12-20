@@ -23,6 +23,11 @@ sources:
   - src/fanhao/module-registry.js
   - src/modules/fanhao/server/library/core-db-service.js
   - src/modules/fanhao/server/library/cache-contracts.js
+  - src/modules/fanhao/server/works/work-info-service.js
+  - src/modules/fanhao/server/works/work-info-detail-query.js
+  - src/modules/fanhao/server/admin/admin-core-mutation-service.js
+  - tests/verify_work_info_detail_cache.mjs
+  - tests/verify_product_boundaries.mjs
   - src/modules/fanhao/server/library/table-stamp-query.js
   - src/modules/fanhao/server/library/cross-store-outbox-service.js
   - src/modules/fanhao/server/works/work-query-service.js
@@ -204,6 +209,8 @@ module-registry.js：依次调用模块 API 路由
 本地 TXT 重导入先由 Python 只读解析并导出私有临时 JSON，HTTP 流程不会让 Python 直接写书库。主线程流式校验产物，统一写入 Worker 在业务事务前读取正文，再在锁内核对来源、目录版本和删除状态；章节替换与回执一并提交。保留原 Python 解码、格式化和元数据行为，产物默认最多 512 MiB；这一限制不表示 Python 全部内存使用有同样的上限。解析阶段断连或停止会终止子进程并等待退出，已派发的写入先完成，再关闭写入线程和清理临时文件。
 
 小说采集任务和日志处理在独立 Worker 执行，主线程持有采集子进程并限制后台 RPC 队列；采集结果仍通过同一个小说写入服务入库。入库前在任务库保存写入标识与待确认状态，成功后再保存完成结果；异常或中断后保留待确认任务，停止直接重试和历史自动清理，先核对书库。停止时先终止采集子进程、等待已经派发的导入，再关闭共享写入线程。凭据检测也异步运行，限制输出、等待进程退出，并拒绝凭据变化后的迟到结果。采集数据库本身没有提交回执，已派发的任务变更在 Worker 异常后报告结果不确定，需要刷新核对。
+
+作品详情会联查人物、外部链接、封面、片商和系列。`WORK_INFO_DETAIL_CACHE_TABLES` 声明对应依赖。写入通过应用发布后，失效通知会清除详情行缓存和当前预热批次。只改人物链接时，基础作品索引仍可复用。绕过应用直接执行 SQL 时不会发出这条通知。
 
 ## 文件与数据库的联合变更
 

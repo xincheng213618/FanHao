@@ -27,6 +27,52 @@ function equal(actual, expected, message, fallback = false) {
   if (fallback) fallbackComparisons++;
 }
 function fault(target, reader, phase, extra = {}) { target.state.failure = { reader, phase, ...extra }; }
+
+function verifyAvatarCoverMisses() {
+  function create(count = 2, mode = "ready") {
+    const target = fixture({ count });
+    const { library, person, state, info } = target;
+    const proxy = value => value || "";
+    const images = createWorkImageService({ getCoreDb() {
+      if (mode === "failed") throw new Error("fixture metadata unavailable");
+      return state.db;
+    }, getStamp: () => state.stamp, hasCoreDb: () => mode !== "offline", proxiedRemoteImageUrl: proxy });
+    const presenter = createWorkPresenterService({
+      getLibrary: () => library, manualCoverStateService: { manualCoverForWork: () => null },
+      publicCoreWorkCover: images.publicCoreWorkCover, prewarmCoreWorkCovers: images.prewarmCoreWorkCovers,
+      workInfoDetailRow: info.detailRow, publicWorkInfoSummary: info.publicSummary, proxiedRemoteImageUrl: proxy,
+      prewarmWorkInfoDetails: batch => info.prewarmDetailRows(batch.map(work => work.id), { includeMetadata: false })
+    });
+    return { ...target, images, avatar: () => presenter.publicPersonFallbackAvatar(person) };
+  }
+
+  const empty = create(101);
+  empty.state.db.exec("UPDATE fanhao_images.images SET kind='preview'");
+  assert.equal(empty.avatar(), null);
+  assert.equal(empty.state.counts.detail, 0, "confirmed image misses across three batches must not load work detail");
+  assert(empty.info.detailRow("1"), "checking only the cache must not store a negative detail row");
+
+  for (const field of ["remoteCoverUrl", "infoSummary"]) {
+    const fallback = create();
+    fallback.state.db.exec("UPDATE fanhao_images.images SET kind='preview' WHERE owner_id=1");
+    const url = "https://fixture.test/fallback";
+    fallback.works[0][field] = field === "infoSummary" ? { imageUrl: url } : url;
+    assert.equal(fallback.avatar().avatarUrl, url, "an earlier fallback beats the next work's known cover");
+  }
+  // Neither a cached image miss nor a missing connection proves absence.
+  const prior = create();
+  prior.state.db.exec("UPDATE fanhao_images.images SET kind='preview' WHERE owner_id=1");
+  assert.equal(prior.images.prewarmCoreWorkCovers(prior.works).get("1"), null);
+  prior.state.db.exec("UPDATE fanhao_images.images SET kind='cover' WHERE owner_id=1");
+  assert.equal(prior.avatar().avatarUrl, "https://fixture.test/1");
+  for (const mode of ["offline", "failed"]) assert.equal(create(2, mode).avatar().fallbackWorkId, "1");
+
+  const cached = create();
+  cached.info.detailRow("1");
+  cached.state.db.exec("UPDATE fanhao_images.images SET kind='preview' WHERE owner_id=1");
+  assert.equal(cached.avatar().fallbackWorkId, "1", "keep the existing detail projection until its stamp changes");
+}
+
 function update(target) {
   target.state.db.exec("UPDATE works SET rating=4.9,title=title||' refreshed',release_date='2027-01-01',raw_text=raw_text||' refreshed'");
   target.state.stamp = "next";
@@ -143,6 +189,7 @@ async function verifyNativeCoverWinners(connect) {
 }
 
 try {
+  verifyAvatarCoverMisses();
   for (const phase of ["prepare", "all"]) for (const reader of ["row", "facet"]) {
     const actual = fixture(), expected = fixture();
     const method = reader === "row" ? "row" : "facetRow";

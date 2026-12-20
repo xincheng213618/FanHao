@@ -1,5 +1,6 @@
 import { workInfoDetailQuery } from "./work-info-detail-query.js";
 import { readLocalWorkIndexRows } from "./local-work-index-rows.js";
+import { WORK_INFO_DETAIL_CACHE_TABLES } from "../library/cache-contracts.js";
 import { parseInfoMetadataTags } from "../../../../../lib/info-metadata.js";
 import { DatabaseSync } from "node:sqlite";
 import { isProxy } from "node:util/types";
@@ -198,7 +199,7 @@ export function createWorkInfoService({
     return result;
   }
 
-  function detailRow(workId, { includeMetadata = true } = {}) {
+  function detailRow(workId, { includeMetadata = true, cachedOnly = false } = {}) {
     const normalizedId = normalizeDetailWorkId(workId);
     if (!normalizedId) return null;
     const cache = ensureWorkInfoDetailCache();
@@ -207,6 +208,7 @@ export function createWorkInfoService({
       rememberDetailEntry(cache, normalizedId, cached);
       return cached.row;
     }
+    if (cachedOnly) return null;
     return loadDetailRows([normalizedId], cache, false, includeMetadata).get(normalizedId) || null;
   }
 
@@ -543,22 +545,23 @@ export function createWorkInfoService({
     return info;
   }
 
-  function invalidate() {
-    readScope?.failures.clear();
-    workInfoCache = null;
+  function invalidateDetailRows(tables = []) {
+    // Expire both projections at publication time so card reads still need only the work_info stamp.
+    if (tables.length && !tables.some((table) => WORK_INFO_DETAIL_CACHE_TABLES.includes(table))) return;
     workInfoDetailCache = null;
-    workInfoFacetCache = null;
-    workInfoDetailFacetCache = null;
     detailBatch = null;
+  }
+
+  function invalidate() {
+    setRowsCache(null);
   }
 
   function setRowsCache(value) {
     readScope?.failures.clear();
     workInfoCache = value;
-    workInfoDetailCache = null;
     workInfoFacetCache = null;
     workInfoDetailFacetCache = null;
-    detailBatch = null;
+    invalidateDetailRows();
   }
 
   return {
@@ -578,6 +581,7 @@ export function createWorkInfoService({
     row,
     rowsById,
     setRowsCache,
+    invalidateDetailRows,
     invalidate
   };
 }

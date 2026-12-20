@@ -55,16 +55,21 @@ export function createWorkPresenterService({
       .filter((work) => work && !work.missingLocal);
     for (let offset = 0; offset < works.length; offset += PERSON_FALLBACK_AVATAR_BATCH_SIZE) {
       const batch = works.slice(offset, offset + PERSON_FALLBACK_AVATAR_BATCH_SIZE);
-      prewarmCoreWorkCovers(batch);
+      const confirmedMissing = new Set();
+      prewarmCoreWorkCovers(batch, { confirmedMissing });
       let cover = null;
-      let unresolvedCount = 0;
+      const unresolved = [];
       for (const work of batch) {
         cover = knownWorkCoverAvatar(work, person.id);
         if (cover) break;
-        unresolvedCount++;
+        // Detail SQL gets image_url from the same work-cover rows. Skip its
+        // actor, maker and preview joins only for a freshly confirmed absence.
+        // An existing summary or a snapshot URL can still win in this order.
+        if (confirmedMissing.has(String(work.id)) && !work.remoteCoverUrl && !work.infoSummary?.imageUrl &&
+          !workInfoDetailRow(work.id, { includeMetadata: false, cachedOnly: true })?.image_url) continue;
+        unresolved.push(work);
       }
       // Only earlier works can beat a known cover with their remote metadata.
-      const unresolved = batch.slice(0, unresolvedCount);
       if (unresolved.length) prewarmWorkInfoDetails(unresolved);
       for (const work of unresolved) {
         const remote = remoteWorkCoverAvatar(work, person.id);
@@ -198,6 +203,7 @@ export function createWorkPresenterService({
       size: file.size,
       modifiedAt: file.modifiedAt,
       playable: file.playable,
+      ...(file.type === "video" && file.jasna ? { jasna: file.jasna } : {}),
       progress: file.type === "video" && options.includeUserState !== false ? playbackProgressService.getVideoProgress(file.id, work) : null
     };
   }

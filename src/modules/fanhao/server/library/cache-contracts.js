@@ -42,6 +42,12 @@ export function cacheDependencyTables(...tables) {
   return [...new Set(tables.flatMap((table) => CACHE_TABLE_DEPENDENCIES[table] || [table]))];
 }
 
+// Both projections of workInfoDetailQuery join the cast, artwork and catalog.
+// Keep these dependencies separate from the lightweight works index.
+export const WORK_INFO_DETAIL_CACHE_TABLES = Object.freeze(cacheDependencyTables(
+  "work_info", "work_covers", "actor_movies", "studio_catalog"
+));
+
 export function compositeTableStamp(tableDataStamp, tables) {
   return tables.map((table) => `${table}=${tableDataStamp(table)}`).join("|");
 }

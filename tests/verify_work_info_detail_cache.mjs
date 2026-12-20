@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { cacheDependencyTables } from "../src/modules/fanhao/server/library/cache-contracts.js";
+import { workInfoDetailQuery } from "../src/modules/fanhao/server/works/work-info-detail-query.js";
 
 // Private SQLite rows and the real service. The fixture-only accessor measures
 // retained payloads; it does not become part of the production service API.
@@ -115,6 +117,8 @@ try {
   reads = blobs.reads; blobs.service.detailRow("90002"); assert.equal(blobs.reads, reads + 1);
 
   const summaries = fixture(candidate), summaryOptions = { includeMetadata: false };
+  assert.equal(summaries.service.detailRow("1", { cachedOnly: true }), null);
+  assert.equal(summaries.reads, 0, "a cache probe cannot query a missing row");
   const summaryRows = summaries.service.prewarmDetailRows(ids, summaryOptions);
   for (const id of ids) {
     assert.equal(summaryRows.get(id).raw_text, null);
@@ -122,7 +126,11 @@ try {
     assert.deepEqual(summaries.service.detailRow(id, summaryOptions), summaryRows.get(id));
   }
   assert.equal(summaries.reads, 5, "summary presentation also stays batched");
+  assert.deepEqual(summaries.service.detailRow("1", { ...summaryOptions, cachedOnly: true }), summaryRows.get("1"));
+  assert.equal(summaries.service.detailRow("1", { cachedOnly: true }), null, "a summary cannot satisfy a full-metadata probe");
+  assert.equal(summaries.reads, 5, "a cache probe cannot upgrade a summary");
   assert.equal(summaries.service.detailRow("1").raw_text, oldRows.get("1").raw_text);
+  assert.deepEqual(summaries.service.detailRow("1", { cachedOnly: true }), oldRows.get("1"));
   assert.equal(summaries.reads, 6, "a summary must upgrade before serving full metadata");
   summaries.service.detailRow("1", summaryOptions);
   assert.equal(summaries.reads, 6, "an old summary batch cannot downgrade the complete persistent row");
@@ -200,6 +208,26 @@ try {
   database.prepare("UPDATE details SET title='Changed again' WHERE id=1").run();
   retry.service.setRowsCache({ stamp: retry.stamp, rows: new Map() });
   assert.equal(retry.service.detailRow("1").title, "Changed again", "replacing summary rows invalidates details too");
+
+  const joined = fixture(candidate);
+  const indexRows = new Map();
+  joined.service.setRowsCache({ stamp: joined.stamp, rows: indexRows });
+  const sqlTables = [...workInfoDetailQuery().matchAll(/\b(?:FROM|JOIN)\s+(?:fanhao_images\.)?(\w+)/gi)].map(match => match[1]);
+  for (const options of [summaryOptions, { includeMetadata: true }]) {
+    for (const table of new Set([...sqlTables, "actor_profiles", "actor_movies", "work_covers", "studio_catalog"])) {
+      const warm = joined.service.prewarmDetailRows(["2"], options).get("2");
+      reads = joined.reads;
+      joined.service.invalidateDetailRows(cacheDependencyTables("javdb_rankings", "remote_image_cache", "person_aliases"));
+      assert.equal(joined.service.detailRow("2", options), warm, "unrelated writes keep the detail row hot");
+      joined.service.invalidateDetailRows(cacheDependencyTables(table));
+      assert.equal(joined.reads, reads, "invalidation must not issue SQL");
+      assert.equal(joined.service.rowsById(), indexRows, "joined data must not evict the base work index");
+      const fresh = joined.service.detailRow("2", options);
+      assert.notEqual(fresh, warm, `${table} invalidates both the retained row and the synchronous prewarm batch`);
+      assert.equal(joined.service.detailRow("2", options), fresh);
+      assert.equal(joined.reads, reads + 1, "only the first post-commit read needs SQL");
+    }
+  }
   console.log(JSON.stringify({ ok: true, rows: 900, before: oldSnapshot, after: snapshot, batchQueries: 5, entryLimit: 2048, transientRetries: 3 }));
 } finally {
   console.warn = originalWarn;
